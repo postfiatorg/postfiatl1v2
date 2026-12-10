@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use postfiat_crypto_provider::{
-    hash_hex, hex_to_bytes, ml_dsa_65_verify_with_context, ML_DSA_65_ALGORITHM,
+    hash_hex, hex_to_bytes, signature::{self, SignatureScheme}, ML_DSA_65_ALGORITHM,
 };
 use postfiat_types::{
     GovernanceAmendment, GovernanceVote, ValidatorRegistryEntry, ValidatorRegistryUpdateRecord,
@@ -424,20 +424,30 @@ pub const RBC_MESSAGE_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/cobalt-rbc/v1"
 
 /// Committee binding for Cobalt RBC/ABBA/MVBA/DABC message validation.
 ///
-/// Maps validator node ids to their registered ML-DSA-65 public keys. Validators
+/// Maps validator node ids to their registered public keys. Validators
 /// are identified by `TrustView.validator` / `TrustView.derived_unl` entries, so a
 /// committee built from a `TrustView` makes every validated message prove
 /// membership in that view and binds the signature to the signer's registered key.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CobaltSignatureCommittee {
+    scheme: SignatureScheme,
     public_keys: BTreeMap<String, Vec<u8>>,
 }
 
+impl Default for CobaltSignatureCommittee {
+    fn default() -> Self { Self { scheme: SignatureScheme::MlDsa65, public_keys: BTreeMap::new() } }
+}
+
 impl CobaltSignatureCommittee {
+    pub fn for_algorithm(algorithm: &str) -> Result<Self, String> {
+        let scheme = postfiat_types::validator_profile::signer_scheme(algorithm)?;
+        Ok(Self {scheme, public_keys: BTreeMap::new()})
+    }
+
     /// Build a committee that treats every validator in `view.derived_unl` (plus the
     /// view's own validator) as a committee member whose public key is `public_key`.
     pub fn uniform_from_trust_view(view: &TrustView, public_key: &[u8]) -> Result<Self, String> {
-        ml_dsa_65_validate_key_bytes("Cobalt committee public key", public_key)?;
+        signature::validate_public_key(SignatureScheme::MlDsa65, public_key).map_err(|e| e.to_string())?;
         let mut committee = Self::default();
         committee
             .public_keys
@@ -450,7 +460,7 @@ impl CobaltSignatureCommittee {
         Ok(committee)
     }
 
-    /// Register or replace the ML-DSA-65 public key for a committee member.
+    /// Register the key for this committee suite.
     pub fn insert(
         &mut self,
         validator: impl Into<String>,
@@ -460,12 +470,12 @@ impl CobaltSignatureCommittee {
         if validator.trim().is_empty() {
             return Err("Cobalt committee validator id must be nonempty".to_string());
         }
-        ml_dsa_65_validate_key_bytes("Cobalt committee public key", public_key)?;
+        signature::validate_public_key(self.scheme, public_key).map_err(|e| e.to_string())?;
         self.public_keys.insert(validator, public_key.to_vec());
         Ok(())
     }
 
-    /// Register a committee member from its ML-DSA-65 public key encoded as
+    /// Register a committee member from its public key encoded as
     /// lowercase hex.
     pub fn insert_hex(
         &mut self,
@@ -477,21 +487,18 @@ impl CobaltSignatureCommittee {
         self.insert(validator, &public_key)
     }
 
-    /// Build a committee from active validator registry entries. Entries with an
-    /// algorithm other than ML-DSA-65 are rejected.
-    pub fn from_registry_entries(
-        entries: &[ValidatorRegistryEntry],
-    ) -> Result<Self, String> {
-        let mut committee = Self::default();
-        for entry in entries {
-            if !entry.active {
-                continue;
-            }
-            if entry.algorithm_id != ML_DSA_65_ALGORITHM {
-                return Err(format!(
-                    "Cobalt committee validator `{}` uses unsupported algorithm `{}`",
-                    entry.node_id, entry.algorithm_id
-                ));
+    /// Build a single-suite committee from active registry entries.
+    pub fn from_registry_entries(entries: &[ValidatorRegistryEntry]) -> Result<Self, String> {
+        let active = entries.iter().filter(|entry| entry.active);
+        let algorithm = active
+            .clone()
+            .next()
+            .map_or(ML_DSA_65_ALGORITHM, |entry| entry.algorithm_id.as_str());
+        let mut committee = Self::for_algorithm(algorithm)
+            .map_err(|_| format!("unsupported algorithm for Cobalt committee: {algorithm}"))?;
+        for entry in active {
+            if entry.algorithm_id != algorithm {
+                return Err("Cobalt committee mixes signature algorithms".into());
             }
             committee.insert_hex(entry.node_id.clone(), &entry.public_key_hex)?;
         }
@@ -515,9 +522,23 @@ impl CobaltSignatureCommittee {
     }
 }
 
-fn ml_dsa_65_validate_key_bytes(label: &str, public_key: &[u8]) -> Result<(), String> {
-    postfiat_crypto_provider::ml_dsa_65_validate_public_key(public_key)
-        .map_err(|error| format!("{label} is not a valid ML-DSA-65 public key: {error}"))
+fn cobalt_context(scheme: SignatureScheme, context: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if scheme == SignatureScheme::MlDsa65 {
+        return context.into();
+    }
+    let mut tagged = context.to_vec();
+    tagged.extend([0, postfiat_types::compact_vote::compact_scheme_tag(scheme)]);
+    tagged.into()
+}
+
+pub fn sign_cobalt_bytes(scheme: SignatureScheme, key: &[u8], message: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+    postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id())?;
+    signature::sign(scheme,key,&cobalt_context(scheme,context),message).map_err(|e| e.to_string())
+}
+
+pub fn verify_cobalt_bytes(scheme: SignatureScheme, key: &[u8], message: &[u8], signed: &[u8], context: &[u8]) -> bool {
+    postfiat_types::validator_profile::signer_scheme(scheme.algorithm_id()).is_ok()
+        && signature::verify(scheme,key,&cobalt_context(scheme,context),message,signed).is_ok()
 }
 
 /// Verify a Cobalt protocol message signature against the sender's registered
@@ -537,7 +558,7 @@ pub fn verify_cobalt_message_signature(
     })?;
     let signature = hex_to_bytes(signature_hex)
         .map_err(|error| format!("Cobalt signature must be hex: {error}"))?;
-    if !ml_dsa_65_verify_with_context(public_key, payload, &signature, context) {
+    if !verify_cobalt_bytes(committee.scheme, public_key, payload, &signature, context) {
         return Err(format!(
             "Cobalt message signature does not verify against committee key for `{sender}`"
         ));

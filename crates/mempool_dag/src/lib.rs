@@ -19,9 +19,38 @@ pub struct BatchReference {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolBatchDomain {
+    pub root_accounts: bool,
+    pub account_verification_units: Option<std::num::NonZeroU32>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
+}
+
+impl MempoolBatchDomain {
+    fn account_schemes(
+        &self,
+        root_control: bool,
+    ) -> Result<postfiat_crypto_provider::AllowedSchemes, AvailabilityError> {
+        if !self.root_accounts {
+            if root_control {
+                return Err(AvailabilityError::new("root controls require root genesis"));
+            }
+            return Ok(postfiat_crypto_provider::AllowedSchemes::default());
+        }
+        let scheme = if root_control {
+            postfiat_types::root_accounts::ROOT
+        } else {
+            postfiat_types::root_accounts::EVERYDAY
+        };
+        let successors: &[_] =
+            if !root_control && postfiat_types::root_accounts::SUCCESSOR.is_built() {
+                &[postfiat_types::root_accounts::SUCCESSOR]
+            } else {
+                &[]
+            };
+        postfiat_crypto_provider::AllowedSchemes::new(scheme, successors)
+            .map_err(|error| AvailabilityError::new(error.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +86,7 @@ pub fn build_transaction_batch(
 ) -> Result<AvailableTransactionBatch, AvailabilityError> {
     let reference = reference_for_transactions(domain, &transactions)?;
     let batch = TransactionBatch::new(reference.batch_id.clone(), transactions);
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -74,6 +104,7 @@ pub fn build_mixed_transaction_batch(
         transactions,
         payments_v2,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -98,6 +129,7 @@ pub fn build_mixed_transaction_batch_with_assets(
         payments_v2,
         asset_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -130,6 +162,7 @@ pub fn build_mixed_transaction_batch_with_escrows(
         asset_transactions,
         escrow_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -166,6 +199,7 @@ pub fn build_mixed_transaction_batch_with_nfts(
         escrow_transactions,
         nft_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -206,6 +240,7 @@ pub fn build_mixed_transaction_batch_with_offers(
         nft_transactions,
         offer_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -251,13 +286,343 @@ pub fn build_mixed_transaction_batch_with_atomic_swaps(
         nft_transactions,
         offer_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
+}
+
+/// An empty heartbeat batch for `height`: an idle chain's block. Its batch
+/// id covers the height, so each one is unique in the ordered history. The
+/// node accepts it only from the genesis heartbeat activation height on and
+/// only at the height it names.
+pub fn build_heartbeat_batch(
+    domain: &MempoolBatchDomain,
+    height: u64,
+) -> Result<AvailableTransactionBatch, AvailabilityError> {
+    let reference = reference_for_heartbeat(domain, height)?;
+    let mut batch = TransactionBatch::new(reference.batch_id.clone(), Vec::new());
+    batch.heartbeat_height = Some(height);
+    check_account_budget(domain, &batch)?;
+    Ok(AvailableTransactionBatch { reference, batch })
+}
+
+fn reference_for_heartbeat(
+    domain: &MempoolBatchDomain,
+    height: u64,
+) -> Result<BatchReference, AvailabilityError> {
+    validate_domain(domain)?;
+    if height == 0 {
+        return Err(AvailabilityError::new(
+            "heartbeat batch height must be positive",
+        ));
+    }
+    let payload = serde_json::to_vec(&(
+        domain.chain_id.as_str(),
+        domain.genesis_hash.as_str(),
+        domain.protocol_version,
+        "heartbeat",
+        height,
+    ))
+    .map_err(|error| AvailabilityError::new(error.to_string()))?;
+    let payload_hash = hash_hex("postfiat.mempool.heartbeat.payload.v1", &payload);
+    let batch_id = hash_hex(
+        "postfiat.mempool.heartbeat.batch.v1",
+        format!("{payload_hash}:0").as_bytes(),
+    );
+    Ok(BatchReference {
+        batch_id,
+        payload_hash,
+        transaction_count: 0,
+    })
+}
+
+/// A direct owner may sign once or combine an everyday witness with the root.
+/// Bound malformed frames by the most expensive complete witnesses they can hold.
+pub fn direct_owner_work(hex_len: usize) -> u64 {
+    use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+    if hex_len < 2 * ROOT.signature_len() {
+        1
+    } else if hex_len < 2 * (ROOT.signature_len() + EVERYDAY.signature_len()) {
+        ROOT_VERIFY_FEE
+    } else if hex_len < 4 * ROOT.signature_len() {
+        ROOT_VERIFY_FEE + 1
+    } else {
+        2 * ROOT_VERIFY_FEE
+    }
+}
+
+/// Charge the worst case for business execution and a separate rejected-fee check.
+/// FastLane certificates keep their own committee validation and size bounds.
+fn account_verification_units(batch: &TransactionBatch) -> u64 {
+    use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
+    use postfiat_types::{AssetTransactionOperation as Asset, FastLanePrimaryOperationV1 as Lane};
+    let role_cost = |algorithm: &str, approval: Option<&str>| {
+        if algorithm == ROOT.algorithm_id() {
+            ROOT_VERIFY_FEE + approval_work(approval)
+        } else {
+            everyday_work(algorithm)
+        }
+    };
+    let mut units: u64 = batch
+        .transactions
+        .iter()
+        .map(|t| everyday_work(&t.algorithm_id))
+        .chain(
+            batch
+                .payments_v2
+                .iter()
+                .map(|t| everyday_work(&t.algorithm_id)),
+        )
+        .sum();
+    for tx in &batch.asset_transactions {
+        if let Asset::VaultBridgeRedeemSettle(op) = &tx.unsigned.operation {
+            // The outer authorization, the business quorum and a possible fee claim recheck observers.
+            units += 2 * op.account_observer_work();
+        }
+        units += match &tx.unsigned.operation {
+            Asset::RootPayment(op) => {
+                ROOT_VERIFY_FEE + approval_work(op.everyday_approval.as_deref())
+            }
+            Asset::AppointEverydayKey(op) | Asset::ReplaceEverydayKey(op) => {
+                ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(1, everyday_work)
+            }
+            _ if tx.unsigned.uses_root_authority() => {
+                ROOT_VERIFY_FEE
+                    + approval_work(
+                        tx.unsigned
+                            .root_business
+                            .as_ref()
+                            .and_then(|a| a.everyday_approval.as_deref()),
+                    )
+            }
+            _ => everyday_work(&tx.algorithm_id),
+        };
+    }
+    for (algorithm, auth) in batch
+        .escrow_transactions
+        .iter()
+        .map(|t| (&t.algorithm_id, &t.unsigned.root_business))
+        .chain(
+            batch
+                .nft_transactions
+                .iter()
+                .map(|t| (&t.algorithm_id, &t.unsigned.root_business)),
+        )
+        .chain(
+            batch
+                .offer_transactions
+                .iter()
+                .map(|t| (&t.algorithm_id, &t.unsigned.root_business)),
+        )
+    {
+        units += role_cost(
+            algorithm,
+            auth.as_ref().and_then(|a| a.everyday_approval.as_deref()),
+        );
+    }
+    for tx in &batch.atomic_swap_transactions {
+        for auth in [&tx.authorization_0, &tx.authorization_1] {
+            units += role_cost(&auth.algorithm_id, auth.everyday_approval.as_deref());
+        }
+    }
+    let deposit_work =
+        |id: &str, witness: &[u8]| {
+            if id == ROOT.algorithm_id() {
+                ROOT_VERIFY_FEE
+                    + postfiat_types::root_accounts::deposit::DepositWitness::decode(witness)
+                        .map_or(ROOT_VERIFY_FEE, |w| {
+                            w.everyday.map_or(0, |sig| {
+                                if sig.len() == ROOT.signature_len() {
+                                    ROOT_VERIFY_FEE
+                                } else {
+                                    1
+                                }
+                            })
+                        })
+            } else {
+                everyday_work(id)
+            }
+        };
+    let owned_deposit_work = |id: &str, signature: &[u8]| {
+        if id == ROOT.algorithm_id() {
+            deposit_work(id, signature)
+        } else {
+            let base = everyday_work(id);
+            if signature.len() > postfiat_types::root_accounts::EVERYDAY.signature_len() {
+                base.saturating_add(ROOT_VERIFY_FEE)
+            } else {
+                base
+            }
+        }
+    };
+    for tx in &batch.fastlane_primary_transactions {
+        units += match &tx.operation {
+            Lane::OwnedDeposit { signed } => {
+                owned_deposit_work(&signed.algorithm_id, &signed.signature)
+            }
+            Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
+            Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
+            Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
+            Lane::Control { certificate } | Lane::IssuerControl { certificate, .. } => {
+                let checkpoint_votes = match &certificate.action {
+                    postfiat_types::FastLaneControlActionV1::ActivateCommittee {
+                        final_checkpoint,
+                        ..
+                    } => final_checkpoint.votes.len(),
+                    _ => 0,
+                };
+                let issuer_work = match &tx.operation {
+                    Lane::IssuerControl { approval, .. } => approval.verification_work(),
+                    _ => 0,
+                };
+                (certificate.votes.len() + checkpoint_votes) as u64 + issuer_work
+            }
+            Lane::FastPayRecoveryReveal { certificate } => {
+                use postfiat_types::FastPayCertificateV1::*;
+                let (owner, votes) = match certificate {
+                    Transfer(c) => (&c.owner_signature_hex, c.votes.len()),
+                    Unwrap(c) => (&c.owner_signature_hex, c.votes.len()),
+                };
+                direct_owner_work(owner.len()) + votes as u64
+            }
+            Lane::FastPayRecoveryDecision { request } => {
+                use postfiat_types::FastPaySignedOrderV1::*;
+                let owner = match &request.signed_order {
+                    Transfer(s) => &s.owner_signature_hex,
+                    Unwrap(s) => &s.owner_signature_hex,
+                };
+                // A previous reveal can settle here. Its owner and quorum are
+                // rechecked from ledger state, absent from the submitted frame.
+                let settlement =
+                    2 * ROOT_VERIFY_FEE + postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS as u64;
+                direct_owner_work(owner.len())
+                    + settlement.max(request.cancel_attestations.len() as u64)
+            }
+        };
+    }
+    units.saturating_mul(2)
+}
+
+// A selected profile reserves a paid edit and a ticket redemption in different
+// parts of the existing payload. Both still pay the full verification work.
+fn check_account_budget(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+) -> Result<(), AvailabilityError> {
+    check_account_budget_with_edits(domain, batch, |_| true)
+}
+
+pub fn check_account_budget_with_edits(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+    eligible: impl Fn(usize) -> bool,
+) -> Result<(), AvailabilityError> {
+    check_account_budget_with_external_work(domain, batch, eligible, 0)
+}
+
+pub fn check_account_budget_with_external_work(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+    eligible: impl Fn(usize) -> bool,
+    external_units: u64,
+) -> Result<(), AvailabilityError> {
+    if !domain.root_accounts {
+        return Ok(());
+    }
+    use postfiat_types::{
+        root_accounts::{MAX_ROOT_RPC_BYTES, ROOT_VERIFY_FEE},
+        AssetTransactionOperation as Asset,
+    };
+    let limit = u64::from(domain.account_verification_units.map_or(
+        postfiat_types::root_accounts::DEFAULT_VERIFICATION_UNITS,
+        |value| value.get(),
+    ));
+    let edit_units = 4 * ROOT_VERIFY_FEE;
+    let total = account_verification_units(batch).saturating_add(external_units);
+    if total > limit {
+        return Err(AvailabilityError::new(
+            "batch exceeds account signature verification budget",
+        ));
+    }
+    let mut tickets = 0;
+    let mut paid = false;
+    let mut ticket_size = 0;
+    let mut paid_size = 0;
+    for (index, tx) in batch.asset_transactions.iter().enumerate() {
+        let edit = match &tx.unsigned.operation {
+            Asset::ReplaceEverydayKey(_) => true,
+            Asset::SetFastPayGuard(edit) => edit.enabled,
+            _ => false,
+        };
+        if !edit {
+            continue;
+        }
+        if !eligible(index) {
+            if tx.unsigned.fee == 0 {
+                return Err(AvailabilityError::new(
+                    "ticket-funded edit must succeed and qualify for protection",
+                ));
+            }
+            continue;
+        }
+        let size = serde_json::to_vec(tx)
+            .map_err(|e| AvailabilityError::new(e.to_string()))?
+            .len();
+        if size > MAX_ROOT_RPC_BYTES {
+            return Err(AvailabilityError::new(
+                "account edit exceeds reserved byte capacity",
+            ));
+        }
+        if tx.unsigned.fee == 0 {
+            tickets += 1;
+            ticket_size = size;
+        } else if !paid {
+            paid = true;
+            paid_size = size;
+        }
+    }
+    if tickets > 1 {
+        return Err(AvailabilityError::new(
+            "batch exceeds ticket-funded edit capacity",
+        ));
+    }
+    let unoccupied = u64::from(tickets == 0) + u64::from(!paid);
+    if total.saturating_add(unoccupied * edit_units) > limit {
+        return Err(AvailabilityError::new(
+            "batch exceeds regular account verification budget",
+        ));
+    }
+    let bytes = serde_json::to_vec(batch)
+        .map_err(|e| AvailabilityError::new(e.to_string()))?
+        .len();
+    let other = bytes.saturating_sub(ticket_size + paid_size);
+    if other > MAX_BATCH_PAYLOAD_BYTES - 2 * MAX_ROOT_RPC_BYTES {
+        return Err(AvailabilityError::new(
+            "batch exceeds regular account byte budget",
+        ));
+    }
+    Ok(())
 }
 
 pub fn reference_for_batch(
     domain: &MempoolBatchDomain,
     batch: &TransactionBatch,
 ) -> Result<BatchReference, AvailabilityError> {
+    check_account_budget(domain, batch)?;
+    if let Some(height) = batch.heartbeat_height {
+        if !batch.is_empty() {
+            return Err(AvailabilityError::new(
+                "a heartbeat batch must carry no transactions",
+            ));
+        }
+        let reference = reference_for_heartbeat(domain, height)?;
+        if reference.batch_id != batch.batch_id {
+            return Err(AvailabilityError::new(format!(
+                "batch id mismatch expected {} got {}",
+                reference.batch_id, batch.batch_id
+            )));
+        }
+        return Ok(reference);
+    }
     let reference = if !batch.fastlane_primary_transactions.is_empty() {
         reference_for_batch_with_fastlane_primary(domain, batch)?
     } else if !batch.atomic_swap_transactions.is_empty() {
@@ -331,6 +696,7 @@ pub fn attach_fastlane_primary_transactions(
     batch.fastlane_primary_transactions = transactions;
     let reference = reference_for_batch_with_fastlane_primary(domain, &batch)?;
     batch.batch_id = reference.batch_id.clone();
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -352,6 +718,7 @@ fn reference_for_batch_with_fastlane_primary(
     for (index, payment) in batch.payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(&batch.asset_transactions)?;
     for (index, transaction) in batch.asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -391,7 +758,8 @@ fn reference_for_batch_with_fastlane_primary(
                     .chain;
                 fastlane_chain_domain_matches(domain, chain)
             }
-            FastLanePrimaryOperationV1::Control { certificate } => {
+            FastLanePrimaryOperationV1::Control { certificate }
+            | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
                 let chain = &certificate
                     .votes
                     .first()
@@ -501,6 +869,7 @@ fn reference_for_mixed_transactions_with_atomic_swaps(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -601,6 +970,7 @@ fn reference_for_mixed_transactions_with_assets_and_escrows(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -673,6 +1043,7 @@ fn reference_for_mixed_transactions_with_assets_escrows_and_nfts(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -752,6 +1123,7 @@ fn reference_for_mixed_transactions_with_assets_escrows_nfts_and_offers(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -830,6 +1202,7 @@ fn reference_for_mixed_transactions_with_assets(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -998,7 +1371,7 @@ fn validate_payment_v2_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     payment
-        .validate()
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
         .map_err(|error| AvailabilityError::new(format!("batch payment_v2 {index}: {error}")))?;
     if payment.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
@@ -1021,14 +1394,36 @@ fn validate_payment_v2_domain(
     Ok(())
 }
 
+fn validate_control_budget(assets: &[SignedAssetTransaction]) -> Result<(), AvailabilityError> {
+    if assets
+        .iter()
+        .filter(|tx| tx.unsigned.uses_root_authority())
+        .count()
+        > postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH
+    {
+        return Err(AvailabilityError::new(
+            "protective control verification budget exceeded",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_asset_transaction_domain(
     domain: &MempoolBatchDomain,
     transaction: &SignedAssetTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch asset transaction {index}: {error}"))
-    })?;
+    if !domain.root_accounts && transaction.unsigned.operation.requires_root_profile() {
+        return Err(AvailabilityError::new("operation requires root genesis"));
+    }
+    transaction
+        .validate_for_account_schemes(
+            false,
+            &domain.account_schemes(transaction.unsigned.uses_root_authority())?,
+        )
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch asset transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch asset transaction {index} chain_id mismatch expected {} got {}",
@@ -1055,9 +1450,11 @@ fn validate_atomic_swap_transaction_domain(
     transaction: &SignedAtomicSwapTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch atomic swap transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch atomic swap transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch atomic swap transaction {index} chain_id mismatch expected {} got {}",
@@ -1084,9 +1481,13 @@ fn validate_escrow_transaction_domain(
     transaction: &SignedEscrowTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch escrow transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch escrow transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch escrow transaction {index} chain_id mismatch expected {} got {}",
@@ -1113,9 +1514,13 @@ fn validate_nft_transaction_domain(
     transaction: &SignedNftTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch nft transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch nft transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch nft transaction {index} chain_id mismatch expected {} got {}",
@@ -1142,9 +1547,13 @@ fn validate_offer_transaction_domain(
     transaction: &SignedOfferTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch offer transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch offer transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch offer transaction {index} chain_id mismatch expected {} got {}",
@@ -1172,7 +1581,7 @@ fn validate_transaction_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     transaction
-        .validate()
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
         .map_err(|error| AvailabilityError::new(format!("batch transaction {index}: {error}")))?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
@@ -1225,12 +1634,15 @@ mod tests {
             chain_id: chain_id.to_string(),
             genesis_hash: TEST_GENESIS_HASH.to_string(),
             protocol_version: 1,
+            root_accounts: false,
+            account_verification_units: None,
         }
     }
 
     fn signed(sequence: u64) -> SignedTransfer {
         SignedTransfer {
             unsigned: UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1242,11 +1654,87 @@ mod tests {
                 amount: 10,
                 fee: 1,
                 sequence,
+                orchard_deposit_binding: None,
             },
             algorithm_id: "test".to_string(),
             public_key_hex: "00".to_string(),
             signature_hex: "11".to_string(),
         }
+    }
+
+    #[test]
+    fn direct_owner_budget_accounts_for_both_devices_and_the_successor() {
+        use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+        for (bytes, work) in [
+            (EVERYDAY.signature_len(), 1),
+            (ROOT.signature_len(), ROOT_VERIFY_FEE),
+            (
+                ROOT.signature_len() + EVERYDAY.signature_len(),
+                ROOT_VERIFY_FEE + 1,
+            ),
+            (2 * ROOT.signature_len(), 2 * ROOT_VERIFY_FEE),
+        ] {
+            assert_eq!(direct_owner_work(2 * bytes), work);
+        }
+    }
+
+    #[test]
+    fn account_work_budget_counts_fee_rechecks_and_both_business_signers() {
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+        let mut asset = signed_asset(1);
+        asset.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+            epoch: 1,
+            everyday_approval: Some(String::new()),
+        });
+        let batch = TransactionBatch::new_with_asset_transactions(
+            "fixture",
+            vec![signed(1)],
+            vec![],
+            vec![asset],
+        );
+        let cost = 2 * (postfiat_types::root_accounts::ROOT_VERIFY_FEE + 2);
+        assert_eq!(account_verification_units(&batch), cost);
+        domain.account_verification_units = std::num::NonZeroU32::new(cost as u32 - 1);
+        assert!(reference_for_batch(&domain, &batch)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
+        domain.account_verification_units = std::num::NonZeroU32::new(
+            (cost + 8 * postfiat_types::root_accounts::ROOT_VERIFY_FEE) as u32,
+        );
+        assert!(!reference_for_batch(&domain, &batch)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
+    }
+
+    #[test]
+    fn paid_and_ticket_edits_have_separate_capacity() {
+        use postfiat_types::{AssetTransactionOperation, FastPayGuardEdit};
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+        let mut edit = signed_asset(1);
+        edit.unsigned.operation = AssetTransactionOperation::SetFastPayGuard(FastPayGuardEdit {
+            limit: Some(5),
+            epoch: 1,
+            enabled: true,
+            account: edit.unsigned.source.clone(),
+        });
+        edit.unsigned.fee = 0;
+        let mut paid = edit.clone();
+        paid.unsigned.fee = 1000;
+        let mut batch = TransactionBatch::new_with_asset_transactions(
+            "fixture",
+            vec![],
+            vec![],
+            vec![edit.clone(), paid],
+        );
+        domain.account_verification_units = std::num::NonZeroU32::new(516);
+        assert!(check_account_budget_with_edits(&domain, &batch, |_| true).is_ok());
+        assert!(check_account_budget_with_edits(&domain, &batch, |i| i != 0).is_err());
+        batch.asset_transactions.push(edit);
+        assert!(check_account_budget(&domain, &batch).is_err());
     }
 
     fn heavy_signed(sequence: u64) -> SignedTransfer {
@@ -1259,6 +1747,8 @@ mod tests {
     fn signed_asset(sequence: u64) -> SignedAssetTransaction {
         SignedAssetTransaction {
             unsigned: UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1302,6 +1792,8 @@ mod tests {
                 expires_at_height: 25,
                 swap_nonce: "04".repeat(48),
                 leg_0: AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
                     issuer: format!("pf{}", "05".repeat(20)),
@@ -1311,6 +1803,8 @@ mod tests {
                     fee: 1,
                 },
                 leg_1: AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
                     issuer: format!("pf{}", "07".repeat(20)),
@@ -1321,12 +1815,14 @@ mod tests {
                 },
             },
             authorization_0: AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_0,
                 algorithm_id: "test".to_string(),
                 public_key_hex: "09".to_string(),
                 signature_hex: "0a".to_string(),
             },
             authorization_1: AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_1,
                 algorithm_id: "test".to_string(),
                 public_key_hex: "0b".to_string(),
@@ -1338,6 +1834,8 @@ mod tests {
     fn signed_escrow(sequence: u64) -> SignedEscrowTransaction {
         SignedEscrowTransaction {
             unsigned: UnsignedEscrowTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1366,6 +1864,8 @@ mod tests {
     fn signed_nft(sequence: u64) -> SignedNftTransaction {
         SignedNftTransaction {
             unsigned: UnsignedNftTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1396,6 +1896,8 @@ mod tests {
     fn signed_offer(sequence: u64) -> SignedOfferTransaction {
         SignedOfferTransaction {
             unsigned: UnsignedOfferTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1689,5 +2191,98 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(build_transaction_batch(&domain, transactions).is_err());
+    }
+
+    #[test]
+    fn heartbeat_batches_have_one_id_per_height_and_carry_nothing() {
+        let domain = batch_domain("postfiat-heartbeat-test");
+        let first = build_heartbeat_batch(&domain, 7).expect("heartbeat 7");
+        let second = build_heartbeat_batch(&domain, 8).expect("heartbeat 8");
+        assert_ne!(first.batch.batch_id, second.batch.batch_id);
+        assert_eq!(first.reference.transaction_count, 0);
+        assert_eq!(
+            reference_for_batch(&domain, &first.batch).expect("verifies"),
+            first.reference
+        );
+        // A plain empty batch keeps its old id, and that id differs from any
+        // heartbeat id.
+        let plain = build_transaction_batch(&domain, Vec::new()).expect("plain empty");
+        assert!(plain.batch.heartbeat_height.is_none());
+        assert!(!serde_json::to_string(&plain.batch)
+            .expect("json")
+            .contains("heartbeat_height"));
+        assert_ne!(plain.batch.batch_id, first.batch.batch_id);
+        // The height is bound into the id and the batch must stay empty.
+        let mut moved = first.batch.clone();
+        moved.heartbeat_height = Some(9);
+        assert!(reference_for_batch(&domain, &moved).is_err());
+        let mut loaded = first.batch.clone();
+        loaded.transactions.push(signed(1));
+        assert!(reference_for_batch(&domain, &loaded).is_err());
+        assert!(build_heartbeat_batch(&domain, 0).is_err());
+    }
+
+    #[test]
+    fn guarded_owned_deposit_charges_root_verification_work_budget() {
+        use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+        use postfiat_types::{
+            FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1, FastSwapChainDomainV1,
+            FastSwapOpaqueHashV1, OwnedDepositV1, SignedOwnedDepositV1,
+        };
+        use std::num::NonZeroU32;
+
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+
+        let make_batch = |sig_len: usize| {
+            let deposit = OwnedDepositV1 {
+                everyday_intent: None,
+                domain: FastSwapChainDomainV1 {
+                    chain_id: domain.chain_id.clone(),
+                    genesis_hash: FastSwapOpaqueHashV1([0x11; 48]),
+                    protocol_version: domain.protocol_version,
+                },
+                source_address: "pft_source".to_string(),
+                source_pubkey: vec![0x11; EVERYDAY.public_key_len()],
+                sequence: 1,
+                asset: "PFT".to_string(),
+                amount_atoms: 1_000,
+                fee_pft: 10,
+                destination_owner_pubkey: vec![0x22; EVERYDAY.public_key_len()],
+                valid_through_height: 50,
+                nonce: [0x44; 32],
+            };
+            let tx = FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::OwnedDeposit {
+                    signed: SignedOwnedDepositV1 {
+                        deposit,
+                        algorithm_id: EVERYDAY.algorithm_id().to_string(),
+                        signature: vec![0x33; sig_len],
+                    },
+                },
+            };
+            let mut batch = TransactionBatch::new("fixture", Vec::new());
+            batch.fastlane_primary_transactions.push(tx);
+            batch
+        };
+
+        let unguarded = make_batch(EVERYDAY.signature_len());
+        let guarded = make_batch(EVERYDAY.signature_len() + ROOT.signature_len());
+
+        // Unguarded: 1 everyday verify * 2 = 2 units.
+        // Guarded: (1 everyday verify + 128 ROOT verify) * 2 = 258 units.
+        assert_eq!(account_verification_units(&unguarded), 2);
+        assert_eq!(account_verification_units(&guarded), 258);
+
+        // Two unoccupied protective edit slots reserve 2 * (4 * ROOT_VERIFY_FEE) = 1024 units.
+        let reserved_edit_units = (2 * 4 * ROOT_VERIFY_FEE) as u32;
+        domain.account_verification_units = NonZeroU32::new(258 + reserved_edit_units);
+        assert!(check_account_budget_with_edits(&domain, &guarded, |_| true).is_ok());
+
+        domain.account_verification_units = NonZeroU32::new(257 + reserved_edit_units);
+        assert!(check_account_budget_with_edits(&domain, &guarded, |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
     }
 }

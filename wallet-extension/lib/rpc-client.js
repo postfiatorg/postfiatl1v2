@@ -1,5 +1,7 @@
 // RPC client for PostFiat L1 — WebSocket transport to the proxy.
 
+import { parseRpcJson, stringifyRpcJson } from './units.js';
+
 export class RpcClient {
   constructor(url) {
     // Validate URL scheme — only ws:// and wss:// allowed
@@ -22,7 +24,7 @@ export class RpcClient {
       this.ws.onopen = () => { this.connectPromise = null; resolve(); };
       this.ws.onmessage = (event) => {
         try {
-          const resp = JSON.parse(event.data);
+          const resp = parseRpcJson(event.data);
           if (this.pending.has(resp.id)) {
             const { resolve: res, timeout } = this.pending.get(resp.id);
             clearTimeout(timeout);
@@ -53,7 +55,7 @@ export class RpcClient {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timeout });
       try {
-        this.ws.send(JSON.stringify(request));
+        this.ws.send(stringifyRpcJson(request));
       } catch (e) {
         clearTimeout(timeout);
         this.pending.delete(id);

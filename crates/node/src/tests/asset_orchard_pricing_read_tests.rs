@@ -27,19 +27,28 @@
         tip_height: u64,
         mutate: impl FnOnce(&mut LedgerState, &mut GovernanceState),
     ) -> PricingReadFixture {
-        let data_dir = unique_read_fixture_dir("postfiat-asset-orchard-pricing-read");
+        pricing_read_fixture_with(tip_height, init_pricing_read_fixture, mutate)
+    }
+
+    fn init_pricing_read_fixture(data_dir: &Path) -> String {
         init(InitOptions {
-            data_dir: data_dir.clone(),
+            data_dir: data_dir.to_owned(),
             chain_id: "postfiat-asset-orchard-pricing-read".to_string(),
             node_id: "validator-0".to_string(),
             validator_count: 1,
-        })
-        .expect("init pricing read fixture");
+        }).expect("init pricing read fixture");
+        read_transfer_key_file(data_dir, None).expect("issuer key").address
+    }
+
+    fn pricing_read_fixture_with(
+        tip_height: u64,
+        initialize: impl FnOnce(&Path) -> String,
+        mutate: impl FnOnce(&mut LedgerState, &mut GovernanceState),
+    ) -> PricingReadFixture {
+        let data_dir = unique_read_fixture_dir("postfiat-asset-orchard-pricing-read");
+        let issuer = initialize(&data_dir);
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
-        let issuer = read_transfer_key_file(&data_dir, None)
-            .expect("issuer key")
-            .address;
         let base = AssetDefinition::new(&genesis.chain_id, issuer.clone(), "A666".to_string(), 1, 6)
             .expect("A666 definition");
         let quote =

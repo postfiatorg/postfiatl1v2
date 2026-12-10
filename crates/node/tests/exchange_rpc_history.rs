@@ -106,6 +106,7 @@ fn finalize_memo_payment(data_dir: &Path) -> String {
     let mut fee = 1;
     let signed = loop {
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

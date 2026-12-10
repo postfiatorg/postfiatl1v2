@@ -2,6 +2,10 @@ export const SHIELDED_NAVSWAP_ROUTE = 'shielded_navswap';
 export const ASSET_ORCHARD_SWAP_ACTION_SCHEMA = 'postfiat-asset-orchard-swap-action-v1';
 export const ASSET_ORCHARD_POOL_ID = 'asset-orchard-v1';
 export const ASSET_ORCHARD_SWAP_CIRCUIT_K = 15;
+export const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.swap.pricing_bound.v4';
+export const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.swap.pricing_bound.v5';
+export const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.private_egress.v2';
+export const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.private_egress.v3';
 export const ASSET_ORCHARD_INGRESS_FILE_SCHEMA = 'postfiat-asset-orchard-ingress-file-v2';
 export const ASSET_ORCHARD_PRIVATE_EGRESS_FILE_SCHEMA = 'postfiat-asset-orchard-private-egress-file-v1';
 export const ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA = 'postfiat-asset-orchard-private-egress-action-v1';
@@ -157,7 +161,38 @@ function forbiddenPrivateKey(key) {
   return PRIVATE_KEY_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
-export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSet(), depth = 0) {
+const INGRESS_COMMITMENT_OPENING_KEYS = new Set(['g_d', 'pk_d', 'rho', 'psi', 'rcm']);
+const HEX_64_LOWER_RE = /^[0-9a-f]{64}$/;
+
+function isValidIngressCommitmentOpeningObject(value) {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== INGRESS_COMMITMENT_OPENING_KEYS.size) return false;
+  for (const field of INGRESS_COMMITMENT_OPENING_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(value, field)) return false;
+    const fieldValue = value[field];
+    if (typeof fieldValue !== 'string' || !HEX_64_LOWER_RE.test(fieldValue)) return false;
+  }
+  return true;
+}
+
+function isAssetOrchardIngressPayloadObject(value) {
+  if (!isPlainObject(value)) return false;
+  return value.pool_id === ASSET_ORCHARD_POOL_ID
+    && isPlainObject(value.burn_transaction)
+    && typeof value.output_commitment === 'string'
+    && typeof value.encrypted_output === 'string';
+}
+
+export function findShieldedPrivateMaterial(
+  value,
+  path = '$',
+  seen = new WeakSet(),
+  depth = 0,
+  options = {},
+) {
+  const allowIngressCommitmentOpening = options?.allowIngressCommitmentOpening === true;
+  const inValidatedIngressOpening = options?.inValidatedIngressOpening === true;
   const hits = [];
   if (depth > 32) return [{ path, key: 'inspection_depth_exceeded' }];
   if (typeof value === 'string') {
@@ -167,7 +202,9 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
         return [{ path, key: 'serialized_json_inspection_limit_exceeded' }];
       }
       try {
-        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1);
+        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1, {
+          allowIngressCommitmentOpening: false,
+        });
       } catch (_) {
         return hits;
       }
@@ -180,10 +217,17 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
 
   if (Array.isArray(value)) {
     value.forEach((item, index) => {
-      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1));
+      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1, {
+        allowIngressCommitmentOpening: false,
+      }));
     });
     return hits;
   }
+
+  const isIngressContainerPath = path === '$.ingress_payload' || path === '$.payload' || path === '$';
+  const canExemptCommitmentOpening = allowIngressCommitmentOpening
+    && isIngressContainerPath
+    && isAssetOrchardIngressPayloadObject(value);
 
   for (const [key, child] of Object.entries(value)) {
     const childPath = `${path}.${key}`;
@@ -192,16 +236,32 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
       'spend_authorization_signature',
       'spend_authorization_signatures',
     ].includes(normalized);
-    if (!publicSpendAuthorization && forbiddenPrivateKey(key)) {
+    const publicIngressCommitmentBinding = inValidatedIngressOpening
+      && INGRESS_COMMITMENT_OPENING_KEYS.has(normalized)
+      && typeof child === 'string'
+      && HEX_64_LOWER_RE.test(child);
+    if (!publicSpendAuthorization && !publicIngressCommitmentBinding && forbiddenPrivateKey(key)) {
       hits.push({ path: childPath, key });
     }
-    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1));
+    const enterValidatedOpening = canExemptCommitmentOpening
+      && key === 'commitment_opening'
+      && isValidIngressCommitmentOpeningObject(child);
+    const childOptions = enterValidatedOpening
+      ? { allowIngressCommitmentOpening: false, inValidatedIngressOpening: true }
+      : allowIngressCommitmentOpening && path === '$' && (key === 'ingress_payload' || key === 'payload')
+        ? { allowIngressCommitmentOpening: true, inValidatedIngressOpening: false }
+        : { allowIngressCommitmentOpening: false, inValidatedIngressOpening: false };
+    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1, childOptions));
   }
   return hits;
 }
 
-export function assertNoShieldedPrivateMaterial(value, label = 'shielded NAVSwap request') {
-  const hits = findShieldedPrivateMaterial(value);
+export function assertNoShieldedPrivateMaterial(
+  value,
+  label = 'shielded NAVSwap request',
+  options = {},
+) {
+  const hits = findShieldedPrivateMaterial(value, '$', new WeakSet(), 0, options);
   if (hits.length) {
     const first = hits[0];
     throw new Error(`${label} contains forbidden private wallet material at ${first.path}`);
@@ -357,14 +417,324 @@ export function normalizeShieldedNavswapQuote(rawQuote = {}, nowMs = Date.now())
   };
 }
 
-export function normalizeLocalProverReadiness(payload = {}) {
+function optionalSafeHeight(value, label, { allowZero = false } = {}) {
+  if (value === undefined || value === null) return null;
+  let parsed;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+    }
+    parsed = Number(trimmed);
+    const canonical = trimmed.replace(/^0+(?=\d)/, '');
+    if (!Number.isSafeInteger(parsed) || String(parsed) !== canonical) {
+      throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+    }
+  } else {
+    throw new Error(`${label} must be an integer height`);
+  }
+  if (!Number.isSafeInteger(parsed) || (allowZero ? parsed < 0 : parsed < 1)) {
+    throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+  }
+  return parsed;
+}
+
+function optionalBool(value, label) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'boolean') throw new Error(`${label} must be a boolean`);
+  return value;
+}
+
+export function resolveAssetOrchardSoundCircuitsState(options) {
+  if (!isPlainObject(options)) {
+    throw new Error('Asset-Orchard sound circuits cutover requires a status or readiness object');
+  }
+  const {
+    chainStatus = null,
+    privateReadiness = null,
+    soundCircuits = null,
+    blockHeight = undefined,
+    nextHeight = undefined,
+    activationHeight = undefined,
+  } = options;
+
+  if (chainStatus !== null && chainStatus !== undefined && !isPlainObject(chainStatus)) {
+    throw new Error('Asset-Orchard sound circuits chainStatus must be a plain object');
+  }
+  if (privateReadiness !== null && privateReadiness !== undefined && !isPlainObject(privateReadiness)) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness must be a plain object');
+  }
+  if (soundCircuits !== null && soundCircuits !== undefined && !isPlainObject(soundCircuits)) {
+    throw new Error('Asset-Orchard sound circuits soundCircuits must be a plain object');
+  }
+
+  const statusObj = chainStatus || null;
+  const readinessObj = privateReadiness || null;
+  if (statusObj?.ok === false) {
+    throw new Error('Asset-Orchard sound circuits chainStatus reported ok=false');
+  }
+  if (readinessObj?.ok === false) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness reported ok=false');
+  }
+  if (
+    readinessObj
+    && readinessObj.sound_circuits !== undefined
+    && readinessObj.sound_circuits !== null
+    && !isPlainObject(readinessObj.sound_circuits)
+  ) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness.sound_circuits must be a plain object');
+  }
+  const readinessSoundObj = readinessObj?.sound_circuits || null;
+  if (soundCircuits && readinessSoundObj) {
+    const directEff = optionalSafeHeight(
+      soundCircuits.effective_height ?? soundCircuits.activation_height,
+      'soundCircuits.effective_height',
+    );
+    const nestedEff = optionalSafeHeight(
+      readinessSoundObj.effective_height ?? readinessSoundObj.activation_height,
+      'privateReadiness.sound_circuits.effective_height',
+    );
+    if (directEff !== nestedEff) {
+      throw new Error('Asset-Orchard sound circuits effective_height disagrees between soundCircuits and privateReadiness');
+    }
+    const directAct = optionalBool(
+      soundCircuits.active_at_next_height ?? soundCircuits.active,
+      'soundCircuits.active_at_next_height',
+    );
+    const nestedAct = optionalBool(
+      readinessSoundObj.active_at_next_height ?? readinessSoundObj.active,
+      'privateReadiness.sound_circuits.active_at_next_height',
+    );
+    if (directAct !== null && nestedAct !== null && directAct !== nestedAct) {
+      throw new Error('Asset-Orchard sound circuits active flag disagrees between soundCircuits and privateReadiness');
+    }
+  }
+  if (soundCircuits?.error !== undefined && soundCircuits?.error !== null && soundCircuits?.error !== '') {
+    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${soundCircuits.error}`);
+  }
+  if (
+    readinessSoundObj?.error !== undefined
+    && readinessSoundObj?.error !== null
+    && readinessSoundObj?.error !== ''
+  ) {
+    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${readinessSoundObj.error}`);
+  }
+  const soundObj = soundCircuits || readinessSoundObj || null;
+
+  const statusBlockHeight = optionalSafeHeight(
+    statusObj?.block_height ?? statusObj?.height,
+    'chainStatus.block_height',
+    { allowZero: true },
+  );
+  const readinessBlockHeight = optionalSafeHeight(
+    readinessObj?.finalized_height,
+    'privateReadiness.finalized_height',
+    { allowZero: true },
+  );
+  if (
+    statusBlockHeight !== null
+    && readinessBlockHeight !== null
+    && statusBlockHeight !== readinessBlockHeight
+  ) {
+    throw new Error('Asset-Orchard sound circuits block height disagrees between chainStatus and privateReadiness');
+  }
+  const explicitBlockHeight = optionalSafeHeight(blockHeight, 'blockHeight', { allowZero: true });
+  if (explicitBlockHeight !== null && statusBlockHeight !== null && explicitBlockHeight !== statusBlockHeight) {
+    throw new Error('Asset-Orchard sound circuits blockHeight disagrees with chainStatus.block_height');
+  }
+  if (explicitBlockHeight !== null && readinessBlockHeight !== null && explicitBlockHeight !== readinessBlockHeight) {
+    throw new Error('Asset-Orchard sound circuits blockHeight disagrees with privateReadiness.finalized_height');
+  }
+  const resolvedBlockHeight = explicitBlockHeight !== null
+    ? explicitBlockHeight
+    : statusBlockHeight !== null
+      ? statusBlockHeight
+      : readinessBlockHeight;
+
+  const readinessNextHeight = optionalSafeHeight(readinessObj?.next_height, 'privateReadiness.next_height');
+  const directSoundNextHeight = optionalSafeHeight(soundCircuits?.next_height, 'soundCircuits.next_height');
+  const nestedSoundNextHeight = optionalSafeHeight(
+    readinessSoundObj?.next_height,
+    'privateReadiness.sound_circuits.next_height',
+  );
+  if (
+    directSoundNextHeight !== null
+    && nestedSoundNextHeight !== null
+    && directSoundNextHeight !== nestedSoundNextHeight
+  ) {
+    throw new Error('Asset-Orchard sound circuits next_height disagrees between soundCircuits and privateReadiness.sound_circuits');
+  }
+  const soundNextHeight = directSoundNextHeight ?? nestedSoundNextHeight;
+  if (readinessNextHeight !== null && soundNextHeight !== null && readinessNextHeight !== soundNextHeight) {
+    throw new Error('Asset-Orchard sound circuits next_height disagrees between privateReadiness and soundCircuits');
+  }
+  const argNextHeight = optionalSafeHeight(nextHeight, 'nextHeight');
+  if (argNextHeight !== null && readinessNextHeight !== null && argNextHeight !== readinessNextHeight) {
+    throw new Error('Asset-Orchard sound circuits nextHeight disagrees with privateReadiness.next_height');
+  }
+  if (argNextHeight !== null && soundNextHeight !== null && argNextHeight !== soundNextHeight) {
+    throw new Error('Asset-Orchard sound circuits nextHeight disagrees with soundCircuits.next_height');
+  }
+  const explicitNextHeight = argNextHeight ?? readinessNextHeight ?? soundNextHeight;
+  if (
+    resolvedBlockHeight !== null
+    && explicitNextHeight !== null
+    && explicitNextHeight !== resolvedBlockHeight + 1
+  ) {
+    throw new Error('Asset-Orchard sound circuits nextHeight disagrees with blockHeight + 1');
+  }
+  const resolvedNextHeight = explicitNextHeight !== null
+    ? explicitNextHeight
+    : resolvedBlockHeight !== null
+      ? resolvedBlockHeight + 1
+      : null;
+  if (resolvedNextHeight === null) {
+    throw new Error('Asset-Orchard sound circuits cutover requires a valid blockHeight or nextHeight from chainStatus or privateReadiness');
+  }
+  const derivedBlockHeight = resolvedBlockHeight !== null
+    ? resolvedBlockHeight
+    : resolvedNextHeight > 0
+      ? resolvedNextHeight - 1
+      : null;
+
+  const statusActivation = optionalSafeHeight(
+    statusObj?.asset_orchard_sound_circuits_v1_activation_height,
+    'chainStatus.asset_orchard_sound_circuits_v1_activation_height',
+  );
+  const soundActivation = optionalSafeHeight(
+    soundObj?.effective_height ?? soundObj?.activation_height,
+    'soundCircuits.effective_height',
+  );
+  const explicitActivation = optionalSafeHeight(activationHeight, 'activationHeight');
+  if (statusObj && soundObj && statusActivation !== soundActivation) {
+    throw new Error('Asset-Orchard sound circuits activation height disagrees between chainStatus and readiness');
+  }
+  if (activationHeight !== undefined) {
+    if (statusObj && explicitActivation !== statusActivation) {
+      throw new Error('Asset-Orchard sound circuits activationHeight disagrees with chainStatus');
+    }
+    if (soundObj && explicitActivation !== soundActivation) {
+      throw new Error('Asset-Orchard sound circuits activationHeight disagrees with readiness');
+    }
+  }
+  const resolvedActivationHeight = activationHeight !== undefined
+    ? explicitActivation
+    : statusObj
+      ? statusActivation
+      : soundActivation;
+
+  const statusActive = optionalBool(
+    statusObj?.asset_orchard_sound_circuits_v1_active,
+    'chainStatus.asset_orchard_sound_circuits_v1_active',
+  );
+  const soundActiveAtNext = optionalBool(
+    soundObj?.active_at_next_height,
+    'soundCircuits.active_at_next_height',
+  );
+  const soundActiveAlias = optionalBool(soundObj?.active, 'soundCircuits.active');
+  if (soundActiveAtNext !== null && soundActiveAlias !== null && soundActiveAtNext !== soundActiveAlias) {
+    throw new Error('Asset-Orchard sound circuits active_at_next_height disagrees with active');
+  }
+  const resolvedSoundActive = soundActiveAtNext !== null ? soundActiveAtNext : soundActiveAlias;
+
+  let active;
+  if (resolvedActivationHeight === null) {
+    if (statusActive === true || resolvedSoundActive === true) {
+      throw new Error('Asset-Orchard sound circuits cannot be active while activation height is unset');
+    }
+    active = false;
+  } else {
+    active = resolvedNextHeight >= resolvedActivationHeight;
+    if (
+      statusActive !== null
+      && derivedBlockHeight !== null
+      && statusActive !== (derivedBlockHeight >= resolvedActivationHeight)
+    ) {
+      throw new Error('Asset-Orchard sound circuits chainStatus active flag disagrees with finalized block height and activation height');
+    }
+    if (resolvedSoundActive !== null && resolvedSoundActive !== active) {
+      throw new Error('Asset-Orchard sound circuits readiness active_at_next_height disagrees with next height and activation height');
+    }
+  }
+
+  return {
+    activation_height: resolvedActivationHeight,
+    block_height: resolvedBlockHeight,
+    next_height: resolvedNextHeight,
+    active,
+    swap_circuit_id: active
+      ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+      : ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+    private_egress_circuit_id: active
+      ? ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+      : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    private_primary_circuit_id: active
+      ? ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+      : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+  };
+}
+
+function hasSoundCircuitsCutoverContext(expected = {}) {
+  if (!isPlainObject(expected)) return false;
+  for (const key of [
+    'chainStatus',
+    'privateReadiness',
+    'soundCircuits',
+    'blockHeight',
+    'nextHeight',
+    'activationHeight',
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(expected, key) && expected[key] !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveProverGeneration(soundCircuits, chainState) {
+  if (soundCircuits?.error != null) {
+    throw new Error(`Local prover reported a sound_circuits error: ${soundCircuits.error}`);
+  }
+  const mirror = resolveAssetOrchardSoundCircuitsState({soundCircuits});
+  if (!Object.hasOwn(soundCircuits, 'effective_height') || typeof soundCircuits.active_at_next_height !== 'boolean') {
+    throw new Error('Incomplete local prover sound_circuits state');
+  }
+  if (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active) {
+    throw new Error('Local prover generation disagrees with chain status');
+  }
+  for (const key of ['swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+    if (soundCircuits[key] !== mirror[key]) {
+      throw new Error(`Local prover ${key} disagrees with its generation`);
+    }
+  }
+  return mirror;
+}
+
+export function normalizeLocalProverReadiness(payload = {}, chainStatus = payload?.chain_status) {
   const readiness = isPlainObject(payload) ? payload : {};
   const circuitId = stringField(readiness, ['circuit_id', 'circuitId']);
   const poolId = stringField(readiness, ['pool_id', 'poolId'], ASSET_ORCHARD_POOL_ID);
   const k = integerField(readiness, ['k', 'circuit_k']);
-  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']);
-  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']);
+  const warmSwap = readiness.prover_warm?.circuits?.swap;
+  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']) || stringField(warmSwap || {}, ['params_hash']);
+  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']) || stringField(warmSwap || {}, ['vk_hash']);
   const provingKeyHash = stringField(readiness, ['proving_key_hash', 'provingKeyHash', 'pk_hash']);
+  const rawSoundCircuits = readiness.sound_circuits ?? readiness.service_readiness?.sound_circuits;
+  let soundCircuits = null;
+  let soundCircuitsError = null;
+  let chainState;
+  try {
+    chainState = resolveAssetOrchardSoundCircuitsState({chainStatus});
+    if (rawSoundCircuits != null) {
+      soundCircuits = resolveProverGeneration(rawSoundCircuits, chainState);
+    } else if (chainState.activation_height !== null) {
+      soundCircuitsError = 'local prover omitted sound_circuits for a governed activation height';
+    }
+  } catch (error) {
+    soundCircuitsError = error.message;
+  }
   const missing = [];
   if (!poolId) missing.push('pool_id');
   if (!circuitId) missing.push('circuit_id');
@@ -372,16 +742,21 @@ export function normalizeLocalProverReadiness(payload = {}) {
   if (!paramsHash) missing.push('params_hash');
   if (!vkHash) missing.push('vk_hash');
   if (boolField(readiness, ['local_only', 'localOnly'], false) !== true) missing.push('local_only');
+  if (!chainState) missing.push('chain_status');
+  else if (soundCircuitsError) missing.push('sound_circuits');
   return {
     local_only: boolField(readiness, ['local_only', 'localOnly'], false),
     ready: boolField(readiness, ['ready'], false) && missing.length === 0,
-    status: stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
+    status: !chainState ? 'chain_status_unavailable'
+      : soundCircuitsError ? 'not_ready' : stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
     pool_id: poolId,
     circuit_id: circuitId,
     k,
     params_hash: paramsHash,
     vk_hash: vkHash,
     proving_key_hash: provingKeyHash,
+    sound_circuits: soundCircuits,
+    ...(soundCircuitsError ? { sound_circuits_error: soundCircuitsError } : {}),
     missing,
   };
 }
@@ -416,24 +791,51 @@ export async function shieldedPrivateEgressDisclosureHash(disclosure, { cryptoIm
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function readinessChainStatus(expected) {
+  if (expected.chainStatus !== undefined || !hasSoundCircuitsCutoverContext(expected)) return expected.chainStatus;
+  const state = resolveAssetOrchardSoundCircuitsState(expected);
+  return {block_height: state.next_height - 1, asset_orchard_sound_circuits_v1_activation_height: state.activation_height};
+}
+
 export class LocalAssetOrchardProverClient {
   constructor({
     baseUrl = 'http://127.0.0.1:8789',
+    capabilitiesUrl = '/api/navswap/capabilities',
+    proxyAuthToken = '',
     fetchImpl = globalThis.fetch,
   } = {}) {
     assertLocalProverUrl(baseUrl);
     if (typeof fetchImpl !== 'function') throw new Error('Local prover fetch implementation is required');
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.capabilitiesUrl = capabilitiesUrl;
+    this.proxyAuthToken = proxyAuthToken;
     this.fetchImpl = fetchImpl;
+    this._seenIngressRecipients = new Set();
   }
 
-  async readiness() {
+  async readiness(chainStatus) {
     const payload = await this._request('GET', '/asset-orchard/readiness');
-    return normalizeLocalProverReadiness(payload);
+    if (chainStatus === undefined && payload.chain_status == null) {
+      const headers = { Accept: 'application/json' };
+      if (this.proxyAuthToken) headers.Authorization = `Bearer ${this.proxyAuthToken}`;
+      try {
+        const response = await this.fetchImpl(this.capabilitiesUrl, { headers });
+        if (response.ok) {
+          const caps = await response.json();
+          chainStatus = caps?.ok === false ? null : caps?.chain_status;
+        }
+      } catch {
+        // The gateway is unavailable. The prover alone cannot confirm its generation.
+        chainStatus = null;
+      }
+    }
+    return normalizeLocalProverReadiness(payload, chainStatus);
   }
 
   async buildSwapAction(body, expected = {}) {
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard prover request');
+    const resolvedCircuitId = expected?.circuit_id
+      || resolveAssetOrchardSoundCircuitsState(expected).swap_circuit_id;
     const payload = await this._request('POST', '/asset-orchard/swap-actions', body);
     const actionJson = typeof payload?.action_json === 'string'
       ? payload.action_json
@@ -441,7 +843,10 @@ export class LocalAssetOrchardProverClient {
         ? JSON.stringify(payload.action)
         : JSON.stringify(payload);
     const action = payload?.action || JSON.parse(actionJson);
-    const verification = verifyAssetOrchardSwapActionJson(action, expected);
+    const verification = verifyAssetOrchardSwapActionJson(action, {
+      ...expected,
+      circuit_id: resolvedCircuitId,
+    });
     return {
       ok: true,
       swap_id: payload?.swap_id || null,
@@ -450,7 +855,7 @@ export class LocalAssetOrchardProverClient {
       action_json_bytes: payload?.action_json_bytes || actionJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 
@@ -466,13 +871,18 @@ export class LocalAssetOrchardProverClient {
 
   async buildPrivateEgressAction(body, expected = {}) {
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard private egress request');
+    const resolvedCircuitId = expected?.circuit_id
+      || resolveAssetOrchardSoundCircuitsState(expected).private_egress_circuit_id;
     const payload = await this._request('POST', '/asset-orchard/private-egress-actions', body);
     const egressJson = typeof payload?.egress_json === 'string'
       ? payload.egress_json
       : payload?.egress
         ? JSON.stringify(payload.egress)
         : JSON.stringify(payload);
-    const verification = verifyAssetOrchardPrivateEgressJson(egressJson, expected);
+    const verification = verifyAssetOrchardPrivateEgressJson(egressJson, {
+      ...expected,
+      circuit_id: resolvedCircuitId,
+    });
     return {
       ok: true,
       egress_id: payload?.egress_id || null,
@@ -480,7 +890,7 @@ export class LocalAssetOrchardProverClient {
       egress_json_bytes: payload?.egress_json_bytes || egressJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 
@@ -490,11 +900,20 @@ export class LocalAssetOrchardProverClient {
   }
 
   async buildIngressNote(body) {
+    // assertNoShieldedPrivateMaterial forbids sending note_seed_hex over HTTP;
+    // asset-orchard-local-service derives each note from fresh OS CSPRNG entropy.
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard ingress note request');
     const payload = await this._request('POST', '/asset-orchard/ingress-notes', body);
     if (!payload?.wallet_note) {
       throw new Error('Local prover did not return a wallet note');
     }
+    const recipientKey = assetOrchardIngressRecipientKey(payload.wallet_note);
+    if (recipientKey && this._seenIngressRecipients.has(recipientKey)) {
+      const err = new Error('Asset-Orchard ingress note recipient (g_d, pk_d) must be fresh for every deposit');
+      err.code = 'asset_orchard_ingress_reused_note_seed';
+      throw err;
+    }
+    if (recipientKey) this._seenIngressRecipients.add(recipientKey);
     return payload;
   }
 
@@ -522,13 +941,70 @@ export function randomAssetOrchardNoteSeedHex({ cryptoImpl = globalThis.crypto }
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+export function orchardIngressBindingActivationHeightFromStatus(source) {
+  if (source === null || source === undefined) return null;
+  if (typeof source === 'number') {
+    if (!Number.isSafeInteger(source) || source <= 0) {
+      throw new Error('orchard_ingress_binding_v1_activation_height must be a positive safe integer');
+    }
+    return source;
+  }
+  if (!isPlainObject(source)) {
+    throw new Error('orchard_ingress_binding_v1_activation_height source must be an object, positive safe integer, or null');
+  }
+  if (source.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
+  const root = isPlainObject(source.result) ? source.result : source;
+  if (root.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
+  const raw = root.orchard_ingress_binding_v1_activation_height !== undefined
+    ? root.orchard_ingress_binding_v1_activation_height
+    : root.orchard_ingress_binding?.effective_height !== undefined
+      ? root.orchard_ingress_binding.effective_height
+      : root.ingress?.orchard_ingress_binding_v1_activation_height;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new Error('orchard_ingress_binding_v1_activation_height must be a positive safe integer');
+  }
+  return raw;
+}
+
+export function assetOrchardIngressRecipientKey(source) {
+  if (!source || typeof source !== 'object') return null;
+  const opening = source.commitment_opening || source.note || source;
+  if (!opening || typeof opening !== 'object' || Array.isArray(opening)) return null;
+  const gD = opening.g_d;
+  const pkD = opening.pk_d;
+  if (typeof gD !== 'string' || typeof pkD !== 'string') return null;
+  if (!HEX_64_LOWER_RE.test(gD) || !HEX_64_LOWER_RE.test(pkD)) return null;
+  return `${gD}:${pkD}`;
+}
+
 export function buildAssetOrchardIngressPayload({
   signedBurnTransaction,
   assetId,
   amountAtoms,
   walletNote,
   encryptedOutput,
+  commitmentOpening = null,
+  chainStatus = undefined,
+  privateReadiness = undefined,
+  orchardIngressBindingActivationHeight = undefined,
+  seenNoteSeeds = null,
+  noteSeedHex = null,
+  existingNotes = null,
 }) {
+  if (
+    chainStatus === undefined
+    && privateReadiness === undefined
+    && orchardIngressBindingActivationHeight === undefined
+  ) {
+    throw new Error(
+      'Asset-Orchard ingress builder requires chainStatus, privateReadiness, or orchardIngressBindingActivationHeight (pass explicit null when unset)',
+    );
+  }
   if (!signedBurnTransaction || typeof signedBurnTransaction !== 'object') {
     throw new Error('Signed burn transaction is required for Asset-Orchard ingress');
   }
@@ -550,7 +1026,41 @@ export function buildAssetOrchardIngressPayload({
   ) {
     throw new Error('Asset-Orchard ingress encrypted output must be lowercase PFAOENC1 ciphertext hex');
   }
-  return {
+  const normalizedSeed = typeof noteSeedHex === 'string' && noteSeedHex.trim().length > 0
+    ? noteSeedHex.trim().toLowerCase()
+    : null;
+  const candidateRecipientKey = assetOrchardIngressRecipientKey(
+    commitmentOpening || walletNote?.commitment_opening || walletNote?.note,
+  );
+  const seenContains = (value) => {
+    if (!value || !seenNoteSeeds) return false;
+    if (seenNoteSeeds instanceof Set) return seenNoteSeeds.has(value);
+    if (Array.isArray(seenNoteSeeds)) return seenNoteSeeds.includes(value);
+    return false;
+  };
+  const existingNoteReuse = Boolean(
+    candidateRecipientKey
+    && Array.isArray(existingNotes)
+    && existingNotes.some((existing) => assetOrchardIngressRecipientKey(existing) === candidateRecipientKey),
+  );
+  if (seenContains(normalizedSeed) || seenContains(candidateRecipientKey) || existingNoteReuse) {
+    const err = new Error(
+      'Asset-Orchard ingress note seed must be fresh for every deposit; reusing a seed publishes identical (g_d, pk_d) values and links deposits',
+    );
+    err.code = 'asset_orchard_ingress_reused_note_seed';
+    throw err;
+  }
+
+  const explicitHeight = orchardIngressBindingActivationHeightFromStatus(orchardIngressBindingActivationHeight);
+  const statusHeight = orchardIngressBindingActivationHeightFromStatus(chainStatus);
+  const readinessHeight = orchardIngressBindingActivationHeightFromStatus(privateReadiness);
+  const resolvedHeights = [explicitHeight, statusHeight, readinessHeight].filter((h) => h !== null);
+  if (resolvedHeights.length > 1 && new Set(resolvedHeights).size > 1) {
+    throw new Error('Conflicting orchard_ingress_binding_v1_activation_height values supplied to ingress builder');
+  }
+  const activationHeight = resolvedHeights.length > 0 ? resolvedHeights[0] : null;
+
+  const payload = {
     burn_transaction: signedBurnTransaction,
     pool_id: ASSET_ORCHARD_POOL_ID,
     asset_id: String(assetId || '').toLowerCase(),
@@ -558,6 +1068,37 @@ export function buildAssetOrchardIngressPayload({
     output_commitment: outputCommitment,
     encrypted_output: encryptedOutput,
   };
+  const recordSeen = (value) => {
+    if (!value || !seenNoteSeeds) return;
+    if (seenNoteSeeds instanceof Set) {
+      seenNoteSeeds.add(value);
+    } else if (Array.isArray(seenNoteSeeds) && !seenNoteSeeds.includes(value)) {
+      seenNoteSeeds.push(value);
+    }
+  };
+  if (activationHeight === null) {
+    recordSeen(normalizedSeed);
+    recordSeen(candidateRecipientKey);
+    return payload;
+  }
+
+  const openingSource = commitmentOpening || walletNote?.commitment_opening || walletNote?.note;
+  if (!openingSource || typeof openingSource !== 'object' || Array.isArray(openingSource)) {
+    throw new Error('Asset-Orchard ingress commitment opening is required once orchard_ingress_binding_v1_activation_height is set');
+  }
+  const parsedOpening = {};
+  for (const field of ['g_d', 'pk_d', 'rho', 'psi', 'rcm']) {
+    const fieldValue = openingSource[field];
+    if (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue)) {
+      throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
+    }
+    parsedOpening[field] = fieldValue;
+  }
+  const parsedRecipientKey = `${parsedOpening.g_d}:${parsedOpening.pk_d}`;
+  recordSeen(normalizedSeed);
+  recordSeen(parsedRecipientKey);
+  payload.commitment_opening = parsedOpening;
+  return payload;
 }
 
 function assertLocalProverUrl(baseUrl) {
@@ -575,7 +1116,7 @@ function assertLocalProverUrl(baseUrl) {
   }
 }
 
-export function normalizeShieldedNavswapCapability(rawCapability = {}) {
+export function normalizeShieldedNavswapCapability(rawCapability = {}, chainStatus = rawCapability?.chain_status) {
   const capability = isPlainObject(rawCapability) ? rawCapability : {};
   const registry = normalizeShieldedAssetRegistry(capability);
   const supportedPairs = normalizeShieldedSupportedPairs(capability, registry);
@@ -584,6 +1125,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
   const adapterCanQuote = capability.can_quote === true && supportedPairs.some(pair => pair.ok);
   const proverReadiness = normalizeLocalProverReadiness(
     capability.local_prover || capability.localProver || capability.prover_readiness || {},
+    chainStatus,
   );
   const disabledReasons = [];
   if (capability.enabled !== true) {
@@ -650,7 +1192,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
 export function normalizeShieldedCapabilitiesEnvelope(envelope = {}) {
   const caps = isPlainObject(envelope) ? { ...envelope } : {};
   const routes = isPlainObject(caps.routes) ? { ...caps.routes } : {};
-  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {});
+  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {}, envelope?.chain_status);
   return {
     ...caps,
     routes,
@@ -826,7 +1368,14 @@ export function verifyAssetOrchardSwapActionJson(actionJson, expected = {}) {
   const poolId = action.pool_id || action.poolId;
   if (poolId !== (expected.pool_id || ASSET_ORCHARD_POOL_ID)) throw new Error('Asset-Orchard swap action pool_id mismatch');
   if (expected.anchor && action.anchor !== expected.anchor) throw new Error('Asset-Orchard swap action anchor mismatch');
-  if (expected.circuit_id && action.circuit_id !== expected.circuit_id) throw new Error('Asset-Orchard swap action circuit_id mismatch');
+  const expectedCircuitId = expected.circuit_id || (
+    hasSoundCircuitsCutoverContext(expected)
+      ? resolveAssetOrchardSoundCircuitsState(expected).swap_circuit_id
+      : null
+  );
+  if (expectedCircuitId && action.circuit_id !== expectedCircuitId) {
+    throw new Error(`Asset-Orchard swap action circuit_id mismatch: expected ${expectedCircuitId}, got ${action.circuit_id}`);
+  }
 
   const cleartextHits = findCleartextActionKeys(action);
   if (cleartextHits.length) {
@@ -853,6 +1402,7 @@ export function verifyAssetOrchardSwapActionJson(actionJson, expected = {}) {
     ok: true,
     schema,
     pool_id: poolId,
+    circuit_id: action.circuit_id || null,
     anchor: action.anchor || null,
     nullifier_count: nullifiers.length,
     output_count: outputCommitments.length,
@@ -931,6 +1481,14 @@ export function verifyAssetOrchardPrivateEgressJson(egressJson, expected = {}) {
   if (expected.disclosure_hash && payload.disclosure_hash !== expected.disclosure_hash) {
     throw new Error('Asset-Orchard private egress disclosure_hash mismatch');
   }
+  const expectedCircuitId = expected.circuit_id || (
+    hasSoundCircuitsCutoverContext(expected)
+      ? resolveAssetOrchardSoundCircuitsState(expected).private_egress_circuit_id
+      : null
+  );
+  if (expectedCircuitId && payload.circuit_id !== expectedCircuitId) {
+    throw new Error(`Asset-Orchard private egress circuit_id mismatch: expected ${expectedCircuitId}, got ${payload.circuit_id}`);
+  }
   if (Number(payload.fee || 0) !== 0) throw new Error('Asset-Orchard private egress fee must be zero');
   for (const field of ['anchor', 'nullifier']) {
     if (!/^[0-9a-f]{64}$/.test(String(payload[field] || ''))) {
@@ -952,6 +1510,7 @@ export function verifyAssetOrchardPrivateEgressJson(egressJson, expected = {}) {
     schema: file.schema,
     action_schema: payload.schema,
     pool_id: payload.pool_id,
+    circuit_id: payload.circuit_id || null,
     to: payload.to,
     asset_id: payload.asset_id,
     amount_atoms: String(payload.amount),

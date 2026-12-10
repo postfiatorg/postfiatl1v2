@@ -8,15 +8,15 @@ fn burn6_redeem_fixture(
     MlDsa65KeyPair,
     PftlUniswapPrimaryRedeemOperation,
 ) {
-    let genesis = Genesis::new("burn6-swap-settlement");
+    let genesis = fixture_genesis("burn6-swap-settlement");
     let key = ml_dsa_65_keygen_from_seed(&[0x63; 32]);
-    let owner = address_from_public_key(&key.public_key);
+    let owner = fixture_address(&key.public_key);
     let issuer = "burn6-issuer".to_string();
     let native = AssetDefinition::new(&genesis.chain_id, &issuer, "NAV", 1, 6).unwrap();
     let family = AssetDefinition::new(&genesis.chain_id, &issuer, "USD", 1, 6).unwrap();
     let mut ledger = LedgerState::new(vec![
-        Account::new(owner.clone(), 100_000, Some(bytes_to_hex(&key.public_key))),
-        Account::new(issuer.clone(), 100_000, None),
+        fixture_account(owner.clone(), 100_000, Some(bytes_to_hex(&key.public_key))),
+        fixture_account(issuer.clone(), 100_000, None),
     ]);
     ledger
         .asset_definitions

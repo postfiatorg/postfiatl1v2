@@ -18,6 +18,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+from postfiat_rpc.compact_votes import compact_positions
+
 SECRET_FIELD_RE = re.compile(
     r'"(?:private_key_hex|privatekey|spending_key_hex|full_viewing_key_hex|'
     r'master_seed_hex|seed_phrase|mnemonic|rseed|secret|password|token)"\s*:\s*"[^"]*"',
@@ -44,7 +47,7 @@ PUBLIC_STATE_FILES = [
     "remote-topology.json",
     "node_state.json",
 ]
-PRIVATE_KEY_FILES = ["validator_keys.json", "faucet_key.json"]
+PRIVATE_KEY_FILES = ["validator_keys.json"]
 
 
 def utc_stamp() -> str:
@@ -223,12 +226,16 @@ def discover_data_dirs(args: argparse.Namespace) -> list[Path]:
     return unique
 
 
-def parse_unit_map(values: list[str] | None) -> dict[str, str]:
+def parse_unit_map(values: list[str] | None, flag: str = "--validator-service") -> dict[str, str]:
     mapping: dict[str, str] = {}
     for value in values or []:
-        if "=" not in value:
-            raise SystemExit(f"unit mapping must be node_id=unit: {value}")
-        node_id, unit = value.split("=", 1)
+        node_id, sep, unit = value.partition("=")
+        if not sep or not node_id.strip() or not unit.strip():
+            raise SystemExit(
+                f"{flag} must be node_id=unit, for example "
+                f"validator-0=postfiat-validator-0.service; got {value!r}. "
+                "The node_id is the one `postfiat-node status` reports for the data dir."
+            )
         mapping[node_id.strip()] = unit.strip()
     return mapping
 
@@ -320,9 +327,11 @@ def log_file_tail(path: Path | None, tail_lines: int) -> dict[str, Any]:
 def parse_log_files(values: list[str] | None) -> dict[str, Path]:
     mapping: dict[str, Path] = {}
     for value in values or []:
-        if "=" not in value:
-            raise SystemExit(f"log file mapping must be node_id=path: {value}")
-        node_id, path = value.split("=", 1)
+        node_id, sep, path = value.partition("=")
+        if not sep or not node_id.strip() or not path.strip():
+            raise SystemExit(
+                f"--log-file must be node_id=path, for example validator-0=/path/to/log; got {value!r}"
+            )
         mapping[node_id.strip()] = Path(path.strip())
     return mapping
 
@@ -380,16 +389,29 @@ def registry_records(registry: dict[str, Any] | None) -> list[dict[str, Any]]:
     return [record for record in records if isinstance(record, dict)]
 
 
-def latest_block(data_dir: Path) -> dict[str, Any]:
-    path = data_dir / "blocks.json"
-    if not path.is_file():
-        return {"available": False, "reason": "missing"}
-    try:
-        parsed = load_json(path)
-    except Exception as error:
-        return {"available": False, "reason": f"invalid_json: {error}"}
-    blocks = parsed.get("blocks") if isinstance(parsed, dict) else parsed
-    if not isinstance(blocks, list) or not blocks:
+def latest_block(
+    node: str,
+    data_dir: Path,
+    *,
+    log_prefix: Path,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    # Ask the node rather than read blocks.json: that file ends with a
+    # `pftmac1:` integrity line, new blocks go to blocks.append.jsonl, and
+    # transactional storage keeps blocks in neither file.
+    run, reply = run_json_command(
+        [node, "rpc", "--data-dir", str(data_dir), "--method", "blocks", "--limit", "1"],
+        log_prefix=log_prefix,
+        timeout_seconds=timeout_seconds,
+    )
+    if reply is None:
+        return {"available": False, "reason": f"rpc_blocks_failed: {run.get('error')}"}
+    if reply.get("ok") is not True:
+        return {"available": False, "reason": f"rpc_blocks_error: {reply.get('error')}"}
+    blocks = reply.get("result")
+    if not isinstance(blocks, list):
+        return {"available": False, "reason": "rpc_blocks_result_not_a_list"}
+    if not blocks:
         return {
             "available": True,
             "height": 0,
@@ -405,11 +427,19 @@ def latest_block(data_dir: Path) -> dict[str, Any]:
     )
     certificate = certificate or header_certificate
     signatures = certificate.get("signatures") or certificate.get("votes") or []
+    if "vote_set" in certificate:
+        try:
+            signatures = compact_positions(certificate, 1, certificate["validators"], certificate["registry_root"])
+        except (KeyError, TypeError, ValueError) as error:
+            return {"available": False, "reason": f"invalid compact certificate: {error}"}
     return {
         "available": True,
         "height": header.get("height", block.get("height")),
-        "block_id": header.get("block_id", block.get("block_id", block.get("id"))),
-        "certificate_id": certificate.get("certificate_id", block.get("certificate_id")),
+        # A BlockRecord header names them block_hash and certificate_id.
+        "block_id": header.get("block_id", header.get("block_hash", block.get("block_id", block.get("id")))),
+        "certificate_id": certificate.get(
+            "certificate_id", header.get("certificate_id", block.get("certificate_id"))
+        ),
         "certificate_vote_count": len(signatures) if isinstance(signatures, list) else None,
     }
 
@@ -504,6 +534,7 @@ def collect_validator(
         for name in PUBLIC_STATE_FILES
     }
     private_files = {name: private_file_permissions(data_dir / name) for name in PRIVATE_KEY_FILES}
+    faucet_key_in_data_dir = os.path.lexists(data_dir / "faucet_key.json")
     missing_public = [name for name, report in public_files.items() if not report["exists"]]
     unsafe_private = [
         name
@@ -514,9 +545,12 @@ def collect_validator(
         summary["criticals"].append("required_state_file_missing")
     if unsafe_private:
         summary["criticals"].append("private_key_file_permissions_unsafe")
+    if faucet_key_in_data_dir:
+        summary["criticals"].append("spendable_faucet_key_present_in_validator_dir")
     summary["files"] = {
         "required_public": public_files,
         "private_key_file_permissions": private_files,
+        "spendable_faucet_key_present": faucet_key_in_data_dir,
     }
 
     node = str(args.node_bin)
@@ -671,7 +705,12 @@ def collect_validator(
     if account_index_subset["ready"] is not True:
         summary["warnings"].append("account_tx_index_not_ready")
     summary["account_tx_index"] = account_index_subset
-    summary["latest_committed_block"] = latest_block(data_dir)
+    summary["latest_committed_block"] = latest_block(
+        node,
+        data_dir,
+        log_prefix=validator_log_dir / "rpc-blocks",
+        timeout_seconds=command_timeout,
+    )
 
     registry = None
     registry_path = data_dir / "validator_registry.json"
@@ -737,6 +776,7 @@ def collect_validator(
             key_summary = {
                 "schema": keys_report.get("schema"),
                 "node_id": keys_report.get("node_id"),
+                "faucet_key_present": keys_report.get("faucet_key_present"),
                 "faucet_key_valid": keys_report.get("faucet_key_valid"),
                 "faucet_key_permissions_valid": keys_report.get("faucet_key_permissions_valid"),
                 "validator_keys_valid": keys_report.get("validator_keys_valid"),
@@ -780,6 +820,7 @@ def collect_validator(
         "data_dir_not_world_writable": data_permissions["world_writable"] is False,
         "required_public_files_present": not missing_public,
         "private_key_files_not_group_or_world_accessible": not unsafe_private,
+        "no_spendable_faucet_key_in_data_dir": not faucet_key_in_data_dir,
         "status_running": status_subset.get("status") == "running",
         "state_verified": state_subset.get("verified") is True,
         "block_log_verified": state_subset.get("block_log_verified") is True,
@@ -970,6 +1011,11 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.tail_lines < 0:
         raise SystemExit("--tail-lines must be nonnegative")
+    # Reject malformed mappings before the build, so a bad flag fails in
+    # well under a second instead of after `cargo build`.
+    validator_unit_map = parse_unit_map(args.validator_service, "--validator-service")
+    rpc_unit_map = parse_unit_map(args.rpc_service, "--rpc-service")
+    log_files = parse_log_files(args.log_file)
     args.log_dir.mkdir(parents=True, exist_ok=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if not args.no_build:
@@ -994,9 +1040,6 @@ def main(argv: list[str]) -> int:
             return 1
 
     data_dirs = discover_data_dirs(args)
-    validator_unit_map = parse_unit_map(args.validator_service)
-    rpc_unit_map = parse_unit_map(args.rpc_service)
-    log_files = parse_log_files(args.log_file)
     validators = [
         collect_validator(
             index=index,

@@ -251,6 +251,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
     };
     let faucet_quote = memo_quote(&faucet.address);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -338,6 +339,7 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     let mut order = postfiat_types::OwnedUnwrapOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),
@@ -510,6 +512,11 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     // Atomic swaps are not active in this fixture, so the swap quote stops at
     // its activation check. It reads its base ledger first: with a FastPay
     // journal admission's ledger rejects, the quote fails on that journal.
+    let _ = fastpay_wal_export_v1(NodeOptions {
+        data_dir: dirs[0].clone(),
+    })
+    .expect("export wal");
+    let _ = fs::remove_file(dirs[0].join(FASTPAY_SPECULATIVE_WAL_FILE));
     let journal_path = dirs[0].join(FASTPAY_SPECULATIVE_JOURNAL_FILE);
     let mut journal: serde_json::Value =
         serde_json::from_slice(&fs::read(&journal_path).expect("journal")).expect("journal json");

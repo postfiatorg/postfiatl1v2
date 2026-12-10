@@ -2,6 +2,7 @@
 /// any mempool lock or finality round is taken. Unparseable payloads fall
 /// through so the normal path reports the parse error.
 fn rpc_serve_destination_address_rejection(
+    data_dir: &std::path::Path,
     request: &RpcRequest,
 ) -> Option<(&'static str, String)> {
     fn parse<T: serde::de::DeserializeOwned>(
@@ -10,17 +11,27 @@ fn rpc_serve_destination_address_rejection(
     ) -> Option<T> {
         serde_json::from_str(params.get(key)?.as_str()?).ok()
     }
+    let reject = |fields: &[(&'static str, &str)]| {
+        #[cfg(feature = "new-devnet-accounts")]
+        if !fields.is_empty() {
+            if let Ok(genesis) = NodeStore::new(data_dir).read_genesis() {
+                return postfiat_execution::destination_address_rejection_for_genesis(&genesis, fields);
+            }
+        }
+        let _ = data_dir;
+        postfiat_execution::destination_address_rejection(fields)
+    };
     let params = request.params.as_object()?;
     match request.method.as_str() {
         "mempool_submit_signed_transfer" | "mempool_submit_signed_transfer_finality" => {
             let signed: postfiat_types::SignedTransfer = parse(params, "signed_transfer_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::transfer_destination_addresses(&signed),
             )
         }
         "mempool_submit_signed_payment_v2" | "mempool_submit_signed_payment_v2_finality" => {
             let signed: postfiat_types::SignedPaymentV2 = parse(params, "signed_payment_v2_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::payment_v2_destination_addresses(&signed),
             )
         }
@@ -28,7 +39,7 @@ fn rpc_serve_destination_address_rejection(
         | "mempool_submit_signed_asset_transaction_finality" => {
             let signed: postfiat_types::SignedAssetTransaction =
                 parse(params, "signed_asset_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::asset_transaction_destination_addresses(&signed),
             )
         }
@@ -36,14 +47,14 @@ fn rpc_serve_destination_address_rejection(
         | "mempool_submit_signed_escrow_transaction_finality" => {
             let signed: postfiat_types::SignedEscrowTransaction =
                 parse(params, "signed_escrow_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::escrow_transaction_destination_addresses(&signed),
             )
         }
         "mempool_submit_signed_nft_transaction" => {
             let signed: postfiat_types::SignedNftTransaction =
                 parse(params, "signed_nft_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::nft_transaction_destination_addresses(&signed),
             )
         }
@@ -54,11 +65,35 @@ fn rpc_serve_destination_address_rejection(
 fn run_serialized_rpc_mempool_submit(
     request_index: u64,
     request: &RpcRequest,
-    raw_request: &str,
     context: &RpcServeConnectionContext,
 ) -> RpcResponse {
-    if let Some((code, message)) = rpc_serve_destination_address_rejection(request) {
+    if let Some((code, message)) = rpc_serve_destination_address_rejection(&context.data_dir, request) {
         return rpc_serve_error_response(&request.id, code, &message);
+    }
+    if request.method == "shield_batch_finality" && public_finality_contains_pq(request) {
+        return rpc_serve_error_response(
+            &request.id,
+            "private_action_admission_required",
+            "submit PQ actions through private_action_submit",
+        );
+    }
+    // With a validator block loop running here, finality submits either go
+    // through the loop or are explicitly refused. Never fall through to the
+    // legacy one-transaction finality path or timeout vote RPC.
+    if let Some(response) = validator_loop::rpc_submit_via_validator_loop(request, context) {
+        return response;
+    }
+    if is_mempool_submit_signed_transfer_finality_method(&request.method)
+        && validator_loop::validator_loop_is_live(&context.data_dir)
+    {
+        return rpc_serve_error_response(
+            &request.id,
+            "rpc_validator_loop_active",
+            &format!(
+                "method `{}` is disabled while the validator block loop is active",
+                request.method
+            ),
+        );
     }
     let _mutation_guard = match context.mempool_mutation_lock.try_lock() {
         Ok(guard) => guard,
@@ -105,18 +140,79 @@ fn run_serialized_rpc_mempool_submit(
     } else if method == "mempool_submit_signed_transfer_finality" {
         run_rpc_serve_mempool_submit_signed_transfer_finality(request_index, request, context)
     } else {
-        match run_rpc_request_via_child(
-            &context.data_dir,
-            &context.spool_dir,
-            request_index,
-            &request.id,
-            raw_request,
-            context.child_timeout_ms,
-        ) {
-            Ok(response) => response,
-            Err(error) => rpc_serve_child_error_response(&request.id, &error),
+        run_admission_rpc(request, context)
+    }
+}
+
+/// Shares the local dispatcher's parameter parsing, result and event format.
+fn run_admission_rpc(request: &RpcRequest, context: &RpcServeConnectionContext) -> RpcResponse {
+    let is_quote = rpc_dispatch::is_operation_quote(&request.method);
+    for (file, inline) in [
+        ("transfer_file", "signed_transfer_json"),
+        ("fastlane_primary_file", "fastlane_primary_json"),
+    ] {
+        if request.params.get(file).is_some() {
+            return rpc_serve_error_response(
+                &request.id,
+                "rpc_protocol_error",
+                &format!("remote mempool submit requires {inline}"),
+            );
         }
     }
+    let _dispatch_guard = if is_quote {
+        match try_acquire_rpc_serve_child_dispatch(context) {
+            Ok(guard) => Some(guard),
+            Err(error) => return rpc_serve_child_error_response(&request.id, &error),
+        }
+    } else {
+        None
+    };
+    let run = || {
+        let params = request
+            .params
+            .as_object()
+            .ok_or("rpc request params must be an object")?;
+        let mut flags = Vec::new();
+        // The store location is fixed by rpc-serve.
+        let fields: &[&str] = match request.method.as_str() {
+            "mempool_submit_signed_transfer" => &["signed_transfer_json"],
+            "mempool_submit_signed_payment_v2" => &["signed_payment_v2_json"],
+            "mempool_submit_signed_asset_transaction" => &["signed_asset_transaction_json"],
+            "mempool_submit_signed_atomic_swap_transaction" => {
+                &["signed_atomic_swap_transaction_json"]
+            }
+            "mempool_submit_fastlane_primary" => &["fastlane_primary_json"],
+            "mempool_submit_signed_escrow_transaction" => &["signed_escrow_transaction_json"],
+            "mempool_submit_signed_nft_transaction" => &["signed_nft_transaction_json"],
+            "mempool_submit_signed_offer_transaction" => &["signed_offer_transaction_json"],
+            _ if is_quote => &["source", "operation_json", "sequence"],
+            _ => return Err("unsupported admission method".to_owned()),
+        };
+        for &field in fields {
+            if let Some(value) = params.get(field) {
+                rpc_dispatch::append_rpc_param_flags(&mut flags, field, value)?;
+            }
+        }
+        rpc_dispatch::admission_rpc_response(
+            &request.id,
+            &request.method,
+            context.data_dir.clone(),
+            &flags,
+        )
+    };
+    postfiat_storage::transactional::with_writer_lease_deadline(
+        Duration::from_millis(context.child_timeout_ms),
+        run,
+    )
+    .unwrap_or_else(|error| {
+        let (code, message) = rpc_dispatch::rpc_dispatch_error_response_parts(&error);
+        error_response(
+            &request.id,
+            code,
+            message,
+            vec![RpcEvent::new("error", code, "rpc request failed")],
+        )
+    })
 }
 
 fn atomic_swap_rpc_required_string(

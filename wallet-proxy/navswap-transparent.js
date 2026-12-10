@@ -13,12 +13,7 @@ ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_URL,
 DEFAULT_RPC_FLEET,
-ENABLE_FINALITY_RESPONDER_READ_CACHE,
-ENABLE_FIRST_READY_SEQUENCED_READ,
 ENABLE_NATIVE_WALLET_SIGNER,
-ENABLE_PROPOSER_ROUTING,
-ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE,
-ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE,
 ENABLE_UPSTREAM_KEEPALIVE,
 ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
@@ -28,7 +23,7 @@ FASTPAY_REQUIRE_PRIMARY_SUCCESS,
 FASTPAY_ROUTE_RETRY_MS,
 FASTPAY_ROUTE_TIMEOUT_MS,
 FINALITY_METHODS,
-FIRST_READY_SEQUENCED_READ_PROPOSERS,
+FINALITY_TCP_TIMEOUT_MS,
 INJECT_RPC_CAPS,
 LEGACY_A651_ETH_TOKEN,
 LEGACY_A651_UNISWAP_POOL_ID,
@@ -63,18 +58,11 @@ NAVSWAP_TRANSPARENT_PLANNER_INPUTS_SCHEMA,
 NAVSWAP_WALLET_ACTION_BATCH_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_SCHEMA,
-OPTIMISTIC_CACHED_FINALITY_ROUTE,
 PFUSDC_ASSET_ID,
-PREFERRED_SEQUENCED_READ_VALIDATORS,
-PROPOSER_READY_RETRY_MS,
-PROPOSER_ROUTE_CACHE_MS,
-PROPOSER_ROUTE_RETRY_MS,
-PROPOSER_ROUTE_TIMEOUT_MS,
 RPC_CAPS,
 RPC_FLEET,
 RPC_HOST,
 RPC_PORT,
-SEQUENCED_ACCOUNT_METHODS,
 SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
 SHIELDED_NAVSWAP_EGRESS_SCHEMA,
 SHIELDED_NAVSWAP_INGRESS_SCHEMA,
@@ -118,7 +106,7 @@ path,
 server,
 upstreamRpcConnections,
 wss } = runtime;
-    let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,latestFinalizedReadCache,preferredSequencedReadIndex,proposerRouteCache,shieldedCertifierLoopState } = runtime;
+    let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,shieldedCertifierLoopState } = runtime;
     const addProxyRouteEvent = (...args) => runtime.addProxyRouteEvent(...args);
     const annotateNavswapIdempotency = (...args) => runtime.annotateNavswapIdempotency(...args);
     const assertNoShieldedPrivateMaterial = (...args) => runtime.assertNoShieldedPrivateMaterial(...args);
@@ -130,7 +118,6 @@ wss } = runtime;
     const buildShieldedCertifiedRoundArgs = (...args) => runtime.buildShieldedCertifiedRoundArgs(...args);
     const buildUniswapHandoffQuoteBinding = (...args) => runtime.buildUniswapHandoffQuoteBinding(...args);
     const buildVaultBridgeRelayBundle = (...args) => runtime.buildVaultBridgeRelayBundle(...args);
-    const cachedSelection = (...args) => runtime.cachedSelection(...args);
     const canonicalReadResult = (...args) => runtime.canonicalReadResult(...args);
     const certifiedRoundFailure = (...args) => runtime.certifiedRoundFailure(...args);
     const certifiedRoundHasQuorumCertificate = (...args) => runtime.certifiedRoundHasQuorumCertificate(...args);
@@ -138,10 +125,6 @@ wss } = runtime;
     const certifiedRoundReceipts = (...args) => runtime.certifiedRoundReceipts(...args);
     const certifyShieldedBatchViaWarmLoop = (...args) => runtime.certifyShieldedBatchViaWarmLoop(...args);
     const chooseOwnedVoteEndpoint = (...args) => runtime.chooseOwnedVoteEndpoint(...args);
-    const chooseProposerEndpointCached = (...args) => runtime.chooseProposerEndpointCached(...args);
-    const chooseProposerEndpointFromStatuses = (...args) => runtime.chooseProposerEndpointFromStatuses(...args);
-    const chooseProposerEndpointWithRetry = (...args) => runtime.chooseProposerEndpointWithRetry(...args);
-    const chooseSequencedAccountReadEndpoint = (...args) => runtime.chooseSequencedAccountReadEndpoint(...args);
     const chooseShieldedCatchUpSource = (...args) => runtime.chooseShieldedCatchUpSource(...args);
     const clearFastpayFleetStatusCache = (...args) => runtime.clearFastpayFleetStatusCache(...args);
     const clearNavswapDevnetFundingUsageForTest = (...args) => runtime.clearNavswapDevnetFundingUsageForTest(...args);
@@ -158,9 +141,6 @@ wss } = runtime;
     const createNavswapRun = (...args) => runtime.createNavswapRun(...args);
     const createShieldedSwapBatchViaLocalService = (...args) => runtime.createShieldedSwapBatchViaLocalService(...args);
     const currentA652AssetId = (...args) => runtime.currentA652AssetId(...args);
-    const deterministicProposer = (...args) => runtime.deterministicProposer(...args);
-    const endpointStatusMeetsRoute = (...args) => runtime.endpointStatusMeetsRoute(...args);
-    const endpointStatusMeetsSequencedReadRoute = (...args) => runtime.endpointStatusMeetsSequencedReadRoute(...args);
     const ensureVaultBridgeRecipientAccount = (...args) => runtime.ensureVaultBridgeRecipientAccount(...args);
     const executeNavswapAtomicTemplate = (...args) => runtime.executeNavswapAtomicTemplate(...args);
     const executeNavswapCapabilities = (...args) => runtime.executeNavswapCapabilities(...args);
@@ -181,16 +161,13 @@ wss } = runtime;
     const findAssetOrchardActionCleartext = (...args) => runtime.findAssetOrchardActionCleartext(...args);
     const findShieldedPrivateMaterialPaths = (...args) => runtime.findShieldedPrivateMaterialPaths(...args);
     const finishNavswapRun = (...args) => runtime.finishNavswapRun(...args);
-    const firstReadyEndpointForRoute = (...args) => runtime.firstReadyEndpointForRoute(...args);
     const firstStructuredFastpayResult = (...args) => runtime.firstStructuredFastpayResult(...args);
     const handleNavswapHttp = (...args) => runtime.handleNavswapHttp(...args);
-    const invalidateProposerRouteCache = (...args) => runtime.invalidateProposerRouteCache(...args);
     const isBadSequenceSubmitResponse = (...args) => runtime.isBadSequenceSubmitResponse(...args);
     const isFastpayBroadcastMethod = (...args) => runtime.isFastpayBroadcastMethod(...args);
     const isFinalityMethod = (...args) => runtime.isFinalityMethod(...args);
     const isNativeWalletSignMethod = (...args) => runtime.isNativeWalletSignMethod(...args);
     const isReplayableVaultBridgeRelayDuplicate = (...args) => runtime.isReplayableVaultBridgeRelayDuplicate(...args);
-    const isSequencedAccountMethod = (...args) => runtime.isSequencedAccountMethod(...args);
     const jsonHeaders = (...args) => runtime.jsonHeaders(...args);
     const loadNavswapIdempotencyStore = (...args) => runtime.loadNavswapIdempotencyStore(...args);
     const loadNavswapRunStore = (...args) => runtime.loadNavswapRunStore(...args);
@@ -248,12 +225,8 @@ wss } = runtime;
     const parseUniswapHandoffPositiveInteger = (...args) => runtime.parseUniswapHandoffPositiveInteger(...args);
     const persistNavswapIdempotencyRecord = (...args) => runtime.persistNavswapIdempotencyRecord(...args);
     const persistNavswapRun = (...args) => runtime.persistNavswapRun(...args);
-    const preferredSequencedReadEndpoint = (...args) => runtime.preferredSequencedReadEndpoint(...args);
     const presentEnv = (...args) => runtime.presentEnv(...args);
     const presentPositiveSafeIntegerEnv = (...args) => runtime.presentPositiveSafeIntegerEnv(...args);
-    const primeNextProposerRouteCache = (...args) => runtime.primeNextProposerRouteCache(...args);
-    const primeNextProposerRouteCacheFromResponse = (...args) => runtime.primeNextProposerRouteCacheFromResponse(...args);
-    const proposerEndpointForHeight = (...args) => runtime.proposerEndpointForHeight(...args);
     const pruneNavswapIdempotencyRecords = (...args) => runtime.pruneNavswapIdempotencyRecords(...args);
     const publishNavswapRunUpdate = (...args) => runtime.publishNavswapRunUpdate(...args);
     const readFleetRpcMajority = (...args) => runtime.readFleetRpcMajority(...args);
@@ -262,9 +235,7 @@ wss } = runtime;
     const readNavswapKeyFileAddress = (...args) => runtime.readNavswapKeyFileAddress(...args);
     const recordNavswapRunEvent = (...args) => runtime.recordNavswapRunEvent(...args);
     const releaseNavswapDevnetFundingUsage = (...args) => runtime.releaseNavswapDevnetFundingUsage(...args);
-    const rememberFinalizedReadEndpoint = (...args) => runtime.rememberFinalizedReadEndpoint(...args);
     const removeNavswapRunStreamSubscriber = (...args) => runtime.removeNavswapRunStreamSubscriber(...args);
-    const requestWithProxyReadiness = (...args) => runtime.requestWithProxyReadiness(...args);
     const reserveNavswapDevnetFundingUsage = (...args) => runtime.reserveNavswapDevnetFundingUsage(...args);
     const resolveRpcTarget = (...args) => runtime.resolveRpcTarget(...args);
     const responseEnvelope = (...args) => runtime.responseEnvelope(...args);
@@ -306,13 +277,11 @@ wss } = runtime;
     const shieldedRoundPhaseTimings = (...args) => runtime.shieldedRoundPhaseTimings(...args);
     const shieldedRoundReceiptIds = (...args) => runtime.shieldedRoundReceiptIds(...args);
     const shieldedSwapProxyTimingReport = (...args) => runtime.shieldedSwapProxyTimingReport(...args);
-    const shouldUseFirstReadySequencedRead = (...args) => runtime.shouldUseFirstReadySequencedRead(...args);
     const signAndSubmitVaultBridgeRecipientSponsor = (...args) => runtime.signAndSubmitVaultBridgeRecipientSponsor(...args);
     const signAndSubmitVaultBridgeRelayOperation = (...args) => runtime.signAndSubmitVaultBridgeRelayOperation(...args);
     const signWalletOwnedOrder = (...args) => runtime.signWalletOwnedOrder(...args);
     const sleep = (...args) => runtime.sleep(...args);
     const sseHeaders = (...args) => runtime.sseHeaders(...args);
-    const startCachedSelectionReadinessProbe = (...args) => runtime.startCachedSelectionReadinessProbe(...args);
     const startShieldedCertifierLoop = (...args) => runtime.startShieldedCertifierLoop(...args);
     const startWalletSubscription = (...args) => runtime.startWalletSubscription(...args);
     const stopWalletSubscription = (...args) => runtime.stopWalletSubscription(...args);
@@ -333,7 +302,6 @@ wss } = runtime;
     const vaultBridgeRelayConfig = (...args) => runtime.vaultBridgeRelayConfig(...args);
     const verifyAtomicTemplateResult = (...args) => runtime.verifyAtomicTemplateResult(...args);
     const verifyAtomicTemplateSymmetry = (...args) => runtime.verifyAtomicTemplateSymmetry(...args);
-    const waitForCachedSelectionReady = (...args) => runtime.waitForCachedSelectionReady(...args);
     const waitForFastpayConvergedGroup = (...args) => runtime.waitForFastpayConvergedGroup(...args);
     const walletSnapshotDigest = (...args) => runtime.walletSnapshotDigest(...args);
     const writeSseEvent = (...args) => runtime.writeSseEvent(...args);
@@ -2900,14 +2868,14 @@ wss } = runtime;
                         endpoint: { validatorId: 'test', host: RPC_HOST, port: RPC_PORT },
                         route: null,
                     };
-                const outbound = requestWithProxyReadiness(submitRequest, target.route);
-                const submitResponse = await rpcRequest(target.endpoint.host, target.endpoint.port, outbound);
-                if (submitResponse.ok === true && target.route) {
-                    const line = JSON.stringify(submitResponse);
-                    rememberFinalizedReadEndpoint(line, target);
-                    primeNextProposerRouteCacheFromResponse(line, target.route, {
-                        warmReadiness: true,
-                    });
+                const submitResponse = await rpcRequest(
+                    target.endpoint.host,
+                    target.endpoint.port,
+                    submitRequest,
+                    isFinalityMethod(submitMethod) ? FINALITY_TCP_TIMEOUT_MS : TCP_TIMEOUT_MS,
+                );
+                if (submitResponse.ok === true && isFinalityMethod(submitMethod)) {
+                    clearFastpayFleetStatusCache();
                 }
                 if (submitResponse.ok !== true) {
                     return {
@@ -3583,18 +3551,14 @@ wss } = runtime;
                     endpoint: { validatorId: 'test', host: RPC_HOST, port: RPC_PORT },
                     route: null,
                 };
-            const outbound = requestWithProxyReadiness(submitRequest, target.route);
             const submitResponse = await rpcRequest(
                 target.endpoint.host,
                 target.endpoint.port,
-                outbound,
+                submitRequest,
+                isFinalityMethod(submitMethod) ? FINALITY_TCP_TIMEOUT_MS : TCP_TIMEOUT_MS,
             );
-            if (submitResponse.ok === true && target.route) {
-                const line = JSON.stringify(submitResponse);
-                rememberFinalizedReadEndpoint(line, target);
-                primeNextProposerRouteCacheFromResponse(line, target.route, {
-                    warmReadiness: true,
-                });
+            if (submitResponse.ok === true && isFinalityMethod(submitMethod)) {
+                clearFastpayFleetStatusCache();
             }
             if (submitResponse.ok !== true) {
                 return {

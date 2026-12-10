@@ -13,12 +13,20 @@ const os = require('os');
 const path = require('path');
 const { rpcTransportErrorClass } = require('./rpc-transport-errors');
 
+const {
+    ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+} = require('./navswap-shielded');
+
 const SCHEMA = 'postfiat-private-actions-v1';
 const RECORD_SCHEMA = 'postfiat-private-action-record-v1';
 const ROUTE_PREFIX = '/api/private/v1/';
 const INTENT_DOMAIN = 'tasknode.private-intent.v1';
 const ACTION_DOMAIN = 'postfiat.private-actions.action.v1';
 const BATCH_DOMAIN = 'postfiat.shielded_action_batch.atomic.v2';
+const PQ_POOL = 'PFT-PQ-SHIELDED-POOL-V1';
+// Profile 1's validator-governed development series (postfiat_types::PQ_REHEARSAL_ISSUE).
+const PQ_REHEARSAL_ISSUE = 'bbf2fb96437f2e87ff3b470f19aa2455ae226ab810b06b64ab327b0daa71a2d1ad14638a107b7bbd3b0cf3a6f4d56269';
 const MAX_ACTION_BYTES = 1024 * 1024;
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -38,7 +46,13 @@ const NODE_RECEIPT_SCHEMA = 'postfiat.private_action_receipt.v1';
 //   private_action_rejected       re-verification against finalized state failed
 //   private_action_wrong_domain   the domain names another chain, genesis, protocol or pool
 //   private_action_hash_mismatch  action_hash is not the canonical hash of the decoded action
-const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch']);
+const PRIVATE_SPEND_SCOPE = 'pq-private-spend';
+const ORCHARD_FINAL_REFUSALS = new Set([
+    'asset_orchard_legacy_circuit_replay_only',
+    'asset_orchard_private_egress_legacy_circuit_replay_only',
+    'asset_orchard_ingress_v2_missing_commitment_opening',
+]);
+const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch', ...ORCHARD_FINAL_REFUSALS]);
 // Not reserved: nothing was written on that node, so the reserved bytes are resent later.
 //   private_action_request_invalid  malformed params, scope or sizes
 //   private_intent_mismatch         the node's intent recomputation disagrees with ours
@@ -66,11 +80,17 @@ const SIGNED_BURN = [
     ['unsigned', UNSIGNED_BURN], ['algorithm_id', 'string'],
     ['public_key_hex', 'string'], ['signature_hex', 'string'],
 ];
+const COMMITMENT_OPENING = [
+    ['g_d', 'string'], ['pk_d', 'string'], ['rho', 'string'],
+    ['psi', 'string'], ['rcm', 'string'],
+];
 const KIND_SPECS = {
+    pq_payment_v1: [['kind', 'const:pq_payment_v1'], ['body', 'string']],
     asset_orchard_ingress_v2: [
         ['kind', 'const:asset_orchard_ingress_v2'], ['burn_transaction', SIGNED_BURN],
         ['pool_id', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
         ['output_commitment', 'string'], ['encrypted_output', 'string'],
+        ['commitment_opening', COMMITMENT_OPENING, true],
     ],
     shielded_swap_v1: [['kind', 'const:shielded_swap_v1'], ['swap_json', 'string']],
     asset_orchard_private_egress_v1: [
@@ -140,10 +160,11 @@ function serializeObject(value, spec, at) {
     if (Object.keys(value).some((key) => !names.includes(key))) {
         throw refusal(400, 'private_action_unknown_fields', `${at} has a field the action does not define`);
     }
-    if (names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
+    if (spec.some(([name, , optional]) => !optional && !Object.prototype.hasOwnProperty.call(value, name))) {
         throw refusal(400, 'private_action_malformed', `${at} is missing a field`);
     }
-    return `{${spec.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
+    const present = spec.filter(([name]) => Object.prototype.hasOwnProperty.call(value, name));
+    return `{${present.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
 }
 
 function exactKeys(value, fields) {
@@ -152,7 +173,7 @@ function exactKeys(value, fields) {
 }
 
 // Strict decoding of both JSON levels; returns the canonical action text.
-function parsePublicAction(actionJson) {
+function parsePublicAction(actionJson, domain) {
     let value;
     try { value = JSON.parse(actionJson); } catch (_) { throw refusal(400, 'private_action_malformed'); }
     const kind = value?.kind;
@@ -160,6 +181,46 @@ function parsePublicAction(actionJson) {
     if (OTHER_KINDS.has(kind)) throw refusal(400, 'private_action_kind_refused');
     if (!KIND_SPECS[kind]) throw refusal(400, 'private_action_malformed');
     const canonical = serializeObject(value, KIND_SPECS[kind], 'action');
+    if (kind === 'pq_payment_v1') {
+        if (value.body.length > Math.ceil(160000 / 3) * 4) throw refusal(413, 'private_action_too_large');
+        const wire = Buffer.from(value.body, 'base64');
+        if (wire.length < 72 || wire.length > 160000 || wire.toString('base64') !== value.body
+            || wire.subarray(0, 5).toString('hex') !== '5046505101' || wire[71] > 1) throw refusal(400, 'private_action_malformed');
+        const prefix = 72 + (wire[71] ? 20 + 8 + 1952 : 0);
+        const inner = prefix + (wire[71] ? 3309 : 0);
+        if (wire.length - inner > 150998 || wire.length <= inner + 14170 || !wire.subarray(inner, inner + 8).equals(Buffer.from('5046534830330000', 'hex'))
+            || wire.readUInt32LE(inner + 14166) !== wire.length - inner - 14170) throw refusal(400, 'private_action_malformed');
+        const mode = wire[6], issued = wire.subarray(7, 55).some(Boolean);
+        const publicFee = wire.readBigUInt64LE(63);
+        const mint = wire.readBigUInt64LE(inner + 56), exit = wire.readBigUInt64LE(inner + 64);
+        const fee = wire.readBigUInt64LE(inner + 104);
+        if (mode > 2 || wire[5] !== (issued && mode !== 1 ? 2 : 1) || Boolean(wire[71]) !== (mode === 1)
+            || (publicFee > 0n) !== (issued && mode === 1) || (mint > 0n) !== (mode === 1) || (exit > 0n) !== (mode === 2)
+            || (issued && mode === 1 && fee !== 0n) || exit + fee > 0xffffffffffffffffn
+            || wire.subarray(inner + 72, inner + 84).some(Boolean)
+            || wire.subarray(inner + 84, inner + 104).some(Boolean) !== (mode === 2)
+            || (wire[71] && (!wire.subarray(72, 92).some(Boolean) || wire.readBigUInt64LE(92) === 0n))) {
+            throw refusal(400, 'private_action_malformed');
+        }
+        // The configured domain and pool are checked separately. Only the
+        // signature, proof length and proof can differ on an idempotent retry.
+        const statement = crypto.createHash('sha384').update(wire.subarray(0, prefix))
+            .update(wire.subarray(inner, inner + 7548)).digest('hex');
+        let statementId;
+        if (domain) {
+            const chain = Buffer.from(domain.chain_id, 'utf8');
+            const length = Buffer.alloc(8), version = Buffer.alloc(4);
+            length.writeBigUInt64LE(BigInt(chain.length));
+            version.writeUInt32LE(domain.protocol_version);
+            const raw = crypto.createHash('sha384').update('PFT-SH-TXCTX-V3')
+                .update(wire.subarray(inner, inner + 7548)).digest();
+            statementId = crypto.createHash('sha384').update('PFT-SH-L1-CONTEXT-V1')
+                .update(length).update(chain).update(Buffer.from(domain.genesis_hash, 'hex'))
+                .update(version).update(PQ_POOL).update(wire.subarray(0, prefix)).update(raw).digest('hex');
+        }
+        return { kind, value, canonical, poolId: PQ_POOL, statement, statementId, assetId: wire.subarray(7, 55).toString('hex'),
+            payer: wire[71] ? 'pf' + wire.subarray(72, 92).toString('hex') : null };
+    }
     let poolId = value.pool_id;
     if (kind === 'shielded_swap_v1') {
         let swap;
@@ -174,6 +235,32 @@ function parsePublicAction(actionJson) {
         poolId = swap.pool_id;
     }
     return { kind, value, canonical, poolId };
+}
+
+function orchardPreflight(record, status) {
+    const height = status?.block_height;
+    if (!Number.isSafeInteger(height) || height < 0 || !Number.isSafeInteger(height + 1)
+        || !Object.entries(record.domain).every(([k, v]) => status[k] === v)) return 'private_action_status_invalid';
+    const action = JSON.parse(record.action_json);
+    const ingress = action.kind === 'asset_orchard_ingress_v2';
+    const activation = ingress ? status.orchard_ingress_binding_v1_activation_height
+        : status.asset_orchard_sound_circuits_v1_activation_height;
+    if (activation != null && (!Number.isSafeInteger(activation) || activation < 1)) return 'private_action_status_invalid';
+    const active = activation != null && height + 1 >= activation;
+    if (ingress) {
+        if (active && !action.commitment_opening) return 'asset_orchard_ingress_v2_missing_commitment_opening';
+        if (activation == null && action.commitment_opening) return 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        return null;
+    }
+    const swap = action.kind === 'shielded_swap_v1';
+    const id = swap ? JSON.parse(action.swap_json).circuit_id : action.circuit_id;
+    const preCutover = swap ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER;
+    const sound = swap ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1;
+    if (id === (active ? sound : preCutover)) return null;
+    if ((active && id === preCutover) || id === (swap ? 'asset_orchard.swap.pricing_bound.v3' : 'asset_orchard.private_egress.v1')) {
+        return swap ? 'asset_orchard_legacy_circuit_replay_only' : 'asset_orchard_private_egress_legacy_circuit_replay_only';
+    }
+    return swap ? 'unsupported_asset_orchard_circuit' : 'unsupported_asset_orchard_private_egress_circuit';
 }
 
 function batchIdFor(domain, canonical) {
@@ -232,26 +319,71 @@ function loadConfig(env, fleet = []) {
 
 // One record per intent, written like the bridge jobs: temp file, fsync, rename, fsync the directory.
 function createStore(dir) {
-    for (const sub of ['intents', 'by-action', 'by-batch']) fs.mkdirSync(path.join(dir, sub), { recursive: true, mode: 0o700 });
+    for (const sub of ['intents', 'by-action', 'by-batch', 'by-statement', 'capabilities']) fs.mkdirSync(path.join(dir, sub), { recursive: true, mode: 0o700 });
     const fsyncDir = (directory) => {
         const fd = fs.openSync(directory, 'r');
         try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     };
-    function atomicWrite(file, value) {
+    function atomicWrite(file, value, createOnly = false) {
         const temporary = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
         const fd = fs.openSync(temporary, 'wx', 0o600);
         try { fs.writeFileSync(fd, `${JSON.stringify(value)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        fs.renameSync(temporary, file);
+        if (createOnly) {
+            try { fs.linkSync(temporary, file); }
+            catch (err) { if (err.code !== 'EEXIST') throw err; }
+            finally { fs.unlinkSync(temporary); }
+        } else { fs.renameSync(temporary, file); }
         fsyncDir(path.dirname(file));
     }
     const recordFile = (intentId) => path.join(dir, 'intents', `${intentId}.json`);
+    // Legacy payerless records have no wallet-held credential. Keep their
+    // history, remove old owner labels, and refuse access through these routes.
+    const legacy = new Set();
+    for (const file of fs.readdirSync(path.join(dir, 'intents'))) {
+        if (!/^[0-9a-f]{96}\.json$/.test(file)) continue;
+        const target = path.join(dir, 'intents', file);
+        const record = JSON.parse(fs.readFileSync(target, 'utf8'));
+        if (record.kind !== 'pq_payment_v1' || record.capability_hash) continue;
+        const action = JSON.parse(record.action_json);
+        if (Buffer.from(action.body, 'base64')[71] !== 0) continue;
+        legacy.add(record.intent_id);
+        if (Object.hasOwn(record, 'principal') || record.address || Object.hasOwn(record, 'session_scope')) {
+            delete record.principal;
+            delete record.session_scope;
+            record.address = null;
+            atomicWrite(target, record);
+        }
+    }
+    const owners = path.join(dir, 'by-statement');
+    if (legacy.size) {
+        for (const file of fs.readdirSync(owners).filter(name => HEX96.test(name))) {
+            const target = path.join(owners, file);
+            if (legacy.has(JSON.parse(fs.readFileSync(target, 'utf8')).intent_id)) fs.unlinkSync(target);
+        }
+        fsyncDir(owners);
+    }
     return {
+        bindCapability(intent, hash) {
+            atomicWrite(path.join(dir, 'capabilities', intent), { capability_hash:hash }, true);
+            this.checkCapability(intent, hash);
+        },
+        checkCapability(intent, hash) {
+            let saved;
+            try { saved = JSON.parse(fs.readFileSync(path.join(dir, 'capabilities', intent), 'utf8')); }
+            catch (err) { if (err.code === 'ENOENT') throw refusal(403, 'private_capability_missing'); throw err; }
+            if (saved.capability_hash !== hash) throw refusal(403, 'private_capability_invalid');
+        },
         read(intentId) {
             try { return JSON.parse(fs.readFileSync(recordFile(intentId), 'utf8')); } catch (error) {
                 if (error.code === 'ENOENT') return null;
                 throw error;
             }
         },
+        pqOwner(key) {
+            try { return JSON.parse(fs.readFileSync(path.join(dir, 'by-statement', key), 'utf8')).intent_id; }
+            catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+        },
+        rememberPqOwner(key, intentId) { atomicWrite(path.join(dir, 'by-statement', key), { intent_id: intentId }); },
         write(record) { atomicWrite(recordFile(record.intent_id), record); },
         // Exclusive create: the first intent to claim a key owns it forever.
         claim(index, key, intentId) {
@@ -269,9 +401,9 @@ function createStore(dir) {
     };
 }
 
-function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}) {
+function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefix = ROUTE_PREFIX } = {}) {
     const config = loadConfig(env, fleet);
-    if (!config.enabled) return { enabled: false, handleHttp: async (req, res, url) => disabledRoute(res, url) };
+    if (!config.enabled) return { enabled: false, handleHttp: async (req, res, url) => disabledRoute(res, url, prefix) };
     if (typeof rpcRequest !== 'function') throw new Error('private actions need an RPC client');
     const store = createStore(config.storeDir);
     let chain = Promise.resolve();
@@ -302,13 +434,22 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
         && result.action_hash === record.action_hash && result.batch_id === record.batch_id;
 
     function validateRequest(body, principal) {
-        if (!exactKeys(body, ['address', 'intent_id', 'action_json'])) throw refusal(400, 'private_request_invalid');
+        const fields = ['address', 'intent_id', 'action_json'];
+        if (!exactKeys(body, fields) && !exactKeys(body, [...fields, 'capability'])) throw refusal(400, 'private_request_invalid');
         const { address, intent_id: intentId, action_json: actionJson } = body;
-        if (!ADDRESS_RE.test(String(address)) || !HEX96.test(String(intentId)) || typeof actionJson !== 'string') {
+        if (!HEX96.test(String(intentId)) || typeof actionJson !== 'string') {
             throw refusal(400, 'private_request_invalid');
         }
         if (Buffer.byteLength(actionJson, 'utf8') > MAX_ACTION_BYTES) throw refusal(413, 'private_action_too_large');
         const action = parsePublicAction(actionJson);
+        const payerless = action.kind === 'pq_payment_v1' && !action.payer;
+        if (payerless && address !== null) throw refusal(403, 'private_action_address_mismatch');
+        if (payerless ? typeof body.capability !== 'string' || !/^[0-9a-f]{64}$/.test(body.capability)
+                : Object.hasOwn(body, 'capability')) throw refusal(403, 'private_capability_invalid');
+        const capabilityHash = payerless ? sha3Hex('postfiat.gateway.capability.v1', body.capability) : undefined;
+        if (!payerless && !ADDRESS_RE.test(String(address))) {
+            throw refusal(400, 'private_request_invalid');
+        }
         if (intentIdFor(config.domain, actionJson) !== intentId) throw refusal(400, 'private_intent_mismatch');
         if (action.kind === 'asset_orchard_ingress_v2') {
             const unsigned = action.value.burn_transaction.unsigned;
@@ -318,13 +459,21 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
             }
             if (unsigned.source !== address || unsigned.owner !== address) throw refusal(403, 'private_action_address_mismatch');
         }
+        if (action.payer && action.payer !== address) throw refusal(403, 'private_action_address_mismatch');
+        if ((action.kind === 'pq_payment_v1') !== (config.poolId === PQ_POOL)) throw refusal(403, 'private_action_pool_mismatch');
         if (action.poolId !== config.poolId) throw refusal(403, 'private_action_pool_mismatch');
+        if (prefix !== ROUTE_PREFIX && action.kind === 'pq_payment_v1'
+            && action.assetId !== '00'.repeat(48) && action.assetId !== PQ_REHEARSAL_ISSUE) {
+            throw refusal(403, 'private_action_asset_refused');
+        }
         const allowed = [config.baseAssetId, config.quoteAssetId].filter(Boolean);
-        const assetIds = action.kind === 'shielded_swap_v1' ? [] : [action.value.asset_id];
+        const assetIds = action.kind === 'shielded_swap_v1' ? [] : [action.assetId || action.value.asset_id];
         if (allowed.length && assetIds.some((id) => !allowed.includes(id))) throw refusal(403, 'private_action_asset_refused');
         return {
-            address, principal, intentId, actionJson, kind: action.kind,
-            canonical: action.canonical,
+            address, principal: payerless ? undefined : principal, capabilityHash,
+            scope: payerless ? PRIVATE_SPEND_SCOPE + ':' + capabilityHash : principal,
+            intentId, actionJson, kind: action.kind,
+            canonical: action.canonical, statement: action.statement,
             actionHash: sha3Hex(ACTION_DOMAIN, action.canonical),
             batchId: batchIdFor(config.domain, action.canonical),
         };
@@ -332,16 +481,28 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
 
     function checkOwner(record, request) {
         if (record.action_json !== request.actionJson) throw refusal(409, 'private_intent_conflict');
+        if (request.capabilityHash) {
+            if (!record.capability_hash) throw refusal(403, 'private_legacy_record');
+            if (record.capability_hash !== request.capabilityHash) throw refusal(403, 'private_capability_invalid');
+            return;
+        }
         if (record.principal !== request.principal || record.address !== request.address) throw refusal(403, 'private_session_mismatch');
     }
 
-    const submitResponse = (record) => ({
-        schema: SCHEMA, intent_id: record.intent_id, state: record.state, batch_id: record.batch_id, action_hash: record.action_hash,
-    });
+    const submitResponse = (record) => {
+        if (record.state === 'rejected' && ORCHARD_FINAL_REFUSALS.has(record.code)) {
+            throw refusal(409, record.code);
+        }
+        return {
+            ...(prefix !== ROUTE_PREFIX && record.kind === 'pq_payment_v1'
+                ? { statement_id: parsePublicAction(record.action_json, config.domain).statementId } : {}),
+            schema: SCHEMA, intent_id: record.intent_id, state: record.state, batch_id: record.batch_id, action_hash: record.action_hash,
+        };
+    };
 
     const nodeDomain = (record) => ({
         chain_id: record.domain.chain_id, genesis_hash: record.domain.genesis_hash,
-        protocol_version: record.domain.protocol_version, pool_id: record.pool_id, session_scope: record.principal,
+        protocol_version: record.domain.protocol_version, pool_id: record.pool_id, session_scope: record.session_scope ?? record.principal,
     });
 
     function nodeRecordMatches(report, record) {
@@ -360,6 +521,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
         const reserved = entries.filter((entry) => entry?.acknowledged);
         if (reserved.length === 0) {
             if (entries.every((entry) => entry?.final && entry.code === entries[0].code)) return { state: 'rejected', code: entries[0].code };
+            if (entries.every((entry) => entry?.final)) return { state: 'unknown', code: 'private_action_source_mismatch' };
             return { state: 'queued', code: entries.find((entry) => entry?.code)?.code || null };
         }
         const states = new Set(reserved.map((entry) => entry.state));
@@ -372,18 +534,58 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
         return { state: 'queued', code: null };
     }
 
+    function refreshStoredRefusals(record) {
+        if (inflight.has(record.intent_id) || record.state !== 'queued' || record.kind === 'pq_payment_v1') return;
+        const legacy = Object.values(record.sources || {})
+            .filter(view => view.final === false && ORCHARD_FINAL_REFUSALS.has(view.code));
+        if (!legacy.length) return;
+        for (const view of legacy) view.final = true;
+        Object.assign(record, aggregate(record.sources), { updated_at_ms: Date.now() });
+        store.write(record);
+    }
+
     const unreservedSources = (record) => config.sources
-        .filter((source) => !(record.acknowledged_by || []).includes(source.validatorId));
+        .filter((source) => !(record.acknowledged_by || []).includes(source.validatorId)
+            && !(record.sources?.[source.validatorId]?.final && ORCHARD_FINAL_REFUSALS.has(record.sources[source.validatorId].code)));
+
+    async function dispatchToSource(source, record, params, fresh) {
+        if (record.kind !== 'pq_payment_v1') {
+            const status = await callSource(source, 'status', {});
+            if (!status.ok) return { ...status, final: false };
+            const code = orchardPreflight(record, status.result);
+            if (code) {
+                const final = ORCHARD_FINAL_REFUSALS.has(code);
+                if (final && !fresh) {
+                    // Admission could have succeeded before cutover even if its reply was lost.
+                    const receipt = await callSource(source, 'private_action_receipt', { intent_id: record.intent_id });
+                    if (!receipt.ok) return { ...receipt, final: false };
+                    const report = receipt.result;
+                    if (report?.schema !== NODE_RECEIPT_SCHEMA || report.intent_id !== record.intent_id) {
+                        return { source: source.validatorId, ok: true, result: null }; // binding mismatch
+                    }
+                    if (report.state !== 'pending_unknown' && report.state !== 'abandoned') {
+                        return { source: source.validatorId, ok: true,
+                            result: { schema: NODE_RECORD_SCHEMA, existing: true, record: report.record } };
+                    }
+                    // No local reservation proves nothing about inclusion through a peer.
+                    // Submit the reserved bytes so the node checks its ordered batches.
+                    return callSource(source, 'private_action_submit', params);
+                }
+                return { source: source.validatorId, ok: false, final, code };
+            }
+        }
+        return callSource(source, 'private_action_submit', params);
+    }
 
     // Sends the reserved bytes, never the request's, to every source that does not hold them yet.
-    async function dispatch(intentId) {
+    async function dispatch(intentId, fresh) {
         if (inflight.has(intentId)) return inflight.get(intentId);
         const run = (async () => {
             const record = store.read(intentId);
             const targets = unreservedSources(record);
-            const results = await allSources('private_action_submit', {
+            const results = await Promise.all(targets.map(source => dispatchToSource(source, record, {
                 ...nodeDomain(record), intent_id: record.intent_id, action_json: record.action_json, action_hash: record.action_hash,
-            }, targets);
+            }, fresh)));
             return serialized(() => {
                 const current = store.read(intentId);
                 const views = { ...(current.sources || {}) };
@@ -417,12 +619,69 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
         try { return await run; } finally { inflight.delete(intentId); }
     }
 
+    const pqOwnerKey = (request) => sha3Hex('postfiat.gateway.pq-receipt.v1', JSON.stringify([
+        config.domain, config.poolId, request.address, request.principal, request.statement,
+    ]));
+
+    function authorize(body) {
+        if (config.poolId !== PQ_POOL || !exactKeys(body, ['intent_id', 'capability_hash'])
+            || !HEX96.test(body.intent_id) || !HEX96.test(body.capability_hash))
+            throw refusal(400, 'private_request_invalid');
+        const prior = store.read(body.intent_id);
+        if (prior && !prior.capability_hash) throw refusal(403, 'private_legacy_record');
+        if (prior && prior.capability_hash !== body.capability_hash) throw refusal(403, 'private_capability_invalid');
+        store.bindCapability(body.intent_id, body.capability_hash);
+        return {schema:SCHEMA, intent_id:body.intent_id, capability_hash:body.capability_hash};
+    }
+
     async function submit(body, principal) {
-        const request = validateRequest(body, principal);
+        let request = validateRequest(body, principal);
+        // Bind this exact intent before a submit or a concurrent retry can reach a node.
+        const previous = store.read(request.intentId);
+        if (previous) {
+            checkOwner(previous, request);
+        }
+        if (request.capabilityHash && !previous) store.checkCapability(request.intentId, request.capabilityHash);
+        let authoritative;
+        if (request.kind === 'pq_payment_v1') {
+            // Let one authoritative admission transaction select the retry's
+            // original intent before forwarding those exact bytes to peers.
+            const result = await callSource(config.sources[0], 'private_action_submit', {
+                ...config.domain, pool_id: PQ_POOL, session_scope: request.scope, intent_id: request.intentId,
+                action_hash: request.actionHash, action_json: request.actionJson,
+            });
+            if (!result.ok) {
+                // A retry can hit a changed fee after a lost acknowledgement. Only
+                // report a refusal hint when every configured peer reports a miss.
+                if (/^pq_[a-z0-9_]+$/.test(result.code) || result.final
+                    || ['private_action_queue_full', 'private_action_stale_tip'].includes(result.code)) {
+                    const receipts = await allSources('private_action_receipt', {intent_id: request.intentId});
+                    if (receipts.every(r => r.ok && r.result?.schema === NODE_RECEIPT_SCHEMA
+                        && r.result.intent_id === request.intentId && r.result.state === 'pending_unknown')) {
+                        throw Object.assign(refusal(409, result.code), { unreserved: {
+                            reserved: false, intent_id: request.intentId, action_hash: request.actionHash,
+                        } });
+                    }
+                }
+                throw refusal(503, result.code);
+            }
+            const owner = result.result?.record;
+            if (result.result?.schema !== NODE_RECORD_SCHEMA || owner?.schema !== NODE_RECORD_SCHEMA || !NODE_STATES.has(owner.state)
+                || owner.domain?.session_scope !== request.scope || owner.domain.pool_id !== PQ_POOL
+                || !Object.entries(config.domain).every(([k, v]) => owner.domain[k] === v)) throw refusal(502, 'private_action_source_mismatch');
+            if (request.capabilityHash && (owner.intent_id !== request.intentId || owner.action_json !== request.actionJson))
+                throw refusal(409, 'private_intent_conflict');
+            const original = validateRequest({ ...body, intent_id: owner.intent_id, action_json: owner.action_json }, principal);
+            if (original.statement !== request.statement || owner.action_hash !== original.actionHash || owner.batch_id !== original.batchId)
+                throw refusal(502, 'private_action_source_mismatch');
+            request = original;
+            authoritative = result.result;
+        }
         const reserved = await serialized(() => {
             const existing = store.read(request.intentId);
             if (existing) {
                 checkOwner(existing, request);
+                refreshStoredRefusals(existing);
                 if (existing.state === 'abandoned') {
                     // The wallet's explicit resubmit of the same bytes after an operator
                     // abandonment: the record goes back to queued and is sent again to the
@@ -441,19 +700,30 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
                 }
                 return { record: existing, fresh: false };
             }
-            for (const [index, key] of [['by-action', request.actionHash], ['by-batch', request.batchId]]) {
+            const claims = request.kind === 'pq_payment_v1' ? [] : [['by-action', request.actionHash], ['by-batch', request.batchId]];
+            for (const [index, key] of claims) {
                 if (store.claim(index, key, request.intentId) !== request.intentId) throw refusal(409, 'private_action_duplicate');
             }
             const record = {
                 schema: RECORD_SCHEMA, intent_id: request.intentId, domain: config.domain, address: request.address,
-                principal: request.principal, pool_id: config.poolId, kind: request.kind, action_json: request.actionJson,
+                principal: request.principal, capability_hash: request.capabilityHash, session_scope: request.scope, pool_id: config.poolId, kind: request.kind, action_json: request.actionJson,
                 action_hash: request.actionHash, batch_id: request.batchId,
                 batch_json: `{"batch_id":${JSON.stringify(request.batchId)},"atomic":true,"actions":[${request.canonical}]}`,
                 state: 'queued', code: null, acknowledged: false, created_at_ms: Date.now(), updated_at_ms: Date.now(),
             };
+            if (authoritative) {
+                if (!nodeRecordMatches(authoritative, record)) throw refusal(502, 'private_action_source_mismatch');
+                const first = config.sources[0].validatorId;
+                record.sources = { [first]: { acknowledged: true, state: authoritative.record.state,
+                    existing: authoritative.existing === true } };
+                record.acknowledged_by = [first];
+                record.acknowledged = true;
+                Object.assign(record, aggregate(record.sources));
+            }
             store.write(record);
             return { record, fresh: true };
         });
+        if (request.kind === 'pq_payment_v1' && !request.capabilityHash) store.rememberPqOwner(pqOwnerKey(request), request.intentId);
         if (env[FAULT_ENV] === 'after-reservation') process.kill(process.pid, 'SIGKILL');
         // The identical reserved bytes go only to sources that do not hold them yet; a refused,
         // mismatched or fully reserved record is returned as it stands.
@@ -462,7 +732,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
             || unreservedSources(current).length === 0) {
             return submitResponse(current);
         }
-        return submitResponse(await dispatch(request.intentId));
+        return submitResponse(await dispatch(request.intentId, reserved.fresh));
     }
 
     function finality(value) {
@@ -473,9 +743,27 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
     }
 
     async function receipt(body, principal) {
-        const request = validateRequest(body, principal);
-        const record = store.read(request.intentId);
-        if (record) checkOwner(record, request);
+        let request = validateRequest(body, principal);
+        if (request.capabilityHash && !store.read(request.intentId)) throw refusal(404, 'private_receipt_missing');
+        if (request.kind === 'pq_payment_v1' && !request.capabilityHash) {
+            const intentId = store.pqOwner(pqOwnerKey(request));
+            if (intentId && intentId !== request.intentId) {
+                const original = store.read(intentId);
+                if (!original || original.principal !== request.principal || original.address !== request.address)
+                    throw refusal(403, 'private_session_mismatch');
+                const bound = validateRequest({ address: request.address, intent_id: intentId, action_json: original.action_json }, principal);
+                if (bound.statement !== request.statement) throw refusal(502, 'private_action_source_mismatch');
+                request = bound;
+            }
+        }
+        const record = await serialized(() => {
+            const current = store.read(request.intentId);
+            if (current) {
+                checkOwner(current, request);
+                refreshStoredRefusals(current);
+            }
+            return current;
+        });
         const expected = { intent_id: request.intentId, action_hash: request.actionHash, batch_id: request.batchId };
         const pending = (state, code = null) => ({
             schema: SCHEMA, ...expected, state, transaction_id: null, inclusion_height: null, block_hash: null,
@@ -492,6 +780,10 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
                 return pending('unknown', 'private_action_source_mismatch');
             }
             if (report.state === 'pending_unknown') continue;
+            if (request.kind === 'pq_payment_v1' && (report.record?.domain?.session_scope !== request.scope
+                || report.record.domain.pool_id !== config.poolId || report.record.action_json !== request.actionJson
+                || !Object.entries(config.domain).every(([k, v]) => report.record.domain[k] === v)))
+                throw refusal(403, 'private_session_mismatch');
             const contract = report.contract_receipt;
             if (contract?.schema !== SCHEMA || !bindingsMatch(contract, expected) || contract.state !== report.state
                 || !NODE_STATES.has(contract.state)) {
@@ -557,7 +849,8 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
 
     // One finalized snapshot from both sources; a mixed tip is refused.
     async function pinSnapshot(address) {
-        const params = { pool_id: config.poolId, address, base_asset_id: config.baseAssetId, quote_asset_id: config.quoteAssetId };
+        const params = config.poolId === PQ_POOL ? { pool_id: PQ_POOL }
+            : { pool_id: config.poolId, address, base_asset_id: config.baseAssetId, quote_asset_id: config.quoteAssetId };
         const reports = await Promise.all(config.sources.map((source) => readSource(source, 'private_pool_snapshot', params)));
         for (const report of reports) {
             if (report?.chain_id !== config.domain.chain_id || report.genesis_hash !== config.domain.genesis_hash
@@ -566,7 +859,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
             }
         }
         const pinned = (report) => JSON.stringify([report.snapshot_token, report.finalized_height,
-            report.finalized_block_hash, report.finalized_state_root, report.counts]);
+            report.finalized_block_hash, report.finalized_state_root, report.counts, report.inclusion_height, report.pq_issued_fee]);
         if (!reports[0].snapshot_token || reports.some((report) => pinned(report) !== pinned(reports[0]))) {
             throw refusal(503, 'private_snapshot_sources_diverged');
         }
@@ -680,7 +973,27 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
         return response;
     }
 
+    async function pqPage(body) {
+        if (config.poolId !== PQ_POOL || !exactKeys(body, ['snapshot_token', 'section', 'cursor', 'limit'])
+            || !['pq_pairs', 'pq_assets'].includes(body.section)
+            || typeof body.snapshot_token !== 'string' || body.snapshot_token.length > 320
+            || !body.snapshot_token.startsWith(`pps1:${PQ_POOL}:`)
+            || !(body.cursor === null || (typeof body.cursor === 'string' && body.cursor.length <= 128))
+            || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 32) {
+            throw refusal(400, 'private_request_invalid');
+        }
+        const params = { ...body };
+        if (params.cursor === null) delete params.cursor;
+        return readSource(config.sources[0], 'private_pool_page', params);
+    }
+
     async function snapshot(body) {
+        if (config.poolId === PQ_POOL) {
+            if (!exactKeys(body, [])) throw refusal(400, 'private_request_invalid');
+            const report = await pinSnapshot();
+            if (report.pool_id !== PQ_POOL) throw refusal(503, 'private_snapshot_domain_mismatch');
+            return report;
+        }
         if (!exactKeys(body, ['address']) || !ADDRESS_RE.test(String(body.address))) throw refusal(400, 'private_request_invalid');
         if (!config.baseAssetId || !config.quoteAssetId) throw refusal(503, 'private_snapshot_not_configured');
         // A stale token (any STALE_TOKEN_CODES refusal): one fresh retry, then 503.
@@ -695,9 +1008,9 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
     }
 
     async function handleHttp(req, res, url, auth) {
-        if (!url.pathname.startsWith(ROUTE_PREFIX)) return false;
-        const route = url.pathname.slice(ROUTE_PREFIX.length);
-        if (!['snapshot', 'submit', 'receipt'].includes(route)) return send(res, 404, error('private_route_unknown'));
+        if (!url.pathname.startsWith(prefix)) return false;
+        const route = url.pathname.slice(prefix.length);
+        if (!['snapshot', 'submit', 'receipt'].includes(route) && !(['page','authorize'].includes(route) && config.poolId === PQ_POOL)) return send(res, 404, error('private_route_unknown'));
         if (req.method !== 'POST') return send(res, 405, error('method_not_allowed'));
         if (!auth.originAllowed(req, true)) return send(res, 403, error('origin_not_allowed'));
         const authentication = auth.authenticate(req);
@@ -705,30 +1018,39 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest } = {}
             return send(res, authentication?.failure?.statusCode || 401, error(authentication?.failure?.code || 'proxy_auth_required'));
         }
         let admission = null;
-        if (route === 'submit') {
-            admission = auth.admitMutation(authentication.principal);
+        if (route === 'submit' || route === 'authorize') {
+            const cancelWaiting = () => auth.cancelWaiting?.(res);
+            res.once('close', cancelWaiting);
+            admission = await auth.admitMutation(authentication.principal, res);
+            res.off('close', cancelWaiting);
+            if (res.destroyed) {
+                admission.release?.();
+                return true;
+            }
             if (!admission.ok) return send(res, 429, { ...error(admission.code), retry_after_ms: admission.retry_after_ms });
         }
         try {
-            const body = JSON.parse((await readBody(req)).toString('utf8'));
+            const body = JSON.parse((await readBody(req, config.poolId === PQ_POOL && route === 'submit' ? MAX_ACTION_BYTES : MAX_REQUEST_BYTES)).toString('utf8'));
+            if (route === 'authorize') return send(res, 200, authorize(body));
+            if (route === 'page') return send(res, 200, await pqPage(body));
             if (route === 'snapshot') return send(res, 200, await snapshot(body));
             if (route === 'receipt') return send(res, 200, await receipt(body, authentication.principal));
             return send(res, 202, await submit(body, authentication.principal));
         } catch (caught) {
             if (caught instanceof SyntaxError) return send(res, 400, error('private_request_invalid'));
-            if (caught.statusCode) return send(res, caught.statusCode, error(caught.code, caught.message));
+            if (caught.statusCode) return send(res, caught.statusCode, { ...error(caught.code, caught.message), ...caught.unreserved });
             return send(res, 500, error('private_actions_internal_error'));
         } finally {
             admission?.release?.();
         }
     }
 
-    return { enabled: true, config, submit, receipt, snapshot, handleHttp, store };
+    return { enabled: true, config, authorize, submit, receipt, snapshot, handleHttp, store };
 }
 
-function readBody(req) {
+function readBody(req, limit) {
     return new Promise((resolve, reject) => {
-        if (Number(req.headers['content-length'] || 0) > MAX_REQUEST_BYTES) {
+        if (Number(req.headers['content-length'] || 0) > limit) {
             req.resume();
             reject(refusal(413, 'request_body_too_large'));
             return;
@@ -739,7 +1061,7 @@ function readBody(req) {
         req.on('data', (chunk) => {
             if (done) return;
             size += chunk.length;
-            if (size > MAX_REQUEST_BYTES) {
+            if (size > limit) {
                 done = true;
                 req.resume();
                 reject(refusal(413, 'request_body_too_large'));
@@ -765,8 +1087,8 @@ function send(res, statusCode, body) {
     return true;
 }
 
-function disabledRoute(res, url) {
-    if (!url.pathname.startsWith(ROUTE_PREFIX)) return false;
+function disabledRoute(res, url, prefix) {
+    if (!url.pathname.startsWith(prefix)) return false;
     return send(res, 404, error('private_actions_disabled'));
 }
 

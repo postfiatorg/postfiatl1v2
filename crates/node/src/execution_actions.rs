@@ -1,10 +1,27 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn execute_fastlane_primary_for_chain(
     genesis: &Genesis,
     ledger: &mut LedgerState,
     transaction: &postfiat_types::FastLanePrimaryTransactionV1,
     block_height: u64,
+) -> Receipt {
+    execute_fastlane_primary_for_chain_with_compatibility(
+        genesis,
+        ledger,
+        transaction,
+        block_height,
+        AssetExecutionCompatibility::strict(),
+    )
+}
+
+pub(super) fn execute_fastlane_primary_for_chain_with_compatibility(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     if let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } =
         &transaction.operation
@@ -78,7 +95,12 @@ pub(super) fn execute_fastlane_primary_for_chain(
             );
         }
     }
-    execute_fastlane_primary_transaction(ledger, transaction, block_height)
+    execute_fastlane_primary_transaction_with_compatibility(
+        ledger,
+        transaction,
+        block_height,
+        compatibility.with_account_profile(genesis),
+    )
 }
 
 #[cfg(test)]
@@ -101,6 +123,245 @@ pub(super) fn execute_transparent_batch(
     )
 }
 
+// Receipts stay in wire order for archive indexing. Protective edits execute
+// against parent state before any ordinary account transaction.
+fn protective_receipts(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> std::collections::VecDeque<Receipt> {
+    let roots: Vec<_> = batch
+        .asset_transactions
+        .iter()
+        .filter(|tx| tx.unsigned.uses_root_authority())
+        .collect();
+    let (protective, other): (Vec<_>, Vec<_>) = roots.iter().enumerate().partition(|(_, tx)| {
+        let op = &tx.unsigned.operation;
+        matches!(op, AssetTransactionOperation::ReplaceEverydayKey(_))
+            || (matches!(op, AssetTransactionOperation::SetFastPayGuard(_))
+                && ledger
+                    .account(&tx.unsigned.source)
+                    .is_some_and(|a| op.can_use_prepaid_edit(a)))
+    });
+    let mut receipts = vec![None; roots.len()];
+    for (index, tx) in protective.into_iter().chain(other) {
+        let receipt = governed_vault_bridge_route_rejection(tx, governance, ledger, height)
+            .unwrap_or_else(|| {
+                execute_asset_transaction_with_compatibility_and_orchard(
+                    genesis,
+                    ledger,
+                    tx,
+                    height,
+                    compatibility,
+                    orchard_balances,
+                )
+            });
+        receipts[index] = Some(claim_rejected_asset_transaction_fee(
+            genesis,
+            ledger,
+            tx,
+            receipt,
+            height,
+            compatibility,
+        ));
+    }
+    receipts.into_iter().flatten().collect()
+}
+
+enum TransparentInput<'a> {
+    Transfer(&'a SignedTransfer),
+    Payment(&'a SignedPaymentV2),
+    Asset(&'a SignedAssetTransaction),
+    Swap(&'a SignedAtomicSwapTransaction),
+    Lane(&'a postfiat_types::FastLanePrimaryTransactionV1),
+    Escrow(&'a SignedEscrowTransaction),
+    Nft(&'a SignedNftTransaction),
+    Offer(&'a SignedOfferTransaction),
+}
+
+impl TransparentInput<'_> {
+    fn phase(&self, ledger: &LedgerState) -> u8 {
+        use postfiat_types::FastLanePrimaryOperationV1 as Lane;
+        let root = match self {
+            Self::Transfer(_) | Self::Payment(_) => false,
+            Self::Asset(tx) => {
+                let op = &tx.unsigned.operation;
+                if matches!(op, AssetTransactionOperation::ReplaceEverydayKey(_))
+                    || (matches!(op, AssetTransactionOperation::SetFastPayGuard(_))
+                        && ledger
+                            .account(&tx.unsigned.source)
+                            .is_some_and(|account| op.can_use_prepaid_edit(account)))
+                {
+                    return 0;
+                }
+                tx.unsigned.uses_root_authority()
+            }
+            Self::Swap(tx) => tx.unsigned.wholly_root_authorized(),
+            Self::Lane(tx) => match &tx.operation {
+                Lane::Deposit { signed } => {
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+                }
+                Lane::OwnedDeposit { signed } => {
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+                }
+                _ => false,
+            },
+            Self::Escrow(tx) => tx.unsigned.root_business.is_some(),
+            Self::Nft(tx) => tx.unsigned.root_business.is_some(),
+            Self::Offer(tx) => tx.unsigned.root_business.is_some(),
+        };
+        if root {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+pub(super) fn with_fastpay_block_pruning(
+    ledger: &mut LedgerState,
+    activation: Option<u64>,
+    height: u64,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
+) -> io::Result<Vec<Receipt>> {
+    if !activation.is_some_and(|start| height >= start) {
+        return execute(ledger);
+    }
+    // With no pending direct settlement, even a full legacy parent can admit
+    // ordered recovery in the activation block. Discard all edits on failure.
+    let mut staged = ledger.clone();
+    postfiat_execution::begin_fastpay_pruning_block(&mut staged, activation, height, effects);
+    let receipts = execute(&mut staged)?;
+    postfiat_execution::prune_finalized_fastpay_records(&mut staged, activation, height, effects);
+    *ledger = staged;
+    Ok(receipts)
+}
+
+pub(super) fn execute_transparent_batch_with_limits(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<Receipt>> {
+    with_fastpay_block_pruning(
+        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block_height, effects, |ledger| execute_transparent_batch_with_limits_inner(genesis, governance, ledger, batch, block_height, asset_execution_compatibility, shielded, effects),
+    )
+}
+
+fn execute_transparent_batch_with_limits_inner(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<Receipt>> {
+    let orchard_balances = shielded
+        .orchard
+        .as_ref()
+        .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
+    if genesis.root_account_hash.is_none() {
+        return Ok(execute_transparent_batch_with_orchard(
+            genesis,
+            governance,
+            ledger,
+            batch,
+            block_height,
+            asset_execution_compatibility,
+            orchard_balances,
+        ));
+    }
+    let edits: Vec<_> = batch
+        .asset_transactions
+        .iter()
+        .map(|tx| {
+            ledger
+                .account(&tx.unsigned.source)
+                .is_some_and(|payer| tx.unsigned.operation.can_use_prepaid_edit(payer))
+        })
+        .collect();
+    let domain = mempool_batch_domain(genesis);
+    let external = crate::account_block_budget::anchored_work(effects)?;
+    let budget = |success: &dyn Fn(usize) -> bool| {
+        postfiat_mempool_dag::check_account_budget_with_external_work(
+            &domain,
+            batch,
+            |i| edits[i] && success(i),
+            external,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    };
+    budget(&|_| true)?;
+    if effects.is_empty() && !edits.iter().any(|edit| *edit) {
+        return Ok(execute_transparent_batch_with_orchard(
+            genesis,
+            governance,
+            ledger,
+            batch,
+            block_height,
+            asset_execution_compatibility,
+            orchard_balances,
+        ));
+    }
+    let mut staged = ledger.clone();
+    let compatibility =
+        transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
+    migrate_nfts_to_keyed_state_if_needed(&mut staged, block_height, compatibility);
+    let mut inputs: Vec<_> = transparent_inputs(batch)
+        .into_iter()
+        .map(|(i, input)| (input.phase(&staged), i, input))
+        .collect();
+    inputs.sort_by_key(|(phase, _, _)| *phase);
+    let mut inputs = inputs.into_iter().peekable();
+    let offset = batch.transactions.len() + batch.payments_v2.len();
+    let mut accepted = vec![false; edits.len()];
+    let mut receipts = Vec::with_capacity(batch.transaction_count() + effects.len());
+    let direct = crate::account_direct::phases(&staged, effects)?;
+    for (phase, confirmations) in direct.into_iter().enumerate() {
+        receipts.extend(crate::account_direct::settle(
+            &mut staged,
+            shielded,
+            &confirmations,
+            governance.fastpay_fee_v1_activation_height(),
+            block_height,
+        )?);
+        while inputs
+            .peek()
+            .is_some_and(|(p, _, _)| usize::from(*p) == phase)
+        {
+            let (_, index, input) = inputs.next().expect("peeked input");
+            let receipt = execute_transparent_input(
+                input,
+                genesis,
+                governance,
+                &mut staged,
+                block_height,
+                compatibility,
+                orchard_balances,
+            );
+            if let Some(slot) = index.checked_sub(offset).and_then(|i| accepted.get_mut(i)) {
+                *slot = receipt.accepted;
+            }
+            receipts.push(receipt);
+        }
+    }
+    budget(&|index| accepted[index])?;
+    *ledger = staged;
+    Ok(receipts)
+}
+
 pub(super) fn execute_transparent_batch_with_orchard(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -110,136 +371,253 @@ pub(super) fn execute_transparent_batch_with_orchard(
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
 ) -> Vec<Receipt> {
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
+        use crate::keyed_ledger::fixture_audit as audit;
+        let mut other = audit::reload(ledger);
+        let run = |ledger: &mut LedgerState| {
+            execute_transparent_batch_with_orchard(
+                genesis,
+                governance,
+                ledger,
+                batch,
+                block_height,
+                asset_execution_compatibility,
+                orchard_balances,
+            )
+        };
+        let receipts = run(ledger);
+        assert_eq!(receipts, run(&mut other));
+        audit::equal(ledger, &other);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
+        return receipts;
+    }
+
+    execute_transparent_inputs(
+        genesis,
+        governance,
+        ledger,
+        batch,
+        block_height,
+        asset_execution_compatibility,
+        orchard_balances,
+    )
+    .into_iter()
+    .map(|(_, receipt)| receipt)
+    .collect()
+}
+
+fn execute_transparent_inputs(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+) -> Vec<(usize, Receipt)> {
     let compatibility =
         transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
-    let mut receipts = Vec::with_capacity(batch.transaction_count());
-    for transfer in &batch.transactions {
-        let receipt = execute_transfer_with_compatibility(
-            genesis,
-            ledger,
-            transfer,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_transfer_fee(
-            genesis,
-            ledger,
-            transfer,
-            receipt,
-            block_height,
-            compatibility,
-        ));
+    migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+    let mut indexed = transparent_inputs(batch);
+    if genesis.root_account_hash.is_some() {
+        indexed.sort_by_key(|(_, input)| input.phase(ledger));
     }
-    for payment in &batch.payments_v2 {
-        let receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            ledger,
-            payment,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_payment_v2_fee(
-            genesis,
-            ledger,
-            payment,
-            receipt,
-            block_height,
-            compatibility,
-        ));
+    indexed
+        .into_iter()
+        .map(|(index, input)| {
+            (
+                index,
+                execute_transparent_input(
+                    input,
+                    genesis,
+                    governance,
+                    ledger,
+                    block_height,
+                    compatibility,
+                    orchard_balances,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn transparent_inputs(batch: &TransactionBatch) -> Vec<(usize, TransparentInput<'_>)> {
+    let mut inputs = Vec::with_capacity(batch.transaction_count());
+    inputs.extend(batch.transactions.iter().map(TransparentInput::Transfer));
+    inputs.extend(batch.payments_v2.iter().map(TransparentInput::Payment));
+    inputs.extend(batch.asset_transactions.iter().map(TransparentInput::Asset));
+    inputs.extend(
+        batch
+            .atomic_swap_transactions
+            .iter()
+            .map(TransparentInput::Swap),
+    );
+    inputs.extend(
+        batch
+            .fastlane_primary_transactions
+            .iter()
+            .map(TransparentInput::Lane),
+    );
+    inputs.extend(
+        batch
+            .escrow_transactions
+            .iter()
+            .map(TransparentInput::Escrow),
+    );
+    inputs.extend(batch.nft_transactions.iter().map(TransparentInput::Nft));
+    inputs.extend(batch.offer_transactions.iter().map(TransparentInput::Offer));
+    inputs.into_iter().enumerate().collect()
+}
+
+fn execute_transparent_input(
+    input: TransparentInput<'_>,
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+) -> Receipt {
+    match input {
+        TransparentInput::Transfer(transfer) => {
+            let receipt = execute_transfer_with_compatibility(
+                genesis,
+                ledger,
+                transfer,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_transfer_fee(
+                genesis,
+                ledger,
+                transfer,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Payment(payment) => {
+            let receipt = execute_payment_v2_with_compatibility(
+                genesis,
+                ledger,
+                payment,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_payment_v2_fee(
+                genesis,
+                ledger,
+                payment,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Asset(transaction) => {
+            let receipt = governed_vault_bridge_route_rejection(
+                transaction,
+                governance,
+                ledger,
+                block_height,
+            )
+            .unwrap_or_else(|| {
+                execute_asset_transaction_with_compatibility_and_orchard(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                    orchard_balances,
+                )
+            });
+            claim_rejected_asset_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Swap(transaction) => {
+            let receipt = execute_atomic_swap_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_atomic_swap_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Lane(transaction) => {
+            execute_fastlane_primary_for_chain_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Escrow(transaction) => {
+            let receipt = execute_escrow_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_escrow_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Nft(transaction) => {
+            let receipt = execute_nft_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_nft_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Offer(transaction) => {
+            let receipt = execute_offer_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_offer_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
     }
-    for transaction in &batch.asset_transactions {
-        let receipt =
-            governed_vault_bridge_route_rejection(transaction, governance, ledger, block_height)
-                .unwrap_or_else(|| {
-                    execute_asset_transaction_with_compatibility_and_orchard(
-                        genesis,
-                        ledger,
-                        transaction,
-                        block_height,
-                        compatibility,
-                        orchard_balances,
-                    )
-                });
-        receipts.push(claim_rejected_asset_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.atomic_swap_transactions {
-        let receipt = execute_atomic_swap_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_atomic_swap_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.fastlane_primary_transactions {
-        receipts.push(execute_fastlane_primary_for_chain(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-        ));
-    }
-    for transaction in &batch.escrow_transactions {
-        let receipt = execute_escrow_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_escrow_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.nft_transactions {
-        let receipt = execute_nft_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_nft_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.offer_transactions {
-        let receipt = execute_offer_transaction(genesis, ledger, transaction, block_height);
-        receipts.push(claim_rejected_offer_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    receipts
 }
 
 fn governed_vault_bridge_route_rejection(
@@ -385,6 +763,7 @@ fn governed_vault_bridge_route_target(
                 require_active: true,
             }
         }
+        AssetTransactionOperation::ArcDepositCancel(op) => deposit_target(&op.asset_id, &op.evidence_root)?,
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
             deposit_target(&operation.asset_id, &operation.evidence_root)?
         }
@@ -429,9 +808,7 @@ fn governed_vault_bridge_route_target(
         }
         AssetTransactionOperation::VaultBridgeRedeemSettle(operation) => {
             let redemption = ledger
-                .vault_bridge_redemptions
-                .iter()
-                .find(|redemption| redemption.redemption_id == operation.redemption_id)
+                .vault_bridge_redemption(&operation.redemption_id)
                 .ok_or_else(|| "vault bridge lifecycle redemption is missing".to_string())?;
             if redemption.asset_id != operation.asset_id {
                 return Err("vault bridge settlement redemption asset mismatch".to_string());
@@ -546,6 +923,38 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
         )
+        .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
+        .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
+        .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_orchard_deposit_binding_v1_activation_height(
+            governance.orchard_deposit_binding_v1_activation_height(),
+        )
+        .with_navcoin_vault_safety_v1_activation_height(
+            governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_vault_bridge_deposit_liveness_v1_activation_height(
+            governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        )
+        .with_pfusdc_arc_recovery_v1_activation_height(
+            governance.pfusdc_arc_recovery_v1_activation_height(),
+            governance.bridge_exit_root_activation_height(),
+        )
+        .with_orchard_ingress_binding_v1_activation_height(
+            postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
+        )
+        .with_fastpay_committee_rules_v1_activation_height(
+            governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_recovery_v2_activation_height(
+            postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
+        )
+        .with_escrow_security_v2_activation_height(
+            postfiat_types::escrow_security_v2_activation_height(genesis, governance),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -580,6 +989,38 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
         )
+        .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
+        .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
+        .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_orchard_deposit_binding_v1_activation_height(
+            governance.orchard_deposit_binding_v1_activation_height(),
+        )
+        .with_navcoin_vault_safety_v1_activation_height(
+            governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_vault_bridge_deposit_liveness_v1_activation_height(
+            governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        )
+        .with_pfusdc_arc_recovery_v1_activation_height(
+            governance.pfusdc_arc_recovery_v1_activation_height(),
+            governance.bridge_exit_root_activation_height(),
+        )
+        .with_orchard_ingress_binding_v1_activation_height(
+            postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
+        )
+        .with_fastpay_committee_rules_v1_activation_height(
+            governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_recovery_v2_activation_height(
+            postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
+        )
+        .with_escrow_security_v2_activation_height(
+            postfiat_types::escrow_security_v2_activation_height(genesis, governance),
+        )
 }
 
 pub(super) fn ensure_atomic_swap_batch_allowed(
@@ -613,16 +1054,22 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     batch: &TransactionBatch,
     block: &BlockRecord,
     governance: &GovernanceState,
-    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    shielded: &ShieldedState,
 ) -> io::Result<Vec<Receipt>> {
-    if block.receipt_ids.len() != batch.transaction_count() {
+    let effects = if genesis.root_account_hash.is_some() {
+        block.fastpay_pre_state_effects.len()
+    } else {
+        0
+    };
+    let expected = batch.transaction_count() + effects;
+    if block.receipt_ids.len() != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "block {} receipt id count {} does not match transparent transaction count {}",
+                "block {} receipt id count {} does not match transparent input count {}",
                 block.header.height,
                 block.receipt_ids.len(),
-                batch.transaction_count()
+                expected
             ),
         ));
     }
@@ -630,136 +1077,181 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
     ensure_atomic_swap_batch_allowed(batch, block.header.height, compatibility)?;
-    // Same fee-claim and memo rules as live execution of the certified block.
-    let compatibility = transparent_block_fee_claim_compatibility(compatibility, governance);
-    let block_height = block.header.height;
+    if genesis.root_account_hash.is_some() {
+        return execute_transparent_batch_with_limits(
+            genesis,
+            governance,
+            ledger,
+            batch,
+            block.header.height,
+            compatibility,
+            shielded,
+            &block.fastpay_pre_state_effects,
+        );
+    }
+    with_fastpay_block_pruning(
+        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block.header.height, &block.fastpay_pre_state_effects, |ledger| {
+        let orchard_balances = shielded
+            .orchard
+            .as_ref()
+            .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
+        // Same fee-claim and memo rules as live execution of the certified block.
+        let compatibility = transparent_block_fee_claim_compatibility(compatibility, governance);
+        let block_height = block.header.height;
+        migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
 
-    let mut receipts = Vec::with_capacity(batch.transaction_count());
-    for transfer in &batch.transactions {
-        let receipt = execute_transfer_with_compatibility(
+        let mut protective = protective_receipts(
             genesis,
-            ledger,
-            transfer,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_transfer_fee(
-            genesis,
-            ledger,
-            transfer,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for payment in &batch.payments_v2 {
-        let receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            ledger,
-            payment,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_payment_v2_fee(
-            genesis,
-            ledger,
-            payment,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.asset_transactions {
-        let receipt_index = receipts.len();
-        let receipt = execute_asset_transaction_for_archive_replay(
-            genesis,
-            ledger,
-            transaction,
-            block,
-            receipt_index,
             governance,
             orchard_balances,
-        )?;
-        receipts.push(claim_rejected_asset_transaction_fee(
-            genesis,
             ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.atomic_swap_transactions {
-        let receipt = execute_atomic_swap_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
+            batch,
             block_height,
             compatibility,
         );
-        receipts.push(claim_rejected_atomic_swap_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.fastlane_primary_transactions {
-        receipts.push(execute_fastlane_primary_for_chain(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-        ));
-    }
-    for transaction in &batch.escrow_transactions {
-        let receipt = execute_escrow_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_escrow_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.nft_transactions {
-        let receipt = execute_nft_transaction_with_compatibility(
-            genesis,
-            ledger,
-            transaction,
-            block_height,
-            compatibility,
-        );
-        receipts.push(claim_rejected_nft_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    for transaction in &batch.offer_transactions {
-        let receipt = execute_offer_transaction(genesis, ledger, transaction, block_height);
-        receipts.push(claim_rejected_offer_transaction_fee(
-            genesis,
-            ledger,
-            transaction,
-            receipt,
-            block_height,
-            compatibility,
-        ));
-    }
-    Ok(receipts)
+        let mut receipts = Vec::with_capacity(batch.transaction_count());
+        for transfer in &batch.transactions {
+            let receipt = execute_transfer_with_compatibility(
+                genesis,
+                ledger,
+                transfer,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_transfer_fee(
+                genesis,
+                ledger,
+                transfer,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for payment in &batch.payments_v2 {
+            let receipt = execute_payment_v2_with_compatibility(
+                genesis,
+                ledger,
+                payment,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_payment_v2_fee(
+                genesis,
+                ledger,
+                payment,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.asset_transactions {
+            if transaction.unsigned.uses_root_authority() {
+                receipts.push(
+                    protective
+                        .pop_front()
+                        .expect("one receipt per protective edit"),
+                );
+                continue;
+            }
+            let receipt_index = receipts.len();
+            let receipt = execute_asset_transaction_for_archive_replay(
+                genesis,
+                ledger,
+                transaction,
+                block,
+                receipt_index,
+                governance,
+                orchard_balances,
+            )?;
+            receipts.push(claim_rejected_asset_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.atomic_swap_transactions {
+            let receipt = execute_atomic_swap_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_atomic_swap_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.fastlane_primary_transactions {
+            receipts.push(execute_fastlane_primary_for_chain_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.escrow_transactions {
+            let receipt = execute_escrow_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_escrow_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.nft_transactions {
+            let receipt = execute_nft_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_nft_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        for transaction in &batch.offer_transactions {
+            let receipt = execute_offer_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            receipts.push(claim_rejected_offer_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            ));
+        }
+        Ok(receipts)
+    })
 }
 
 fn archived_bridge_claim_supply_compatibility(
@@ -1212,6 +1704,7 @@ pub(super) fn execute_governance_batch(
         block_height,
         false,
         &[],
+        None,
     )
 }
 
@@ -1231,6 +1724,7 @@ pub(super) fn execute_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
@@ -1252,10 +1746,419 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
+/// The account envelope carries raw key and signature bytes. The legacy action
+/// body retains its existing encoding.
+fn governance_relay_minimum(batch: &GovernanceActionBatch) -> Result<u64, String> {
+    let Some(approval) = &batch.root_approval else {
+        return Ok(0);
+    };
+    let Some(fee) = &approval.relay_fee else {
+        return Ok(0);
+    };
+    let length = serde_json::to_vec(batch).map_err(|e| e.to_string())?.len();
+    let hex_overhead = approval
+        .witnesses
+        .iter()
+        .map(|member| member.signature_hex.len() / 2)
+        .sum::<usize>()
+        + fee.public_key_hex.len() / 2
+        + fee.signature_hex.len() / 2;
+    let raw_bytes = length
+        .checked_sub(hex_overhead)
+        .ok_or("invalid governance fee envelope")?;
+    let bytes_fee = raw_bytes
+        .div_ceil(postfiat_execution::TRANSFER_FEE_BYTE_QUANTUM)
+        .max(1) as u64;
+    let work = crate::account_block_budget::governance_work(batch);
+    Ok(bytes_fee * postfiat_execution::TRANSFER_FEE_PER_QUANTUM + work)
+}
+
+/// Compute the fee payer's next account without publishing a partial governance action.
+pub(super) fn governance_relay_account(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> Result<Option<postfiat_types::Account>, String> {
+    let Some(fee) = batch
+        .root_approval
+        .as_ref()
+        .and_then(|approval| approval.relay_fee.as_ref())
+    else {
+        return Ok(None);
+    };
+    let mut payer = ledger
+        .account(&fee.payer)
+        .cloned()
+        .ok_or("missing governance fee payer")?;
+    payer.balance = payer
+        .balance
+        .checked_sub(fee.fee)
+        .filter(|n| *n >= postfiat_execution::ACCOUNT_RESERVE)
+        .ok_or("governance relay fee exceeds available balance")?;
+    if fee.scheme == postfiat_types::root_accounts::ROOT.algorithm_id() {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let hash = genesis
+                .root_account_hash
+                .ok_or("root-account genesis required")?;
+            postfiat_execution::root_accounts::authorize_recovered_relay(
+                hash, ledger, &mut payer, fee, height,
+            )?;
+            return Ok(Some(payer));
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        return Err("root-account profile required".into());
+    }
+    let suite = postfiat_types::root_accounts::everyday_scheme(&fee.scheme)
+        .ok_or("unknown governance relay scheme")?;
+    if !ledger.allows_appointment(suite, height) {
+        return Err("governance relay suite retired".into());
+    }
+    let auth = payer
+        .root_authority
+        .as_mut()
+        .ok_or("no appointed governance fee payer")?;
+    if auth.epoch != fee.epoch
+        || auth.everyday_scheme != fee.scheme
+        || payer.public_key_hex.as_ref() != Some(&fee.public_key_hex)
+        || payer.sequence.checked_add(1) != Some(fee.sequence)
+    {
+        return Err("governance fee payer epoch, key or spend sequence differs".into());
+    }
+    auth.spending = auth
+        .spending
+        .after_debit(
+            height,
+            genesis
+                .account_window_blocks
+                .map_or(100, |width| width.get()),
+            fee.fee.into(),
+        )
+        .map_err(str::to_owned)?;
+    payer.sequence = fee.sequence;
+    Ok(Some(payer))
+}
+
+pub(super) fn verify_account_governance(
+    genesis: &Genesis,
+    state: &GovernanceState,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> Result<(), String> {
+    let Some(initial) = &genesis.account_governance else {
+        if genesis.root_account_hash.is_some() || batch.root_approval.is_some() {
+            return Err("root account governance requires a genesis roster".into());
+        }
+        return Ok(());
+    };
+    let hash = genesis
+        .root_account_hash
+        .ok_or("root account profile required")?;
+    let approval = batch
+        .root_approval
+        .as_ref()
+        .ok_or("missing hash-based governance approval")?;
+    if !postfiat_types::root_accounts::governance_work_fits(
+        approval.witnesses.len(),
+        genesis.account_verification_units,
+    ) || approval.next_roster.as_ref().is_some_and(|next| {
+        !postfiat_types::root_accounts::governance_work_fits(
+            usize::from(next.threshold),
+            genesis.account_verification_units,
+        )
+    }) {
+        return Err(
+            "governance witnesses or successor quorum exceed the verification budget".into(),
+        );
+    }
+    if let Some(fee) = &approval.relay_fee {
+        if fee.fee < governance_relay_minimum(batch)? {
+            return Err("governance relay fee below signed size and verification minimum".into());
+        }
+    }
+    crate::account_block_budget::check_total(
+        genesis,
+        0,
+        crate::account_block_budget::governance_work(batch),
+    )
+    .map_err(|error| error.to_string())?;
+    let digest = hex_to_bytes(&genesis_hash(genesis))
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "invalid genesis digest length")?;
+    if let Some(stop) = approval.retire_everyday_at {
+        if stop <= height
+            || state
+                .everyday_retirement_height
+                .is_some_and(|old| old <= height || stop > old)
+        {
+            return Err("account retirement must be future and cannot be postponed".into());
+        }
+    }
+    let cutoff = approval
+        .retire_everyday_at
+        .or(state.everyday_retirement_height);
+    for bootstrap in &batch.fastpay_recovery_bootstraps {
+        let lane = bootstrap
+            .payload
+            .policy
+            .retired_schemes
+            .get(postfiat_types::root_accounts::EVERYDAY.algorithm_id())
+            .copied();
+        if lane != cutoff {
+            return Err("FastPay policy must use the account retirement height".into());
+        }
+    }
+    approval.validate_parameters(
+        state.account_parameters.as_ref(),
+        state.scheduled_lane_control.as_ref(),
+        cutoff,
+        height,
+    )?;
+    approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
+    let roster = state
+        .scheduled_account_roster
+        .as_ref()
+        .filter(|row| row.height <= height)
+        .map(|row| &row.roster)
+        .or(state.account_governance_roster.as_ref())
+        .unwrap_or(initial);
+    let body = postfiat_types::root_accounts::governance_body(hash, &digest, batch)?;
+    approval.verify(roster, state.account_governance_nonce, height, &body)?;
+    if let Some(fee) = &approval.relay_fee {
+        fee.verify(&body)?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute_governance_batch_with_replay(
+    governance: &mut GovernanceState,
+    ledger: Option<&mut LedgerState>,
+    genesis: Option<&Genesis>,
+    batch: &GovernanceActionBatch,
+    block_height: u64,
+    historical_replay: bool,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
+) -> Vec<Receipt> {
+    let uses_profile_governance =
+        batch.validator_change.is_some() || batch.profile_approval.is_some();
+    if batch.validator_change.is_some() && batch.root_approval.is_some() {
+        return vec![Receipt::rejected(
+            batch.batch_id.clone(),
+            "account_governance_refused",
+            "validator change cannot carry account root approval",
+        )];
+    }
+    if let Some(domain) = genesis {
+        if !uses_profile_governance || batch.root_approval.is_some() {
+            if let Err(error) = verify_account_governance(domain, governance, batch, block_height) {
+                return vec![Receipt::rejected(
+                    batch.batch_id.clone(),
+                    "account_governance_refused",
+                    error,
+                )];
+            }
+        }
+    } else if batch.root_approval.is_some() || governance.account_governance_nonce != 0 {
+        return vec![Receipt::rejected(
+            batch.batch_id.clone(),
+            "account_governance_refused",
+            "missing genesis",
+        )];
+    }
+    if let Some(approval) = &batch.root_approval {
+        if ledger.is_none() && (approval.relay_fee.is_some() || approval.lane_control.is_some()) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "account_governance_refused",
+                "governance relay or lane action requires the account ledger",
+            )];
+        }
+        let mut shadow = governance.clone();
+        if shadow
+            .scheduled_account_roster
+            .as_ref()
+            .is_some_and(|row| row.height <= block_height)
+        {
+            shadow.account_governance_roster =
+                shadow.scheduled_account_roster.take().map(|row| row.roster);
+        }
+        if approval.cancel_roster_nonce.is_some() {
+            shadow.scheduled_account_roster = None;
+        }
+        let mut shadow_ledger = ledger.as_deref().cloned();
+        if let (Some(domain), Some(snapshot)) = (genesis, shadow_ledger.as_mut()) {
+            match governance_relay_account(domain, snapshot, batch, block_height) {
+                Ok(Some(payer)) => {
+                    let address = payer.address.clone();
+                    *snapshot
+                        .account_mut(&address)
+                        .expect("existing relay payer") = payer;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    return vec![Receipt::rejected(
+                        batch.batch_id.clone(),
+                        "account_governance_refused",
+                        error,
+                    )]
+                }
+            }
+        }
+        let mut receipts = execute_governance_actions(
+            &mut shadow,
+            shadow_ledger.as_mut(),
+            genesis,
+            batch,
+            block_height,
+            historical_replay,
+            orchard_balances,
+            registry,
+        );
+        if let Some(rejected) = receipts.iter().find(|r| !r.accepted) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "account_governance_refused",
+                rejected.message.clone(),
+            )];
+        }
+        let policy_receipt_id = |role: &[u8]| {
+            if batch.account_policy_action_count() == 1 {
+                batch.batch_id.clone()
+            } else {
+                let hash = genesis
+                    .and_then(|g| g.root_account_hash)
+                    .expect("verified account governance");
+                bytes_to_hex(&hash.digest(&[
+                    b"postfiat.account.policy.receipt.v1",
+                    batch.batch_id.as_bytes(),
+                    role,
+                ]))
+            }
+        };
+        if let Some(change) = &approval.lane_control {
+            let state = shadow_ledger
+                .as_mut()
+                .expect("lane schedule has an account ledger");
+            if let Err(reason) = change.apply(state, approval.nonce, block_height) {
+                return vec![Receipt::rejected(
+                    batch.batch_id.clone(),
+                    "account_governance_refused",
+                    reason,
+                )];
+            }
+            shadow
+                .scheduled_lane_control
+                .clone_from(&state.scheduled_lane_control);
+            receipts.push(Receipt::accepted(
+                policy_receipt_id(b"lane-control"),
+                "lane control schedule updated",
+            ));
+        }
+        if let Some(cancel) = approval.cancel_parameter_nonce {
+            if shadow
+                .scheduled_lane_control
+                .as_ref()
+                .is_some_and(|row| row.governance_nonce == cancel)
+            {
+                shadow.scheduled_lane_control = None;
+                if let Some(state) = shadow_ledger.as_mut() {
+                    state.scheduled_lane_control = None;
+                }
+            } else {
+                shadow.account_parameters = None;
+                if let Some(state) = shadow_ledger.as_mut() {
+                    state.account_parameters = None;
+                }
+            }
+        }
+        if let Some(next) = &approval.successor {
+            let row = postfiat_types::root_accounts::ScheduledAccountParameters {
+                nonce: approval.nonce,
+                successor: next.clone(),
+            };
+            shadow.account_parameters = Some(row.clone());
+            if let Some(state) = shadow_ledger.as_mut() {
+                state.account_parameters = Some(row);
+            }
+            receipts.push(Receipt::accepted(
+                policy_receipt_id(b"successor"),
+                "everyday successor scheduled",
+            ));
+        }
+        if let Some(stop) = approval.retire_everyday_at {
+            shadow.everyday_retirement_height = Some(stop);
+            if let Some(state) = shadow_ledger.as_mut() {
+                state.everyday_retirement_height = Some(stop);
+                if let Some(policy) = &mut state.fastpay_recovery_policy {
+                    policy.retired_schemes.insert(
+                        postfiat_types::root_accounts::EVERYDAY
+                            .algorithm_id()
+                            .into(),
+                        stop,
+                    );
+                }
+            }
+            receipts.push(Receipt::accepted(
+                policy_receipt_id(b"retirement"),
+                "everyday scheme retirement scheduled",
+            ));
+        }
+        if let Some(next) = &approval.next_roster {
+            shadow.scheduled_account_roster =
+                Some(postfiat_types::root_accounts::ScheduledGovernanceRoster {
+                    nonce: approval.nonce,
+                    height: approval
+                        .roster_height()
+                        .expect("validated future roster height"),
+                    roster: next.clone(),
+                });
+            receipts.push(Receipt::accepted(
+                policy_receipt_id(b"roster"),
+                "governance roster change scheduled",
+            ));
+        }
+        if receipts.is_empty() {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "empty_governance_batch",
+                "no governance action",
+            )];
+        }
+        if let Some(fee) = &approval.relay_fee {
+            let receipt = &mut receipts[0];
+            receipt.fee_charged = fee.fee;
+            receipt.fee_burned = fee.fee;
+            receipt.minimum_fee =
+                governance_relay_minimum(batch).expect("validated governance relay minimum");
+            receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
+        }
+        shadow.account_governance_nonce = approval.nonce;
+        *governance = shadow;
+        if let (Some(state), Some(after)) = (ledger, shadow_ledger) {
+            *state = after;
+        }
+        return receipts;
+    }
+    execute_governance_actions(
+        governance,
+        ledger,
+        genesis,
+        batch,
+        block_height,
+        historical_replay,
+        orchard_balances,
+        registry,
+    )
+}
+
+fn execute_governance_actions(
     governance: &mut GovernanceState,
     mut ledger: Option<&mut LedgerState>,
     genesis: Option<&Genesis>,
@@ -1263,8 +2166,90 @@ pub(super) fn execute_governance_batch_with_replay(
     block_height: u64,
     historical_replay: bool,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
+        use crate::keyed_ledger::fixture_audit as audit;
+        let mut other = ledger.as_deref().map(audit::reload);
+        let mut other_governance = governance.clone();
+        let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
+            execute_governance_batch_with_replay(
+                g,
+                l,
+                genesis,
+                batch,
+                block_height,
+                historical_replay,
+                orchard_balances,
+                registry,
+            )
+        };
+        let receipts = run(governance, ledger.as_deref_mut());
+        assert_eq!(receipts, run(&mut other_governance, other.as_mut()));
+        assert_eq!(*governance, other_governance);
+        if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) {
+            audit::equal(a, b);
+        }
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
+        return receipts;
+    }
+
+    if let Some(change) = &batch.validator_change {
+        let result = genesis
+            .ok_or_else(|| invalid_data("missing validator change genesis"))
+            .and_then(|genesis| {
+                verify_governance_action_batch_id(genesis, batch)?;
+                change
+                    .check_with_nonce(
+                        genesis,
+                        &genesis_hash(genesis),
+                        &governance.validator_changes,
+                        block_height,
+                        governance.profile_governance_nonce,
+                    )
+                    .map_err(invalid_data)
+            });
+        let receipt = match result {
+            Ok(()) => {
+                governance.profile_governance_nonce = change.nonce;
+                governance.validator_changes.push(change.clone());
+                Receipt::accepted(batch.batch_id.clone(), "validator change scheduled")
+            }
+            Err(error) => Receipt::rejected(
+                batch.batch_id.clone(),
+                "validator_change_refused",
+                error.to_string(),
+            ),
+        };
+        return vec![receipt];
+    }
+    if let Some(genesis) = genesis.filter(|g| {
+        (g.validator_profile.is_some() && batch.root_approval.is_none())
+            || batch.profile_approval.is_some()
+    }) {
+        if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
+            genesis,
+            &genesis_hash(genesis),
+            governance,
+            batch,
+            block_height,
+        ) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "governance_approval_refused",
+                error,
+            )];
+        }
+        if let Some(approval) = &batch.profile_approval {
+            governance.profile_governance_nonce = approval.nonce;
+        }
+    }
     let genesis_lanes = genesis.map(Genesis::external_lanes);
+    // Fixed before any action executes, as the batch verification sees it.
+    let one_pending_registry_update = genesis.is_some_and(|genesis| {
+        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
+    });
     let mut receipts = Vec::with_capacity(
         batch.amendments.len()
             + batch.validator_registry_updates.len()
@@ -1334,6 +2319,76 @@ pub(super) fn execute_governance_batch_with_replay(
                 code,
                 message,
             ));
+        } else if amendment.kind == postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1
+            && (amendment.quorum
+                < postfiat_types::pq_exit_freeze_quorum(amendment.validators.len())
+                || amendment.support.len()
+                    < postfiat_types::pq_exit_freeze_quorum(amendment.validators.len()))
+        {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                "pq_exit_freeze_threshold",
+                "Emergency PQ exit freeze requires elevated pq_exit_freeze_quorum",
+            ));
+        } else if amendment.kind == postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1
+            && amendment.value != 0
+            && u64::from(amendment.value)
+                > block_height.saturating_add(postfiat_types::MAX_PQ_EXIT_FREEZE_BLOCKS)
+        {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                "pq_exit_freeze_exceeds_cap",
+                "Emergency PQ exit freeze cannot exceed MAX_PQ_EXIT_FREEZE_BLOCKS past inclusion height",
+            ));
+        } else if amendment.kind == postfiat_types::PQ_REHEARSAL_V1
+            && amendment.value != 0
+            && governance.pq_fee_schedule_in_force(block_height)
+        {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                "pq_fee_unconfigured",
+                "Supply the replacement fee or explicitly pause the pool with value zero",
+            ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+            && genesis
+                .map(|g| {
+                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = genesis
+                .map(|g| {
+                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "orchard-ingress-binding-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
+            ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            && governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "asset-orchard-sound-circuits-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
+            ));
         } else if governance
             .amendments
             .iter()
@@ -1363,6 +2418,29 @@ pub(super) fn execute_governance_batch_with_replay(
                         amendment.amendment_id.clone(),
                         "solana_exit_decision_rejected",
                         message,
+                    ));
+                    continue;
+                }
+            }
+            if let Some(recipient) = postfiat_types::pq_fee_withdraw_recipient(&amendment.kind) {
+                let result = (|| {
+                    if amendment.value == 0 {
+                        return Err("pq_fee_balance");
+                    }
+                    crate::pq_payment_actions::withdraw_fees(
+                        genesis.ok_or("pq_genesis")?,
+                        governance,
+                        ledger.as_deref_mut().ok_or("pq_ledger")?,
+                        recipient,
+                        u64::from(amendment.value),
+                        block_height,
+                    )
+                })();
+                if let Err(code) = result {
+                    receipts.push(Receipt::rejected(
+                        amendment.amendment_id.clone(),
+                        code,
+                        "PQ fee withdrawal refused",
                     ));
                     continue;
                 }
@@ -1543,6 +2621,7 @@ pub(super) fn execute_governance_batch_with_replay(
             )),
         }
     }
+    let mut registry_update_recorded = false;
     for update in &batch.validator_registry_updates {
         if governance
             .validator_registry_updates
@@ -1554,7 +2633,26 @@ pub(super) fn execute_governance_batch_with_replay(
                 "duplicate_validator_registry_update",
                 "validator registry update already applied",
             ));
+        } else if one_pending_registry_update
+            && (registry_update_recorded
+                || pending_validator_registry_update(governance, block_height).is_some())
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_pending",
+                "another validator registry update is pending",
+            ));
+        } else if let Some(reason) = one_pending_registry_update
+            .then(|| gated_registry_update_refusal(registry, update, block_height))
+            .flatten()
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_cannot_activate",
+                reason,
+            ));
         } else {
+            registry_update_recorded = true;
             governance.validator_registry_updates.push(update.clone());
             receipts.push(Receipt::accepted(
                 update.update_id.clone(),
@@ -1656,10 +2754,11 @@ pub(super) fn execute_governance_batch_with_replay(
                 "FastPay recovery governance bootstrap already applied",
             ));
         } else if let Some(ledger) = ledger.as_deref_mut() {
-            match postfiat_execution::execute_fastpay_recovery_governance_update_v1(
+            match postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
                 ledger,
                 bootstrap,
                 block_height,
+                governance.fastpay_committee_rules_v1_active(block_height),
             ) {
                 Ok(outcome) => {
                     apply_governance_amendment_with_lifecycle_records(
@@ -1672,6 +2771,9 @@ pub(super) fn execute_governance_batch_with_replay(
                         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::Bootstrapped => (
                             "fastpay_recovery_bootstrap_applied",
                             "FastPay recovery governance bootstrap applied",
+                        ),
+                        postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::RetirementScheduled => (
+                            "fastpay_scheme_retirement_scheduled", "FastPay signature suite retirement scheduled",
                         ),
                         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => (
                             "fastpay_recovery_committee_rotated",
@@ -2013,6 +3115,12 @@ pub(super) fn execute_governance_batch_with_replay(
                 }
             }
             if let Some(state) = activation.arc_finality_bootstrap.as_ref() {
+                if state.deposit_refunds_enabled && [
+                    governance.pfusdc_arc_recovery_v1_activation_height(),
+                    governance.bridge_exit_root_activation_height(),
+                ].iter().any(|h| h.is_none_or(|h| h == 0 || h > block_height)) {
+                    return Err("Arc refunds require active recovery and bridge exit root amendments".into());
+                }
                 if ledger
                     .arc_finality_state(&state.route_profile_hash, state.route_epoch)
                     .is_some()
@@ -2068,7 +3176,7 @@ pub(super) fn execute_governance_batch_with_replay(
                         epoch_history,
                     };
                     if ledger.solana_route.is_none() {
-                        ledger.solana_route = Some(route);
+                        ledger.solana_route = postfiat_types::ledger_option(Some(route));
                     } else {
                         ledger
                             .additional_solana_routes
@@ -2112,6 +3220,66 @@ pub(super) fn execute_governance_batch_with_replay(
         }
     }
     receipts
+}
+
+/// Governance BFT quorum v1: the furthest a validator registry update may
+/// be scheduled after the block that records it. A pending update blocks
+/// every other one until it activates, so this bounds how long a mistaken
+/// height can hold registry maintenance. Tools and tests schedule a few
+/// blocks ahead; 100,000 blocks leaves room for any announced notice period
+/// while ruling out the unreachable heights (`u64::MAX`). Blocks are made on
+/// demand, so in time this is about 28 hours at one block a second and far
+/// longer on a quiet chain: it is a bound, not a recovery path.
+pub const GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS: u64 = 100_000;
+
+/// Governance BFT quorum v1: why `update`, recorded at `block_height`, could
+/// not activate, or `None`. It must activate within the horizon, and applied
+/// to `registry` (the registry current at `block_height`; one update is
+/// pending at a time, so it is the one the update will meet) it must pass
+/// the activation checks: previous root, resulting registry and the new root
+/// it declares. Without a registry only the horizon is checked.
+pub(super) fn gated_registry_update_refusal(
+    registry: Option<&ValidatorRegistry>,
+    update: &ValidatorRegistryUpdateRecord,
+    block_height: u64,
+) -> Option<String> {
+    if update.activation_height
+        > block_height.saturating_add(GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS)
+    {
+        return Some(format!(
+            "governance_bft_quorum_v1: validator registry update `{}` activates at block {}, \
+             more than {} blocks ahead of block {block_height}",
+            update.update_id,
+            update.activation_height,
+            GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS
+        ));
+    }
+    let mut projected = registry?.clone();
+    apply_verified_validator_registry_update_to_registry_inner(
+        &mut projected,
+        update,
+        update.activation_height,
+        "governance_bft_quorum_v1: projected",
+    )
+    .err()
+    .map(|error| error.to_string())
+}
+
+/// The recorded validator registry update not yet resolved at `block_height`.
+/// An update applies to the registry when the block at its activation height
+/// commits, so it is pending through that block. Each update binds the
+/// registry root current when it was signed; with governance BFT quorum v1 a
+/// second update is refused while one is pending, because applying both in
+/// sequence fails the second one's previous-root check and no node could
+/// commit the activation block.
+pub(super) fn pending_validator_registry_update(
+    governance: &GovernanceState,
+    block_height: u64,
+) -> Option<&ValidatorRegistryUpdateRecord> {
+    governance
+        .validator_registry_updates
+        .iter()
+        .find(|update| update.activation_height >= block_height)
 }
 
 pub(super) fn validate_vault_bridge_route_profile_against_ledger(
@@ -2290,6 +3458,24 @@ pub(super) fn external_lane_amendment_authority_rejection(
     )
 }
 
+pub(super) fn pq_governance_domain_rejection(
+    amendment: &GovernanceAmendment,
+    genesis: Option<&Genesis>,
+) -> Option<(&'static str, String)> {
+    if postfiat_types::pq_fee_governance_kind(&amendment.kind)
+        && !(postfiat_types::pq_rehearsal_domain(&amendment.chain_id, &amendment.genesis_hash)
+            && genesis.is_some_and(|g| {
+                postfiat_types::pq_rehearsal_domain(&g.chain_id, &genesis_hash(g))
+            }))
+    {
+        return Some((
+            "unsupported_governance_amendment_kind",
+            format!("unsupported governance amendment kind `{}`", amendment.kind),
+        ));
+    }
+    None
+}
+
 /// The lifecycle checks, then the ones that read the genesis: every path that
 /// accepts an amendment (admission, batch building, execution, replay) runs it.
 pub(super) fn governance_amendment_rejection_with_genesis(
@@ -2297,7 +3483,8 @@ pub(super) fn governance_amendment_rejection_with_genesis(
     block_height: u64,
     genesis: Option<&Genesis>,
 ) -> Option<(&'static str, String)> {
-    governance_amendment_lifecycle_rejection(amendment, block_height)
+    pq_governance_domain_rejection(amendment, genesis)
+        .or_else(|| governance_amendment_lifecycle_rejection(amendment, block_height))
         .or_else(|| external_lane_export_root_consensus_v2_rejection(amendment, genesis))
 }
 
@@ -2379,6 +3566,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
                 .to_string(),
         ));
     }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_consensus_v2_timeout_qc_merge_activation_height",
+            "consensus v2 timeout-QC merge activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
     if amendment.kind == GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
         && u64::from(amendment.value) <= block_height
     {
@@ -2386,6 +3583,15 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_bridge_exit_root_activation_height",
             "bridge-exit-root activation must be scheduled strictly after the amendment block"
                 .to_string(),
+        ));
+    }
+    if postfiat_types::is_pq_rehearsal_kind(&amendment.kind)
+        && amendment.value != 0
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "pq_activation_height",
+            "schedule PQ rehearsal after the amendment block".into(),
         ));
     }
     if amendment.kind == GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
@@ -2490,6 +3696,71 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_recipient_format_v2_activation_height",
             "recipient-format",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_fee_v1_activation_height",
+            "fastpay-fee-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+            "invalid_nft_scaling_v1_activation_height",
+            "nft-scaling-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            "invalid_asset_gate_v1_activation_height",
+            "asset-gate-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            "invalid_dex_fill_budget_v1_activation_height",
+            "dex-fill-budget-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            "invalid_orchard_deposit_binding_v1_activation_height",
+            "orchard-deposit-binding-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+            "invalid_navcoin_vault_safety_v1_activation_height",
+            "navcoin-vault-safety-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+            "invalid_vault_bridge_deposit_liveness_v1_activation_height",
+            "vault-bridge-deposit-liveness-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+            "invalid_pfusdc_arc_recovery_v1_activation_height",
+            "pfusdc-arc-recovery-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+            "invalid_governance_bft_quorum_v1_activation_height",
+            "governance-bft-quorum-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_committee_rules_v1_activation_height",
+            "fastpay-committee-rules-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+            "invalid_fastpay_recovery_v2_activation_height",
+            "fastpay-recovery-v2",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_pruning_v1_activation_height",
+            "fastpay-pruning-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+            "invalid_escrow_security_v2_activation_height",
+            "escrow-security-v2",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -2499,6 +3770,26 @@ pub(super) fn governance_amendment_lifecycle_rejection(
                 ),
             ));
         }
+    }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_orchard_ingress_binding_v1_activation_height",
+            "orchard-ingress-binding-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_asset_orchard_sound_circuits_v1_activation_height",
+            "asset-orchard-sound-circuits-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
     }
     if amendment.kind == GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
         && u64::from(amendment.value) <= block_height
@@ -2534,6 +3825,68 @@ pub(super) fn governance_amendment_lifecycle_rejection(
         ));
     }
     None
+}
+
+pub(super) const ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER: &str =
+    "orchard_ingress_binding_v1_activation_not_earlier";
+
+pub(super) const ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER: &str =
+    "asset_orchard_sound_circuits_v1_activation_not_earlier";
+
+pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current =
+        postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance);
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER}: orchard-ingress-binding-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER}: asset-orchard-sound-circuits-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_governance_batch_lifecycle_ready(
@@ -2618,6 +3971,12 @@ pub(super) fn apply_governance_amendment_with_lifecycle_records(
 /// its commit height needs the genesis lane (its cap and window), which the
 /// governance-only replay paths do not carry. `external_lane_info` reports
 /// the cap in force (`release_cap_schedule_at`).
+fn same_amendment_family(left: &str, right: &str) -> bool {
+    left == right
+        || (postfiat_types::is_pq_rehearsal_kind(left)
+            && postfiat_types::is_pq_rehearsal_kind(right))
+}
+
 pub(super) fn governance_amendment_current_value(governance: &GovernanceState, kind: &str) -> u32 {
     match kind {
         GOVERNANCE_KIND_VALIDATOR_SET => governance.active_validator_count,
@@ -2678,6 +4037,84 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .external_lane_export_root_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT => {
+            governance
+                .consensus_v2_timeout_qc_merge_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_fee_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT => governance
+            .nft_scaling_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT => governance
+            .asset_gate_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT => governance
+            .dex_fill_budget_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT => governance
+            .orchard_deposit_binding_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
+            .navcoin_vault_safety_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .vault_bridge_deposit_liveness_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => {
+            governance
+                .pfusdc_arc_recovery_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => governance
+            .orchard_ingress_binding_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
+            .governance_bft_quorum_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_committee_rules_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => governance
+            .fastpay_recovery_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_pruning_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => governance
+            .escrow_security_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
+            .amendments
+            .iter()
+            .rev()
+            .find(|a| same_amendment_family(&a.kind, kind))
+            .map_or(0, |a| a.value),
         GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT => governance
             .shielded_atomic_batch_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -2695,46 +4132,6 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .and_then(|blocks| u32::try_from(blocks).ok())
             .unwrap_or(0),
         _ => 0,
-    }
-}
-
-fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
-    matches!(
-        kind,
-        GOVERNANCE_KIND_VALIDATOR_SET
-            | GOVERNANCE_KIND_CRYPTO_POLICY
-            | GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH
-            | GOVERNANCE_KIND_AUTHORITY_MODE
-            | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
-            | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE
-            | GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
-    )
-}
-
-fn recorded_superseded_current_value(kind: &str, superseded_value: u32) -> u32 {
-    if governance_amendment_has_materialized_current_value(kind) {
-        superseded_value
-    } else {
-        // The v1 lifecycle-record constructor deliberately records the
-        // materialized runtime value. Extension kinds that are represented
-        // only by their ordered amendments therefore record zero.
-        0
     }
 }
 
@@ -3132,7 +4529,7 @@ pub(super) fn governance_amendment_supersession_record(
         .amendments
         .iter()
         .rev()
-        .find(|existing| existing.kind == amendment.kind)?;
+        .find(|existing| same_amendment_family(&existing.kind, &amendment.kind))?;
     let mut record = GovernanceAmendmentSupersessionRecord {
         schema: GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA.to_string(),
         supersession_record_id: String::new(),
@@ -3185,7 +4582,7 @@ pub(super) fn governance_amendment_rollback_record(
         .amendments
         .iter()
         .rev()
-        .find(|existing| existing.kind == amendment.kind)?;
+        .find(|existing| same_amendment_family(&existing.kind, &amendment.kind))?;
     let restored = governance
         .amendments
         .iter()
@@ -3249,7 +4646,7 @@ pub(super) fn verify_governance_amendment_activation_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_amendment_ids = HashSet::new();
-    let mut replay = GovernanceState::new(genesis.validator_count);
+    let mut replay = genesis.initial_governance();
     for (index, amendment) in governance.amendments.iter().enumerate() {
         let record = &governance.amendment_activation_records[index];
         if record.amendment_id != amendment.amendment_id {
@@ -3282,7 +4679,9 @@ pub(super) fn verify_governance_amendment_activation_records(
         replay.apply(amendment.clone());
     }
 
-    let active_validator_count_mismatch = governance.validator_registry_updates.is_empty()
+    // Profile membership is verified against the scheduled roster at the committed tip.
+    let active_validator_count_mismatch = genesis.validator_profile.is_none()
+        && governance.validator_registry_updates.is_empty()
         && replay.active_validator_count != governance.active_validator_count;
     let authority_mode_mismatch = governance.cobalt_authority_transitions.is_empty()
         && replay.authority_mode != governance.authority_mode;
@@ -3373,7 +4772,10 @@ pub(super) fn verify_governance_amendment_supersession_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_supersessions(&governance.amendments);
+    let expected = expected_governance_amendment_supersessions_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_supersession_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3381,16 +4783,18 @@ pub(super) fn verify_governance_amendment_supersession_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_superseding_ids = HashSet::new();
-    for (index, (superseded, superseding)) in expected.iter().enumerate() {
+    for (index, (superseded, superseding, replayed_previous_value)) in expected.iter().enumerate() {
         let record = &governance.amendment_supersession_records[index];
-        verify_governance_amendment_supersession_record(
-            genesis,
+        verify_governance_amendment_supersession_record_for_domain_with_previous(
+            &domain,
             superseded,
             superseding,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.supersession_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3408,44 +4812,37 @@ pub(super) fn verify_governance_amendment_supersession_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_supersessions(
+pub(super) fn expected_governance_amendment_supersessions_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
-) -> Vec<(&GovernanceAmendment, &GovernanceAmendment)> {
+) -> Vec<(&GovernanceAmendment, &GovernanceAmendment, u32)> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, amendment) in amendments.iter().enumerate() {
         if let Some(previous_index) = amendments[..index]
             .iter()
-            .rposition(|previous| previous.kind == amendment.kind)
+            .rposition(|previous| same_amendment_family(&previous.kind, &amendment.kind))
         {
-            expected.push((&amendments[previous_index], amendment));
+            let replayed_previous_value =
+                governance_amendment_current_value(&replay, &amendment.kind);
+            expected.push((
+                &amendments[previous_index],
+                amendment,
+                replayed_previous_value,
+            ));
         }
+        replay.apply(amendment.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_supersession_record(
-    genesis: &Genesis,
-    superseded: &GovernanceAmendment,
-    superseding: &GovernanceAmendment,
-    record: &GovernanceAmendmentSupersessionRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_supersession_record_for_domain(
-        &domain,
-        superseded,
-        superseding,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_supersession_record_for_domain(
+pub(super) fn verify_governance_amendment_supersession_record_for_domain_with_previous(
     domain: &CobaltDomain,
     superseded: &GovernanceAmendment,
     superseding: &GovernanceAmendment,
     record: &GovernanceAmendmentSupersessionRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA {
         return Err(io::Error::new(
@@ -3465,7 +4862,7 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain(
         || record.genesis_hash != superseding.genesis_hash
         || record.protocol_version != superseding.protocol_version
         || record.kind != superseding.kind
-        || record.kind != superseded.kind
+        || !same_amendment_family(&record.kind, &superseded.kind)
         || record.new_value != superseding.value
     {
         return Err(io::Error::new(
@@ -3475,7 +4872,6 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value = recorded_superseded_current_value(&record.kind, superseded.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3526,7 +4922,10 @@ pub(super) fn verify_governance_amendment_rollback_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_rollbacks(&governance.amendments);
+    let expected = expected_governance_amendment_rollbacks_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_rollback_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3534,17 +4933,21 @@ pub(super) fn verify_governance_amendment_rollback_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_rollback_ids = HashSet::new();
-    for (index, (rolled_back, restored, rollback)) in expected.iter().enumerate() {
+    for (index, (rolled_back, restored, rollback, replayed_previous_value)) in
+        expected.iter().enumerate()
+    {
         let record = &governance.amendment_rollback_records[index];
-        verify_governance_amendment_rollback_record(
-            genesis,
+        verify_governance_amendment_rollback_record_for_domain_with_previous(
+            &domain,
             rolled_back,
             restored,
             rollback,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.rollback_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3562,62 +4965,51 @@ pub(super) fn verify_governance_amendment_rollback_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_rollbacks(
+pub(super) fn expected_governance_amendment_rollbacks_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
 ) -> Vec<(
     &GovernanceAmendment,
     &GovernanceAmendment,
     &GovernanceAmendment,
+    u32,
 )> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, rollback) in amendments.iter().enumerate() {
         let previous = &amendments[..index];
-        let Some(rolled_back_index) = previous
+        if let Some(rolled_back_index) = previous
             .iter()
-            .rposition(|existing| existing.kind == rollback.kind)
-        else {
-            continue;
-        };
-        let Some(restored_index) = previous[..rolled_back_index].iter().rposition(|existing| {
-            existing.kind == rollback.kind && existing.value == rollback.value
-        }) else {
-            continue;
-        };
-        expected.push((
-            &amendments[rolled_back_index],
-            &amendments[restored_index],
-            rollback,
-        ));
+            .rposition(|existing| same_amendment_family(&existing.kind, &rollback.kind))
+        {
+            if let Some(restored_index) =
+                previous[..rolled_back_index].iter().rposition(|existing| {
+                    existing.kind == rollback.kind && existing.value == rollback.value
+                })
+            {
+                let replayed_previous_value =
+                    governance_amendment_current_value(&replay, &rollback.kind);
+                expected.push((
+                    &amendments[rolled_back_index],
+                    &amendments[restored_index],
+                    rollback,
+                    replayed_previous_value,
+                ));
+            }
+        }
+        replay.apply(rollback.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_rollback_record(
-    genesis: &Genesis,
-    rolled_back: &GovernanceAmendment,
-    restored: &GovernanceAmendment,
-    rollback: &GovernanceAmendment,
-    record: &GovernanceAmendmentRollbackRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_rollback_record_for_domain(
-        &domain,
-        rolled_back,
-        restored,
-        rollback,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_rollback_record_for_domain(
+pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previous(
     domain: &CobaltDomain,
     rolled_back: &GovernanceAmendment,
     restored: &GovernanceAmendment,
     rollback: &GovernanceAmendment,
     record: &GovernanceAmendmentRollbackRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_ROLLBACK_SCHEMA {
         return Err(io::Error::new(
@@ -3637,7 +5029,7 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain(
         || record.chain_id != rollback.chain_id
         || record.genesis_hash != rollback.genesis_hash
         || record.protocol_version != rollback.protocol_version
-        || record.kind != rolled_back.kind
+        || !same_amendment_family(&record.kind, &rolled_back.kind)
         || record.kind != restored.kind
         || record.kind != rollback.kind
         || record.restored_value != restored.value
@@ -3650,8 +5042,6 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value =
-        recorded_superseded_current_value(&record.kind, rolled_back.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3703,9 +5093,36 @@ pub(super) fn execute_shielded_batch(
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_pool_paused: bool,
     shielded_atomic_batch_activation_height: Option<u64>,
-    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    governance: &GovernanceState,
     archive_replay: bool,
 ) -> Vec<Receipt> {
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
+        use crate::keyed_ledger::fixture_audit as audit;
+        let mut other = audit::reload(ledger);
+        let mut other_shielded = shielded.clone();
+        let run = |l: &mut LedgerState, s: &mut ShieldedState| {
+            execute_shielded_batch(
+                genesis,
+                l,
+                s,
+                batch,
+                block_height,
+                asset_execution_compatibility,
+                orchard_pool_paused,
+                shielded_atomic_batch_activation_height,
+                governance,
+                archive_replay,
+            )
+        };
+        let receipts = run(ledger, shielded);
+        assert_eq!(receipts, run(&mut other, &mut other_shielded));
+        audit::equal(ledger, &other);
+        assert_eq!(*shielded, other_shielded);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
+        return receipts;
+    }
+
     if !batch.atomic {
         return execute_shielded_batch_actions(
             genesis,
@@ -3715,8 +5132,9 @@ pub(super) fn execute_shielded_batch(
             block_height,
             asset_execution_compatibility,
             orchard_pool_paused,
-            egress_policies,
+            governance,
             archive_replay,
+            0..batch.actions.len(),
         );
     }
 
@@ -3751,8 +5169,9 @@ pub(super) fn execute_shielded_batch(
         block_height,
         asset_execution_compatibility,
         orchard_pool_paused,
-        egress_policies,
+        governance,
         archive_replay,
+        0..batch.actions.len(),
     );
     if receipts.iter().all(|receipt| receipt.accepted) {
         *ledger = trial_ledger;
@@ -3777,6 +5196,129 @@ pub(super) fn execute_shielded_batch(
         .collect()
 }
 
+pub(super) fn execute_ordered_shielded_block(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    shielded: &mut ShieldedState,
+    batch: &ShieldedActionBatch,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    governance: &GovernanceState,
+    archive: bool,
+    check_atomic: bool,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<Receipt>> {
+    with_fastpay_block_pruning(
+        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        height, effects, |ledger| execute_ordered_shielded_block_inner(genesis, ledger, shielded, batch, height, compatibility, governance, archive, check_atomic, effects),
+    )
+}
+
+fn execute_ordered_shielded_block_inner(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    shielded: &mut ShieldedState,
+    batch: &ShieldedActionBatch,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    governance: &GovernanceState,
+    archive: bool,
+    check_atomic: bool,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<Receipt>> {
+    let validate = |receipts: &[Receipt]| {
+        pq_payment_fixture::ensure_valid(batch, receipts)?;
+        if check_atomic {
+            ensure_atomic_shielded_batch_accepted(batch, receipts)?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    let root_action = |action: &ShieldedAction| match action {
+        ShieldedAction::AssetOrchardIngressV1(p) => {
+            p.burn_transaction.unsigned.uses_root_authority()
+        }
+        ShieldedAction::AssetOrchardIngressV2(p) => {
+            p.burn_transaction.unsigned.uses_root_authority()
+        }
+        _ => false,
+    };
+    let root_count = if genesis.root_account_hash.is_some() {
+        let boundary = batch.actions.iter().take_while(|a| root_action(a)).count();
+        if batch.actions[boundary..].iter().any(root_action) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shielded inputs are not in account authority order",
+            ));
+        }
+        boundary
+    } else {
+        0
+    };
+    let atomic_height = governance.shielded_atomic_batch_activation_height();
+    if genesis.root_account_hash.is_none() || effects.is_empty() {
+        let receipts = execute_shielded_batch(
+            genesis,
+            ledger,
+            shielded,
+            batch,
+            height,
+            compatibility,
+            governance.orchard_pool_paused,
+            atomic_height,
+            governance,
+            archive,
+        );
+        validate(&receipts)?;
+        return Ok(receipts);
+    }
+    if batch.atomic && atomic_height.is_none_or(|h| height < h) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shielded_atomic_batch_not_active",
+        ));
+    }
+    let [_, roots, daily] = crate::account_direct::phases(ledger, effects)?;
+    let mut staged_ledger = ledger.clone();
+    let mut staged_pool = shielded.clone();
+    let mut receipts = Vec::with_capacity(batch.actions.len() + effects.len());
+    let mut payload = Vec::with_capacity(batch.actions.len());
+    for (group, range) in [
+        (roots, 0..root_count),
+        (daily, root_count..batch.actions.len()),
+    ] {
+        receipts.extend(crate::account_direct::settle(
+            &mut staged_ledger,
+            &staged_pool,
+            &group,
+            governance.fastpay_fee_v1_activation_height(),
+            height,
+        )?);
+        if !range.is_empty() {
+            let rows = execute_shielded_batch_actions(
+                genesis,
+                &mut staged_ledger,
+                &mut staged_pool,
+                batch,
+                height,
+                compatibility,
+                governance.orchard_pool_paused,
+                governance,
+                archive,
+                range,
+            );
+            payload.extend(rows.iter().cloned());
+            receipts.extend(rows);
+        }
+    }
+    validate(&payload)?;
+    if batch.atomic {
+        ensure_atomic_shielded_batch_accepted(batch, &payload)?;
+    }
+    *ledger = staged_ledger;
+    *shielded = staged_pool;
+    Ok(receipts)
+}
+
 pub(super) fn ensure_atomic_shielded_batch_accepted(
     batch: &ShieldedActionBatch,
     receipts: &[Receipt],
@@ -3791,12 +5333,19 @@ pub(super) fn ensure_atomic_shielded_batch_accepted(
         ));
     }
     if let Some(receipt) = receipts.iter().find(|receipt| !receipt.accepted) {
+        // Earlier successful actions acquire rollback receipts. Preserve that
+        // status and report the action that caused the rollback as well.
+        let mut reason = receipt.code.clone();
+        if reason == "atomic_batch_aborted" {
+            if let Some(cause) = receipts.iter().find(|r| !r.accepted && r.code != reason) {
+                reason.push_str(" (");
+                reason.push_str(&cause.code);
+                reason.push(')');
+            }
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "atomic shielded batch rejected before proposal: {}",
-                receipt.code
-            ),
+            format!("atomic shielded batch rejected before proposal: {reason}"),
         ));
     }
     Ok(())
@@ -3810,14 +5359,22 @@ fn execute_shielded_batch_actions(
     block_height: u64,
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_pool_paused: bool,
-    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    governance: &GovernanceState,
     archive_replay: bool,
+    range: std::ops::Range<usize>,
 ) -> Vec<Receipt> {
-    if orchard_pool_paused {
+    let isolated_pq_batch = batch.atomic
+        && batch
+            .actions
+            .iter()
+            .all(|action| matches!(action, ShieldedAction::PqPaymentV1(_)));
+    if orchard_pool_paused && !isolated_pq_batch {
         return batch
             .actions
             .iter()
             .enumerate()
+            .skip(range.start)
+            .take(range.len())
             .map(|(index, _)| {
                 Receipt::rejected(
                     shielded_action_rejection_id(&batch.batch_id, index, "orchard_pool_paused"),
@@ -3827,12 +5384,47 @@ fn execute_shielded_batch_actions(
             })
             .collect();
     }
-    let mut receipts = Vec::with_capacity(batch.actions.len());
+    let mut receipts = Vec::with_capacity(range.len());
     let genesis_hash_hex = genesis_hash(genesis);
     let debug_pool_enabled =
         debug_shielded_pool_enabled_for_chain(&genesis.chain_id, &genesis_hash_hex);
-    for (index, action) in batch.actions.iter().enumerate() {
+    let egress_policies = governance.asset_orchard_egress_policy_registry();
+    for index in range {
+        let action = &batch.actions[index];
         let receipt = match action {
+            ShieldedAction::PqPaymentV1(payment) if batch.atomic => pq_payment_actions::apply(
+                genesis,
+                &genesis_hash_hex,
+                ledger,
+                shielded,
+                payment,
+                block_height,
+                asset_execution_compatibility,
+                governance,
+                &egress_policies,
+            )
+            .unwrap_or_else(|code| {
+                Receipt::rejected(
+                    shielded_action_rejection_id(&batch.batch_id, index, code),
+                    code,
+                    code,
+                )
+            }),
+            ShieldedAction::PqPaymentV1(_) => Receipt::rejected(
+                shielded_action_rejection_id(&batch.batch_id, index, "pq_settlement_inactive"),
+                "pq_settlement_inactive",
+                "PQ settlement awaits pool and account activation",
+            ),
+            ShieldedAction::PqFixtureHop { payment_hex } => {
+                match pq_payment_fixture::apply(&genesis_hash_hex, shielded, payment_hex) {
+                    Ok(id) => Receipt::accepted(id, "PFSH02 fixture hop"),
+                    Err(code) => Receipt::rejected(
+                        shielded_action_rejection_id(&batch.batch_id, index, code),
+                        code,
+                        code,
+                    ),
+                }
+            }
             ShieldedAction::Mint(action) => {
                 if !archive_replay {
                     legacy_cleartext_shielded_action_disabled_receipt(
@@ -3949,6 +5541,8 @@ fn execute_shielded_batch_actions(
                 &batch.batch_id,
                 index,
                 action,
+                block_height,
+                asset_execution_compatibility,
             ),
             ShieldedAction::ShieldedSwapV1(action) => execute_shielded_swap_action(
                 genesis,
@@ -4002,8 +5596,11 @@ fn execute_shielded_batch_actions(
                 ledger,
                 shielded,
                 &batch.batch_id,
+                block_height,
                 index,
                 action,
+                &egress_policies,
+                asset_execution_compatibility,
             ),
             ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
                 execute_asset_orchard_private_egress_action(
@@ -4014,8 +5611,9 @@ fn execute_shielded_batch_actions(
                     block_height,
                     index,
                     action,
-                    egress_policies,
+                    &egress_policies,
                     archive_replay,
+                    asset_execution_compatibility,
                 )
             }
             ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(action) => {
@@ -4028,6 +5626,7 @@ fn execute_shielded_batch_actions(
                     index,
                     action,
                     archive_replay,
+                    asset_execution_compatibility,
                 )
             }
             ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(action) => {
@@ -4040,6 +5639,7 @@ fn execute_shielded_batch_actions(
                     index,
                     action,
                     archive_replay,
+                    asset_execution_compatibility,
                 )
             }
         };
@@ -4216,7 +5816,17 @@ pub(super) fn execute_orchard_deposit_shielded_action(
     batch_id: &str,
     index: usize,
     payload: &OrchardDepositActionPayload,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if let Err(error) = check_native_orchard_deposit_launch(genesis) {
+        let code = "orchard_private_pool_disabled_at_launch";
+        return Receipt::rejected(
+            shielded_action_rejection_id(batch_id, index, code),
+            code,
+            error.to_string(),
+        );
+    }
     if let Err(error) = validate_orchard_deposit_payload(payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "orchard_deposit_bad_payload"),
@@ -4270,7 +5880,13 @@ pub(super) fn execute_orchard_deposit_shielded_action(
         }
     };
     match apply_verified_orchard_deposit_action_to_state(
-        genesis, ledger, shielded, &action, &verified, payload,
+        genesis,
+        ledger,
+        shielded,
+        &action,
+        &verified,
+        payload,
+        OrchardDepositBindingRule::at(genesis, asset_execution_compatibility, block_height),
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -4302,7 +5918,14 @@ pub(super) fn execute_asset_orchard_ingress_action(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v1_state_payload(payload),
+        &asset_orchard_ingress_v1_state_payload(
+            asset_orchard_ingress_delivery_hash(
+                genesis,
+                asset_execution_compatibility,
+                block_height,
+            ),
+            payload,
+        ),
         block_height,
         asset_execution_compatibility,
     ) {
@@ -4332,11 +5955,51 @@ pub(super) fn execute_asset_orchard_ingress_v2_action(
             error.to_string(),
         );
     }
+    if asset_execution_compatibility
+        .orchard_ingress_binding_v1_activation_height
+        .is_none()
+    {
+        if payload.commitment_opening.is_some() {
+            return Receipt::rejected(
+                shielded_action_rejection_id(
+                    batch_id,
+                    index,
+                    ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+                ),
+                ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+                "AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+                    .to_string(),
+            );
+        }
+    } else if asset_execution_compatibility.orchard_ingress_binding_v1_active(block_height)
+        || payload.commitment_opening.is_some()
+    {
+        // Once the activation height is scheduled (all validators upgraded),
+        // clients attach commitment_opening during the pre-activation window;
+        // verify any attached opening immediately while still accepting
+        // in-flight legacy deposits without an opening until activation height.
+        if let Err((code, message)) =
+            validate_asset_orchard_ingress_v2_commitment_binding(genesis, payload)
+        {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     match apply_asset_orchard_ingress_action_to_state(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v2_state_payload(payload),
+        &asset_orchard_ingress_v2_state_payload(
+            asset_orchard_ingress_delivery_hash(
+                genesis,
+                asset_execution_compatibility,
+                block_height,
+            ),
+            payload,
+        ),
         block_height,
         asset_execution_compatibility,
     ) {
@@ -4354,9 +6017,26 @@ pub(super) fn execute_asset_orchard_egress_action(
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
     batch_id: &str,
+    block_height: u64,
     index: usize,
     payload: &AssetOrchardEgressActionPayload,
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if compatibility.orchard_ingress_binding_v1_active(block_height) {
+        if let Some((code, message)) = asset_orchard_egress_policy_refusal_for_fields(
+            egress_policies,
+            &payload.asset_id,
+            None,
+            block_height,
+        ) {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     if let Err(error) = validate_asset_orchard_egress_payload_for_genesis(genesis, payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "asset_orchard_egress_bad_payload"),
@@ -4364,13 +6044,59 @@ pub(super) fn execute_asset_orchard_egress_action(
             error.to_string(),
         );
     }
-    match apply_asset_orchard_egress_action_to_state(genesis, ledger, shielded, payload) {
+    match apply_asset_orchard_egress_action_to_state(
+        genesis,
+        ledger,
+        shielded,
+        payload,
+        block_height,
+        compatibility,
+    ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "asset_orchard_egress_apply_error"),
             "asset_orchard_egress_apply_error",
             error.to_string(),
         ),
+    }
+}
+
+fn asset_orchard_egress_policy_refusal_for_fields(
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    asset_id: &str,
+    policy_binding: Option<(&str, &str)>,
+    block_height: u64,
+) -> Option<(&'static str, String)> {
+    match egress_policies.record_at(asset_id, block_height) {
+        Some(record) => match policy_binding {
+            Some((policy_id, disclosure_hash))
+                if policy_id == record.policy_id
+                    && disclosure_hash == record.disclosure_schema_hash =>
+            {
+                None
+            }
+            Some(_) => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+            None => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "disclosed egress cannot bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+        },
+        None if egress_policies.activated_at(block_height) => Some((
+            "asset_orchard_egress_policy_not_governed",
+            format!(
+                "asset {asset_id} has no governed egress policy in force at height {block_height}"
+            ),
+        )),
+        None => None,
     }
 }
 
@@ -4385,27 +6111,12 @@ pub(super) fn asset_orchard_egress_policy_refusal(
     payload: &AssetOrchardPrivateEgressActionPayload,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
-    match egress_policies.record_at(&payload.asset_id, block_height) {
-        Some(record) => (payload.policy_id != record.policy_id
-            || payload.disclosure_hash != record.disclosure_schema_hash)
-            .then(|| {
-                (
-                    "asset_orchard_egress_policy_mismatch",
-                    format!(
-                        "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
-                        record.policy_id, record.disclosure_schema_hash, record.asset_id
-                    ),
-                )
-            }),
-        None if egress_policies.activated_at(block_height) => Some((
-            "asset_orchard_egress_policy_not_governed",
-            format!(
-                "asset {} has no governed egress policy in force at height {block_height}",
-                payload.asset_id
-            ),
-        )),
-        None => None,
-    }
+    asset_orchard_egress_policy_refusal_for_fields(
+        egress_policies,
+        &payload.asset_id,
+        Some((&payload.policy_id, &payload.disclosure_hash)),
+        block_height,
+    )
 }
 
 pub(super) fn execute_asset_orchard_private_egress_action(
@@ -4418,6 +6129,7 @@ pub(super) fn execute_asset_orchard_private_egress_action(
     payload: &AssetOrchardPrivateEgressActionPayload,
     egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
     archive_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     // Checked first: it reads only the public asset, policy and disclosure
     // fields, and it is inert until governance writes a record or activation.
@@ -4430,7 +6142,12 @@ pub(super) fn execute_asset_orchard_private_egress_action(
             message,
         );
     }
-    if let Err(error) = validate_asset_orchard_private_egress_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_egress_payload_for_cutover(
+        genesis,
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -4454,6 +6171,8 @@ pub(super) fn execute_asset_orchard_private_egress_action(
         payload,
         archived_pre_repin,
         archive_replay,
+        block_height,
+        compatibility,
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -4477,7 +6196,23 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
     index: usize,
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
     archive_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if let Some(route) = ledger.pftl_uniswap_route(&payload.route_id) {
+        if let Err((code, message)) = ensure_shielded_entry_allowed_with_compatibility(
+            ledger,
+            &payload.subscriber,
+            &route.native_nav_asset_id,
+            block_height,
+            compatibility,
+        ) {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     // Private-primary issuance replays through the live transition. The
     // certificate-bound wan-devnet-2 archive list changes only the historical
     // supply calculation; proof, policy, nullifier, state, and receipt checks
@@ -4489,7 +6224,11 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
             batch_id,
             false,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_issue_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -4507,6 +6246,7 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
         payload,
         block_height,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -4530,6 +6270,7 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
     index: usize,
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     archive_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     // Redemption uses the same bounded archive supply calculation as issue;
     // current/live execution always keeps the strict spread-inclusive rule.
@@ -4540,7 +6281,11 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
             batch_id,
             true,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -4558,6 +6303,7 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
         payload,
         block_height,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -4750,11 +6496,14 @@ pub(super) fn execute_shielded_swap_action(
                 );
             }
         };
-        let verified_result = if archive_replay {
-            verify_serialized_asset_orchard_swap_action_for_archive_replay(&action, &domain)
-        } else {
-            verify_serialized_asset_orchard_swap_action(&action, &domain)
-        };
+        let sound_circuits_active =
+            asset_execution_compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+        let verified_result = verify_serialized_asset_orchard_swap_action_for_execution(
+            &action,
+            &domain,
+            sound_circuits_active,
+            archive_replay,
+        );
         let verified = match verified_result {
             Ok(verified) => verified,
             Err(error) => {
@@ -5255,8 +7004,36 @@ pub(super) fn execute_bridge_batch(
     governed_witness_epoch: u32,
     validator_registry: &ValidatorRegistry,
 ) -> Vec<Receipt> {
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
+        let mut other = bridge.clone();
+        let run = |b: &mut BridgeState| {
+            execute_bridge_batch(
+                genesis,
+                b,
+                batch,
+                governed_witness_epoch,
+                validator_registry,
+            )
+        };
+        let receipts = run(bridge);
+        assert_eq!(receipts, run(&mut other));
+        assert_eq!(*bridge, other);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
+        return receipts;
+    }
+
     let mut receipts = Vec::with_capacity(batch.actions.len());
     for (index, action) in batch.actions.iter().enumerate() {
+        // Each simulation domain can have several updates over its lifetime.
+        let domain_receipt = |domain_id: String| match genesis.root_account_hash {
+            Some(hash) => bytes_to_hex(&hash.digest(&[
+                b"postfiat.bridge.domain-action.v2",
+                batch.batch_id.as_bytes(),
+                &(index as u64).to_be_bytes(),
+            ])),
+            None => domain_id,
+        };
         let receipt = match action {
             BridgeAction::Domain(action) => match upsert_domain_with_metadata(
                 bridge,
@@ -5271,7 +7048,10 @@ pub(super) fn execute_bridge_batch(
                     outbound_cap: action.outbound_cap,
                 },
             ) {
-                Ok(domain) => Receipt::accepted(domain.domain_id, "bridge domain action applied"),
+                Ok(domain) => Receipt::accepted(
+                    domain_receipt(domain.domain_id),
+                    "bridge domain action applied",
+                ),
                 Err(error) => Receipt::rejected(
                     bridge_action_rejection_id(&batch.batch_id, index, error.code()),
                     error.code(),
@@ -5316,7 +7096,11 @@ pub(super) fn execute_bridge_batch(
                         witness_epoch: action.witness_epoch,
                         witness_attestation: action.witness_attestation.clone(),
                     };
-                    match apply_simulated_transfer(bridge, request) {
+                    match postfiat_bridge::apply_simulated_transfer_for_profile(
+                        bridge,
+                        request,
+                        genesis.validator_profile.is_some(),
+                    ) {
                         Ok(transfer) => Receipt::accepted(
                             transfer.transfer_id,
                             "bridge transfer action applied",
@@ -5332,7 +7116,7 @@ pub(super) fn execute_bridge_batch(
             BridgeAction::Pause(action) => {
                 match set_domain_paused(bridge, &action.domain_id, action.paused) {
                     Ok(domain) => Receipt::accepted(
-                        domain.domain_id,
+                        domain_receipt(domain.domain_id),
                         if action.paused {
                             "bridge pause action applied"
                         } else {

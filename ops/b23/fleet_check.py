@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".scratch-deposit"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ops" / "b23" / "helpers"))
 import pftl  # noqa: E402
 
 SHAS = {"3039c21af67420a9": "abc228ed(rel4)", "092314967d021c2f": "ca287e65(rel3)", "b4a6d3fc3d6d0b45": "7b4d850d(rel2)", "c822bac5fd087eed": "bbefee80(rel1)", "35513b7ce319162e": "5d13c775(r2-1)"}

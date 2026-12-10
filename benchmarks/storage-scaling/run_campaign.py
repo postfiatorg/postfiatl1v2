@@ -2302,6 +2302,7 @@ def setup_seed(
         shutil.copyfile(validator_key_file, staged_validator_keys)
         staged_validator_keys.chmod(0o600)
 
+    faucet_key = private / "faucet_key.json"
     init_command = [
         str(node_bin),
         "init-consensus-v2",
@@ -2315,6 +2316,8 @@ def setup_seed(
         str(VALIDATORS),
         "--activation-height",
         str(CONSENSUS_ACTIVATION_HEIGHT),
+        "--faucet-key-output",
+        str(faucet_key),
     ]
     if storage_activation_height is not None:
         init_command.extend(
@@ -2369,6 +2372,8 @@ def setup_seed(
             "batch-transfer",
             "--data-dir",
             str(seed),
+            "--key-file",
+            str(faucet_key),
             "--to",
             wallet_address,
             "--amount",

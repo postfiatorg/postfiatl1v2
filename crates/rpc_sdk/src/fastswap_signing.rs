@@ -1,29 +1,51 @@
-use crate::{derive_wallet_key_pair, WalletBackupFile, WalletSdkError};
-use postfiat_crypto_provider::{
-    address_from_public_key, ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
-};
+#[cfg(test)]
+use crate::derive_wallet_key_pair;
+use crate::{WalletAccount, WalletFeeLimit, WalletSdkError};
+#[cfg(test)]
+use postfiat_crypto_provider::{address_from_public_key, ml_dsa_65_verify_with_context};
 use postfiat_types::{
     FastAssetControlCommandV1, FastLaneDepositV1, FastLanePrimaryOperationV1,
     FastLanePrimaryTransactionV1, FastSwapAuthorizationV1, FastSwapIntentV1, OwnedDepositV1,
     SignedFastAssetControlCommandV1, SignedFastLaneDepositV1, SignedFastSwapIntentV1,
     SignedOwnedDepositV1, FASTLANE_ASSET_CONTROL_CONTEXT_V1, FASTLANE_DEPOSIT_CONTEXT_V1,
-    FASTSWAP_INTENT_CONTEXT_V1, FASTSWAP_ML_DSA_65, OWNED_DEPOSIT_CONTEXT_V1,
+    FASTSWAP_INTENT_CONTEXT_V1, OWNED_DEPOSIT_CONTEXT_V1,
 };
+
+#[cfg(test)]
+use postfiat_types::FASTSWAP_ML_DSA_65;
+
+fn lane_key(
+    account: WalletAccount<'_>,
+    domain: &postfiat_types::FastSwapChainDomainV1,
+) -> Result<postfiat_crypto_provider::SignatureKeyPair, WalletSdkError> {
+    account.key(
+        &domain.chain_id,
+        &postfiat_crypto_provider::bytes_to_hex(&domain.genesis_hash.0),
+        domain.protocol_version,
+    )
+}
 
 /// Sign one canonical consensus-to-FastLane deposit without changing its
 /// source, destination owner, asset rule, amount, sequence, fee, or nonce.
-pub fn wallet_sign_fastlane_deposit(
-    source_backup: &WalletBackupFile,
+pub fn wallet_sign_fastlane_deposit<'a>(
+    source_backup: impl Into<WalletAccount<'a>>,
     deposit: FastLaneDepositV1,
 ) -> Result<SignedFastLaneDepositV1, WalletSdkError> {
-    if source_backup.chain_id != deposit.domain.chain_id {
-        return Err(WalletSdkError::new(
-            "FastLane deposit chain_id does not match source wallet backup",
-        ));
-    }
-    let key = derive_wallet_key_pair(source_backup)?;
+    wallet_sign_fastlane_deposit_with_fee_limit(WalletFeeLimit::default(), source_backup, deposit)
+}
+
+pub fn wallet_sign_fastlane_deposit_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    source_backup: impl Into<WalletAccount<'a>>,
+    deposit: FastLaneDepositV1,
+) -> Result<SignedFastLaneDepositV1, WalletSdkError> {
+    fee_limit.check(deposit.fee_pft)?;
+    let source_backup = source_backup.into();
+    let mut deposit = deposit;
+    deposit.everyday_intent = source_backup.everyday_intent(deposit.everyday_intent)?;
+    let key = lane_key(source_backup, &deposit.domain)?;
     if key.public_key != deposit.source_pubkey
-        || address_from_public_key(&key.public_key) != deposit.source_address
+        || source_backup.address(&key.public_key) != deposit.source_address
     {
         return Err(WalletSdkError::new(
             "FastLane deposit source does not match wallet backup",
@@ -32,43 +54,40 @@ pub fn wallet_sign_fastlane_deposit(
     let signing_bytes = deposit
         .signing_bytes()
         .map_err(|error| WalletSdkError::new(format!("invalid FastLane deposit: {error:?}")))?;
-    let signature = ml_dsa_65_sign_with_context(
-        &key.private_key,
-        &signing_bytes,
+    let signature = source_backup.sign(
+        &key,
         FASTLANE_DEPOSIT_CONTEXT_V1,
-    )
-    .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify_with_context(
-        &key.public_key,
         &signing_bytes,
-        &signature,
-        FASTLANE_DEPOSIT_CONTEXT_V1,
-    ) {
-        return Err(WalletSdkError::new(
-            "FastLane deposit wallet signature self-verification failed",
-        ));
-    }
+        "wallet signature self-verification failed",
+    )?;
     Ok(SignedFastLaneDepositV1 {
         deposit,
-        algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
+        algorithm_id: key.scheme.algorithm_id().into(),
         signature,
     })
 }
 
 /// Sign a consensus-ordered account-to-FastPay deposit and return the exact
 /// primary-lane transaction submitted by the wallet.
-pub fn wallet_sign_owned_deposit(
-    source_backup: &WalletBackupFile,
+pub fn wallet_sign_owned_deposit<'a>(
+    source_backup: impl Into<WalletAccount<'a>>,
     deposit: OwnedDepositV1,
 ) -> Result<FastLanePrimaryTransactionV1, WalletSdkError> {
-    if source_backup.chain_id != deposit.domain.chain_id {
-        return Err(WalletSdkError::new(
-            "owned deposit chain_id does not match source wallet backup",
-        ));
-    }
-    let key = derive_wallet_key_pair(source_backup)?;
+    wallet_sign_owned_deposit_with_fee_limit(WalletFeeLimit::default(), source_backup, deposit)
+}
+
+pub fn wallet_sign_owned_deposit_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    source_backup: impl Into<WalletAccount<'a>>,
+    deposit: OwnedDepositV1,
+) -> Result<FastLanePrimaryTransactionV1, WalletSdkError> {
+    fee_limit.check(deposit.fee_pft)?;
+    let source_backup = source_backup.into();
+    let mut deposit = deposit;
+    deposit.everyday_intent = source_backup.everyday_intent(deposit.everyday_intent)?;
+    let key = lane_key(source_backup, &deposit.domain)?;
     if key.public_key != deposit.source_pubkey
-        || address_from_public_key(&key.public_key) != deposit.source_address
+        || source_backup.address(&key.public_key) != deposit.source_address
     {
         return Err(WalletSdkError::new(
             "owned deposit source does not match wallet backup",
@@ -77,24 +96,17 @@ pub fn wallet_sign_owned_deposit(
     let signing_bytes = deposit
         .signing_bytes()
         .map_err(|error| WalletSdkError::new(format!("invalid owned deposit: {error:?}")))?;
-    let signature =
-        ml_dsa_65_sign_with_context(&key.private_key, &signing_bytes, OWNED_DEPOSIT_CONTEXT_V1)
-            .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify_with_context(
-        &key.public_key,
-        &signing_bytes,
-        &signature,
+    let signature = source_backup.sign(
+        &key,
         OWNED_DEPOSIT_CONTEXT_V1,
-    ) {
-        return Err(WalletSdkError::new(
-            "owned deposit wallet signature self-verification failed",
-        ));
-    }
+        &signing_bytes,
+        "wallet signature self-verification failed",
+    )?;
     Ok(FastLanePrimaryTransactionV1 {
         operation: FastLanePrimaryOperationV1::OwnedDeposit {
             signed: SignedOwnedDepositV1 {
                 deposit,
-                algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
+                algorithm_id: key.scheme.algorithm_id().into(),
                 signature,
             },
         },
@@ -104,45 +116,31 @@ pub fn wallet_sign_owned_deposit(
 /// Sign one canonical issuer-control command with the wallet key named by the
 /// command. The command is never rewritten: chain domain, object version,
 /// action, expiry, and nonce are all signature-bound.
-pub fn wallet_sign_fast_asset_control_command(
-    issuer_backup: &WalletBackupFile,
+pub fn wallet_sign_fast_asset_control_command<'a>(
+    issuer_backup: impl Into<WalletAccount<'a>>,
     command: FastAssetControlCommandV1,
 ) -> Result<SignedFastAssetControlCommandV1, WalletSdkError> {
     let signing_bytes = command.canonical_bytes().map_err(|error| {
         WalletSdkError::new(format!("invalid FastLane asset-control command: {error:?}"))
     })?;
-    if issuer_backup.chain_id != command.domain.chain.chain_id {
-        return Err(WalletSdkError::new(
-            "asset-control chain_id does not match issuer wallet backup",
-        ));
-    }
-    let key = derive_wallet_key_pair(issuer_backup)?;
+    let issuer_backup = issuer_backup.into();
+    let key = lane_key(issuer_backup, &command.domain.chain)?;
     if key.public_key != command.issuer_control_pubkey
-        || address_from_public_key(&key.public_key) != command.issuer_address
+        || issuer_backup.address(&key.public_key) != command.issuer_address
     {
         return Err(WalletSdkError::new(
             "asset-control issuer does not match wallet backup",
         ));
     }
-    let signature = ml_dsa_65_sign_with_context(
-        &key.private_key,
-        &signing_bytes,
+    let signature = issuer_backup.sign(
+        &key,
         FASTLANE_ASSET_CONTROL_CONTEXT_V1,
-    )
-    .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify_with_context(
-        &key.public_key,
         &signing_bytes,
-        &signature,
-        FASTLANE_ASSET_CONTROL_CONTEXT_V1,
-    ) {
-        return Err(WalletSdkError::new(
-            "asset-control wallet signature self-verification failed",
-        ));
-    }
+        "wallet signature self-verification failed",
+    )?;
     Ok(SignedFastAssetControlCommandV1 {
         command,
-        algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
+        algorithm_id: key.scheme.algorithm_id().into(),
         signature,
     })
 }
@@ -150,24 +148,34 @@ pub fn wallet_sign_fast_asset_control_command(
 /// Dual-sign one already-quoted canonical FastSwap intent. This function does
 /// not select objects, change amounts, or requote: both wallets sign the same
 /// immutable economic preimage after their roles and chain are verified.
-pub fn wallet_dual_sign_fastswap_intent(
-    owner_0_backup: &WalletBackupFile,
-    owner_1_backup: &WalletBackupFile,
+pub fn wallet_dual_sign_fastswap_intent<'a>(
+    owner_0_backup: impl Into<WalletAccount<'a>>,
+    owner_1_backup: impl Into<WalletAccount<'a>>,
     intent: FastSwapIntentV1,
 ) -> Result<SignedFastSwapIntentV1, WalletSdkError> {
+    wallet_dual_sign_fastswap_intent_with_fee_limit(
+        WalletFeeLimit::default(),
+        owner_0_backup,
+        owner_1_backup,
+        intent,
+    )
+}
+
+pub fn wallet_dual_sign_fastswap_intent_with_fee_limit<'a>(
+    fee_limit: WalletFeeLimit,
+    owner_0_backup: impl Into<WalletAccount<'a>>,
+    owner_1_backup: impl Into<WalletAccount<'a>>,
+    intent: FastSwapIntentV1,
+) -> Result<SignedFastSwapIntentV1, WalletSdkError> {
+    fee_limit.check(intent.party_0.fee_burn_pft)?;
+    fee_limit.check(intent.party_1.fee_burn_pft)?;
     intent
         .validate_canonical_shape()
         .map_err(|error| WalletSdkError::new(format!("invalid FastSwap intent: {error:?}")))?;
-    if owner_0_backup.chain_id != intent.domain.chain.chain_id
-        || owner_1_backup.chain_id != intent.domain.chain.chain_id
-    {
-        return Err(WalletSdkError::new(
-            "FastSwap chain_id does not match both wallet backups",
-        ));
-    }
+    let accounts = [owner_0_backup.into(), owner_1_backup.into()];
     let keys = [
-        derive_wallet_key_pair(owner_0_backup)?,
-        derive_wallet_key_pair(owner_1_backup)?,
+        lane_key(accounts[0], &intent.domain.chain)?,
+        lane_key(accounts[1], &intent.domain.chain)?,
     ];
     for (role, (key, party)) in keys
         .iter()
@@ -175,32 +183,33 @@ pub fn wallet_dual_sign_fastswap_intent(
         .enumerate()
     {
         if key.public_key != party.owner_pubkey
-            || address_from_public_key(&key.public_key) != party.owner_address
+            || accounts[role].address(&key.public_key) != party.owner_address
         {
             return Err(WalletSdkError::new(format!(
                 "FastSwap party_{role} does not match its wallet backup"
             )));
         }
     }
-    let signing_bytes = intent
-        .canonical_bytes()
-        .map_err(|error| WalletSdkError::new(format!("FastSwap encoding failed: {error:?}")))?;
     let sign_and_verify = |index: usize| -> Result<Vec<u8>, String> {
-        let signature = ml_dsa_65_sign_with_context(
-            &keys[index].private_key,
-            &signing_bytes,
-            FASTSWAP_INTENT_CONTEXT_V1,
-        )
-        .map_err(|error| error.to_string())?;
-        if !ml_dsa_65_verify_with_context(
-            &keys[index].public_key,
-            &signing_bytes,
-            &signature,
-            FASTSWAP_INTENT_CONTEXT_V1,
-        ) {
-            return Err("FastSwap wallet signature self-verification failed".to_owned());
+        if let Some(terms) = intent.owner_authorities {
+            if !matches!(
+                terms[index],
+                postfiat_types::FastSwapOwnerAuthority::Everyday { .. }
+            ) {
+                return Err("the selected role requires a root authorization".into());
+            }
         }
-        Ok(signature)
+        let signing_bytes = intent
+            .owner_signing_bytes(index as u8)
+            .map_err(|error| format!("FastSwap encoding failed: {error:?}"))?;
+        accounts[index]
+            .sign(
+                &keys[index],
+                FASTSWAP_INTENT_CONTEXT_V1,
+                &signing_bytes,
+                "FastSwap wallet signature self-verification failed",
+            )
+            .map_err(|e| e.to_string())
     };
     let (signature_0, signature_1) = std::thread::scope(|scope| {
         let owner_0 = scope.spawn(|| sign_and_verify(0));
@@ -218,13 +227,13 @@ pub fn wallet_dual_sign_fastswap_intent(
         intent,
         authorization_0: FastSwapAuthorizationV1 {
             role: 0,
-            algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
+            algorithm_id: keys[0].scheme.algorithm_id().into(),
             public_key: keys[0].public_key.clone(),
             signature: signature_0,
         },
         authorization_1: FastSwapAuthorizationV1 {
             role: 1,
-            algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
+            algorithm_id: keys[1].scheme.algorithm_id().into(),
             public_key: keys[1].public_key.clone(),
             signature: signature_1,
         },
@@ -256,6 +265,7 @@ mod tests {
         let other = wallet_backup_from_master_seed(chain_id, "06".repeat(32), 0).expect("other");
         let source = derive_wallet_key_pair(&backup).expect("source key");
         let deposit = FastLaneDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: chain_id.to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([1; 48]),
@@ -291,6 +301,7 @@ mod tests {
         let other = wallet_backup_from_master_seed(chain_id, "08".repeat(32), 0).expect("other");
         let source = derive_wallet_key_pair(&backup).expect("source key");
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: chain_id.to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([9; 48]),
@@ -387,6 +398,7 @@ mod tests {
             fee_burn_pft: 1,
         };
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: FastSwapCommitteeDomainV1 {
                 chain: FastSwapChainDomainV1 {
                     chain_id: chain_id.to_owned(),
@@ -424,6 +436,50 @@ mod tests {
         assert_eq!(signed.authorization_0.public_key, key_0.public_key);
         assert_eq!(signed.authorization_1.public_key, key_1.public_key);
 
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_types::root_accounts::{everyday_lane_context, RootAddress, EVERYDAY};
+            let backups = [
+                crate::root_accounts::EverydayBackup::generate().unwrap(),
+                crate::root_accounts::EverydayBackup::generate().unwrap(),
+            ];
+            let genesis = "03".repeat(48);
+            let accounts = [0, 1].map(|index| WalletAccount::Appointed {
+                chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+                backup: &backups[index],
+                owner: RootAddress([index as u8 + 1; 32]),
+                epoch: index as u64 + 2,
+                chain_id,
+                genesis_hash: &genesis,
+                protocol_version: 1,
+            });
+            let mut rooted = intent.clone();
+            for (i, party) in [&mut rooted.party_0, &mut rooted.party_1]
+                .into_iter()
+                .enumerate()
+            {
+                party.owner_pubkey = backups[i].restore().unwrap().public_key;
+                party.owner_address = accounts[i].address(&party.owner_pubkey);
+            }
+            let signed =
+                wallet_dual_sign_fastswap_intent(accounts[0], accounts[1], rooted.clone()).unwrap();
+            for (i, auth) in [&signed.authorization_0, &signed.authorization_1]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(auth.algorithm_id, EVERYDAY.algorithm_id());
+                postfiat_crypto_provider::signature::verify(
+                    EVERYDAY,
+                    &auth.public_key,
+                    &everyday_lane_context(FASTSWAP_INTENT_CONTEXT_V1, i as u64 + 2),
+                    &rooted.canonical_bytes().unwrap(),
+                    &auth.signature,
+                )
+                .unwrap();
+            }
+            rooted.domain.chain.protocol_version += 1;
+            assert!(wallet_dual_sign_fastswap_intent(accounts[0], accounts[1], rooted).is_err());
+        }
         assert!(wallet_dual_sign_fastswap_intent(&backup_1, &backup_0, intent).is_err());
     }
 }

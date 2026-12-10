@@ -287,11 +287,11 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             })),
         ),
     ]);
-    ledger.asset_definitions = vec![asset_0.clone(), asset_1.clone()];
-    ledger.trustlines = vec![
+    ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset_0.clone(), asset_1.clone()]);
+    ledger.trustlines = postfiat_types::ledger_vec(vec![
         atomic_node_balance_row(&owner_0, &asset_0, 50),
         atomic_node_balance_row(&owner_1, &asset_1, 80),
-    ];
+    ]);
     let price_nav_profile = NavProofProfile::new(
         asset_0.issuer.clone(),
         NAV_PROFILE_VERIFIER_SP1_GROTH16,
@@ -350,8 +350,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     .expect("bridge-accounting NAV asset");
     bridge_accounting_asset.finalized_epoch = 4;
     bridge_accounting_asset.circulating_supply = 80;
-    ledger.nav_proof_profiles = vec![price_nav_profile, bridge_accounting_profile];
-    ledger.nav_assets = vec![price_nav_asset, bridge_accounting_asset];
+    ledger.nav_proof_profiles = postfiat_types::ledger_vec(vec![price_nav_profile, bridge_accounting_profile]);
+    ledger.nav_assets = postfiat_types::ledger_vec(vec![price_nav_asset, bridge_accounting_asset]);
     let (market_policy, market_envelope) =
         atomic_node_finalized_market_envelope(&asset_0.asset_id, 59, 0x31);
     ledger.market_ops_policies.push(market_policy);
@@ -368,6 +368,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: asset_0.issuer.clone(),
@@ -377,6 +379,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: asset_1.issuer.clone(),
@@ -388,12 +392,14 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     };
     let mut transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: String::new(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -417,6 +423,30 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
         bystander_key,
         transaction,
     }
+}
+
+/// Put the two issued assets and an active swap on an initialized test chain.
+pub(super) fn install_admission_swap_fixture(
+    store: &NodeStore,
+    offer_owner: &str,
+) -> (SignedAtomicSwapTransaction, SignedAtomicSwapTransaction) {
+    let fixture = atomic_node_fixture();
+    let mut swap = fixture.transaction.clone();
+    swap.unsigned.genesis_hash = genesis_hash(&store.read_genesis().expect("genesis"));
+    resign_atomic_node_transaction(&fixture, &mut swap);
+    let mut low_fee = swap.clone();
+    low_fee.unsigned.leg_1.fee = 1;
+    resign_atomic_node_transaction(&fixture, &mut low_fee);
+    let mut ledger = fixture.ledger;
+    ledger.accounts.extend(store.read_ledger().expect("funded accounts").accounts);
+    let asset = ledger.asset_definition(&swap.unsigned.leg_0.asset_id).expect("offered asset");
+    let line = atomic_node_balance_row(offer_owner, asset, 0);
+    ledger.trustlines.push(line);
+    store.write_ledger(&ledger).expect("install swap assets");
+    let mut governance = store.read_governance().expect("governance");
+    governance.apply(atomic_node_activation_amendment(1));
+    store.write_governance(&governance).expect("activate swap");
+    (swap, low_fee)
 }
 
 fn atomic_node_batch(transaction: SignedAtomicSwapTransaction) -> TransactionBatch {
@@ -569,7 +599,7 @@ fn atomic_swap_archive_replay_rejects_preactivation_without_mutation() {
         &batch,
         &block,
         &governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect_err("preactivation archive swap replayed");
     assert!(error.to_string().contains("atomic_swap_not_active"));
@@ -584,7 +614,7 @@ fn atomic_swap_archive_replay_rejects_preactivation_without_mutation() {
         &batch,
         &block,
         &active_governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect("active archive swap failed");
     assert_eq!(receipts.len(), 1);
@@ -1425,7 +1455,7 @@ fn atomic_swap_account_index_emits_two_plain_balance_rows_without_trustline_fiel
     };
     let receipt_map = receipt_by_tx_id(&receipts, &BlockLog { blocks: vec![block.clone()] })
         .expect("receipt map");
-    let rows = account_tx_rows_for_block(&block, &archive, &receipt_map)
+    let rows = account_tx_rows_for_block(false, None, &block, &archive, &receipt_map)
         .expect("atomic account rows");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].transaction_kind, ATOMIC_SWAP_TRANSACTION_KIND);
@@ -1552,7 +1582,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         }),
     );
     assert!(execute_asset_transaction(&genesis, &mut setup_ledger, &create_b, 1).accepted);
-    let mut assets = setup_ledger.asset_definitions.clone();
+    let mut assets = setup_ledger.asset_definitions.to_vec();
     assets.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
     let asset_0 = assets[0].clone();
     let asset_1 = assets[1].clone();
@@ -1798,6 +1828,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0_file.address.clone(),
             recipient: owner_1_file.address.clone(),
             issuer: asset_0.issuer.clone(),
@@ -1807,6 +1839,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             fee: 10_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1_file.address.clone(),
             recipient: owner_0_file.address.clone(),
             issuer: asset_1.issuer.clone(),
@@ -1819,6 +1853,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     let signing_bytes = unsigned.signing_bytes();
     let transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_0_file.public_key_hex.clone(),
@@ -1828,6 +1863,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             ),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_1_file.public_key_hex.clone(),
@@ -2090,4 +2126,99 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         fs::remove_dir_all(data_dir).expect("remove atomic journal directory");
     }
     fs::remove_dir_all(seed_data_dir).expect("remove atomic journal seed directory");
+}
+
+/// Once the asset gate is active, the asset fee quote prices a new asset
+/// transaction on the ledger admission executes it on: a pending atomic swap
+/// that later creates the recipient's line does not lower the quote.
+#[test]
+fn asset_fee_quote_prices_on_the_asset_admission_prefix_after_the_asset_gate() {
+    let mut fixture = atomic_node_fixture();
+    let leg = fixture.transaction.unsigned.leg_0.clone();
+    let asset = fixture
+        .ledger
+        .asset_definition(&leg.asset_id)
+        .expect("leg asset")
+        .clone();
+    let bystander = address_from_public_key(&fixture.bystander_key.public_key);
+    fixture
+        .ledger
+        .trustlines
+        .push(atomic_node_balance_row(&bystander, &asset, 1));
+    fixture
+        .ledger
+        .nav_assets
+        .iter_mut()
+        .find(|nav| nav.asset_id == asset.asset_id)
+        .expect("nav asset")
+        .circulating_supply += 1;
+    let (data_dir, store) = active_atomic_node_store(&fixture, "quote-admission-prefix");
+    store
+        .write_shielded(&ShieldedState::empty())
+        .expect("write shielded");
+    let mut governance = store.read_governance().expect("read governance");
+    let mut gate = atomic_node_activation_amendment(1);
+    gate.kind = postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT.to_string();
+    gate.amendment_id = "asset-gate-quote-prefix".to_string();
+    governance.apply(gate);
+    store.write_governance(&governance).expect("write governance");
+    let compatibility =
+        asset_execution_compatibility_for_genesis_and_governance(&fixture.genesis, &governance);
+    submit_signed_atomic_swap_transaction_json_to_mempool(
+        SignedAtomicSwapTransactionJsonSubmitOptions {
+            data_dir: data_dir.clone(),
+            signed_atomic_swap_transaction_json: serde_json::to_string(&fixture.transaction)
+                .expect("encode swap"),
+        },
+    )
+    .expect("pending atomic swap admitted");
+    assert!(fixture
+        .ledger
+        .trustline_for_account_asset(&leg.recipient, &asset.asset_id)
+        .is_none());
+    let operation = AssetTransactionOperation::IssuedPayment(IssuedPaymentOperation {
+        from: bystander.clone(),
+        to: leg.recipient.clone(),
+        asset_id: asset.asset_id.clone(),
+        issuer: asset.issuer.clone(),
+        amount: 1,
+    });
+    let quote = asset_fee_quote(AssetFeeQuoteOptions {
+        data_dir: data_dir.clone(),
+        source: bystander.clone(),
+        operation_json: serde_json::to_string(&operation).expect("encode operation"),
+        sequence: None,
+    })
+    .expect("quote");
+    let mut signed = quote_signed_asset_transaction(
+        &fixture.genesis,
+        bystander,
+        quote.minimum_fee,
+        quote.sequence,
+        operation,
+    )
+    .expect("quoted transaction");
+    signed.public_key_hex = bytes_to_hex(&fixture.bystander_key.public_key);
+    signed.signature_hex = bytes_to_hex(
+        &ml_dsa_65_sign(
+            &fixture.bystander_key.private_key,
+            &signed.unsigned.signing_bytes(),
+        )
+        .expect("sign"),
+    );
+    let execution_minimum =
+        postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+            &fixture.ledger,
+            &signed,
+            1,
+            compatibility,
+        );
+    assert_eq!(quote.state_expansion_fee, TRUSTLINE_STATE_EXPANSION_FEE);
+    assert_eq!(quote.minimum_fee, execution_minimum);
+    submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+        data_dir: data_dir.clone(),
+        signed_asset_transaction_json: serde_json::to_string(&signed).expect("encode payment"),
+    })
+    .expect("the quoted fee is admitted");
+    fs::remove_dir_all(data_dir).expect("cleanup");
 }

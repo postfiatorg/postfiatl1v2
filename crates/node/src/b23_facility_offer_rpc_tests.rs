@@ -59,6 +59,8 @@ fn rpc_serve_offer_preview_reuses_live_redb_handle() {
         offer_id: "42".repeat(48),
     });
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id,
         genesis_hash: postfiat_execution::genesis_hash(&store.read_genesis().unwrap()),
         protocol_version: genesis.protocol_version,
@@ -121,6 +123,8 @@ fn rpc_serve_offer_preview_reuses_live_redb_handle() {
                 max_child_dispatch_concurrent: 2,
                 max_child_dispatch_per_peer: 2,
                 keep_alive: false,
+                rpc_profile: RpcServeProfile::Standard,
+                max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
             },
             Some(listener),
         )

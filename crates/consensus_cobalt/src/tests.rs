@@ -27,6 +27,38 @@
     }
 
     #[test]
+    fn pq_off_domain_matches_base_unknown_kind() {
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into()]);
+        for kind in ["pq_payment_rehearsal_v1:fee:6", &format!("pq_private_fee_withdraw_v1:pf{}", "22".repeat(20))] {
+            let result = ratify_governance_amendment(&test_domain(), &config, kind, 10, config.validators.clone());
+            assert_eq!(result.unwrap_err(), format!("unsupported governance amendment kind `{kind}`"));
+        }
+    }
+
+    #[test]
+    fn pq_governance_binds_the_fee_and_withdrawal_recipient() {
+        let domain = CobaltDomain {
+            chain_id: postfiat_types::PQ_REHEARSAL_CHAIN_ID.into(),
+            genesis_hash: postfiat_types::PQ_REHEARSAL_GENESIS_HASH.into(),
+            ..test_domain()
+        };
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into(), "validator-1".into()]);
+        let schedule = "pq_payment_rehearsal_v1:fee:17".to_string();
+        let withdrawal = format!("pq_private_fee_withdraw_v1:pf{}", "22".repeat(20));
+        for kind in [&schedule, &withdrawal] {
+            let mut amendment = ratify_governance_amendment(&domain, &config, kind, 10, config.validators.clone()).unwrap();
+            verify_governance_amendment(&domain, &amendment).unwrap();
+            amendment.kind.push('1');
+            assert!(verify_governance_amendment(&domain, &amendment).is_err());
+        }
+        for suffix in ["", "0", "01", "+1", "-1", "18446744073709551616"] {
+            assert!(validate_domain_amendment_kind(&domain, &format!("pq_payment_rehearsal_v1:fee:{suffix}")).is_err());
+        }
+        assert!(validate_amendment_value(&schedule, 0).is_ok()); // Pause.
+        assert!(validate_amendment_value(&withdrawal, 0).is_err());
+    }
+
+    #[test]
     fn governance_accepts_only_canonical_vault_bridge_route_authority_kinds() {
         assert!(validate_amendment_kind(
             GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT
@@ -1917,6 +1949,31 @@
     }
 
     #[test]
+    fn registry_committee_uses_the_declared_voting_scheme() {
+        use postfiat_crypto_provider::signature::{self, SignatureScheme};
+        use postfiat_types::validator_profile::{signer_scheme, ACTIVE, EMERGENCY};
+        for scheme in [SignatureScheme::MlDsa65, ACTIVE, EMERGENCY] {
+            if signer_scheme(scheme.algorithm_id()).is_err() {
+                continue;
+            }
+            let key = signature::keygen(scheme).unwrap();
+            let mut entry = registry_entry("validator-0", &bytes_to_hex(&key.public_key), true);
+            entry.algorithm_id = scheme.algorithm_id().into();
+            let committee =
+                CobaltSignatureCommittee::from_registry_entries(std::slice::from_ref(&entry)).unwrap();
+            assert!(committee.is_member("validator-0"));
+            if scheme != SignatureScheme::MlDsa65 {
+                let legacy = registry_entry(
+                    "validator-1",
+                    &bytes_to_hex(&test_validator_key("validator-1").public_key),
+                    true,
+                );
+                assert!(CobaltSignatureCommittee::from_registry_entries(&[entry, legacy]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn cobalt_committee_builds_from_registry_entries() {
         let entries = ["validator-0", "validator-1"]
             .iter()
@@ -3284,6 +3341,15 @@
             postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         ] {
             let activation =
                 ratify_governance_amendment(&domain, &config, kind, 4096, support.clone())

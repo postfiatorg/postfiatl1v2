@@ -1,0 +1,2097 @@
+use super::fastpay_payment_safety::{
+    commit_fastlane_primary_for_test, copy_fastpay_node_dir, rewrite_fastpay_node_id,
+};
+use super::*;
+use postfiat_crypto_provider::signature;
+use postfiat_rpc_sdk::root_accounts::{
+    sign_control, Domain, EverydayBackup, Operation, RootBackup,
+};
+use postfiat_types::{
+    root_accounts::{everyday_lane_context, ChainHash, RootAddress, EVERYDAY},
+    *,
+};
+
+pub(super) mod registrations {
+    include!("../../../types/test_support/validator_registrations.rs");
+}
+
+fn certify(dir: &Path, batch: &Path, kind: &str) -> PathBuf {
+    super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+        dir, batch, "epoch", kind, &dir.join(VALIDATOR_KEYS_FILE),
+    )
+}
+
+fn commit_control(dir: &Path, signed: &str) {
+    submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+        data_dir: dir.to_owned(),
+        signed_asset_transaction_json: signed.to_string(),
+    })
+    .unwrap();
+    let batch_file = dir.join("control.batch.json");
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: dir.to_owned(),
+        batch_file: batch_file.clone(),
+        max_transactions: 1,
+    })
+    .unwrap();
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: dir.to_owned(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)),
+        batch_file,
+    })
+    .unwrap();
+    let tx: SignedAssetTransaction = serde_json::from_str(signed).unwrap();
+    assert!(receipts.iter().any(|r| r.tx_id == asset_transaction_tx_id(&tx)));
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+#[test]
+fn six_member_fastpay_certificate_survives_root_key_replacement() {
+    exercise_epoch(false, false);
+}
+
+#[test]
+fn six_member_replay_and_restart_recovery() {
+    exercise_epoch(true, false);
+}
+
+#[test]
+fn owned_deposit_settlement_window_boundary() {
+    exercise_epoch(false, true);
+}
+
+#[test]
+#[ignore = "started by the six-member fixture"]
+fn replay_and_restart_recovery() {
+    let dir = PathBuf::from(std::env::var_os("POSTFIAT_TEST_RESTART_DIR").unwrap());
+    let cert_json = fs::read_to_string(dir.join("retry-certificate.json")).unwrap();
+    let cert: OwnedUnwrapCertificateV3 = serde_json::from_str(&cert_json).unwrap();
+    let recovered = read_fastpay_ledger(&NodeStore::new(&dir)).unwrap();
+    assert_eq!(recovered.account(&cert.order.to_address).unwrap().balance, 98);
+    assert_eq!(recovered.fastpay_version_fences.iter().filter(|f| f.lock_id == cert.order.recovery.lock_id).count(), 1);
+    let retry = owned_unwrap_apply_report(NodeOptions {data_dir: dir.clone()}, &cert_json).unwrap();
+    assert_eq!((retry.quorum, retry.credited), (5, 0));
+    fs::write(dir.join("restart-verified"), b"ok").unwrap();
+}
+
+fn exercise_epoch(transactional: bool, deposit_only: bool) {
+    let root_dir = unique_test_dir("fastpay-account-epoch");
+    fs::create_dir_all(&root_dir).unwrap();
+    let first = root_dir.join("validator-0");
+    let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
+    genesis.ordered_history_v2_activation_height = transactional.then_some(1);
+    genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        threshold: 1,
+        members: vec![governor.member("account-governor".into())],
+    });
+    let (council, members) = registrations::register(&mut genesis).unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root = RootBackup::generate(&domain).unwrap();
+    let public_file = root_dir.join("faucet-public.json");
+    atomic_write(
+        &public_file,
+        serde_json::to_vec(&serde_json::json!({"address":root.address.to_string(),
+        "public_key_hex":bytes_to_hex(&root.public_key(&domain).unwrap())}))
+        .unwrap(),
+    )
+    .unwrap();
+    init_with_genesis_and_faucet(
+        first.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::PublicAccountFile(public_file),
+    )
+    .unwrap();
+    let validators = local_validator_ids(6).unwrap();
+    let keys = ValidatorKeyFile { validators: validators.iter().zip(members).map(|(id,(key,_,_))| ValidatorKeyRecord {
+        node_id:id.clone(), algorithm_id:key.scheme.algorithm_id().into(), public_key_hex:bytes_to_hex(&key.public_key),
+        private_key_hex:bytes_to_hex(&key.private_key),
+    }).collect() };
+    write_validator_key_file(&first.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        1,
+        2,
+        100,
+        keys.validators
+            .iter()
+            .map(|v| (v.node_id.clone(), v.public_key_hex.clone()))
+            .collect(),
+        validator_profile::ACTIVE,
+    )
+    .unwrap();
+    let payload = FastPayRecoveryGovernancePayloadV1 {
+        policy: FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
+            schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+            activation_height: 2,
+            max_validity_blocks: 5,
+            max_recovery_blocks: 5,
+        },
+        committee: committee.clone(),
+    };
+    let batch_file = root_dir.join("bootstrap.json");
+    let mut batch = unsigned_fastpay_recovery_governance_batch(&genesis, payload.clone(), validators.clone(), validators.clone(), 0).unwrap();
+    let mut approval = validator_profile::GovernanceBatchApproval {nonce:1,inclusion_height:1,signatures:vec![]};
+    let message=approval.signing_message(&genesis,&genesis_hash(&genesis),&batch,"council-0").unwrap();
+    approval.signatures.push(validator_profile::Approval {position:0, signature:bytes_to_hex(&signature::sign(council.scheme,&council.private_key,validator_profile::GOVERNANCE_CONTEXT,&message).unwrap())});
+    batch.profile_approval=Some(approval);
+    atomic_write(&batch_file,serde_json::to_vec(&batch).unwrap()).unwrap();
+    let cert = certify(&first, &batch_file, BATCH_KIND_GOVERNANCE);
+    assert!(apply_governance_batch(ApplyBatchOptions { data_dir:first.clone(),batch_file,certificate_file:Some(cert) }).unwrap()[0].accepted);
+    let old = EverydayBackup::generate().unwrap();
+    let replacement = EverydayBackup::generate().unwrap();
+    let appoint = sign_control(
+        &root,
+        &domain,
+        Operation::Appoint(old.consent(&domain, root.address, 0).unwrap()),
+        1,
+        0,
+        1500,
+    )
+    .unwrap();
+    commit_control(&first, std::str::from_utf8(&appoint).unwrap());
+    let key = old.restore().unwrap();
+    let deposit = OwnedDepositV1 {
+        everyday_intent: None,
+        domain: FastSwapChainDomainV1 {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+            protocol_version: domain.protocol_version,
+        },
+        source_address: root.address.to_string(),
+        source_pubkey: key.public_key.clone(),
+        sequence: 1,
+        fee_pft: 1,
+        destination_owner_pubkey: key.public_key.clone(),
+        asset: "PFT".into(),
+        amount_atoms: 100,
+        valid_through_height: 12,
+        nonce: [42; 32],
+    };
+    let signature = signature::sign(
+        EVERYDAY,
+        &key.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+        &deposit.signing_bytes().unwrap(),
+    )
+    .unwrap();
+    let deposit_tx = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::OwnedDeposit {
+            signed: SignedOwnedDepositV1 { deposit, signature, algorithm_id: EVERYDAY.algorithm_id().into() },
+        },
+    };
+    if deposit_only {
+        let store = NodeStore::new(&first);
+        let base = store.read_ledger().unwrap();
+        let height = store.read_chain_tip().unwrap().height + 1;
+        for (stop, accepted) in [(height + 2, true), (height + 1, false), (height, false)] {
+            let mut ledger = base.clone();
+            ledger.fastpay_recovery_policy.as_mut().unwrap().retired_schemes.insert(
+                EVERYDAY.algorithm_id().into(), stop,
+            );
+            let before = ledger.clone();
+            let result = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut ledger, &deposit_tx, height);
+            assert_eq!(result.accepted, accepted, "{result:?}");
+            if !accepted { assert_eq!(ledger, before); }
+        }
+        exercise_issued_owned_custody(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
+        exercise_independent_object(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
+        // Replay the second governance nonce after the first batch installed a
+        // FastPay committee in the ledger. The certificate pass needs that accepted parent.
+        let approval: postfiat_types::root_accounts::GovernanceApproval = serde_json::from_value(
+            serde_json::json!({"nonce":1, "inclusion_height":height, "retire_everyday_at":height+10})
+        ).unwrap();
+        let id = postfiat_types::root_accounts::account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut policy = GovernanceActionBatch::new(id, Vec::new());
+        policy.root_approval = Some(approval);
+        governor.approve(&domain, &mut policy, "account-governor", 0).unwrap();
+        let batch_file = root_dir.join("governed-retirement.batch");
+        atomic_write(&batch_file,serde_json::to_vec(&policy).unwrap()).unwrap();
+        let cert = certify(&first, &batch_file, BATCH_KIND_GOVERNANCE);
+        assert!(apply_governance_batch(ApplyBatchOptions { data_dir:first.clone(), batch_file, certificate_file:Some(cert) }).unwrap()[0].accepted);
+        let verified = verify_blocks(NodeOptions { data_dir: first.clone() }).unwrap();
+        assert_eq!(verified.block_count, usize::try_from(height).unwrap());
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
+    let mut second_deposit = deposit_tx.clone();
+    let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
+    extra.deposit.sequence += 1;
+    extra.deposit.nonce = [43; 32];
+    extra.signature = signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1), &extra.deposit.signing_bytes().unwrap()).unwrap();
+    let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx);
+    assert!(receipt.accepted, "{receipt:?}");
+    let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
+    assert!(receipt.accepted, "{receipt:?}");
+    let store = NodeStore::new(&first);
+    let tip = store.read_chain_tip().unwrap().height;
+    let input = store.read_ledger().unwrap().owned_objects[0].clone();
+    let recipient = RootAddress([37; 32]).to_string();
+    let mut order = OwnedUnwrapOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: Some(1),
+            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: String::new(),
+            valid_from_height: tip,
+            expires_at_height: tip + 1,
+            recovery_closes_at_height: tip + 3,
+        },
+        inputs: vec![OwnedObjectRef {
+            id: input.id,
+            version: input.version,
+        }],
+        to_address: recipient.clone(),
+        asset: "PFT".into(),
+        amount: 98,
+        fee: 1,
+        nonce: 1,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+    let owner_signature_hex = bytes_to_hex(
+        &signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+            &postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
+        )
+        .unwrap(),
+    );
+    let signed = SignedOwnedUnwrapOrderV3 {
+        owner_pubkey_hex: bytes_to_hex(&key.public_key),
+        owner_signature_hex,
+        order,
+    };
+    let change_id = |order: &OwnedUnwrapOrderV3| {
+        let mut scratch = (*NodeStore::new(&first).read_block_ledger().unwrap()).clone();
+        postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut scratch, order, &signed.owner_pubkey_hex, false, true, Some(tip + 1),
+        ).unwrap().change_object.unwrap().id
+    };
+    let canonical = change_id(&signed.order);
+    let mut later = signed.order.clone();
+    later.recovery.recovery_closes_at_height += 1;
+    later.recovery.lock_id = fastpay_unwrap_lock_id_v1(&later);
+    assert_ne!(canonical, change_id(&later));
+    let mut another_recipient = signed.order.clone();
+    another_recipient.to_address = root.address.to_string();
+    another_recipient.recovery.lock_id = fastpay_unwrap_lock_id_v1(&another_recipient);
+    assert_ne!(canonical, change_id(&another_recipient));
+    assert_eq!(canonical, change_id(&signed.order));
+    let signed_json = serde_json::to_string(&signed).unwrap();
+    let options = |i: usize| NodeOptions {
+        data_dir: root_dir.join(&validators[i]),
+    };
+    let mut votes = Vec::new();
+    for (i, id) in validators.iter().enumerate() {
+        let opts = options(i);
+        if i > 0 {
+            copy_fastpay_node_dir(&first, &opts.data_dir);
+            rewrite_fastpay_node_id(&opts.data_dir, id);
+        }
+    }
+    for (i, id) in validators.iter().take(committee.quorum).enumerate() {
+        votes.push(
+            serde_json::from_str(&owned_unwrap_sign_v3(options(i), &signed_json, id).unwrap())
+                .unwrap(),
+        );
+    }
+    assert_eq!(votes.len(), 5);
+    let cert = OwnedUnwrapCertificateV3 {
+        order: signed.order.clone(),
+        owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+        owner_signature_hex: signed.owner_signature_hex.clone(),
+        votes,
+    };
+    let cert_json = serde_json::to_string(&cert).unwrap();
+    let rotate = String::from_utf8(
+        sign_control(
+            &root,
+            &domain,
+            Operation::Replace(replacement.consent(&domain, root.address, 1).unwrap()),
+            2,
+            1,
+            0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let guard = String::from_utf8(
+        postfiat_rpc_sdk::root_accounts::sign_fastpay_guard(&root, &domain, 1, true, 0).unwrap(),
+    )
+    .unwrap();
+    let minority = root_dir.join("minority-replay");
+    copy_fastpay_node_dir(&options(4).data_dir, &minority);
+    let mut earlier = signed.clone();
+    let second = store.read_ledger().unwrap().owned_objects[1].clone();
+    earlier.order.inputs = vec![OwnedObjectRef { id: second.id, version: second.version }];
+    earlier.order.amount = 30;
+    earlier.order.nonce += 10;
+    earlier.order.recovery.expires_at_height = tip;
+    earlier.order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&earlier.order);
+    earlier.owner_signature_hex = bytes_to_hex(&signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+        &postfiat_execution::owned_unwrap_v3_signing_bytes(&earlier.order)).unwrap());
+    let earlier_json = serde_json::to_string(&earlier).unwrap();
+    let votes = validators.iter().take(committee.quorum).enumerate().map(|(i, id)| {
+        serde_json::from_str(&owned_unwrap_sign_v3(options(i), &earlier_json, id).unwrap()).unwrap()
+    }).collect();
+    let earlier_cert = OwnedUnwrapCertificateV3 {
+        order: earlier.order, owner_pubkey_hex: earlier.owner_pubkey_hex,
+        owner_signature_hex: earlier.owner_signature_hex, votes,
+    };
+    owned_unwrap_apply_v3(NodeOptions { data_dir: minority.clone() },
+        &serde_json::to_string(&earlier_cert).unwrap(), &validators[4]).unwrap();
+    owned_unwrap_apply_v3(NodeOptions { data_dir: minority.clone() }, &cert_json, &validators[4]).unwrap();
+    let minority_options = || NodeOptions { data_dir: minority.clone() };
+    let minority_store = NodeStore::new(&minority);
+    assert_eq!(minority_store.transactional_storage_active().unwrap(), transactional);
+    let mut local_suffix = read_fastpay_ledger(&minority_store).unwrap();
+    assert_eq!(local_suffix.account(&recipient).unwrap().balance, 128);
+
+    // Both certificates are genuinely signed and pending first anchoring on this peer.
+    let effects = fastpay_pre_state_effects_for_next_block(&minority_store, &local_suffix).unwrap();
+    assert_eq!(effects.len(), 2);
+    let parent_cert = FastPayCertificateV1::Unwrap(earlier_cert.clone());
+    let change_id = postfiat_execution::account_fastpay_certificate_outputs(&local_suffix, &parent_cert).unwrap().remove(0);
+    let change = local_suffix.owned_objects.iter().find(|object|object.id == change_id).unwrap();
+    assert!(change.value > 2);
+    let mut child = signed.clone();
+    child.order.inputs = vec![OwnedObjectRef { id: change.id.clone(), version: change.version }];
+    child.order.amount = 1;
+    child.order.nonce += 20;
+    child.order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&child.order);
+    child.owner_signature_hex = bytes_to_hex(&signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+        &postfiat_execution::owned_unwrap_v3_signing_bytes(&child.order)).unwrap());
+    let child_error = owned_unwrap_sign_v3(minority_options(), &serde_json::to_string(&child).unwrap(), &validators[4]).unwrap_err();
+    assert!(child_error.to_string().contains("waiting for its first certified block"), "{child_error}");
+    let mut child_fence = effects[0].clone();
+    child_fence.inputs = child.order.inputs;
+    let mut candidate = effects.clone();
+    candidate.push(child_fence);
+    let candidate_error = crate::block_replay_wallet::validate_fastpay_anchor_height(&local_suffix, &candidate, tip + 1).unwrap_err();
+    assert!(candidate_error.to_string().contains("certified parent"));
+    assert_eq!(read_fastpay_ledger(&minority_store).unwrap(), local_suffix);
+    let work = crate::account_block_budget::owner_and_votes(cert.owner_signature_hex.len(), cert.votes.len());
+    let mut capacity = genesis.clone();
+    capacity.account_verification_units = std::num::NonZeroU32::new(
+        (8 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + work) as u32,
+    );
+    crate::account_block_budget::check_direct_capacity(&capacity, &[], work).unwrap();
+    assert!(crate::account_block_budget::check_direct_capacity(&capacity, &effects[..1], work).is_err());
+    let transparent = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![]).unwrap().batch;
+    crate::account_block_budget::check_batch(&capacity, &transparent, &effects[..1]).unwrap();
+    assert!(crate::account_block_budget::check_batch(&capacity, &transparent, &effects).is_err());
+
+    // Check the external budget before either proposal or certified reconciliation can mutate the overlay.
+    let before = local_suffix.clone();
+    let shielded = minority_store.read_shielded().unwrap();
+    for certified in [false, true] {
+        let refused = crate::account_block_budget::block_effects(&minority_store, &capacity,
+            &mut local_suffix, &shielded, &transparent, Some(&effects), certified).unwrap_err();
+        assert!(refused.to_string().contains("budget"), "{refused}");
+        assert_eq!(local_suffix, before);
+    }
+
+    if !transactional {
+        // Each independent chain anchors the same quorum certificate beside a
+        // different payload and must reproduce its receipt and supply on replay.
+        for kind in ["bridge", "shielded", "governance"] {
+            let dir = root_dir.join(format!("ordered-{kind}"));
+            copy_fastpay_node_dir(&first, &dir);
+            // A fresh peer never held the certificate; the block's fences and
+            // settlement both land in its stored ledger.
+            let fresh = root_dir.join(format!("fresh-{kind}"));
+            copy_fastpay_node_dir(&first, &fresh);
+            let options = NodeOptions { data_dir: dir.clone() };
+            owned_unwrap_apply_v3(options.clone(), &cert_json, &validators[0]).unwrap();
+            let batch_file = dir.join("section.batch.json");
+            let receipts = if kind == "bridge" {
+                create_bridge_domain_batch(BridgeDomainBatchOptions {
+                    data_dir:dir.clone(),domain_id:"account-bridge".into(),name:"Local bridge".into(),
+                    source_chain:String::new(),target_chain:String::new(),bridge_id:String::new(),door_account:String::new(),
+                    inbound_cap:100, outbound_cap:100, batch_file: batch_file.clone(),
+                }).unwrap();
+                let block_cert = certify(&dir, &batch_file, BATCH_KIND_BRIDGE);
+                let receipts = apply_bridge_batch(ApplyBatchOptions {data_dir:dir.clone(),batch_file:batch_file.clone(),certificate_file:Some(block_cert.clone())}).unwrap();
+                apply_bridge_batch(ApplyBatchOptions {data_dir:fresh.clone(),batch_file,certificate_file:Some(block_cert)}).unwrap();
+                for peer in [&dir, &fresh] {
+                    let store = NodeStore::new(peer);
+                    assert!(store.read_ledger().unwrap().fastpay_fence(&cert.order.recovery.lock_id).is_some());
+                    verify_state(NodeOptions { data_dir: peer.clone() }).unwrap();
+                }
+                assert_eq!(
+                    NodeStore::new(&fresh).read_ledger().unwrap(),
+                    NodeStore::new(&dir).read_ledger().unwrap(),
+                );
+                receipts
+            } else if kind == "shielded" {
+                create_shielded_migrate_batch(ShieldMigrateBatchOptions {data_dir:dir.clone(),note_id:"unfunded-note".into(),target_pool:"orchard".into(),memo:"phase fixture".into(),batch_file: batch_file.clone()}).unwrap();
+                let cert = certify(&dir, &batch_file, BATCH_KIND_SHIELDED);
+                apply_shielded_batch(ApplyBatchOptions {data_dir:dir.clone(),batch_file,certificate_file:Some(cert)}).unwrap()
+            } else {
+                let approval: postfiat_types::root_accounts::GovernanceApproval = serde_json::from_value(
+                    serde_json::json!({"nonce":1, "inclusion_height":tip+1, "retire_everyday_at":tip+12})
+                ).unwrap();
+                let id = postfiat_types::root_accounts::account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+                let mut policy = GovernanceActionBatch::new(id, Vec::new());
+                policy.root_approval = Some(approval);
+                governor.approve(&domain, &mut policy, "account-governor", 0).unwrap();
+                atomic_write(&batch_file,serde_json::to_vec(&policy).unwrap()).unwrap();
+                let cert = certify(&dir, &batch_file, BATCH_KIND_GOVERNANCE);
+                apply_governance_batch(ApplyBatchOptions {data_dir:dir.clone(),batch_file,certificate_file:Some(cert)}).unwrap()
+            };
+            assert_eq!(receipts.len(),2,"{kind}: {receipts:?}");
+            assert!(receipts[0].accepted,"{kind}: {receipts:?}");
+            assert_eq!(receipts[1].accepted,kind != "shielded","{kind}: {receipts:?}");
+            assert_eq!(receipts[0].tx_id,postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
+            assert_eq!(receipts[0].fee_burned,1);
+            assert_eq!(verify_blocks(options).unwrap().block_count,(tip+1) as usize);
+        }
+    }
+    // Member zero anchors its applied certificate in the actual replacement block.
+    owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
+    for (i, id) in validators.iter().enumerate() {
+        commit_control(&options(i).data_dir, if i == 2 { &guard } else { &rotate });
+        assert!(owned_unwrap_sign_v3(options(i), &signed_json, id).is_err());
+    }
+    let canonical_store = NodeStore::new(&options(1).data_dir);
+    let canonical = canonical_store.read_blocks().unwrap().blocks.pop().unwrap();
+    assert!(canonical.fastpay_pre_state_effects.is_empty());
+    let block_file = root_dir.join("canonical-block.json");
+    atomic_write(&block_file, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    let archive = read_archived_batch_for_block(&canonical_store, &canonical)
+        .unwrap()
+        .expect("canonical block batch in archive");
+    let batch_file = root_dir.join("canonical-batch.json");
+    fs::write(&batch_file, archive.payload_json.as_bytes()).unwrap();
+    let certificate_file = root_dir.join("canonical-certificate.json");
+    reconstruct_block_certificate_from_archive(BlockCertificateFromArchiveOptions {
+        data_dir: minority.clone(), block_file: block_file.clone(), batch_file: batch_file.clone(),
+        certificate_file: certificate_file.clone(),
+    }).unwrap();
+    apply_batch_with_replay(ApplyBatchOptions {
+        data_dir: minority.clone(), batch_file, certificate_file: Some(certificate_file),
+    }, Some(block_file)).unwrap();
+    assert!(read_fastpay_ledger(&minority_store).unwrap().account(&recipient).is_none_or(|a| a.balance == 0));
+    reconcile_certified_fastpay_pre_state_effects(&minority_store, &mut local_suffix,
+        &minority_store.read_shielded().unwrap(), &[]).unwrap();
+    assert!(local_suffix.account(&recipient).is_none_or(|a| a.balance == 0));
+    owned_unwrap_apply_v3(minority_options(), &cert_json, &validators[4]).unwrap();
+    fs::write(minority.join("retry-certificate.json"), &cert_json).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::fastpay_account_epoch::replay_and_restart_recovery", "--ignored"])
+        .env("POSTFIAT_TEST_RESTART_DIR", &minority)
+        .status().unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(minority.join("restart-verified")).unwrap(), b"ok");
+    let signed_at = |backup: &EverydayBackup, epoch, start| {
+        let mut body = signed.order.clone();
+        body.nonce += 1;
+        body.recovery.owner_key_epoch = Some(epoch);
+        body.recovery.valid_from_height = start;
+        body.recovery.lock_id = fastpay_unwrap_lock_id_v1(&body);
+        let bytes = postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
+            backup,
+            epoch,
+            "fastpay-unwrap",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        serde_json::from_slice::<SignedOwnedUnwrapOrderV3>(&bytes).unwrap()
+    };
+    let backdated = serde_json::to_string(&signed_at(&old, 1, tip)).unwrap();
+    for (i, id) in validators.iter().enumerate() {
+        let error = owned_unwrap_sign_v3(options(i), &backdated, id).unwrap_err();
+        assert!(error.to_string().contains("OwnerAuthFailed"), "{error}");
+    }
+    let fresh = serde_json::to_string(&signed_at(&replacement, 2, tip + 1)).unwrap();
+    let conflict = owned_unwrap_sign_v3(options(1), &fresh, &validators[1]).unwrap_err();
+    assert!(
+        conflict.to_string().contains("locked by a different order"),
+        "{conflict}"
+    );
+    owned_unwrap_sign(options(5), &fresh, &validators[5]).unwrap();
+
+    let guard_only = signed_at(&old, 2, tip + 1);
+    let guard_ledger = NodeStore::new(&options(2).data_dir).read_ledger().unwrap();
+    let checked = |v: &SignedOwnedUnwrapOrderV3| {
+        postfiat_execution::validate_owned_unwrap_v3_admission(
+            &guard_ledger,
+            v,
+            &committee.certificate_domain(),
+            1,
+            &payload.policy,
+            tip + 1,
+        )
+    };
+    // R1: guarded account uses everyday ML-DSA-87 only in-lane; an SLH-DSA root tail is refused.
+    checked(&guard_only).unwrap();
+    let mut tailed = guard_only.clone();
+    tailed
+        .owner_signature_hex
+        .push_str(&"ab".repeat(postfiat_types::root_accounts::ROOT.signature_len()));
+    assert_eq!(
+        checked(&tailed),
+        Err(postfiat_execution::OwnedTransferError::OwnerAuthFailed)
+    );
+    // R5: after ML-DSA-87 retirement height H, FastPay refuses BOTH EVERYDAY and SUCCESSOR owners,
+    // even when a successor account-lane scheme is active. Cold recovery unwraps back to the account lane.
+    {
+        use postfiat_types::root_accounts::{
+            everyday_key_fingerprint, EverydayEpoch, EverydaySuccessor, KeyAppointment,
+            ScheduledAccountParameters, ROOT, SUCCESSOR,
+        };
+        let mut next = guard_ledger.clone();
+        let scheme = SUCCESSOR.algorithm_id();
+        let backup = EverydayBackup::generate_for(scheme).unwrap();
+        let owner_key = backup.restore().unwrap().public_key;
+        let owner_hex = bytes_to_hex(&owner_key);
+        next.everyday_retirement_height = Some(tip + 1);
+        next.account_parameters = Some(ScheduledAccountParameters {
+            nonce: 1,
+            successor: EverydaySuccessor {
+                scheme: scheme.into(),
+                effective_height: tip + 1,
+            },
+        });
+        let payer = next.account_mut(&root.address.to_string()).unwrap();
+        payer.public_key_hex = Some(owner_hex.clone());
+        let auth = payer.root_authority.as_mut().unwrap();
+        auth.epochs.last_mut().unwrap().superseded_at_height = Some(tip + 1);
+        auth.epoch += 1;
+        auth.everyday_scheme = scheme.into();
+        let epoch = auth.epoch;
+        auth.epochs.push(EverydayEpoch {
+            epoch,
+            everyday_scheme: scheme.into(),
+            public_key_hex: owner_hex,
+            guard: true,
+            active_from_height: tip + 1,
+            superseded_at_height: None,
+        });
+        next.everyday_key_owners.as_mut().unwrap().insert(
+            everyday_key_fingerprint(&owner_key),
+            KeyAppointment {
+                owner: root.address.to_string(),
+                epoch,
+            },
+        );
+        let mut policy = payload.policy.clone();
+        policy
+            .retired_schemes
+            .insert(EVERYDAY.algorithm_id().into(), tip + 1);
+        let authorize = |order: &SignedOwnedUnwrapOrderV3| {
+            postfiat_execution::validate_owned_unwrap_v3_admission(
+                &next,
+                order,
+                &committee.certificate_domain(),
+                1,
+                &policy,
+                tip + 1,
+            )
+        };
+        let successor = signed_at(&backup, epoch, tip + 1);
+        assert!(authorize(&successor).is_err(), "R5 must refuse SUCCESSOR in-lane after H");
+        assert!(authorize(&guard_only).is_err(), "R5 must refuse EVERYDAY in-lane after H");
+        // Even with an SLH-DSA root tail appended, SUCCESSOR is still refused in-lane.
+        let mut successor_tailed = successor.clone();
+        successor_tailed
+            .owner_signature_hex
+            .push_str(&"cd".repeat(ROOT.signature_len()));
+        assert!(authorize(&successor_tailed).is_err());
+
+        // Cold recovery (RecoverOwnedObject) succeeds after H so funds are never stranded.
+        let object = next
+            .owned_objects
+            .iter()
+            .find(|o| o.id == signed.order.inputs[0].id)
+            .unwrap()
+            .clone();
+        let terms = RecoverOwnedObject {
+            rebind_descriptor: None,
+            account: root.address.to_string(),
+            epoch,
+            input: signed.order.inputs[0].clone(),
+            asset: object.asset.clone(),
+            amount: object.value,
+        };
+        let sequence = next
+            .account(&terms.account)
+            .unwrap()
+            .root_authority
+            .as_ref()
+            .unwrap()
+            .root_sequence()
+            + 1;
+        let cold: SignedAssetTransaction = serde_json::from_slice(
+            &postfiat_rpc_sdk::root_accounts::sign_owned_recovery(
+                &root, &domain, terms, sequence, 1000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict()
+            .with_account_profile(&genesis)
+            .with_rejected_tx_fee_activation_height(Some(1));
+        assert!(
+            postfiat_execution::execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut next,
+                &cold,
+                tip + 1,
+                rules,
+            )
+            .accepted
+        );
+    }
+    owned_unwrap_apply_v3(options(2), &cert_json, &validators[2]).unwrap();
+    let blocks = store.read_blocks().unwrap();
+    assert_eq!(
+        blocks
+            .blocks
+            .last()
+            .unwrap()
+            .fastpay_pre_state_effects
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .read_ledger()
+            .unwrap()
+            .account(&recipient)
+            .unwrap()
+            .balance,
+        98
+    );
+    let anchor = blocks.blocks.last().unwrap();
+    let fence = &anchor.fastpay_pre_state_effects[0];
+    let FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } = &fence.decision else { unreachable!() };
+    let control_tx: SignedAssetTransaction = serde_json::from_str(&rotate).unwrap();
+    assert_eq!(anchor.receipt_ids, vec![asset_transaction_tx_id(&control_tx), order_digest.clone()]);
+    let direct_finality = tx_finality(TxFinalityQueryOptions {data_dir: options(0).data_dir, tx_id: order_digest.clone(), audit_block_log: false}).unwrap();
+    assert_eq!(direct_finality.receipt_index, 1);
+    assert_eq!(direct_finality.receipt.fee_burned, 1);
+    assert!(!direct_finality.transaction_rows.is_empty());
+    assert!(direct_finality.transaction_rows.iter().all(|row|row.transaction_index == 1));
+    let rows = account_tx_rows_for_fastpay_effects(
+        Some(&store.read_ledger().unwrap()),
+        blocks.blocks.last().unwrap(),
+    )
+    .unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r.from_address == root.address.to_string() && r.to_address == recipient));
+    verify_blocks(options(0)).unwrap();
+
+    // The sixth member first sees the certificate after it finalized the replacement.
+    let report = owned_unwrap_apply_report(options(5), &cert_json).unwrap();
+    assert_eq!(
+        (report.credited, report.quorum, report.validator_count),
+        (98, 5, 6)
+    );
+    assert_eq!(
+        read_fastpay_ledger(&NodeStore::new(&options(5).data_dir))
+            .unwrap()
+            .account(&recipient)
+            .unwrap()
+            .balance,
+        98
+    );
+
+    // Rotation and expiry alone cannot advance a certified input version.
+    let mut cancellation_ledger = NodeStore::new(&options(3).data_dir).read_ledger().unwrap();
+    let cancel = |ledger: &mut LedgerState, signed_order| {
+        let tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                    submitted_at_height: 200,
+                    signed_order,
+                    cancel_attestations: vec![],
+                },
+            },
+        };
+        postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(ledger, &tx, 200)
+    };
+    let denied = cancel(
+        &mut cancellation_ledger,
+        FastPaySignedOrderV1::Unwrap(signed.clone()),
+    );
+    assert!(
+        !denied.accepted && denied.message.contains("OwnerAuthFailed"),
+        "{denied:?}"
+    );
+    let current = postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
+        &replacement,
+        2,
+        "fastpay-cancel-unwrap",
+        &serde_json::to_vec(&signed.order).unwrap(),
+    )
+    .unwrap();
+    let before = cancellation_ledger.clone();
+    let denied = cancel(
+        &mut cancellation_ledger,
+        FastPaySignedOrderV1::Unwrap(serde_json::from_slice(&current).unwrap()),
+    );
+    assert!(!denied.accepted && denied.message.contains("InsufficientQuorum"), "{denied:?}");
+    assert_eq!(cancellation_ledger, before);
+
+    let recovery = &options(1).data_dir;
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Unwrap(cert),
+        },
+    };
+    let receipt = commit_fastlane_primary_for_test(recovery, "reveal", reveal);
+    assert!(receipt.accepted, "{receipt:?}");
+    // A finalized reveal remains payable at its recorded terms after suite retirement.
+    let mut expired = NodeStore::new(recovery).read_ledger().unwrap();
+    let cutoff = tip + 3;
+    expired.everyday_retirement_height = Some(cutoff);
+    let terms = |input: &OwnedObject| RecoverOwnedObject {
+        account: root.address.to_string(),
+        epoch: 2,
+        input: OwnedObjectRef { id: input.id.clone(), version: input.version },
+        asset: input.asset.clone(),
+        amount: input.value,
+        rebind_descriptor: None,
+    };
+    let redeem = |state: &mut LedgerState, op, h| {
+        let wire = postfiat_rpc_sdk::root_accounts::sign_owned_recovery(&root, &domain, op, 3, 2000).unwrap();
+        let signed = serde_json::from_slice(&wire).unwrap();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+        postfiat_execution::execute_asset_transaction_with_compatibility(&genesis, state, &signed, h, rules)
+    };
+    let original = expired.owned_objects.iter().find(|o| o.id == signed.order.inputs[0].id).unwrap().clone();
+    let before = expired.clone();
+    assert!(!redeem(&mut expired, terms(&original), cutoff).accepted);
+    assert_eq!(expired, before);
+    let late = cutoff + 10;
+    let fixed = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: late,
+                signed_order: FastPaySignedOrderV1::Unwrap(signed.clone()),
+                cancel_attestations: Vec::new(),
+            },
+        },
+    };
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut expired, &fixed, late);
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!(expired.account(&recipient).unwrap().balance, 98);
+    let change = expired.owned_objects.iter().find(|o| o.value == 1).unwrap().clone();
+    assert_eq!(change.owner_address, original.owner_address);
+    assert!(!expired.owned_objects.iter().any(|o| o.id == original.id));
+    let balance = expired.account(&root.address.to_string()).unwrap().balance;
+    let receipt = redeem(&mut expired, terms(&change), late + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(expired.account(&root.address.to_string()).unwrap().balance, balance + 1 - 2000);
+    let after = expired.clone();
+    assert!(!redeem(&mut expired, terms(&change), late + 1).accepted);
+    assert_eq!(expired, after);
+
+    let signed_order = FastPaySignedOrderV1::Unwrap(signed);
+    let error =
+        owned_cancel_attest_v3_typed(options(1), signed_order.clone(), &validators[1]).unwrap_err();
+    assert!(
+        error.to_string().contains("owner") || error.to_string().contains("OwnerAuthFailed"),
+        "{error}"
+    );
+    let decision = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: tip + 3,
+                signed_order: FastPaySignedOrderV1::Unwrap(serde_json::from_slice(&current).unwrap()),
+                cancel_attestations: vec![],
+            },
+        },
+    };
+    let receipt = commit_fastlane_primary_for_test(recovery, "confirm", decision);
+    assert_eq!(
+        receipt.code,
+        postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED,
+        "{receipt:?}"
+    );
+    assert_eq!(
+        NodeStore::new(recovery)
+            .read_ledger()
+            .unwrap()
+            .account(&recipient)
+            .unwrap()
+            .balance,
+        98
+    );
+    verify_blocks(options(1)).unwrap();
+
+    // A matching local fence cannot bypass the block's actual parent height.
+    let recovering_store = NodeStore::new(recovery);
+    let error = reconcile_certified_fastpay_pre_state_effects(
+        &recovering_store,
+        &mut recovering_store.read_ledger().unwrap(),
+        &recovering_store.read_shielded().unwrap(),
+        &blocks.blocks.last().unwrap().fastpay_pre_state_effects,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Expired"), "{error}");
+    fs::remove_dir_all(root_dir).unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_independent_object(
+    genesis: &Genesis,
+    domain: &Domain,
+    root: &RootBackup,
+    old: &EverydayBackup,
+    base: &LedgerState,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    height: u64,
+) {
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_owned_recovery, sign_spending_guard, sign_transaction_with_object_key,
+    };
+    use postfiat_types::root_accounts::{
+        object_key::ObjectKey, EverydaySuccessor, ScheduledAccountParameters, SUCCESSOR,
+    };
+    let mut ledger = base.clone();
+    let dedicated = EverydayBackup::generate().unwrap();
+    let descriptor = ObjectKey::encode(
+        root.address,
+        EVERYDAY,
+        &dedicated.restore().unwrap().public_key,
+    )
+    .unwrap();
+    let mut deposit = template.clone();
+    let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut deposit.operation else {
+        unreachable!()
+    };
+    signed.deposit.destination_owner_pubkey = descriptor.clone();
+    let source = old.restore().unwrap();
+    signed.signature = signature::sign(
+        EVERYDAY,
+        &source.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+        &signed.deposit.signing_bytes().unwrap(),
+    )
+    .unwrap();
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
+        genesis,
+        &mut ledger,
+        &deposit,
+        height,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    let object = ledger.owned_objects.last().unwrap().clone();
+    assert_eq!(
+        object.owner_address.as_deref(),
+        Some(root.address.to_string().as_str())
+    );
+    assert_eq!(object.owner_pubkey_hex, bytes_to_hex(&descriptor));
+    let account = root.address.to_string();
+    let rules =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let control = |state: &mut LedgerState, wire: Vec<u8>, h| {
+        let signed = serde_json::from_slice(&wire).unwrap();
+        postfiat_execution::execute_asset_transaction_with_compatibility(
+            genesis, state, &signed, h, rules,
+        )
+    };
+    let sign_order = |key: &EverydayBackup, descriptor: &[u8], object: &OwnedObject, epoch, h| {
+        let order = OwnedUnwrapOrderV3 {
+            domain: committee.certificate_domain(),
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(epoch),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: h,
+                expires_at_height: h + 1,
+                recovery_closes_at_height: h + 3,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: object.id.clone(),
+                version: object.version,
+            }],
+            to_address: account.clone(),
+            asset: "PFT".into(),
+            amount: 98,
+            fee: 1,
+            nonce: 5,
+            memos: vec![],
+        };
+        let wire = sign_transaction_with_object_key(
+            key,
+            epoch,
+            "fastpay-unwrap",
+            &serde_json::to_vec(&order).unwrap(),
+            Some(descriptor),
+        )
+        .unwrap();
+        serde_json::from_slice::<SignedOwnedUnwrapOrderV3>(&wire).unwrap()
+    };
+    let admit = |state: &LedgerState, order: &SignedOwnedUnwrapOrderV3, h| {
+        postfiat_execution::validate_owned_unwrap_v3_admission(
+            state,
+            order,
+            &committee.certificate_domain(),
+            1,
+            state.fastpay_recovery_policy.as_ref().unwrap(),
+            h,
+        )
+    };
+    let day_order = sign_order(&dedicated, &descriptor, &object, 1, height);
+    admit(&ledger, &day_order, height).unwrap();
+    let mut wrong = day_order.clone();
+    wrong.owner_pubkey_hex = bytes_to_hex(&source.public_key);
+    assert!(admit(&ledger, &wrong, height).is_err());
+
+    let next = EverydayBackup::generate().unwrap();
+    let wire = sign_control(
+        root,
+        domain,
+        Operation::Replace(next.consent(domain, root.address, 1).unwrap()),
+        2,
+        1,
+        2000,
+    )
+    .unwrap();
+    assert!(control(&mut ledger, wire, height + 1).accepted);
+    assert!(admit(&ledger, &day_order, height + 1).is_err());
+    admit(
+        &ledger,
+        &sign_order(&dedicated, &descriptor, &object, 2, height + 1),
+        height + 1,
+    )
+    .unwrap();
+    let wire = sign_spending_guard(root, domain, 2, 3, true, Some(0), 2000).unwrap();
+    assert!(control(&mut ledger, wire, height + 2).accepted);
+    // R1: guarded dedicated ObjectKey uses everyday ML-DSA-87 alone in-lane; root tail is refused.
+    let unsigned = sign_order(&dedicated, &descriptor, &object, 3, height + 2);
+    admit(&ledger, &unsigned, height + 2).unwrap();
+    let mut tailed = unsigned.clone();
+    tailed
+        .owner_signature_hex
+        .push_str(&"ab".repeat(postfiat_types::root_accounts::ROOT.signature_len()));
+    assert_eq!(
+        admit(&ledger, &tailed, height + 2),
+        Err(postfiat_execution::OwnedTransferError::OwnerAuthFailed)
+    );
+
+    let cutoff = height + 4;
+    ledger.everyday_retirement_height = Some(cutoff);
+    ledger.account_parameters = Some(ScheduledAccountParameters {
+        nonce: 1,
+        successor: EverydaySuccessor {
+            scheme: SUCCESSOR.algorithm_id().into(),
+            effective_height: cutoff,
+        },
+    });
+    let successor = EverydayBackup::generate_for(SUCCESSOR.algorithm_id()).unwrap();
+    let wire = sign_control(
+        root,
+        domain,
+        Operation::Replace(successor.consent(domain, root.address, 3).unwrap()),
+        4,
+        3,
+        2000,
+    )
+    .unwrap();
+    assert!(control(&mut ledger, wire, cutoff).accepted);
+    assert!(admit(&ledger, &unsigned, cutoff).is_err());
+    let new_key = EverydayBackup::generate_for(SUCCESSOR.algorithm_id()).unwrap();
+    let fresh = ObjectKey::encode(
+        root.address,
+        SUCCESSOR,
+        &new_key.restore().unwrap().public_key,
+    )
+    .unwrap();
+    let mut terms = RecoverOwnedObject {
+        account: account.clone(),
+        epoch: 4,
+        input: OwnedObjectRef {
+            id: object.id.clone(),
+            version: object.version,
+        },
+        asset: object.asset.clone(),
+        amount: object.value,
+        rebind_descriptor: Some(bytes_to_hex(&descriptor)),
+    };
+    let before = ledger.clone();
+    let wire = sign_owned_recovery(root, domain, terms.clone(), 5, 2000).unwrap();
+    assert!(!control(&mut ledger, wire, cutoff + 1).accepted);
+    assert_eq!(ledger, before);
+    // R5: rebinding to a SUCCESSOR ObjectKey inside FastPay is also refused after cutoff.
+    terms.rebind_descriptor = Some(bytes_to_hex(&fresh));
+    let wire = sign_owned_recovery(root, domain, terms.clone(), 5, 2000).unwrap();
+    assert!(!control(&mut ledger, wire, cutoff + 1).accepted);
+    assert_eq!(ledger, before);
+    // Cold recovery back to the account lane succeeds after cutoff.
+    terms.rebind_descriptor = None;
+    let wire = sign_owned_recovery(root, domain, terms, 5, 2000).unwrap();
+    let receipt = control(&mut ledger, wire.clone(), cutoff + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(
+        ledger.account(&account).unwrap().balance,
+        before.account(&account).unwrap().balance + object.value - 2000
+    );
+    let committed = ledger.clone();
+    assert!(!control(&mut ledger, wire, cutoff + 2).accepted);
+    assert_eq!(ledger, committed);
+
+    // High #1 regression: a persisted SUCCESSOR-scheme ObjectKey remains cold-recoverable
+    // after FastPay retirement H, while an active FastPay version reservation still blocks it.
+    let successor_obj = OwnedObject {
+        id: "aa".repeat(32),
+        version: 1,
+        asset: "PFT".into(),
+        owner_pubkey_hex: bytes_to_hex(&fresh),
+        owner_address: Some(account.clone()),
+        value: 5_000,
+    };
+    ledger.owned_objects.push(successor_obj.clone());
+    let successor_spend = sign_order(&new_key, &fresh, &successor_obj, 4, cutoff + 1);
+    assert!(admit(&ledger, &successor_spend, cutoff + 1).is_err());
+
+    let successor_terms = RecoverOwnedObject {
+        account: account.clone(),
+        epoch: 4,
+        input: OwnedObjectRef {
+            id: successor_obj.id.clone(),
+            version: successor_obj.version,
+        },
+        asset: successor_obj.asset.clone(),
+        amount: successor_obj.value,
+        rebind_descriptor: None,
+    };
+    let reserved_fence = postfiat_types::FastPayVersionFenceV1 {
+        schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+        operation: postfiat_types::FastPayOperationKindV1::Transfer,
+        origin: postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+        committee_epoch: 1,
+        registry_root: "00".repeat(48),
+        lock_id: "11".repeat(48),
+        inputs: vec![successor_terms.input.clone()],
+        decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
+        certificate: None,
+        decided_at_height: cutoff,
+        next_versions: vec![OwnedObjectRef {
+            id: successor_obj.id.clone(),
+            version: successor_obj.version + 1,
+        }],
+    };
+    ledger.fastpay_version_fences.push(reserved_fence);
+    let reserved_before = ledger.clone();
+    let recover_wire = sign_owned_recovery(root, domain, successor_terms, 6, 2000).unwrap();
+    assert!(!control(&mut ledger, recover_wire.clone(), cutoff + 1).accepted);
+    assert_eq!(ledger, reserved_before);
+
+    ledger.fastpay_version_fences.pop();
+    let balance_before = ledger.account(&account).unwrap().balance;
+    let receipt = control(&mut ledger, recover_wire, cutoff + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(
+        ledger.account(&account).unwrap().balance,
+        balance_before + successor_obj.value - 2000
+    );
+    assert!(
+        !ledger
+            .owned_objects
+            .iter()
+            .any(|item| item.id == successor_obj.id),
+        "cold recovery must consume the persisted SUCCESSOR ObjectKey object"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_issued_owned_custody(
+    genesis: &Genesis,
+    domain: &Domain,
+    root: &RootBackup,
+    wallet: &EverydayBackup,
+    base: &LedgerState,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    height: u64,
+) {
+    let mut ledger = base.clone();
+    let holder = root.address.to_string();
+    let issuer = RootAddress([9; 32]).to_string();
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &issuer, "WRP", 1, 0).unwrap();
+    asset.max_supply = Some(100);
+    let id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let mut line = TrustLine::new(&holder, &issuer, &id, 100, 0).unwrap();
+    line.balance = 100;
+    ledger.trustlines.push(line);
+    let deposit = |state: &mut LedgerState, asset: &str, amount: u64| {
+        let mut tx = template.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.asset = asset.into();
+        signed.deposit.amount_atoms = amount;
+        signed.deposit.sequence = state.account(&holder).unwrap().sequence + 1;
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        crate::execution_actions::execute_fastlane_primary_for_chain(genesis, state, &tx, height)
+    };
+    let native = ledger.account(&holder).unwrap().balance;
+    ledger
+        .asset_definitions
+        .last_mut()
+        .unwrap()
+        .clawback_enabled = true;
+    let definition = ledger.asset_definitions.last_mut().unwrap();
+    definition.requires_authorization = true;
+    definition.freeze_enabled = true;
+    ledger.trustlines.last_mut().unwrap().authorized = false;
+    let before = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 100).accepted);
+    assert_eq!(ledger, before);
+    ledger.trustlines.last_mut().unwrap().authorized = true;
+    ledger.trustlines.last_mut().unwrap().frozen = true;
+    let frozen = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 100).accepted);
+    assert_eq!(ledger, frozen);
+    ledger.trustlines.last_mut().unwrap().frozen = false;
+    let before = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 101).accepted);
+    assert_eq!(ledger, before);
+    let receipt = deposit(&mut ledger, &id, 100);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 1);
+    assert!(deposit(&mut ledger, "PFT", 2).accepted);
+    let issued = ledger.owned_objects[0].clone();
+    let fee = ledger.owned_objects[1].clone();
+    let input = |object: &OwnedObject| OwnedObjectRef {
+        id: object.id.clone(),
+        version: object.version,
+    };
+    let output = |asset: &str, value| OwnedOutputSpec {
+        owner_pubkey_hex: public.clone(),
+        asset: asset.into(),
+        value,
+    };
+    let mut order = OwnedTransferOrder {
+        domain: committee.certificate_domain(),
+        inputs: vec![input(&issued), input(&fee)],
+        outputs: vec![output(&id, 80), output(&id, 20), output("PFT", 1)],
+        fee: 1,
+        nonce: 33,
+        memos: vec![],
+    };
+    let before = ledger.clone();
+    order.outputs[0].value -= 1;
+    assert!(
+        postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+            &mut ledger,
+            &order,
+            &public,
+            false,
+            false,
+            Some(height)
+        )
+        .is_err()
+    );
+    assert_eq!(ledger, before);
+    order.outputs[0].value += 1;
+    for (authorized, frozen) in [(false, false), (true, true)] {
+        let line = ledger.trustlines.last_mut().unwrap();
+        line.authorized = authorized;
+        line.frozen = frozen;
+        let before = ledger.clone();
+        assert!(postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+            &mut ledger, &order, &public, false, false, Some(height)
+        ).is_err());
+        assert_eq!(ledger, before);
+    }
+    let line = ledger.trustlines.last_mut().unwrap();
+    line.authorized = true;
+    line.frozen = false;
+    let transfer = postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+        &mut ledger,
+        &order,
+        &public,
+        false,
+        false,
+        Some(height),
+    )
+    .unwrap();
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    let mut unwrap = OwnedUnwrapOrder {
+        domain: committee.certificate_domain(),
+        inputs: vec![input(&transfer.created[0])],
+        to_address: holder.clone(),
+        amount: 45,
+        asset: id.clone(),
+        fee: 1,
+        nonce: 34,
+        memos: vec![],
+    };
+    let before = ledger.clone();
+    assert!(postfiat_execution::apply_fastpay_unwrap_outputs_at_height(
+        &mut ledger,
+        &unwrap,
+        &public,
+        false,
+        false,
+        Some(height)
+    )
+    .is_err());
+    assert_eq!(ledger, before);
+    unwrap.inputs.push(input(&transfer.created[2]));
+    let unwrap_result = postfiat_execution::apply_fastpay_unwrap_outputs_at_height(
+        &mut ledger,
+        &unwrap,
+        &public,
+        false,
+        false,
+        Some(height),
+    )
+    .unwrap();
+    let change = unwrap_result.change_object.unwrap();
+    assert_eq!(change.value, 35);
+    assert_eq!(change.asset, id);
+    assert_eq!(
+        ledger
+            .trustline_for_account_asset(&holder, &id)
+            .unwrap()
+            .balance,
+        45
+    );
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 4);
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    ledger.everyday_retirement_height = Some(height);
+    let terms = RecoverOwnedObject {
+        account: holder.clone(),
+        epoch: 1,
+        input: input(&change),
+        asset: id.clone(),
+        amount: 35,
+        rebind_descriptor: None,
+    };
+    let sequence = ledger
+        .account(&holder)
+        .unwrap()
+        .root_authority
+        .as_ref()
+        .unwrap()
+        .root_sequence()
+        + 1;
+    let signed =
+        postfiat_rpc_sdk::root_accounts::sign_owned_recovery(root, domain, terms, sequence, 2000)
+            .unwrap();
+    let tx = serde_json::from_slice(&signed).unwrap();
+    let rules =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let result = postfiat_execution::execute_asset_transaction_with_compatibility(
+        genesis,
+        &mut ledger,
+        &tx,
+        height,
+        rules,
+    );
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(
+        ledger
+            .trustline_for_account_asset(&holder, &id)
+            .unwrap()
+            .balance,
+        80
+    );
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 2004);
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    let settled = ledger.clone();
+    assert!(
+        !postfiat_execution::execute_asset_transaction_with_compatibility(
+            genesis,
+            &mut ledger,
+            &tx,
+            height,
+            rules
+        )
+        .accepted
+    );
+    assert_eq!(ledger, settled);
+}
+
+#[test]
+fn hash_governance_schedules_and_cancels_exact_lane_controls() {
+    use postfiat_execution::fastswap_control::execute_fastlane_control;
+    use postfiat_rpc_sdk::root_accounts::GovernanceBackup;
+    use postfiat_types::root_accounts::{
+        account_policy_batch_id, GovernanceApproval, GovernanceRoster, LaneControlChange,
+    };
+    let governors = [
+        GovernanceBackup::generate().unwrap(),
+        GovernanceBackup::generate().unwrap(),
+    ];
+    let mut genesis = Genesis::new_with_validator_count("lane-account-control", 6);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.account_governance = Some(GovernanceRoster {
+        members: governors
+            .iter()
+            .enumerate()
+            .map(|(i, key)| key.member(format!("governor-{i}")))
+            .collect(),
+        threshold: 2,
+    });
+    let _ = registrations::register(&mut genesis).unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let keys: Vec<_> = (0..6)
+        .map(|i| signature::keygen_from_seed(validator_profile::ACTIVE, &[57 + i; 32]).unwrap())
+        .collect();
+    let mut committee = FastSwapCommitteeV1 {
+        domain: FastSwapCommitteeDomainV1 {
+            chain: FastSwapChainDomainV1 {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+                protocol_version: domain.protocol_version,
+            },
+            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
+            committee_epoch: 1,
+            committee_root: FastSwapCommitteeRootV1::ZERO,
+            validator_count: 6,
+            quorum: 5,
+        },
+        validators: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| FastSwapValidatorV1 {
+                validator_id: format!("validator-{i}"),
+                public_key: k.public_key.clone(),
+            })
+            .collect(),
+    };
+    committee.domain.committee_root = committee.computed_root().unwrap();
+    let mut ledger = LedgerState::empty();
+    ledger.everyday_key_owners = Some(Default::default());
+    ledger.fastswap_committees.push(committee.clone());
+    let mut governance = GovernanceState::new(6);
+    let action = FastLaneControlActionV1::ActivateProtocol {
+        activation_height: 12,
+    };
+    let reservation = LaneControlChange::Schedule {
+        committee: committee.domain.clone(),
+        action_digest: action.digest().unwrap(),
+        effective_height: 8,
+    };
+    let signed_batch = |nonce, height, change: LaneControlChange| {
+        let approval: GovernanceApproval = serde_json::from_value(serde_json::json!({
+            "nonce":nonce,"inclusion_height":height,"lane_control":change
+        }))
+        .unwrap();
+        let id = account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut batch = GovernanceActionBatch::new(id, vec![]);
+        batch.root_approval = Some(approval);
+        for (i, signer) in governors.iter().enumerate() {
+            signer
+                .approve(&domain, &mut batch, &format!("governor-{i}"), i as u16)
+                .unwrap();
+        }
+        batch
+    };
+    let apply =
+        |gov: &mut GovernanceState, state: &mut LedgerState, batch: &GovernanceActionBatch, h| {
+            crate::execution_actions::execute_governance_batch_with_replay(
+                gov,
+                Some(state),
+                Some(&genesis),
+                batch,
+                h,
+                false,
+                &[],
+                None,
+            )
+        };
+    let cert = |action: FastLaneControlActionV1| {
+        let digest = action.digest().unwrap();
+        let votes = keys
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, key)| {
+                let mut vote = FastLaneControlVoteV1 {
+                    committee: committee.domain.clone(),
+                    action_digest: digest,
+                    validator_id: format!("validator-{i}"),
+                    signature: vec![],
+                };
+                vote.signature = signature::sign(
+                    validator_profile::ACTIVE,
+                    &key.private_key,
+                    FASTLANE_CONTROL_CONTEXT_V1,
+                    &vote.signing_bytes().unwrap(),
+                )
+                .unwrap();
+                vote
+            })
+            .collect();
+        FastLaneControlCertificateV1 { action, votes }
+    };
+    let temp = unique_test_dir("scheduled-lane-admission");
+    let template = temp.join("genesis");
+    fs::create_dir_all(&temp).unwrap();
+    init_with_genesis_and_faucet(
+        template.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(temp.join("faucet.json")),
+    )
+    .unwrap();
+    let cases = std::cell::Cell::new(0);
+    let check_primary = |state: &LedgerState, operation: FastLanePrimaryOperationV1,
+                           height: u64, expected: bool| {
+        let case = cases.get() + 1;
+        cases.set(case);
+        let dir = temp.join(format!("case-{case}"));
+        copy_fastpay_node_dir(&template, &dir);
+        let store = NodeStore::new(&dir);
+        store.write_ledger(state).unwrap();
+        let mut tip = store.read_chain_tip().unwrap();
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        let transaction = FastLanePrimaryTransactionV1 {
+            operation,
+        };
+        let result = admit_fastlane_primary_to_mempool(&dir, transaction.clone());
+        assert_eq!(result.is_ok(), expected, "lane admission at {height}: {result:?}");
+        let mempool = store.read_mempool().unwrap();
+        assert_eq!(mempool.pending_fastlane_primary.len(), usize::from(expected));
+        if expected {
+            assert_eq!(mempool.pending_fastlane_primary[0].transaction, transaction);
+        }
+        assert_eq!(&store.read_ledger().unwrap(), state);
+        let mut applied = state.clone();
+        let receipt = crate::execution_actions::execute_fastlane_primary_for_chain_with_compatibility(
+            &genesis, &mut applied, &transaction, height,
+            postfiat_execution::AssetExecutionCompatibility::strict(),
+        );
+        assert_eq!(receipt.accepted, expected, "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+        if expected {
+            assert_eq!(applied.accounts, state.accounts);
+            if matches!(transaction.operation, FastLanePrimaryOperationV1::Control { .. }) {
+                assert!(applied.scheduled_lane_control.is_none());
+            }
+        } else {
+            assert_eq!(&applied, state);
+        }
+    };
+    let check_admission = |state: &LedgerState, certificate: &FastLaneControlCertificateV1,
+                           height: u64, expected: bool| {
+        check_primary(state, FastLanePrimaryOperationV1::Control { certificate: certificate.clone() }, height, expected);
+    };
+    let certificate = cert(action);
+    let batch = signed_batch(1, 2, reservation.clone());
+    let initial = (governance.clone(), ledger.clone());
+    let mut one = batch.clone();
+    one.root_approval.as_mut().unwrap().witnesses.pop();
+    assert!(!apply(&mut governance, &mut ledger, &one, 2)[0].accepted);
+    assert_eq!((&governance, &ledger), (&initial.0, &initial.1));
+    check_admission(&ledger, &certificate, 8, false);
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
+    assert_eq!(ledger, initial.1);
+    assert!(apply(&mut governance, &mut ledger, &batch, 2)[0].accepted);
+    let pending = (governance.clone(), ledger.clone());
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 7).is_err());
+    assert!(execute_fastlane_control(
+        &mut ledger,
+        &cert(FastLaneControlActionV1::ActivateProtocol {
+            activation_height: 13
+        }),
+        8
+    )
+    .is_err());
+    assert!(!apply(&mut governance, &mut ledger, &batch, 2)[0].accepted);
+    assert!(
+        !apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, reservation.clone()),
+            3
+        )[0]
+        .accepted
+    );
+    assert!(
+        !apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, LaneControlChange::Cancel { scheduled_nonce: 2 }),
+            3
+        )[0]
+        .accepted
+    );
+    assert_eq!((&governance, &ledger), (&pending.0, &pending.1));
+    assert!(
+        apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, LaneControlChange::Cancel { scheduled_nonce: 1 }),
+            3
+        )[0]
+        .accepted
+    );
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
+    assert!(
+        apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(3, 4, reservation),
+            4
+        )[0]
+        .accepted
+    );
+    let mut short = certificate.clone();
+    short.votes.pop();
+    let pending = ledger.clone();
+    assert!(execute_fastlane_control(&mut ledger, &short, 8).is_err());
+    assert_eq!(ledger, pending);
+    check_admission(&ledger, &short, 8, false);
+    check_admission(&ledger, &certificate, 8, true);
+    execute_fastlane_control(&mut ledger, &certificate, 8).unwrap();
+    assert_eq!(ledger.fastswap_activation_height, Some(12));
+    assert!(ledger.scheduled_lane_control.is_none());
+    let settled = ledger.clone();
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
+    assert_eq!(ledger, settled);
+
+    // After activation, exercise each administrative action with its normal lane preconditions.
+    let execute_scheduled = |governance: &mut GovernanceState,
+                             ledger: &mut LedgerState,
+                             action: FastLaneControlActionV1,
+                             nonce,
+                             inclusion: u64| {
+        let height = inclusion + 1;
+        let reservation = LaneControlChange::Schedule {
+            committee: committee.domain.clone(),
+            action_digest: action.digest().unwrap(),
+            effective_height: height,
+        };
+        let certificate = cert(action);
+        let before = ledger.clone();
+        check_admission(ledger, &certificate, height, false);
+        assert!(execute_fastlane_control(ledger, &certificate, height).is_err());
+        assert_eq!(*ledger, before);
+        let batch = signed_batch(nonce, inclusion, reservation);
+        let receipts = apply(governance, ledger, &batch, inclusion);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let mut short = certificate.clone();
+        short.votes.pop();
+        let pending = ledger.clone();
+        assert!(execute_fastlane_control(ledger, &short, height).is_err());
+        assert_eq!(*ledger, pending);
+        check_admission(ledger, &short, height, false);
+        check_admission(ledger, &certificate, height, true);
+        execute_fastlane_control(ledger, &certificate, height).unwrap();
+        assert!(ledger.scheduled_lane_control.is_none());
+    };
+    let mut rules = Vec::new();
+    for code in ["ONE", "TWO"] {
+        let definition = AssetDefinition::new(&genesis.chain_id, "issuer", code, 1, 6).unwrap();
+        let rule = FastAssetRuleV1 {
+            asset_id: FastAssetIdV1(
+                hex_to_bytes(&definition.asset_id)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            asset_definition_hash: postfiat_execution::fastswap_bridge::asset_definition_hash(
+                &definition,
+            )
+            .unwrap(),
+            issuer_address: definition.issuer.clone(),
+            issuer_control_pubkey: keys[0].public_key.clone(),
+            requires_authorization: false,
+            freeze_enabled: false,
+            clawback_enabled: false,
+            fast_lane_enabled: true,
+            valid_from_height: 1,
+            valid_through_height: 100,
+        };
+        ledger.asset_definitions.push(definition);
+        postfiat_execution::fastswap_control::register_fastlane_asset_rule(
+            &mut ledger,
+            rule.clone(),
+        )
+        .unwrap();
+        rules.push(rule);
+    }
+    rules.sort_by_key(|rule| rule.asset_id);
+    let mut policy = FastSwapPolicySnapshotV1 {
+        domain: committee.domain.chain.clone(),
+        policy_epoch: 1,
+        policy_hash: FastSwapPolicyHashV1::ZERO,
+        pair_asset_0: rules[0].asset_id,
+        pair_asset_1: rules[1].asset_id,
+        asset_rule_hash_0: rules[0].rule_hash().unwrap(),
+        asset_rule_hash_1: rules[1].rule_hash().unwrap(),
+        price_numerator: u128::from(u64::MAX) + 1,
+        price_denominator: u128::MAX,
+        rounding: FastSwapQuoteRoundingV1::Exact,
+        nav_epoch: 1,
+        market_envelope_hash: FastSwapMarketEnvelopeHashV1([21; 48]),
+        valid_from_height: 12,
+        valid_through_height: 100,
+        fee_schedule_hash: FastSwapOpaqueHashV1([22; 48]),
+        max_inputs_per_party: 1,
+        max_outputs: 2,
+        paused: false,
+    };
+    policy.policy_hash = policy.computed_hash().unwrap();
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::RegisterPolicy {
+            policy: policy.clone(),
+        },
+        4,
+        11,
+    );
+    assert_eq!(ledger.fastswap_policy_snapshots, vec![policy.clone()]);
+    let fence = FastLanePrepareFenceV1 {
+        committee_epoch: 1,
+        policy_epoch: 1,
+        finalized_primary_height: 14,
+    };
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::StopPrepare {
+            fence: fence.clone(),
+        },
+        5,
+        13,
+    );
+    assert_eq!(ledger.fast_lane_prepare_fences, vec![fence.clone()]);
+
+    let mut lane = FastLaneStateV1::empty(committee.domain.clone());
+    lane.policy_snapshots.insert(policy.policy_hash, policy);
+    lane.prepare_fences.insert(fence.policy_epoch, fence);
+    let checkpoint =
+        postfiat_execution::fastswap_checkpoint::build_fastlane_checkpoint(&lane, &ledger, None, 1)
+            .unwrap();
+    let votes = keys
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, key)| {
+            let mut vote = FastLaneCheckpointVoteV1 {
+                checkpoint: checkpoint.clone(),
+                validator_id: format!("validator-{i}"),
+                signature: vec![],
+            };
+            vote.signature = signature::sign(
+                validator_profile::ACTIVE,
+                &key.private_key,
+                FASTLANE_CHECKPOINT_CONTEXT_V1,
+                &vote.signing_bytes().unwrap(),
+            )
+            .unwrap();
+            vote
+        })
+        .collect();
+    let final_checkpoint = FastLaneCheckpointCertificateV1 { votes };
+    let mut short_checkpoint = final_checkpoint.clone();
+    short_checkpoint.votes.pop();
+    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { certificate: short_checkpoint }, 15, false);
+    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { certificate: final_checkpoint.clone() }, 15, true);
+    postfiat_execution::fastswap_checkpoint::anchor_fastlane_checkpoint(
+        &mut ledger,
+        &final_checkpoint,
+    )
+    .unwrap();
+    let mut successor = committee.clone();
+    successor.domain.committee_epoch = 2;
+    successor.domain.committee_root = successor.computed_root().unwrap();
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::ActivateCommittee {
+            committee: successor.clone(),
+            final_checkpoint,
+        },
+        6,
+        15,
+    );
+    assert_eq!(ledger.fastswap_committees.last(), Some(&successor));
+    assert_eq!(cases.get(), 14);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn signer_readiness_uses_the_next_profile_epoch() {
+    use crate::validator_signer::{
+        validator_signer_holds_registered_key, validator_signer_key_matches_registry,
+        ValidatorPublicKey, ValidatorSignerDescription,
+    };
+    use validator_profile::{Change, ValidatorChange, ACTIVE};
+    let dir = unique_test_dir("signer-next-profile-epoch");
+    fs::create_dir_all(&dir).unwrap();
+    let store = NodeStore::new(&dir);
+    let mut genesis = Genesis::new_with_validator_count("socket-effective-height", 4);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, keys) = registrations::register(&mut genesis).unwrap();
+    store.write_genesis(&genesis).unwrap();
+    let id = "validator-0";
+    let old = &keys[0].0;
+    let new = signature::keygen(ACTIVE).unwrap();
+    let describe = |key: &signature::SignatureKeyPair| {
+        let public = ValidatorPublicKey {
+            node_id: id.into(),
+            algorithm_id: key.scheme.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&key.public_key),
+        };
+        ValidatorSignerDescription {
+            uid: 0,
+            pid: 1,
+            durable_double_sign_protection: true,
+            fastpay_entries: 0,
+            highest_signed_height: None,
+            link_keys: vec![],
+            committee_keys: vec![],
+            vote_keys: vec![public.clone()],
+            proposal_keys: vec![public],
+        }
+    };
+    let mut history = genesis.initial_governance();
+    let registry = crate::consensus_artifacts::vote_registry_at(
+        &genesis,
+        &history,
+        &ValidatorRegistry { validators: vec![] },
+        1,
+    )
+    .unwrap()
+    .1;
+    fs::write(
+        dir.join(VALIDATOR_REGISTRY_FILE),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+    store
+        .write_chain_tip(&ChainTipState {
+            schema: CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 1,
+            block_hash: "1".repeat(96),
+            state_root: "2".repeat(96),
+            ordered_batch_count: 1,
+            receipt_count: 0,
+            history_base_height: 0,
+        })
+        .unwrap();
+    for (change, current) in [
+        (
+            Change::Rotate {
+                validator_id: id.into(),
+                new_vote_key: bytes_to_hex(&new.public_key),
+            },
+            &new,
+        ),
+        (
+            Change::Retire {
+                readiness_digest: String::new(),
+                cancel_rotation_nonce: None,
+            },
+            &keys[0].1,
+        ),
+    ] {
+        history.validator_changes = vec![ValidatorChange {
+            nonce: 1,
+            first_effective: 2,
+            previous_roster: String::new(),
+            change,
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        }];
+        store.write_governance(&history).unwrap();
+        validator_signer_holds_registered_key(&describe(current), &dir, id).unwrap();
+        assert!(validator_signer_key_matches_registry(&describe(current), &dir, id).unwrap());
+        assert!(!validator_signer_key_matches_registry(&describe(old), &dir, id).unwrap());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn persisted_profile_checkpoint_checks_each_header_commitment() {
+    let parent = unique_test_dir("persisted-profile-checkpoint");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let backup = parent.join("test-faucet.json");
+    let mut genesis = Genesis::new("persisted-profile-checkpoint");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, members) = registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(backup.clone()),
+    )
+    .unwrap();
+    let key = &members[0].0;
+    write_validator_key_file(
+        &dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            }],
+        },
+    )
+    .unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+    let appointment = EverydayBackup::generate()
+        .unwrap()
+        .consent(&domain, root.address, 0)
+        .unwrap();
+    let tx = sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap();
+    commit_control(&dir, std::str::from_utf8(&tx).unwrap());
+    let verify = || {
+        verify_finalized_checkpoint(NodeOptions {
+            data_dir: dir.clone(),
+        })
+    };
+    assert_eq!(verify().unwrap().checkpoint_height, 1);
+    let store = NodeStore::new(&dir);
+    let original = store.read_blocks().unwrap();
+    assert_eq!(original.blocks.len(), 1);
+    assert!(original.blocks[0].header.consensus_v2_commit.is_some());
+    for field in [
+        "pftl_uniswap_receipt_root",
+        "external_lane_export_root",
+        "block_time_ms",
+        "late_votes",
+    ] {
+        let mut damaged = original.clone();
+        let header = &mut damaged.blocks[0].header;
+        match field {
+            "pftl_uniswap_receipt_root" => header.pftl_uniswap_receipt_root = Some("a".repeat(96)),
+            "external_lane_export_root" => header.external_lane_export_root = Some("b".repeat(96)),
+            "block_time_ms" => header.block_time_ms = Some(header.block_time_ms.unwrap_or(0) + 1),
+            "late_votes" => header.late_votes.push(LateBlockVote {
+                block_height: 1,
+                block_id: header.block_hash.clone(),
+                validator: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                signature_hex: String::new(),
+            }),
+            _ => unreachable!(),
+        }
+        store.write_blocks(&damaged).unwrap();
+        assert_eq!(
+            store.read_blocks().unwrap().blocks[0]
+                .header
+                .consensus_v2_commit,
+            original.blocks[0].header.consensus_v2_commit
+        );
+        let error = verify().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains("checkpoint header commitment mismatch"),
+            "{field}: {error}"
+        );
+    }
+    store.write_blocks(&original).unwrap();
+    assert!(verify().unwrap().verified);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn issued_asset_owned_deposit_mempool_admission_checks_trustline_not_pft_principal() {
+    let parent = unique_test_dir("issued-owned-deposit-mempool");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let backup = parent.join("test-faucet.json");
+    let mut genesis = Genesis::new("issued-owned-deposit-mempool");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, members) = registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(backup.clone()),
+    )
+    .unwrap();
+    let key = &members[0].0;
+    write_validator_key_file(
+        &dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            }],
+        },
+    )
+    .unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+    let wallet = EverydayBackup::generate().unwrap();
+    let appointment = wallet.consent(&domain, root.address, 0).unwrap();
+    let tx = sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap();
+    commit_control(&dir, std::str::from_utf8(&tx).unwrap());
+
+    let store = NodeStore::new(&dir);
+    let mut ledger = store.read_ledger().unwrap();
+    let holder = root.address.to_string();
+    let issuer = RootAddress([9; 32]).to_string();
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "WRP", 1, 0).unwrap();
+    let asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let mut line = TrustLine::new(&holder, &issuer, &asset_id, 100_000, 0).unwrap();
+    line.balance = 100_000;
+    ledger.trustlines.push(line);
+
+    let fee_pft = 500u64;
+    let reserve = postfiat_execution::ACCOUNT_RESERVE;
+    ledger.account_mut(&holder).unwrap().balance = reserve + fee_pft;
+    store.write_ledger(&ledger).unwrap();
+
+    let everyday = wallet.restore().unwrap();
+    let genesis_bytes: [u8; 48] = hex_to_bytes(&genesis_hash(&genesis))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let make_deposit = |amount_atoms: u64, seq: u64, nonce_byte: u8| {
+        let deposit = OwnedDepositV1 {
+            everyday_intent: None,
+            domain: FastSwapChainDomainV1 {
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: FastSwapOpaqueHashV1(genesis_bytes),
+                protocol_version: genesis.protocol_version,
+            },
+            source_address: holder.clone(),
+            source_pubkey: everyday.public_key.clone(),
+            sequence: seq,
+            asset: asset_id.clone(),
+            amount_atoms,
+            fee_pft,
+            destination_owner_pubkey: everyday.public_key.clone(),
+            valid_through_height: 100,
+            nonce: [nonce_byte; 32],
+        };
+        let sig = signature::sign(
+            EVERYDAY,
+            &everyday.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        let signed = SignedOwnedDepositV1 {
+            deposit,
+            algorithm_id: EVERYDAY.algorithm_id().into(),
+            signature: sig,
+        };
+        FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::OwnedDeposit { signed },
+        }
+    };
+
+    // Modest PFT balance (reserve + fee_pft << 100_000 principal) must admit funded issued wrap.
+    let valid = make_deposit(100_000, 1, 1);
+    let admitted = admit_fastlane_primary_to_mempool(&dir, valid.clone()).unwrap();
+    assert_eq!(admitted.transaction, valid);
+
+    // Clear mempool before negative checks.
+    let mut mempool = store.read_mempool().unwrap();
+    mempool.pending_fastlane_primary.clear();
+    store.write_mempool(&mempool).unwrap();
+
+    // Principal above trustline balance must be refused.
+    let over_trustline = make_deposit(100_001, 1, 2);
+    assert!(admit_fastlane_primary_to_mempool(&dir, over_trustline).is_err());
+
+    // PFT balance below reserve + fee_pft must be refused.
+    let mut low_pft = ledger.clone();
+    low_pft.account_mut(&holder).unwrap().balance = reserve + fee_pft - 1;
+    store.write_ledger(&low_pft).unwrap();
+    assert!(admit_fastlane_primary_to_mempool(&dir, valid.clone()).is_err());
+
+    // Execution of the admitted wrap leaves PFT at ACCOUNT_RESERVE and debits the trustline.
+    let mut executed = ledger.clone();
+    let receipt =
+        crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut executed, &valid, 2);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(executed.account(&holder).unwrap().balance, reserve);
+    assert_eq!(
+        executed
+            .trustline_for_account_asset(&holder, &asset_id)
+            .unwrap()
+            .balance,
+        0
+    );
+
+    fs::remove_dir_all(parent).unwrap();
+}

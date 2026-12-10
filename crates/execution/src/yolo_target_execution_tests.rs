@@ -197,7 +197,7 @@ fn yolo_consensus_state_limits_are_exact() {
         inclusion_height: 12,
         operation: submission.clone(),
     };
-    ledger.yolo_target_receipts = vec![receipt.clone(); MAX_YOLO_TARGET_RECEIPTS];
+    ledger.yolo_target_receipts = postfiat_types::ledger_vec(vec![receipt.clone(); MAX_YOLO_TARGET_RECEIPTS]);
     assert!(ledger.validate_asset_state("bounded-yolo").is_ok());
     assert_eq!(
         submit_yolo_target_receipt(&mut ledger, &submission, &"34".repeat(48), 12)
@@ -214,10 +214,10 @@ fn yolo_consensus_state_limits_are_exact() {
 
 #[test]
 fn yolo_signed_lifecycle_activation_replay_persistence_and_no_asset_authority() {
-    let genesis = Genesis::new("yolo-synthetic-local");
+    let genesis = fixture_genesis("yolo-synthetic-local");
     let keys = ml_dsa_65_keygen().unwrap();
-    let address = address_from_public_key(&keys.public_key);
-    let initial = LedgerState::new(vec![Account::new(
+    let address = fixture_address(&keys.public_key);
+    let initial = LedgerState::new(vec![fixture_account(
         address.clone(),
         1_000_000,
         Some(bytes_to_hex(&keys.public_key)),

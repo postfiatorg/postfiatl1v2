@@ -76,9 +76,7 @@ fn require_rpc_finality_view_bound(
             format!("consensus v2 is not active at height {block_height}"),
         ));
     }
-    let validator_count = active_validator_ids_for_node(NodeOptions {
-        data_dir: data_dir.to_path_buf(),
-    })
+    let validator_count = active_validator_ids_for_block(data_dir, block_height)
         .map_err(|error| {
             (
                 "rpc_finality_view_failed".to_string(),
@@ -147,9 +145,7 @@ fn prepare_rpc_finality_view(
             "finality timeout vote envelope must contain at least one vote".to_string(),
         ));
     }
-    let validator_count = active_validator_ids_for_node(NodeOptions {
-        data_dir: data_dir.to_path_buf(),
-    })
+    let validator_count = active_validator_ids_for_block(data_dir, block_height)
         .map_err(|error| {
             (
                 "rpc_finality_view_failed".to_string(),

@@ -1,4 +1,3 @@
-use postfiat_crypto_provider::ml_dsa_65_verify_with_context;
 use postfiat_types::{
     EthereumCheckpointCertificateV1, EthereumFinalizedCheckpointV1, FastSwapCodecError,
     FastSwapCommitteeV1, FastSwapOpaqueHashV1, ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
@@ -45,7 +44,7 @@ pub fn verify_ethereum_checkpoint_certificate<'a>(
             .iter()
             .find(|validator| validator.validator_id == vote.validator_id)
             .ok_or(EthereumCheckpointVerificationError::UnknownValidator)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote.signing_bytes(checkpoint)?,
             &vote.signature,

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 
-export default function LockScreen({ address, onUnlock, onRemove, wasmReady, chainStatus }) {
+export default function LockScreen({ restoring, onCancelRestore, onUnlock, onRemove, wasmReady }) {
   const [passphrase, setPassphrase] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -39,10 +39,8 @@ export default function LockScreen({ address, onUnlock, onRemove, wasmReady, cha
       <div style={{ textAlign: 'center' }}>
         <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>Unlock this wallet</div>
         <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8, maxWidth: 380 }}>
-          Enter the passphrase that encrypts the wallet stored in this browser. This is not your recovery seed.
-        </div>
-        <div style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--dim)', marginTop: 6 }}>
-          {address || 'Wallet address unavailable'}
+          {restoring ? 'Enter the backup passphrase to verify its address and finish restoring.' :
+            'Enter the passphrase that encrypts the wallet stored in this browser.'}
         </div>
       </div>
       <div style={{ width: '100%', maxWidth: 320, display: 'grid', gap: 10 }}>
@@ -59,7 +57,9 @@ export default function LockScreen({ address, onUnlock, onRemove, wasmReady, cha
           deletes the encrypted blob from this browser; funds stay on-chain and
           can be recovered by re-importing the 64-hex master seed. */}
       <div style={{ width: '100%', maxWidth: 320, display: 'grid', gap: 8 }}>
-        {confirmRemove ? (
+        {restoring ? (
+          <button className="pf-ghost" disabled={busy} onClick={onCancelRestore}>Cancel restore</button>
+        ) : confirmRemove ? (
           <>
             <div className="pf-warning" style={{ fontSize: 12, lineHeight: 1.5 }}>
               This removes only the encrypted local copy. It does not move or delete on-chain funds. You must have the 64-character recovery seed or an encrypted backup and its passphrase before continuing.

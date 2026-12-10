@@ -154,10 +154,19 @@ class PftlTransferCliTests(unittest.TestCase):
     def test_faucet_action_delegates_to_wallet_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            faucet_key = root / "faucet_key.json"
+            validator_key = root / "validator_keys.json"
+            topology = root / "topology.json"
             args = cli.build_parser().parse_args(
                 [
                     "faucet",
                     "--allow-faucet-apply",
+                    "--faucet-key-file",
+                    str(faucet_key),
+                    "--key-file",
+                    str(validator_key),
+                    "--topology",
+                    str(topology),
                     "--to",
                     RECIPIENT,
                     "--amount",
@@ -183,8 +192,107 @@ class PftlTransferCliTests(unittest.TestCase):
         self.assertEqual(report["amount_atoms"], 20_000_000)
         self.assertEqual(report["tx_id"], "tx1")
         kwargs = request.call_args.kwargs
+        self.assertEqual(kwargs["faucet_key_file"], faucet_key)
+        self.assertEqual(kwargs["certify_key_file"], validator_key)
+        self.assertEqual(kwargs["certify_topology"], topology)
         self.assertEqual(kwargs["to_address"], RECIPIENT)
         self.assertEqual(kwargs["amount"], 20_000_000)
+
+    def test_faucet_uses_env_var_and_never_falls_back_to_data_dir_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node_dir = root / "custom-node"
+            node_dir.mkdir()
+            (node_dir / "faucet_key.json").write_text("{}", encoding="utf-8")
+            env_key = root / "outside-faucet.json"
+            result = FaucetPftResult(
+                tx_id="tx-env",
+                batch_file=root / "faucet.batch.json",
+                batch={"ok": True},
+                receipts_by_validator=(),
+            )
+
+            args = cli.build_parser().parse_args(
+                [
+                    "faucet",
+                    "--allow-faucet-apply",
+                    "--data-dir",
+                    str(node_dir),
+                    "--to",
+                    RECIPIENT,
+                ]
+            )
+            with (
+                mock.patch.dict("os.environ", {}, clear=True),
+                mock.patch.object(cli, "REPO_ROOT", root),
+                mock.patch.object(cli, "request_faucet_pft") as request,
+            ):
+                with self.assertRaisesRegex(ValueError, "--faucet-key-file or PFTL_FAUCET_KEY_FILE"):
+                    cli.run_faucet(args)
+            request.assert_not_called()
+
+            with (
+                mock.patch.dict("os.environ", {"PFTL_FAUCET_KEY_FILE": f"  {env_key}  "}, clear=True),
+                mock.patch.object(cli, "REPO_ROOT", root),
+                mock.patch.object(cli, "request_faucet_pft", return_value=result) as request,
+            ):
+                report = cli.run_faucet(args)
+            self.assertTrue(report["ok"])
+            self.assertEqual(request.call_args.kwargs["faucet_key_file"], env_key)
+
+            blank_flag_args = cli.build_parser().parse_args(
+                [
+                    "faucet",
+                    "--allow-faucet-apply",
+                    "--data-dir",
+                    str(node_dir),
+                    "--faucet-key-file",
+                    "   ",
+                    "--to",
+                    RECIPIENT,
+                ]
+            )
+            with (
+                mock.patch.dict("os.environ", {}, clear=True),
+                mock.patch.object(cli, "REPO_ROOT", root),
+                mock.patch.object(cli, "request_faucet_pft") as request,
+            ):
+                with self.assertRaisesRegex(ValueError, "--faucet-key-file or PFTL_FAUCET_KEY_FILE"):
+                    cli.run_faucet(blank_flag_args)
+            request.assert_not_called()
+
+    def test_faucet_defaults_to_local_devnet_outside_key_only_for_local_node0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_root = root / "devnet" / "local"
+            node0 = local_root / "node0"
+            node0.mkdir(parents=True)
+            local_faucet = local_root / "faucet_key.json"
+            local_faucet.write_text("{}", encoding="utf-8")
+            result = FaucetPftResult(
+                tx_id="tx-local",
+                batch_file=root / "faucet.batch.json",
+                batch={"ok": True},
+                receipts_by_validator=(),
+            )
+            args = cli.build_parser().parse_args(
+                [
+                    "faucet",
+                    "--allow-faucet-apply",
+                    "--data-dir",
+                    str(node0),
+                    "--to",
+                    RECIPIENT,
+                ]
+            )
+            with (
+                mock.patch.dict("os.environ", {}, clear=True),
+                mock.patch.object(cli, "REPO_ROOT", root),
+                mock.patch.object(cli, "request_faucet_pft", return_value=result) as request,
+            ):
+                report = cli.run_faucet(args)
+            self.assertTrue(report["ok"])
+            self.assertEqual(request.call_args.kwargs["faucet_key_file"], local_faucet)
 
     def test_cli_rejects_a_malformed_recipient_before_any_side_effect(self) -> None:
         for to, reason in [
@@ -395,6 +503,28 @@ def test_poll_finality_without_tx_id_exits_zero_and_warns_once(
     lines = err.splitlines()
     assert len(lines) == 1, err
     assert "finality not polled" in lines[0]
+    assert "do not resubmit" in lines[0]
+
+
+def test_poll_finality_verifier_failure_keeps_tx_id_exits_zero_and_warns_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    error = "WalletCommandError: payment finality verification failed: archive unreadable"
+    result = _send_result(pending=True, confirmation="pending", verification_error=error)
+    exit_code, out, err = _run_send_cli(tmp_path, capsys, result, poll=True)
+
+    assert exit_code == 0
+    assert out == _main_stdout(result)
+    report = json.loads(out)
+    assert report["ok"] is True
+    assert report["tx_id"] == "tx-poll"
+    assert report["result"]["confirmation"] == "pending"
+    assert report["result"]["verification_error"] == error
+    lines = err.splitlines()
+    assert len(lines) == 1, err
+    assert "local verifier failed" in lines[0]
+    assert "archive unreadable" in lines[0]
+    assert "tx-poll" in lines[0]
     assert "do not resubmit" in lines[0]
 
 

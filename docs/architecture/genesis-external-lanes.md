@@ -1,6 +1,6 @@
 # Genesis External Lanes
 
-A genesis external lane is native PFT that genesis reserves for a claim held outside PFTL. The first use is the ERC-20 PFT on Base. The product owner decided on 2026-10-28 that the total supply is 100 billion PFT and that the Base ERC-20 is a slice of it; the lane holds that slice as native PFT that is not in circulation until a proven Lock on Base releases it. The lane is the $s_{\text{external}}$ term of the [whitepaper's four-way partition](../whitepaper.md#13-supply-perimeter-primary-operations-and-the-cash-leg). [The PFT token on Base](pft-token-on-base.md) is the reader's page for the token, its deployments and this lane together.
+A genesis external lane is native PFT that genesis reserves for a claim held outside PFTL. The first use is the ERC-20 PFT on Base. The product owner decided on 2026-10-28 that the total supply is 100 billion PFT and that the Base ERC-20 is a slice of it; the lane holds that slice as native PFT that is not in circulation until a proven Lock on Base releases it. The lane is the $s_{\text{external}}$ term of the [whitepaper's four-way partition](../whitepaper.md#13-supply-perimeter-cohort-segregated-redemptions-and-the-cash-leg). [The PFT token on Base](pft-token-on-base.md) is the reader's page for the token, its deployments and this lane together.
 
 The design is `docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md`, sections 4, 5 and 5.1. This page describes what the code does: genesis can reserve lanes, the ledger carries their records, every supply check counts them (milestone item P2.2), and `external_lane_release_v1` releases from a lane against a proven Base Lock (P2.4), whose proof committee members build with [the Base checkpoint source](#the-base-checkpoint-source) commands.
 
@@ -83,7 +83,8 @@ Tests pin this: the deployed `postfiat-wan-devnet-2` genesis re-serialises byte 
 
 ```sh
 postfiat-node init --genesis-file crates/node/testdata/external-lane-genesis/genesis.json \
-  --data-dir ./data/validator-0 --node-id validator-0
+  --data-dir ./data/validator-0 --node-id validator-0 \
+  --faucet-key-output ./data/faucet_key.json
 ```
 
 The file sets the chain id, validator count, activation heights and lanes, so `--chain-id` and `--validators` are refused beside it. Unknown fields are refused, and the genesis is validated, lane rules included (one id and one Base source per lane), before anything is written; a refusal exits with `init failed: <rule>` and leaves no data directory. The data directory gets the lane records in the height-zero ledger and the faucet at the native supply minus the reserves; the report's `genesis_hash` and `state_root` are those of the file's genesis.

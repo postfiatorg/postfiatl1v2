@@ -1,7 +1,6 @@
-use postfiat_crypto_provider::{
-    hash_hex, hex_to_bytes, ml_dsa_65_verify_with_context, BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-    ML_DSA_65_ALGORITHM,
-};
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{hash_hex, hex_to_bytes, BRIDGE_WITNESS_SIGNATURE_CONTEXT};
 use postfiat_types::{
     pftl_uniswap_non_consumption_proof_hash, pftl_uniswap_return_burn_id_from_fields, BridgeDomain,
     BridgeDomainSpec, BridgeState, BridgeTransfer, BridgeWitnessAttestation,
@@ -557,6 +556,11 @@ pub struct PftlUniswapSupplyStatusReport {
     pub available_redeem_atoms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_backed_redeem_atoms: Option<u64>,
+    /// Governance `navcoin_vault_safety_v1_activation_height`, absent while
+    /// unset. From this height a redemption's base value rounds down; before
+    /// it, up. Clients choose the rounding of a redemption quote from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navcoin_vault_safety_v1_activation_height: Option<u64>,
     pub invariant_holds: bool,
     pub ledger_hash: String,
 }
@@ -806,6 +810,14 @@ pub fn apply_simulated_transfer(
     state: &mut BridgeState,
     request: BridgeTransferRequest,
 ) -> Result<BridgeTransfer, BridgeError> {
+    apply_simulated_transfer_for_profile(state, request, false)
+}
+
+pub fn apply_simulated_transfer_for_profile(
+    state: &mut BridgeState,
+    request: BridgeTransferRequest,
+    profile: bool,
+) -> Result<BridgeTransfer, BridgeError> {
     validate_request(&request)?;
     if state.has_witness_replay(
         &request.domain_id,
@@ -829,7 +841,7 @@ pub fn apply_simulated_transfer(
     let sequence = state.transfers.len() as u64 + 1;
     let domain = state.domains[domain_index].clone();
     validate_bridge_domain(&domain)?;
-    validate_witness_attestation(&domain, &request)?;
+    validate_witness_attestation(&domain, &request, profile)?;
     let transfer_id = transfer_id(&domain, &request, sequence)?;
 
     {
@@ -941,6 +953,7 @@ fn validate_request(request: &BridgeTransferRequest) -> Result<(), BridgeError> 
 fn validate_witness_attestation(
     domain: &BridgeDomain,
     request: &BridgeTransferRequest,
+    profile: bool,
 ) -> Result<(), BridgeError> {
     let attestation = request.witness_attestation.as_ref().ok_or_else(|| {
         BridgeError::new(
@@ -976,15 +989,18 @@ fn validate_witness_attestation(
         "witness_attestation.signature_hex",
         &attestation.signature_hex,
     )?;
-    if attestation.algorithm_id != ML_DSA_65_ALGORITHM {
-        return Err(BridgeError::new(
-            "unsupported_witness_algorithm",
-            format!(
-                "bridge witness algorithm `{}` is not supported",
-                attestation.algorithm_id
-            ),
-        ));
-    }
+    let scheme = postfiat_types::validator_profile::signer_scheme(&attestation.algorithm_id)
+        .ok()
+        .filter(|s| profile == (*s != postfiat_crypto_provider::SignatureScheme::MlDsa65))
+        .ok_or_else(|| {
+            BridgeError::new(
+                "unsupported_witness_algorithm",
+                format!(
+                    "bridge witness algorithm `{}` is not supported",
+                    attestation.algorithm_id
+                ),
+            )
+        })?;
     let chain_domain = BridgeWitnessChainDomain {
         chain_id: &attestation.chain_id,
         genesis_hash: &attestation.genesis_hash,
@@ -1024,12 +1040,15 @@ fn validate_witness_attestation(
             format!("bridge witness signature is invalid: {error}"),
         )
     })?;
-    if !ml_dsa_65_verify_with_context(
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public_key,
+        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
         &message,
         &signature,
-        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(BridgeError::new(
             "bad_witness_signature",
             "bridge witness signature does not verify",
@@ -1980,6 +1999,7 @@ pub fn pftl_uniswap_bridge_supply_status(
         available_issue_atoms: None,
         available_redeem_atoms: None,
         reserve_backed_redeem_atoms: None,
+        navcoin_vault_safety_v1_activation_height: None,
         invariant_holds: live_supply_sum_atoms == ledger.authorized_valid_supply_atoms,
         ledger_hash: pftl_uniswap_bridge_ledger_hash(ledger)?,
     })

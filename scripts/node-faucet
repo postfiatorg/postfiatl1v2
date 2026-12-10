@@ -2,6 +2,7 @@
 set -euo pipefail
 
 DATA_DIR="${DATA_DIR:-.postfiat/node0}"
+FAUCET_KEY_FILE="${FAUCET_KEY_FILE:-${DATA_DIR%/}.faucet_key.json}"
 
 if [ ! -d "$DATA_DIR" ]; then
   echo "node data dir does not exist: $DATA_DIR" >&2
@@ -9,4 +10,4 @@ if [ ! -d "$DATA_DIR" ]; then
   exit 2
 fi
 
-cargo run -p postfiat-node --bin postfiat-node -- faucet --data-dir "$DATA_DIR"
+cargo run -p postfiat-node --bin postfiat-node -- faucet --key-file "$FAUCET_KEY_FILE"

@@ -657,6 +657,7 @@ fn verify_history_rebuild_shadow(
         shadow_store.write_governance(state.governance)?;
         shadow_store.write_ledger(state.ledger)?;
         shadow_store.write_ordered_batches(state.ordered_batches)?;
+        postfiat_storage::pq_pool::audit(source_store.data_dir(), state.shielded, Some(&shadow_dir))?;
         shadow_store.write_shielded(state.shielded)?;
         shadow_store.write_bridge(state.bridge)?;
         shadow_store.write_blocks(state.blocks)?;
@@ -698,9 +699,20 @@ pub fn history_prune_plan(options: HistoryOptions) -> io::Result<HistoryPrunePla
     })
     .map(|report| report.verified)
     .unwrap_or(false);
+    // A block may carry late votes for up to LATE_VOTE_MAX_SPAN_BLOCKS blocks
+    // before it, and every node checks them against those blocks: keep them.
+    let late_vote_floor = if postfiat_types::block_clock_active_at(
+        &store.read_genesis()?,
+        status_report.block_height,
+    ) {
+        postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS
+    } else {
+        0
+    };
     let effective_retain_blocks = options
         .retain_recent_blocks
-        .max(options.minimum_replay_window_blocks);
+        .max(options.minimum_replay_window_blocks)
+        .max(late_vote_floor);
     let computed_prune_up_to_height = status_report
         .block_height
         .checked_sub(effective_retain_blocks)
@@ -807,6 +819,25 @@ pub fn history_prune_plan(options: HistoryOptions) -> io::Result<HistoryPrunePla
     if !block_log_verified {
         refusal_reasons.push("block log verification failed".to_string());
     }
+    // Receipts are pruned by transaction id. An id committed on both sides of
+    // the boundary would lose the receipt of a retained block.
+    if let Some(boundary) = effective_prune_up_to_height {
+        let mut straddling = blocks
+            .blocks
+            .iter()
+            .filter(|block| block.header.height > boundary)
+            .flat_map(|block| block.receipt_ids.iter())
+            .filter(|receipt_id| eligible_receipt_ids.contains(*receipt_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        straddling.sort();
+        straddling.dedup();
+        if let Some(receipt_id) = straddling.first() {
+            refusal_reasons.push(format!(
+                "transaction `{receipt_id}` is committed on both sides of prune height {boundary}; choose a boundary that keeps its blocks together"
+            ));
+        }
+    }
     if options.archive_handoff_required && !archive_handoff_verified {
         if archive_handoff_present {
             let detail = archive_handoff_error
@@ -903,6 +934,8 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
         let expected_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let checkpoint_bytes =
             serde_json::to_vec(&artifacts.pending.checkpoint).map_err(invalid_data)?;
+        // The read summary carries the meta the prune changes.
+        postfiat_storage::transactional::remove_rpc_read_summary(store.data_dir())?;
         let outcome = store.transactional_store()?.prune_retained_history(
             postfiat_storage::PruneRetainedHistory {
                 expected_tip: &expected_tip,
@@ -1256,7 +1289,7 @@ fn sorted_history_prune_receipt_ids(ids: HashSet<String>) -> Vec<String> {
 pub(super) fn read_history_checkpoint_state_optional(
     store: &NodeStore,
 ) -> io::Result<Option<HistoryCheckpointState>> {
-    let checkpoint = if store.transactional_storage_active()? {
+    let mut checkpoint: Option<HistoryCheckpointState> = if store.transactional_storage_active()? {
         store
             .transactional_store()?
             .current_state_raw("retained_history_checkpoint")?
@@ -1270,7 +1303,8 @@ pub(super) fn read_history_checkpoint_state_optional(
             Err(error) => return Err(error),
         }
     };
-    if let Some(checkpoint) = checkpoint.as_ref() {
+    if let Some(checkpoint) = checkpoint.as_mut() {
+        postfiat_storage::pq_pool::hydrate(store.data_dir(), &mut checkpoint.shielded)?;
         validate_history_checkpoint_state(store, checkpoint)?;
     }
     Ok(checkpoint)
@@ -1364,9 +1398,21 @@ fn validate_history_checkpoint_state(
         &checkpoint.governance,
         "history checkpoint",
     )?;
-    validate_validator_registry_for_count(
+    if genesis.validator_profile.is_some() {
+        let (names, registry) = consensus_artifacts::vote_registry_at(&genesis, &checkpoint.governance, &checkpoint.validator_registry, checkpoint.pruned_up_to_height)?;
+        if registry != checkpoint.validator_registry || names != active_validator_ids(&checkpoint.governance)? {
+            return Err(invalid_data("checkpoint registry differs from its effective profile roster"));
+        }
+        return validate_validator_registry_for_validators(&registry, &names);
+    }
+    let checkpoint_registry = validator_registry_for_committed_block(
         &checkpoint.validator_registry,
-        checkpoint.governance.active_validator_count,
+        &checkpoint.governance,
+        checkpoint.pruned_up_to_height,
+    )?;
+    validate_validator_registry_for_validators(
+        &checkpoint_registry,
+        &active_validator_ids(&checkpoint.governance)?,
     )
 }
 
@@ -1680,10 +1726,10 @@ fn build_history_checkpoint_state_from_sources(
         base_height = 0;
         native_fee_burn_total = 0;
         validator_registry = read_validator_registry_replay_base(store)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         ledger = genesis_ledger_state(&genesis, faucet_account)?;
         ordered_batches = Vec::new();
-        shielded = ShieldedState::empty();
+        shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;
         bridge = BridgeState::empty();
         registry_update_ids = HashSet::new();
     }
@@ -1995,6 +2041,18 @@ fn build_history_archive_handoff_proof(
     })
 }
 
+/// Receipts grouped by transaction id, each group in commit order.
+fn receipts_in_commit_order(receipts: &[Receipt]) -> HashMap<&str, std::collections::VecDeque<&Receipt>> {
+    let mut by_id: HashMap<&str, std::collections::VecDeque<&Receipt>> = HashMap::new();
+    for receipt in receipts {
+        by_id
+            .entry(receipt.tx_id.as_str())
+            .or_default()
+            .push_back(receipt);
+    }
+    by_id
+}
+
 fn select_history_archive_window(
     blocks: &BlockLog,
     archive: &BatchArchive,
@@ -2033,10 +2091,22 @@ fn select_history_archive_window(
         .iter()
         .map(|entry| ((entry.batch_kind.as_str(), entry.batch_id.as_str()), entry))
         .collect::<HashMap<_, _>>();
-    let receipts_by_id = receipts
+    // A transaction id can be committed more than once (a rejected route
+    // activation that is sent again keeps its id), each time with its own
+    // receipt. The receipt log is in commit order, so the k-th block reference
+    // to an id owns the k-th receipt with that id.
+    let mut receipts_by_id = receipts_in_commit_order(receipts);
+    for block in blocks
+        .blocks
         .iter()
-        .map(|receipt| (receipt.tx_id.as_str(), receipt))
-        .collect::<HashMap<_, _>>();
+        .filter(|block| block.header.height < from_height)
+    {
+        for receipt_id in &block.receipt_ids {
+            if let Some(queue) = receipts_by_id.get_mut(receipt_id.as_str()) {
+                queue.pop_front();
+            }
+        }
+    }
 
     let mut selected_batches = Vec::with_capacity(selected_blocks.len());
     let mut selected_receipts = Vec::new();
@@ -2057,16 +2127,19 @@ fn select_history_archive_window(
             })?;
         selected_batches.push((*archive_entry).clone());
         for receipt_id in &block.receipt_ids {
-            let receipt = receipts_by_id.get(receipt_id.as_str()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "missing receipt `{receipt_id}` for archive window block {}",
-                        block.header.height
-                    ),
-                )
-            })?;
-            selected_receipts.push((*receipt).clone());
+            let receipt = receipts_by_id
+                .get_mut(receipt_id.as_str())
+                .and_then(std::collections::VecDeque::pop_front)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "missing receipt `{receipt_id}` for archive window block {}",
+                            block.header.height
+                        ),
+                    )
+                })?;
+            selected_receipts.push(receipt.clone());
         }
     }
     Ok((selected_blocks, selected_batches, selected_receipts))
@@ -2144,18 +2217,7 @@ fn history_archive_handoff_proof_from_window(
             ));
         }
     }
-    let mut receipts_by_id = HashMap::new();
-    for receipt in selected_receipts {
-        if receipts_by_id
-            .insert(receipt.tx_id.as_str(), receipt)
-            .is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("duplicate receipt `{}` in archive window", receipt.tx_id),
-            ));
-        }
-    }
+    let mut receipts_by_id = receipts_in_commit_order(selected_receipts);
 
     let mut block_items = Vec::with_capacity(selected_blocks.len());
     let mut batch_items = Vec::with_capacity(selected_blocks.len());
@@ -2199,15 +2261,18 @@ fn history_archive_handoff_proof_from_window(
             payload_json_hash,
         ));
         for receipt_id in &block.receipt_ids {
-            let receipt = receipts_by_id.get(receipt_id.as_str()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "missing receipt `{receipt_id}` for handoff block {}",
-                        block.header.height
-                    ),
-                )
-            })?;
+            let receipt = receipts_by_id
+                .get_mut(receipt_id.as_str())
+                .and_then(std::collections::VecDeque::pop_front)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "missing receipt `{receipt_id}` for handoff block {}",
+                            block.header.height
+                        ),
+                    )
+                })?;
             let receipt_json = serde_json::to_vec(receipt).map_err(invalid_data)?;
             let receipt_hash = hash_hex(
                 "postfiat.history_archive_handoff.receipt_json.v1",
@@ -2435,13 +2500,15 @@ mod history_tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: 0,
                 certificate_id: "certificate-1".to_string(),
                 certificate: BlockCertificate {
                     validators: vec!["validator-0".to_string()],
                     quorum: 1,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: "block-1".to_string(),
@@ -2495,5 +2562,120 @@ mod history_tests {
         assert_eq!(verified.report.block_count, verified.bundle.blocks.len());
 
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    fn test_block(height: u64, receipt_ids: &[&str]) -> BlockRecord {
+        BlockRecord {
+            header: BlockHeader {
+                height,
+                view: 0,
+                parent_hash: format!("block-{}", height - 1),
+                proposer: "validator-0".to_string(),
+                batch_kind: BATCH_KIND_TRANSPARENT.to_string(),
+                batch_id: format!("batch-{height}"),
+                state_root: format!("state-root-{height}"),
+                bridge_exit_root: None,
+                pftl_uniswap_receipt_root: None,
+                external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
+                receipt_count: receipt_ids.len() as u64,
+                certificate_id: format!("certificate-{height}"),
+                certificate: BlockCertificate {
+                    validators: vec!["validator-0".to_string()],
+                    quorum: 1,
+                    registry_root: String::new(),
+                    votes: Vec::new().into(),
+                },
+                consensus_v2_commit: None,
+                block_hash: format!("block-{height}"),
+            },
+            receipt_ids: receipt_ids.iter().map(|id| (*id).to_string()).collect(),
+            fastpay_pre_state_effects: Vec::new(),
+        }
+    }
+
+    fn test_receipt(tx_id: &str, accepted: bool) -> Receipt {
+        serde_json::from_value(serde_json::json!({
+            "tx_id": tx_id,
+            "accepted": accepted,
+            "code": if accepted { "accepted" } else { "rejected" },
+            "message": "",
+        }))
+        .expect("receipt")
+    }
+
+    /// devnet-2 committed one transaction id at heights 940, 941 and 945,
+    /// rejected and then accepted. Each block keeps its own receipt.
+    #[test]
+    fn a_transaction_committed_twice_keeps_one_receipt_per_block() {
+        let blocks = BlockLog {
+            blocks: vec![
+                test_block(1, &["again"]),
+                test_block(2, &["again", "other"]),
+                test_block(3, &["again"]),
+            ],
+        };
+        let archive = BatchArchive {
+            batches: (1..=3)
+                .map(|height| BatchArchiveEntry {
+                    batch_kind: BATCH_KIND_TRANSPARENT.to_string(),
+                    batch_id: format!("batch-{height}"),
+                    payload_hash: format!("payload-hash-{height}"),
+                    payload_json: format!("{{\"batch\":{height}}}"),
+                })
+                .collect(),
+        };
+        let receipts = vec![
+            test_receipt("again", false),
+            test_receipt("again", false),
+            test_receipt("other", true),
+            test_receipt("again", true),
+        ];
+        let proof_of = |from_height, to_height| {
+            let (selected_blocks, selected_batches, selected_receipts) =
+                select_history_archive_window(&blocks, &archive, &receipts, from_height, to_height)
+                    .expect("select");
+            let proof = history_archive_handoff_proof_from_window(HistoryArchiveWindowProofInput {
+                chain_id: "postfiat-local",
+                genesis_hash: "00",
+                protocol_version: 1,
+                archive_uri: "",
+                from_height,
+                to_height,
+                selected_blocks: &selected_blocks,
+                selected_batches: &selected_batches,
+                selected_receipts: &selected_receipts,
+            })
+            .expect("proof");
+            (selected_receipts, proof)
+        };
+        let (all, _) = proof_of(1, 3);
+        assert_eq!(all, receipts, "every block reference has its own receipt");
+        // A window that starts after the first commit takes the later receipts.
+        let (tail, _) = proof_of(3, 3);
+        assert_eq!(tail, [test_receipt("again", true)]);
+        let (middle, _) = proof_of(2, 2);
+        assert_eq!(
+            middle,
+            [test_receipt("again", false), test_receipt("other", true)]
+        );
+        // A receipt no block refers to is refused, as before.
+        let (selected_blocks, selected_batches, mut selected_receipts) =
+            select_history_archive_window(&blocks, &archive, &receipts, 1, 3).expect("select");
+        selected_receipts.push(test_receipt("again", true));
+        let error = history_archive_handoff_proof_from_window(HistoryArchiveWindowProofInput {
+            chain_id: "postfiat-local",
+            genesis_hash: "00",
+            protocol_version: 1,
+            archive_uri: "",
+            from_height: 1,
+            to_height: 3,
+            selected_blocks: &selected_blocks,
+            selected_batches: &selected_batches,
+            selected_receipts: &selected_receipts,
+        })
+        .expect_err("an unreferenced receipt is refused");
+        assert!(error.to_string().contains("unreferenced receipts"), "{error}");
     }
 }

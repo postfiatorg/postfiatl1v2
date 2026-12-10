@@ -14,6 +14,7 @@ JOE_KEY = "/home/postfiat/tmp/pfusdc-closed-roundtrip-20260720/keys/holder.json"
 ROUTE_ID = "pftl-a666-ethereum-wA666-usdc-v1"
 NAV_USD_E8_SCALE = 100_000_000
 BPS_SCALE = 10_000
+VAULT_SAFETY_ACTIVATION_FIELD = "navcoin_vault_safety_v1_activation_height"
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,9 +56,19 @@ def main() -> None:
         raise RuntimeError("redemption expiry is not after policy activation")
 
     base_value_numerator = args.nav_amount_atoms * nav["nav_per_unit_usd_1e8"]
-    base_value_atoms = (
-        base_value_numerator + NAV_USD_E8_SCALE - 1
-    ) // NAV_USD_E8_SCALE
+    # The chain rounds the base value up before the governed
+    # navcoin_vault_safety_v1 height and down from it. The route status reports
+    # the height once it is set. A floor minimum is accepted under both rules,
+    # so once a height is set the signed minimum uses floor.
+    base_value_rounding = (
+        "floor" if route.get(VAULT_SAFETY_ACTIVATION_FIELD) is not None else "ceil"
+    )
+    if base_value_rounding == "floor":
+        base_value_atoms = base_value_numerator // NAV_USD_E8_SCALE
+    else:
+        base_value_atoms = (
+            base_value_numerator + NAV_USD_E8_SCALE - 1
+        ) // NAV_USD_E8_SCALE
     settlement_output_atoms = (
         base_value_atoms * route["redeem_multiplier_bps"] // BPS_SCALE
     )
@@ -99,7 +110,7 @@ def main() -> None:
         "nav_amount_atoms": args.nav_amount_atoms,
         "nav_per_unit_usd_1e8": nav["nav_per_unit_usd_1e8"],
         "base_value_atoms": base_value_atoms,
-        "base_value_rounding": "ceil",
+        "base_value_rounding": base_value_rounding,
         "settlement_output_atoms": settlement_output_atoms,
         "settlement_output_rounding": "floor",
         "redemption_nonce": redemption_nonce,

@@ -55,6 +55,17 @@
         }
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn private_egress_checks_root_recipient_before_proof() {
+        let mut genesis = Genesis::new("test");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let mut payload = egress_policy_payload(&"11".repeat(32), "policy", "disclosure");
+        assert!(validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(&genesis, &payload, true).unwrap_err().to_string().contains("root account destination"));
+        payload.to = postfiat_types::root_accounts::RootAddress([9;32]).to_string();
+        assert!(!validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(&genesis, &payload, true).unwrap_err().to_string().contains("root account destination"));
+    }
+
     fn egress_policy_receipt(
         fixture: &PricingReadFixture,
         registry: &AssetOrchardEgressPolicyRegistry,
@@ -76,6 +87,7 @@
             payload,
             registry,
             false,
+            AssetExecutionCompatibility::strict(),
         );
         assert!(!receipt.accepted);
         assert_eq!(ledger, ledger_before, "a refused egress changes no ledger state");

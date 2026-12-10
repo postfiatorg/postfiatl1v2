@@ -162,9 +162,29 @@ fn genesis_validation_rejects_malformed_domain_fields() {
     zero_validators.validator_count = 0;
     assert!(zero_validators.validate().is_err());
 
-    let mut rewritten_native_supply = Genesis::new("postfiat-local");
-    rewritten_native_supply.native_supply_atoms = Some(GENESIS_NATIVE_SUPPLY_ATOMS - 1);
-    assert!(rewritten_native_supply.validate().is_err());
+    let mut zero_native_supply = Genesis::new("postfiat-local");
+    zero_native_supply.native_supply_atoms = Some(0);
+    assert!(zero_native_supply.validate().is_err());
+
+    let mainnet_supply =
+        Genesis::new("postfiat-mainnet").with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+    mainnet_supply
+        .validate()
+        .expect("100B PFT genesis native supply validates");
+    assert_eq!(
+        mainnet_supply.expected_native_supply_atoms(),
+        MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS
+    );
+    assert_eq!(
+        mainnet_supply.genesis_faucet_balance_atoms(),
+        Ok(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS)
+    );
+    let mainnet_json = mainnet_supply.to_json().expect("serialize 100B genesis");
+    assert!(mainnet_json.contains("\"native_supply_atoms\": 100000000000000000"));
+    assert_eq!(
+        Genesis::from_json(&mainnet_json).expect("parse 100B genesis"),
+        mainnet_supply
+    );
 
     let mut zero_consensus_v2_activation = Genesis::new("postfiat-local");
     zero_consensus_v2_activation.consensus_v2_activation_height = Some(0);
@@ -216,14 +236,25 @@ fn status_report_to_json_uses_strict_json_escaping() {
             state_root: "root".to_string(),
             block_height: 1,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
+            compact_vote_activation_height: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         };
     let json = report.to_json().expect("serialize status report");
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid status JSON");
 
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
+    assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());
+    assert!(parsed.get("orchard_ingress_binding_v1_active").is_none());
 }
 
 #[test]
@@ -597,6 +628,18 @@ fn ledger_offer_state_rejects_duplicates_missing_assets_and_malformed_offers() {
 }
 
 #[test]
+fn escrow_security_v2_genesis_preserves_legacy_bytes_and_enables_new_chains() {
+    let legacy = "{\n  \"chain_id\": \"postfiat-wan-devnet\",\n  \"protocol_version\": 1,\n  \"validator_count\": 6\n}\n";
+    let parsed = Genesis::from_json(legacy).unwrap();
+    assert_eq!(parsed.escrow_security_v2_activation_height, None);
+    assert_eq!(parsed.to_json().unwrap(), legacy);
+
+    let fresh = Genesis::for_new_chain("postfiat-local", 4);
+    assert_eq!(fresh.escrow_security_v2_activation_height, Some(1));
+    assert_eq!(Genesis::from_json(&fresh.to_json().unwrap()).unwrap(), fresh);
+}
+
+#[test]
 fn escrow_id_and_state_validate_deterministic_ids() {
     let chain_id = "postfiat-local";
     let owner = "pfowner0000000000000000000000000000000000";
@@ -920,6 +963,7 @@ fn ledger_state_preserves_legacy_empty_serialization() {
 #[test]
 fn unsigned_transfer_validation_rejects_malformed_fields() {
     let mut transfer = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -931,6 +975,7 @@ fn unsigned_transfer_validation_rejects_malformed_fields() {
         amount: 1,
         fee: 1,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     assert!(transfer.validate().is_ok());
 
@@ -960,6 +1005,7 @@ fn unsigned_transfer_validation_rejects_malformed_fields() {
 #[test]
 fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -971,6 +1017,7 @@ fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
         amount: 1,
         fee: 1,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let mut transfer = SignedTransfer {
         unsigned,
@@ -992,8 +1039,63 @@ fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
     assert!(transfer.validate().is_err());
 }
 
+#[test]
+fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
+    let default_schemes = postfiat_crypto_provider::AllowedSchemes::default();
+    assert_eq!(transfer_public_key_hex_cap(&default_schemes), 4_096);
+    assert_eq!(transfer_signature_hex_cap(&default_schemes), 8_192);
+
+    let allow_87 = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[],
+    )
+    .expect("ml-dsa-87 allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_87), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_87), 9_254);
+
+    let allow_both = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[postfiat_crypto_provider::SignatureScheme::MlDsa65],
+    )
+    .expect("both allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_both), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_both), 9_254);
+
+    let mut transfer = SignedTransfer {
+        unsigned: UnsignedTransfer {
+            everyday_intent: None,
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            address_namespace: ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: "ML-DSA-87".to_string(),
+            from: "pfsender00000000000000000000000000000000".to_string(),
+            to: "bridge-recipient-000000000000000000000000".to_string(),
+            amount: 1,
+            fee: 30,
+            sequence: 1,
+            orchard_deposit_binding: None,
+        },
+        algorithm_id: "ML-DSA-87".to_string(),
+        public_key_hex: "a".repeat(5_184),
+        signature_hex: "b".repeat(9_254),
+    };
+    assert!(transfer.validate().is_err());
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_ok());
+    transfer.unsigned.from = format!("pf{}", "a".repeat(64));
+    assert_eq!(transfer.validate().is_ok(), cfg!(feature = "new-devnet-accounts"));
+
+    transfer.public_key_hex = "a".repeat(5_186);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
+    transfer.public_key_hex = "a".repeat(5_184);
+    transfer.signature_hex = "b".repeat(9_256);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
+}
+
 fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
     UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1011,6 +1113,8 @@ fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
 
 fn asset_create_unsigned() -> UnsignedAssetTransaction {
     UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1036,6 +1140,8 @@ fn asset_create_unsigned() -> UnsignedAssetTransaction {
 
 fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
     UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1059,6 +1165,8 @@ fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
 
 fn nft_mint_unsigned() -> UnsignedNftTransaction {
     UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1084,6 +1192,8 @@ fn nft_mint_unsigned() -> UnsignedNftTransaction {
 
 fn offer_create_unsigned() -> UnsignedOfferTransaction {
     UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1107,6 +1217,7 @@ fn offer_create_unsigned() -> UnsignedOfferTransaction {
 #[test]
 fn legacy_transfer_signing_bytes_are_unchanged() {
     let transfer = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1118,6 +1229,7 @@ fn legacy_transfer_signing_bytes_are_unchanged() {
         amount: 25,
         fee: 3,
         sequence: 7,
+        orchard_deposit_binding: None,
     };
 
     let expected = format!(
@@ -1276,6 +1388,8 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     let asset_id = issued_asset_id("postfiat-local", issuer, "USD", 1).expect("asset id");
 
     let trust_set = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1315,6 +1429,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
         transaction_kind: ASSET_BURN_TRANSACTION_KIND.to_string(),
         source: holder.to_string(),
         operation: AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: None,
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: asset_id.clone(),
@@ -1328,10 +1443,14 @@ fn asset_transaction_validation_covers_all_asset_operations() {
         transaction_kind: ASSET_CLAWBACK_TRANSACTION_KIND.to_string(),
         source: issuer.to_string(),
         operation: AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: asset_id.clone(),
             amount: 5,
+            offer_ids: Vec::new(),
+            escrow_ids: Vec::new(),
+            include_bridge_hold: false,
         }),
         ..asset_burn.clone()
     };
@@ -1353,6 +1472,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     );
 
     let wrong_clawback_source = UnsignedAssetTransaction {
+        everyday_intent: None,
         source: holder.to_string(),
         ..asset_clawback.clone()
     };
@@ -1360,10 +1480,14 @@ fn asset_transaction_validation_covers_all_asset_operations() {
 
     let native_pft_clawback = UnsignedAssetTransaction {
         operation: AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: "PFT".to_string(),
             amount: 5,
+            offer_ids: Vec::new(),
+            escrow_ids: Vec::new(),
+            include_bridge_hold: false,
         }),
         ..asset_clawback
     };
@@ -1601,6 +1725,7 @@ fn nft_transaction_validation_covers_all_operations() {
         operation: NftTransactionOperation::NftBurn(NftBurnOperation {
             nft_id,
             owner: owner.to_string(),
+            issuer: String::new(),
         }),
         ..mint.clone()
     };
@@ -1817,6 +1942,8 @@ fn nav_reserve_profile_identity_and_signing_bind_every_successor_field() {
         "public tooling and consensus must derive one exact successor profile",
     );
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "77".repeat(48),
         protocol_version: 1,
@@ -3962,6 +4089,22 @@ fn ethereum_redemption_packet_bytes_are_unchanged_by_the_solana_exit() {
     .unwrap();
     assert_eq!(redemption.withdrawal_packet_hash, "aa7de55e456d47da523aaa10f43e27399afae9728a7d591c94dc5c32cb283ceca815517951b7aa6f6df3b93c5c8a7fe6");
     assert_eq!(redemption.withdrawal_packet_evm_digest, "368a1a48396a4c03c1c0f6b4bc0f1b4b250cd07835ab98d4e87f56849ad34543");
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let mut updated = redemption.clone();
+        let intent = root_accounts::AccountIntent { chain_hash: root_accounts::ChainHash::Sha3_384,
+            id: redemption.withdrawal_packet.burn_tx_id.clone() };
+        let mut other = intent.clone();
+        other.id = "31".repeat(48);
+        assert!(updated.bind_creation_intent(other).is_err());
+        assert_eq!(updated, redemption);
+        updated.bind_creation_intent(intent).unwrap();
+        assert_ne!(updated.redemption_id, redemption.redemption_id);
+        assert_eq!(updated.redemption_id, updated.withdrawal_packet.withdrawal_id);
+        assert_ne!(updated.withdrawal_packet_evm_digest, redemption.withdrawal_packet_evm_digest);
+        updated.validate_for_chain("postfiat-wan-devnet-2").unwrap();
+    }
+
 }
 
 #[test]
@@ -4217,4 +4360,434 @@ fn solana_exit_first_release_predicates_equal_origin_main() {
     ] {
         assert_eq!(matches_bucket(&b, false), solana_exit_first_release::matches_bucket(&b), "{b:?}");
     }
+}
+
+/// Point 6 (A7): a Train A activation height, once reached, cannot be moved
+/// or unset by a later amendment of the same kind.
+#[test]
+fn train_a_activation_heights_are_one_way() {
+    let amendment = |kind: &str, value: u32| GovernanceAmendment {
+        amendment_id: format!("{kind}-{value}"),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "ce".repeat(48),
+        protocol_version: 1,
+        instance_id: "i".to_string(),
+        proposal_id: "p".to_string(),
+        certificate_id: "c".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: kind.to_string(),
+        value,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    };
+    for kind in [
+        GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+    ] {
+        let read = |governance: &GovernanceState| match kind {
+            GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => {
+                governance.fastpay_fee_v1_activation_height()
+            }
+            GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT => {
+                governance.nft_scaling_v1_activation_height()
+            }
+            GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => {
+                governance.navcoin_vault_safety_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => {
+                governance.orchard_ingress_binding_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+                governance.asset_orchard_sound_circuits_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => {
+                governance.escrow_security_v2_activation_height()
+            }
+            _ => governance.asset_gate_v1_activation_height(),
+        };
+        let mut governance = GovernanceState::new(1);
+        assert_eq!(read(&governance), None);
+        governance.apply(amendment(kind, 500));
+        assert_eq!(read(&governance), Some(500));
+        // Certified at a block after 500: it cannot move the reached height.
+        governance.apply(amendment(kind, 900));
+        assert_eq!(read(&governance), Some(500), "{kind} moved after activation");
+        governance.apply(amendment(kind, 0));
+        assert_eq!(read(&governance), Some(500), "{kind} unset after activation");
+    }
+}
+
+#[test]
+fn orchard_ingress_binding_v1_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("orchard_ingress_binding_v1_activation_height"));
+    let mut zero = genesis.clone();
+    zero.orchard_ingress_binding_v1_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+
+    let mut set = genesis.clone();
+    set.orchard_ingress_binding_v1_activation_height = Some(100);
+    set.validate().expect("positive genesis height validates");
+
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        None
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-200".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-200".to_string(),
+        certificate_id: "c-200".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 200,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        Some(200)
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-50".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-50".to_string(),
+        certificate_id: "c-50".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 50,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(50)
+    );
+}
+
+/// The timeout-QC merge activation: absent from existing genesis files (so
+/// their bytes and hash are unchanged), positive when set, the genesis value
+/// first, else the lowest unpaused governance amendment.
+#[test]
+fn consensus_v2_timeout_qc_merge_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("consensus_v2_timeout_qc_merge_activation_height"));
+    let mut set = genesis.clone();
+    set.consensus_v2_timeout_qc_merge_activation_height = Some(1);
+    let json = set.to_json().expect("serialize genesis with merge activation");
+    assert!(json.contains("\"consensus_v2_timeout_qc_merge_activation_height\": 1"));
+    assert_eq!(Genesis::from_json(&json).expect("parse"), set);
+    let mut zero = genesis.clone();
+    zero.consensus_v2_timeout_qc_merge_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+
+    let amendment = |value: u32, paused: bool| GovernanceAmendment {
+        amendment_id: format!("merge-{value}-{paused}"),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "ce".repeat(48),
+        protocol_version: 1,
+        instance_id: "i".to_string(),
+        proposal_id: "p".to_string(),
+        certificate_id: "c".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT.to_string(),
+        value,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    };
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
+        None
+    );
+    governance.apply(amendment(300, true));
+    assert_eq!(governance.consensus_v2_timeout_qc_merge_activation_height(), None);
+    governance.apply(amendment(500, false));
+    governance.apply(amendment(900, false));
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
+        Some(500)
+    );
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&set, &governance),
+        Some(1)
+    );
+}
+
+#[test]
+fn solana_deposit_public_values_versions_legacy_and_v3_root_magics() {
+    let build = |magic: &[u8; 8], recipient: &[u8], tip: Option<u64>| {
+        let mut out = magic.to_vec();
+        out.extend([4u8; 32]); // validator_set_hash
+        out.extend(600u128.to_le_bytes()); // total_stake
+        out.push(1); // fast_finality
+        out.extend(1011u64.to_le_bytes()); // slot
+        out.extend([3u8; 32]); // block_id
+        out.extend(50093u16.to_le_bytes()); // shred_version
+        out.extend([6u8; 64]); // bank_hash + parent_bank_hash
+        out.extend([7u8; 32]); // vault_program
+        out.extend([8u8; 32]); // route_binding
+        out.extend(1u32.to_le_bytes()); // changed_accounts
+        out.extend(1u32.to_le_bytes()); // receipt count
+        out.extend([9u8; 32]); // deposit_id
+        out.extend([10u8; 32]); // receipt_address
+        out.extend_from_slice(recipient);
+        out.extend(5_000_000u64.to_le_bytes()); // amount
+        out.extend([12u8; 32]); // nonce
+        out.extend([13u8; 32]); // depositor
+        if let Some(tip) = tip {
+            out.extend(tip.to_le_bytes());
+        }
+        out
+    };
+
+    let v1 = SolanaDepositPublicValues::decode(&build(b"PFSOLDP1", &[0x11; 20], None)).unwrap();
+    assert!(!v1.root_recipient_format);
+    assert_eq!(v1.certificate_slot, 1011);
+    assert_eq!(v1.receipts[0].recipient, format!("pf{}", "11".repeat(20)));
+    v1.receipts[0].validate().unwrap();
+
+    let v2 =
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP2", &[0x22; 20], Some(1101))).unwrap();
+    assert!(!v2.root_recipient_format);
+    assert_eq!(v2.certificate_slot, 1101);
+    assert_eq!(v2.receipts[0].recipient, format!("pf{}", "22".repeat(20)));
+
+    let v3 = SolanaDepositPublicValues::decode(&build(b"PFSOLDP3", &[0xab; 32], None)).unwrap();
+    assert!(v3.root_recipient_format);
+    assert_eq!(v3.certificate_slot, 1011);
+    assert_eq!(v3.receipts[0].recipient, format!("pf{}", "ab".repeat(32)));
+    assert!(root_accounts::RootAddress::is_canonical(
+        &v3.receipts[0].recipient
+    ));
+    v3.receipts[0].validate().unwrap();
+
+    let v4 =
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1205))).unwrap();
+    assert!(v4.root_recipient_format);
+    assert_eq!(v4.certificate_slot, 1205);
+    assert_eq!(v4.receipts[0].recipient, format!("pf{}", "cd".repeat(32)));
+    v4.receipts[0].validate().unwrap();
+
+    // Cross-magic row lengths and non-descendant ancestry must fail closed.
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP3", &[0x11; 20], None)).is_err());
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP1", &[0xab; 32], None)).is_err());
+    assert!(
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1011))).is_err()
+    );
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP9", &[0xcd; 32], None)).is_err());
+}
+
+fn orchard_deposit_binding_test_transfer(binding: Option<String>) -> UnsignedTransfer {
+    UnsignedTransfer {
+        everyday_intent: None,
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "a".repeat(96),
+        protocol_version: 1,
+        address_namespace: ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: "ML-DSA-65".to_string(),
+        from: "pfsender00000000000000000000000000000000".to_string(),
+        to: "pffee000000000000000000000000000000000000".to_string(),
+        amount: 25,
+        fee: 3,
+        sequence: 7,
+        orchard_deposit_binding: binding,
+    }
+}
+
+/// An unbound transfer keeps its historical signing bytes and JSON; a bound one
+/// signs the binding under its own domain tag.
+#[test]
+fn transfer_orchard_deposit_binding_is_signed_and_absent_from_legacy_bytes() {
+    let legacy = orchard_deposit_binding_test_transfer(None);
+    let legacy_json = serde_json::to_string(&legacy).expect("serialize legacy transfer");
+    assert!(!legacy_json.contains("orchard_deposit_binding"));
+    assert!(legacy.signing_bytes().ends_with(b"sequence=7\n"));
+    assert_eq!(
+        serde_json::from_str::<UnsignedTransfer>(&legacy_json).expect("parse legacy transfer"),
+        legacy
+    );
+
+    let bound = orchard_deposit_binding_test_transfer(Some("1f".repeat(48)));
+    bound.validate().expect("bound transfer validates");
+    let mut expected = legacy.signing_bytes();
+    expected.extend_from_slice(ORCHARD_DEPOSIT_BINDING_SIGNING_DOMAIN);
+    expected.extend_from_slice("1f".repeat(48).as_bytes());
+    expected.push(b'\n');
+    assert_eq!(bound.signing_bytes(), expected);
+    let other = orchard_deposit_binding_test_transfer(Some("2e".repeat(48)));
+    assert_ne!(bound.signing_bytes(), other.signing_bytes());
+
+    let bound_json = serde_json::to_string(&bound).expect("serialize bound transfer");
+    assert_eq!(
+        serde_json::from_str::<UnsignedTransfer>(&bound_json).expect("parse bound transfer"),
+        bound
+    );
+    for malformed in ["1f".repeat(47), "1F".repeat(48), "zz".repeat(48)] {
+        assert!(orchard_deposit_binding_test_transfer(Some(malformed))
+            .validate()
+            .is_err());
+    }
+}
+
+/// The signed delivery travels on every build once set, and a plain burn keeps
+/// its historical JSON and signing bytes.
+#[test]
+fn asset_burn_orchard_delivery_roundtrips_and_is_absent_from_legacy_bytes() {
+    let burn = |orchard_delivery: Option<String>| AssetBurnOperation {
+        orchard_delivery,
+        owner: "pfowner000000000000000000000000000000000".to_string(),
+        issuer: "pfissuer00000000000000000000000000000000".to_string(),
+        asset_id: "ab".repeat(ISSUED_ASSET_ID_HEX_LEN / 2),
+        amount: 10,
+    };
+    let plain = burn(None);
+    let plain_json = serde_json::to_string(&plain).expect("serialize plain burn");
+    assert!(!plain_json.contains("orchard_delivery"));
+    assert_eq!(
+        plain.signing_bytes(),
+        format!(
+            "owner=pfowner000000000000000000000000000000000\nissuer=pfissuer00000000000000000000000000000000\nasset_id={}\namount=10\n",
+            "ab".repeat(ISSUED_ASSET_ID_HEX_LEN / 2)
+        )
+        .into_bytes()
+    );
+
+    let bound = burn(Some("3c".repeat(48)));
+    bound.validate().expect("bound burn validates");
+    let bound_json = serde_json::to_string(&bound).expect("serialize bound burn");
+    let parsed: AssetBurnOperation = serde_json::from_str(&bound_json).expect("parse bound burn");
+    assert_eq!(parsed, bound);
+    assert_ne!(bound.signing_bytes(), plain.signing_bytes());
+    assert_ne!(
+        bound.signing_bytes(),
+        burn(Some("4d".repeat(48))).signing_bytes()
+    );
+}
+
+/// Absent from legacy genesis files (bytes and hash unchanged), on from the
+/// first block of a new chain, and governed with the earliest height winning.
+#[test]
+fn orchard_deposit_binding_v1_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    assert_eq!(genesis.orchard_deposit_binding_v1_activation_height, None);
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("orchard_deposit_binding_v1_activation_height"));
+    assert_eq!(
+        Genesis::new_with_validator_count("postfiat-local", 4)
+            .orchard_deposit_binding_v1_activation_height,
+        None
+    );
+    let fresh = Genesis::for_new_chain("postfiat-local", 4);
+    assert_eq!(fresh.orchard_deposit_binding_v1_activation_height, Some(1));
+    fresh.validate().expect("new-chain genesis validates");
+    let reparsed: Genesis =
+        serde_json::from_str(&fresh.to_json().expect("serialize new genesis")).expect("parse");
+    assert_eq!(reparsed.orchard_deposit_binding_v1_activation_height, Some(1));
+
+    let mut zero = genesis.clone();
+    zero.orchard_deposit_binding_v1_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+    let mut set = genesis.clone();
+    set.orchard_deposit_binding_v1_activation_height = Some(100);
+    set.validate().expect("positive genesis height validates");
+
+    let amendment = |value: u32| GovernanceAmendment {
+        amendment_id: format!("amend-{value}"),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: format!("p-{value}"),
+        certificate_id: format!("c-{value}"),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    };
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        None
+    );
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(amendment(200));
+    assert_eq!(governance.orchard_deposit_binding_v1_activation_height(), Some(200));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        Some(200)
+    );
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(amendment(50));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(50)
+    );
+    // One-way: a later or zero amendment cannot move or unset the height.
+    governance.apply(amendment(900));
+    governance.apply(amendment(0));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        Some(50)
+    );
 }
