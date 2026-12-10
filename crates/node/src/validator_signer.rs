@@ -41,13 +41,15 @@ pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.re
 /// Consensus-v2 messages, timeout votes and the transport authentication
 /// message (the frame's metadata and payload hash) are under 7 KB.
 ///
-/// Guarantee: the isolated signer accepts the block proposal and certificate
-/// vote of every block the chain can store, and every request up to
-/// `VALIDATOR_SIGNER_MAX_REQUEST_BYTES`. A key-file validator signs any block
-/// the chain can store, so the bound comes from the largest legal block record,
-/// not from today's effect caps. It is not a guarantee for every request a
-/// key-file validator can sign: a legacy typed field without its own bound
-/// can exceed any finite limit, and such a request is refused by the client
+/// Guarantee: the block proposal and certificate vote of every block the
+/// chain can store, and every request up to
+/// `VALIDATOR_SIGNER_MAX_REQUEST_BYTES`, fit the signer's frame-size limit.
+/// A key-file validator signs any block the chain can store, so the bound
+/// comes from the largest legal block record, not from today's effect caps.
+/// It is not a guarantee for every request a key-file validator can sign: an
+/// oversized legacy input without its own bound (a typed field such as a
+/// non-root unwrap destination, or a legacy timeout vote's `high_qc_id`) can
+/// exceed any finite limit, and such a request is refused by the client
 /// with an error that names the limit. A record is limited by its encoded JSON:
 /// `MAX_JSONL_RECORD_BYTES` (16 MiB) by default and `MAX_PROFILE_BLOCK_BYTES`
 /// (64 MiB) on the root-key profile. The per-effect caps are not used as the
@@ -3762,6 +3764,117 @@ mod validator_signer_tests {
         drop(slot);
         drop(held);
         assert_eq!(slots.counts().0, 0);
+    }
+
+    /// Beyond `VALIDATOR_SIGNER_MAX_LARGE_WAITERS` waiters a large request is
+    /// busy at once; a passed deadline gets no slot even when one is free; a
+    /// waiter that expires leaves the next freed slot to the waiter after it.
+    #[test]
+    fn large_request_waiters_are_bounded_and_an_expired_one_gets_no_slot() {
+        let far = || Instant::now() + Duration::from_secs(30);
+        let wait_in = |slots: &Arc<LargeRequestSlots>, deadline: Instant| {
+            let slots = slots.clone();
+            std::thread::spawn(move || LargeRequestSlot::take(&slots, deadline))
+        };
+
+        let slots = Arc::new(LargeRequestSlots::default());
+        assert_eq!(
+            LargeRequestSlot::take(&slots, Instant::now()).err(),
+            Some("the deadline passed")
+        );
+        assert_eq!(slots.counts(), (0, 0));
+
+        let held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
+            .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
+            .collect();
+        let waiters: Vec<_> = (0..VALIDATOR_SIGNER_MAX_LARGE_WAITERS)
+            .map(|_| wait_in(&slots, far()))
+            .collect();
+        let registered = wait_for_waiters(&slots, VALIDATOR_SIGNER_MAX_LARGE_WAITERS);
+        let started = Instant::now();
+        let refused = LargeRequestSlot::take(&slots, far()).err();
+        let refused_after = started.elapsed();
+        drop(held);
+        let granted: Vec<_> = waiters
+            .into_iter()
+            .map(|waiter| waiter.join().expect("waiter").is_ok())
+            .collect();
+        assert!(registered, "the waiters never waited");
+        assert_eq!(refused, Some("too many requests wait"));
+        assert!(refused_after < Duration::from_secs(5), "{refused_after:?}");
+        assert!(granted.iter().all(|granted| *granted), "{granted:?}");
+        assert_eq!(slots.counts(), (0, 0));
+
+        let mut held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
+            .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
+            .collect();
+        let short = wait_in(&slots, Instant::now() + Duration::from_millis(300));
+        let long = wait_in(&slots, far());
+        let both = wait_for_waiters(&slots, 2);
+        let short = short.join().expect("short waiter");
+        let one_left = slots.counts().1 == 1;
+        drop(held.pop());
+        let long = long.join().expect("long waiter");
+        assert!(both && one_left, "both {both}, one left {one_left}");
+        assert_eq!(short.err(), Some("the deadline passed"));
+        let long = long.expect("the freed slot reaches the live waiter");
+        assert_eq!(slots.counts(), (VALIDATOR_SIGNER_MAX_LARGE_REQUESTS, 0));
+        drop(long);
+        drop(held);
+        assert_eq!(slots.counts(), (0, 0));
+    }
+
+    /// With every large slot held and every waiter place taken through a real
+    /// listener, the next large request is busy at once and a small request
+    /// (`describe`) is still served.
+    #[test]
+    fn with_large_slots_and_waiters_full_a_small_request_is_still_served() {
+        let root = temp_root("large-waiters-full");
+        let large = VALIDATOR_SIGNER_MAX_LARGE_REQUESTS + VALIDATOR_SIGNER_MAX_LARGE_WAITERS + 1;
+        let (socket, _, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            10_000,
+            "signer-test",
+            &"a".repeat(96),
+            Some(large + 1),
+        );
+        let prefix = ((VALIDATOR_SIGNER_LARGE_REQUEST_BYTES + 1) as u32).to_be_bytes();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let readers: Vec<_> = (0..large)
+            .map(|_| {
+                let mut stream = UnixStream::connect(&socket).expect("connect");
+                stream.write_all(&prefix).expect("prefix");
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let code = read_frame(
+                        &mut stream,
+                        VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+                        Instant::now() + Duration::from_secs(8),
+                    )
+                    .ok()
+                    .and_then(|body| serde_json::from_slice::<ValidatorSignerResponse>(&body).ok())
+                    .and_then(|response| response.error)
+                    .map(|error| error.code);
+                    let _ = tx.send(code);
+                })
+            })
+            .collect();
+        drop(tx);
+        let first = rx.recv_timeout(Duration::from_secs(8));
+        let described = SocketSigner::connect(&socket, Duration::from_secs(5));
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let rest: Vec<_> = rx.iter().collect();
+        server.join().expect("server stops");
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            first.expect("one answer"),
+            Some("validator_signer_busy".to_string())
+        );
+        assert!(described.is_ok(), "{:?}", described.err());
+        assert_eq!(rest, vec![None; large - 1], "the others wait or read");
     }
 
     /// A binding challenge longer than its bound, or with too many fields, is
