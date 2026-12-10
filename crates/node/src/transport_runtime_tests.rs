@@ -3580,3 +3580,163 @@ mod validator_session_refusal_tests {
         assert!(closed_after(&stream), "session kept after a corrupted record");
     }
 }
+
+/// The attendance relay inside a validator session: accepted with the
+/// session's peer as sender, refused exactly as a one-shot relay is.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod attendance_relay_session_tests {
+    use super::validator_session_fixture::{fleet_served, Fleet};
+    use super::*;
+
+    fn production(label: &str) -> Fleet {
+        fleet_served(label, 120_000, false, Some(Arc::new(Mutex::new(Vec::new()))))
+    }
+
+    fn dialer_status(fleet: &Fleet) -> StatusReport {
+        serde_json::from_value(serde_json::json!({
+            "chain_id": fleet.topology.chain_id,
+            "genesis_hash": fleet.topology.genesis_hash,
+            "protocol_version": fleet.topology.protocol_version,
+            "build_git_revision": "test",
+            "build_profile": "test",
+            "validator_count": 2,
+            "node_id": "validator-0",
+            "status": "ready",
+            "last_run_unix": 0,
+            "state_root": "",
+            "block_height": 0,
+            "block_tip_hash": "",
+            "mempool_pending": 0,
+        }))
+        .unwrap()
+    }
+
+    fn vote(validator: &str, height: u64) -> postfiat_types::LateBlockVote {
+        postfiat_types::LateBlockVote {
+            block_height: height,
+            block_id: "00".repeat(48),
+            validator: validator.into(),
+            algorithm_id: postfiat_types::validator_profile::ACTIVE
+                .algorithm_id()
+                .into(),
+            signature_hex: "00".repeat(
+                postfiat_types::validator_profile::ACTIVE.signature_len(),
+            ),
+        }
+    }
+
+    fn relay(fleet: &Fleet, votes: &[postfiat_types::LateBlockVote], mode: AttendanceRelayMode) -> String {
+        transport_late_vote_relay_exchange(
+            &fleet.dialer,
+            &fleet.topology,
+            &dialer_status(fleet),
+            "validator-1",
+            votes,
+            mode,
+        )
+        .unwrap()
+    }
+
+    /// The refusal reason the receiver wrote, or the ack itself.
+    fn outcome(line: &str) -> serde_json::Value {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        match value.get("error").cloned() {
+            Some(error) => error,
+            None => {
+                value.as_object_mut().unwrap().remove("request_message_id");
+                value
+            }
+        }
+    }
+
+    fn pooled(fleet: &Fleet) -> bool {
+        validator_session_pool()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|id| id.0 == fleet.dialer)
+    }
+
+    #[test]
+    fn a_session_relay_gets_the_answer_a_one_shot_relay_gets() {
+        let fleet = production("relay-same-answer");
+        for votes in [
+            // Another validator's vote: a validator relays only its own.
+            vec![vote("validator-1", 1)],
+            // Its own vote with a signature that does not verify.
+            vec![vote("validator-0", 1)],
+        ] {
+            let one_shot = relay(&fleet, &votes, AttendanceRelayMode::OneShot);
+            let session = relay(&fleet, &votes, AttendanceRelayMode::Session);
+            assert_eq!(outcome(&session), outcome(&one_shot), "{session} / {one_shot}");
+        }
+        assert!(pooled(&fleet), "the session relay used the session pool");
+    }
+
+    #[test]
+    fn the_one_shot_setting_sends_no_session_request() {
+        let fleet = production("relay-one-shot");
+        let line = relay(&fleet, &[vote("validator-0", 1)], AttendanceRelayMode::OneShot);
+        assert!(!line.is_empty());
+        assert!(!pooled(&fleet), "one-shot relay opened a session");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "one connection");
+    }
+
+    #[test]
+    fn a_session_relay_whose_frame_names_another_sender_is_refused() {
+        let fleet = production("relay-other-sender");
+        let topology = &fleet.topology;
+        let votes = vec![vote("validator-1", 1)];
+        let payload = transport_late_vote_relay_payload(&topology.topology_id, &votes).unwrap();
+        let frame = frame_message(
+            &network_domain_from_topology(topology),
+            "validator-1",
+            Some("validator-1".to_string()),
+            TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+            &payload,
+        )
+        .unwrap();
+        let envelope = TransportLateVoteRelayEnvelope {
+            schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
+            topology_id: topology.topology_id.clone(),
+            frame,
+            auth: None,
+            late_votes: votes,
+        };
+        let line = late_vote_relay_on_session(
+            &fleet.dialer,
+            topology,
+            &dialer_status(&fleet),
+            "validator-1",
+            &serde_json::to_string(&envelope).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&line),
+            "transport late vote relay sender is not the session peer"
+        );
+    }
+
+    #[test]
+    fn the_attendance_relay_setting_is_one_shot_or_session() {
+        use std::env::VarError;
+        assert_eq!(
+            AttendanceRelayMode::parse(None).unwrap(),
+            AttendanceRelayMode::OneShot
+        );
+        assert_eq!(
+            AttendanceRelayMode::parse(Some("one-shot")).unwrap(),
+            AttendanceRelayMode::OneShot
+        );
+        assert_eq!(
+            AttendanceRelayMode::parse(Some("session")).unwrap(),
+            AttendanceRelayMode::Session
+        );
+        let error = announce_attendance_relay(Ok("sideways".into())).unwrap_err();
+        assert_eq!(
+            error,
+            "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY must be `one-shot` or `session`, not `sideways`"
+        );
+        assert!(announce_attendance_relay(Err(VarError::NotUnicode("x".into()))).is_err());
+    }
+}

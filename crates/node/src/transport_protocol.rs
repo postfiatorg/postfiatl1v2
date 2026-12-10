@@ -533,11 +533,14 @@ pub(super) fn transport_late_vote_relay_payload(
 /// transport key, and name this validator. The votes inside are each signed
 /// by their own validator and are checked in full before any block carries
 /// them (`block_clock.rs`).
+/// `session_peer` is the authenticated peer of the validator session that
+/// carried the relay; the envelope then needs no link-key signature.
 pub(super) fn validate_transport_late_vote_relay(
     envelope: &TransportLateVoteRelayEnvelope,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
+    session_peer: Option<&str>,
 ) -> Result<(), String> {
     if envelope.schema != TRANSPORT_LATE_VOTE_RELAY_SCHEMA
         || envelope.topology_id != topology.topology_id
@@ -557,7 +560,16 @@ pub(super) fn validate_transport_late_vote_relay(
     ) {
         return Err("transport late vote relay payload binding mismatch".to_string());
     }
-    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
+    match session_peer {
+        Some(peer) if envelope.frame.from == peer => Ok(()),
+        Some(_) => Err("transport late vote relay sender is not the session peer".to_string()),
+        None => validate_transport_envelope_auth(
+            envelope.auth.as_ref(),
+            data_dir,
+            topology,
+            &envelope.frame,
+        ),
+    }
 }
 
 pub(super) fn transport_block_clock_fields_payload(

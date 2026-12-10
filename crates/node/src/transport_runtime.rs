@@ -1247,6 +1247,7 @@ pub(super) fn transport_validator_serve_inner(
     pass_listener: &mut Option<TcpListener>,
     shutdown_signal: &std::sync::atomic::AtomicBool,
 ) -> Result<TransportValidatorServeReport, String> {
+    announce_attendance_relay(std::env::var(ATTENDANCE_RELAY_ENV))?;
     if max_connections == 0 {
         return Err("--max-connections must be positive".to_string());
     }
@@ -2475,7 +2476,9 @@ fn handle_transport_validator_connection(
             let opened = channel.open(&line, frame_limit)?;
             if !matches!(
                 transport_envelope_schema(&opened)?.as_str(),
-                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                    | TRANSPORT_BATCH_SCHEMA
+                    | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
             ) {
                 return Err("unexpected validator vote session request".into());
             }
@@ -2838,6 +2841,7 @@ fn handle_transport_validator_connection(
                     &topology,
                     &local_status,
                     &line,
+                    peer.as_deref(),
                 ) {
                     record_transport_validator_rejection(
                         &mut writer,
@@ -2850,6 +2854,9 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
+                    if session_open {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -2963,10 +2970,11 @@ fn handle_transport_late_vote_relay_line(
     topology: &NetworkTopology,
     local_status: &StatusReport,
     line: &str,
+    session_peer: Option<&str>,
 ) -> Result<TransportLateVoteRelayAck, String> {
     let envelope: TransportLateVoteRelayEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("transport late vote relay parse failed: {error}"))?;
-    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status)?;
+    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status, session_peer)?;
     let admitted = postfiat_node::block_clock::admit_late_votes_to_pool(
         data_dir,
         Some(&envelope.frame.from),
@@ -3037,6 +3045,67 @@ fn transport_one_shot_exchange(
     Ok(line)
 }
 
+/// How a validator sends its attendance votes: `one-shot` (default) signs an
+/// envelope with the link key and opens a connection per peer; `session`
+/// sends over the peer's validator session, without that signature and
+/// without falling back to `one-shot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttendanceRelayMode {
+    OneShot,
+    Session,
+}
+
+pub(super) const ATTENDANCE_RELAY_ENV: &str = "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY";
+
+static ATTENDANCE_RELAY_MODE: OnceLock<AttendanceRelayMode> = OnceLock::new();
+
+impl AttendanceRelayMode {
+    pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("one-shot") => Ok(Self::OneShot),
+            Some("session") if cfg!(feature = "new-devnet-accounts") => Ok(Self::Session),
+            Some("session") => Err(format!(
+                "{ATTENDANCE_RELAY_ENV}=session needs a build with validator sessions"
+            )),
+            Some(other) => Err(format!(
+                "{ATTENDANCE_RELAY_ENV} must be `one-shot` or `session`, not `{}`",
+                other.escape_debug()
+            )),
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::OneShot => "one-shot",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// Reads `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY` once at start: a bad value
+/// stops the node; the value in force goes to the node log.
+pub(super) fn announce_attendance_relay(
+    value: Result<String, std::env::VarError>,
+) -> Result<AttendanceRelayMode, String> {
+    let mode = match value {
+        Ok(value) => AttendanceRelayMode::parse(Some(&value))?,
+        Err(std::env::VarError::NotPresent) => AttendanceRelayMode::parse(None)?,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{ATTENDANCE_RELAY_ENV} is not UTF-8"))
+        }
+    };
+    let mode = *ATTENDANCE_RELAY_MODE.get_or_init(|| mode);
+    eprintln!("INFO validator attendance relay setting={}", mode.name());
+    Ok(mode)
+}
+
+fn attendance_relay_mode() -> AttendanceRelayMode {
+    ATTENDANCE_RELAY_MODE
+        .get()
+        .copied()
+        .unwrap_or(AttendanceRelayMode::OneShot)
+}
+
 /// Sends this validator's own attendance votes to one validator.
 fn transport_late_vote_relay_request(
     data_dir: &Path,
@@ -3044,7 +3113,33 @@ fn transport_late_vote_relay_request(
     local_status: &StatusReport,
     target: &str,
     late_votes: &[postfiat_types::LateBlockVote],
+    mode: AttendanceRelayMode,
 ) -> Result<TransportLateVoteRelayAck, String> {
+    let line = transport_late_vote_relay_exchange(
+        data_dir,
+        topology,
+        local_status,
+        target,
+        late_votes,
+        mode,
+    )?;
+    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
+        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
+    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
+        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    }
+    Ok(ack)
+}
+
+/// The relay's request and its one-line answer (an ack or a refusal).
+fn transport_late_vote_relay_exchange(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+    mode: AttendanceRelayMode,
+) -> Result<String, String> {
     let payload = transport_late_vote_relay_payload(&topology.topology_id, late_votes)?;
     let frame = frame_message(
         &network_domain_from_topology(topology),
@@ -3054,7 +3149,15 @@ fn transport_late_vote_relay_request(
         &payload,
     )
     .map_err(|error| format!("late vote relay frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(data_dir, topology, &local_status.node_id, &frame)?;
+    let auth = match mode {
+        AttendanceRelayMode::OneShot => Some(sign_transport_envelope_auth(
+            data_dir,
+            topology,
+            &local_status.node_id,
+            &frame,
+        )?),
+        AttendanceRelayMode::Session => None,
+    };
     let envelope = TransportLateVoteRelayEnvelope {
         schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
         topology_id: topology.topology_id.clone(),
@@ -3064,14 +3167,60 @@ fn transport_late_vote_relay_request(
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("late vote relay serialization failed: {error}"))?;
-    let line =
-        transport_one_shot_exchange(topology, target, &envelope_json, LATE_VOTE_RELAY_TIMEOUT_MS)?;
-    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
-        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
-    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
-        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    match mode {
+        AttendanceRelayMode::OneShot => transport_one_shot_exchange(
+            topology,
+            target,
+            &envelope_json,
+            LATE_VOTE_RELAY_TIMEOUT_MS,
+        ),
+        AttendanceRelayMode::Session => {
+            late_vote_relay_on_session(data_dir, topology, local_status, target, &envelope_json)
+        }
     }
-    Ok(ack)
+}
+
+/// A session relay may have to open the session first (two link-key
+/// signatures); it runs on the broadcast's own thread, never on the round's.
+#[cfg(feature = "new-devnet-accounts")]
+const LATE_VOTE_RELAY_SESSION_TIMEOUT_MS: u64 = 60_000;
+
+#[cfg(feature = "new-devnet-accounts")]
+fn late_vote_relay_on_session(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    envelope_json: &str,
+) -> Result<String, String> {
+    let peer = topology
+        .peer(target)
+        .ok_or_else(|| format!("target `{target}` is not in topology"))?;
+    let address = socket_address(&peer.host, peer.p2p_port);
+    profile_transport_exchange(
+        data_dir,
+        topology,
+        &local_status.node_id,
+        target,
+        &address,
+        envelope_json,
+        LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+        None,
+        transport_frame_limit(data_dir),
+        LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+    )
+    .map(|reply| reply.0)
+}
+
+#[cfg(not(feature = "new-devnet-accounts"))]
+fn late_vote_relay_on_session(
+    _: &Path,
+    _: &NetworkTopology,
+    _: &StatusReport,
+    _: &str,
+    _: &str,
+) -> Result<String, String> {
+    Err("validator sessions need the new-devnet-accounts build".to_string())
 }
 
 static PENDING_ATTENDANCE_BROADCASTS: Mutex<Vec<std::thread::JoinHandle<()>>> =
@@ -3104,6 +3253,7 @@ pub(super) fn broadcast_own_attendance_after_apply(
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
+    let mode = attendance_relay_mode();
     // Where the system refuses a thread, the vote is not sent this time.
     let spawned = std::thread::Builder::new().spawn(move || {
         let vote = match postfiat_node::block_clock::own_attendance_after_apply(
@@ -3137,6 +3287,7 @@ pub(super) fn broadcast_own_attendance_after_apply(
                         local_status,
                         target,
                         votes,
+                        mode,
                     ) {
                         eprintln!(
                             "WARN attendance vote for block {} not sent to `{target}`: {error}",
