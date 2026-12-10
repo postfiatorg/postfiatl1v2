@@ -23,7 +23,7 @@ use postfiat_ordering_fast::{
 use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use crate::validator_signer_guard::{
@@ -35,16 +35,90 @@ pub use crate::validator_signer_guard::{
 
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
 pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.response.v1";
-/// The largest messages signed are proposals. Measured on the 1,168 blocks of
-/// devnet-2: a consensus-v2 proposal is at most 6.2 KB of JSON without its
-/// signature and a block proposal's receipt ids at most 298 bytes. At the
-/// batch cap (`MAX_BATCH_TRANSACTIONS`, 1,024 receipt ids of 96 hex
-/// characters) a block proposal message is about 100 KB. Votes and the
-/// transport authentication message (`transport_auth_message`: the frame's
-/// metadata and payload hash, not its payload) are under 1 KB. The request
-/// carries the message as hex inside JSON, so 1 MiB leaves about five times
-/// the worst case.
-pub const VALIDATOR_SIGNER_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// The largest messages signed are a block proposal and its block-certificate
+/// vote: both carry the block's receipt ids and its FastPay pre-state effects
+/// in full (`block_proposal_signature_message`, `block_certificate_vote_message`).
+/// Consensus-v2 messages, timeout votes and the transport authentication
+/// message (the frame's metadata and payload hash) are under 7 KB.
+///
+/// Guarantee: the block proposal and certificate vote of every block the
+/// chain can store, and every request up to
+/// `VALIDATOR_SIGNER_MAX_REQUEST_BYTES`, fit the signer's frame-size limit.
+/// A key-file validator signs any block the chain can store, so the bound
+/// comes from the largest legal block record, not from today's effect caps.
+/// It is not a guarantee for every request a key-file validator can sign: an
+/// oversized legacy input without its own bound (a typed field such as a
+/// non-root unwrap destination, or a legacy timeout vote's `high_qc_id`) can
+/// exceed any finite limit, and such a request is refused by the client
+/// with an error that names the limit. A record is limited by its encoded JSON:
+/// `MAX_JSONL_RECORD_BYTES` (16 MiB) by default and `MAX_PROFILE_BLOCK_BYTES`
+/// (64 MiB) on the root-key profile. The per-effect caps are not used as the
+/// bound. The larger of the two limits is used whatever this build's
+/// features, so one wire limit serves a signer and a node built differently.
+pub const VALIDATOR_SIGNER_MAX_BLOCK_RECORD_BYTES: usize = {
+    let default = postfiat_storage::MAX_JSONL_RECORD_BYTES;
+    let profile = postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
+    if profile > default {
+        profile
+    } else {
+        default
+    }
+};
+/// What a proposal or vote message adds beyond the record's receipt ids,
+/// effects and header strings: its version tag, chain id, genesis hash,
+/// registry root, payload hash, protocol version, the voter's id, `accept` and
+/// JSON punctuation, under 1 KB with a 64-byte chain id (the ledger engine's
+/// limit). 64 KiB is the budget; a chain or validator id that alone exceeds it
+/// is outside the bound.
+pub const VALIDATOR_SIGNER_BLOCK_MESSAGE_EXTRA_BYTES: usize = 64 * 1024;
+/// Invariant, asserted by the tests: no proposal or certificate-vote message
+/// of a storable block exceeds `VALIDATOR_SIGNER_MAX_MESSAGE_BYTES` =
+/// 64 MiB + 64 KiB = 67,174,400 bytes. It does not depend on #604's effect
+/// caps; the synthetic sizing test does, and is re-run after #604.
+pub const VALIDATOR_SIGNER_MAX_MESSAGE_BYTES: usize =
+    VALIDATOR_SIGNER_MAX_BLOCK_RECORD_BYTES + VALIDATOR_SIGNER_BLOCK_MESSAGE_EXTRA_BYTES;
+/// The request's fixed fields (schema, method, validator id, context) and its
+/// JSON framing are under 1 KB; 64 KiB is the margin above them.
+const VALIDATOR_SIGNER_REQUEST_MARGIN_BYTES: usize = 64 * 1024;
+/// One limit for every request body (the 4-byte length prefix excluded): the
+/// request carries the message as hex, so 2 × 67,174,400 + 64 KiB =
+/// 134,414,336 bytes.
+///
+/// A typed request (`payload_json`) carries the message hex and the payload's
+/// JSON as an escaped string: 2 × message + escaped payload + fixed fields
+/// must fit. Every typed payload the node builds is hundreds of KB at most,
+/// except a legacy field with no bound of its own, such as a non-root unwrap
+/// destination: a request it pushes beyond this limit is not signed through
+/// the socket; the client refuses it with `validator_signer_request_too_large`
+/// naming the limit (`refuse_oversized_request`), before it builds the body
+/// when the message hex and payload alone exceed it, otherwise before it
+/// writes any byte.
+pub const VALIDATOR_SIGNER_MAX_REQUEST_BYTES: usize =
+    2 * VALIDATOR_SIGNER_MAX_MESSAGE_BYTES + VALIDATOR_SIGNER_REQUEST_MARGIN_BYTES;
+/// A request body above this size is large: the former request limit.
+const VALIDATOR_SIGNER_LARGE_REQUEST_BYTES: usize = 1024 * 1024;
+/// At most this many large request bodies are allocated at once. Another one
+/// waits for a free slot, the signer having read only its 4-byte length
+/// prefix, and is answered `validator_signer_busy` if its connection's read
+/// deadline passes first. A body of exactly
+/// `VALIDATOR_SIGNER_LARGE_REQUEST_BYTES` needs no slot.
+///
+/// This bounds the request frame buffers only, not process memory (a request's
+/// strings, its decoded message and the guard's parse of it come on top):
+/// 4 × 134,414,336 + 28 × 1 MiB = 567,017,472 bytes (about 541 MiB) with
+/// `VALIDATOR_SIGNER_MAX_CONNECTIONS` (32) connections, against
+/// 32 × 33,619,968 = 1,075,838,976 bytes before this bound.
+const VALIDATOR_SIGNER_MAX_LARGE_REQUESTS: usize = 4;
+/// At most this many large requests wait for a slot; another one is answered
+/// `validator_signer_busy` at once. A waiter keeps its connection place, so at
+/// most eight connection places are occupied by admitted large bodies and
+/// their registered waiters, leaving capacity for 24 other connections (a
+/// place is taken on accept, before the length prefix is read).
+const VALIDATOR_SIGNER_MAX_LARGE_WAITERS: usize = 4;
+const _: () = assert!(
+    VALIDATOR_SIGNER_MAX_CONNECTIONS
+        >= VALIDATOR_SIGNER_MAX_LARGE_REQUESTS + VALIDATOR_SIGNER_MAX_LARGE_WAITERS + 24
+);
 pub const VALIDATOR_SIGNER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS: u64 = 15_000;
 pub const VALIDATOR_SIGNER_MAX_CLIENT_DEADLINE_MS: u64 = 120_000;
@@ -60,6 +134,8 @@ pub const TRANSPORT_AUTH_CONTEXT: &[u8] = b"postfiat-l1-v2/transport-auth/v1";
 /// The message is the exact challenge Task Node issued.
 pub const TASKNODE_VALIDATOR_BINDING_CONTEXT: &[u8] =
     b"postfiat-l1-v2/tasknode-validator-binding/v1";
+/// The longest Task Node challenge the signer signs, in bytes.
+pub const TASKNODE_CHALLENGE_MAX_BYTES: usize = 512;
 
 /// A Task Node challenge is `pf-tasknode:<nonce>:<account>:<expiry unix>`, at
 /// most 30 minutes from now. The signer signs nothing else under the binding
@@ -71,9 +147,16 @@ pub fn validate_tasknode_challenge(challenge: &str, now_unix: u64) -> Result<(),
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     };
-    let parts: Vec<&str> = challenge.split(':').collect();
-    if challenge.len() > 512
-        || parts.len() != 4
+    // The length first, then at most five fields: a fifth means too many.
+    if challenge.len() > TASKNODE_CHALLENGE_MAX_BYTES {
+        return Err("not a Task Node challenge");
+    }
+    let mut fields = challenge.splitn(5, ':');
+    let mut parts = [""; 4];
+    for part in &mut parts {
+        *part = fields.next().ok_or("not a Task Node challenge")?;
+    }
+    if fields.next().is_some()
         || parts[0] != "pf-tasknode"
         || !token(parts[1], 32, 128)
         || !token(parts[2], 1, 200)
@@ -344,49 +427,55 @@ fn write_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
     stream.flush()
 }
 
-/// Reads one frame of at most `max_bytes`, every read bounded by `deadline`.
-fn read_frame(stream: &mut UnixStream, max_bytes: usize, deadline: Instant) -> io::Result<Vec<u8>> {
-    let mut read_exact = |buffer: &mut [u8]| -> io::Result<()> {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+/// Fills `buffer`, every read bounded by `deadline`.
+fn read_exact_by(stream: &mut UnixStream, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(signer_error(
+                io::ErrorKind::TimedOut,
+                "validator_signer_timeout",
+                "request deadline passed",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => {
+                return Err(signer_error(
+                    io::ErrorKind::UnexpectedEof,
+                    "validator_signer_protocol",
+                    "connection closed mid-frame",
+                ))
+            }
+            Ok(read) => filled += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(signer_error(
                     io::ErrorKind::TimedOut,
                     "validator_signer_timeout",
                     "request deadline passed",
-                ));
+                ))
             }
-            stream.set_read_timeout(Some(remaining))?;
-            match stream.read(&mut buffer[filled..]) {
-                Ok(0) => {
-                    return Err(signer_error(
-                        io::ErrorKind::UnexpectedEof,
-                        "validator_signer_protocol",
-                        "connection closed mid-frame",
-                    ))
-                }
-                Ok(read) => filled += read,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(signer_error(
-                        io::ErrorKind::TimedOut,
-                        "validator_signer_timeout",
-                        "request deadline passed",
-                    ))
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        Ok(())
-    };
+    }
+    Ok(())
+}
+
+/// Reads a frame's length prefix and refuses one above `max_bytes`.
+fn read_frame_length(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<usize> {
     let mut length = [0u8; 4];
-    read_exact(&mut length)?;
+    read_exact_by(stream, &mut length, deadline)?;
     let length = u32::from_be_bytes(length) as usize;
     if length > max_bytes {
         return Err(signer_error(
@@ -395,9 +484,162 @@ fn read_frame(stream: &mut UnixStream, max_bytes: usize, deadline: Instant) -> i
             format!("frame of {length} bytes exceeds {max_bytes}"),
         ));
     }
+    Ok(length)
+}
+
+fn read_frame_body(
+    stream: &mut UnixStream,
+    length: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let mut body = vec![0u8; length];
-    read_exact(&mut body)?;
+    read_exact_by(stream, &mut body, deadline)?;
     Ok(body)
+}
+
+/// Reads one frame of at most `max_bytes`, every read bounded by `deadline`.
+fn read_frame(stream: &mut UnixStream, max_bytes: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+    let length = read_frame_length(stream, max_bytes, deadline)?;
+    read_frame_body(stream, length, deadline)
+}
+
+#[derive(Debug, Default)]
+struct LargeRequestState {
+    held: usize,
+    waiting: usize,
+}
+
+/// The large-request slots in use and waited for, and the signal a waiting
+/// request waits on.
+#[derive(Debug, Default)]
+struct LargeRequestSlots {
+    state: Mutex<LargeRequestState>,
+    freed: Condvar,
+}
+
+impl LargeRequestSlots {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LargeRequestState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// (held, waiting). A waiter is counted under the mutex it releases only
+    /// when it starts waiting, so a count seen here is a waiter in the wait.
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.held, state.waiting)
+    }
+}
+
+/// One of `VALIDATOR_SIGNER_MAX_LARGE_REQUESTS` large-request slots, released
+/// on drop.
+struct LargeRequestSlot(Arc<LargeRequestSlots>);
+
+impl LargeRequestSlot {
+    /// A free slot, waiting for one until `deadline`. Refused at once when
+    /// `VALIDATOR_SIGNER_MAX_LARGE_WAITERS` already wait, and whenever the
+    /// deadline has passed: it is checked under the mutex before every grant.
+    fn take(slots: &Arc<LargeRequestSlots>, deadline: Instant) -> Result<Self, &'static str> {
+        let mut state = slots.lock();
+        let grantable = |state: &LargeRequestState| {
+            state.held < VALIDATOR_SIGNER_MAX_LARGE_REQUESTS && Instant::now() < deadline
+        };
+        if !grantable(&state) {
+            if Instant::now() >= deadline {
+                return Err("the deadline passed");
+            }
+            if state.waiting >= VALIDATOR_SIGNER_MAX_LARGE_WAITERS {
+                return Err("too many requests wait");
+            }
+            state.waiting += 1;
+            while !grantable(&state) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    state.waiting -= 1;
+                    return Err("the deadline passed");
+                }
+                state = slots
+                    .freed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            state.waiting -= 1;
+        }
+        state.held += 1;
+        Ok(Self(slots.clone()))
+    }
+}
+
+impl Drop for LargeRequestSlot {
+    /// Wakes every waiter (at most `VALIDATOR_SIGNER_MAX_LARGE_WAITERS`), so
+    /// an expired waiter that leaves cannot strand the freed slot.
+    fn drop(&mut self) {
+        self.0.lock().held -= 1;
+        self.0.freed.notify_all();
+    }
+}
+
+/// One of `VALIDATOR_SIGNER_MAX_CONNECTIONS` connection places, released on
+/// drop.
+struct ConnectionPlace(Arc<AtomicUsize>);
+
+impl ConnectionPlace {
+    fn take(active: &Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::SeqCst) >= VALIDATOR_SIGNER_MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(active.clone()))
+    }
+}
+
+impl Drop for ConnectionPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Reads and parses one request. A body above
+/// `VALIDATOR_SIGNER_LARGE_REQUEST_BYTES` needs a large-request slot before it
+/// is allocated, waiting for one until `deadline`; the slot is held until the
+/// request is answered. The raw body
+/// is dropped as soon as it is parsed.
+fn read_request(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    large_slots: &Arc<LargeRequestSlots>,
+) -> Result<(ValidatorSignerRequest, Option<LargeRequestSlot>), Box<ValidatorSignerResponse>> {
+    let refuse =
+        |code: &str, message: String| Box::new(ValidatorSignerResponse::refusal(code, message));
+    let io_refusal = |error: io::Error| {
+        let message = error.to_string();
+        let code = message
+            .split(':')
+            .next()
+            .unwrap_or("validator_signer_protocol")
+            .to_string();
+        refuse(&code, message)
+    };
+    let length = read_frame_length(stream, VALIDATOR_SIGNER_MAX_REQUEST_BYTES, deadline)
+        .map_err(io_refusal)?;
+    let slot = if length > VALIDATOR_SIGNER_LARGE_REQUEST_BYTES {
+        Some(LargeRequestSlot::take(large_slots, deadline).map_err(|reason| {
+            refuse(
+                "validator_signer_busy",
+                format!(
+                    "no slot for a request over {VALIDATOR_SIGNER_LARGE_REQUEST_BYTES} bytes: {reason}"
+                ),
+            )
+        })?)
+    } else {
+        None
+    };
+    let body = read_frame_body(stream, length, deadline).map_err(io_refusal)?;
+    let request = serde_json::from_slice::<ValidatorSignerRequest>(&body)
+        .map_err(|error| refuse("validator_signer_protocol", error.to_string()));
+    drop(body);
+    Ok((request?, slot))
 }
 
 /// The uid of the process at the other end of `stream`, from the kernel.
@@ -560,6 +802,16 @@ impl HeldKeys {
                         format!("the signer does not sign under `{context}`"),
                     );
                 };
+                // A binding challenge longer than its bound is refused before
+                // its hex is decoded.
+                if context.as_bytes() == TASKNODE_VALIDATOR_BINDING_CONTEXT
+                    && message_hex.len() > 2 * TASKNODE_CHALLENGE_MAX_BYTES
+                {
+                    return ValidatorSignerResponse::refusal(
+                        "validator_signer_binding_refused",
+                        "not a Task Node challenge",
+                    );
+                }
                 let Ok(message) = hex_to_bytes(message_hex) else {
                     return ValidatorSignerResponse::refusal(
                         "validator_signer_protocol",
@@ -984,6 +1236,7 @@ pub fn validator_signer_serve_with_roles(
     let listener = bind_signer_socket(&options.socket, group)?;
     on_ready(&keys.describe());
     let active = Arc::new(AtomicUsize::new(0));
+    let large_slots = Arc::new(LargeRequestSlots::default());
     let allowed = Arc::new(options.allowed_peer_uids.clone());
     let deadline = Duration::from_millis(options.deadline_ms);
     let mut handles = Vec::new();
@@ -996,17 +1249,36 @@ pub fn validator_signer_serve_with_roles(
         else {
             continue;
         };
-        if active.fetch_add(1, Ordering::SeqCst) >= VALIDATOR_SIGNER_MAX_CONNECTIONS {
-            active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(place) = ConnectionPlace::take(&active) {
+            let (keys, allowed, large_slots) = (keys.clone(), allowed.clone(), large_slots.clone());
+            let spawned = std::thread::Builder::new()
+                .name("validator-signer-conn".to_string())
+                .spawn(move || {
+                    let _place = place;
+                    handle_validator_signer_connection(
+                        &keys,
+                        &allowed,
+                        stream,
+                        deadline,
+                        &large_slots,
+                    );
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                // The system refused a thread (`TasksMax`, memory): the
+                // unstarted closure is dropped, closing that connection and
+                // releasing its place; the signer keeps accepting.
+                Err(error) => {
+                    eprintln!(
+                        "validator-signer-serve: connection dropped, no thread: {error}; retrying"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        } else {
             let refusal =
                 ValidatorSignerResponse::refusal("validator_signer_busy", "too many connections");
             let _ = serde_json::to_vec(&refusal).map(|body| write_frame(&mut stream, &body));
-        } else {
-            let (keys, allowed, active) = (keys.clone(), allowed.clone(), active.clone());
-            handles.push(std::thread::spawn(move || {
-                handle_validator_signer_connection(&keys, &allowed, stream, deadline);
-                active.fetch_sub(1, Ordering::SeqCst);
-            }));
         }
         handles.retain(|handle| !handle.is_finished());
         if options.max_connections.is_some_and(|max| served + 1 >= max) {
@@ -1094,26 +1366,19 @@ fn handle_validator_signer_connection(
     allowed_peer_uids: &[u32],
     mut stream: UnixStream,
     deadline: Duration,
+    large_slots: &Arc<LargeRequestSlots>,
 ) {
     let deadline = Instant::now() + deadline;
     let _ = stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())));
+    let mut _slot = None;
     let response = match unix_peer_uid(&stream) {
         Ok(uid) if allowed_peer_uids.contains(&uid) => {
-            match read_frame(&mut stream, VALIDATOR_SIGNER_MAX_REQUEST_BYTES, deadline) {
-                Ok(body) => match serde_json::from_slice::<ValidatorSignerRequest>(&body) {
-                    Ok(request) => keys.answer(&request),
-                    Err(error) => {
-                        ValidatorSignerResponse::refusal("validator_signer_protocol", error)
-                    }
-                },
-                Err(error) => {
-                    let message = error.to_string();
-                    let code = message
-                        .split(':')
-                        .next()
-                        .unwrap_or("validator_signer_protocol");
-                    ValidatorSignerResponse::refusal(code, &message)
+            match read_request(&mut stream, deadline, large_slots) {
+                Ok((request, slot)) => {
+                    _slot = slot;
+                    keys.answer(&request)
                 }
+                Err(refusal) => *refusal,
             }
         }
         Ok(uid) => ValidatorSignerResponse::refusal(
@@ -1237,12 +1502,28 @@ fn exchange_frame(
     }
 }
 
+/// Refuses a request body (or a lower bound of it) above
+/// `VALIDATOR_SIGNER_MAX_REQUEST_BYTES`; the error names the limit.
+fn refuse_oversized_request(body_bytes: usize) -> io::Result<()> {
+    if body_bytes > VALIDATOR_SIGNER_MAX_REQUEST_BYTES {
+        return Err(signer_error(
+            io::ErrorKind::InvalidInput,
+            "validator_signer_request_too_large",
+            format!(
+                "request of at least {body_bytes} bytes exceeds the signer's request limit of {VALIDATOR_SIGNER_MAX_REQUEST_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn exchange_on_stream(
     stream: &mut UnixStream,
     deadline: Instant,
     request: &ValidatorSignerRequest,
 ) -> io::Result<ValidatorSignerResponse> {
     let body = serde_json::to_vec(request).map_err(invalid_data)?;
+    refuse_oversized_request(body.len())?;
     let body = exchange_frame(stream, &body, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
     let response: ValidatorSignerResponse = serde_json::from_slice(&body).map_err(|error| {
         signer_error(
@@ -1465,6 +1746,14 @@ impl SocketSigner {
         payload_json: Option<&str>,
     ) -> io::Result<Vec<u8>> {
         let expected = self.validator_key(context, Some(validator_id))?;
+        // The message hex and the payload (escaping only adds) are a lower
+        // bound of the body: refuse before building it.
+        refuse_oversized_request(
+            message
+                .len()
+                .saturating_mul(2)
+                .saturating_add(payload_json.map_or(0, str::len)),
+        )?;
         let request = ValidatorSignerRequest {
             schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
             method: "sign".to_string(),
@@ -2133,14 +2422,35 @@ mod validator_signer_tests {
     }
 
     fn serve(root: &Path, allowed: Vec<u32>, deadline_ms: u64) -> (PathBuf, ValidatorKeyRecord) {
+        let (socket, record, _) = serve_domain(
+            root,
+            allowed,
+            deadline_ms,
+            "signer-test",
+            &"a".repeat(96),
+            None,
+        );
+        (socket, record)
+    }
+
+    /// Serves until `max_connections` connections were accepted; join the
+    /// handle before removing `root`.
+    fn serve_domain(
+        root: &Path,
+        allowed: Vec<u32>,
+        deadline_ms: u64,
+        chain_id: &str,
+        genesis_hash: &str,
+        max_connections: Option<usize>,
+    ) -> (PathBuf, ValidatorKeyRecord, std::thread::JoinHandle<()>) {
         let (key, record) = key_file(root, "vote.json", "validator-0");
         let socket = root.join("signer.sock");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let options = ValidatorSignerServeOptions {
             state_dir: root.join("guard"),
             initialize_state: true,
-            chain_id: Some("signer-test".to_string()),
-            genesis_hash: Some("a".repeat(96)),
+            chain_id: Some(chain_id.to_string()),
+            genesis_hash: Some(genesis_hash.to_string()),
             min_height: None,
             import_owned_locks: None,
             import_fastswap_state: None,
@@ -2151,16 +2461,16 @@ mod validator_signer_tests {
             allowed_peer_uids: allowed,
             socket_group: None,
             deadline_ms,
-            max_connections: None,
+            max_connections,
         };
-        std::thread::spawn(move || {
+        let server = std::thread::spawn(move || {
             validator_signer_serve(options, |_| ready_tx.send(()).expect("ready"))
                 .expect("signer serve")
         });
         ready_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("signer ready");
-        (socket, record)
+        (socket, record, server)
     }
 
     fn raw_request(socket: &Path, body: &[u8]) -> ValidatorSignerResponse {
@@ -2967,6 +3277,779 @@ mod validator_signer_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The shape of one FastPay pre-state effect: a confirmed transfer fence
+    /// that retains its complete certificate.
+    struct FenceShape {
+        inputs: usize,
+        votes: usize,
+        outputs: usize,
+        memos: bool,
+        owner_signature_bytes: usize,
+        validator_id_len: usize,
+    }
+
+    fn fence(index: usize, shape: &FenceShape) -> postfiat_types::FastPayVersionFenceV1 {
+        use postfiat_crypto_provider::signature::SignatureScheme;
+        use postfiat_types::{
+            FastPayCertificateV1, FastPayFenceOriginV1, FastPayOperationKindV1,
+            FastPayOrderRecoveryV1, FastPayRecoveryDecisionV1, FastPayVersionFenceV1,
+            OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3,
+            OwnedTransferOrderV3, OwnedTransferVote, PaymentMemo,
+        };
+        let lock_id = format!("{index:096x}");
+        let inputs: Vec<OwnedObjectRef> = (0..shape.inputs)
+            .map(|input| OwnedObjectRef {
+                id: format!("{:064x}", index * 4096 + input),
+                version: u64::MAX - 1,
+            })
+            .collect();
+        let next_versions = inputs
+            .iter()
+            .map(|input| OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version + 1,
+            })
+            .collect();
+        let owner_key = "ab".repeat(SignatureScheme::MlDsa87.public_key_len());
+        let order = OwnedTransferOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2.to_string(),
+                chain_id: "signer-test".to_string(),
+                genesis_hash: "a".repeat(96),
+                protocol_version: u32::MAX,
+                registry_id: "c".repeat(96),
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(u64::MAX),
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: u64::MAX,
+                lock_id: lock_id.clone(),
+                valid_from_height: u64::MAX,
+                expires_at_height: u64::MAX,
+                recovery_closes_at_height: u64::MAX,
+            },
+            inputs: inputs.clone(),
+            outputs: (0..shape.outputs)
+                .map(|_| OwnedOutputSpec {
+                    owner_pubkey_hex: owner_key.clone(),
+                    value: u64::MAX,
+                    asset: "PFT".to_string(),
+                })
+                .collect(),
+            fee: u64::MAX,
+            nonce: u64::MAX,
+            // `MAX_PAYMENT_MEMOS` memos of 128 bytes: `MAX_PAYMENT_MEMO_TOTAL_BYTES`.
+            memos: if shape.memos {
+                (0..postfiat_types::MAX_PAYMENT_MEMOS)
+                    .map(|_| PaymentMemo {
+                        memo_type: "11".repeat(32),
+                        memo_format: "22".repeat(32),
+                        memo_data: "33".repeat(64),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        let votes = (0..shape.votes)
+            .map(|vote| OwnedTransferVote {
+                validator_id: format!("{vote}{}", "v".repeat(shape.validator_id_len - 1)),
+                signature_hex: "cd".repeat(SignatureScheme::MlDsa87.signature_len()),
+            })
+            .collect();
+        let fence = FastPayVersionFenceV1 {
+            schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),
+            operation: FastPayOperationKindV1::Transfer,
+            origin: FastPayFenceOriginV1::OrderedRecovery,
+            committee_epoch: u64::MAX,
+            registry_root: "d".repeat(96),
+            lock_id,
+            inputs,
+            decision: FastPayRecoveryDecisionV1::Confirmed {
+                order_digest: "e".repeat(96),
+                certificate_digest: "f".repeat(96),
+            },
+            certificate: Some(FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                order,
+                owner_pubkey_hex: owner_key,
+                owner_signature_hex: "ef".repeat(shape.owner_signature_bytes),
+                votes,
+            })),
+            decided_at_height: u64::MAX,
+            next_versions,
+        };
+        fence.validate_shape().expect("a legal fence shape");
+        fence
+    }
+
+    /// A `.v6` proposal (a block time is set) carrying `effects` and
+    /// `receipts` receipt ids.
+    fn effect_proposal(
+        genesis: &Genesis,
+        effects: Vec<postfiat_types::FastPayVersionFenceV1>,
+        receipts: usize,
+    ) -> BlockProposalFile {
+        let root = "a".repeat(96);
+        BlockProposalFile {
+            schema: "postfiat-block-proposal-v1".into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: 9,
+            view: 3,
+            parent_hash: root.clone(),
+            proposer: "validator-0".into(),
+            batch_kind: "transparent".into(),
+            batch_id: root.clone(),
+            payload_hash: root.clone(),
+            state_root: root.clone(),
+            bridge_exit_root: Some(root.clone()),
+            pftl_uniswap_receipt_root: Some(root.clone()),
+            external_lane_export_root: Some(root.clone()),
+            block_time_ms: Some(u64::MAX),
+            late_votes: Vec::new(),
+            receipt_count: receipts as u64,
+            receipt_ids: (0..receipts).map(|id| format!("{id:096x}")).collect(),
+            fastpay_pre_state_effects: effects,
+            signature: None,
+        }
+    }
+
+    /// The proposal's signing message and the block-certificate vote message
+    /// of the same block.
+    fn effect_messages(genesis: &Genesis, proposal: &BlockProposalFile) -> (Vec<u8>, Vec<u8>) {
+        let time_root = postfiat_types::block_time_and_late_votes_root_for(
+            proposal.block_time_ms,
+            &proposal.late_votes,
+        );
+        let evidence = crate::storage_commit::BlockEvidence {
+            height: proposal.block_height,
+            view: proposal.view,
+            parent_hash: &proposal.parent_hash,
+            proposer: &proposal.proposer,
+            batch_kind: &proposal.batch_kind,
+            batch_id: &proposal.batch_id,
+            state_root: &proposal.state_root,
+            bridge_exit_root: proposal.bridge_exit_root.as_deref(),
+            pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.as_deref(),
+            external_lane_export_root: proposal.external_lane_export_root.as_deref(),
+            time_and_late_votes_root: time_root,
+            receipt_ids: &proposal.receipt_ids,
+            fastpay_pre_state_effects: &proposal.fastpay_pre_state_effects,
+        };
+        let proposal_message =
+            crate::consensus_artifacts::block_proposal_signature_message(proposal).unwrap();
+        let vote_message = crate::consensus_artifacts::block_certificate_vote_message(
+            genesis,
+            &evidence,
+            "validator-0",
+            true,
+            &"c".repeat(96),
+        )
+        .unwrap();
+        (proposal_message, vote_message)
+    }
+
+    /// The request `SocketSigner::sign` sends for `message`.
+    fn sign_request_len(context: &[u8], message: &[u8]) -> usize {
+        serde_json::to_vec(&ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "sign".to_string(),
+            validator_id: Some("validator-0".to_string()),
+            context: Some(String::from_utf8_lossy(context).into_owned()),
+            message_hex: Some(bytes_to_hex(message)),
+            payload_json: None,
+        })
+        .expect("json")
+        .len()
+    }
+
+    /// Ten root-profile fences at today's caps: 16 inputs, a quorum of 5
+    /// ML-DSA-87 votes, an ML-DSA-87 owner and one output.
+    fn ten_fence_block() -> (Genesis, Vec<u8>, Vec<u8>) {
+        let shape = FenceShape {
+            inputs: 16,
+            votes: 5,
+            outputs: 1,
+            memos: false,
+            owner_signature_bytes: postfiat_crypto_provider::signature::SignatureScheme::MlDsa87
+                .signature_len(),
+            validator_id_len: "validator-0".len(),
+        };
+        let genesis = Genesis::new("signer-test");
+        let effects = (0..10).map(|index| fence(index, &shape)).collect();
+        let (proposal, vote) = effect_messages(&genesis, &effect_proposal(&genesis, effects, 0));
+        (genesis, proposal, vote)
+    }
+
+    fn sign_effect_message(context: &[u8], pick_vote: bool) {
+        let root = temp_root(if pick_vote {
+            "big-vote"
+        } else {
+            "big-proposal"
+        });
+        let (genesis, proposal, vote) = ten_fence_block();
+        let message = if pick_vote { vote } else { proposal };
+        let request_len = sign_request_len(context, &message);
+        assert!(request_len > 1_048_576, "request of {request_len} bytes");
+        // `describe` and `sign`, then the server stops.
+        let (socket, record, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            30_000,
+            &genesis.chain_id,
+            &genesis_hash(&genesis),
+            Some(2),
+        );
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(30)).expect("connect");
+        let signature = signer
+            .sign("validator-0", context, &message)
+            .unwrap_or_else(|error| panic!("request of {request_len} bytes: {error}"));
+        postfiat_crypto_provider::signature::verify(
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65,
+            &hex_to_bytes(&record.public_key_hex).unwrap(),
+            context,
+            &message,
+            &signature,
+        )
+        .expect("signature verifies");
+        server.join().expect("server stops");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A block proposal message over 1 MiB of request (ten fences) is signed
+    /// through the socket and its signature verifies.
+    #[test]
+    fn signer_signs_a_block_proposal_whose_effects_exceed_one_mib_of_request() {
+        sign_effect_message(BLOCK_PROPOSAL_SIGNATURE_CONTEXT, false);
+    }
+
+    /// The block-certificate vote of the same block carries the same effects
+    /// and is signed too.
+    #[test]
+    fn signer_signs_a_block_certificate_vote_whose_effects_exceed_one_mib_of_request() {
+        sign_effect_message(BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, true);
+    }
+
+    /// A synthetic sizing case at today's root-profile effect caps, not a
+    /// block-admissible fixture: its fences use `OrderedRecovery` (a block
+    /// takes only `Consensusless` ones) and over-approximate a few fields.
+    /// 64 effects of 16 inputs, 7 votes, 8 outputs, 4 memos, the longest owner
+    /// signature of any scheme and 255-character validator ids, with 1,024
+    /// receipt ids: both signing requests (about 23.4 MB) stay under half the
+    /// request limit. Re-run at 25 validators and 64 inputs after #604.
+    #[test]
+    fn synthetic_capped_effect_block_requests_stay_under_half_the_request_limit() {
+        use postfiat_crypto_provider::signature::SignatureScheme;
+        let shape = FenceShape {
+            inputs: postfiat_types::fastpay_input_limit(true),
+            votes: postfiat_types::FASTPAY_PROFILE_COMMITTEE_CEILING,
+            outputs: postfiat_types::MAX_OWNED_OUTPUTS_PER_TRANSFER,
+            memos: true,
+            owner_signature_bytes: SignatureScheme::ALL
+                .into_iter()
+                .map(SignatureScheme::signature_len)
+                .max()
+                .unwrap(),
+            validator_id_len: 255,
+        };
+        let genesis = Genesis::new("signer-test");
+        let effects = (0..postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK)
+            .map(|index| fence(index, &shape))
+            .collect();
+        let proposal = effect_proposal(&genesis, effects, MAX_BATCH_TRANSACTIONS);
+        let (proposal_message, vote_message) = effect_messages(&genesis, &proposal);
+        for (context, message) in [
+            (BLOCK_PROPOSAL_SIGNATURE_CONTEXT, proposal_message),
+            (BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, vote_message),
+        ] {
+            let request_len = sign_request_len(context, &message);
+            eprintln!(
+                "{}: message {} B, request {request_len} B, limit {VALIDATOR_SIGNER_MAX_REQUEST_BYTES} B",
+                String::from_utf8_lossy(context),
+                message.len()
+            );
+            assert!(
+                request_len <= VALIDATOR_SIGNER_MAX_REQUEST_BYTES / 2,
+                "request of {request_len} bytes exceeds half of {VALIDATOR_SIGNER_MAX_REQUEST_BYTES}"
+            );
+            assert!(message.len() <= VALIDATOR_SIGNER_MAX_MESSAGE_BYTES);
+        }
+    }
+
+    /// The message bound is derived from the largest block record, and a
+    /// message of that size with a 255-character validator id fits the
+    /// request limit under every context.
+    #[test]
+    fn a_message_at_the_root_profile_block_record_bound_fits_the_request_limit() {
+        assert_eq!(
+            VALIDATOR_SIGNER_MAX_BLOCK_RECORD_BYTES,
+            postfiat_storage::MAX_JSONL_RECORD_BYTES
+                .max(postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES)
+        );
+        assert_eq!(VALIDATOR_SIGNER_MAX_MESSAGE_BYTES, 67_174_400);
+        assert_eq!(VALIDATOR_SIGNER_MAX_REQUEST_BYTES, 134_414_336);
+        let message = vec![0xff; VALIDATOR_SIGNER_MAX_MESSAGE_BYTES];
+        for context in [
+            BLOCK_PROPOSAL_SIGNATURE_CONTEXT,
+            BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+        ] {
+            let request_len = serde_json::to_vec(&ValidatorSignerRequest {
+                schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+                method: "sign".to_string(),
+                validator_id: Some("v".repeat(255)),
+                context: Some(String::from_utf8_lossy(context).into_owned()),
+                message_hex: Some(bytes_to_hex(&message)),
+                payload_json: None,
+            })
+            .expect("json")
+            .len();
+            assert!(
+                request_len <= VALIDATOR_SIGNER_MAX_REQUEST_BYTES,
+                "request of {request_len} bytes exceeds {VALIDATOR_SIGNER_MAX_REQUEST_BYTES}"
+            );
+        }
+    }
+
+    /// A sign request whose serialized body is exactly `len` bytes, under a
+    /// context the signer refuses before it decodes the message.
+    fn unknown_context_request() -> ValidatorSignerRequest {
+        ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "sign".to_string(),
+            validator_id: Some("validator-0".to_string()),
+            context: Some("postfiat-test/unknown-context".to_string()),
+            message_hex: Some(String::new()),
+            payload_json: None,
+        }
+    }
+
+    fn request_of_len(len: usize) -> ValidatorSignerRequest {
+        let mut request = unknown_context_request();
+        let base = serde_json::to_vec(&request).expect("json").len();
+        request.message_hex = Some("0".repeat(len - base));
+        assert_eq!(serde_json::to_vec(&request).expect("json").len(), len);
+        request
+    }
+
+    /// Writes the frame of `request_of_len(len)` in 1 MiB chunks without
+    /// holding its body.
+    fn stream_request_of_len(stream: &mut UnixStream, len: usize) -> io::Result<()> {
+        let empty = serde_json::to_vec(&unknown_context_request()).expect("json");
+        let marker = br#""message_hex":""#;
+        let split = empty
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("message_hex")
+            + marker.len();
+        stream.write_all(&u32::try_from(len).expect("u32").to_be_bytes())?;
+        stream.write_all(&empty[..split])?;
+        let chunk = vec![b'0'; VALIDATOR_SIGNER_LARGE_REQUEST_BYTES];
+        let mut pad = len - empty.len();
+        while pad > 0 {
+            let part = pad.min(chunk.len());
+            stream.write_all(&chunk[..part])?;
+            pad -= part;
+        }
+        stream.write_all(&empty[split..])
+    }
+
+    /// A body of exactly the limit passes the client's size check and is read
+    /// by the server; one byte more is refused by the client, which writes
+    /// nothing. The body is streamed so only the server holds it (about
+    /// 270 MB at peak with its parse).
+    #[test]
+    fn a_request_of_exactly_the_limit_is_exchanged_and_one_byte_more_is_not_sent() {
+        refuse_oversized_request(VALIDATOR_SIGNER_MAX_REQUEST_BYTES).expect("at the limit");
+        let root = temp_root("exact-limit");
+        let (socket, _, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            60_000,
+            "signer-test",
+            &"a".repeat(96),
+            Some(1),
+        );
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .expect("timeout");
+        let sent = stream_request_of_len(&mut stream, VALIDATOR_SIGNER_MAX_REQUEST_BYTES);
+        let answer = read_frame(
+            &mut stream,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            Instant::now() + Duration::from_secs(60),
+        );
+        drop(stream);
+        server.join().expect("server stops");
+        sent.expect("sent");
+        let response: ValidatorSignerResponse =
+            serde_json::from_slice(&answer.expect("answer")).expect("json");
+        assert_eq!(
+            response.error.expect("refusal").code,
+            "validator_signer_context_refused"
+        );
+        let (mut client, mut peer) = UnixStream::pair().expect("pair");
+        let error = exchange_on_stream(
+            &mut client,
+            Instant::now() + Duration::from_secs(10),
+            &request_of_len(VALIDATOR_SIGNER_MAX_REQUEST_BYTES + 1),
+        )
+        .expect_err("one byte over is not sent");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_request_too_large"),
+            "{error}"
+        );
+        drop(client);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).expect("read");
+        assert!(sent.is_empty(), "{} bytes sent", sent.len());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `sign_with_payload` refuses a message and payload that cannot fit
+    /// before it builds the request, and names the limit.
+    #[test]
+    fn a_typed_request_over_the_limit_is_refused_before_it_is_built() {
+        let error = refuse_oversized_request(VALIDATOR_SIGNER_MAX_REQUEST_BYTES + 1)
+            .expect_err("over the limit");
+        assert!(
+            error
+                .to_string()
+                .contains(&VALIDATOR_SIGNER_MAX_REQUEST_BYTES.to_string()),
+            "{error}"
+        );
+        refuse_oversized_request(VALIDATOR_SIGNER_MAX_REQUEST_BYTES).expect("at the limit");
+        let root = temp_root("typed-limit");
+        let (socket, _, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            30_000,
+            "signer-test",
+            &"a".repeat(96),
+            Some(1),
+        );
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(30)).expect("connect");
+        server.join().expect("server stops after describe");
+        let payload = "p".repeat(VALIDATOR_SIGNER_MAX_REQUEST_BYTES / 2);
+        let message = vec![0u8; VALIDATOR_SIGNER_MAX_REQUEST_BYTES / 4 + 1];
+        let error = signer
+            .sign_with_payload(
+                "validator-0",
+                TRANSPORT_AUTH_CONTEXT,
+                &message,
+                Some(&payload),
+            )
+            .expect_err("refused before it is sent");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_request_too_large"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Whether `n` requests wait for a slot within 10 s. Counted under the
+    /// slot mutex, which a waiter releases only by entering its wait, so a
+    /// release after this returns true cannot race ahead of the waiters.
+    fn wait_for_waiters(slots: &LargeRequestSlots, n: usize) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while slots.counts().1 != n {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// At most `VALIDATOR_SIGNER_MAX_LARGE_REQUESTS` large bodies are read at
+    /// once. A body of exactly `VALIDATOR_SIGNER_LARGE_REQUEST_BYTES` needs no
+    /// slot; a larger one waits for a slot, is read once one is released, and
+    /// is busy, without its body read, only when its deadline passes. Tested on
+    /// `read_request` with the slots held directly; waiters are observed under
+    /// the slot mutex, so no sleep decides it.
+    #[test]
+    fn a_large_request_waits_for_a_slot_and_is_busy_only_after_its_deadline() {
+        let slots = Arc::new(LargeRequestSlots::default());
+        let far = || Instant::now() + Duration::from_secs(30);
+        let mut held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
+            .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
+            .collect();
+        assert_eq!(slots.counts().0, VALIDATOR_SIGNER_MAX_LARGE_REQUESTS);
+        let send = |len: usize| {
+            let (mut client, server) = UnixStream::pair().expect("pair");
+            let writer = std::thread::spawn(move || {
+                let _ = stream_request_of_len(&mut client, len);
+                client
+            });
+            (server, writer)
+        };
+
+        let (mut server, writer) = send(VALIDATOR_SIGNER_LARGE_REQUEST_BYTES);
+        let read = read_request(&mut server, far(), &slots);
+        drop(server);
+        let _ = writer.join();
+        let (request, slot) = read.expect("read without a slot");
+        assert!(slot.is_none());
+        assert_eq!(request.method, "sign");
+
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        client
+            .write_all(&((VALIDATOR_SIGNER_LARGE_REQUEST_BYTES + 1) as u32).to_be_bytes())
+            .expect("prefix");
+        let started = Instant::now();
+        let refusal = read_request(&mut server, started + Duration::from_millis(300), &slots)
+            .err()
+            .expect("busy");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(
+            refusal.error.expect("refusal").code,
+            "validator_signer_busy"
+        );
+        assert_eq!(slots.counts().0, VALIDATOR_SIGNER_MAX_LARGE_REQUESTS);
+
+        let (mut server, writer) = send(VALIDATOR_SIGNER_LARGE_REQUEST_BYTES + 1);
+        let waiting = std::thread::spawn({
+            let slots = slots.clone();
+            move || {
+                read_request(
+                    &mut server,
+                    Instant::now() + Duration::from_secs(30),
+                    &slots,
+                )
+                .map(|(_, slot)| slot)
+            }
+        });
+        let registered = wait_for_waiters(&slots, 1);
+        drop(held.pop());
+        let read = waiting.join().expect("reader");
+        let _ = writer.join();
+        assert!(registered, "the reader never waited");
+        let slot = read
+            .map_err(|refusal| refusal.error)
+            .expect("read after a release");
+        assert!(slot.is_some());
+        assert_eq!(slots.counts().0, VALIDATOR_SIGNER_MAX_LARGE_REQUESTS);
+        drop(slot);
+        drop(held);
+        assert_eq!(slots.counts().0, 0);
+    }
+
+    /// Beyond `VALIDATOR_SIGNER_MAX_LARGE_WAITERS` waiters a large request is
+    /// busy at once; a passed deadline gets no slot even when one is free; a
+    /// waiter that expires leaves the next freed slot to the other, live waiter.
+    #[test]
+    fn large_request_waiters_are_bounded_and_an_expired_one_gets_no_slot() {
+        let far = || Instant::now() + Duration::from_secs(30);
+        let wait_in = |slots: &Arc<LargeRequestSlots>, deadline: Instant| {
+            let slots = slots.clone();
+            std::thread::spawn(move || LargeRequestSlot::take(&slots, deadline))
+        };
+
+        let slots = Arc::new(LargeRequestSlots::default());
+        assert_eq!(
+            LargeRequestSlot::take(&slots, Instant::now()).err(),
+            Some("the deadline passed")
+        );
+        assert_eq!(slots.counts(), (0, 0));
+
+        let held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
+            .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
+            .collect();
+        let waiters: Vec<_> = (0..VALIDATOR_SIGNER_MAX_LARGE_WAITERS)
+            .map(|_| wait_in(&slots, far()))
+            .collect();
+        let registered = wait_for_waiters(&slots, VALIDATOR_SIGNER_MAX_LARGE_WAITERS);
+        let refused = LargeRequestSlot::take(&slots, far()).err();
+        drop(held);
+        let granted: Vec<_> = waiters
+            .into_iter()
+            .map(|waiter| waiter.join().expect("waiter").is_ok())
+            .collect();
+        assert!(registered, "the waiters never waited");
+        // The reason shows the refusal did not wait: a waiter's is "the
+        // deadline passed", 30 s later.
+        assert_eq!(refused, Some("too many requests wait"));
+        assert!(granted.iter().all(|granted| *granted), "{granted:?}");
+        assert_eq!(slots.counts(), (0, 0));
+
+        let mut held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
+            .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
+            .collect();
+        // The long waiter registers first; the short one computes its 5 s
+        // deadline in its own thread, so a late start cannot expire it early;
+        // 5 s against the 1 ms poll leaves a stalled main thread a wide window.
+        let long = wait_in(&slots, far());
+        let long_registered = wait_for_waiters(&slots, 1);
+        let short = {
+            let slots = slots.clone();
+            std::thread::spawn(move || {
+                LargeRequestSlot::take(&slots, Instant::now() + Duration::from_secs(5))
+            })
+        };
+        let both = long_registered && wait_for_waiters(&slots, 2);
+        let short = short.join().expect("short waiter");
+        let one_left = slots.counts().1 == 1;
+        drop(held.pop());
+        let long = long.join().expect("long waiter");
+        assert!(both && one_left, "both {both}, one left {one_left}");
+        assert_eq!(short.err(), Some("the deadline passed"));
+        let long = long.expect("the freed slot reaches the live waiter");
+        assert_eq!(slots.counts(), (VALIDATOR_SIGNER_MAX_LARGE_REQUESTS, 0));
+        drop(long);
+        drop(held);
+        assert_eq!(slots.counts(), (0, 0));
+    }
+
+    /// What a large request's connection was answered: busy at once (no
+    /// waiting), busy at its deadline, the body-read timeout, or anything
+    /// else, kept verbatim.
+    fn large_request_outcome(answer: io::Result<Vec<u8>>) -> String {
+        let response = match answer {
+            Ok(body) => match serde_json::from_slice::<ValidatorSignerResponse>(&body) {
+                Ok(response) => response,
+                Err(error) => return format!("malformed: {error}"),
+            },
+            Err(error) => return format!("read error: {error}"),
+        };
+        match response.error {
+            None => "ok".to_string(),
+            Some(error) if error.code == "validator_signer_busy" => {
+                if error.message.ends_with("too many requests wait") {
+                    "busy at once".to_string()
+                } else if error.message.ends_with("the deadline passed") {
+                    "busy at deadline".to_string()
+                } else {
+                    format!("busy: {}", error.message)
+                }
+            }
+            Some(error) if error.code == "validator_signer_timeout" => "timeout".to_string(),
+            Some(error) => format!("{}: {}", error.code, error.message),
+        }
+    }
+
+    /// With every large slot held and every waiter place taken through a real
+    /// listener, the next large request is busy at once and a small request
+    /// (`describe`) is still served. The order of the answers shows it: the
+    /// busy one first, then `describe`, then the eight held and waiting ones,
+    /// which the server answers only at their 15 s deadlines since their
+    /// clients stay connected and silent.
+    #[test]
+    fn with_large_slots_and_waiters_full_a_small_request_is_still_served() {
+        let root = temp_root("large-waiters-full");
+        let large = VALIDATOR_SIGNER_MAX_LARGE_REQUESTS + VALIDATOR_SIGNER_MAX_LARGE_WAITERS + 1;
+        let (socket, _, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            15_000,
+            "signer-test",
+            &"a".repeat(96),
+            Some(large + 1),
+        );
+        let prefix = ((VALIDATOR_SIGNER_LARGE_REQUEST_BYTES + 1) as u32).to_be_bytes();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let readers: Vec<_> = (0..large)
+            .map(|_| {
+                let mut stream = UnixStream::connect(&socket).expect("connect");
+                stream.write_all(&prefix).expect("prefix");
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    // A bound only; the server answers within its deadline.
+                    let answer = read_frame(
+                        &mut stream,
+                        VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+                        Instant::now() + Duration::from_secs(60),
+                    );
+                    let _ = tx.send(large_request_outcome(answer));
+                })
+            })
+            .collect();
+        let first = rx.recv_timeout(Duration::from_secs(60));
+        let described = SocketSigner::connect(&socket, Duration::from_secs(10));
+        let _ = tx.send(match &described {
+            Ok(_) => "describe served".to_string(),
+            Err(error) => format!("describe failed: {error}"),
+        });
+        drop(tx);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let mut rest: Vec<String> = rx.iter().collect();
+        // Checked before the join: a describe that never connected would
+        // leave the listener waiting for its last accept.
+        assert_eq!(first.as_deref().ok(), Some("busy at once"));
+        assert_eq!(rest.first().map(String::as_str), Some("describe served"));
+        rest.remove(0);
+        // A holder times out reading its body; a waiter is busy at its
+        // deadline, or, if a holder's slot frees just before it, times out.
+        let timeouts = rest.iter().filter(|outcome| *outcome == "timeout").count();
+        assert_eq!(rest.len(), large - 1, "{rest:?}");
+        assert!(
+            timeouts >= VALIDATOR_SIGNER_MAX_LARGE_REQUESTS
+                && rest
+                    .iter()
+                    .all(|outcome| outcome == "timeout" || outcome == "busy at deadline"),
+            "{rest:?}"
+        );
+        server.join().expect("server stops");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A binding challenge longer than its bound, or with too many fields, is
+    /// refused; one at the bound is checked on its content.
+    #[test]
+    fn an_oversized_binding_challenge_is_refused() {
+        let now = 1_000;
+        let challenge = |account: &str| format!("pf-tasknode:{}:{account}:1200", "a".repeat(32));
+        validate_tasknode_challenge(&challenge("acct"), now).expect("a challenge");
+        let fixed = challenge("").len();
+        let at_bound = challenge(&"b".repeat(TASKNODE_CHALLENGE_MAX_BYTES - fixed));
+        assert_eq!(at_bound.len(), TASKNODE_CHALLENGE_MAX_BYTES);
+        // 200 characters is the account's own limit.
+        assert!(validate_tasknode_challenge(&at_bound, now).is_err());
+        let over = challenge(&"b".repeat(TASKNODE_CHALLENGE_MAX_BYTES - fixed + 1));
+        assert!(validate_tasknode_challenge(&over, now).is_err());
+        assert!(validate_tasknode_challenge(&format!("{}:x", challenge("acct")), now).is_err());
+        assert!(validate_tasknode_challenge(&":".repeat(400), now).is_err());
+        let root = temp_root("binding-size");
+        let (socket, _, server) = serve_domain(
+            &root,
+            vec![current_euid()],
+            10_000,
+            "signer-test",
+            &"a".repeat(96),
+            Some(2),
+        );
+        let request = |message_hex: String| ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "sign".to_string(),
+            validator_id: Some("validator-0".to_string()),
+            context: Some(String::from_utf8_lossy(TASKNODE_VALIDATOR_BINDING_CONTEXT).into_owned()),
+            message_hex: Some(message_hex),
+            payload_json: None,
+        };
+        // Not hex at all, but over the bound: refused before decoding.
+        let body = serde_json::to_vec(&request(
+            "z".repeat(VALIDATOR_SIGNER_LARGE_REQUEST_BYTES / 2),
+        ))
+        .expect("json");
+        let not_hex = raw_request(&socket, &body);
+        let body = serde_json::to_vec(&request(bytes_to_hex(over.as_bytes()))).expect("json");
+        let too_long = raw_request(&socket, &body);
+        server.join().expect("server stops");
+        for refused in [not_hex, too_long] {
+            assert_eq!(
+                refused.error.expect("refusal").code,
+                "validator_signer_binding_refused"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn signer_refuses_a_peer_uid_outside_the_allow_list_and_signs_nothing() {
         let root = temp_root("peer");
@@ -3100,6 +4183,25 @@ mod validator_signer_tests {
         assert_eq!(
             refused.error.expect("refusal").code,
             "validator_signer_request_too_large"
+        );
+        // A request above the former 1 MiB limit is read, not refused for its
+        // size: with no body sent it runs into the deadline instead. The
+        // exact-limit and limit + 1 bodies are in
+        // `a_request_of_exactly_the_limit_is_exchanged_and_one_byte_more_is_not_sent`.
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        stream
+            .write_all(&((1024 * 1024 + 1) as u32).to_be_bytes())
+            .expect("prefix");
+        let body = read_frame(
+            &mut stream,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("refusal");
+        let refused: ValidatorSignerResponse = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            refused.error.expect("refusal").code,
+            "validator_signer_timeout"
         );
         // A client that stalls mid-request is cut off at the deadline.
         let mut stalled = UnixStream::connect(&socket).expect("connect");
