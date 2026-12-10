@@ -1603,8 +1603,8 @@ pub fn registered_socket_signer(socket: &Path) -> Option<Arc<SocketSigner>> {
         .cloned()
 }
 
-/// Keeps a configured vote-key file registered for its data directory while
-/// the command that took it runs. Dropping it removes only its own entry.
+/// Keeps a configured vote-key file registered for its data directory; the
+/// CLI holds it until the process exits. Dropping it removes only its own entry.
 #[must_use = "the key file is registered only while the guard lives"]
 #[derive(Debug)]
 pub struct ValidatorKeyFileRegistration {
@@ -1624,31 +1624,45 @@ impl Drop for ValidatorKeyFileRegistration {
     }
 }
 
-/// Records that the command over `data_dir` signs with `key_file`, so code
+/// Records that the process over `data_dir` signs with `key_file`, so code
 /// given only the data directory (the session hello) signs with that key.
 /// The path is made absolute but symlinks are kept, so each use opens the
-/// configured pathname afresh, as votes do. Registrations nest (a validator
-/// runs rounds that register the same key); the latest live one is used.
+/// configured pathname afresh, as votes do. A second live registration of the
+/// same path is counted; a different path for the same data directory is
+/// refused.
 pub fn register_validator_key_file_for_data_dir(
     data_dir: &Path,
     key_file: &Path,
-) -> ValidatorKeyFileRegistration {
+) -> io::Result<ValidatorKeyFileRegistration> {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let data_dir = canonical(data_dir);
-    let key_file = std::path::absolute(key_file).unwrap_or_else(|_| key_file.to_path_buf());
-    registry_lock(data_dir_key_files())
-        .entry(data_dir.clone())
-        .or_default()
-        .push((id, key_file));
-    ValidatorKeyFileRegistration { data_dir, id }
+    let key_file = std::path::absolute(key_file)?;
+    let mut registry = registry_lock(data_dir_key_files());
+    let entries = registry.entry(data_dir.clone()).or_default();
+    if let Some((_, live)) = entries.first() {
+        if *live != key_file {
+            return Err(signer_error(
+                io::ErrorKind::AlreadyExists,
+                "validator_key_file_registration_conflict",
+                format!(
+                    "data directory {} already signs with {}, not {}",
+                    data_dir.display(),
+                    live.display(),
+                    key_file.display()
+                ),
+            ));
+        }
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    entries.push((id, key_file));
+    Ok(ValidatorKeyFileRegistration { data_dir, id })
 }
 
-/// The key file most recently registered for `data_dir` and still live, if any.
+/// The key file registered for `data_dir` and still live, if any.
 pub fn registered_validator_key_file_for_data_dir(data_dir: &Path) -> Option<PathBuf> {
     registry_lock(data_dir_key_files())
         .get(&canonical(data_dir))
-        .and_then(|entries| entries.last())
+        .and_then(|entries| entries.first())
         .map(|(_, path)| path.clone())
 }
 

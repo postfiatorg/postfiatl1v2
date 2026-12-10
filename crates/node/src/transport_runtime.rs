@@ -1145,32 +1145,29 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
 pub(super) fn register_session_vote_key(
     data_dir: &Path,
     key_file: &Path,
-) -> Option<postfiat_node::ValidatorKeyFileRegistration> {
+) -> Result<Option<postfiat_node::ValidatorKeyFileRegistration>, String> {
     if postfiat_node::registered_validator_signer_for_data_dir(data_dir).is_some()
         || postfiat_node::registered_socket_signer(key_file).is_some()
     {
-        return None;
+        return Ok(None);
     }
-    Some(postfiat_node::register_validator_key_file_for_data_dir(
-        data_dir, key_file,
-    ))
+    postfiat_node::register_validator_key_file_for_data_dir(data_dir, key_file)
+        .map(Some)
+        .map_err(|error| format!("session vote key registration failed: {error}"))
 }
 
 pub(super) struct TransportValidatorServeProcessGuards {
     _signer_registration: Option<postfiat_node::SocketSignerRegistration>,
-    _key_file_registration: Option<postfiat_node::ValidatorKeyFileRegistration>,
     #[cfg(target_os = "linux")]
     _receipt_reader: Option<postfiat_node::validator_receipt_reader::Service>,
 }
 
 /// Resets the shutdown flag, installs signal handlers, registers the separate
-/// finality signer socket (when used) or else the `--key-file` for the data
-/// directory, and starts the Linux receipt reader once for the lifetime of a
-/// validator process.
+/// finality signer socket (when used), and starts the Linux receipt reader
+/// once for the lifetime of a validator process.
 pub(super) fn prepare_transport_validator_serve_process(
     data_dir: &Path,
     signer_socket: Option<&Path>,
-    key_file: &Path,
 ) -> Result<TransportValidatorServeProcessGuards, String> {
     TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     install_transport_validator_signal_handlers()?;
@@ -1200,7 +1197,6 @@ pub(super) fn prepare_transport_validator_serve_process(
         }
         None => None,
     };
-    let key_file_registration = register_session_vote_key(data_dir, key_file);
     #[cfg(target_os = "linux")]
     let receipt_reader = match postfiat_node::validator_receipt_reader::Service::start(data_dir) {
         Ok(service) => Some(service),
@@ -1211,7 +1207,6 @@ pub(super) fn prepare_transport_validator_serve_process(
     };
     Ok(TransportValidatorServeProcessGuards {
         _signer_registration: signer_registration,
-        _key_file_registration: key_file_registration,
         #[cfg(target_os = "linux")]
         _receipt_reader: receipt_reader,
     })
@@ -1231,8 +1226,7 @@ pub(super) fn transport_validator_serve(
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
     announce_validator_session_hello(event_log.as_deref())?;
-    let _guards =
-        prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref(), &key_file)?;
+    let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
     transport_validator_serve_inner(
         data_dir,
         topology_file,
@@ -3402,9 +3396,6 @@ fn handle_transport_block_vote_connection(
     require_signed_proposal: bool,
 ) -> Result<TransportBlockVoteResponse, String> {
     let read_start = Instant::now();
-    // `transport-block-vote-listen` answers each session hello here, with the
-    // `--key-file` its votes sign with.
-    let _session_key = register_session_vote_key(data_dir, key_file);
     with_standalone_transport_request(
         stream,
         data_dir,
@@ -6669,7 +6660,6 @@ pub(super) fn transport_peer_certified_batch_round(
     options: TransportPeerCertifiedBatchRoundOptions,
 ) -> Result<TransportPeerCertifiedBatchRoundReport, String> {
     let round_start = Instant::now();
-    let _session_key = register_session_vote_key(&options.data_dir, &options.key_file);
     if options.defer_certified_sends && !options.local_apply_before_certified_send {
         return Err(
             "--defer-certified-sends requires --local-apply-before-certified-send".to_string(),

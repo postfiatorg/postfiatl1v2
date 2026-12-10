@@ -3587,7 +3587,7 @@ mod validator_session_mldsa_tests {
         for dir in [&fleet.dialer, &fleet.listener] {
             let outside = dir.with_extension("vote-keys.json");
             fs::rename(dir.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
-            guards.push(register_session_vote_key(dir, &outside).unwrap());
+            guards.push(register_session_vote_key(dir, &outside).unwrap().unwrap());
         }
         dial_as(HelloMode::V2);
         assert_eq!(send(&fleet, "keyed").unwrap(), "echo keyed");
@@ -3595,13 +3595,34 @@ mod validator_session_mldsa_tests {
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
     }
 
-    /// `transport-block-vote-listen`: its connection handler answers the hello
-    /// with the `--key-file` it is given, kept outside the data directory.
+    /// The arguments `command` is started with over `dir` and `key`.
+    fn command_args(command: &str, dir: &Path, key: &Path) -> Vec<String> {
+        [
+            command,
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--key-file",
+            key.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// `transport-block-vote-listen`: registered as the CLI dispatch does, its
+    /// connection handler answers the hello with the `--key-file`, kept
+    /// outside the data directory.
     #[test]
     fn the_block_vote_listener_answers_with_its_key_file() {
         let fleet = fleet_with("mldsa-vote-listen", 10_000, false, HelloMode::V2);
         let outside = fleet.listener.with_extension("vote-keys.json");
         fs::rename(fleet.listener.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+        let _process = register_command_session_vote_key(&command_args(
+            "transport-block-vote-listen",
+            &fleet.listener,
+            &outside,
+        ))
+        .unwrap()
+        .unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let status: StatusReport = serde_json::from_value(serde_json::json!({
@@ -3634,6 +3655,9 @@ mod validator_session_mldsa_tests {
             );
         });
         let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         let session = transport_session::initiate(
             &fleet.dialer,
@@ -3654,10 +3678,11 @@ mod validator_session_mldsa_tests {
         served.join().unwrap();
     }
 
-    /// Overlapping registrations for one data directory: dropping one guard
-    /// leaves the other live; the latest live one is used.
+    /// Registrations for one data directory: the same path again is counted
+    /// and survives either guard's drop; a different path is refused while
+    /// one is live and allowed once all are dropped.
     #[test]
-    fn a_key_file_guard_removes_only_its_own_registration() {
+    fn a_key_file_registration_refuses_a_different_path() {
         let fleet = fleet_with("mldsa-overlap", 10_000, false, HelloMode::V2);
         let (first, second) = (
             fleet.dialer.with_extension("first.json"),
@@ -3665,16 +3690,91 @@ mod validator_session_mldsa_tests {
         );
         let registered =
             || postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer);
-        let outer = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &first);
-        let inner = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &second);
-        assert_eq!(registered(), Some(second.clone()));
-        drop(inner);
+        let register = |key: &Path| {
+            postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, key)
+        };
+        let outer = register(&first).unwrap();
+        let inner = register(&first).unwrap();
+        let error = register(&second).unwrap_err().to_string();
+        assert!(
+            error.starts_with("validator_key_file_registration_conflict"),
+            "{error}"
+        );
         assert_eq!(registered(), Some(first.clone()));
-        let again = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &second);
         drop(outer);
-        assert_eq!(registered(), Some(second));
-        drop(again);
+        assert_eq!(registered(), Some(first.clone()));
+        assert!(register(&second).is_err());
+        drop(inner);
         assert_eq!(registered(), None);
+        let _second = register(&second).unwrap();
+        assert_eq!(registered(), Some(second));
+    }
+
+    /// After the command's round has returned, a fresh v2 hello from another
+    /// thread still signs with the key the dispatch registered; there is no
+    /// default key file in the data directory.
+    #[test]
+    fn a_hello_after_the_round_signs_with_the_dispatch_key() {
+        let fleet = fleet_with("mldsa-after-round", 10_000, false, HelloMode::V2);
+        let outside = fleet.dialer.with_extension("vote-keys.json");
+        fs::rename(fleet.dialer.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+        let _process = register_command_session_vote_key(&command_args(
+            "transport-peer-certified-batch-round",
+            &fleet.dialer,
+            &outside,
+        ))
+        .unwrap()
+        .unwrap();
+        let late = thread::spawn(move || {
+            dial_as(HelloMode::V2);
+            let answer = send(&fleet, "late");
+            (answer, fleet)
+        });
+        let (answer, fleet) = late.join().unwrap();
+        assert_eq!(answer.unwrap(), "echo late");
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn commands_register_their_configured_vote_key() {
+        let (dir, key) = (Path::new("/data"), Path::new("/keys/vote.json"));
+        let expected = Some((dir.to_path_buf(), key.to_path_buf()));
+        for command in [
+            "transport-block-vote-listen",
+            "transport-validator-serve",
+            "transport-validator-node",
+            "transport-peer-certified-batch-round",
+            "transport-peer-certified-mempool-round",
+            "transport-peer-certified-batch-loop",
+            "transport-peer-certified-private-egress-loop",
+            "pftl-submit-certified-asset-ops",
+            "asset-orchard-swap-live-round",
+        ] {
+            assert_eq!(
+                command_session_vote_key(&command_args(command, dir, key)),
+                expected
+            );
+        }
+        let mut run = command_args("run", dir, key);
+        assert_eq!(command_session_vote_key(&run), None);
+        run.extend(["--mode", "peer-certified"].map(String::from));
+        assert_eq!(command_session_vote_key(&run), expected);
+        let rpc = [
+            "rpc-serve",
+            "--data-dir",
+            "/data",
+            "--finality-key-file",
+            "/keys/vote.json",
+        ]
+        .map(String::from);
+        assert_eq!(command_session_vote_key(&rpc), expected);
+        let mut socket = rpc.to_vec();
+        socket.extend(["--finality-signer-socket", "/run/s"].map(String::from));
+        assert_eq!(command_session_vote_key(&socket), None);
+        assert_eq!(
+            command_session_vote_key(&command_args("block-vote", dir, key)),
+            None
+        );
     }
 
     /// A symlinked `--key-file` is kept as configured: after the link is
@@ -3691,7 +3791,9 @@ mod validator_session_mldsa_tests {
         fs::rename(fleet.dialer.join(VALIDATOR_KEYS_FILE), &old).unwrap();
         write_key(&new, 0, &next);
         std::os::unix::fs::symlink(&old, &link).unwrap();
-        let _guard = register_session_vote_key(&fleet.dialer, &link).unwrap();
+        let _guard = register_session_vote_key(&fleet.dialer, &link)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer),
             Some(link.clone())

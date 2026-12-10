@@ -2453,12 +2453,9 @@ fn signer_registration_stays_active_across_multiple_serve_passes() {
         .expect("signer ready");
 
     // Register once before serve passes.
-    let guards = transport_runtime::prepare_transport_validator_serve_process(
-        &data_dir,
-        Some(&socket),
-        &socket,
-    )
-    .expect("prepare serve process");
+    let guards =
+        transport_runtime::prepare_transport_validator_serve_process(&data_dir, Some(&socket))
+            .expect("prepare serve process");
 
     let run_one_pass = |port_holder: TcpListener| {
         let port = port_holder.local_addr().expect("addr").port();

@@ -3249,7 +3249,6 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
     let guards = transport_runtime::prepare_transport_validator_serve_process(
         &data_dir,
         signer_socket.as_deref(),
-        &key_file,
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
     let mut pass_listener = None;
