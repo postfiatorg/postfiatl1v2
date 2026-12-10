@@ -6501,6 +6501,11 @@ pub struct FastPayRecoveryCommitteeReport {
     pub active: bool,
     pub committee: postfiat_types::FastPayRecoveryCommitteeV1,
     pub policy: postfiat_types::FastPayRecoveryPolicyV1,
+    /// The chain's compact recovery filing height on a root-profile chain,
+    /// `null` on a chain without one; always present, so a wallet tells a
+    /// chain without the height from a node that does not report it.
+    #[serde(default)]
+    pub fastpay_compact_recovery_activation_height: Option<u64>,
 }
 
 /// The typed RPC error code carried by a `fastpay_recovery_committee` error.
@@ -6613,6 +6618,9 @@ fn fastpay_recovery_committee_report(
         active: active_epoch == Some(wanted),
         committee,
         policy,
+        fastpay_compact_recovery_activation_height: genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height),
     })
 }
 

@@ -1495,10 +1495,10 @@ test('root recovery submits nothing on a failed status or a missing compact enco
   const committee = { committee_epoch: 1, valid_from_height: 1, new_orders_through_height: 10, validators, quorum: 5 };
   const certificate = { order: { recovery: { owner_key_epoch: 0, committee_epoch: 1, lock_id: 'lock',
     expires_at_height: 6, recovery_closes_at_height: 10 } }, votes: validators };
-  const run = async (status, compactWasm) => {
+  const run = async (status, compactWasm, reported = {}) => {
     const submitted = [];
     const rpc = {
-      async fastpayRecoveryCommittee() { return { ok: true, result: { committee, height: 7 } }; },
+      async fastpayRecoveryCommittee() { return { ok: true, result: { committee, height: 7, ...reported } }; },
       async ownedRecoveryStatus() { return { ok: true, result: { status: 'open_or_unknown' } }; },
       async submitFastlanePrimary(json) { submitted.push(json); return { ok: true, result: { tx_id: 'filing' } }; },
       status,
@@ -1533,6 +1533,18 @@ test('root recovery submits nothing on a failed status or a missing compact enco
   const text = await run(async () => ({ ok: true, result: { block_height: 7 } }), false);
   assert.equal(text.outcome.status, 'certificate_revealed');
   assert.equal(text.submitted.length, 1);
+  // The committee read reports the chain's height: a known chain without it
+  // files the text form with only status down; an unreadable one stays pending.
+  const down = async () => { throw new Error('offline'); };
+  const known = await run(down, false, { fastpay_compact_recovery_activation_height: null });
+  assert.equal(known.outcome.status, 'certificate_revealed');
+  assert.equal(JSON.parse(known.submitted[0]).operation.kind, 'fast_pay_recovery_reveal');
+  const compactKnown = await run(down, false, { fastpay_compact_recovery_activation_height: 5 });
+  assert.match(compactKnown.outcome.message, /only compact FastPay recovery filings/);
+  assert.deepEqual(compactKnown.submitted, []);
+  const unreadable = await run(down, false, { fastpay_compact_recovery_activation_height: 'five' });
+  assert.match(unreadable.outcome.message, /unreadable compact filing height/);
+  assert.deepEqual(unreadable.submitted, []);
   assert.equal('compacted' in JSON.parse(text.submitted[0]), false);
 });
 

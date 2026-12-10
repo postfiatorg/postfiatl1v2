@@ -478,9 +478,16 @@ export class TxBuilder {
     }
     if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
     const currentHeight = Number(rootProfile ? chain.result.height : chain.current_height);
-    // The filing form needs a successful node status; its activation height
-    // is compared with the same height the recovery deadlines use.
-    if (rootProfile && !nodeStatus?.ok) {
+    // The filing form comes from the chain's activation height, compared with
+    // the same height the recovery deadlines use. The committee read reports
+    // it (`null` on a chain without one); a node that does not falls back to
+    // a successful node status, and an unknown configuration stays pending.
+    const reported = rootProfile && Object.hasOwn(chain.result, 'fastpay_compact_recovery_activation_height');
+    const reportedActivation = reported ? chain.result.fastpay_compact_recovery_activation_height : null;
+    if (reportedActivation !== null && !Number.isSafeInteger(reportedActivation)) {
+      throw new FastPayRecoveryPendingError('The committee read reports an unreadable compact filing height', pending);
+    }
+    if (rootProfile && !reported && !nodeStatus?.ok) {
       throw new FastPayRecoveryPendingError(
         `Cannot read node status to choose the FastPay recovery filing form: ${rpcErrorMessage(nodeStatus)}`,
         pending,
@@ -489,7 +496,9 @@ export class TxBuilder {
     // The chain facts the wallet builder decides the filing form from.
     const chainForm = rootProfile ? {
       block_height: currentHeight,
-      fastpay_compact_recovery_activation_height: nodeStatus.result?.fastpay_compact_recovery_activation_height ?? null,
+      fastpay_compact_recovery_activation_height: (reported
+        ? reportedActivation
+        : nodeStatus.result?.fastpay_compact_recovery_activation_height) ?? null,
     } : null;
     const compactActive = rootProfile && compactFilingsActive(chainForm);
     if (currentHeight <= Number(recovery.expires_at_height)) {
