@@ -1641,7 +1641,8 @@ fn external_lane_export_root_of_a_commit_must_match_the_validators_execution() {
     });
     let error = refused(&batch, early);
     assert!(error.contains("consensus v2 proposal does not match ordered block proposal"), "{error}");
-    apply(&batch, certificate);
+    let receipts = apply(&batch, certificate);
+    assert!(receipts[0].accepted, "{receipts:?}");
 
     // Height 4, the activation height: another root, or none, is refused.
     let (batch, certificate) = prepared(&export_tx(&chain, "base-erc20", 10, &base_recipient()), "commit-4");
