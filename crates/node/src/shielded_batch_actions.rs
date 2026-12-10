@@ -290,8 +290,14 @@ pub fn reconcile_cached_issue_ingress(
         ));
     }
     let rules = asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
+    // A burn that signed its note delivery fixed the opening it was built with.
+    let delivery_signed = matches!(
+        &ingress.burn_transaction.unsigned.operation,
+        AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()
+    );
     if rules.orchard_ingress_binding_v1_activation_height.is_some()
         && ingress.commitment_opening.is_none()
+        && !delivery_signed
     {
         let note: AssetOrchardWalletNote =
             read_json_file(note_path, "cached issue ingress wallet note")?;

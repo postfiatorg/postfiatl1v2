@@ -192,6 +192,7 @@ fn rpc_serve_drain(
             rpc_serve_health_stamp(&options.data_dir, false)?,
             initial_mempool,
         )),
+        status_started_at: Some(status_read_at),
         status_checked_at: Some(status_read_at),
         mempool_checked_at: Some(Instant::now()),
     }));

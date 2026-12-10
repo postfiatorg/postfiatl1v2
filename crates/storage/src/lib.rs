@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -17,8 +17,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 use std::thread::ThreadId;
 
@@ -144,6 +142,29 @@ pub fn validate_state_file_value_size<T: Serialize + ?Sized>(
     let mut counter = SerializedSizeCounter::default();
     serde_json::to_writer_pretty(&mut counter, value).map_err(invalid_data)?;
     validate_state_file_lengths(label, counter.bytes, counter.bytes, MAX_STATE_FILE_BYTES)
+}
+
+/// Room kept below [`MAX_STATE_FILE_BYTES`] for the growth of blocks that are
+/// already being built. A block carries at most 1 MiB of transaction payload.
+pub const STATE_GROWTH_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The exact size the whole-file bound of [`PreparedLedger`] is checked
+/// against: the legacy pretty encoding plus its integrity trailer. The value
+/// is counted, never allocated.
+pub fn ledger_state_file_bytes(ledger: &LedgerState) -> io::Result<u64> {
+    let mut counter = SerializedSizeCounter::default();
+    serde_json::to_writer_pretty(&mut counter, ledger).map_err(invalid_data)?;
+    Ok(counter
+        .bytes
+        .saturating_add((FILE_MAC_MARKER.len() + 2 * MAC_BYTES + 2) as u64))
+}
+
+/// Whether a ledger of `state_bytes` has entered the headroom below `limit`,
+/// where only transactions that do not grow the state may still be admitted.
+/// A ledger above the limit itself cannot be proposed at all, so the
+/// headroom is what keeps block production alive.
+pub fn state_growth_headroom_exhausted(state_bytes: u64, limit: u64) -> bool {
+    state_bytes > limit.saturating_sub(STATE_GROWTH_HEADROOM_BYTES.min(limit / 8))
 }
 
 #[derive(Debug, Clone)]
@@ -451,13 +472,86 @@ impl NodeStore {
         let bytes = self
             .write_json_with_mac("genesis", json.as_bytes())
             .map_err(invalid_data)?;
-        atomic_write(self.data_dir.join(GENESIS_FILE), bytes)
+        let path = self.data_dir.join(GENESIS_FILE);
+        atomic_write(&path, bytes)?;
+        invalidate_genesis_cache_for_path(&path);
+        Ok(())
     }
 
     pub fn read_genesis(&self) -> io::Result<Genesis> {
-        let raw = self.read_body_with_mac(&self.data_dir.join(GENESIS_FILE), "genesis")?;
-        Genesis::from_json(&raw)
-            .map_err(|error| parse_error(&self.data_dir.join(GENESIS_FILE), "genesis", error))
+        self.read_genesis_arc().map(|genesis| (*genesis).clone())
+    }
+
+    pub fn read_genesis_arc(&self) -> io::Result<Arc<Genesis>> {
+        let path = self.data_dir.join(GENESIS_FILE);
+        if self.allow_legacy_migration || !cfg!(unix) {
+            let raw = self.read_body_with_mac(&path, "genesis")?;
+            let genesis = Genesis::from_json(&raw)
+                .map_err(|error| parse_error(&path, "genesis", error))?;
+            invalidate_genesis_cache_for_path(&path);
+            return Ok(Arc::new(genesis));
+        }
+
+        let key_tag = self
+            .integrity_key
+            .mac(b"postfiat.storage.genesis-cache-key.v1", b"");
+        if let Ok(stamp) = genesis_file_stamp(&path) {
+            if let Ok(cache) = genesis_cache().lock() {
+                if let Some(entry) = cache
+                    .iter()
+                    .find(|entry| entry.stamp == stamp && entry.key_tag == key_tag)
+                {
+                    #[cfg(test)]
+                    GENESIS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Arc::clone(&entry.genesis));
+                }
+            }
+        }
+
+        #[cfg(test)]
+        GENESIS_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+
+        let (raw, stamp) = match read_text_with_verified_genesis_stamp(&path, "genesis") {
+            Ok(result) => result,
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(error);
+            }
+        };
+        let body = match self.verify_file_body(&path, "genesis", raw) {
+            Ok(body) => body,
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(error);
+            }
+        };
+        let genesis = match Genesis::from_json(&body) {
+            Ok(genesis) => Arc::new(genesis),
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(parse_error(&path, "genesis", error));
+            }
+        };
+
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = genesis_cache().lock() {
+                cache.retain(|entry| {
+                    !(entry.stamp.canonical_path == stamp.canonical_path
+                        && entry.key_tag == key_tag)
+                });
+                cache.push(CachedGenesisEntry {
+                    raw_path: path,
+                    stamp,
+                    key_tag,
+                    genesis: Arc::clone(&genesis),
+                });
+                while cache.len() > GENESIS_CACHE_MAX_ENTRIES {
+                    cache.remove(0);
+                }
+            }
+        }
+
+        Ok(genesis)
     }
 
     pub fn write_governance(&self, governance: &GovernanceState) -> io::Result<()> {
@@ -511,7 +605,7 @@ impl NodeStore {
         if !self.data_dir.join(GENESIS_FILE).try_exists()? {
             return Ok(None);
         }
-        let genesis = self.read_genesis()?;
+        let genesis = self.read_genesis_arc()?;
         if genesis.ledger_engine_activation_height.is_none() {
             return Ok(None);
         }
@@ -4027,6 +4121,7 @@ mod tests {
                     amount: 1,
                     fee: 1,
                     sequence: 1,
+                    orchard_deposit_binding: None,
                 },
                 algorithm_id: "ML-DSA-65".to_string(),
                 public_key_hex: "00".to_string(),
@@ -4815,6 +4910,92 @@ mod tests {
 
         fs::remove_dir_all(dir).expect("cleanup");
     }
+
+    #[test]
+    fn read_genesis_cache_hits_and_invalidates_on_tamper_write_and_key_change() {
+        let dir = unique_test_dir("postfiat-storage-genesis-cache-test");
+        let store = NodeStore::new(&dir);
+        let genesis = Genesis::new("postfiat-genesis-cache-v1");
+        let state = NodeState::initialized("validator-0");
+        store.init(&genesis, &state).expect("init store");
+
+        let hits_before = GENESIS_CACHE_HITS.load(Ordering::Relaxed);
+        let misses_before = GENESIS_CACHE_MISSES.load(Ordering::Relaxed);
+        let first = store.read_genesis_arc().expect("first read");
+        assert_eq!(*first, genesis);
+        assert!(
+            GENESIS_CACHE_MISSES.load(Ordering::Relaxed) > misses_before,
+            "cold read must miss genesis cache"
+        );
+
+        let hits_after_first = GENESIS_CACHE_HITS.load(Ordering::Relaxed);
+        let second = store.read_genesis_arc().expect("second read");
+        assert_eq!(*second, genesis);
+        if cfg!(unix) {
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "warm read_genesis_arc must return the cached Arc on Unix"
+            );
+            assert!(
+                GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_after_first,
+                "second read must hit genesis cache on Unix"
+            );
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+            assert!(GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_before + 1);
+        } else {
+            assert_eq!(GENESIS_CACHE_HITS.load(Ordering::Relaxed), hits_after_first);
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+        }
+
+        // Tampering with the genesis file (and its MAC trailer) must invalidate
+        // the cache immediately and must not cache the error.
+        let genesis_path = dir.join(GENESIS_FILE);
+        let valid_bytes = fs::read(&genesis_path).expect("read valid genesis bytes");
+        let mut tampered_mac = valid_bytes.clone();
+        // Flip the last hex digit before trailing newline in the MAC trailer.
+        let flip_idx = tampered_mac.len().saturating_sub(2);
+        tampered_mac[flip_idx] = if tampered_mac[flip_idx] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        atomic_write(&genesis_path, tampered_mac).expect("write tampered mac");
+        for _ in 0..2 {
+            let err = store
+                .read_genesis()
+                .expect_err("tampered genesis MAC must fail");
+            assert!(
+                err.to_string().contains("integrity MAC mismatch"),
+                "{err}"
+            );
+        }
+
+        // Restoring the valid bytes must succeed again.
+        atomic_write(&genesis_path, valid_bytes).expect("restore valid genesis");
+        assert_eq!(store.read_genesis().expect("restored genesis"), genesis);
+
+        // Opening the same directory with a different integrity key must NOT
+        // hit the original key's cache entry and must fail MAC verification.
+        let other_key_path = dir.join("other-integrity.key");
+        let other_store = NodeStore::try_new_with_integrity_key(&dir, &other_key_path)
+            .expect("open store with alternate integrity key");
+        let err = other_store
+            .read_genesis()
+            .expect_err("different integrity key must not reuse cached genesis");
+        assert!(
+            err.to_string().contains("integrity MAC mismatch"),
+            "{err}"
+        );
+
+        // Overwriting genesis via write_genesis must invalidate the cache.
+        let updated = Genesis::new("postfiat-genesis-cache-v2");
+        store.write_genesis(&updated).expect("write updated genesis");
+        let read_updated = store.read_genesis_arc().expect("read updated genesis");
+        assert_eq!(*read_updated, updated);
+        assert!(!Arc::ptr_eq(&first, &read_updated));
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
 }
 
 #[cfg(test)]
@@ -4851,6 +5032,162 @@ std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell
 #[cfg(feature = "admission-work-counts")]
 pub fn take_mempool_reads() -> u64 {
     WORK_COUNT.with(|n| n.replace(0))
+}
+
+const GENESIS_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenesisFileIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenesisFileStamp {
+    canonical_path: PathBuf,
+    identity: GenesisFileIdentity,
+}
+
+struct CachedGenesisEntry {
+    raw_path: PathBuf,
+    stamp: GenesisFileStamp,
+    key_tag: [u8; MAC_BYTES],
+    genesis: Arc<Genesis>,
+}
+
+static GENESIS_CACHE: OnceLock<Mutex<Vec<CachedGenesisEntry>>> = OnceLock::new();
+
+#[cfg(test)]
+static GENESIS_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static GENESIS_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn genesis_cache() -> &'static Mutex<Vec<CachedGenesisEntry>> {
+    GENESIS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(unix)]
+fn genesis_identity_from_metadata(meta: &fs::Metadata) -> GenesisFileIdentity {
+    GenesisFileIdentity {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+fn genesis_file_stamp(path: &Path) -> io::Result<GenesisFileStamp> {
+    #[cfg(unix)]
+    {
+        let meta = fs::metadata(path)?;
+        let canonical_path = fs::canonicalize(path)?;
+        Ok(GenesisFileStamp {
+            canonical_path,
+            identity: genesis_identity_from_metadata(&meta),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis stat-keyed cache requires Unix file identity",
+        ))
+    }
+}
+
+/// Read `path` from a single open file descriptor and bind its Unix `fstat`
+/// identity to the exact bytes read, verifying that the handle did not change
+/// during the read and that `path` still resolves to the same file object.
+/// Retries once on concurrent replacement and fails closed if still changing.
+fn read_text_with_verified_genesis_stamp(
+    path: &Path,
+    label: &str,
+) -> io::Result<(String, Option<GenesisFileStamp>)> {
+    #[cfg(not(unix))]
+    {
+        return Ok((read_text(path, label)?, None));
+    }
+    #[cfg(unix)]
+    {
+        for attempt in 0..2 {
+            let file = File::open(path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to open {label} `{}`: {error}", path.display()),
+                )
+            })?;
+            let meta_before = file.metadata()?;
+            enforce_serialized_size(label, meta_before.len(), state_file_max_bytes(path))?;
+            let id_before = genesis_identity_from_metadata(&meta_before);
+
+            let mut raw = String::new();
+            BufReader::new(&file)
+                .read_to_string(&mut raw)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("failed to read {label} `{}`: {error}", path.display()),
+                    )
+                })?;
+
+            let meta_after = file.metadata()?;
+            let id_after = genesis_identity_from_metadata(&meta_after);
+            let path_stable = id_before == id_after
+                && fs::metadata(path)
+                    .ok()
+                    .is_some_and(|path_meta| genesis_identity_from_metadata(&path_meta) == id_after);
+            if path_stable {
+                let canonical_path = fs::canonicalize(path)?;
+                if fs::metadata(&canonical_path)
+                    .ok()
+                    .is_some_and(|canon_meta| genesis_identity_from_metadata(&canon_meta) == id_after)
+                {
+                    return Ok((
+                        raw,
+                        Some(GenesisFileStamp {
+                            canonical_path,
+                            identity: id_after,
+                        }),
+                    ));
+                }
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} `{}` changed concurrently during read", path.display()),
+            ));
+        }
+        unreachable!("loop returns on attempt 0 or 1")
+    }
+}
+
+fn invalidate_genesis_cache_for_path(path: &Path) {
+    let canonical = fs::canonicalize(path).ok();
+    if let Ok(mut cache) = genesis_cache().lock() {
+        cache.retain(|entry| {
+            entry.raw_path != path
+                && canonical
+                    .as_ref()
+                    .is_none_or(|canonical_path| entry.stamp.canonical_path != *canonical_path)
+        });
+    }
 }
 
 #[cfg(feature = "ledger-engine")]

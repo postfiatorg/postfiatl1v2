@@ -3,7 +3,17 @@ import { CHAIN_ID, GENESIS_HASH, webWalletApi } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { FastPayRecoveryPendingError, TxBuilder, buildTrustSetOperation, compactFilingsActive, compactRecoveryFiling, encodePaymentMemoFields } from './tx-builder.js';
+import {
+  FASTPAY_MAX_BFT_VALIDATORS,
+  FASTPAY_MIN_BFT_VALIDATORS,
+  FastPayRecoveryPendingError,
+  TxBuilder,
+  buildTrustSetOperation,
+  compactFilingsActive,
+  compactRecoveryFiling,
+  encodePaymentMemoFields,
+  fastPayBftQuorum,
+} from './tx-builder.js';
 import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
 
 const quote = {
@@ -2014,6 +2024,226 @@ test('unwrapOwnedTransfer v3 combines objects and requires authenticated apply q
   assert.equal(result.status, 'finalized');
   assert.equal(result.inputs.length, 2);
   assert.equal(result.acknowledgements.length, 3);
+});
+
+function makeFastPayValidators(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    node_id: `validator-${index}`,
+    public_key_hex: (index + 1).toString(16).padStart(2, '0').repeat(32),
+  }));
+}
+
+test('fastPayValidatorContext rejects validator_count = 1, quorum = 1 and sub-BFT committees', () => {
+  const builder = new TxBuilder({}, () => ({}));
+  assert.equal(FASTPAY_MIN_BFT_VALIDATORS, 4);
+  assert.equal(FASTPAY_MAX_BFT_VALIDATORS, 128);
+
+  for (const [count, quorum] of [[1, 1], [2, 2], [3, 3]]) {
+    const validators = makeFastPayValidators(count);
+    const capabilities = { ...FASTPAY_V3_CAPABILITIES, validator_count: count, quorum };
+    assert.throws(
+      () => builder.fastPayValidatorContext(validators, capabilities),
+      /valid BFT committee/,
+      `expected ${count}/${quorum} committee to be rejected`,
+    );
+  }
+});
+
+test('fastPayValidatorContext rejects validator_count = 6, quorum = 4 and any non-canonical quorum', () => {
+  const builder = new TxBuilder({}, () => ({}));
+  const validators = makeFastPayValidators(6);
+
+  assert.throws(
+    () => builder.fastPayValidatorContext(validators, {
+      ...FASTPAY_V3_CAPABILITIES,
+      validator_count: 6,
+      quorum: 4,
+    }),
+    /canonical BFT supermajority threshold 5/,
+  );
+
+  for (const invalidQuorum of [0, 1, 3, 4, 6, 7, NaN, true, '4']) {
+    assert.throws(
+      () => builder.fastPayValidatorContext(validators, {
+        ...FASTPAY_V3_CAPABILITIES,
+        validator_count: 6,
+        quorum: invalidQuorum,
+      }),
+      /canonical BFT supermajority threshold 5/,
+      `expected quorum=${String(invalidQuorum)} to be rejected for 6 validators`,
+    );
+  }
+});
+
+test('fastPayValidatorContext accepts validator_count = 6, quorum = 5 and matches canonical BFT formula', () => {
+  const builder = new TxBuilder({}, () => ({}));
+  const validators = makeFastPayValidators(6);
+  const capabilities = { ...FASTPAY_V3_CAPABILITIES, validator_count: 6, quorum: 5 };
+
+  const context = builder.fastPayValidatorContext(validators, capabilities);
+  assert.equal(context.quorum, 5);
+  assert.equal(context.byId.size, 6);
+  for (const validator of validators) {
+    assert.equal(context.byId.get(validator.node_id), validator.public_key_hex);
+  }
+
+  for (const [count, expected] of [[4, 3], [5, 4], [6, 5], [7, 5], [10, 7], [100, 67]]) {
+    assert.equal(fastPayBftQuorum(count), expected);
+  }
+  assert.throws(() => fastPayBftQuorum(1), /BFT committee size/);
+  assert.throws(() => fastPayBftQuorum(3), /BFT committee size/);
+  assert.throws(() => fastPayBftQuorum(129), /BFT committee size/);
+});
+
+test('fastPayValidatorContext rejects duplicate validator keys and malformed domain registry_id', () => {
+  const builder = new TxBuilder({}, () => ({}));
+  const duplicateKeyValidators = Array.from({ length: 4 }, (_, index) => ({
+    node_id: `validator-${index}`,
+    public_key_hex: 'aa'.repeat(32),
+  }));
+  assert.throws(
+    () => builder.fastPayValidatorContext(duplicateKeyValidators, FASTPAY_V3_CAPABILITIES),
+    /incomplete or non-distinct/,
+  );
+
+  assert.throws(
+    () => builder.fastPayValidatorContext(makeFastPayValidators(4), {
+      ...FASTPAY_V3_CAPABILITIES,
+      domain: { ...FASTPAY_V3_CAPABILITIES.domain, registry_id: 'not-a-sha3-384-hex' },
+    }),
+    /registry_id is invalid/,
+  );
+});
+
+test('sendOwnedTransfer v3 rejects compromised 1/1 and 6/4 quorum capabilities before signing or finalizing', async () => {
+  for (const [count, quorum, pattern] of [
+    [1, 1, /valid BFT committee/],
+    [6, 4, /canonical BFT supermajority threshold 5/],
+  ]) {
+    const validators = makeFastPayValidators(count);
+    const maliciousCapabilities = { ...FASTPAY_V3_CAPABILITIES, validator_count: count, quorum };
+    let signed = false;
+    let applied = false;
+    const wasm = {
+      wallet_fastpay_transfer_lock_id() {
+        signed = true;
+        throw new Error('must not derive lock or sign under weak quorum');
+      },
+      wallet_sign_owned_transfer_v3() {
+        signed = true;
+        throw new Error('must not sign under weak quorum');
+      },
+      wallet_verify_fastpay_apply_ack: () => true,
+    };
+    const rpc = {
+      async ownedRecoveryCapabilities() {
+        return { ok: true, result: maliciousCapabilities };
+      },
+      async ownedSignV3() {
+        throw new Error('must not collect votes under weak quorum');
+      },
+      async ownedApplyV3() {
+        applied = true;
+        throw new Error('must not apply under weak quorum');
+      },
+    };
+    const builder = new TxBuilder(rpc, () => wasm);
+    const reviewed = snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk'));
+    await assert.rejects(
+      async () => builder.sendOwnedTransfer(
+        'backup-json',
+        'owner-pk',
+        [{ id: 'object-v3', version: 1, value: 2_000_001, asset: 'PFT' }],
+        'recipient-pk',
+        1,
+        0.000001,
+        validators,
+        reviewed,
+      ),
+      pattern,
+    );
+    assert.equal(signed, false);
+    assert.equal(applied, false);
+  }
+});
+
+test('sendOwnedTransfer v3 finalizes cleanly with a 6-validator, 5-quorum BFT committee', async () => {
+  const validators = makeFastPayValidators(6);
+  const capabilities = { ...FASTPAY_V3_CAPABILITIES, validator_count: 6, quorum: 5 };
+  const lockId = '5'.repeat(96);
+  const certificateDigest = '6'.repeat(96);
+  const wasm = {
+    wallet_fastpay_transfer_lock_id: () => lockId,
+    wallet_sign_owned_transfer_v3(_backupJson, orderJson) {
+      return { order: JSON.parse(orderJson), owner_pubkey_hex: 'owner-pk', owner_signature_hex: 'owner-sig' };
+    },
+    wallet_fastpay_transfer_certificate_digest: () => certificateDigest,
+    wallet_verify_fastpay_apply_ack: () => true,
+  };
+  const rpc = {
+    async ownedRecoveryCapabilities() {
+      return { ok: true, result: capabilities };
+    },
+    async ownedSignV3(_signedOrderJson, validatorId) {
+      return { ok: true, result: { validator_id: validatorId, signature_hex: `vote-${validatorId}` } };
+    },
+    async ownedApplyV3() {
+      return {
+        ok: true,
+        result: {
+          validators: validators.slice(0, 5).map(validator => ({
+            validator_id: validator.node_id,
+            ok: true,
+            result: {
+              schema: 'postfiat-fastpay-apply-ack-v1',
+              domain: capabilities.domain,
+              committee_epoch: capabilities.committee_epoch,
+              lock_id: lockId,
+              order_digest: '7'.repeat(96),
+              certificate_digest: certificateDigest,
+              terminal_state_digest: '8'.repeat(96),
+              validator_id: validator.node_id,
+              signature_hex: `ack-${validator.node_id}`,
+            },
+          })),
+        },
+      };
+    },
+  };
+  const builder = new TxBuilder(rpc, () => wasm);
+  const reviewed = snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk'));
+  const result = await builder.sendOwnedTransfer(
+    'backup-json',
+    'owner-pk',
+    [{ id: 'object-v3-6', version: 1, value: 2_000_001, asset: 'PFT' }],
+    'recipient-pk',
+    1,
+    0.000001,
+    validators,
+    reviewed,
+  );
+  assert.equal(result.status, 'finalized');
+  assert.equal(result.votes.length, 5);
+  assert.equal(result.acknowledgements.length, 5);
+});
+
+test('verifyFastPayV3Apply refuses a forged sub-BFT validatorContext directly', () => {
+  const builder = new TxBuilder({}, () => ({}));
+  const forgedContext = {
+    byId: new Map([['attacker-0', 'aa'.repeat(32)]]),
+    quorum: 1,
+  };
+  assert.throws(
+    () => builder.verifyFastPayV3Apply(
+      { wallet_verify_fastpay_apply_ack: () => true },
+      { ok: true, result: { validators: [] } },
+      { order: { recovery: { lock_id: '1'.repeat(96) } } },
+      '2'.repeat(96),
+      FASTPAY_V3_CAPABILITIES,
+      forgedContext,
+    ),
+    /valid BFT validator quorum context/,
+  );
 });
 
 test('publishPublicKey signs a 1-atom self-transfer through the Account-lane finality path', async () => {

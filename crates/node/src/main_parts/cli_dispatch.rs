@@ -128,7 +128,7 @@ use postfiat_node::{
     owned_cancel_attest_v3, owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply,
     owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, pftl_uniswap_receipt_witness,
-    pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
+    pfusdc_refund_witness, pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
     ratify_validator_set,
     read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_proposal,
@@ -365,7 +365,30 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// that moves no byte for this long is cut and its connection closed. Inside a
 /// request, `--timeout-ms` bounds the whole read from its first byte
 /// and the whole answer write from its first write call.
-const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
+const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 60_000;
+/// A connection carrying an authenticated validator session waits this long
+/// for its next request: two hours, above the ~30 minutes between one
+/// dialer's uses at the 300 s heartbeat with six rotating proposers.
+const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Sessions have no re-keying: the dialer replaces a session this old with a
+/// fresh ML-KEM exchange before its next request; below the listener's idle
+/// limit, so a live session is retired by its dialer, not cut by its peer.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
+/// TCP keepalive on session connections: a peer host that vanished without
+/// FIN or RST is found dead after idle + interval * retries (~90 s), not the
+/// two-hour session idle limit, so it stops holding a per-address slot.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS: u64 = 60 * 1_000;
+/// Gap between keepalive probes once the idle time has passed.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_INTERVAL_MS: u64 = 10 * 1_000;
+/// Unanswered probes before the kernel resets the connection.
+#[cfg(all(
+    feature = "new-devnet-accounts",
+    any(target_os = "linux", target_os = "macos")
+))]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_RETRIES: u32 = 3;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A
 /// connection that has been answered reads no further request.
@@ -623,12 +646,20 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-fastpay-fee-v1-activation-height"
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-pfusdc-arc-recovery-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
         | "ratify-asset-orchard-sound-circuits-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
+        | "ratify-solana-epoch-history-bounds-v1-activation-height"
+        | "ratify-navcoin-valuation-scale-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"
@@ -781,6 +812,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "blocks"
         | "block-attendance"
         | "pfusdc-egress-witness"
+        | "pfusdc-refund-witness"
         | "pfusdc-checkpoint-witness"
         | "pftl-uniswap-receipt-witness"
         | "pftl-uniswap-mint-packet-digest"

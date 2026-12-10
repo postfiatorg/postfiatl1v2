@@ -1912,6 +1912,57 @@ where
     extract_verified_bundle(bundle, context, action_count)
 }
 
+/// Domain of the digest a native Orchard deposit's funding transfer signs.
+pub const ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN: &str =
+    "postfiat.privacy.orchard.deposit.funding-binding.v1";
+
+/// Digest of one Orchard bundle that a deposit's transparent funding transfer
+/// signs (`UnsignedTransfer::orchard_deposit_binding`).
+///
+/// It covers the chain domain, pool, fee and every effecting field of the
+/// bundle — anchor, flags, value balance and each action's nullifier, `rk`,
+/// output commitment, value commitment and note ciphertext — and no proof or
+/// signature bytes, so the depositor can compute it before the bundle is
+/// authorized. The bundle's own sighash then commits to the funding transfer
+/// through `external_binding_hash`, which makes the binding two-way: a funding
+/// transfer pays for exactly one set of shielded outputs.
+pub fn orchard_deposit_funding_binding<T, V>(
+    domain: &OrchardAuthorizingDomain,
+    fee: u64,
+    bundle: &Bundle<T, V>,
+) -> Result<String, OrchardVerificationError>
+where
+    T: Authorization,
+    V: Copy + Into<i64>,
+{
+    let effects = orchard_authorizing_sighash_with_external_binding(domain, fee, None, bundle)?;
+    let mut payload = Vec::new();
+    append_str_field(&mut payload, "schema", ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN);
+    append_bytes_field(&mut payload, "bundle_effects", &effects);
+    Ok(bytes_to_hex(&hash_bytes(
+        ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN,
+        &payload,
+    )))
+}
+
+/// `orchard_deposit_funding_binding` for a serialized action.
+pub fn orchard_deposit_funding_binding_for_action(
+    domain: &OrchardAuthorizingDomain,
+    action: &OrchardShieldedAction,
+) -> Result<String, OrchardVerificationError> {
+    if action.pool_id != domain.pool_id {
+        return Err(OrchardVerificationError::new(
+            "pool_id_mismatch",
+            format!(
+                "Orchard action pool_id `{}` does not match domain pool_id `{}`",
+                action.pool_id, domain.pool_id
+            ),
+        ));
+    }
+    let bundle = orchard_bundle_from_action(action)?;
+    orchard_deposit_funding_binding(domain, action.fee, &bundle)
+}
+
 pub fn orchard_action_from_authorized_bundle<V>(
     pool_id: impl Into<String>,
     fee: u64,
@@ -2063,8 +2114,19 @@ pub fn verify_serialized_orchard_action_with_built_key(
     action: &OrchardShieldedAction,
     domain: &OrchardAuthorizingDomain,
 ) -> Result<VerifiedOrchardBundle, OrchardVerificationError> {
-    let verifying_key = VerifyingKey::build();
-    verify_serialized_orchard_action(action, &verifying_key, domain)
+    verify_serialized_orchard_action(action, cached_orchard_verifying_key(), domain)
+}
+
+static ORCHARD_VERIFYING_KEY: std::sync::OnceLock<VerifyingKey> = std::sync::OnceLock::new();
+
+/// Process-wide native Orchard verifying key.
+///
+/// `VerifyingKey::build()` is a pure, infallible function of the fixed upstream Orchard
+/// circuit and takes seconds, so it is built once and shared by every verification instead
+/// of once per action. The cached key is the same value a fresh build returns, so
+/// accept/reject results are unchanged.
+pub fn cached_orchard_verifying_key() -> &'static VerifyingKey {
+    ORCHARD_VERIFYING_KEY.get_or_init(VerifyingKey::build)
 }
 
 pub fn orchard_build_output_action(
@@ -2107,7 +2169,41 @@ pub fn orchard_build_output_action_with_external_binding(
         recipient_address_raw_hex,
         value,
         memo,
-        external_binding_hash,
+        |_| Ok(external_binding_hash.map(str::to_string)),
+        OsRng,
+        OsRng,
+        OsRng,
+    )
+}
+
+/// Builds a one-output deposit action whose funding transfer signs the action.
+///
+/// `bind` receives `orchard_deposit_funding_binding` of the unauthorized
+/// bundle, must sign the funding transfer over it, and returns the
+/// `external_binding_hash` the bundle is then authorized against.
+#[allow(clippy::too_many_arguments)]
+pub fn orchard_build_output_action_with_funding_binding<F>(
+    domain: &OrchardAuthorizingDomain,
+    pool_id: impl Into<String>,
+    fee: u64,
+    anchor: OrchardAnchor,
+    recipient_address_raw_hex: &str,
+    value: u64,
+    memo: [u8; ORCHARD_MEMO_BYTES],
+    bind: F,
+) -> Result<OrchardShieldedAction, OrchardVerificationError>
+where
+    F: FnOnce(&str) -> Result<String, OrchardVerificationError>,
+{
+    orchard_build_output_action_with_external_binding_rng(
+        domain,
+        pool_id,
+        fee,
+        anchor,
+        recipient_address_raw_hex,
+        value,
+        memo,
+        |funding_binding| bind(funding_binding).map(Some),
         OsRng,
         OsRng,
         OsRng,
@@ -2141,7 +2237,7 @@ pub fn orchard_build_output_action_test_vector(
         recipient_address_raw_hex,
         value,
         memo,
-        external_binding_hash,
+        |_| Ok(external_binding_hash.map(str::to_string)),
         StdRng::from_seed(build_seed),
         StdRng::from_seed(proof_seed),
         StdRng::from_seed(signature_seed),
@@ -2149,7 +2245,7 @@ pub fn orchard_build_output_action_test_vector(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn orchard_build_output_action_with_external_binding_rng<BuildRng, ProofRng, SignatureRng>(
+fn orchard_build_output_action_with_external_binding_rng<Bind, BuildRng, ProofRng, SignatureRng>(
     domain: &OrchardAuthorizingDomain,
     pool_id: impl Into<String>,
     fee: u64,
@@ -2157,12 +2253,13 @@ fn orchard_build_output_action_with_external_binding_rng<BuildRng, ProofRng, Sig
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
-    external_binding_hash: Option<&str>,
+    external_binding: Bind,
     mut build_rng: BuildRng,
     mut proof_rng: ProofRng,
     mut signature_rng: SignatureRng,
 ) -> Result<OrchardShieldedAction, OrchardVerificationError>
 where
+    Bind: FnOnce(&str) -> Result<Option<String>, OrchardVerificationError>,
     BuildRng: RngCore + CryptoRng,
     ProofRng: RngCore + CryptoRng,
     SignatureRng: RngCore + CryptoRng,
@@ -2194,6 +2291,11 @@ where
                 "Orchard output builder produced no bundle",
             )
         })?;
+    // The bundle's effects are final here, so the caller can sign over them
+    // before the bundle itself is authorized against the caller's binding.
+    let external_binding_hash =
+        external_binding(&orchard_deposit_funding_binding(domain, fee, &unsigned_bundle)?)?;
+    let external_binding_hash = external_binding_hash.as_deref();
     let sighash = orchard_authorizing_sighash_with_external_binding(
         domain,
         fee,
@@ -3591,6 +3693,58 @@ mod tests {
             sighash,
             orchard_authorizing_sighash(&other_domain, 0, &bundle).expect("other sighash")
         );
+    }
+
+    #[test]
+    fn built_key_verifier_reuses_one_cached_key_and_matches_a_fresh_build() {
+        let first = cached_orchard_verifying_key();
+        let repeat_start = std::time::Instant::now();
+        let second = cached_orchard_verifying_key();
+        let repeat_elapsed = repeat_start.elapsed();
+        assert!(
+            std::ptr::eq(first, second),
+            "repeat calls must return the same cached verifying key"
+        );
+        assert!(
+            repeat_elapsed < std::time::Duration::from_millis(100),
+            "repeat call rebuilt the verifying key: {repeat_elapsed:?}"
+        );
+
+        let fresh = VerifyingKey::build();
+        let proving_key = ProvingKey::build();
+        let domain = test_domain();
+        let bundle = generated_output_bundle(&proving_key, &domain);
+        let action = orchard_action_from_authorized_bundle("orchard-v1", 1, &bundle)
+            .expect("serialized action");
+
+        let mut proof_tampered = action.clone();
+        let mut proof_hex = action.proof.as_hex().to_string();
+        let flipped = if proof_hex.starts_with('0') { "1" } else { "0" };
+        proof_hex.replace_range(0..1, flipped);
+        proof_tampered.proof = OrchardProofBytes::parse_hex(proof_hex).expect("tampered proof");
+        let mut fee_tampered = action.clone();
+        fee_tampered.fee += 1;
+        let other_domain =
+            OrchardAuthorizingDomain::new("postfiat-test", "b".repeat(96), 1, "orchard-v1")
+                .expect("other domain");
+
+        let cases = [
+            ("valid", &action, &domain, true),
+            ("proof_tampered", &proof_tampered, &domain, false),
+            ("fee_tampered", &fee_tampered, &domain, false),
+            ("wrong_domain", &action, &other_domain, false),
+        ];
+        for (label, case_action, case_domain, expect_ok) in cases {
+            let with_fresh = verify_serialized_orchard_action(case_action, &fresh, case_domain);
+            // Twice through the cached path: the first and a repeat call must agree.
+            for _ in 0..2 {
+                let with_cached =
+                    verify_serialized_orchard_action_with_built_key(case_action, case_domain);
+                assert_eq!(with_cached, with_fresh, "{label}: cached key diverged");
+                assert_eq!(with_cached.is_ok(), expect_ok, "{label}: {with_cached:?}");
+            }
+        }
+        assert!(std::ptr::eq(first, cached_orchard_verifying_key()));
     }
 
     #[test]

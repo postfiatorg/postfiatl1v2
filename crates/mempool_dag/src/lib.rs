@@ -1685,6 +1685,7 @@ mod tests {
                 amount: 10,
                 fee: 1,
                 sequence,
+                orchard_deposit_binding: None,
             },
             algorithm_id: "test".to_string(),
             public_key_hex: "00".to_string(),

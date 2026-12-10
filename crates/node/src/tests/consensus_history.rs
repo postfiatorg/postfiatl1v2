@@ -1215,6 +1215,7 @@ fn dummy_mempool_entry(from: &str, sequence: u64) -> MempoolEntry {
             amount: ACCOUNT_RESERVE,
             fee: 1,
             sequence,
+            orchard_deposit_binding: None,
         },
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
         public_key_hex: "00".to_string(),

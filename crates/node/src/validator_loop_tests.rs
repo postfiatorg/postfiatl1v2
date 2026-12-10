@@ -480,6 +480,7 @@ fn sign_first_transfer(
         amount,
         fee: 100,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =
@@ -2905,6 +2906,7 @@ fn sign_transfer_from_data_dir(
         amount,
         fee: 100,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =
@@ -3666,6 +3668,187 @@ fn coordinated_loop_panic_stops_serve_and_returns_panic_error() {
 }
 
 #[test]
+fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+    };
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let dir_count = || std::fs::read_dir(&request_root).expect("read root").count();
+
+    // Far more sequential requests than the cap: each one releases its slot.
+    for index in 0..cap * 2 + 1 {
+        let staged = reserve_transport_proposal_request_dir(&vote_dir, &format!("msg-{index}"))
+            .unwrap_or_else(|error| panic!("request {index} hit the cap: {error}"));
+        std::fs::write(staged.path().join("batch.json"), "{}").expect("write staged batch");
+        assert_eq!(dir_count(), 1);
+    }
+    assert_eq!(
+        dir_count(),
+        0,
+        "finished requests must leave nothing behind"
+    );
+
+    // An error or panic while the request is in flight releases it too.
+    let failed: Result<(), String> = (|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "failing")?;
+        Err("reconstruction failed".to_string())
+    })();
+    assert!(failed.is_err());
+    let panicked = std::panic::catch_unwind(|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "panicking").unwrap();
+        panic!("handler panic");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(dir_count(), 0);
+
+    // The cap still bounds requests in flight, and a replayed message id gets
+    // its own directory rather than sharing one that is still in use.
+    let mut in_flight = (0..cap)
+        .map(|_| reserve_transport_proposal_request_dir(&vote_dir, "replayed").expect("in flight"))
+        .collect::<Vec<_>>();
+    assert_eq!(dir_count(), cap);
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must refuse while every slot is in flight");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.pop();
+    let admitted = reserve_transport_proposal_request_dir(&vote_dir, "after-release")
+        .expect("a released slot admits the next request");
+    drop(admitted);
+    drop(in_flight);
+    assert_eq!(dir_count(), 0);
+
+    // Leftovers of a killed process: young ones are kept, stale ones swept,
+    // and anything that is not a real directory is left alone.
+    for index in 0..3 {
+        std::fs::create_dir_all(request_root.join(format!("leftover-{index}"))).expect("leftover");
+        std::fs::write(
+            request_root.join(format!("leftover-{index}/batch.json")),
+            "{}",
+        )
+        .expect("leftover batch");
+    }
+    std::fs::write(request_root.join("stray-file"), "keep").expect("stray file");
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::from_secs(3_600));
+    assert_eq!(dir_count(), 4);
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert_eq!(dir_count(), 1);
+    assert!(request_root.join("stray-file").exists());
+
+    // The validator loop sweep covers proposal-requests/ as well.
+    let old_leftover = request_root.join("old-leftover");
+    std::fs::create_dir_all(&old_leftover).expect("old leftover");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    std::fs::File::open(&old_leftover)
+        .and_then(|dir| dir.set_modified(two_hours_ago))
+        .expect("age leftover");
+    let young_leftover = request_root.join("young-leftover");
+    std::fs::create_dir_all(&young_leftover).expect("young leftover");
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(!old_leftover.exists(), "stale staging dir must be swept");
+    assert!(
+        young_leftover.exists(),
+        "in-flight staging dir must be kept"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_held_by_a_live_guard_survive_stale_pruning() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    };
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-live-guard").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    let age = |path: &Path| {
+        std::fs::File::open(path)
+            .and_then(|dir| dir.set_modified(two_hours_ago))
+            .expect("age staging dir");
+    };
+
+    // A stalled handler: its guard is alive but the directory looks ancient.
+    let stalled = reserve_transport_proposal_request_dir(&vote_dir, "stalled").expect("reserve");
+    let staged_batch = stalled.path().join("batch.json");
+    std::fs::write(&staged_batch, "{}").expect("write staged batch");
+    age(stalled.path());
+    // A leftover of a killed process: just as old, owned by nobody.
+    let unowned = request_root.join("unowned-leftover");
+    std::fs::create_dir_all(&unowned).expect("unowned leftover");
+    std::fs::write(unowned.join("batch.json"), "{}").expect("unowned batch");
+    age(&unowned);
+
+    // Both sweep paths: the direct prune and the validator loop sweep.
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !unowned.exists(),
+        "unowned stale staging dir must be pruned"
+    );
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the prune"
+    );
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the loop sweep"
+    );
+    // Even a zero age threshold does not override live ownership.
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert!(staged_batch.exists());
+
+    // Dropping the guard releases the directory and its ownership.
+    let stalled_path = stalled.path().to_path_buf();
+    drop(stalled);
+    assert!(!stalled_path.exists());
+    std::fs::create_dir_all(&stalled_path).expect("recreate as unowned");
+    age(&stalled_path);
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !stalled_path.exists(),
+        "ownership must end when the guard drops"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_cap_ignores_stray_files() {
+    use crate::transport_runtime::reserve_transport_proposal_request_dir;
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-stray-files").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    std::fs::create_dir_all(&request_root).expect("request root");
+    for index in 0..cap + 8 {
+        std::fs::write(request_root.join(format!("stray-{index}")), "x").expect("stray file");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&vote_dir, request_root.join("stray-symlink")).expect("symlink");
+
+    // Stray non-directories consume no slot...
+    let mut in_flight = (0..cap)
+        .map(|index| {
+            reserve_transport_proposal_request_dir(&vote_dir, "msg")
+                .unwrap_or_else(|error| panic!("request {index} refused by stray files: {error}"))
+        })
+        .collect::<Vec<_>>();
+    // ...and real in-flight directories still hit the cap.
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must still bound real directories");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.clear();
+    assert!(
+        request_root.join("stray-0").exists(),
+        "stray files are left alone"
+    );
+}
+
+#[test]
 fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_files() {
     let root = fresh_temp_dir("prune-vote-requests");
     let data_dir = init_single_validator_chain(&root, 1, Some(1));
@@ -3690,7 +3873,8 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
     })
     .expect("propose hb");
     h25_proposal.block_height = 25;
-    let h25_payload_hash = h25_proposal.payload_hash.clone();
+    let h25_payload_hash = postfiat_node::proposal_payload_commitment(&data_dir, &h25_proposal)
+        .expect("h25 payload commitment");
     let h25_proposal_json = serde_json::to_string_pretty(&h25_proposal).expect("serialize h25");
     let hb_batch_raw = std::fs::read_to_string(&hb_batch).expect("read hb batch");
 
@@ -4414,6 +4598,13 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         verified_reproposal_req.is_ok(),
         "verified high_qc re-proposal on proposal endpoint must be exempt: {verified_reproposal_req:?}"
     );
+    let leftover_proposal_request_dirs = std::fs::read_dir(vote_dir.join("proposal-requests"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        leftover_proposal_request_dirs, 0,
+        "a handled proposal request must remove its proposal-requests/ staging directory"
+    );
 
     let verified_reproposal_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
         data_dir: data_dir.clone(),
@@ -5040,6 +5231,7 @@ fn rpc_serve_status_server_info_committee_and_parent_wait_open_no_redb() {
             status: None,
             registry_update_count: None,
             mempool: None,
+            status_started_at: None,
             status_checked_at: None,
             mempool_checked_at: None,
         })
@@ -5236,6 +5428,7 @@ fn empty_health_cache() -> Mutex<crate::RpcServeHealthCache> {
         status: None,
         registry_update_count: None,
         mempool: None,
+        status_started_at: None,
         status_checked_at: None,
         mempool_checked_at: None,
     })

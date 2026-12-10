@@ -34,6 +34,22 @@ export const PAYMENT_MEMO_LIMITS = {
   total: 512,
 };
 
+export const FASTPAY_MIN_BFT_VALIDATORS = 4;
+export const FASTPAY_MAX_BFT_VALIDATORS = 128;
+
+export function fastPayBftQuorum(validatorCount) {
+  if (
+    !Number.isSafeInteger(validatorCount)
+    || validatorCount < FASTPAY_MIN_BFT_VALIDATORS
+    || validatorCount > FASTPAY_MAX_BFT_VALIDATORS
+  ) {
+    throw new RangeError(
+      `FastPay BFT committee size must be an integer in ${FASTPAY_MIN_BFT_VALIDATORS}..=${FASTPAY_MAX_BFT_VALIDATORS}`,
+    );
+  }
+  return Math.floor((2 * validatorCount) / 3) + 1;
+}
+
 const MEMO_KEYS = ['memo_type', 'memo_format', 'memo_data'];
 const MEMO_LABELS = {
   memo_type: 'Memo Type',
@@ -238,6 +254,8 @@ export class TxBuilder {
     if (
       capabilities?.schema !== 'postfiat-fastpay-recovery-capabilities-v1'
       || capabilities?.domain?.schema !== 'postfiat-owned-certificate-domain-v3'
+      || typeof capabilities?.domain?.registry_id !== 'string'
+      || !/^[0-9a-f]{96}$/.test(capabilities.domain.registry_id)
       || capabilities?.policy?.schema !== 'postfiat-fastpay-recovery-policy-v1'
       || ![current, validity, recovery, committeeEpoch, expires, closes].every(Number.isSafeInteger)
       || current <= 0
@@ -261,23 +279,60 @@ export class TxBuilder {
   fastPayValidatorContext(validators, capabilities) {
     if (!Array.isArray(validators)) throw new Error('No FastPay validators available');
     const byId = new Map();
+    const seenKeys = new Set();
     for (const validator of validators) {
       const validatorId = validator?.node_id || validator?.validator_id || validator?.id;
       const publicKeyHex = validator?.public_key_hex;
-      if (!validatorId || !publicKeyHex || byId.has(validatorId)) {
+      if (
+        typeof validatorId !== 'string'
+        || validatorId.length === 0
+        || validatorId !== validatorId.trim()
+        || typeof publicKeyHex !== 'string'
+        || publicKeyHex.length === 0
+        || publicKeyHex.length % 2 !== 0
+        || !/^[0-9a-fA-F]+$/.test(publicKeyHex)
+        || byId.has(validatorId)
+      ) {
         throw new Error('FastPay validator roster is incomplete or non-distinct');
       }
-      byId.set(validatorId, publicKeyHex);
+      const normalizedKey = publicKeyHex.toLowerCase();
+      if (seenKeys.has(normalizedKey)) {
+        throw new Error('FastPay validator roster is incomplete or non-distinct');
+      }
+      seenKeys.add(normalizedKey);
+      byId.set(validatorId, normalizedKey);
     }
+    const rawCount = capabilities?.validator_count;
+    const rawQuorum = capabilities?.quorum;
+    const validatorCount = typeof rawCount === 'boolean' || rawCount === null || rawCount === ''
+      ? NaN
+      : Number(rawCount);
+    const quorum = typeof rawQuorum === 'boolean' || rawQuorum === null || rawQuorum === ''
+      ? NaN
+      : Number(rawQuorum);
     if (
-      byId.size !== Number(capabilities?.validator_count)
-      || !Number.isSafeInteger(Number(capabilities?.quorum))
-      || Number(capabilities.quorum) <= 0
-      || Number(capabilities.quorum) > byId.size
+      !Number.isSafeInteger(validatorCount)
+      || validatorCount < FASTPAY_MIN_BFT_VALIDATORS
+      || validatorCount > FASTPAY_MAX_BFT_VALIDATORS
+      || byId.size !== validatorCount
     ) {
-      throw new Error('FastPay validator roster does not match the governed recovery capability');
+      throw new Error(
+        `FastPay validator roster does not match a valid BFT committee (${FASTPAY_MIN_BFT_VALIDATORS}..=${FASTPAY_MAX_BFT_VALIDATORS} validators)`,
+      );
     }
-    return { byId, quorum: Number(capabilities.quorum) };
+    const expectedQuorum = fastPayBftQuorum(byId.size);
+    if (!Number.isSafeInteger(quorum) || quorum !== expectedQuorum) {
+      throw new Error(
+        `FastPay quorum ${quorum} does not match canonical BFT supermajority threshold ${expectedQuorum} for ${byId.size} validators`,
+      );
+    }
+    if (capabilities?.domain !== undefined) {
+      const registryId = capabilities.domain?.registry_id;
+      if (typeof registryId !== 'string' || !/^[0-9a-f]{96}$/.test(registryId)) {
+        throw new Error('FastPay recovery capability domain registry_id is invalid');
+      }
+    }
+    return { byId, quorum };
   }
 
   async collectFastPayV3Votes(signedOrder, validators, quorum, unwrap = false) {
@@ -320,6 +375,14 @@ export class TxBuilder {
   }
 
   verifyFastPayV3Apply(wasm, response, certificate, certificateDigest, capabilities, validatorContext) {
+    if (
+      !(validatorContext?.byId instanceof Map)
+      || validatorContext.byId.size < FASTPAY_MIN_BFT_VALIDATORS
+      || validatorContext.byId.size > FASTPAY_MAX_BFT_VALIDATORS
+      || validatorContext.quorum !== fastPayBftQuorum(validatorContext.byId.size)
+    ) {
+      throw new Error('FastPay apply verification requires a valid BFT validator quorum context');
+    }
     const rows = Array.isArray(response?.result?.validators) ? response.result.validators : [];
     const accepted = [];
     const seen = new Set();

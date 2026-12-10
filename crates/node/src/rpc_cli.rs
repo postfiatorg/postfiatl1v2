@@ -348,12 +348,13 @@ struct RpcServeMempoolSubmitState {
 #[derive(Debug, Default)]
 struct RpcServeHealthCache {
     status: Option<StatusReport>,
-    /// The validator-registry update count for `server_info` and the start of
-    /// the refresh that read it. `server_info` uses it only while that refresh
-    /// is the cached status's, so the count and the height come from one read
-    /// under one lease. `status` never needs it.
+    /// The validator-registry update count for `server_info` and the completion
+    /// stamp of the refresh that read it. `server_info` uses it only while that
+    /// refresh is the cached status's, so the count and the height come from one
+    /// read under one lease. `status` never needs it.
     registry_update_count: Option<(Instant, Result<u64, String>)>,
     mempool: Option<(RpcServeHealthStamp, postfiat_types::MempoolState)>,
+    status_started_at: Option<Instant>,
     status_checked_at: Option<Instant>,
     mempool_checked_at: Option<Instant>,
 }
@@ -2372,9 +2373,11 @@ fn rpc_serve_cached_status_with(
     }
     // Transactional commits do not update the legacy JSON files. The age
     // limit must bound the report itself, not just checks of those files.
-    // Start the age before the read, and publish it only on success: a slow
-    // or failed refresh must not extend the lifetime of an old report.
-    let checked_at = Instant::now();
+    // Track when this refresh started so a slow/stalled refresh cannot
+    // overwrite a newer refresh that published while it was in flight, and
+    // stamp `status_checked_at` after a successful refresh completes so a
+    // momentarily slow refresh does not expire its own stamp before insertion.
+    let started_at = Instant::now();
     // The report of the last successful refresh, if it is recent enough to be
     // the answer while the sibling process holds the database for a commit.
     let before_commit = health_cache.lock().ok().and_then(|cache| {
@@ -2413,9 +2416,20 @@ fn rpc_serve_cached_status_with(
         }
         (Err(error), _) => return Err(format!("rpc status read failed: {error}")),
     };
+    let completed_at = Instant::now();
     if let Ok(mut cache) = health_cache.lock() {
-        cache.status = Some(report.clone());
-        cache.status_checked_at = Some(checked_at);
+        let superseded = cache
+            .status
+            .as_ref()
+            .is_some_and(|existing| existing.block_height > report.block_height)
+            || cache
+                .status_started_at
+                .is_some_and(|existing_start| existing_start > started_at);
+        if !superseded {
+            cache.status = Some(report.clone());
+            cache.status_started_at = Some(started_at);
+            cache.status_checked_at = Some(completed_at);
+        }
     }
     Ok((report, false))
 }
@@ -2446,13 +2460,24 @@ fn rpc_serve_cached_status_and_registry_count(
             }
         }
     }
-    let checked_at = Instant::now();
+    let started_at = Instant::now();
     // The commit's read summary holds both, from one commit, without the store.
     if let Ok(Some((report, count))) = postfiat_node::status_from_rpc_read_summary(data_dir) {
+        let completed_at = Instant::now();
         if let Ok(mut cache) = health_cache.lock() {
-            cache.status = Some(report.clone());
-            cache.registry_update_count = Some((checked_at, Ok(count)));
-            cache.status_checked_at = Some(checked_at);
+            let superseded = cache
+                .status
+                .as_ref()
+                .is_some_and(|existing| existing.block_height > report.block_height)
+                || cache
+                    .status_started_at
+                    .is_some_and(|existing_start| existing_start > started_at);
+            if !superseded {
+                cache.status = Some(report.clone());
+                cache.status_started_at = Some(started_at);
+                cache.registry_update_count = Some((completed_at, Ok(count)));
+                cache.status_checked_at = Some(completed_at);
+            }
         }
         return Ok((report, Ok(count), false));
     }
@@ -2471,10 +2496,21 @@ fn rpc_serve_cached_status_and_registry_count(
         .map(|governance| governance.validator_registry_updates.len() as u64)
         .map_err(|error| format!("rpc server_info metrics failed: {error}"));
     drop(store_lease);
+    let completed_at = Instant::now();
     if let Ok(mut cache) = health_cache.lock() {
-        cache.status = Some(report.clone());
-        cache.registry_update_count = Some((checked_at, registry_update_count.clone()));
-        cache.status_checked_at = Some(checked_at);
+        let superseded = cache
+            .status
+            .as_ref()
+            .is_some_and(|existing| existing.block_height > report.block_height)
+            || cache
+                .status_started_at
+                .is_some_and(|existing_start| existing_start > started_at);
+        if !superseded {
+            cache.status = Some(report.clone());
+            cache.status_started_at = Some(started_at);
+            cache.registry_update_count = Some((completed_at, registry_update_count.clone()));
+            cache.status_checked_at = Some(completed_at);
+        }
     }
     Ok((report, registry_update_count, false))
 }
@@ -6416,6 +6452,7 @@ mod child_dispatch_limit_tests {
                 status: None,
                 registry_update_count: None,
                 mempool: None,
+                status_started_at: None,
                 status_checked_at: None,
                 mempool_checked_at: None,
             })),

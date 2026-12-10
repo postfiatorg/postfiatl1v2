@@ -1940,6 +1940,10 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
+            AssetTransactionOperation::ArcHeaderSync(op) =>
+                (op.submitter.clone(), op.policy_hash.clone(), 0, None, None, None, None),
+            AssetTransactionOperation::ArcDepositCancel(op) =>
+                (op.submitter.clone(), op.evidence_root.clone(), 0, Some(op.asset_id.clone()), None, None, None),
             AssetTransactionOperation::VaultBridgeDepositPropose(operation) => (
                 operation.proposer.clone(),
                 operation.evidence.vault_id(),

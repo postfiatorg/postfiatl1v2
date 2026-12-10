@@ -147,7 +147,7 @@ fn create_escrow(
             recipient: recipient.address.clone(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount: ESCROW_AMOUNT,
-            condition: "repro-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("repro-secret").unwrap(),
             finish_after: 0,
             cancel_after: 50,
         }),

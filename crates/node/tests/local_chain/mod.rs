@@ -383,6 +383,14 @@ impl LocalChain {
     /// `transport-validator-serve` arguments for validator `index` signing
     /// with the key file in its data directory (`place_key_in_data_dir`).
     pub fn transport_args_with_key_file(&self, index: usize) -> Vec<String> {
+        self.transport_args_with_connection_limit(index, 1000)
+    }
+
+    pub fn transport_args_with_connection_limit(
+        &self,
+        index: usize,
+        max_connections: usize,
+    ) -> Vec<String> {
         let data_dir = self.data_dir(index);
         vec![
             node_bin(),
@@ -397,7 +405,7 @@ impl LocalChain {
             "--vote-dir".to_string(),
             path(&data_dir.join("transport_votes")),
             "--max-connections".to_string(),
-            "1000".to_string(),
+            max_connections.to_string(),
             "--timeout-ms".to_string(),
             "120000".to_string(),
             "--event-log".to_string(),
@@ -539,6 +547,16 @@ impl LocalChain {
     /// Sends one faucet transfer to the proposer of the next height through
     /// its `rpc-serve` and returns the finality result and the new tip.
     pub fn finalize_transfer(&self, label: &str, amount: u64) -> (Value, (u64, String, String)) {
+        let (mut result, tip) = self.finalize_transfer_report(label, amount);
+        (result["finality"].take(), tip)
+    }
+
+    /// Includes the RPC's round report path for callers measuring block apply.
+    pub fn finalize_transfer_report(
+        &self,
+        label: &str,
+        amount: u64,
+    ) -> (Value, (u64, String, String)) {
         let parent = self.tip(0).0;
         let height = parent + 1;
         let proposer = self.proposer(height);
@@ -568,6 +586,7 @@ impl LocalChain {
             amount: quote.amount,
             fee: quote.minimum_fee,
             sequence: quote.sequence,
+            orchard_deposit_binding: None,
         };
         let private_key = hex_to_bytes(&self.faucet.private_key_hex).expect("faucet key");
         let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -585,7 +604,8 @@ impl LocalChain {
                 json!({ "signed_transfer_json": serde_json::to_string(&signed).expect("json") }),
             ),
         );
-        let finality = response.result.expect("finality result")["finality"].clone();
+        let result = response.result.expect("finality result");
+        let finality = &result["finality"];
         assert_eq!(finality["confirmed"], true, "{label}: {finality}");
         assert_eq!(finality["receipt"]["accepted"], true, "{label}: {finality}");
         let tip = (
@@ -602,7 +622,7 @@ impl LocalChain {
                 .to_string(),
         );
         assert_eq!(tip.0, height, "{label}");
-        (finality, tip)
+        (result, tip)
     }
 }
 

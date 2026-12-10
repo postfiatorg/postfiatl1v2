@@ -626,15 +626,18 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
     // from navcoin_vault_safety_v1 it rounds down, so the quote follows the
     // governed rule at the height it executes.
     let vault_safety_activation = governance.navcoin_vault_safety_v1_activation_height();
+    let valuation_scale_activation =
+        postfiat_types::navcoin_valuation_scale_v1_activation_height(&genesis, &governance);
+    let compatibility = AssetExecutionCompatibility::strict()
+        .with_navcoin_vault_safety_v1_activation_height(vault_safety_activation)
+        .with_navcoin_valuation_scale_v1_activation_height(valuation_scale_activation);
     let base_rounding = match options.request.direction {
         PftlSwapDirection::Issue => postfiat_execution::SettlementRounding::Ceil,
-        PftlSwapDirection::Redeem => postfiat_execution::SettlementRounding::vault_outflow(
-            AssetExecutionCompatibility::strict()
-                .with_navcoin_vault_safety_v1_activation_height(vault_safety_activation),
-            execution_height,
-        ),
+        PftlSwapDirection::Redeem => {
+            postfiat_execution::SettlementRounding::vault_outflow(compatibility, execution_height)
+        }
     };
-    let base_settlement_atoms = postfiat_execution::vault_bridge_settlement_atoms(
+    let base_settlement_atoms = postfiat_execution::vault_bridge_settlement_atoms_with_mode(
         nav_amount,
         native_definition.precision,
         nav_asset.nav_per_unit,
@@ -642,6 +645,7 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
         base_rounding,
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(&genesis, execution_height),
     )
     .map_err(|(code, message)| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{code}: {message}"))

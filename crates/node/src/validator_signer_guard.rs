@@ -924,14 +924,34 @@ fn validate_consensus_export(
     Ok(())
 }
 
+fn consensus_v2_phase_rank(context: &[u8], phase: &str) -> Option<u8> {
+    if context == CONSENSUS_V2_VOTE_CONTEXT {
+        match phase {
+            "prepare" => Some(0),
+            "precommit" => Some(1),
+            _ => None,
+        }
+    } else if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+        match phase {
+            "prepare" | "precommit" => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// The node's `require_consensus_v2_monotone_round` and its one timeout
 /// per round (`authorize_consensus_v2_timeout_vote`), kept by the signer:
 /// a consensus-v2 prepare, precommit or timeout vote is refused below a
 /// round any of the four vote families (prepare and precommit votes,
 /// prepare-phase and precommit-phase timeouts) of this key and chain has
-/// already signed, and a second timeout vote for one round is refused
-/// whatever its phase. Proposals and the legacy block contexts keep their
-/// own family only.
+/// already signed; within the same round, fresh signing must follow strict
+/// forward phase order (`prepare < precommit < timeout`, enforcing atomic
+/// view abort after a timeout in either phase), while exact retries of an
+/// already-authorized same-round slot remain idempotent; and a second
+/// timeout vote for one round is refused whatever its phase. Proposals and
+/// the legacy block contexts keep their own family only.
 fn refuse_cross_phase_regression(
     state: &State,
     public_bytes: &[u8],
@@ -939,10 +959,14 @@ fn refuse_cross_phase_regression(
     slot: &Slot,
     family: &str,
 ) -> io::Result<()> {
-    if context != CONSENSUS_V2_VOTE_CONTEXT && context != CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+    let Some(request_rank) = consensus_v2_phase_rank(context, &slot.phase) else {
         return Ok(());
-    }
+    };
     let round = (slot.height, slot.view);
+    let same_slot_existing = state
+        .families
+        .get(family)
+        .filter(|old| (old.height, old.view) == round);
     for sibling_context in [CONSENSUS_V2_VOTE_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT] {
         for phase in ["prepare", "precommit"] {
             let sibling = family_id(public_bytes, sibling_context, slot, phase)?;
@@ -958,14 +982,23 @@ fn refuse_cross_phase_regression(
                     "request is below a round another consensus-v2 vote phase already signed",
                 ));
             }
-            if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
-                && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
-                && (mark.height, mark.view) == round
-            {
-                return Err(refusal(
-                    "validator_signer_double_sign",
-                    "a timeout vote for this round was already signed in the other phase",
-                ));
+            if (mark.height, mark.view) == round {
+                if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                    && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                {
+                    return Err(refusal(
+                        "validator_signer_double_sign",
+                        "a timeout vote for this round was already signed in the other phase",
+                    ));
+                }
+                if let Some(sibling_rank) = consensus_v2_phase_rank(sibling_context, phase) {
+                    if sibling_rank > request_rank && same_slot_existing.is_none() {
+                        return Err(refusal(
+                            "validator_signer_stale_round",
+                            "request regresses the consensus-v2 phase for a round another phase already signed",
+                        ));
+                    }
+                }
             }
         }
     }

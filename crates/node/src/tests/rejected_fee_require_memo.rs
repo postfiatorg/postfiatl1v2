@@ -62,6 +62,7 @@ fn signed_transfer_for(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let signature =
         ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes()).expect("sign transfer");

@@ -454,6 +454,7 @@ fn dummy_transfer(genesis: &Genesis, genesis_hash_hex: &str, sequence: u64) -> S
             amount: 1,
             fee: MIN_TRANSFER_FEE,
             sequence,
+            orchard_deposit_binding: None,
         },
         algorithm_id: "bench".to_string(),
         public_key_hex: "00".to_string(),
@@ -485,6 +486,7 @@ fn signed_transfer(
             amount,
             fee,
             sequence,
+            orchard_deposit_binding: None,
         };
         let signature = ml_dsa_65_sign(private_key, &unsigned.signing_bytes())?;
         let transfer = SignedTransfer {

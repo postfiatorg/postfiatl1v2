@@ -120,7 +120,9 @@ pub(super) fn bridge(
     effects: &[FastPayVersionFenceV1],
     height: u64,
 ) -> io::Result<Vec<Receipt>> {
-    single_phase_section(
+    super::execution_actions::with_fastpay_block_pruning(
+        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        height, effects, |ledger| single_phase_section(
         genesis,
         ledger,
         shielded,
@@ -137,6 +139,7 @@ pub(super) fn bridge(
                 registry,
             ))
         },
+    ),
     )
 }
 
@@ -156,7 +159,9 @@ pub(super) fn governance(
         .as_ref()
         .and_then(|approval| approval.relay_fee.as_ref())
         .is_some_and(|fee| fee.scheme == postfiat_types::root_accounts::ROOT.algorithm_id());
-    single_phase_section(
+    super::execution_actions::with_fastpay_block_pruning(
+        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        height, effects, |ledger| single_phase_section(
         genesis,
         ledger,
         shielded,
@@ -180,5 +185,6 @@ pub(super) fn governance(
                 ),
             )
         },
+    ),
     )
 }

@@ -19,6 +19,11 @@ interface IPFTLFinalityVerifierV1 {
         );
 }
 
+interface IArcDepositRejectionVerifierV1 {
+    function verifyDepositRejection(bytes calldata publicValues, bytes calldata proof)
+        external view returns (bytes32 routeBinding, bytes32 depositId);
+}
+
 interface IArbSysPfUsdcV1 {
     function sendTxToL1(address destination, bytes calldata data) external payable returns (uint256);
 }
@@ -45,6 +50,15 @@ contract ERC20BridgeVaultV2 {
     error ZeroAddress(bytes32 field);
     error VaultPaused();
     error InvalidAmount();
+    error DepositNotRefundable(bytes32 depositId);
+
+    struct RefundableDeposit {
+        address depositor;
+        bool refunded;
+        uint256 amount;
+        bytes32 routeBinding;
+    }
+    event RejectedDepositRefunded(bytes32 indexed depositId, address indexed depositor, uint256 amount);
     error RecipientTextEmpty();
     error RecipientTextTooLong(uint256 length);
     error RouteBindingRequired();
@@ -94,6 +108,9 @@ contract ERC20BridgeVaultV2 {
     mapping(bytes32 => bool) public depositSeen;
     mapping(bytes32 => bool) public consumedWithdrawalIdCommitment;
     mapping(bytes32 => bool) public consumedBurnTxIdCommitment;
+
+    // The token is immutable for the lifetime of every deposit in this map.
+    mapping(bytes32 => RefundableDeposit) public refundableDeposits;
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -149,7 +166,7 @@ contract ERC20BridgeVaultV2 {
         returns (bytes32 depositId)
     {
         if (paused) revert VaultPaused();
-        if (amount == 0) revert InvalidAmount();
+        if (amount == 0 || (directIngress && amount > type(uint64).max)) revert InvalidAmount();
         bytes calldata recipientBytes = bytes(pftlRecipient);
         if (recipientBytes.length == 0) revert RecipientTextEmpty();
         if (recipientBytes.length > MAX_PFTL_RECIPIENT_BYTES) revert RecipientTextTooLong(recipientBytes.length);
@@ -170,6 +187,9 @@ contract ERC20BridgeVaultV2 {
         );
         if (depositSeen[depositId]) revert DuplicateDeposit(depositId);
         depositSeen[depositId] = true;
+        if (directIngress) {
+            refundableDeposits[depositId] = RefundableDeposit(msg.sender, false, amount, routeBinding);
+        }
         uint256 beforeBalance = token.balanceOf(address(this));
         if (!token.transferFrom(msg.sender, address(this), amount)) revert TokenTransferFromFailed();
         uint256 received = token.balanceOf(address(this)) - beforeBalance;
@@ -236,6 +256,24 @@ contract ERC20BridgeVaultV2 {
         consumedWithdrawalIdCommitment[withdrawalCommitment] = true;
         consumedBurnTxIdCommitment[burnCommitment] = true;
 
+        _payExact(recipient, amount);
+        emit ProofNativeWithdrawal(withdrawalCommitment, burnCommitment, packetDigest, recipient, amount);
+        return withdrawalCommitment;
+    }
+
+    function refundRejectedDeposit(bytes calldata publicValues, bytes calldata proof) external nonReentrant {
+        (bytes32 route, bytes32 id) = IArcDepositRejectionVerifierV1(address(finalityVerifier))
+            .verifyDepositRejection(publicValues, proof);
+        RefundableDeposit storage deposit = refundableDeposits[id];
+        if (deposit.depositor == address(0) || deposit.refunded || deposit.routeBinding != route) {
+            revert DepositNotRefundable(id);
+        }
+        deposit.refunded = true;
+        _payExact(deposit.depositor, deposit.amount);
+        emit RejectedDepositRefunded(id, deposit.depositor, deposit.amount);
+    }
+
+    function _payExact(address recipient, uint256 amount) private {
         uint256 vaultBefore = token.balanceOf(address(this));
         uint256 recipientBefore = token.balanceOf(recipient);
         if (!token.transfer(recipient, amount)) revert TokenTransferFailed();
@@ -243,8 +281,6 @@ contract ERC20BridgeVaultV2 {
         uint256 recipientDelta = token.balanceOf(recipient) - recipientBefore;
         if (vaultDelta != amount) revert UnexpectedTokenBalanceDelta(amount, vaultDelta);
         if (recipientDelta != amount) revert UnexpectedTokenBalanceDelta(amount, recipientDelta);
-        emit ProofNativeWithdrawal(withdrawalCommitment, burnCommitment, packetDigest, recipient, amount);
-        return withdrawalCommitment;
     }
 
     function _emitDeposit(

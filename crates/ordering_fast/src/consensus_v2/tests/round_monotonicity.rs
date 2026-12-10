@@ -131,6 +131,8 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         .insert_verified(&domain, &validators, prepare_qc.clone())
         .unwrap();
     let initial = initial_consensus_v2_safety_state(&domain, 1).unwrap();
+
+    // Forward progression prepare(r) -> precommit(r) -> timeout(r) succeeds.
     let prepared = authorize_consensus_v2_prepare_vote(
         &initial,
         &domain,
@@ -141,13 +143,74 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         None,
     )
     .unwrap();
-    let timed_out =
-        authorize_consensus_v2_timeout_vote(&prepared, &domain, &validators, round, None, &graph)
-            .unwrap();
     let precommitted =
-        authorize_consensus_v2_precommit_vote(&timed_out, &domain, &validators, &prepare_qc)
-            .expect("a timeout at the same view permits a delayed prepare certificate");
+        authorize_consensus_v2_precommit_vote(&prepared, &domain, &validators, &prepare_qc)
+            .expect("prepare(r) -> precommit(r) remains valid");
     assert_eq!(precommitted.highest_precommit_round, Some(round));
+    // Backward progression precommit(r) -> prepare(r) is rejected (even if highest_prepare_round were absent).
+    let precommitted_only =
+        authorize_consensus_v2_precommit_vote(&initial, &domain, &validators, &prepare_qc).unwrap();
+    let err = authorize_consensus_v2_prepare_vote(
+        &precommitted_only,
+        &domain,
+        &validators,
+        &proposal,
+        None,
+        &graph,
+        None,
+    )
+    .expect_err("precommit(r) -> prepare(r) must be rejected");
+    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+
+    let timed_out_after_precommit = authorize_consensus_v2_timeout_vote(
+        &precommitted,
+        &domain,
+        &validators,
+        round,
+        precommitted.high_qc.as_ref(),
+        &graph,
+    )
+    .expect("precommit(r) -> timeout(r) remains valid so stalled rounds stay live");
+    assert_eq!(timed_out_after_precommit.highest_timeout_round, Some(round));
+
+    // Forward progression prepare(r) -> timeout(r) succeeds, while timeout(r) -> precommit(r)
+    // and timeout(r) -> prepare(r) are rejected by atomic view abort.
+    let timed_out_after_prepare =
+        authorize_consensus_v2_timeout_vote(&prepared, &domain, &validators, round, None, &graph)
+            .expect("prepare(r) -> timeout(r) remains valid");
+    assert_eq!(timed_out_after_prepare.highest_timeout_round, Some(round));
+    let err = authorize_consensus_v2_precommit_vote(
+        &timed_out_after_prepare,
+        &domain,
+        &validators,
+        &prepare_qc,
+    )
+    .expect_err("timeout(r) -> precommit(r) must be rejected by atomic view abort");
+    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+
+    let timed_out_only =
+        authorize_consensus_v2_timeout_vote(&initial, &domain, &validators, round, None, &graph)
+            .unwrap();
+    let err = authorize_consensus_v2_prepare_vote(
+        &timed_out_only,
+        &domain,
+        &validators,
+        &proposal,
+        None,
+        &graph,
+        None,
+    )
+    .expect_err("timeout(r) -> prepare(r) must be rejected by atomic view abort");
+    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+    let err = authorize_consensus_v2_precommit_vote(
+        &timed_out_only,
+        &domain,
+        &validators,
+        &prepare_qc,
+    )
+    .expect_err("timeout(r) -> precommit(r) must be rejected without prior prepare");
+    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+
     let precommit_qc = certify_consensus_v2_votes(
         &domain,
         &validators,
@@ -187,6 +250,95 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
     assert!(next_height.highest_prepare_round.is_none());
     assert!(next_height.highest_precommit_round.is_none());
     assert!(next_height.highest_timeout_round.is_none());
+}
+
+#[test]
+fn timeout_then_same_view_precommit_is_blocked_atomic_view_abort() {
+    let (validators, keys) = committee(4);
+    let domain = domain(&validators);
+    let r0 = ConsensusV2Round { height: 1, view: 0 };
+    let r1 = ConsensusV2Round { height: 1, view: 1 };
+    let block_a = consensus_v2_block_ref(
+        &domain,
+        1,
+        "11".repeat(48),
+        "22".repeat(48),
+        "33".repeat(48),
+    )
+    .unwrap();
+    let block_b = consensus_v2_block_ref(
+        &domain,
+        1,
+        "44".repeat(48),
+        "55".repeat(48),
+        "66".repeat(48),
+    )
+    .unwrap();
+    let (proposal_a, prepare_qc_a) = proposal_and_qc(&validators, &keys, &domain, r0, &block_a);
+    let mut graph = ConsensusV2QcGraph::default();
+    graph
+        .insert_verified(&domain, &validators, prepare_qc_a.clone())
+        .unwrap();
+
+    // Validator prepares block A at r0, then times out at r0 with high_qc = None.
+    let initial = initial_consensus_v2_safety_state(&domain, 1).unwrap();
+    let prepared = authorize_consensus_v2_prepare_vote(
+        &initial,
+        &domain,
+        &validators,
+        &proposal_a,
+        None,
+        &graph,
+        None,
+    )
+    .unwrap();
+    let timed_out =
+        authorize_consensus_v2_timeout_vote(&prepared, &domain, &validators, r0, None, &graph)
+            .unwrap();
+    assert_eq!(timed_out.highest_timeout_round, Some(r0));
+    assert!(timed_out.locked_qc.is_none());
+
+    // Delayed prepare_qc for r0 arrives after timeout(r0, None): MUST be blocked.
+    let err = authorize_consensus_v2_precommit_vote(&timed_out, &domain, &validators, &prepare_qc_a)
+        .expect_err("timeout(r, None) -> precommit(r, prepare_qc) must be blocked");
+    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+
+    // Because atomic view abort prevented a post-timeout lock at r0, the validator
+    // remains unlocked and can immediately prepare and precommit a fresh block B at r1.
+    let tc0 = certify_consensus_v2_timeouts(
+        &domain,
+        &validators,
+        r0,
+        ConsensusV2Phase::Precommit,
+        signed_timeout_votes(&domain, &validators, &keys, r0, &[None, None, None]),
+        &graph,
+        None,
+    )
+    .unwrap();
+    let proposal_b = signed_proposal(
+        &domain,
+        &validators,
+        &keys,
+        r1,
+        block_b.clone(),
+        None,
+        Some(tc0.certificate_id.clone()),
+    );
+    let prepared_r1 = authorize_consensus_v2_prepare_vote(
+        &timed_out,
+        &domain,
+        &validators,
+        &proposal_b,
+        Some(&tc0),
+        &graph,
+        None,
+    )
+    .expect("unlocked validator advances to r1 cleanly");
+    let (_, prepare_qc_b) = proposal_and_qc(&validators, &keys, &domain, r1, &block_b);
+    let precommitted_r1 =
+        authorize_consensus_v2_precommit_vote(&prepared_r1, &domain, &validators, &prepare_qc_b)
+            .expect("validator precommits at r1");
+    assert_eq!(precommitted_r1.highest_precommit_round, Some(r1));
 }
 
 #[test]
