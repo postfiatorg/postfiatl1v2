@@ -74,11 +74,13 @@ fn replay_and_restart_recovery() {
     fs::write(dir.join("restart-verified"), b"ok").unwrap();
 }
 
-/// One transparent block anchors one direct FastPay unwrap with fee 1 on a
-/// root-key chain whose commits run through the keyed ledger engine.
+/// One transparent block anchors one direct FastPay unwrap with fee 0, then
+/// with fee 1, on a root-key chain whose commits run through the keyed ledger engine.
 #[test]
 fn keyed_commit_burns_a_direct_fastpay_fee_once() {
-    on_large_stack(|| exercise_epoch_mode(true, false, true));
+    for fee in [0, 1] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee)));
+    }
 }
 
 /// Runs `body` on a thread with a 1 GiB stack: the keyed commit nests deeper
@@ -91,12 +93,12 @@ fn on_large_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
-    exercise_epoch_mode(transactional, deposit_only, false);
+    exercise_epoch_mode(transactional, deposit_only, None);
 }
 
 /// `keyed_fee` runs the keyed ledger engine from height 1 and stops after one
-/// block anchoring a direct FastPay unwrap with fee 1.
-fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool) {
+/// block anchoring a direct FastPay unwrap with that fee.
+fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Option<u64>) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
     let first = root_dir.join("validator-0");
@@ -104,7 +106,7 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool)
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
     genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
-    if keyed_fee {
+    if keyed_fee.is_some() {
         genesis.ledger_engine_activation_height = Some(1);
         genesis.ledger_engine_row_version = Some(1);
         genesis.replicated_state_v2_activation_height = Some(0);
@@ -257,7 +259,7 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool)
     }
     let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx.clone());
     assert!(receipt.accepted, "{receipt:?}");
-    if !keyed_fee {
+    if keyed_fee.is_none() {
         let mut second_deposit = deposit_tx;
         let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
         extra.deposit.sequence += 1;
@@ -289,7 +291,7 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool)
         to_address: recipient.clone(),
         asset: "PFT".into(),
         amount: 98,
-        fee: 1,
+        fee: keyed_fee.unwrap_or(1),
         nonce: 1,
         memos: vec![],
     };
@@ -350,7 +352,7 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool)
         votes,
     };
     let cert_json = serde_json::to_string(&cert).unwrap();
-    if keyed_fee {
+    if let Some(fee) = keyed_fee {
         let fresh = root_dir.join("keyed-fresh");
         copy_fastpay_node_dir(&first, &fresh);
         let parent = NodeStore::new(&fresh);
@@ -371,17 +373,17 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: bool)
                 batch_file: batch_file.clone(),
                 certificate_file: Some(block_cert.clone()),
             })
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             assert_eq!(receipts.len(), 1, "{receipts:?}");
             assert!(receipts[0].accepted, "{receipts:?}");
             assert_eq!(receipts[0].tx_id, postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
-            assert_eq!(receipts[0].fee_burned, 1);
+            assert_eq!(receipts[0].fee_burned, fee);
             let store = NodeStore::new(dir);
             let ledger = store.read_ledger().unwrap();
-            assert_eq!(native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap(), before - 1);
+            assert_eq!(native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap(), before - u128::from(fee));
             assert_eq!(verify_blocks(NodeOptions { data_dir: dir.clone() }).unwrap().block_count, (tip + 1) as usize);
             verify_state(NodeOptions { data_dir: dir.clone() }).unwrap();
-            results.push((ledger.clone(), crate::keyed_ledger::full_root(&ledger).unwrap()));
+            results.push((receipts, ledger.clone(), crate::keyed_ledger::full_root(&ledger).unwrap()));
             crate::keyed_ledger::forget_test_parent(dir).unwrap();
         }
         assert_eq!(results[0], results[1]);
