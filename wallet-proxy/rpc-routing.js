@@ -1446,6 +1446,9 @@ wss } = runtime;
     const PROPOSER_TIP_TTL_MS = Number.isFinite(runtime.PROPOSER_TIP_TTL_MS) && runtime.PROPOSER_TIP_TTL_MS > 0
         ? runtime.PROPOSER_TIP_TTL_MS
         : 15_000;
+    const tipClockMs = typeof runtime.upstreamClockMs === 'function'
+        ? runtime.upstreamClockMs
+        : () => Number(process.hrtime.bigint() / 1_000_000n);
     const unhealthyEndpoints = new Map();
     let forwardRoundRobinIndex = 0;
     let latestObservedTip = null;
@@ -1542,24 +1545,33 @@ wss } = runtime;
         return null;
     }
 
-    function isObservedTipFresh(now = upstreamClockMs()) {
-        if (!latestObservedTip) return false;
+    function isObservedTipFresh(now = tipClockMs()) {
+        if (!latestObservedTip || latestObservedTip.expired) return false;
         const ageMs = now - latestObservedTip.observedAtMs;
-        return ageMs >= 0 && ageMs <= PROPOSER_TIP_TTL_MS;
+        if (ageMs < 0 || ageMs > PROPOSER_TIP_TTL_MS) {
+            latestObservedTip.expired = true;
+            return false;
+        }
+        return true;
     }
 
-    function recordObservedTipHeight(height, now = upstreamClockMs(), fromReplica = false) {
+    function recordObservedTipHeight(height, now = tipClockMs(), fromReplica = false) {
         if (typeof height !== 'bigint' || height < 0n) return;
+        if (fromReplica) {
+            // Preserve the high-water mark across TTL expiry: a lagging or
+            // repeating replica must strictly advance the known tip height
+            // before restoring proposer preference.
+            if (!latestObservedTip || height > latestObservedTip.height) {
+                latestObservedTip = { height, observedAtMs: now, expired: false };
+            }
+            return;
+        }
         if (!isObservedTipFresh(now)) {
-            latestObservedTip = { height, observedAtMs: now };
+            latestObservedTip = { height, observedAtMs: now, expired: false };
             return;
         }
-        if (height > latestObservedTip.height) {
-            latestObservedTip = { height, observedAtMs: now };
-            return;
-        }
-        if (height === latestObservedTip.height && !fromReplica) {
-            latestObservedTip = { height, observedAtMs: now };
+        if (height >= latestObservedTip.height) {
+            latestObservedTip = { height, observedAtMs: now, expired: false };
         }
     }
 
@@ -1571,15 +1583,15 @@ wss } = runtime;
             const height = extractTipHeightFromResponse(request, parsed);
             if (height === null) return;
             const fromReplica = isReadReplicaEndpoint({ host, port });
-            recordObservedTipHeight(height, upstreamClockMs(), fromReplica);
+            recordObservedTipHeight(height, tipClockMs(), fromReplica);
         } catch (_) {
             // Opportunistic height observation must never interfere with RPC forwarding.
         }
     }
 
-    function preferredNextProposerEndpoint(fleet = RPC_FLEET, now = upstreamClockMs()) {
+    function preferredNextProposerEndpoint(fleet = RPC_FLEET, now = upstreamClockMs(), tipNow = tipClockMs()) {
         if (!RPC_FLEET_CONFIGURED || !Array.isArray(fleet) || fleet.length === 0) return null;
-        if (!isObservedTipFresh(now)) return null;
+        if (!isObservedTipFresh(tipNow)) return null;
         const seen = new Set();
         for (const entry of fleet) {
             if (!entry || typeof entry.validatorId !== 'string' || entry.validatorId.length === 0) {
@@ -1588,9 +1600,10 @@ wss } = runtime;
             if (seen.has(entry.validatorId)) return null;
             seen.add(entry.validatorId);
         }
-        // Sort validator IDs lexicographically to match Rust leader_for_view (BTreeSet<String>).
-        const sorted = [...fleet].sort((a, b) => (
-            a.validatorId < b.validatorId ? -1 : (a.validatorId > b.validatorId ? 1 : 0)
+        // Sort validator IDs by UTF-8 bytes to match Rust leader_for_view (BTreeSet<String>).
+        const sorted = [...fleet].sort((a, b) => Buffer.compare(
+            Buffer.from(a.validatorId, 'utf8'),
+            Buffer.from(b.validatorId, 'utf8'),
         ));
         const nextHeight = latestObservedTip.height + 1n;
         const candidate = sorted[Number(nextHeight % BigInt(sorted.length))];
@@ -1740,7 +1753,7 @@ wss } = runtime;
         const rest = rotated.slice(1);
         const restHealthy = rest.filter((entry) => isEndpointHealthy(entry, now));
         if (!isEndpointHealthy(rotated[0], now)) {
-            return restHealthy.length > 0 ? restHealthy : rotated;
+            return restHealthy.length > 0 ? restHealthy : orderedForwardCandidates(fleet, now);
         }
         return restHealthy.length > 0
             ? [rotated[0], ...restHealthy]

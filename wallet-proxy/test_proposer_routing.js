@@ -1306,7 +1306,36 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     }
     assert.strictEqual(new Set(staleTargets).size, 4, 'stale tip height must fall back to round-robin');
 
-    // 12. Observe tip via account (when block_height present) -> height 103 -> next proposer (104 % 4) = validator-0.
+    // 11b. Backward clock rollback after expiry must NOT revive the expired tip.
+    now -= 10_000;
+    const rollbackTargets = [];
+    for (let i = 0; i < 4; i += 1) {
+      rollbackTargets.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(rollbackTargets).size, 4, 'backward clock jump must not revive an expired tip');
+    now += 10_000;
+
+    // 11c. After expiry, a lagging replica (101) or repeating replica (102) must NOT re-arm proposer preference.
+    for (const [id, ledgerIndex] of [['post-exp-lag', 101], ['post-exp-repeat', 102]]) {
+      nextResponseById.set(id, {
+        version: 'postfiat-local-rpc-v1',
+        id,
+        ok: true,
+        result: { ledger_index: ledgerIndex },
+        error: null,
+        events: [],
+      });
+      const t = await routing.resolveRpcTarget('ledger');
+      assert.strictEqual(t.endpoint.validatorId, 'replica-0');
+      await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id, method: 'ledger', params: {} }, 1000, 'default', t.endpoint);
+      const targetsAfterReplica = [];
+      for (let i = 0; i < 4; i += 1) {
+        targetsAfterReplica.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+      }
+      assert.strictEqual(new Set(targetsAfterReplica).size, 4, `replica ${id} must not re-arm expired proposer preference`);
+    }
+
+    // 12. Observe tip strictly advancing via account (height 103 > 102) -> next proposer (104 % 4) = validator-0.
     nextResponseById.set('acc-103', {
       version: 'postfiat-local-rpc-v1',
       id: 'acc-103',
@@ -1321,8 +1350,69 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
       (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
       'validator-0',
     );
+
+    // 13. When every validator is cooling down, stale preferredEndpoint must drop preference and rotate.
+    for (const entry of fleet) {
+      routing.markEndpointUnhealthy(entry, now);
+    }
+    const allCoolingAttempts = [];
+    for (let i = 0; i < 4; i += 1) {
+      const res = await routing.rpcForwardLine(
+        { version: 'postfiat-local-rpc-v1', id: `all-cool-${i}`, method: 'mempool_submit_signed_transfer_finality', params: {} },
+        1000,
+        routing.FINALITY_UPSTREAM_CHANNEL,
+        fleet[1], // validator-0 (marked unhealthy)
+      );
+      allCoolingAttempts.push(res.endpoint.validatorId);
+      // Mark all unhealthy again so each iteration hits the all-cooling-down path.
+      for (const entry of fleet) routing.markEndpointUnhealthy(entry, now);
+    }
+    assert.strictEqual(
+      new Set(allCoolingAttempts).size,
+      4,
+      'all-unhealthy fallback must rotate instead of hammering the stale preferred endpoint',
+    );
   } finally {
     routing.closeUpstreamRpcConnections();
+  }
+
+  // 14. UTF-8 byte-order leader selection matches Rust BTreeSet<String> (U+E000 before U+10000).
+  const unicodeFleet = [
+    { validatorId: '\u{10000}', host: '127.0.0.1', port: 28801 }, // UTF-8: F0 90 80 80 (UTF-16: D800 DC00)
+    { validatorId: '\uE000', host: '127.0.0.1', port: 28802 },    // UTF-8: EE 80 80    (UTF-16: E000)
+  ];
+  const unicodeRouting = createRpcRouting({
+    ENABLE_UPSTREAM_KEEPALIVE: false,
+    PROPOSER_TIP_TTL_MS: 15_000,
+    RPC_FLEET: unicodeFleet,
+    RPC_FLEET_CONFIGURED: true,
+    RPC_HOST: '127.0.0.1',
+    RPC_PORT: 28801,
+    TCP_TIMEOUT_MS: 1_000,
+    net: fakeNet,
+    upstreamClockMs: () => now,
+  });
+  try {
+    nextResponseById.set('unicode-st', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'unicode-st',
+      ok: true,
+      result: { block_height: 1 },
+      error: null,
+      events: [],
+    });
+    const st = await unicodeRouting.resolveRpcTarget('status');
+    await unicodeRouting.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'unicode-st', method: 'status', params: {} },
+      1000,
+      'default',
+      st.endpoint,
+    );
+    // nextHeight = 2 -> 2 % 2 = 0 -> UTF-8 smallest is U+E000 (0xEE < 0xF0), whereas UTF-16 would pick U+10000.
+    const nextProposer = await unicodeRouting.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+    assert.strictEqual(nextProposer.endpoint.validatorId, '\uE000', 'leader ordering must use UTF-8 byte order');
+  } finally {
+    unicodeRouting.closeUpstreamRpcConnections();
   }
 }
 
