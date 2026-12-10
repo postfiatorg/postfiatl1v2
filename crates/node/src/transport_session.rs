@@ -377,6 +377,7 @@ pub(super) fn initiate(
     exchange: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<Session, String> {
     let version = mode.sends();
+    // A non-member peer is refused at reply verification, after the hello is sent.
     let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(|e| e.to_string())?;
     let public = private
         .encapsulation_key()

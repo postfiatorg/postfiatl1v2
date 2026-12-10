@@ -133,6 +133,12 @@ fn rpc_serve_drain(
         }
         None => None,
     };
+    // File mode: sessions opened for finality rounds sign with the configured
+    // finality key, for the server's lifetime.
+    let _session_key = signer_registration
+        .is_none()
+        .then(|| register_session_vote_key(&options.data_dir, &options.finality_key_file))
+        .flatten();
     let finality_signer_available =
         signer_registration.is_some() || options.finality_key_file.is_file();
     let finality_topology_available =

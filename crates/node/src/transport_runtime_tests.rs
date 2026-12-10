@@ -3578,7 +3578,8 @@ mod validator_session_mldsa_tests {
     }
 
     /// File mode: both validators keep their vote key only in a `--key-file`
-    /// outside the data directory, registered as the validator entry points do.
+    /// outside the data directory, registered with the helper the validator
+    /// entry points and commands call.
     #[test]
     fn a_v2_session_signs_with_the_configured_key_file() {
         let fleet = fleet_with("mldsa-key-file", 10_000, false, HelloMode::V2Only);
@@ -3586,12 +3587,129 @@ mod validator_session_mldsa_tests {
         for dir in [&fleet.dialer, &fleet.listener] {
             let outside = dir.with_extension("vote-keys.json");
             fs::rename(dir.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
-            guards.push(prepare_transport_validator_serve_process(dir, None, &outside).unwrap());
+            guards.push(register_session_vote_key(dir, &outside).unwrap());
         }
         dial_as(HelloMode::V2);
         assert_eq!(send(&fleet, "keyed").unwrap(), "echo keyed");
         assert!(fleet.refusals.lock().unwrap().is_empty());
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    /// `transport-block-vote-listen`: its connection handler answers the hello
+    /// with the `--key-file` it is given, kept outside the data directory.
+    #[test]
+    fn the_block_vote_listener_answers_with_its_key_file() {
+        let fleet = fleet_with("mldsa-vote-listen", 10_000, false, HelloMode::V2);
+        let outside = fleet.listener.with_extension("vote-keys.json");
+        fs::rename(fleet.listener.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let status: StatusReport = serde_json::from_value(serde_json::json!({
+            "chain_id": fleet.topology.chain_id,
+            "genesis_hash": fleet.topology.genesis_hash,
+            "protocol_version": fleet.topology.protocol_version,
+            "build_git_revision": "test",
+            "build_profile": "test",
+            "validator_count": 2,
+            "node_id": "validator-1",
+            "status": "ready",
+            "last_run_unix": 0,
+            "state_root": "",
+            "block_height": 0,
+            "block_tip_hash": "",
+            "mempool_pending": 0,
+        }))
+        .unwrap();
+        let (dir, topology, key) = (fleet.listener.clone(), fleet.topology.clone(), outside);
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = handle_transport_block_vote_connection(
+                &mut stream,
+                &dir,
+                &key,
+                &dir.join("votes"),
+                &topology,
+                &status,
+                true,
+            );
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let session = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V2,
+            |hello| {
+                writeln!(&stream, "{hello}").map_err(|e| e.to_string())?;
+                let mut reply = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut reply).map_err(|e| e.to_string())?;
+                Ok(reply.trim_end().to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(session.pinned(), pinned_key(&fleet.keys[1].0));
+        drop((session, stream, reader));
+        served.join().unwrap();
+    }
+
+    /// Overlapping registrations for one data directory: dropping one guard
+    /// leaves the other live; the latest live one is used.
+    #[test]
+    fn a_key_file_guard_removes_only_its_own_registration() {
+        let fleet = fleet_with("mldsa-overlap", 10_000, false, HelloMode::V2);
+        let (first, second) = (
+            fleet.dialer.with_extension("first.json"),
+            fleet.dialer.with_extension("second.json"),
+        );
+        let registered =
+            || postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer);
+        let outer = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &first);
+        let inner = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &second);
+        assert_eq!(registered(), Some(second.clone()));
+        drop(inner);
+        assert_eq!(registered(), Some(first.clone()));
+        let again = postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, &second);
+        drop(outer);
+        assert_eq!(registered(), Some(second));
+        drop(again);
+        assert_eq!(registered(), None);
+    }
+
+    /// A symlinked `--key-file` is kept as configured: after the link is
+    /// pointed at a new key the hello signs with the new key, as votes do.
+    #[test]
+    fn a_symlinked_key_file_follows_its_new_target() {
+        let fleet = fleet_with("mldsa-symlink", 10_000, false, HelloMode::V2);
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        let old = fleet.dialer.with_extension("old.json");
+        let new = fleet.dialer.with_extension("new.json");
+        let link = fleet.dialer.with_extension("link.json");
+        fs::rename(fleet.dialer.join(VALIDATOR_KEYS_FILE), &old).unwrap();
+        write_key(&new, 0, &next);
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let _guard = register_session_vote_key(&fleet.dialer, &link).unwrap();
+        assert_eq!(
+            postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer),
+            Some(link.clone())
+        );
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2).unwrap();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            commit_change(
+                dir,
+                Change::Rotate {
+                    validator_id: "validator-0".into(),
+                    new_vote_key: bytes_to_hex(&next.public_key),
+                },
+            );
+        }
+        let swap = fleet.dialer.with_extension("swap.json");
+        std::os::unix::fs::symlink(&new, &swap).unwrap();
+        fs::rename(&swap, &link).unwrap();
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2).unwrap();
     }
 
     /// The dialer's governance rotates the listener's vote key while the hello

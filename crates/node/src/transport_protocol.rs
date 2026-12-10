@@ -183,7 +183,8 @@ pub(super) fn profile_session_key(
 }
 
 /// Signs a session hello or reply with the validator's vote key (`profile_session_key`)
-/// under `TRANSPORT_AUTH_CONTEXT`: through the signer socket, or `validator_keys.json`.
+/// under `TRANSPORT_AUTH_CONTEXT`: through the signer socket, else the configured
+/// vote-key file, otherwise data_dir/validator_keys.json.
 #[cfg(feature = "new-devnet-accounts")]
 pub(super) fn sign_session_auth(
     data_dir: &Path,

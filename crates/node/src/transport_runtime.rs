@@ -1138,6 +1138,24 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
     }
 }
 
+/// File mode: the session hello is given only the data directory; while the
+/// guard lives it signs with `key_file`, the vote key the command was given.
+/// With a socket signer for the data directory or at `key_file` nothing is
+/// registered: the socket signs.
+pub(super) fn register_session_vote_key(
+    data_dir: &Path,
+    key_file: &Path,
+) -> Option<postfiat_node::ValidatorKeyFileRegistration> {
+    if postfiat_node::registered_validator_signer_for_data_dir(data_dir).is_some()
+        || postfiat_node::registered_socket_signer(key_file).is_some()
+    {
+        return None;
+    }
+    Some(postfiat_node::register_validator_key_file_for_data_dir(
+        data_dir, key_file,
+    ))
+}
+
 pub(super) struct TransportValidatorServeProcessGuards {
     _signer_registration: Option<postfiat_node::SocketSignerRegistration>,
     _key_file_registration: Option<postfiat_node::ValidatorKeyFileRegistration>,
@@ -1182,11 +1200,7 @@ pub(super) fn prepare_transport_validator_serve_process(
         }
         None => None,
     };
-    // File mode: the session hello is given only the data directory; it signs
-    // with the same `--key-file` as the votes.
-    let key_file_registration = signer_socket
-        .is_none()
-        .then(|| postfiat_node::register_validator_key_file_for_data_dir(data_dir, key_file));
+    let key_file_registration = register_session_vote_key(data_dir, key_file);
     #[cfg(target_os = "linux")]
     let receipt_reader = match postfiat_node::validator_receipt_reader::Service::start(data_dir) {
         Ok(service) => Some(service),
@@ -3388,6 +3402,9 @@ fn handle_transport_block_vote_connection(
     require_signed_proposal: bool,
 ) -> Result<TransportBlockVoteResponse, String> {
     let read_start = Instant::now();
+    // `transport-block-vote-listen` answers each session hello here, with the
+    // `--key-file` its votes sign with.
+    let _session_key = register_session_vote_key(data_dir, key_file);
     with_standalone_transport_request(
         stream,
         data_dir,
@@ -6652,6 +6669,7 @@ pub(super) fn transport_peer_certified_batch_round(
     options: TransportPeerCertifiedBatchRoundOptions,
 ) -> Result<TransportPeerCertifiedBatchRoundReport, String> {
     let round_start = Instant::now();
+    let _session_key = register_session_vote_key(&options.data_dir, &options.key_file);
     if options.defer_certified_sends && !options.local_apply_before_certified_send {
         return Err(
             "--defer-certified-sends requires --local-apply-before-certified-send".to_string(),
