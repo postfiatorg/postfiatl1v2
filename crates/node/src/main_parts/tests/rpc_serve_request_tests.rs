@@ -2702,6 +2702,7 @@ mod rpc_serve_request_tests {
             amount: 25,
             fee: 64,
             sequence: 1,
+            orchard_deposit_binding: None,
         };
         serde_json::to_string(&postfiat_types::SignedTransfer {
             unsigned,

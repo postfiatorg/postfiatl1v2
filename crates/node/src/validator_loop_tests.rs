@@ -480,6 +480,7 @@ fn sign_first_transfer(
         amount,
         fee: 100,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =
@@ -2904,6 +2905,7 @@ fn sign_transfer_from_data_dir(
         amount,
         fee: 100,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
     let signature =

@@ -14,10 +14,30 @@ pub struct UnsignedTransfer {
     pub amount: u64,
     pub fee: u64,
     pub sequence: u64,
+    /// `orchard_deposit_binding_v1`: digest of the one Orchard deposit action this
+    /// burn-sink funding transfer pays for (see
+    /// `postfiat_privacy_orchard::orchard_deposit_funding_binding`). Signed when
+    /// present; absent on every ordinary transfer, so legacy signing bytes,
+    /// transaction ids and serialized forms are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_deposit_binding: Option<String>,
 }
+
+/// Domain tag that prefixes a signed `UnsignedTransfer::orchard_deposit_binding`.
+pub const ORCHARD_DEPOSIT_BINDING_SIGNING_DOMAIN: &[u8] =
+    b"postfiat.transfer.orchard-deposit-binding.v1\0";
+/// Lower-hex length of `UnsignedTransfer::orchard_deposit_binding` (48-byte digest).
+pub const ORCHARD_DEPOSIT_BINDING_HEX_LEN: usize = 96;
 
 impl UnsignedTransfer {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(binding) = &self.orchard_deposit_binding {
+            validate_lower_hex_len(
+                "transfer.orchard_deposit_binding",
+                binding,
+                ORCHARD_DEPOSIT_BINDING_HEX_LEN,
+            )?;
+        }
         validate_text_field("transfer.chain_id", &self.chain_id)?;
         validate_lower_hex_len("transfer.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -50,6 +70,11 @@ impl UnsignedTransfer {
             self.sequence
         )
         .into_bytes();
+        if let Some(binding) = &self.orchard_deposit_binding {
+            out.extend_from_slice(ORCHARD_DEPOSIT_BINDING_SIGNING_DOMAIN);
+            out.extend_from_slice(binding.as_bytes());
+            out.push(b'\n');
+        }
         if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
@@ -548,7 +573,10 @@ impl AccountSetOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetBurnOperation {
-    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    /// Signed commitment to the AssetOrchard note this burn funds. Root-account
+    /// chains always require it on an ingress burn; every other chain requires it
+    /// from `orchard_deposit_binding_v1`. Absent on ordinary burns, so their
+    /// serialized form and signing bytes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_delivery: Option<String>,
     pub owner: String,

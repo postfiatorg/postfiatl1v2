@@ -369,7 +369,22 @@ pub fn execute_transfer(
     ledger: &mut LedgerState,
     transfer: &SignedTransfer,
 ) -> Receipt {
-    execute_transfer_checked(genesis, ledger, transfer, None, &account_schemes(genesis, false))
+    execute_transfer_checked(genesis, ledger, transfer, None, &account_schemes(genesis, false), false)
+}
+
+/// Executes the burn-sink funding transfer of a native Orchard deposit.
+///
+/// This is the only entry point that accepts a transfer carrying a signed
+/// `orchard_deposit_binding`. It must be called solely from atomic Orchard
+/// deposit application, which checks the binding against the Orchard action
+/// and commits the debit together with the shielded note. Every other transfer
+/// path refuses a bound transfer, so it can never be executed on its own.
+pub fn execute_orchard_deposit_funding_transfer(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transfer: &SignedTransfer,
+) -> Receipt {
+    execute_transfer_checked(genesis, ledger, transfer, None, &account_schemes(genesis, false), true)
 }
 
 /// Executes a `transparent_transfer` under an explicit [`AllowedSchemes`] set.
@@ -386,7 +401,7 @@ pub fn execute_transfer_with_allowed_schemes(
     if genesis.root_account_hash.is_some() {
         return execute_transfer(genesis, ledger, transfer);
     }
-    execute_transfer_checked(genesis, ledger, transfer, None, allowed_schemes)
+    execute_transfer_checked(genesis, ledger, transfer, None, allowed_schemes, false)
 }
 
 /// Executes a `transparent_transfer` with the governed destination-memo rule.
@@ -416,6 +431,7 @@ pub fn execute_transfer_with_compatibility(
         transfer,
         Some((block_height, compatibility)),
         &allowed_schemes,
+        false,
     )
 }
 
@@ -425,6 +441,7 @@ fn execute_transfer_checked(
     transfer: &SignedTransfer,
     destination_memo_rule: Option<(u64, AssetExecutionCompatibility)>,
     allowed_schemes: &AllowedSchemes,
+    orchard_deposit_funding: bool,
 ) -> Receipt {
     audit_ledger_fixture!(
         ledger,
@@ -434,7 +451,8 @@ fn execute_transfer_checked(
             ledger,
             transfer,
             destination_memo_rule,
-            allowed_schemes
+            allowed_schemes,
+            orchard_deposit_funding
         )
     );
     let tx_id = transfer_tx_id(transfer);
@@ -507,6 +525,19 @@ fn execute_transfer_checked(
                 "expected transaction kind `{TRANSFER_TRANSACTION_KIND}`, got `{}`",
                 transfer.unsigned.transaction_kind
             ),
+        );
+    }
+
+    // A bound transfer pays for one signed Orchard note. Executed on its own it
+    // would burn the sender's funds without creating that note, so it is only
+    // accepted as the burn-sink funding leg of atomic Orchard deposit application.
+    if transfer.unsigned.orchard_deposit_binding.is_some()
+        && !(orchard_deposit_funding && transfer.unsigned.to == FEE_COLLECTOR_ADDRESS)
+    {
+        return Receipt::rejected(
+            tx_id,
+            "orchard_deposit_binding_unexpected",
+            "orchard_deposit_binding is only valid inside an atomic Orchard deposit",
         );
     }
 
@@ -1249,8 +1280,13 @@ fn execute_asset_transaction_with_checked_preimage(
     }
 
     if let AssetTransactionOperation::AssetBurn(burn) = &transaction.unsigned.operation {
+        // Chains without root accounts carry no signed delivery below the
+        // `orchard_deposit_binding_v1` height; keep refusing one there.
         if burn.orchard_delivery.as_deref() != orchard_delivery
-            || (orchard_delivery.is_some() && genesis.root_account_hash.is_none()) {
+            || (orchard_delivery.is_some()
+                && genesis.root_account_hash.is_none()
+                && !compatibility.orchard_deposit_binding_v1_active(genesis, block_height))
+        {
             return Receipt::rejected(tx_id, "orchard_delivery_mismatch", "burn requires the signed Orchard delivery");
         }
     }

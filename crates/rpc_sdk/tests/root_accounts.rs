@@ -196,6 +196,7 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         amount: 10,
         fee: 100,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let sign = |backup: &postfiat_rpc_sdk::root_accounts::EverydayBackup, epoch| {
         postfiat_types::SignedTransfer {

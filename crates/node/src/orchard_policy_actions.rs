@@ -756,6 +756,13 @@ pub fn create_orchard_deposit_action(
     let memo = orchard_memo_bytes(options.memo_hex.as_deref())?;
     let (policy_id, disclosure_hash) =
         orchard_deposit_payload_values(options.policy_id.clone(), options.disclosure_hash.clone())?;
+    // Attach the signed funding binding only when the next block is at or past
+    // the `orchard_deposit_binding_v1` height; validators refuse it below that.
+    let bind_funding = asset_execution_compatibility_from_store(&store)?
+        .orchard_deposit_binding_v1_active(
+            &genesis,
+            next_block_height_from_chain_tip(&store, &genesis)?,
+        );
 
     let mut fee = options.fee;
     let mut last_minimum_fee = 0;
@@ -770,6 +777,7 @@ pub fn create_orchard_deposit_action(
             fee,
             &policy_id,
             &disclosure_hash,
+            bind_funding,
         )?;
         last_minimum_fee = built.report.minimum_fee;
         if fee < built.report.minimum_fee {
@@ -812,6 +820,7 @@ fn build_orchard_deposit_action_file(
     fee: u64,
     policy_id: &str,
     disclosure_hash: &str,
+    bind_funding: bool,
 ) -> io::Result<BuiltOrchardDepositAction> {
     let funding_amount = options.amount.checked_add(fee).ok_or_else(|| {
         io::Error::new(
@@ -819,39 +828,77 @@ fn build_orchard_deposit_action_file(
             "Orchard deposit amount plus fee overflowed",
         )
     })?;
-    let funding_transfer = build_signed_transfer(
-        genesis,
-        ledger,
-        &options.data_dir,
-        options.key_file.clone(),
-        FEE_COLLECTOR_ADDRESS.to_string(),
-        funding_amount,
-    )?;
-    let funding_transfer_id = transfer_tx_id(&funding_transfer);
-    let external_binding_hash = orchard_deposit_external_binding_hash(
-        OrchardDepositExternalBindingInput {
+    // Signs the burn-sink funding transfer, over `funding_binding` when the
+    // chain binds deposits, and derives the action's external binding from it.
+    let sign_funding = |funding_binding: Option<String>| -> io::Result<(SignedTransfer, String, String)> {
+        let funding_transfer = build_signed_transfer_with_orchard_deposit_binding(
             genesis,
-            pool_id: ORCHARD_DEFAULT_POOL_ID,
-            funding_transfer_id: &funding_transfer_id,
-            from_address: &funding_transfer.unsigned.from,
-            amount: options.amount,
-            fee,
-            policy_id,
-            disclosure_hash,
-        },
-    )?;
+            ledger,
+            &options.data_dir,
+            options.key_file.clone(),
+            FEE_COLLECTOR_ADDRESS.to_string(),
+            funding_amount,
+            funding_binding,
+        )?;
+        let funding_transfer_id = transfer_tx_id(&funding_transfer);
+        let external_binding_hash =
+            orchard_deposit_external_binding_hash(OrchardDepositExternalBindingInput {
+                genesis,
+                pool_id: ORCHARD_DEFAULT_POOL_ID,
+                funding_transfer_id: &funding_transfer_id,
+                from_address: &funding_transfer.unsigned.from,
+                amount: options.amount,
+                fee,
+                policy_id,
+                disclosure_hash,
+            })?;
+        Ok((funding_transfer, funding_transfer_id, external_binding_hash))
+    };
     let domain = orchard_authorizing_domain(genesis, ORCHARD_DEFAULT_POOL_ID)?;
-    let action = orchard_build_output_action_with_external_binding(
-        &domain,
-        ORCHARD_DEFAULT_POOL_ID,
-        0,
-        OrchardAnchor::parse_hex(anchor.clone()).map_err(invalid_data)?,
-        &recipient_address_raw_hex,
-        options.amount,
-        memo,
-        Some(&external_binding_hash),
-    )
-    .map_err(invalid_data)?;
+    let orchard_anchor = OrchardAnchor::parse_hex(anchor.clone()).map_err(invalid_data)?;
+    let (action, funding_transfer, funding_transfer_id, external_binding_hash) = if bind_funding {
+        // The transfer signs the unauthorized bundle and the bundle is then
+        // authorized against the transfer, so neither can be re-paired.
+        let mut signed = None;
+        let action = orchard_build_output_action_with_funding_binding(
+            &domain,
+            ORCHARD_DEFAULT_POOL_ID,
+            0,
+            orchard_anchor,
+            &recipient_address_raw_hex,
+            options.amount,
+            memo,
+            |funding_binding| {
+                let funding = sign_funding(Some(funding_binding.to_string())).map_err(|error| {
+                    postfiat_privacy_orchard::OrchardVerificationError::new(
+                        "funding_transfer_failed",
+                        error.to_string(),
+                    )
+                })?;
+                let external_binding_hash = funding.2.clone();
+                signed = Some(funding);
+                Ok(external_binding_hash)
+            },
+        )
+        .map_err(invalid_data)?;
+        let (funding_transfer, funding_transfer_id, external_binding_hash) = signed
+            .ok_or_else(|| io::Error::other("Orchard deposit funding transfer was not signed"))?;
+        (action, funding_transfer, funding_transfer_id, external_binding_hash)
+    } else {
+        let (funding_transfer, funding_transfer_id, external_binding_hash) = sign_funding(None)?;
+        let action = orchard_build_output_action_with_external_binding(
+            &domain,
+            ORCHARD_DEFAULT_POOL_ID,
+            0,
+            orchard_anchor,
+            &recipient_address_raw_hex,
+            options.amount,
+            memo,
+            Some(&external_binding_hash),
+        )
+        .map_err(invalid_data)?;
+        (action, funding_transfer, funding_transfer_id, external_binding_hash)
+    };
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let minimum_fee = orchard_minimum_resource_fee_for_action(&action);
@@ -1067,7 +1114,11 @@ pub fn create_asset_orchard_ingress(
         .is_some();
     let commitment_opening = attach_commitment_opening.then(|| asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note));
     let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
-        orchard_delivery: genesis.root_account_hash.map(|hash| postfiat_types::asset_orchard_account_delivery(
+        // Signed on every chain once the next block reaches the
+        // `orchard_deposit_binding_v1` height; refused below it.
+        orchard_delivery: asset_orchard_ingress_delivery_hash(
+            &genesis, asset_execution_compatibility, block_height,
+        ).map(|hash| postfiat_types::asset_orchard_account_delivery(
             hash, ASSET_ORCHARD_POOL_ID_V1, &options.asset_id, options.amount, wallet_note.output_commitment.as_hex(),
             &encrypted_output, commitment_opening.as_ref())),
         owner: source.clone(),

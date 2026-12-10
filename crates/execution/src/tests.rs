@@ -41,3 +41,4 @@ fn reserve_overlay_survives_engine_reload_with_shared_backing() {
     assert_eq!(overlay(&ledger).source_root, overlay(&restored).source_root);
     assert_eq!(overlay(&restored).value_nav_units, 10_000_000_000);
 }
+include!("orchard_deposit_binding_execution_tests.rs");

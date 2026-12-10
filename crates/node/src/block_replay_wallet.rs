@@ -4560,6 +4560,7 @@ pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<Si
         amount: options.amount,
         fee: options.fee,
         sequence: options.sequence,
+        orchard_deposit_binding: None,
     };
     unsigned
         .validate()
@@ -4848,6 +4849,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
             amount: options.amount,
             fee,
             sequence: options.sequence,
+            orchard_deposit_binding: None,
         };
         unsigned
             .validate()
