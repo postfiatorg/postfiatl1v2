@@ -959,17 +959,7 @@ fn execute_in_process_standard_read(
     }
 }
 
-/// Optional local-file fingerprint for height-pure methods that also inspect a
-/// file beside the database (`validator_registry.json` for legacy `validators`,
-/// `governance-genesis-bundle.json` for `manifests`). Returns `None` when the
-/// dependency cannot be reliably fingerprinted (e.g. non-Unix or transient stat
-/// error), which bypasses the read cache cleanly.
-fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<String> {
-    let dep_path = match method {
-        "validators" => data_dir.join(VALIDATOR_REGISTRY_FILE),
-        "manifests" => data_dir.join("governance-genesis-bundle.json"),
-        _ => return Some(String::new()),
-    };
+fn rpc_read_cache_single_file_fingerprint(dep_path: &Path) -> Option<String> {
     #[cfg(not(unix))]
     {
         let _ = dep_path;
@@ -978,25 +968,31 @@ fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<S
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        match fs::metadata(&dep_path) {
+        match fs::metadata(dep_path) {
             Ok(meta) => {
-                let canonical = fs::canonicalize(&dep_path).ok()?;
+                let canonical = fs::canonicalize(dep_path).ok()?;
                 let canon_meta = fs::metadata(&canonical).ok()?;
-                if (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
-                    != (
-                        canon_meta.dev(),
-                        canon_meta.ino(),
-                        canon_meta.len(),
-                        canon_meta.mtime(),
-                        canon_meta.mtime_nsec(),
-                        canon_meta.ctime(),
-                        canon_meta.ctime_nsec(),
-                    )
-                {
+                if (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ) != (
+                    canon_meta.dev(),
+                    canon_meta.ino(),
+                    canon_meta.len(),
+                    canon_meta.mtime(),
+                    canon_meta.mtime_nsec(),
+                    canon_meta.ctime(),
+                    canon_meta.ctime_nsec(),
+                ) {
                     return None;
                 }
                 Some(format!(
-                    "|file:{}:{}:{}:{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}:{}",
                     canonical.display(),
                     meta.dev(),
                     meta.ino(),
@@ -1007,11 +1003,32 @@ fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<S
                     meta.ctime_nsec(),
                 ))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Some("|file:missing".to_string())
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("missing".to_string()),
             Err(_) => None,
         }
+    }
+}
+
+/// Optional local-file fingerprint for height-pure methods that also inspect
+/// files beside the database (`genesis.json` + `validator_registry.json` for
+/// `validators`, `governance-genesis-bundle.json` for `manifests`). Returns
+/// `None` when a dependency cannot be reliably fingerprinted (e.g. non-Unix or
+/// transient stat error), which bypasses the read cache cleanly.
+fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<String> {
+    match method {
+        "validators" => {
+            let genesis_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join(postfiat_storage::GENESIS_FILE))?;
+            let registry_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+            Some(format!("|genesis:{genesis_fp}|registry:{registry_fp}"))
+        }
+        "manifests" => {
+            let bundle_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join("governance-genesis-bundle.json"))?;
+            Some(format!("|bundle:{bundle_fp}"))
+        }
+        _ => Some(String::new()),
     }
 }
 
@@ -1089,7 +1106,21 @@ fn run_rpc_serve_in_process_read(
 
     match outcome {
         Ok((response, height_after)) => {
+            let manifests_presence_consistent = request.method != "manifests"
+                || match (
+                    file_dep_before.as_deref(),
+                    response
+                        .result
+                        .as_ref()
+                        .and_then(|v| v.get("available"))
+                        .and_then(serde_json::Value::as_bool),
+                ) {
+                    (Some("|bundle:missing"), Some(false)) => true,
+                    (Some(tag), Some(true)) if tag != "|bundle:missing" => true,
+                    _ => false,
+                };
             let file_dep_stable = cacheable
+                && manifests_presence_consistent
                 && rpc_read_cache_file_dependency_tag(&context.data_dir, &request.method)
                     == file_dep_before;
             if file_dep_stable && response.ok && height_before.is_some() && height_before == height_after {
@@ -1400,7 +1431,11 @@ mod rpc_read_cache_tests {
         assert_eq!(first.result.as_ref().expect("result")["available"], false);
         let (second, hit2) = run_rpc_serve_in_process_read(&manifests_req, &context);
         assert!(second.ok);
-        assert!(hit2, "unchanged absent bundle should hit cache at same height");
+        if cfg!(unix) {
+            assert!(hit2, "unchanged absent bundle should hit cache at same height");
+        } else {
+            assert!(!hit2, "file-backed cache hits are disabled on non-Unix");
+        }
 
         // Installing a governance bundle at the SAME height must invalidate cache.
         let bundle_path = dir.join("governance-genesis-bundle.json");
@@ -1424,7 +1459,11 @@ mod rpc_read_cache_tests {
         assert!(!vhit1);
         let (v2, vhit2) = run_rpc_serve_in_process_read(&validators_req, &context);
         assert!(v2.ok);
-        assert!(vhit2, "unchanged validators should hit cache at same height");
+        if cfg!(unix) {
+            assert!(vhit2, "unchanged validators should hit cache at same height");
+        } else {
+            assert!(!vhit2, "file-backed cache hits are disabled on non-Unix");
+        }
         let registry_path = dir.join(VALIDATOR_REGISTRY_FILE);
         if registry_path.exists() {
             let orig = fs::read(&registry_path).expect("read registry");

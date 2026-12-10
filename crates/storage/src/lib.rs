@@ -4930,16 +4930,22 @@ mod tests {
 
         let hits_after_first = GENESIS_CACHE_HITS.load(Ordering::Relaxed);
         let second = store.read_genesis_arc().expect("second read");
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "warm read_genesis_arc must return the cached Arc"
-        );
-        assert!(
-            GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_after_first,
-            "second read must hit genesis cache"
-        );
-        assert_eq!(store.read_genesis().expect("third read"), genesis);
-        assert!(GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_before + 1);
+        assert_eq!(*second, genesis);
+        if cfg!(unix) {
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "warm read_genesis_arc must return the cached Arc on Unix"
+            );
+            assert!(
+                GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_after_first,
+                "second read must hit genesis cache on Unix"
+            );
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+            assert!(GENESIS_CACHE_HITS.load(Ordering::Relaxed) > hits_before + 1);
+        } else {
+            assert_eq!(GENESIS_CACHE_HITS.load(Ordering::Relaxed), hits_after_first);
+            assert_eq!(store.read_genesis().expect("third read"), genesis);
+        }
 
         // Tampering with the genesis file (and its MAC trailer) must invalidate
         // the cache immediately and must not cache the error.

@@ -275,10 +275,14 @@ fn deployment_runtime_identity_cache_hits_and_invalidates_on_tamper_and_expiry()
     let second = read_at(in_window_now).expect("second warm identity read");
     assert_eq!(first, second);
     let (hits_after_second, _) = deployment_runtime_identity_cache_stats();
-    assert!(
-        hits_after_second > hits_before,
-        "second identical call must hit cache"
-    );
+    if cfg!(unix) {
+        assert!(
+            hits_after_second > hits_before,
+            "second identical call must hit cache on Unix"
+        );
+    } else {
+        assert_eq!(hits_after_second, hits_before);
+    }
 
     // Manifest expiry must be detected even on a warm cache with untouched files.
     let expired = read_at(expired_now).expect("expired identity read");

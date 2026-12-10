@@ -2049,13 +2049,11 @@ fn read_tracked_deployment_stamp(path: &Path, allow_missing: bool) -> Option<Dep
 fn push_tracked_stamp(
     tracked_files: &mut Vec<DeploymentTrackedFile>,
     cacheable: &mut bool,
+    snapshot_conflict: &mut bool,
     path: PathBuf,
     allow_missing: bool,
     stamp: Option<DeploymentTrackedStamp>,
 ) {
-    if !*cacheable {
-        return;
-    }
     match stamp {
         Some(stamp) => {
             if let Some(existing) = tracked_files
@@ -2063,6 +2061,7 @@ fn push_tracked_stamp(
                 .find(|existing| existing.path == path && existing.allow_missing == allow_missing)
             {
                 if existing.stamp != stamp {
+                    *snapshot_conflict = true;
                     *cacheable = false;
                 }
                 return;
@@ -2225,12 +2224,13 @@ fn deployment_runtime_identity_from_config_with_clock(
         );
 
         let (
-            identity,
+            mut identity,
             valid_from_unix,
             valid_until_unix,
-            was_in_validity_window,
+            mut was_in_validity_window,
             tracked_files,
             cacheable,
+            snapshot_conflict,
         ) = match result {
             Ok(computed) => computed,
             Err(error) => {
@@ -2248,13 +2248,14 @@ fn deployment_runtime_identity_from_config_with_clock(
         // Verify that every handle-stamped file across the entire verification
         // set remained unchanged through the end of computation (so an earlier
         // file like the manifest was not swapped while a later artifact was
-        // being hashed). Retry once on concurrent mutation and fail closed if
-        // the deployment files are still mutating.
-        let snapshot_consistent = tracked_files.iter().all(|tracked| {
-            read_tracked_deployment_stamp(&tracked.path, tracked.allow_missing)
-                .as_ref()
-                .is_some_and(|current| current == &tracked.stamp)
-        });
+        // being hashed). Retry once on concurrent mutation or conflicting
+        // repeated-path observations, and fail closed if still mutating.
+        let snapshot_consistent = !snapshot_conflict
+            && tracked_files.iter().all(|tracked| {
+                read_tracked_deployment_stamp(&tracked.path, tracked.allow_missing)
+                    .as_ref()
+                    .is_some_and(|current| current == &tracked.stamp)
+            });
         if !snapshot_consistent {
             if attempt == 0 {
                 continue;
@@ -2266,6 +2267,24 @@ fn deployment_runtime_identity_from_config_with_clock(
                 io::ErrorKind::InvalidData,
                 "configured deployment identity files changed concurrently during verification",
             ));
+        }
+
+        // Re-sample the clock after the final snapshot check so a manifest
+        // that expired during the cross-file check is never published or
+        // returned as verified.
+        let final_in_window = (valid_from_unix..=valid_until_unix).contains(&now_clock());
+        if !final_in_window {
+            identity.manifest_verified = false;
+            was_in_validity_window = false;
+        } else if !was_in_validity_window && verified_record_file.as_ref().is_some_and(|p| !p.is_empty()) {
+            // Window opened between the verified-record check and final check;
+            // skip caching so the next call evaluates cleanly inside the window.
+            if let Ok(mut cache) = deployment_identity_cache().lock() {
+                cache.retain(|entry| entry.config != config_key);
+            }
+            return Ok(identity);
+        } else {
+            was_in_validity_window = final_in_window;
         }
 
         if cacheable {
@@ -2310,9 +2329,11 @@ fn compute_deployment_runtime_identity(
     bool,
     Vec<DeploymentTrackedFile>,
     bool,
+    bool,
 )> {
     let mut tracked_files = Vec::new();
     let mut cacheable = cfg!(unix);
+    let mut snapshot_conflict = false;
 
     let manifest_path = PathBuf::from(path);
     let (bytes, manifest_stamp) =
@@ -2326,6 +2347,7 @@ fn compute_deployment_runtime_identity(
     push_tracked_stamp(
         &mut tracked_files,
         &mut cacheable,
+        &mut snapshot_conflict,
         manifest_path,
         false,
         manifest_stamp.map(DeploymentTrackedStamp::Present),
@@ -2361,6 +2383,7 @@ fn compute_deployment_runtime_identity(
                 push_tracked_stamp(
                     &mut tracked_files,
                     &mut cacheable,
+                    &mut snapshot_conflict,
                     file_path,
                     false,
                     stamp.map(DeploymentTrackedStamp::Present),
@@ -2426,6 +2449,7 @@ fn compute_deployment_runtime_identity(
             push_tracked_stamp(
                 &mut tracked_files,
                 &mut cacheable,
+                &mut snapshot_conflict,
                 binary_path,
                 false,
                 binary_stamp.map(DeploymentTrackedStamp::Present),
@@ -2435,6 +2459,7 @@ fn compute_deployment_runtime_identity(
             push_tracked_stamp(
                 &mut tracked_files,
                 &mut cacheable,
+                &mut snapshot_conflict,
                 topology_path,
                 false,
                 topology_stamp.map(DeploymentTrackedStamp::Present),
@@ -2446,6 +2471,7 @@ fn compute_deployment_runtime_identity(
             push_tracked_stamp(
                 &mut tracked_files,
                 &mut cacheable,
+                &mut snapshot_conflict,
                 swap_path,
                 false,
                 swap_stamp.map(DeploymentTrackedStamp::Present),
@@ -2458,6 +2484,7 @@ fn compute_deployment_runtime_identity(
             push_tracked_stamp(
                 &mut tracked_files,
                 &mut cacheable,
+                &mut snapshot_conflict,
                 private_egress_path,
                 false,
                 egress_stamp.map(DeploymentTrackedStamp::Present),
@@ -2509,6 +2536,7 @@ fn compute_deployment_runtime_identity(
                     push_tracked_stamp(
                         &mut tracked_files,
                         &mut cacheable,
+                        &mut snapshot_conflict,
                         record_path,
                         true,
                         checked.stamp,
@@ -2519,6 +2547,7 @@ fn compute_deployment_runtime_identity(
                     push_tracked_stamp(
                         &mut tracked_files,
                         &mut cacheable,
+                        &mut snapshot_conflict,
                         record_path,
                         true,
                         checked.stamp,
@@ -2552,6 +2581,7 @@ fn compute_deployment_runtime_identity(
         was_in_validity_window,
         tracked_files,
         cacheable,
+        snapshot_conflict,
     ))
 }
 
