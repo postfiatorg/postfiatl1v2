@@ -53,7 +53,7 @@ note = "Core hash-based binary-field SNARK architecture underlying Post Fiat's P
 
 [[research]]
 title = "FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)"
-url = "https://csrc.nist.gov/pubs/fips/203/final"
+url = "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf"
 authors = "National Institute of Standards and Technology (NIST)"
 year = 2024
 kind = "standard"

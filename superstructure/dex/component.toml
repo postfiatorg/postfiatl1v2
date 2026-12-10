@@ -90,19 +90,19 @@ venue = "XRPL Docs"
 note = "Reference protocol-native CLOB order-book and pathfinding architecture that Post Fiat's DEX V1 adapts."
 
 [[research]]
-title = "Do Dark Pools Harm Price Discovery?"
-url = "https://mitsloan.mit.edu/shared/ods/documents?PublicationDocumentID=4149"
-authors = "Haoxiang Zhu"
-year = 2014
+title = "Limit Order Books"
+url = "https://arxiv.org/pdf/1012.0349"
+authors = "Martin D. Gould, Mason A. Porter, Stacy Williams, Mark McDonald, Daniel J. Fenn, Sam D. Howison"
+year = 2013
 kind = "paper"
-venue = "Review of Financial Studies (MIT Sloan)"
-note = "Equilibrium analysis of lit order books coexisting with confidential institutional crossing venues."
+venue = "Quantitative Finance (arXiv:1012.0349)"
+note = "Open-access survey of continuous limit-order book microstructure, matching priority, and liquidity dynamics."
 
 [[research]]
-title = "The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response"
-url = "https://academic.oup.com/qje/article/130/4/1547/2337651"
-authors = "Eric Budish, Peter Cramton, John Shim"
-year = 2015
+title = "FairTraDEX: A Decentralised Exchange Preventing Value Extraction"
+url = "https://arxiv.org/pdf/2202.06384"
+authors = "Conor McMenamin, Vanesa Daza, Matthias Fitzi, Padraic O'Donoghue"
+year = 2022
 kind = "paper"
-venue = "Quarterly Journal of Economics"
-note = "Theoretical comparison of discrete uniform-price batch auctions against continuous limit order books."
+venue = "arXiv:2202.06384"
+note = "Open-access frequent-batch-auction DEX protocol analysis contrasted with continuous on-chain limit-order books."

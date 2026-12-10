@@ -82,7 +82,7 @@ keywords = ["mldsa", "ml_dsa"]   # source files that name one of these belong to
 
 [[research]]
 title = "FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)"
-url = "https://csrc.nist.gov/pubs/fips/204/final"
+url = "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf"
 authors = "National Institute of Standards and Technology (NIST)"
 year = 2024
 kind = "standard"
@@ -91,7 +91,7 @@ note = "Normative specification for ML-DSA-87 (operational account, vote, and fa
 
 [[research]]
 title = "FIPS 205: Stateless Hash-Based Digital Signature Standard (SLH-DSA)"
-url = "https://csrc.nist.gov/pubs/fips/205/final"
+url = "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf"
 authors = "National Institute of Standards and Technology (NIST)"
 year = 2024
 kind = "standard"
@@ -108,12 +108,12 @@ venue = "Ethereum Research"
 note = "Ethereum's protocol-wide post-quantum transition roadmap (hash-based signatures, leanSig/XMSS aggregation, and account abstraction)."
 
 [[research]]
-title = "Post-Quantum Readiness in EdDSA Chains (Sui, Solana, Near)"
-url = "https://eprint.iacr.org/2025/115"
-authors = "Kostas Kryptos Chalkias, Foteini Baldimtsi et al."
+title = "Post-Quantum Readiness in EdDSA Chains"
+url = "https://eprint.iacr.org/2025/1368"
+authors = "Foteini Baldimtsi, Konstantinos Chalkias, Arnab Roy, Mahdi Sedaghat"
 year = 2025
 kind = "paper"
-venue = "IACR ePrint 2025/115"
+venue = "IACR ePrint 2025/1368"
 note = "Mysten Labs / Sui analysis of quantum migration paths for EdDSA-based L1s (Sui, Solana, Near) via ZK key-ownership proofs."
 
 [[research]]
