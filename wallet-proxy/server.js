@@ -117,11 +117,15 @@ function isTrustedProxyPeer(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
 function requestHostForOriginCheck(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
     if (isTrustedProxyPeer(req, trustedProxyIps)) {
         const rawForwardedHost = req?.headers?.['x-forwarded-host'];
-        const forwardedValue = Array.isArray(rawForwardedHost)
-            ? rawForwardedHost.join(',')
-            : String(rawForwardedHost || '');
-        const forwardedHost = forwardedValue.split(',')[0].trim();
-        if (forwardedHost) return forwardedHost;
+        if (rawForwardedHost !== undefined && rawForwardedHost !== null) {
+            // Require a single unambiguous forwarded authority; reject comma-
+            // separated lists or duplicate headers where a client-supplied hop
+            // could precede the proxy's value.
+            if (Array.isArray(rawForwardedHost)) return '';
+            const trimmed = String(rawForwardedHost).trim();
+            if (trimmed.includes(',')) return '';
+            if (trimmed) return trimmed;
+        }
     }
     return String(req?.headers?.host || '').trim();
 }
@@ -270,6 +274,8 @@ const LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS = new Set([
     'x-forwarded-host',
     'x-forwarded-proto',
     'forwarded',
+    'x-real-ip',
+    'via',
 ]);
 
 function requestHasProxyHeaders(req) {
@@ -290,9 +296,9 @@ function localSessionAuthorityAllowed(req) {
 function localSessionRequestAllowed(req) {
     if (!WALLET_PROXY_LOCAL_SESSION_PRINCIPAL || !isLoopbackHost(LISTEN_HOST)) return false;
     if (!isLoopbackRemoteAddress(req?.socket?.remoteAddress)) return false;
-    // Reject any proxied request even when the proxy connects over loopback, so
-    // a local reverse proxy (Caddy/nginx on 127.0.0.1) can never expose
-    // /api/bridge/local-session to public browsers.
+    // Reject requests carrying standard reverse-proxy forwarding headers even
+    // over loopback, complementing edge-level denies (e.g. Caddyfile.production)
+    // and operator deployment isolation.
     if (requestHasProxyHeaders(req)) return false;
     if (!localSessionAuthorityAllowed(req)) return false;
     // Fetch Metadata is supplied by browsers and complements the loopback-only
@@ -776,35 +782,18 @@ function boundedHttpBodyLimit(routeLimit) {
     return Math.min(requested, MAX_HTTP_BODY_BYTES);
 }
 
-function pruneMutationAdmissionByPrincipal(
-    nowMs = Date.now(),
-    maxEntries = MUTATION_RATE_MAX_PRINCIPALS,
-) {
+function pruneMutationAdmissionByPrincipal(nowMs = Date.now()) {
     lastMutationAdmissionPruneMs = nowMs;
+    // Only evict expired windows; never evict unexpired counters so live
+    // per-principal rate limits cannot be reset under capacity pressure.
+    // Because windows are deleted and reinserted on reset, Map iteration order
+    // is ascending by started_at_ms; stop as soon as we hit a live window.
     for (const [key, entry] of mutationAdmissionByPrincipal) {
         if (nowMs - entry.started_at_ms >= MUTATION_RATE_WINDOW_MS) {
             mutationAdmissionByPrincipal.delete(key);
+        } else {
+            break;
         }
-    }
-    if (mutationAdmissionByPrincipal.size <= maxEntries) return;
-    // Evict oldest idle non-throttled windows first, then oldest idle windows,
-    // and finally oldest remaining entries so memory stays strictly bounded.
-    for (const [key, entry] of mutationAdmissionByPrincipal) {
-        if (mutationAdmissionByPrincipal.size <= maxEntries) return;
-        const active = (activeMutationAdmissionsByPrincipal.get(key) || 0) > 0;
-        if (!active && entry.count < MUTATION_RATE_LIMIT) {
-            mutationAdmissionByPrincipal.delete(key);
-        }
-    }
-    for (const [key] of mutationAdmissionByPrincipal) {
-        if (mutationAdmissionByPrincipal.size <= maxEntries) return;
-        if ((activeMutationAdmissionsByPrincipal.get(key) || 0) === 0) {
-            mutationAdmissionByPrincipal.delete(key);
-        }
-    }
-    for (const [key] of mutationAdmissionByPrincipal) {
-        if (mutationAdmissionByPrincipal.size <= maxEntries) return;
-        mutationAdmissionByPrincipal.delete(key);
     }
 }
 
@@ -831,7 +820,20 @@ function mutationRateRefusal(principal, nowMs) {
             mutationAdmissionByPrincipal.size >= MUTATION_RATE_MAX_PRINCIPALS
             || nowMs - lastMutationAdmissionPruneMs >= MUTATION_RATE_WINDOW_MS
         ) {
-            pruneMutationAdmissionByPrincipal(nowMs, MUTATION_RATE_MAX_PRINCIPALS - 1);
+            pruneMutationAdmissionByPrincipal(nowMs);
+        }
+        // Fail closed when the table is full of live windows rather than
+        // evicting active/throttled principals and resetting their rate limits.
+        if (mutationAdmissionByPrincipal.size >= MUTATION_RATE_MAX_PRINCIPALS) {
+            const oldest = mutationAdmissionByPrincipal.values().next().value;
+            const retryAfterMs = oldest
+                ? Math.max(1, MUTATION_RATE_WINDOW_MS - (nowMs - oldest.started_at_ms))
+                : MUTATION_RATE_WINDOW_MS;
+            return {
+                ok: false,
+                code: 'proxy_mutation_rate_limited',
+                retry_after_ms: retryAfterMs,
+            };
         }
         window = { started_at_ms: nowMs, count: 0 };
         mutationAdmissionByPrincipal.set(principal, window);
@@ -857,9 +859,6 @@ function mutationConcurrencyRefusal() {
 function grantMutationAdmission(principal, nowMs = Date.now()) {
     let window = mutationAdmissionByPrincipal.get(principal);
     if (!window) {
-        if (mutationAdmissionByPrincipal.size >= MUTATION_RATE_MAX_PRINCIPALS) {
-            pruneMutationAdmissionByPrincipal(nowMs, MUTATION_RATE_MAX_PRINCIPALS - 1);
-        }
         window = { started_at_ms: nowMs, count: 0 };
         mutationAdmissionByPrincipal.set(principal, window);
     }

@@ -137,6 +137,24 @@ async function testTrustedProxyForwardedHostGate() {
         },
     }, trustedLoopback), false, 'trusted proxy X-Forwarded-Host mismatching Origin must be rejected');
 
+    // Ambiguous comma-separated or multi-valued X-Forwarded-Host must fail closed even from a trusted proxy.
+    assert.strictEqual(websocketOriginAllowed({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: {
+            origin: 'https://attacker.example',
+            host: 'wallet-proxy:8080',
+            'x-forwarded-host': 'attacker.example, wallet-edge.example',
+        },
+    }, trustedLoopback), false, 'comma-separated X-Forwarded-Host must fail closed');
+    assert.strictEqual(websocketOriginAllowed({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: {
+            origin: 'https://wallet-edge.example',
+            host: 'wallet-proxy:8080',
+            'x-forwarded-host': ['attacker.example', 'wallet-edge.example'],
+        },
+    }, trustedLoopback), false, 'multi-header X-Forwarded-Host must fail closed');
+
     // Live check with TRUST_PROXY=false: WS upgrade & HTTP mutation reject spoofed X-Forwarded-Host.
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
@@ -179,6 +197,8 @@ async function testLocalSessionProxyHeaderRejection() {
         ['x-forwarded-host', 'localhost:8080'],
         ['x-forwarded-proto', 'https'],
         ['forwarded', 'for=127.0.0.1;proto=https'],
+        ['x-real-ip', '203.0.113.5'],
+        ['via', '1.1 caddy'],
         ['X-Forwarded-For', ''],
     ]) {
         assert.strictEqual(localSessionRequestAllowed({
@@ -364,41 +384,52 @@ function testMutationAdmissionBoundedAndPruned() {
     assert.strictEqual(MUTATION_RATE_MAX_PRINCIPALS, 4);
     clearMutationAdmissionForTest();
 
-    // Fill to cap (4 principals), keeping p0 active while p1..p3 are idle.
-    const activeP0 = acquireMutationAdmission('native:p0', 1000);
-    assert.strictEqual(activeP0.ok, true);
+    // Fill to cap (4 principals): p0 hits its full rate limit (2/2) while p1..p3 hold live windows.
+    for (let i = 0; i < 2; i += 1) {
+        const adm = acquireMutationAdmission('native:p0', 1000);
+        assert.strictEqual(adm.ok, true);
+        adm.release();
+    }
+    const throttledBefore = acquireMutationAdmission('native:p0', 1050);
+    assert.strictEqual(throttledBefore.ok, false);
+    assert.strictEqual(throttledBefore.code, 'proxy_mutation_rate_limited');
+
     for (const id of ['native:p1', 'native:p2', 'native:p3']) {
-        const adm = acquireMutationAdmission(id, 1000);
+        const adm = acquireMutationAdmission(id, 1050);
         assert.strictEqual(adm.ok, true);
         adm.release();
     }
     assert.strictEqual(mutationAdmissionWindowCountForTest(), 4);
 
-    // Adding unique principals past the cap must evict oldest idle entries and stay <= cap.
+    // Capacity pressure from brand-new principals must FAIL CLOSED rather than
+    // evicting live windows and resetting rate limits.
     for (let i = 4; i < 20; i += 1) {
-        const adm = acquireMutationAdmission(`native:p${i}`, 1100);
-        assert.strictEqual(adm.ok, true);
-        adm.release();
-        assert(
-            mutationAdmissionWindowCountForTest() <= MUTATION_RATE_MAX_PRINCIPALS,
-            `expected <= ${MUTATION_RATE_MAX_PRINCIPALS} entries, got ${mutationAdmissionWindowCountForTest()}`,
+        const refused = acquireMutationAdmission(`native:p${i}`, 1100);
+        assert.strictEqual(refused.ok, false);
+        assert.strictEqual(refused.code, 'proxy_mutation_rate_limited');
+        assert(refused.retry_after_ms > 0);
+        assert.strictEqual(
+            mutationAdmissionWindowCountForTest(),
+            MUTATION_RATE_MAX_PRINCIPALS,
+            'table size must remain strictly bounded at MUTATION_RATE_MAX_PRINCIPALS',
         );
     }
 
-    // Active principal p0 must still be tracked and rate-limited on its 3rd call in the window.
-    const secondP0 = acquireMutationAdmission('native:p0', 1100);
-    assert.strictEqual(secondP0.ok, true);
-    const thirdP0 = acquireMutationAdmission('native:p0', 1100);
-    assert.strictEqual(thirdP0.ok, false);
-    assert.strictEqual(thirdP0.code, 'proxy_mutation_rate_limited');
-    activeP0.release();
-    secondP0.release();
+    // Previously throttled principal p0 must STILL be rate-limited (no reset under capacity pressure).
+    const throttledAfter = acquireMutationAdmission('native:p0', 1100);
+    assert.strictEqual(throttledAfter.ok, false);
+    assert.strictEqual(throttledAfter.code, 'proxy_mutation_rate_limited');
 
-    // Advancing past MUTATION_RATE_WINDOW_MS (1000ms) prunes all expired windows.
-    pruneMutationAdmissionByPrincipal(3000);
+    // Advancing past MUTATION_RATE_WINDOW_MS (1000ms) prunes expired windows and admits new principals.
+    const admittedAfterExpiry = acquireMutationAdmission('native:fresh', 2500);
+    assert.strictEqual(admittedAfterExpiry.ok, true);
+    admittedAfterExpiry.release();
+    assert.strictEqual(mutationAdmissionWindowCountForTest(), 1);
+
+    pruneMutationAdmissionByPrincipal(4000);
     assert.strictEqual(mutationAdmissionWindowCountForTest(), 0);
     clearMutationAdmissionForTest();
-    console.log('PASS 5: mutationAdmissionByPrincipal prunes expired entries and enforces max-principals cap');
+    console.log('PASS 5: mutationAdmissionByPrincipal prunes expired entries and fails closed without resetting live limits');
 }
 
 async function testGracefulWsShutdownAndZombieSweep() {

@@ -11,8 +11,11 @@ use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, OfferTransactionOperation,
     SignedAssetTransaction, SignedEscrowTransaction, SignedOfferTransaction,
 };
-use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
+use serde::{
+    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use serde_json::{json, Map, Number, Value};
 
 // Browser review compares JSON fields, while consensus signs typed fields. The
 // consensus serializer omits a zero expiration for historical compatibility.
@@ -100,6 +103,95 @@ const SIGNED_OPERATION_FIELDS_TOP_LEVEL_KEYS: &[&str] = &[
     "sequence",
     "operation",
 ];
+
+struct UniqueKeyJsonValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueKeyVisitor;
+
+        impl<'de> Visitor<'de> for UniqueKeyVisitor {
+            type Value = UniqueKeyJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::Number(Number::from(value))))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::Number(Number::from(value))))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Number::from_f64(value)
+                    .map(|num| UniqueKeyJsonValue(Value::Number(num)))
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueKeyJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueKeyJsonValue(Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Map::new();
+                while let Some((key, value)) = map.next_entry::<String, UniqueKeyJsonValue>()? {
+                    if entries.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate JSON key `{key}`")));
+                    }
+                    entries.insert(key, value.0);
+                }
+                Ok(UniqueKeyJsonValue(Value::Object(entries)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueKeyVisitor)
+    }
+}
+
+fn parse_json_value_no_duplicate_keys(raw: &str) -> Result<Value, String> {
+    serde_json::from_str::<UniqueKeyJsonValue>(raw)
+        .map(|parsed| parsed.0)
+        .map_err(|error| error.to_string())
+}
 
 #[derive(Clone, Copy)]
 enum JsonPathStep<'a> {
@@ -347,8 +439,9 @@ where
         .get("operation_json")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{label} quote request operation_json is missing"))?;
-    let requested_op_val: Value = serde_json::from_str(operation_json)
-        .map_err(|error| format!("{label} quote request operation_json is not JSON: {error}"))?;
+    let requested_op_val = parse_json_value_no_duplicate_keys(operation_json).map_err(|error| {
+        format!("{label} quote request operation_json is not valid JSON: {error}")
+    })?;
     if !requested_op_val.is_object() {
         return Err(format!(
             "{label} quote request operation_json must be a JSON object"
@@ -387,10 +480,14 @@ pub(crate) fn sign_asset_quote_for_browser(
 ) -> Result<SignedAssetTransaction, String> {
     let backup: WalletBackupFile =
         serde_json::from_str(backup_json).map_err(|error| format!("backup parse: {error}"))?;
+    let quote_value = parse_json_value_no_duplicate_keys(quote_json)
+        .map_err(|error| format!("quote parse: {error}"))?;
     let quote_response: RpcResponse =
-        serde_json::from_str(quote_json).map_err(|error| format!("quote parse: {error}"))?;
+        serde_json::from_value(quote_value).map_err(|error| format!("quote parse: {error}"))?;
+    let request_value = parse_json_value_no_duplicate_keys(request_json)
+        .map_err(|error| format!("request parse: {error}"))?;
     let request: RpcRequest =
-        serde_json::from_str(request_json).map_err(|error| format!("request parse: {error}"))?;
+        serde_json::from_value(request_value).map_err(|error| format!("request parse: {error}"))?;
     validate_quote_request_and_operation::<AssetTransactionOperation>(
         &backup,
         &request,
@@ -404,13 +501,13 @@ pub(crate) fn sign_asset_quote_for_browser(
 }
 
 /// Signs an asset transaction from explicit reviewed fields, refusing unknown
-/// fields that serde would otherwise silently drop before signing.
+/// or duplicate JSON fields before signing.
 pub(crate) fn sign_asset_fields_for_browser(
     backup: &WalletBackupFile,
     fields_json: &str,
 ) -> Result<SignedAssetTransaction, String> {
-    let reviewed: Value =
-        serde_json::from_str(fields_json).map_err(|error| format!("fields parse: {error}"))?;
+    let reviewed = parse_json_value_no_duplicate_keys(fields_json)
+        .map_err(|error| format!("fields parse: {error}"))?;
     let fields: WalletSignAssetTransactionFields = serde_json::from_value(reviewed.clone())
         .map_err(|error| format!("fields parse: {error}"))?;
     super::check_wallet_fee(fields.fee)?;
@@ -429,10 +526,14 @@ pub(crate) fn sign_escrow_quote_for_browser(
 ) -> Result<SignedEscrowTransaction, String> {
     let backup: WalletBackupFile =
         serde_json::from_str(backup_json).map_err(|error| format!("backup parse: {error}"))?;
+    let quote_value = parse_json_value_no_duplicate_keys(quote_json)
+        .map_err(|error| format!("quote parse: {error}"))?;
     let quote_response: RpcResponse =
-        serde_json::from_str(quote_json).map_err(|error| format!("quote parse: {error}"))?;
+        serde_json::from_value(quote_value).map_err(|error| format!("quote parse: {error}"))?;
+    let request_value = parse_json_value_no_duplicate_keys(request_json)
+        .map_err(|error| format!("request parse: {error}"))?;
     let request: RpcRequest =
-        serde_json::from_str(request_json).map_err(|error| format!("request parse: {error}"))?;
+        serde_json::from_value(request_value).map_err(|error| format!("request parse: {error}"))?;
     validate_quote_request_and_operation::<EscrowTransactionOperation>(
         &backup,
         &request,
@@ -446,13 +547,13 @@ pub(crate) fn sign_escrow_quote_for_browser(
 }
 
 /// Signs an escrow transaction from explicit reviewed fields, refusing unknown
-/// fields that serde would otherwise silently drop before signing.
+/// or duplicate JSON fields before signing.
 pub(crate) fn sign_escrow_fields_for_browser(
     backup: &WalletBackupFile,
     fields_json: &str,
 ) -> Result<SignedEscrowTransaction, String> {
-    let reviewed: Value =
-        serde_json::from_str(fields_json).map_err(|error| format!("fields parse: {error}"))?;
+    let reviewed = parse_json_value_no_duplicate_keys(fields_json)
+        .map_err(|error| format!("fields parse: {error}"))?;
     let fields: WalletSignEscrowTransactionFields = serde_json::from_value(reviewed.clone())
         .map_err(|error| format!("fields parse: {error}"))?;
     super::check_wallet_fee(fields.fee)?;

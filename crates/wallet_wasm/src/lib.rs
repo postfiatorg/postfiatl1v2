@@ -1086,10 +1086,11 @@ pub fn parse_rpc_response(response_json: &str) -> Result<JsValue, JsValue> {
 ///
 /// Uses getrandom with the `js` feature for browser-compatible randomness.
 #[wasm_bindgen]
-pub fn random_master_seed() -> Result<String, JsValue> {
+pub fn random_master_seed() -> Result<js_sys::JsString, JsValue> {
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::getrandom(seed.as_mut()).map_err(|e| JsValue::from_str(&format!("random: {e}")))?;
-    Ok(bytes_to_hex(seed.as_ref()))
+    let hex = Zeroizing::new(bytes_to_hex(seed.as_ref()));
+    Ok(js_sys::JsString::from(hex.as_str()))
 }
 
 // Simple incrementing counter for request IDs

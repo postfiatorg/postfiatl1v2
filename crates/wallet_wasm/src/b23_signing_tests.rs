@@ -1024,4 +1024,26 @@ fn browser_asset_and_escrow_fields_reject_unknown_fields_and_preserve_defaults()
         }
     });
     assert!(sign_asset_fields_for_browser(&backup, &nested_unknown.to_string()).is_err());
+
+    // Duplicate JSON keys at top-level or nested inside operation -> REJECTED.
+    let dup_top_fee = format!(
+        r#"{{"chain_id":"{}","genesis_hash":"{}","protocol_version":1,"source":"{}","fee":100,"fee":50,"sequence":1,"operation":{{"operation":"issued_payment","from":"{}","to":"{}","issuer":"{}","asset_id":"{}","amount":10}}}}"#,
+        backup.chain_id, genesis, identity.address, identity.address, recipient, issuer, asset_id
+    );
+    let err = sign_asset_fields_for_browser(&backup, &dup_top_fee)
+        .expect_err("duplicate top-level fee key must be rejected");
+    assert!(err.contains("duplicate JSON key"), "{err}");
+
+    let dup_nested_op = format!(
+        r#"{{"chain_id":"{}","genesis_hash":"{}","protocol_version":1,"source":"{}","fee":100,"sequence":1,"operation":{{"operation":"escrow_create","owner":"{}","recipient":"{}","recipient":"{}","asset_id":"PFT","amount":50,"cancel_after":100}}}}"#,
+        backup.chain_id,
+        genesis,
+        identity.address,
+        identity.address,
+        recipient,
+        format!("pf{}", "ff".repeat(20))
+    );
+    let err = sign_escrow_fields_for_browser(&backup, &dup_nested_op)
+        .expect_err("duplicate operation recipient key must be rejected");
+    assert!(err.contains("duplicate JSON key"), "{err}");
 }

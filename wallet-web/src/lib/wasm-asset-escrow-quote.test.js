@@ -202,4 +202,11 @@ test('real WASM wallet_sign_escrow_transaction binds request and rejects rogue q
     () => wasm.wallet_sign_escrow_transaction_fields(wallet.backup_json, fieldsWithUnknown),
     /unrecognized or altered field/,
   );
+
+  // Duplicate JSON key in fields is rejected.
+  const fieldsWithDuplicateKey = `{"chain_id":"${CHAIN_ID}","genesis_hash":"${GENESIS_HASH}","protocol_version":1,"source":"${wallet.address}","fee":32,"fee":16,"sequence":1,"operation":${JSON.stringify(requested)}}`;
+  assert.throws(
+    () => wasm.wallet_sign_escrow_transaction_fields(wallet.backup_json, fieldsWithDuplicateKey),
+    /duplicate JSON key/,
+  );
 });

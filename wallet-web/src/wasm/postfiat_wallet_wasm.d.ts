@@ -441,7 +441,7 @@ export interface InitOutput {
     readonly pq_check_address: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly pq_encode_address: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly pq_review_payment: (a: number, b: number) => [number, number, number, number];
-    readonly random_master_seed: () => [number, number, number, number];
+    readonly random_master_seed: () => [number, number, number];
     readonly wallet_address_from_seed: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wallet_bip39_derive_public_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly wallet_bip39_derive_wallet_init: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
