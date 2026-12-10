@@ -1784,8 +1784,8 @@ fn root_fastpay_signer_uses_the_next_block_height() {
 fn proposer_declines_wrong_filing_form_at_the_switch_on_height() {
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
-    // The fixture commits five blocks, so the next block is A = 6.
-    let activation = 6;
+    // The fixture commits five blocks, so the next block is A-1 = 6.
+    let activation = 7;
     let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
         &root,
         "switch",
@@ -1795,28 +1795,33 @@ fn proposer_declines_wrong_filing_form_at_the_switch_on_height() {
         Some(activation),
     );
     let store = NodeStore::new(&dir);
-    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation - 1);
     let members = registered_members(&dir);
     let committee = build_committee(&genesis, &members, 1, 50);
     let mut base = store.read_ledger().unwrap();
     base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
     store.write_ledger(&base).unwrap();
-    let text = build_signed_reveal(
-        &key,
-        &committee,
-        &members,
-        inputs,
-        &[],
-        "PFT",
-        vec![],
-        4,
-        6,
-        9,
-        members.len(),
-    );
-    let compact = text.compacted().unwrap();
+    // Orders that expire at 5: their reveals are valid at 6 and 7.
+    let reveal = |input: &OwnedObjectRef| {
+        let text = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            vec![input.clone()],
+            &[],
+            "PFT",
+            vec![],
+            4,
+            5,
+            12,
+            members.len(),
+        );
+        let compact = text.compacted().unwrap();
+        (text, compact)
+    };
+    let (before, after) = (reveal(&inputs[0]), reveal(&inputs[1]));
     // A block built elsewhere: refused with a receipt, nothing applied.
-    for (filing, height) in [(&compact, activation - 1), (&text, activation)] {
+    for (filing, height) in [(&before.1, activation - 1), (&after.0, activation)] {
         let mut ledger = base.clone();
         let receipt = execute_on(&genesis, &mut ledger, filing, height);
         assert!(!receipt.accepted, "{receipt:?}");
@@ -1853,10 +1858,50 @@ fn proposer_declines_wrong_filing_form_at_the_switch_on_height() {
             validator_id: None,
         })
     };
-    let error = propose(&text, "text").unwrap_err().to_string();
-    assert!(error.contains("fresh proposal declined"), "{error}");
-    let proposal = propose(&compact, "compact").unwrap();
-    assert_eq!(proposal.block_height, activation);
-    assert_eq!(proposal.receipt_ids.len(), 1);
+    // At A-1 the text reveal, at A the compact one; the other form is declined.
+    for (height, wrong, right, label) in [
+        (activation - 1, &before.1, &before.0, "before"),
+        (activation, &after.0, &after.1, "after"),
+    ] {
+        assert_eq!(store.read_chain_tip().unwrap().height + 1, height);
+        let error = propose(wrong, &format!("{label}-wrong"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fresh proposal declined"), "{error}");
+        let tx_id = bytes_to_hex(&right.tx_id().unwrap().0);
+        let proposal = propose(right, label).unwrap();
+        assert_eq!(proposal.block_height, height);
+        assert_eq!(proposal.receipt_ids, vec![tx_id.clone()]);
+        // Committed through the mempool: the accepted receipt and the reveal.
+        postfiat_node::admit_fastlane_primary_to_mempool(&dir, right.clone()).unwrap();
+        let batch = dir.join(format!("{label}.commit.json"));
+        postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+            data_dir: dir.clone(),
+            certificate_file: Some(batch_certificate(&dir, &batch)),
+            batch_file: batch,
+        })
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].tx_id, tx_id);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        assert_eq!(receipts[0].code, "fastpay_recovery_certificate_revealed");
+        let expanded = right.expanded().unwrap();
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } = &expanded.operation
+        else {
+            panic!("a reveal, got {:?}", expanded.operation);
+        };
+        let reveals = store.read_ledger().unwrap().fastpay_recovery_reveals;
+        let stored = reveals
+            .iter()
+            .find(|r| &r.certificate == certificate)
+            .expect("stored reveal");
+        assert_eq!(stored.revealed_at_height, height);
+    }
     fs::remove_dir_all(root).unwrap();
 }
