@@ -1168,6 +1168,7 @@
             registry_id: "cd".repeat(48),
         };
         let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain.clone(),
             committee_epoch: 7,

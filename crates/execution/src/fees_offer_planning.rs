@@ -392,95 +392,114 @@ pub fn minimum_offer_transaction_fee(transaction: &SignedOfferTransaction) -> u6
     MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
+pub struct OfferFeeEstimate {
+    pub state_expansion_fee: u64,
+    pub estimated_cross_count: usize,
+    pub will_create_residual_offer: bool,
+    pub match_fee: u64,
+    pub minimum_fee: u64,
+}
+
+pub fn offer_fee_estimate_with_compatibility(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    transaction: &SignedOfferTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> OfferFeeEstimate {
+    offer_fee_estimate(
+        ledger,
+        transaction,
+        block_height,
+        compatibility.dex_fill_budget_v1_activation_height(genesis),
+    )
+}
+
+fn offer_fee_estimate(
+    ledger: &LedgerState,
+    transaction: &SignedOfferTransaction,
+    block_height: u64,
+    fill_budget_height: Option<u64>,
+) -> OfferFeeEstimate {
+    let (estimated_cross_count, will_create_residual_offer, state_expansion_fee) =
+        match &transaction.unsigned.operation {
+            OfferTransactionOperation::OfferCreate(operation) => {
+                // Fee planning has historically ignored maker eligibility.
+                let (cross_count, residual) =
+                    plan_offer_matches(ledger, operation, block_height, false, fill_budget_height)
+                        .map(|(plan, _)| (plan.fills.len(), offer_create_has_residual(&plan)))
+                        .unwrap_or((0, true));
+                let expansion_fee = if residual
+                    && offer_id(
+                        &transaction.unsigned.chain_id,
+                        &operation.owner,
+                        transaction.unsigned.sequence,
+                    )
+                    .is_ok_and(|id| ledger.offer(&id).is_none())
+                {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                };
+                (cross_count, residual, expansion_fee)
+            }
+            _ => (0, false, 0),
+        };
+    let match_fee = (estimated_cross_count as u64).saturating_mul(OFFER_MATCH_CROSS_FEE);
+    OfferFeeEstimate {
+        estimated_cross_count,
+        will_create_residual_offer,
+        match_fee,
+        state_expansion_fee,
+        minimum_fee: minimum_offer_transaction_fee(transaction)
+            .saturating_add(state_expansion_fee)
+            .saturating_add(match_fee),
+    }
+}
+
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_state_expansion_fee(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            let offer_id = match offer_id(
-                &transaction.unsigned.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            ) {
-                Ok(offer_id) => offer_id,
-                Err(_) => return 0,
-            };
-            if ledger.offer(&offer_id).is_none() {
-                match plan_offer_create_matches(ledger, operation, block_height) {
-                    Ok(plan) if offer_create_has_residual(&plan) => OFFER_STATE_EXPANSION_FEE,
-                    Ok(_) => 0,
-                    Err(_) => OFFER_STATE_EXPANSION_FEE,
-                }
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, None).state_expansion_fee
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_estimated_cross_count(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> usize {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            plan_offer_create_matches(ledger, operation, block_height)
-                .map(|plan| plan.fills.len())
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, None).estimated_cross_count
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_will_create_residual_offer(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> bool {
-    match &transaction.unsigned.operation {
-        OfferTransactionOperation::OfferCreate(operation) => {
-            plan_offer_create_matches(ledger, operation, block_height)
-                .map(|plan| offer_create_has_residual(&plan))
-                .unwrap_or(true)
-        }
-        _ => false,
-    }
+    offer_fee_estimate(ledger, transaction, block_height, None).will_create_residual_offer
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn offer_transaction_match_fee(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    u64::try_from(offer_transaction_estimated_cross_count(
-        ledger,
-        transaction,
-        block_height,
-    ))
-    .unwrap_or(u64::MAX)
-    .saturating_mul(OFFER_MATCH_CROSS_FEE)
+    offer_fee_estimate(ledger, transaction, block_height, None).match_fee
 }
 
+/// Legacy fee planning for callers without chain activation information.
 pub fn minimum_offer_transaction_fee_for_ledger(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    minimum_offer_transaction_fee(transaction)
-        .saturating_add(offer_transaction_state_expansion_fee(
-            ledger,
-            transaction,
-            block_height,
-        ))
-        .saturating_add(offer_transaction_match_fee(
-            ledger,
-            transaction,
-            block_height,
-        ))
+    offer_fee_estimate(ledger, transaction, block_height, None).minimum_fee
 }
 
 fn offer_maker_is_eligible_at_height(
@@ -739,11 +758,13 @@ fn apply_offer_operation(
                 operation.taker_gets_amount,
             )?;
 
-            let (plan, ineligible_to_cancel) = if gate_active {
-                plan_offer_create_matches_gated(ledger, operation, block_height)?
-            } else {
-                (plan_offer_create_matches(ledger, operation, block_height)?, Vec::new())
-            };
+            let (plan, ineligible_to_cancel) = plan_offer_matches(
+                ledger,
+                operation,
+                block_height,
+                gate_active,
+                compatibility.dex_fill_budget_v1_activation_height(genesis),
+            )?;
             // Inline DEX anti-poisoning: cancel & refund skipped ineligible makers inline so
             // cancellations persist even on partial fills or resting book!
             for maker_idx in ineligible_to_cancel {
@@ -919,60 +940,73 @@ fn apply_offer_operation(
     }
 }
 
-fn plan_offer_create_matches_gated(
+fn plan_offer_matches(
     ledger: &LedgerState,
     operation: &OfferCreateOperation,
     block_height: u64,
+    gate_active: bool,
+    fill_budget_height: Option<u64>,
 ) -> Result<(OfferMatchPlan, Vec<usize>), (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
-        .offers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
-                && !offer_is_expired(offer, block_height)
-                && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-                && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-                && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
+    use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
+
+    let compare = |left: &usize, right: &usize| {
         let left_offer = &ledger.offers[*left];
         let right_offer = &ledger.offers[*right];
         compare_offer_price_for_taker(left_offer, right_offer)
             .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
             .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
             .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
+            .then_with(|| left.cmp(right))
+    };
+    // Keep the best scan window in bounded space while reading the unordered ledger.
+    let mut candidates = Vec::new();
+    for (index, offer) in ledger.offers.iter().enumerate() {
+        if offer.state == OFFER_STATE_OPEN
+            && !offer_is_expired(offer, block_height)
+            && offer.taker_gets_asset_id == operation.taker_pays_asset_id
+            && offer.taker_pays_asset_id == operation.taker_gets_asset_id
+            && offer_is_crossable_at_taker_limit(offer, operation)
+        {
+            candidates.push(index);
+            if candidates.len() == 2 * SCAN_LIMIT {
+                candidates.select_nth_unstable_by(SCAN_LIMIT, compare);
+                candidates.truncate(SCAN_LIMIT);
+            }
+        }
+    }
+    candidates.sort_unstable_by(compare);
+    candidates.truncate(SCAN_LIMIT);
 
     let mut taker_gets_remaining = operation.taker_gets_amount;
     let mut taker_pays_remaining = operation.taker_pays_amount;
     let mut fills = Vec::new();
     let mut ineligible_to_cancel = Vec::new();
-    let mut crossed = 0usize;
-    let mut skipped_ineligible = 0usize;
-    for offer_index in candidate_indexes {
+    // Before activation each eligible candidate consumes one cross, even on an integer skip.
+    let fill_budget_active = fill_budget_height.is_some_and(|h| h > 0 && block_height >= h);
+    let mut eligible_candidates = 0;
+    for offer_index in candidates {
+        let crosses = if fill_budget_active {
+            fills.len()
+        } else {
+            eligible_candidates
+        };
         if taker_gets_remaining == 0
             || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
+            || crosses >= MAX_DEX_CROSSES_PER_TRANSACTION
         {
             break;
         }
         let offer = &ledger.offers[offer_index];
-        if !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
-            if skipped_ineligible >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION {
+        if gate_active && !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
+            if ineligible_to_cancel.len()
+                >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION
+            {
                 break;
             }
-            skipped_ineligible = skipped_ineligible.saturating_add(1);
             ineligible_to_cancel.push(offer_index);
             continue;
         }
-        crossed = crossed.saturating_add(1);
+        eligible_candidates += 1;
         let Some((maker_sends_amount, taker_sends_amount)) =
             integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
         else {
@@ -1009,85 +1043,6 @@ fn plan_offer_create_matches_gated(
         },
         ineligible_to_cancel,
     ))
-}
-
-fn plan_offer_create_matches(
-    ledger: &LedgerState,
-    operation: &OfferCreateOperation,
-    block_height: u64,
-) -> Result<OfferMatchPlan, (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
-        .offers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
-                && !offer_is_expired(offer, block_height)
-                && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-                && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-                && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
-
-    let mut taker_gets_remaining = operation.taker_gets_amount;
-    let mut taker_pays_remaining = operation.taker_pays_amount;
-    let mut fills = Vec::new();
-    let mut crossed = 0usize;
-    for offer_index in candidate_indexes {
-        if taker_gets_remaining == 0
-            || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
-        {
-            break;
-        }
-        crossed = crossed.saturating_add(1);
-        let offer = &ledger.offers[offer_index];
-        let Some((maker_sends_amount, taker_sends_amount)) =
-            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
-        else {
-            continue;
-        };
-        taker_gets_remaining = taker_gets_remaining
-            .checked_sub(taker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker send-side remaining underflowed".to_string(),
-                )
-            })?;
-        taker_pays_remaining = taker_pays_remaining
-            .checked_sub(maker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker receive-side remaining underflowed".to_string(),
-                )
-            })?;
-        fills.push(OfferFillPlan {
-            maker_offer_index: offer_index,
-            maker_sends_amount,
-            taker_sends_amount,
-        });
-    }
-
-    Ok(OfferMatchPlan {
-        fills,
-        taker_gets_remaining,
-        taker_pays_remaining,
-    })
 }
 
 fn offer_create_has_residual(plan: &OfferMatchPlan) -> bool {

@@ -191,7 +191,7 @@ fn semantic_value(l: &LedgerState) -> serde_json::Value {
 proptest! {
     #[test]
     fn round_trip_every_namespace(
-        multiplicity in prop::collection::vec(0..4usize, 59),
+        multiplicity in prop::collection::vec(0..4usize, 60),
         map_key in ".{0,12}",
     ) {
         // Each seed row is a typed, synthetic storage value. Consensus validity

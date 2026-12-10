@@ -3298,11 +3298,12 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
         .cloned()
         .collect::<Vec<_>>();
     for (lock_id, effect) in &anchored {
-        if !ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|fence| fence == effect)
-        {
+        let matches = match ledger.fastpay_fence(lock_id) {
+            Some(live) => live == effect,
+            None => ledger.fastpay_mint_version.is_some_and(|floor| effect.inputs.iter().all(|i|
+                i.version < floor && ledger.owned_object(&i.id).is_none_or(|o| o.version > i.version))),
+        };
+        if !matches {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("anchored FastPay effect `{lock_id}` does not match live ledger evidence"),
@@ -3766,6 +3767,7 @@ pub(crate) fn scan_native_pft_supply(
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -4558,6 +4560,7 @@ pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<Si
         amount: options.amount,
         fee: options.fee,
         sequence: options.sequence,
+        orchard_deposit_binding: None,
     };
     unsigned
         .validate()
@@ -4846,6 +4849,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
             amount: options.amount,
             fee,
             sequence: options.sequence,
+            orchard_deposit_binding: None,
         };
         unsigned
             .validate()

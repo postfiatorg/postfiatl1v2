@@ -152,6 +152,31 @@ The maker list is bounded. A single taker transaction may cross at most
 `MAX_DEX_CROSSES_PER_TRANSACTION` offers. The initial value should be 64 unless
 benchmarks in `DEX-002` justify a smaller cap.
 
+**Shipped cross-budget and scan caps on `public/main` (`ca25d7d93`, PR `#651`):**
+`crates/types/src/core_chain.rs:276-280` pins `MAX_DEX_CROSSES_PER_TRANSACTION = 64`,
+`MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION = 64`, and
+`MAX_DEX_OFFER_SCAN_PER_TRANSACTION = 128` (`64 + 64`). In `plan_offer_matches`
+(`crates/execution/src/fees_offer_planning.rs:943-1045`), the planner iterates
+over `ledger.offers` (collecting up to `2 * SCAN_LIMIT = 256` qualifying
+crossable indices before selecting and truncating to the best
+`MAX_DEX_OFFER_SCAN_PER_TRANSACTION = 128` candidates for the matching loop),
+and caps inline cancellation of ineligible makers at
+`MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION` (`64`). Before a positive
+`dex_fill_budget_v1_activation_height` (`crates/types/src/core_chain.rs:449`,
+governance parameter `dex_fill_budget_v1_activation_height` at
+`crates/types/src/shielded_bridge_governance.rs:70`,
+`AssetExecutionCompatibility::dex_fill_budget_v1_activation_height` at
+`crates/execution/src/nft_escrow_asset_execution.rs:1496`) activates
+(`h > 0 && block_height >= h`), each eligible candidate consumes one cross
+toward `MAX_DEX_CROSSES_PER_TRANSACTION` (`64`) even if skipped due to
+integer-fill rounding (`eligible_candidates`). Once active, only completed fills
+(`fills.len()`) consume the `64`-cross fill budget, separating completed fills
+from the `128`-candidate matching window; `offer_fee_estimate_with_compatibility`
+(`crates/execution/src/fees_offer_planning.rs:403-448`) shares the same
+activation-height rule while passing `gate_active = false` (ignoring maker
+eligibility during fee estimation, whereas execution passes the active
+eligibility gate).
+
 If the taker offer is fully consumed, no new offer object is created. If it is
 partially consumed and still satisfies minimum amount and reserve rules, the
 remaining taker side becomes a new open offer. If the remaining amount rounds to

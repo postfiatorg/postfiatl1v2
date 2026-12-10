@@ -1577,9 +1577,32 @@ pub fn navcoin_bridge_supply_status(
                         ),
                     )
                 })?;
-            let vault_safety_activation = match store.read_governance() {
-                Ok(governance) => governance.navcoin_vault_safety_v1_activation_height(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            let (vault_safety_activation, strict_valuation_scale) = match store.read_governance() {
+                Ok(governance) => {
+                    let genesis = match store.read_genesis() {
+                        Ok(genesis) => Some(genesis),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error),
+                    };
+                    let valuation_activation = genesis
+                        .as_ref()
+                        .and_then(|g| g.navcoin_valuation_scale_v1_activation_height)
+                        .or_else(|| governance.navcoin_valuation_scale_v1_activation_height());
+                    let strict_scale = match (valuation_activation, genesis.as_ref()) {
+                        (Some(activation), Some(genesis)) if activation > 0 => {
+                            match read_chain_tip_or_reconstruct_for_genesis(&store, genesis) {
+                                Ok(tip) => tip.height.saturating_add(1) >= activation,
+                                Err(_) => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    (
+                        governance.navcoin_vault_safety_v1_activation_height(),
+                        strict_scale,
+                    )
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
                 Err(error) => return Err(error),
             };
             Ok(NavcoinBridgeSupplyReadReport {
@@ -1587,6 +1610,7 @@ pub fn navcoin_bridge_supply_status(
                     &ledger,
                     route,
                     vault_safety_activation,
+                    strict_valuation_scale,
                 )?,
                 spread_recipient: b23_route_spread_recipient(route),
                 funding_sequence: b23_route_funding_sequence(route),
@@ -1813,6 +1837,7 @@ fn pftl_uniswap_consensus_supply_status(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     navcoin_vault_safety_v1_activation_height: Option<u64>,
+    strict_valuation_scale: bool,
 ) -> io::Result<PftlUniswapSupplyStatusReport> {
     route
         .validate()
@@ -1951,6 +1976,7 @@ fn pftl_uniswap_consensus_supply_status(
                 ledger,
                 route,
                 state.primary_market_policy.max_order_atoms,
+                strict_valuation_scale,
             )
         })
         .transpose()?;
@@ -2052,6 +2078,7 @@ fn pftl_uniswap_reserve_backed_nav_atoms(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     maximum_atoms: u64,
+    strict_valuation_scale: bool,
 ) -> io::Result<u64> {
     let native_definition = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -2068,13 +2095,14 @@ fn pftl_uniswap_reserve_backed_nav_atoms(
             io::Error::new(io::ErrorKind::InvalidData, "missing settlement NAV state")
         })?;
     let required = |amount_atoms| {
-        required_vault_bridge_settlement_atoms(
+        required_vault_bridge_settlement_atoms_with_mode(
             amount_atoms,
             native_definition.precision,
             native_nav.nav_per_unit,
             &native_nav.valuation_unit,
             &settlement_nav.valuation_unit,
             settlement_definition.precision,
+            strict_valuation_scale,
         )
         .map_err(|(_, message)| io::Error::new(io::ErrorKind::InvalidData, message))
     };

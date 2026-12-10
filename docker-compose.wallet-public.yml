@@ -10,6 +10,7 @@ services:
     environment:
       LISTEN_HOST: "0.0.0.0"
       LISTEN_PORT: "8080"
+      TRUST_PROXY_IPS: "${WALLET_EDGE_BACKEND_IP:-172.30.240.10}"
       ALLOWED_ORIGINS: "${WALLET_PUBLIC_ORIGIN:?set the exact https wallet origin}"
       WALLET_PROXY_API_TOKENS_FILE: "/run/secrets/wallet_proxy_tokens"
       WALLET_PROXY_MAX_HTTP_BODY_BYTES: "16777216"
@@ -102,11 +103,17 @@ services:
       - "${WALLET_TLS_KEY_HOST:?set the host TLS private-key path}:/certs/wallet.key:ro"
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
-    networks: ["wallet-backend", "wallet-public"]
+    networks:
+      wallet-backend:
+        ipv4_address: "${WALLET_EDGE_BACKEND_IP:-172.30.240.10}"
+      wallet-public: {}
 
 networks:
   wallet-backend:
     internal: true
+    ipam:
+      config:
+        - subnet: "${WALLET_BACKEND_SUBNET:-172.30.240.0/28}"
   wallet-public:
 
 volumes:

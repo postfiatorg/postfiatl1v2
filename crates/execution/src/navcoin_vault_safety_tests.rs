@@ -445,3 +445,307 @@ fn split_redemption_never_pays_out_more_than_paid_in_sweep() {
             .is_err()
     );
 }
+
+#[test]
+fn nav_valuation_scale_v1_strict_fixes_precision_bug_and_rejects_unknown_units() {
+    // Direct unit checks on `valuation_unit_scale_strict`.
+    assert_eq!(valuation_unit_scale_strict("usd_1e6").unwrap(), 1_000_000);
+    assert_eq!(
+        valuation_unit_scale_strict("USD_1E8").unwrap(),
+        100_000_000
+    );
+    assert_eq!(valuation_unit_scale_strict("usd_1e0").unwrap(), 1);
+    assert_eq!(valuation_unit_scale_strict("usdc").unwrap(), 1_000_000);
+    assert_eq!(valuation_unit_scale_strict("USDC").unwrap(), 1_000_000);
+    assert_eq!(valuation_unit_scale_strict("micro_usd").unwrap(), 1_000_000);
+    assert_eq!(
+        valuation_unit_scale_strict("  Micro_USD  ").unwrap(),
+        1_000_000
+    );
+
+    // Unknown / malformed / overflowing valuation units MUST return Err (no silent 1:1 fallback).
+    for bad in [
+        "eur",
+        "usd_1e40",
+        "usd_1e39",
+        "usdt_typo",
+        "usd_1e",
+        "usd_1e+6",
+        "usd_1e-6",
+        "usd_e8",
+        "NAV_UNIT",
+        "SOURCE_UNIT",
+        "",
+    ] {
+        assert!(
+            valuation_unit_scale_strict(bad).is_err(),
+            "expected strict scale error for `{bad}`"
+        );
+    }
+
+    // Bug reproduction & fix: `micro_usd` + `usd_1e6` with `settlement_asset.precision == 8`.
+    // Legacy buggy behavior returned 10^8 for `micro_usd` and 10^6 for `usd_1e6`, causing a 100x error!
+    let legacy_bug_settlement = vault_bridge_settlement_atoms_with_mode(
+        1_000_000,
+        6,
+        1_000_000,
+        "usd_1e6",
+        "micro_usd",
+        8,
+        SettlementRounding::Ceil,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_bug_settlement, 100_000_000,
+        "legacy pre-activation replay keeps historical 100x precision-coupled result"
+    );
+
+    let strict_fixed_settlement = vault_bridge_settlement_atoms_with_mode(
+        1_000_000,
+        6,
+        1_000_000,
+        "usd_1e6",
+        "micro_usd",
+        8,
+        SettlementRounding::Ceil,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        strict_fixed_settlement, 1_000_000,
+        "post-activation strict mode treats micro_usd as fixed 10^6 independent of precision=8"
+    );
+
+    // Same check for `vault_bridge_atoms_to_nav_value_with_mode` (overlay conversion).
+    let legacy_overlay_value =
+        vault_bridge_atoms_to_nav_value_with_mode(5_000_000, "usd_1e6", "micro_usd", 8, false)
+            .unwrap();
+    assert_eq!(
+        legacy_overlay_value, 50_000,
+        "legacy overlay conversion was off by 100x when settlement precision == 8"
+    );
+    let strict_overlay_value =
+        vault_bridge_atoms_to_nav_value_with_mode(5_000_000, "usd_1e6", "micro_usd", 8, true)
+            .unwrap();
+    assert_eq!(
+        strict_overlay_value, 5_000_000,
+        "strict overlay conversion is exact 1:1 between usd_1e6 and micro_usd regardless of precision"
+    );
+
+    // `usd_1e8` NAV vs `usdc` settlement with precision == 8: strict converts 10^8 -> 10^6 (div by 100).
+    let strict_usd8_to_usdc = vault_bridge_settlement_atoms_with_mode(
+        1_000_000,
+        6,
+        200_000_000, // $2.00 in usd_1e8
+        "usd_1e8",
+        "usdc",
+        8,
+        SettlementRounding::Ceil,
+        true,
+    )
+    .unwrap();
+    assert_eq!(strict_usd8_to_usdc, 2_000_000);
+
+    // Unknown valuation unit: legacy falls back silently 1:1, strict fails explicitly.
+    for (nav_u, set_u) in [
+        ("eur", "usdc"),
+        ("usdc", "eur"),
+        ("usd_1e40", "usdc"),
+        ("usdt_typo", "micro_usd"),
+    ] {
+        assert_eq!(
+            vault_bridge_settlement_atoms_with_mode(
+                1_000_000,
+                6,
+                1_000_000,
+                nav_u,
+                set_u,
+                6,
+                SettlementRounding::Ceil,
+                false,
+            )
+            .unwrap(),
+            1_000_000,
+            "legacy mode keeps silent 1:1 fallback for ({nav_u}, {set_u})"
+        );
+        let err = vault_bridge_settlement_atoms_with_mode(
+            1_000_000,
+            6,
+            1_000_000,
+            nav_u,
+            set_u,
+            6,
+            SettlementRounding::Ceil,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "invalid_nav_valuation_unit");
+
+        let overlay_err =
+            vault_bridge_atoms_to_nav_value_with_mode(1_000_000, nav_u, set_u, 6, true).unwrap_err();
+        assert_eq!(overlay_err.0, "invalid_nav_valuation_unit");
+    }
+
+    // Verify activation gate precedence & legacy genesis_hash invariance.
+    let legacy_genesis = Genesis::new("postfiat-local");
+    let legacy_json = legacy_genesis.to_json().unwrap();
+    assert!(!legacy_json.contains("navcoin_valuation_scale_v1_activation_height"));
+    assert!(!legacy_json.contains("solana_epoch_history_bounds_v1_activation_height"));
+    assert_eq!(
+        genesis_hash(&legacy_genesis),
+        genesis_hash(&Genesis::from_json(&legacy_json).unwrap())
+    );
+
+    let compat_pre = AssetExecutionCompatibility::strict()
+        .with_navcoin_valuation_scale_v1_activation_height(Some(50));
+    assert!(!compat_pre.navcoin_valuation_scale_v1_active_for_genesis(&legacy_genesis, 49));
+    assert!(compat_pre.navcoin_valuation_scale_v1_active_for_genesis(&legacy_genesis, 50));
+    assert!(!AssetExecutionCompatibility::strict()
+        .with_navcoin_valuation_scale_v1_activation_height(Some(0))
+        .navcoin_valuation_scale_v1_active_for_genesis(&legacy_genesis, 50));
+
+    let new_chain_genesis = Genesis::for_new_chain("postfiat-local", 4);
+    assert!(AssetExecutionCompatibility::strict()
+        .navcoin_valuation_scale_v1_active_for_genesis(&new_chain_genesis, 1));
+    assert!(!AssetExecutionCompatibility::strict()
+        .navcoin_valuation_scale_v1_active_for_genesis(&new_chain_genesis, 0));
+}
+
+#[test]
+fn nav_reserve_overlay_respects_navcoin_valuation_scale_v1_activation() {
+    let legacy_genesis = Genesis::new("postfiat-local");
+    let nav_asset_def =
+        AssetDefinition::new(&legacy_genesis.chain_id, "issuer-nav", "NAVX", 1, 6).unwrap();
+    // Settlement asset with precision = 8 and valuation_unit = "micro_usd".
+    let settlement_def =
+        AssetDefinition::new(&legacy_genesis.chain_id, "issuer-set", "SET8", 1, 8).unwrap();
+    let nav_asset = NavTrackedAsset::new(
+        &nav_asset_def.asset_id,
+        &nav_asset_def.issuer,
+        &nav_asset_def.issuer,
+        "profile-nav",
+        "usd_1e6",
+        &nav_asset_def.issuer,
+    )
+    .unwrap();
+    let settlement_nav = NavTrackedAsset::new(
+        &settlement_def.asset_id,
+        &settlement_def.issuer,
+        &settlement_def.issuer,
+        "profile-set",
+        "micro_usd",
+        &settlement_def.issuer,
+    )
+    .unwrap();
+    let bucket_id = "aa".repeat(48);
+    let receipt_id = "bb".repeat(48);
+    let mut ledger = LedgerState::new(Vec::new());
+    ledger.asset_definitions.push(nav_asset_def.clone());
+    ledger.asset_definitions.push(settlement_def.clone());
+    ledger.nav_assets.push(nav_asset.clone());
+    ledger.nav_assets.push(settlement_nav);
+    ledger.vault_bridge_bucket_states.push(VaultBridgeBucketState {
+        bucket_id: bucket_id.clone(),
+        asset_id: settlement_def.asset_id.clone(),
+        source_domain: "solana:mainnet".to_string(),
+        policy_hash: "cc".repeat(48),
+        gross_receipt_atoms: 5_000_000,
+        counted_value_atoms: 5_000_000,
+        nav_subscription_allocations_atoms: 5_000_000,
+        redemption_queue_atoms: 0,
+        outstanding_vault_bridge_atoms: 0,
+        other_allocations_atoms: 0,
+        impairment_factor_bps: 10_000,
+        status: VAULT_BRIDGE_BUCKET_STATUS_ACTIVE.to_string(),
+        last_packet_epoch: 1,
+        last_updated_height: 1,
+    });
+    ledger.vault_bridge_receipts.push(VaultBridgeReceipt {
+        receipt_id: receipt_id.clone(),
+        asset_id: settlement_def.asset_id.clone(),
+        source_domain: "solana:mainnet".to_string(),
+        source_asset: "spl:test".to_string(),
+        claim_type: "deposit".to_string(),
+        source_tx_or_attestation: "dd".repeat(32),
+        bucket_id: bucket_id.clone(),
+        policy_hash: "cc".repeat(48),
+        vault_id: "vault-1".to_string(),
+        haircut_bps: 0,
+        amount_atoms: 5_000_000,
+        counted_value_atoms: 5_000_000,
+        allocated_value_atoms: 5_000_000,
+        finality_ref: "slot:1".to_string(),
+        bridge_deposit_evidence: None,
+        solana_deposit_evidence: None,
+        status: VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.to_string(),
+        created_at_height: 1,
+        finalized_at_height: 1,
+        counted_at_height: 1,
+        expires_at_height: 1000,
+    });
+    ledger.vault_bridge_allocations.push(VaultBridgeAllocation {
+        allocation_id: "ee".repeat(48),
+        asset_id: settlement_def.asset_id.clone(),
+        bucket_id: bucket_id.clone(),
+        receipt_id,
+        purpose: VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION.to_string(),
+        consumer_id: format!("nav_subscription:{}", nav_asset_def.asset_id),
+        amount_atoms: 5_000_000,
+        released_atoms: 0,
+        created_at_height: 1,
+        retired_at_height: 2,
+    });
+
+    let compat = AssetExecutionCompatibility::strict()
+        .with_navcoin_valuation_scale_v1_activation_height(Some(10));
+
+    // Pre-activation height 9: legacy precision-coupled behavior (5_000_000 * 10^6 / 10^8 = 50_000).
+    let pre = nav_subscription_reserve_overlay_for_asset_with_compatibility(
+        &ledger,
+        &nav_asset_def.asset_id,
+        &legacy_genesis,
+        9,
+        compat,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(pre.value_nav_units, 50_000);
+
+    // Post-activation height 10: strict fixed 10^6 for micro_usd -> exact 5_000_000.
+    let post = nav_subscription_reserve_overlay_for_asset_with_compatibility(
+        &ledger,
+        &nav_asset_def.asset_id,
+        &legacy_genesis,
+        10,
+        compat,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(post.value_nav_units, 5_000_000);
+
+    // Unknown valuation unit fails explicitly post-activation while legacy replays 1:1.
+    ledger.nav_assets[1].valuation_unit = "eur".to_string();
+    let pre_unknown = nav_subscription_reserve_overlay_for_asset_with_compatibility(
+        &ledger,
+        &nav_asset_def.asset_id,
+        &legacy_genesis,
+        9,
+        compat,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(pre_unknown.value_nav_units, 5_000_000);
+    let post_unknown = nav_subscription_reserve_overlay_for_asset_with_compatibility(
+        &ledger,
+        &nav_asset_def.asset_id,
+        &legacy_genesis,
+        10,
+        compat,
+    )
+    .unwrap_err();
+    assert!(
+        post_unknown.contains("invalid_nav_valuation_unit"),
+        "expected invalid_nav_valuation_unit, got: {post_unknown}"
+    );
+}

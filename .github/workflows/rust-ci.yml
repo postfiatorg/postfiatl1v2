@@ -53,6 +53,8 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
+      - name: Zero-wait cold start of the keyed profile
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test cold_start_same_dir
 
   check:
     runs-on: ubuntu-latest

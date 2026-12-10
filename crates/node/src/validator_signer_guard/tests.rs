@@ -622,26 +622,33 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
         let error = reserve_code(&guard, context, &message).unwrap_err();
         assert!(error.contains("validator_signer_stale_round"), "{error}");
     }
-    // The same round and later rounds still sign in every phase.
-    reserve_code(
-        &guard,
-        CONSENSUS_V2_VOTE_CONTEXT,
-        &vote_bytes(7, 4, ConsensusV2Phase::Prepare),
-    )
-    .unwrap();
-    reserve_code(
-        &guard,
-        CONSENSUS_V2_VOTE_CONTEXT,
-        &vote_bytes(7, 4, ConsensusV2Phase::Precommit),
-    )
-    .unwrap();
+    // Atomic view abort: after a durable timeout at (7, 4), fresh same-round
+    // prepare and precommit votes are refused even across a signer restart.
+    for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
+        let error = reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(7, 4, phase))
+            .unwrap_err();
+        assert!(error.contains("validator_signer_stale_round"), "{error}");
+    }
+    // Later rounds still sign in forward phase order: prepare -> precommit -> timeout.
     reserve_code(
         &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &vote_bytes(7, 5, ConsensusV2Phase::Prepare),
     )
     .unwrap();
-    // Precommit at (7,4) is now below prepare at (7,5) for a new request.
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(7, 5, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(7, 5, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    // Timeout at (7,4) is now below (7,5) for a new request.
     let error = reserve_code(
         &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
@@ -649,6 +656,84 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
     )
     .unwrap_err();
     assert!(error.contains("validator_signer_stale_round"), "{error}");
+}
+
+/// Atomic view abort and in-view phase order (`prepare < precommit < timeout`)
+/// are enforced by the signer across restarts for both timeout phases, while
+/// preserving forward progression and idempotent retries of already-authorized
+/// same-round messages.
+#[test]
+fn guard_enforces_atomic_view_abort_and_phase_order_across_restarts() {
+    let vote_bytes = |h, v, phase| bytes(&vote(h, v, phase));
+
+    // 1. Precommit-phase timeout at (9, 0) blocks fresh prepare(9, 0) and precommit(9, 0) after restart.
+    let d1 = Directory::new();
+    let guard = d1.open(true);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    drop(guard);
+    let guard = d1.open(false);
+    for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
+        let error =
+            reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(9, 0, phase)).unwrap_err();
+        assert!(error.contains("validator_signer_stale_round"), "{error}");
+    }
+
+    // 2. Precommit at (9, 0) blocks a first prepare(9, 0) after restart, while timeout(9, 0) remains allowed.
+    let d2 = Directory::new();
+    let guard = d2.open(true);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    drop(guard);
+    let guard = d2.open(false);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(9, 0, ConsensusV2Phase::Prepare),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_stale_round"), "{error}");
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(9, 0, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+
+    // 3. Forward progression prepare -> precommit -> timeout preserves idempotent retries
+    //    of the exact already-authorized messages while rejecting equivocation.
+    let d3 = Directory::new();
+    let guard = d3.open(true);
+    let prepare_msg = vote_bytes(9, 1, ConsensusV2Phase::Prepare);
+    let precommit_msg = vote_bytes(9, 1, ConsensusV2Phase::Precommit);
+    let timeout_msg = timeout_bytes(9, 1, ConsensusV2Phase::Precommit);
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &prepare_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &precommit_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &timeout_msg).unwrap();
+    drop(guard);
+    let guard = d3.open(false);
+    // Exact retries of already-authorized same-round messages still succeed.
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &prepare_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &precommit_msg).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &timeout_msg).unwrap();
+    // A different prepare message at the same already-signed slot is refused as double-sign.
+    let mut conflicting_prepare = vote(9, 1, ConsensusV2Phase::Prepare);
+    conflicting_prepare.domain.committee_root = "c".repeat(96);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&conflicting_prepare),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_double_sign"), "{error}");
 }
 
 /// The node signs one timeout vote per round (`highest_timeout_round >=

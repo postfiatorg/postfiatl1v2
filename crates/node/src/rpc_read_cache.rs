@@ -472,10 +472,22 @@ fn merge_rpc_replica_status_fields(
     }
 }
 
-/// A validator (the standard profile) keeps every read on the worker path, so
-/// shipping the in-process path changes nothing for it.
+/// A validator (the standard profile) keeps stateful, account, and heavy reads
+/// on the isolated worker path, while bounded validator-set metadata reads
+/// (`validators`, which are O(validator_count) over cached genesis/governance
+/// or the small validator registry file and never depend on mempool or
+/// owned-lane FastPay effects) are served in-process with the height+file
+/// keyed read cache.
 fn rpc_serve_reads_in_process(profile: RpcServeProfile, request: &RpcRequest) -> bool {
-    profile.is_replica() && is_in_process_standard_read_method(request)
+    if profile.is_replica() {
+        is_in_process_standard_read_method(request)
+    } else {
+        is_in_process_validator_metadata_read_method(request)
+    }
+}
+
+fn is_in_process_validator_metadata_read_method(request: &RpcRequest) -> bool {
+    request.method == "validators"
 }
 
 fn is_in_process_standard_read_method(request: &RpcRequest) -> bool {
@@ -947,8 +959,83 @@ fn execute_in_process_standard_read(
     }
 }
 
-/// Serve a read-only RPC method inside a replica's `rpc-serve`, returning
-/// `(response, cache_hit)`. Only replica profiles come here; a validator keeps
+fn rpc_read_cache_single_file_fingerprint(dep_path: &Path) -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = dep_path;
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match fs::metadata(dep_path) {
+            Ok(meta) => {
+                let canonical = fs::canonicalize(dep_path).ok()?;
+                let canon_meta = fs::metadata(&canonical).ok()?;
+                if (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ) != (
+                    canon_meta.dev(),
+                    canon_meta.ino(),
+                    canon_meta.len(),
+                    canon_meta.mtime(),
+                    canon_meta.mtime_nsec(),
+                    canon_meta.ctime(),
+                    canon_meta.ctime_nsec(),
+                ) {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{}",
+                    canonical.display(),
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("missing".to_string()),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Optional local-file fingerprint for height-pure methods that also inspect
+/// files beside the database (`genesis.json` + `validator_registry.json` for
+/// `validators`, `governance-genesis-bundle.json` for `manifests`). Returns
+/// `None` when a dependency cannot be reliably fingerprinted (e.g. non-Unix or
+/// transient stat error), which bypasses the read cache cleanly.
+fn rpc_read_cache_file_dependency_tag(data_dir: &Path, method: &str) -> Option<String> {
+    match method {
+        "validators" => {
+            let genesis_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join(postfiat_storage::GENESIS_FILE))?;
+            let registry_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+            Some(format!("|genesis:{genesis_fp}|registry:{registry_fp}"))
+        }
+        "manifests" => {
+            let bundle_fp =
+                rpc_read_cache_single_file_fingerprint(&data_dir.join("governance-genesis-bundle.json"))?;
+            Some(format!("|bundle:{bundle_fp}"))
+        }
+        _ => Some(String::new()),
+    }
+}
+
+/// Serve a read-only RPC method inside `rpc-serve`, returning
+/// `(response, cache_hit)`. Replica profiles serve all standard read methods
+/// here; the standard validator profile only routes bounded `validators`
+/// metadata reads here while keeping account, ledger, and stateful reads on
 /// the worker path. The same limits as the worker path apply: the global and
 /// per-caller concurrency caps, and the request time limit on the store lease.
 fn run_rpc_serve_in_process_read(
@@ -964,11 +1051,20 @@ fn run_rpc_serve_in_process_read(
             )
         }
     };
-    let cacheable = is_height_pure_read(request);
+    let file_dep_before = if is_height_pure_read(request) {
+        rpc_read_cache_file_dependency_tag(&context.data_dir, &request.method)
+    } else {
+        None
+    };
+    let cacheable = file_dep_before.is_some();
     let canonical_params = postfiat_node::validator_uptime::canonical_json_bytes(&request.params)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_else(|| request.params.to_string());
+    let cache_params = file_dep_before
+        .as_deref()
+        .map(|tag| format!("{canonical_params}{tag}"))
+        .unwrap_or_else(|| canonical_params.clone());
 
     let height_before = if cacheable {
         rpc_serve_cached_status(&context.data_dir, &context.health_cache)
@@ -980,7 +1076,7 @@ fn run_rpc_serve_in_process_read(
     if let Some(height) = height_before {
         if let Ok(mut cache) = context.read_cache.lock() {
             if let Some(hit) =
-                cache.get_at_height(height, &request.method, &canonical_params, &request.id)
+                cache.get_at_height(height, &request.method, &cache_params, &request.id)
             {
                 return (hit, true);
             }
@@ -1010,9 +1106,26 @@ fn run_rpc_serve_in_process_read(
 
     match outcome {
         Ok((response, height_after)) => {
-            if cacheable && response.ok && height_before.is_some() && height_before == height_after {
+            let manifests_presence_consistent = request.method != "manifests"
+                || match (
+                    file_dep_before.as_deref(),
+                    response
+                        .result
+                        .as_ref()
+                        .and_then(|v| v.get("available"))
+                        .and_then(serde_json::Value::as_bool),
+                ) {
+                    (Some("|bundle:missing"), Some(false)) => true,
+                    (Some(tag), Some(true)) if tag != "|bundle:missing" => true,
+                    _ => false,
+                };
+            let file_dep_stable = cacheable
+                && manifests_presence_consistent
+                && rpc_read_cache_file_dependency_tag(&context.data_dir, &request.method)
+                    == file_dep_before;
+            if file_dep_stable && response.ok && height_before.is_some() && height_before == height_after {
                 if let (Some(height), Ok(mut cache)) = (height_after, context.read_cache.lock()) {
-                    cache.insert(height, &request.method, &canonical_params, response.clone());
+                    cache.insert(height, &request.method, &cache_params, response.clone());
                 }
             }
             (response, false)
@@ -1273,7 +1386,95 @@ mod rpc_read_cache_tests {
         assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &request));
         assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &request));
         assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &request));
+        let validators_req = RpcRequest::new("id", "validators", serde_json::json!({}));
+        assert!(
+            rpc_serve_reads_in_process(RpcServeProfile::Standard, &validators_req),
+            "standard profile should serve bounded `validators` metadata read in-process"
+        );
+        assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &validators_req));
+        assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &validators_req));
+        for method in ["manifests", "fee"] {
+            let worker_req = RpcRequest::new("id", method, serde_json::json!({}));
+            assert!(
+                !rpc_serve_reads_in_process(RpcServeProfile::Standard, &worker_req),
+                "standard profile keeps `{method}` on the isolated worker path"
+            );
+            assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &worker_req));
+            assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &worker_req));
+        }
         let submit = RpcRequest::new("id", "mempool_submit_signed_payment_v2", serde_json::json!({}));
+        assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &submit));
         assert!(!rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &submit));
+    }
+
+    #[test]
+    fn in_process_manifests_and_validators_invalidate_when_backing_files_change_at_same_height() {
+        let dir = temp_dir("file-dep-cache");
+        init(InitOptions {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        let mut context = child_dispatch_limit_tests::child_dispatch_test_context(4, 4);
+        context.data_dir = dir.clone();
+        context.node_id = "validator-0".to_string();
+        context.child_timeout_ms = 5_000;
+        context.rpc_profile = RpcServeProfile::PublicReplica;
+
+        // `manifests` starts with no governance-genesis-bundle.json (`available: false`).
+        let manifests_req = RpcRequest::new("m1", "manifests", serde_json::json!({}));
+        let (first, hit1) = run_rpc_serve_in_process_read(&manifests_req, &context);
+        assert!(first.ok);
+        assert!(!hit1);
+        assert_eq!(first.result.as_ref().expect("result")["available"], false);
+        let (second, hit2) = run_rpc_serve_in_process_read(&manifests_req, &context);
+        assert!(second.ok);
+        if cfg!(unix) {
+            assert!(hit2, "unchanged absent bundle should hit cache at same height");
+        } else {
+            assert!(!hit2, "file-backed cache hits are disabled on non-Unix");
+        }
+
+        // Installing a governance bundle at the SAME height must invalidate cache.
+        let bundle_path = dir.join("governance-genesis-bundle.json");
+        postfiat_storage::atomic_write(&bundle_path, b"not-a-valid-bundle")
+            .expect("install invalid bundle");
+        let (after_install, hit3) = run_rpc_serve_in_process_read(&manifests_req, &context);
+        assert!(!hit3, "installing bundle at same height must miss cache");
+        assert!(
+            !after_install.ok,
+            "invalid newly installed bundle must not return stale available:false"
+        );
+        fs::remove_file(&bundle_path).expect("remove bundle");
+        let (after_remove, hit4) = run_rpc_serve_in_process_read(&manifests_req, &context);
+        assert!(after_remove.ok);
+        assert!(hit4 || after_remove.result.as_ref().expect("result")["available"] == false);
+
+        // `validators` caches at the same height and invalidates if validator_registry.json changes.
+        let validators_req = RpcRequest::new("v1", "validators", serde_json::json!({}));
+        let (v1, vhit1) = run_rpc_serve_in_process_read(&validators_req, &context);
+        assert!(v1.ok);
+        assert!(!vhit1);
+        let (v2, vhit2) = run_rpc_serve_in_process_read(&validators_req, &context);
+        assert!(v2.ok);
+        if cfg!(unix) {
+            assert!(vhit2, "unchanged validators should hit cache at same height");
+        } else {
+            assert!(!vhit2, "file-backed cache hits are disabled on non-Unix");
+        }
+        let registry_path = dir.join(VALIDATOR_REGISTRY_FILE);
+        if registry_path.exists() {
+            let orig = fs::read(&registry_path).expect("read registry");
+            postfiat_storage::atomic_write(&registry_path, b"corrupt-registry")
+                .expect("tamper registry");
+            let (v3, vhit3) = run_rpc_serve_in_process_read(&validators_req, &context);
+            assert!(!vhit3, "modified validator registry at same height must miss cache");
+            assert!(!v3.ok);
+            postfiat_storage::atomic_write(&registry_path, orig).expect("restore registry");
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

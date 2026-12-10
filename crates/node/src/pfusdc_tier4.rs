@@ -98,7 +98,10 @@ pub fn pfusdc_egress_witness(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "withdrawal exit leaf is absent")
         })?;
-    let merkle_proof = postfiat_types::bridge_exit_merkle_proof_v1(&leaves, leaf_index)
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, block.header.height);
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(&leaves, &rejections)
+        .map_err(io::Error::other)?;
+    let merkle_proof = postfiat_types::bridge_settlement_proof_v1(&hashes, leaf_index, leaves[leaf_index].clone())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     postfiat_types::verify_bridge_exit_merkle_proof_v1(expected_root, &merkle_proof)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -173,6 +176,24 @@ pub fn pfusdc_egress_witness(
         .validate_bounds()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(witness)
+}
+
+pub fn pfusdc_refund_witness(options: PfUsdcCheckpointWitnessOptions, deposit_id: &str)
+    -> io::Result<postfiat_types::ArcRefundWitnessV1> {
+    let store = NodeStore::new(options.data_dir.clone());
+    let checkpoint = pfusdc_checkpoint_witness(options)?;
+    let ledger = store.read_ledger()?;
+    let height = checkpoint.block.header.height;
+    let receipts = receipts_for_block(&store.read_receipts()?, &checkpoint.block.receipt_ids)?;
+    let exits = bridge_exit_leaves_for_block(&store.read_governance()?, &ledger, &receipts, height)?;
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height);
+    let index = rejections.iter().position(|leaf| leaf.deposit_id == deposit_id)
+        .ok_or_else(|| io::Error::other("deposit not cancelled in target block"))?;
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(&exits, &rejections).map_err(io::Error::other)?;
+    let rejection = postfiat_types::bridge_settlement_proof_v1(&hashes, exits.len()+index, rejections[index].clone()).map_err(io::Error::other)?;
+    let root = checkpoint.block.header.bridge_exit_root.as_deref().ok_or_else(|| io::Error::other("missing bridge exit root"))?;
+    postfiat_types::verify_bridge_rejection_proof_v1(root, &rejection).map_err(io::Error::other)?;
+    Ok(postfiat_types::ArcRefundWitnessV1 { checkpoint, rejection })
 }
 
 pub fn pfusdc_checkpoint_witness(

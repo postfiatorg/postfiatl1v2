@@ -267,6 +267,12 @@ pub fn claim_rejected_transfer_fee(
         return receipt;
     }
 
+    // A bound Orchard deposit funding transfer is refused outside its atomic
+    // deposit; claiming its fee there would still debit the signer and consume
+    // the sequence the deposit needs.
+    if transfer.unsigned.orchard_deposit_binding.is_some() {
+        return receipt;
+    }
     if !fee_claim_requested(&receipt, block_height, compatibility) || transfer.validate().is_err() {
         return receipt;
     }
@@ -577,9 +583,11 @@ pub fn claim_rejected_offer_transaction_fee(
         return receipt;
     }
     let unsigned = &transaction.unsigned;
-    let minimum_fee = minimum_offer_transaction_fee_for_ledger(ledger, transaction, block_height);
-    let state_expansion_fee =
-        offer_transaction_state_expansion_fee(ledger, transaction, block_height);
+    let OfferFeeEstimate {
+        state_expansion_fee,
+        minimum_fee,
+        ..
+    } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
     let signing_bytes = unsigned.signing_bytes();
     claim_family_fee(
         genesis,

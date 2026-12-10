@@ -900,6 +900,21 @@ pub(super) fn build_signed_transfer(
     to: String,
     amount: u64,
 ) -> io::Result<SignedTransfer> {
+    build_signed_transfer_with_orchard_deposit_binding(
+        genesis, ledger, data_dir, key_file, to, amount, None,
+    )
+}
+
+/// `build_signed_transfer` whose signature also covers `orchard_deposit_binding`.
+pub(super) fn build_signed_transfer_with_orchard_deposit_binding(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    data_dir: &Path,
+    key_file: Option<PathBuf>,
+    to: String,
+    amount: u64,
+    orchard_deposit_binding: Option<String>,
+) -> io::Result<SignedTransfer> {
     let key_file = read_transfer_key_file(data_dir, key_file)?;
     let sender = ledger.account(&key_file.address).ok_or_else(|| {
         io::Error::new(
@@ -916,7 +931,15 @@ pub(super) fn build_signed_transfer(
             ),
         )
     })?;
-    build_signed_transfer_for_key(genesis, ledger, &key_file, to, amount, sequence)
+    build_signed_transfer_for_key_with_orchard_deposit_binding(
+        genesis,
+        ledger,
+        &key_file,
+        to,
+        amount,
+        sequence,
+        orchard_deposit_binding,
+    )
 }
 
 pub(super) fn build_signed_transfer_for_key(
@@ -926,6 +949,20 @@ pub(super) fn build_signed_transfer_for_key(
     to: String,
     amount: u64,
     sequence: u64,
+) -> io::Result<SignedTransfer> {
+    build_signed_transfer_for_key_with_orchard_deposit_binding(
+        genesis, ledger, key_file, to, amount, sequence, None,
+    )
+}
+
+pub(super) fn build_signed_transfer_for_key_with_orchard_deposit_binding(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    key_file: &DevKeyFile,
+    to: String,
+    amount: u64,
+    sequence: u64,
+    orchard_deposit_binding: Option<String>,
 ) -> io::Result<SignedTransfer> {
     let _sender = ledger.account(&key_file.address).ok_or_else(|| {
         io::Error::new(
@@ -951,6 +988,7 @@ pub(super) fn build_signed_transfer_for_key(
             amount,
             fee,
             sequence,
+            orchard_deposit_binding: orchard_deposit_binding.clone(),
         };
         unsigned
             .validate()
@@ -997,6 +1035,7 @@ pub(super) fn quote_signed_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     unsigned
         .validate()
@@ -3117,6 +3156,25 @@ pub(super) fn receipts_for_block(
 }
 
 pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()> {
+    // Without a journal there is nothing to replay, so do not open the redb writer.
+    // The locked function re-reads the journal under the commit lock.
+    let Some(raw) = store.read_ordered_commit_journal_raw()? else {
+        return Ok(());
+    };
+    // A malformed journal fails here with its own error, before any open.
+    let schema: StoredOrderedCommitJournalSchema =
+        serde_json::from_str(&raw).map_err(invalid_data)?;
+    // Redb before commit lock, where the locked function opens it: the lease
+    // in a transactional mode, and for a delta journal the store that
+    // `transactional_storage_configured` opens in any mode, where the lease is
+    // `None`. Released after the lock.
+    let _store_lease = match store.transactional_store_lease()? {
+        Some(lease) => Some(lease),
+        None if schema.schema == "postfiat-ordered-commit-delta-journal-v1" => {
+            store.configured_transactional_store()?
+        }
+        None => None,
+    };
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(store, &commit_lock)
 }

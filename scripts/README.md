@@ -18,6 +18,7 @@ outside the repository under `~/repos/postfiat-archive/postfiatl1v2/`.
 | `node-account` | Reads account state for an address from the selected local node. |
 | `node-helper-smoke` | Runs the single-node helper path end-to-end and verifies the devnet storage acknowledgement. |
 | `pftl-transfer.py` | One-command Python wrapper for `request_faucet_pft` and `send_pft` with env/flag-driven defaults. |
+| `run-prod-soak` | Runs a four-validator signed-transfer soak on Linux and emits the threshold-gated SOAK stage. See [production soak](../docs/evidence/latency.md#production-soak). |
 | `devnet-up` | Builds and initializes a local multi-validator devnet. |
 | `devnet-submit-transfer` | Submits and applies a transfer batch across the local devnet. |
 | `devnet-cobalt-transition` | Exercises a local Cobalt validator-set transition batch. |

@@ -37,7 +37,7 @@ fn escrow_create_applies_from_batch_and_replays() {
             recipient: recipient.clone(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount: ACCOUNT_RESERVE + 25,
-            condition: "batch-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("batch-secret").unwrap(),
             finish_after: 2,
             cancel_after: 5,
         }),
@@ -101,7 +101,7 @@ fn escrow_create_applies_from_batch_and_replays() {
         &escrow_ids
     );
     let condition_hash =
-        postfiat_types::escrow_condition_hash("batch-secret").expect("condition hash");
+        postfiat_types::escrow_condition_hash(&escrow.condition).expect("condition hash");
     assert_eq!(
         indexes
             .by_condition_hash
@@ -247,7 +247,7 @@ fn escrow_fee_quote_mempool_batch_and_replay_flow() {
             recipient: recipient.clone(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount: ACCOUNT_RESERVE + 30,
-            condition: "mempool-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("mempool-secret").unwrap(),
             finish_after: 1,
             cancel_after: 5,
         });
@@ -407,7 +407,7 @@ fn escrow_restart_replay_preserves_locked_funds_and_release_edges() {
             recipient: recipient.clone(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount: first_escrow_amount,
-            condition: "restart-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("restart-secret").unwrap(),
             finish_after: 4,
             cancel_after: 6,
         }),

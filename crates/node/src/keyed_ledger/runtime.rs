@@ -86,6 +86,22 @@ impl Redo {
     }
 }
 
+/// Bytes of engine state resident in the node: the mirror's byte image, the
+/// decoded ledger charged at the size of the rows it decodes from, and the
+/// encoded non-ledger domains. The engine adds its own index and its live
+/// reservations (staging, WAL records, reads, compaction).
+///
+/// This replaces a whole-process `VmRSS` sample, which also counted verifying
+/// keys, caches and network buffers and halted `submit`, `apply` and reopen
+/// once the process, not the engine, neared the limit.
+pub(super) fn host_state_bytes(mirror: &Mirror, domains: &Domains) -> io::Result<usize> {
+    Ok(host_bytes(mirror.row_bytes(), domains.encoded_bytes()?))
+}
+
+fn host_bytes(row_bytes: usize, domain_bytes: usize) -> usize {
+    row_bytes.saturating_mul(2).saturating_add(domain_bytes)
+}
+
 struct Runtime {
     db: Engine,
     verifier: Arc<Verifier>,
@@ -99,6 +115,20 @@ struct Runtime {
     prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
 }
+
+/// A reopen replays and re-executes every block after the installed cut, and
+/// a sibling process that writes to the engine forces the validator to reopen.
+/// Cut every 32 blocks, and cut synchronously once a background cut is 8
+/// blocks late, so that replay never covers more than `CUT_REPLAY_BOUND_BLOCKS`.
+/// A background cut that is still running at that point is joined first.
+pub(crate) const CUT_INTERVAL_BLOCKS: u64 = 32;
+pub(crate) const CUT_SYNC_LAG_BLOCKS: u64 = 8;
+pub(crate) const CUT_REPLAY_BOUND_BLOCKS: u64 = CUT_INTERVAL_BLOCKS + CUT_SYNC_LAG_BLOCKS;
+/// How long an overdue commit waits for the running background cut.
+const CUT_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Retries of an overdue synchronous cut while another holder has the archive lock.
+const CUT_BUSY_RETRIES: u32 = 5;
+const CUT_BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
 
 static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Runtime>>> = LazyLock::new(Default::default);
 
@@ -117,6 +147,15 @@ impl CutJob {
             .unwrap()
             .clone()
             .map_err(io::Error::other)
+    }
+
+    /// Whether the job finished within `limit`.
+    fn wait_for(&self, limit: std::time::Duration) -> bool {
+        self.ready
+            .wait_timeout_while(self.result.lock().unwrap(), limit, |r| r.is_none())
+            .unwrap()
+            .0
+            .is_some()
     }
 
     fn with_writer<T>(
@@ -322,11 +361,23 @@ impl Runtime {
 
         let wal_redo = Arc::clone(&opening_redo);
         let shared = verifier.clone();
+        // Clones of the configuration share the engine's memory accounting.
+        // While the engine replays its journal on open, the state the
+        // verifier rebuilds is reported block by block, so the replay runs
+        // under the same budget as live submission.
+        let meter = config.clone();
+        let restoring = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let replaying = Arc::clone(&restoring);
         let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| {
             let height = view.height().saturating_add(1);
             let checked = shared
                 .verify(view, bytes)
                 .map_err(|e| invalid(format!("execution at height {height}: {e}")))?;
+            if replaying.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(bytes) = shared.replayed_host_state_bytes()? {
+                    meter.set_host_state_bytes(bytes);
+                }
+            }
             if let Some((_, redo)) = wal_redo
                 .lock()
                 .unwrap()
@@ -375,6 +426,7 @@ impl Runtime {
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
         };
+        restoring.store(false, std::sync::atomic::Ordering::Release);
         verifier.remember_installed_parent(&db.view()?, &ledger, &mirror);
         // A missing record is reconstructed by catch_up using live execution.
         opening_redo.lock().unwrap().take();
@@ -390,7 +442,7 @@ impl Runtime {
             None if db.view()?.height() == 0 => (domains, None),
             None => return Err(invalid("missing published tip evidence")),
         };
-        Ok(Self {
+        let runtime = Self {
             db,
             verifier,
             ledger: Arc::new(ledger),
@@ -402,7 +454,17 @@ impl Runtime {
             check_publication_on_open: true,
             signed_tip,
             prepared: None,
-        })
+        };
+        runtime.account_state()?;
+        Ok(runtime)
+    }
+
+    /// Report the state this runtime holds for the engine, so that the
+    /// engine's memory budget follows engine-owned bytes and nothing else.
+    fn account_state(&self) -> io::Result<()> {
+        self.db
+            .set_host_state_bytes(host_state_bytes(&self.mirror, &self.domains)?);
+        Ok(())
     }
 
     fn capture(&mut self, store: &NodeStore) -> io::Result<CapturedCut> {
@@ -443,37 +505,62 @@ impl Runtime {
             .cloned()
     }
 
-    fn schedule_cut(&mut self, store: &NodeStore, path: &Path) -> io::Result<()> {
+    /// Schedule or install a cut. Returns the running background cut when the
+    /// installed cut is overdue: the caller joins it after releasing the engine
+    /// and calls this again, because that job needs the engine to finish.
+    fn schedule_cut(&mut self, store: &NodeStore, path: &Path) -> io::Result<Option<Arc<CutJob>>> {
         let height = self.domains.history.count;
         let installed = self.db.installed_height();
-        let target = (height / 256 * 256).max(1);
+        let target = (height / CUT_INTERVAL_BLOCKS * CUT_INTERVAL_BLOCKS).max(1);
         if height == 0
-            || self.active_cut().is_some()
             || store.require_engine_writer().is_err()
             || (!self.needs_restart_anchor && installed >= target)
         {
-            return Ok(());
+            return Ok(None);
         }
-        // When a sibling process (such as `rpc-serve` or a `postfiat-node rpc`
-        // child) opens the engine while a background cut is in flight, `PARKED`
-        // invalidates that cut before `finish_checkpoint` can run. Fall back to
-        // a synchronous cut once the WAL falls behind so `CURRENT` always
-        // advances and restart replay stays bounded.
+        // A background cut can be slow, and a sibling process that writes to
+        // the engine while one is in flight invalidates it before
+        // `finish_checkpoint` can run. Fall back to a synchronous cut once the
+        // WAL falls behind so `CURRENT` always advances and restart replay
+        // stays within `CUT_REPLAY_BOUND_BLOCKS`.
+        let lag = height.saturating_sub(installed);
         let sync_fallback = (installed == 0 && height >= 4)
-            || (installed < target && height.saturating_sub(target) >= 64)
-            || (self.needs_restart_anchor && height.saturating_sub(installed) >= 4);
+            || (installed < target && height.saturating_sub(target) >= CUT_SYNC_LAG_BLOCKS)
+            || lag >= CUT_REPLAY_BOUND_BLOCKS
+            || (self.needs_restart_anchor && lag >= 4);
+        if let Some(job) = self.active_cut() {
+            return Ok(sync_fallback.then_some(job));
+        }
         if sync_fallback {
-            if let Err(e) = self.install_cut(store) {
-                if e.kind() != io::ErrorKind::WouldBlock {
-                    eprintln!("synchronous checkpoint fallback: {e}");
-                    self.check_publication_on_open = true;
+            let mut attempt = 0;
+            loop {
+                match self.install_cut(store) {
+                    Ok(()) => break,
+                    // Another holder of the archive lock is building a cut.
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if attempt == CUT_BUSY_RETRIES {
+                            eprintln!(
+                                "synchronous checkpoint fallback: archive lock busy at height \
+                                 {height}; installed cut {installed} is {lag} blocks behind, \
+                                 retrying on the next commit"
+                            );
+                            break;
+                        }
+                        attempt += 1;
+                        std::thread::sleep(CUT_BUSY_BACKOFF);
+                    }
+                    Err(e) => {
+                        eprintln!("synchronous checkpoint fallback: {e}");
+                        self.check_publication_on_open = true;
+                        break;
+                    }
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         let capture = match self.capture(store) {
             Ok(cut) => cut,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
         };
         let job = Arc::new(CutJob::default());
@@ -494,7 +581,7 @@ impl Runtime {
                 worker.ready.notify_all();
             })?;
         self.job = Some(job);
-        Ok(())
+        Ok(None)
     }
 
     fn install_cut(&mut self, store: &NodeStore) -> io::Result<()> {
@@ -536,7 +623,7 @@ impl Runtime {
         let (redb, pending) = writer.engine_recovery_snapshot()?;
         let meta = redb.meta();
         let genesis = &self.verifier.genesis;
-        if meta.genesis_hash != genesis_hash(genesis)
+        if meta.genesis_hash != self.verifier.genesis_hash
             || meta.chain_id != genesis.chain_id
             || meta.protocol_version != genesis.protocol_version
             || meta.scheduled_activation_height != Some(1)
@@ -610,13 +697,25 @@ impl Runtime {
             self.verifier
                 .prepare(&view, &bytes, checked, execution.domains.clone())?;
             drop(view);
-            self.mirror.advance_after(&mut execution.ledger, |_| {
-                self.db.submit(height, id, &bytes)?;
-                Ok(())
-            })?;
+            // The engine checks the state this block leaves resident before
+            // it writes: a block that grows it past the budget fails here
+            // with nothing committed, and an empty or shrinking block passes.
+            let domain_bytes = execution.domains.encoded_bytes()?;
+            let db = &mut self.db;
+            self.mirror
+                .advance_after_sized(&mut execution.ledger, |_, row_bytes| {
+                    db.submit_with_host_state(
+                        height,
+                        id,
+                        &bytes,
+                        host_bytes(row_bytes, domain_bytes),
+                    )?;
+                    Ok(())
+                })?;
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
+            self.account_state()?;
         }
         for (agrees, field) in [
             (
@@ -707,13 +806,19 @@ fn with_runtime_inner<T>(
 ) -> io::Result<T> {
     // All callers acquire redb before the engine. The lease lasts through
     // catch-up, which also uses redb to authenticate the receipt occurrences.
-    let _redb = store.transactional_store()?;
+    let redb = store.transactional_store()?;
     let path = std::fs::canonicalize(store.data_dir())?;
     let mut stores = STORES.lock().unwrap();
     let runtime = match stores.entry(path.clone()) {
         Entry::Occupied(entry) => {
             let cached = entry.into_mut();
+            // A sibling that only read the engine leaves the durable state as
+            // this runtime parked it, and the engine then resumes in place. A
+            // full open authenticates every packed row, so it is kept for a
+            // store that another writer changed.
             if !cached.db.resume_writer()? {
+                #[cfg(test)]
+                REOPENS.with(|count| count.set(count.get() + 1));
                 let mut reopened = Runtime::open(store, genesis, false)?;
                 // A different writer may have taken the lease without advancing the block.
                 if cached.signed_tip == reopened.signed_tip
@@ -728,16 +833,104 @@ fn with_runtime_inner<T>(
         }
         Entry::Vacant(entry) => entry.insert(Runtime::open(store, genesis, false)?),
     };
-    runtime.run_and_park(|runtime| {
+    let (result, overdue) = runtime.run_and_park(|runtime| {
         if runtime.verifier.genesis != *genesis {
             return Err(invalid("engine cache bound to different genesis"));
         }
         runtime.catch_up(store)?;
         let result = run(runtime)?;
-        if allow_cut {
-            runtime.schedule_cut(store, &path)?;
+        let overdue = if allow_cut {
+            runtime.schedule_cut(store, &path)?
+        } else {
+            None
+        };
+        Ok((result, overdue))
+    })?;
+    drop(stores);
+    drop(redb);
+    if let Some(job) = overdue {
+        // The commit is durable. A failed overdue cut is retried by the next one.
+        if let Err(e) = finish_overdue_cut(store, &path, &job) {
+            eprintln!("overdue checkpoint: {e}");
         }
-        Ok(result)
+    }
+    Ok(result)
+}
+
+/// Join the background cut that left the installed cut overdue, then install
+/// synchronously if it did not bring the installed cut up to date. The job
+/// needs the engine to finish, so the caller must hold neither lock.
+fn finish_overdue_cut(store: &NodeStore, path: &Path, job: &CutJob) -> io::Result<()> {
+    if !job.wait_for(CUT_JOIN_TIMEOUT) {
+        eprintln!(
+            "overdue checkpoint: background cut still running after {CUT_JOIN_TIMEOUT:?}; \
+             retrying on the next commit"
+        );
+        return Ok(());
+    }
+    let _redb = store.transactional_store()?;
+    let mut stores = STORES.lock().unwrap();
+    let Some(runtime) = stores.get_mut(path) else {
+        return Ok(());
+    };
+    // A store that another writer changed is reopened by the next operation.
+    if !runtime.db.resume_writer()? {
+        return Ok(());
+    }
+    runtime.run_and_park(|runtime| runtime.schedule_cut(store, path).map(drop))
+}
+
+#[cfg(test)]
+thread_local! {
+    static REOPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Full reopens of a cached runtime performed on this thread.
+#[cfg(test)]
+pub(crate) fn reopen_count_for_test() -> u64 {
+    REOPENS.get()
+}
+
+/// What a sibling process does to read the ledger: open its own engine handle,
+/// catch up, and park. With `install_cut` it also writes, by installing a cut.
+/// Returns the height it read.
+#[cfg(test)]
+pub(crate) fn sibling_read_for_test(
+    store: &NodeStore,
+    genesis: &Genesis,
+    install_cut: bool,
+) -> io::Result<u64> {
+    let _redb = store.transactional_store()?;
+    let mut sibling = Runtime::open(store, genesis, false)?;
+    sibling.run_and_park(|runtime| {
+        runtime.catch_up(store)?;
+        if install_cut {
+            runtime.install_cut(store)?;
+        }
+        Ok(runtime.domains.history.count)
+    })
+}
+
+/// Stand in for a slow background cut that is then invalidated: capture a cut
+/// now, hold it (and the archive lock) for `hold`, and drop it without installing.
+#[cfg(test)]
+pub(crate) fn abandon_slow_cut_for_test(
+    store: &NodeStore,
+    genesis: &Genesis,
+    hold: std::time::Duration,
+) -> io::Result<()> {
+    with_runtime(store, genesis, |runtime| {
+        assert!(runtime.active_cut().is_none());
+        let cut = runtime.capture(store)?;
+        let job = Arc::new(CutJob::default());
+        runtime.job = Some(job.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(cut);
+            *job.result.lock().unwrap() = Some(Err("abandoned by fixture".into()));
+            job.ready.notify_all();
+        });
+        Ok(())
     })
 }
 

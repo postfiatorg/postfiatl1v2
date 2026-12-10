@@ -683,7 +683,7 @@ fn settle_transfer_with_origin(
 
 fn owned_version_reserved(ledger: &LedgerState, input: &postfiat_types::OwnedObjectRef) -> bool {
     ledger.fastpay_recovery_reveals.iter().any(|row| row.certificate.inputs().contains(input))
-        || ledger.fastpay_version_fences.iter().any(|row| row.inputs.contains(input))
+        || ledger.fastpay_input_fenced(input)
 }
 
 /// Issued objects name their owner account so issuer and holder policies also apply in custody.
@@ -858,6 +858,23 @@ fn prepare_owned_transfer_with_cap_v2(
     prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None, None).map(|(inputs, _)| inputs)
 }
 
+/// Pruning retains a global floor for retired fences. A fence still in the
+/// ledger can require a higher version for this particular output ID.
+fn fastpay_object_mint_version(ledger: &LedgerState, id: &str) -> Result<u64, OwnedTransferError> {
+    let Some(floor) = ledger.fastpay_mint_version else {
+        return Ok(1);
+    };
+    let highest = ledger.fastpay_version_fences.iter()
+        .flat_map(|fence| &fence.inputs)
+        .filter(|input| input.id == id)
+        .map(|input| input.version)
+        .max();
+    match highest {
+        Some(version) => Ok(floor.max(version.checked_add(1).ok_or(OwnedTransferError::Overflow)?)),
+        None => Ok(floor),
+    }
+}
+
 fn prepare_fastpay_transfer(
     ledger: &LedgerState,
     order: &postfiat_types::OwnedTransferOrder,
@@ -939,7 +956,10 @@ fn prepare_fastpay_transfer(
     }
     let asset = issued.or(asset).ok_or(OwnedTransferError::EmptyInputs)?;
     let account = fastpay_creation_account(ledger, owner_pubkey_hex, certified)?;
-    let created = owned_transfer_outputs_for_account(account, owner_pubkey_hex, order, lock_id)?;
+    let mut created = owned_transfer_outputs_for_account(account, owner_pubkey_hex, order, lock_id)?;
+    for object in &mut created {
+        object.version = fastpay_object_mint_version(ledger, &object.id)?;
+    }
     let mut output_ids = std::collections::BTreeSet::new();
     for (output, object) in order.outputs.iter().zip(&created) {
         if ledger.everyday_key_owners.is_some()
@@ -1114,8 +1134,8 @@ fn settle_fastpay_unwrap(
         }
         Some(postfiat_types::OwnedObject {
             owner_address: common_input_owner(ledger, &consume_indices),
+            version: fastpay_object_mint_version(ledger, &id)?,
             id,
-            version: 1,
             owner_pubkey_hex: owner_pubkey_hex.to_string(),
             value: change,
             asset: order.asset.clone(),
@@ -1413,6 +1433,7 @@ pub fn wrap_to_owned(
     if ledger.everyday_key_owners.is_some() && owner_address.is_none() {
         return Err(OwnedTransferError::NotOwner);
     }
+    let version = fastpay_object_mint_version(ledger, &object_id)?;
     {
         let account = ledger
             .account_mut(from_address)
@@ -1425,7 +1446,7 @@ pub fn wrap_to_owned(
     let obj = postfiat_types::OwnedObject {
         owner_address,
         id: object_id,
-        version: 1,
+        version,
         owner_pubkey_hex,
         value: amount,
         asset,
@@ -1626,8 +1647,8 @@ fn apply_owned_deposit_for_profile(
     }
     let object = postfiat_types::OwnedObject {
         owner_address,
+        version: fastpay_object_mint_version(ledger, &object_id)?,
         id: object_id,
-        version: 1,
         owner_pubkey_hex: owner_key,
         value: deposit.amount_atoms,
         asset: deposit.asset.clone(),

@@ -374,6 +374,7 @@ pub fn wallet_sign_transfer_from_fields_with_fee_limit<'a>(
         amount: fields.amount,
         fee: fields.fee,
         sequence: fields.sequence,
+        orchard_deposit_binding: None,
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();

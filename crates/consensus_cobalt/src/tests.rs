@@ -3344,6 +3344,9 @@
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
@@ -5252,5 +5255,137 @@
             unknown
         );
         postfiat_types::solana_exit::set_second_release_for_tests(None);
+    }
+
+    #[test]
+    fn full_linkage_enforces_liveness_bound_and_allows_unanimous_t0() {
+        let domain = test_domain();
+        let make_uniform_graph = |n: usize, t_s: usize, q_s: usize, version: u64, prev: Option<String>| {
+            let members = validators(n);
+            let s = build_essential_subset(&domain, members.clone(), t_s, q_s, Vec::new(), 1, None)
+                .expect("safety-valid essential subset");
+            let views = members
+                .iter()
+                .map(|v| build_trust_view(&domain, v, version, vec![s.clone()], "").unwrap())
+                .collect();
+            build_trust_graph(&domain, version, root('a'), 1, prev, views).unwrap()
+        };
+
+        // Unanimous (n_S = 4, q_S = 4, t_S = 0) satisfies q_S + t_S <= n_S:
+        // fully linked under zero faults and accepted for non-uniform governance certification.
+        let unanimous_graph = make_uniform_graph(4, 0, 4, 1, None);
+        let unanimous_report =
+            analyze_trust_graph(&domain, &unanimous_graph, &CobaltFaultModel::default())
+                .expect("analyze unanimous graph");
+        assert_eq!(unanimous_report.linked_pairs.len(), 6);
+        assert_eq!(unanimous_report.fully_linked_pairs.len(), 6);
+        assert!(unanimous_report.unsafe_pairs.is_empty());
+        let proposal = propose_nonuniform_governance_amendment(
+            &domain,
+            &unanimous_graph,
+            GOVERNANCE_KIND_VALIDATOR_SET,
+            4,
+        )
+        .expect("propose on unanimous graph");
+        certify_nonuniform_governance_amendment(
+            &domain,
+            &unanimous_graph,
+            &unanimous_report,
+            "validator-0",
+            &proposal,
+            validators(4),
+            1,
+        )
+        .expect("unanimous t_S = 0 graph certifies governance");
+
+        // Boundary-live BFT subsets (q_S + t_S <= n_S) are fully linked.
+        for (n, t_s, q_s) in [(4, 1, 3), (5, 1, 4), (6, 1, 5), (6, 1, 4)] {
+            let graph = make_uniform_graph(n, t_s, q_s, 1, None);
+            let report = analyze_trust_graph(&domain, &graph, &CobaltFaultModel::default())
+                .expect("analyze live BFT graph");
+            let expected_pairs = n * (n - 1) / 2;
+            assert_eq!(report.fully_linked_pairs.len(), expected_pairs);
+            assert!(report.unsafe_pairs.is_empty());
+        }
+
+        // Liveness-violating subsets (q_S + t_S > n_S, e.g. n_S=4, q_S=4, t_S=1 and n_S=6, q_S=5, t_S=2)
+        // remain structurally valid for safety-linkage classification (per oracle-contract.md),
+        // but fully_linked_shared_subset marks every pair unsafe ("linked but not fully linked for liveness")
+        // and blocks both non-uniform governance certification and lifecycle activation.
+        for (n, t_s, q_s) in [(4, 1, 4), (5, 1, 5), (6, 2, 5)] {
+            let graph = make_uniform_graph(n, t_s, q_s, 1, None);
+            let report = analyze_trust_graph(&domain, &graph, &CobaltFaultModel::default())
+                .expect("analyze non-live graph");
+            let expected_pairs = n * (n - 1) / 2;
+            assert_eq!(report.linked_pairs.len(), expected_pairs);
+            assert!(report.fully_linked_pairs.is_empty());
+            assert_eq!(report.unsafe_pairs.len(), expected_pairs);
+            assert!(report
+                .unsafe_pairs
+                .iter()
+                .all(|pair| pair.reason == "linked but not fully linked for liveness"));
+
+            let proposal = propose_nonuniform_governance_amendment(
+                &domain,
+                &graph,
+                GOVERNANCE_KIND_VALIDATOR_SET,
+                n as u32,
+            )
+            .expect("propose on non-live graph");
+            let cert_err = certify_nonuniform_governance_amendment(
+                &domain,
+                &graph,
+                &report,
+                "validator-0",
+                &proposal,
+                validators(n),
+                1,
+            )
+            .expect_err("non-live graph must not certify governance");
+            assert!(
+                cert_err.contains("unsafe pairs"),
+                "unexpected cert error for (n={n}, q={q_s}, t={t_s}): {cert_err}"
+            );
+        }
+
+        // Lifecycle transition that drops a live subset and leaves only a shared non-live
+        // (n_S = 4, q_S = 4, t_S = 1) subset is rejected even though all views share the subset ID.
+        let shared_live =
+            build_essential_subset(&domain, validators(4), 0, 4, Vec::new(), 1, None).unwrap();
+        let shared_non_live =
+            build_essential_subset(&domain, validators(4), 1, 4, Vec::new(), 1, None).unwrap();
+        let dual_views: Vec<TrustView> = validators(4)
+            .iter()
+            .map(|v| {
+                build_trust_view(
+                    &domain,
+                    v,
+                    1,
+                    vec![shared_live.clone(), shared_non_live.clone()],
+                    "",
+                )
+                .unwrap()
+            })
+            .collect();
+        let dual_graph =
+            build_trust_graph(&domain, 1, root('a'), 1, None, dual_views).unwrap();
+        assert!(analyze_trust_graph(&domain, &dual_graph, &CobaltFaultModel::default())
+            .unwrap()
+            .unsafe_pairs
+            .is_empty());
+        let non_live_only_view =
+            build_trust_view(&domain, "validator-0", 2, vec![shared_non_live], "").unwrap();
+        let lifecycle_err = build_trust_view_update_transition(
+            &domain,
+            &dual_graph,
+            non_live_only_view,
+            2,
+            &CobaltFaultModel::default(),
+        )
+        .expect_err("lifecycle transition leaving only shared non-live subset must fail");
+        assert!(
+            lifecycle_err.contains("unsafe before activation"),
+            "unexpected lifecycle error: {lifecycle_err}"
+        );
     }
 

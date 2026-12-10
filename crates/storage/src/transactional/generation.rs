@@ -366,6 +366,12 @@ impl NodeStore {
                 self.integrity_key.clone(),
             )?)
         } else {
+            #[cfg(debug_assertions)]
+            if directory.join(TRANSACTIONAL_DATABASE_FILE).exists()
+                && !super::lease::shared_store_is_open(&directory)
+            {
+                crate::lock_order::assert_lease_before_commit_lock(&self.data_dir);
+            }
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
         #[cfg(feature = "ledger-engine")]
@@ -432,6 +438,26 @@ impl NodeStore {
         (!self.read_only)
             .then(|| validated_handle(&self.data_dir))
             .flatten()
+    }
+
+    /// The store [`Self::transactional_storage_configured`] opens, in any
+    /// backend mode, or `None` when the database file does not exist. Held
+    /// before `.ordered-commit.lock` by callers whose work under the lock
+    /// asks `transactional_storage_configured` in a mode where
+    /// [`Self::transactional_store_lease`] returns `None`.
+    /// `None` for a read-only store, as [`Self::transactional_store_lease`].
+    pub fn configured_transactional_store(&self) -> io::Result<Option<Arc<TransactionalStore>>> {
+        if self.read_only {
+            return Ok(None);
+        }
+        if let Some(store) = self.live_transactional_store() {
+            return Ok(Some(store));
+        }
+        let directory = self.transactional_database_directory()?;
+        if !directory.join(TRANSACTIONAL_DATABASE_FILE).exists() {
+            return Ok(None);
+        }
+        Ok(Some(self.transactional_store()?))
     }
 
     pub fn transactional_storage_configured(&self) -> io::Result<bool> {
