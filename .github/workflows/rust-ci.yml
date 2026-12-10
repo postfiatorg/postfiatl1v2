@@ -53,6 +53,8 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
       - name: Keyed commit burns a direct FastPay fee once
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_burns_a_direct_fastpay_fee_once
+      - name: Keyed commit accepts a governance block with a direct FastPay effect
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_accepts_a_governance_block_with_a_direct_effect
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
       - name: Zero-wait cold start of the keyed profile

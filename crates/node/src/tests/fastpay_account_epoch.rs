@@ -79,7 +79,16 @@ fn replay_and_restart_recovery() {
 #[test]
 fn keyed_commit_burns_a_direct_fastpay_fee_once() {
     for fee in [0, 1] {
-        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee)));
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee), false));
+    }
+}
+
+/// The same direct unwrap, anchored by a certified governance block with one
+/// account-policy action, on the same root-key keyed chain, with fee 0 and fee 1.
+#[test]
+fn keyed_commit_accepts_a_governance_block_with_a_direct_effect() {
+    for fee in [0, 1] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee), true));
     }
 }
 
@@ -93,12 +102,18 @@ fn on_large_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
-    exercise_epoch_mode(transactional, deposit_only, None);
+    exercise_epoch_mode(transactional, deposit_only, None, false);
 }
 
 /// `keyed_fee` runs the keyed ledger engine from height 1 and stops after one
-/// block anchoring a direct FastPay unwrap with that fee.
-fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Option<u64>) {
+/// block anchoring a direct FastPay unwrap with that fee; `governance_anchor`
+/// makes that block a governance batch scheduling a future everyday-key retirement.
+fn exercise_epoch_mode(
+    transactional: bool,
+    deposit_only: bool,
+    keyed_fee: Option<u64>,
+    governance_anchor: bool,
+) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
     let first = root_dir.join("validator-0");
@@ -360,22 +375,40 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Optio
             native_pft_live_total(&parent.read_ledger().unwrap(), &parent.read_shielded().unwrap())
                 .unwrap();
         owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
-        let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
-            .unwrap()
-            .batch;
         let batch_file = first.join("keyed-fee.batch.json");
-        atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
-        let block_cert = certify(&first, &batch_file, BATCH_KIND_TRANSPARENT);
+        if governance_anchor {
+            let approval: postfiat_types::root_accounts::GovernanceApproval =
+                serde_json::from_value(serde_json::json!(
+                    {"nonce": 1, "inclusion_height": tip + 1, "retire_everyday_at": tip + 11}
+                ))
+                .unwrap();
+            let id = postfiat_types::root_accounts::account_policy_batch_id(
+                domain.chain_hash, &domain.genesis, &approval,
+            )
+            .unwrap();
+            let mut policy = GovernanceActionBatch::new(id, Vec::new());
+            policy.root_approval = Some(approval);
+            governor.approve(&domain, &mut policy, "account-governor", 0).unwrap();
+            atomic_write(&batch_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+        } else {
+            let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
+                .unwrap()
+                .batch;
+            atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        }
+        let kind = if governance_anchor { BATCH_KIND_GOVERNANCE } else { BATCH_KIND_TRANSPARENT };
+        let block_cert = certify(&first, &batch_file, kind);
         let mut results = Vec::new();
         for dir in [&first, &fresh] {
-            let receipts = apply_batch(ApplyBatchOptions {
+            let options = ApplyBatchOptions {
                 data_dir: dir.clone(),
                 batch_file: batch_file.clone(),
                 certificate_file: Some(block_cert.clone()),
-            })
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            assert_eq!(receipts.len(), 1, "{receipts:?}");
-            assert!(receipts[0].accepted, "{receipts:?}");
+            };
+            let receipts = if governance_anchor { apply_governance_batch(options) } else { apply_batch(options) }
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            assert_eq!(receipts.len(), 1 + usize::from(governance_anchor), "{receipts:?}");
+            assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
             assert_eq!(receipts[0].tx_id, postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
             assert_eq!(receipts[0].fee_burned, fee);
             let store = NodeStore::new(dir);
