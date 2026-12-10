@@ -5543,3 +5543,133 @@ fn compact_certificates_cross_activation_and_restore_from_snapshot() {
     assert!(report.verified);
     assert_eq!(report.block_count as usize, net.blocks(0).len());
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(dead_code)]
+#[path = "../tests/common/fastpay_root_fixture.rs"]
+mod fastpay_root_fixture;
+
+/// A text recovery reveal committed at A-1 and retried after the next block
+/// switched to compact gets its finality; an uncommitted text reveal at A is
+/// refused before admission.
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fastpay_text_filing_retried_after_the_switch_gets_its_finality() {
+    use fastpay_root_fixture::*;
+    let root = fresh_temp_dir("fastpay-text-retry");
+    let activation = 8;
+    let (dir, genesis, _, faucet, key, _, inputs, receiver) = setup_seeded_root_chain_with(
+        &root,
+        "chain",
+        4,
+        &make_committee_members(4),
+        2,
+        Some(activation),
+    );
+    let store = NodeStore::new(&dir);
+    let members = registered_members_of(&dir);
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let mut ledger = store.read_ledger().unwrap();
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+    store.write_ledger(&ledger).unwrap();
+    let reveal = |input: &postfiat_types::OwnedObjectRef| {
+        build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            vec![input.clone()],
+            &[],
+            "PFT",
+            vec![],
+            4,
+            6,
+            12,
+            members.len(),
+        )
+    };
+    let (committed, uncommitted) = (reveal(&inputs[0]), reveal(&inputs[1]));
+    let commit_next = |dir: &Path| {
+        let path = dir.join("retry-batch.json");
+        postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+            data_dir: dir.to_path_buf(),
+            batch_file: path.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+            data_dir: dir.to_path_buf(),
+            certificate_file: Some(batch_certificate(dir, &path)),
+            batch_file: path,
+        })
+        .unwrap();
+        assert!(receipts[0].accepted, "{receipts:?}");
+        receipts[0].clone()
+    };
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    commit_next(&dir);
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation - 1);
+    postfiat_node::admit_fastlane_primary_to_mempool(&dir, committed.clone()).unwrap();
+    let receipt = commit_next(&dir);
+    let accepted_codes =
+        postfiat_execution::fastlane_primary::fastlane_primary_accepted_receipt_codes(
+            &committed.operation,
+        );
+    assert!(
+        accepted_codes.contains(&receipt.code.as_str()),
+        "{receipt:?}"
+    );
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+
+    let submit = |filing: &postfiat_types::FastLanePrimaryTransactionV1| {
+        let request = RpcRequest::new(
+            "retry",
+            "mempool_submit_fastlane_primary_finality",
+            serde_json::json!({ "fastlane_primary_json": serde_json::to_string(filing).unwrap() }),
+        );
+        let submit = parse_loop_submit(&request, &dir)
+            .expect("a loop submit")
+            .expect("parsed");
+        committed_finality_or_form_refusal(&dir, &submit)
+    };
+    match submit(&committed) {
+        Ok(FinalityProbe::Confirmed(finality)) => {
+            assert!(finality.receipt.accepted, "{finality:?}");
+            assert_eq!(finality.block.header.height, activation - 1);
+        }
+        _ => panic!("the committed text reveal gets its finality"),
+    }
+    match submit(&uncommitted) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_protocol_error");
+            assert!(message.contains("must be compact"), "{message}");
+        }
+        Ok(_) => panic!("an uncommitted text reveal at A is refused"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn registered_members_of(
+    dir: &Path,
+) -> Vec<(
+    String,
+    postfiat_crypto_provider::signature::SignatureKeyPair,
+)> {
+    let keys: postfiat_node::ValidatorKeyFile =
+        serde_json::from_slice(&std::fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap()).unwrap();
+    keys.validators
+        .into_iter()
+        .map(|v| {
+            (
+                v.node_id,
+                postfiat_crypto_provider::signature::SignatureKeyPair {
+                    scheme: postfiat_types::root_accounts::EVERYDAY,
+                    public_key: postfiat_crypto_provider::hex_to_bytes(&v.public_key_hex).unwrap(),
+                    private_key: postfiat_crypto_provider::hex_to_bytes(&v.private_key_hex)
+                        .unwrap()
+                        .into(),
+                },
+            )
+        })
+        .collect()
+}
