@@ -14,9 +14,9 @@ use postfiat_node::{
     init_chain_from_genesis_file, propose_batch, read_consensus_v2_safety_state,
     read_stored_consensus_v2_qc, try_verify_profile_precommit_target_from_prepare_lock,
     validate_profile_vote_target, verified_consensus_v2_commit_cache_hits,
-    verify_consensus_v2_commit_for_block, write_consensus_v2_block_certificate_file, BatchProposalOptions, BlockProposerOptions,
-    GenesisFaucetKeyTarget, InitFromGenesisFileOptions, ValidatorKeyFile, ValidatorKeyRecord,
-    VerifiedBlockCertificateFile, VALIDATOR_KEYS_FILE,
+    verify_consensus_v2_commit_for_block, write_consensus_v2_block_certificate_file,
+    BatchProposalOptions, BlockProposerOptions, GenesisFaucetKeyTarget, InitFromGenesisFileOptions,
+    ValidatorKeyFile, ValidatorKeyRecord, VerifiedBlockCertificateFile, VALIDATOR_KEYS_FILE,
 };
 use postfiat_ordering_fast::consensus_v2_qc_ref;
 use postfiat_types::{root_accounts, ConsensusV2Phase, Genesis};
@@ -307,8 +307,9 @@ fn profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_mi
         Some(prepare_qc.clone()),
         "create_consensus_v2_precommit_vote must persist prepare_qc on remote validator"
     );
-    let safety = read_consensus_v2_safety_state(&fleet.validator_dirs[prepared_peer_idx], &domain, 1)
-        .expect("safety state");
+    let safety =
+        read_consensus_v2_safety_state(&fleet.validator_dirs[prepared_peer_idx], &domain, 1)
+            .expect("safety state");
     assert_eq!(safety.highest_precommit_round, Some(v2_proposal.round));
 
     // 5. Commit assembly + deduplicated verify_consensus_v2_commit_for_block + tamper rejection.
@@ -395,11 +396,16 @@ fn profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_mi
     )
     .expect("from_profile_commit");
     let cert_path = fleet.dir.join("h1.certificate.json");
-    write_consensus_v2_block_certificate_file(&cert_path, verified_cert.as_block_certificate_file())
-        .expect("write certificate");
+    write_consensus_v2_block_certificate_file(
+        &cert_path,
+        verified_cert.as_block_certificate_file(),
+    )
+    .expect("write certificate");
     assert!(Path::new(&cert_path).is_file());
     // Ensure hex_to_bytes stays referenced if needed; avoid unused import warnings.
-    assert!(!hex_to_bytes(&verified_cert.as_block_certificate_file().certificate_id)
-        .unwrap()
-        .is_empty());
+    assert!(
+        !hex_to_bytes(&verified_cert.as_block_certificate_file().certificate_id)
+            .unwrap()
+            .is_empty()
+    );
 }

@@ -61,5 +61,5 @@ measurement above `PF_SOAK_MAX_P95_MS` (default 500) or
 used. Supply the output file directly to the SOAK stage consumer.
 
 Local reference runs on the same release build include the
-[60-block smoke](../../benchmarks/prod-soak/smoke-60.json) and
-[200-block height comparison](../../benchmarks/prod-soak/height-200.json).
+[60-block smoke](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/prod-soak/smoke-60.json) and
+[200-block height comparison](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/prod-soak/height-200.json).

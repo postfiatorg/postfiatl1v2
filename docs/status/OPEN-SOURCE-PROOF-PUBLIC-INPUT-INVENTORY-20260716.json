@@ -5,7 +5,7 @@
   "source_hashes": {
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
-    "crates/privacy_orchard/src/verify.rs": "0d364c5c749466b77bbf8dcb17dbc796603a0ad8849d8bffeac5de45a6f07549",
+    "crates/privacy_orchard/src/verify.rs": "97ff87b19dc77da471a3a16b057112ddfdc50d4f820a60d127637756fbb7c075",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -101,11 +101,11 @@
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
-    "crates/types/src/pfusdc_tier4_types.rs": "c15c961086468d7048010f19b3f757e11fd74c0d2ce1360410a248730afb0c36",
-    "crates/execution/src/nav_vault_asset_execution.rs": "38b7b36cc18d46be4bbdd9e362a1859f616e5e28d2531e6cd810f276bd32cd82",
+    "crates/types/src/pfusdc_tier4_types.rs": "165ce660c82c237c6c8cd2abc50e80d63742b2dd85dfdb8bf5e9c21522062982",
+    "crates/execution/src/nav_vault_asset_execution.rs": "0c7c86883510add91089fafe84b36e2cfd88cb708c085b720caca114693b2477",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
-    "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
+    "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
     "crates/pft_lane_proofs/src/lib.rs": "de212851a3c6ee33d7c7ed8e966184a553aa4e8e628d29a75d7285aaf6f83286",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
     "crates/types/src/external_lane_egress_types.rs": "161aee4edd3db26e44132276d8e6d9f3b390198119ecc43b79c5dc3ec4c89f07",
@@ -115,11 +115,11 @@
     "programs/pfusdc-eth-mainnet-ingress/Cargo.lock": "06d5e683afcf1f0b708dacab9e43ce5a8ffac1b46dcc1ce82c933a65053c0082",
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
-    "crates/types/src/account_owned_asset_types.rs": "6a1aa795cf010733982da570b5a23bcb160e4549309d52ef6db95488482d274d",
-    "crates/types/src/market_nav_asset_types.rs": "81a4261f7671dd7281cec7d4c0ed25648cd107ed293cf80792d174dc22d46b46",
+    "crates/types/src/account_owned_asset_types.rs": "c9ebb760489fd0e97720d46577b8d3059288666ff8eb12b50634e458bcb28eac",
+    "crates/types/src/market_nav_asset_types.rs": "523d6eae94c670c8943193c71fe8813787503d616bd1f39d5dee97889979837c",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "1854df7290799dbb5e0b3ddcb6083a640682c1c0cbfab2598075c41b65881885"
+    "crates/node/src/execution_actions.rs": "79aafc27c310514f1c231d0c95b34897643ac69ec82c3b2b41eba5fa3c3a85c4"
   },
   "systems": [
     {
@@ -1313,8 +1313,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x007c8d50c8d6291cd68582bc1aca13be935994bdbeb83fbc3037f35e19b21d30",
-      "elf_sha256": "1a868c387c0b4755ccaf48324addaedad357b121166688d102f8674498561baf",
+      "program_vkey": "0x002f7fa1a195867af45ff7abb1e46e2c7fdc70f530699c993147316c785f58c9",
+      "elf_sha256": "1dbbee2f2752ca4c33930c09eafd7c4c819f12d2e3138a8b8743026d7644c61f",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1729,6 +1729,20 @@
     "branch": "fastpay-compact-recovery-filing",
     "sources": {
       "crates/node/src/execution_actions.rs": "PR #604 changes three calls so that each passes the genesis FastPay profile rules (the compact recovery filing activation height): account_direct::settle in execute_transparent_batch_with_limits and in execute_ordered_shielded_block now take FastPayFenceRules::at(genesis, fee activation height, block height) instead of the fee activation height alone, and the FastPay recovery bootstrap in execute_governance_actions calls execute_fastpay_recovery_governance_update_with_profile_rules_v1 with the genesis profile rules at the block height. None of the three is on the Ethereum mainnet pfUSDC ingress path; the ingress route policy selection and proof public inputs are unchanged. The pin is refreshed after the merge of origin/main 9e06a5f97 (PR #659 FastPay pruning), which changes no ingress path either."
+    }
+  },
+  "arc_recovery_and_execution_source_refresh": {
+    "date": "2026-12-10",
+    "branch": "fix/main-checks-20261210",
+    "scope": "Seven pins differ from #631 after the 9 and 10 December merges (#651, #653, #655, #656, #658, #659, #660, #664) and this branch's formatting commit e08ed755b. Arc header sync and rejection refunds add independent proof statements and program keys; Orchard deposit authorization and some replicated state commitments also change. The two dedicated Arc ELFs are committed. The two new Arc recovery guests (header sync, refund) are not classified in the inventory's systems yet. This source read did not rebuild a guest, derive a key, reproduce a proof or check a deployment.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "#651/#655/#656/#664 dispatch governed DEX budgeting, escrow rules, deposit liveness, Solana history pruning and NAV scaling. #658 resolves cancellation against the deposit's authorized policy and gates refund-enabled bootstrap. #659 brackets execution and replay with staged FastPay pruning. #660 selects native funding and AssetOrchard delivery checks by height/profile. Roll out the node rules at activation; no public-input layout change, and the Ethereum deposit policy selector and proof field list are unchanged. Formatting commit e08ed755b also reindented the archive replay body and spread call arguments, and #675 rewrites one boolean condition of with_fastpay_block_pruning for clippy without changing its result.",
+      "crates/privacy_orchard/src/verify.rs": "#653 caches the same upstream verifying key. #660 adds the fixed deposit funding-binding domain postfiat.privacy.orchard.deposit.funding-binding.v1 and a SHA3-384 digest of unsigned bundle effects, which the funding transfer signs before the bundle is authorized against the transfer. Rebuild/update deposit builders and validators for activation; unbound native deposits are refused after it. The Orchard circuit key is not replaced. Formatting commit e08ed755b also rewrapped two calls.",
+      "crates/types/src/pfusdc_tier4_types.rs": "#656 conditionally extends the replicated Arc anchor bytes with tags 13-18. #658 adds opt-in tag 19, the 142-byte deposit-free Arc header-sync statement, and a 130-byte rejection leaf committing policy hash, route binding and deposit ID in that order. A refund guest commits the leaf preimage followed by existing checkpoint bytes. The voted tree can append ordered rejections after withdrawals; update state writers and witness builders for mixed trees. For a genesis carrying fields unknown to the refund guest, rebuild a compatible guest, derive its key and redeploy the verifier to match it.",
+      "crates/types/src/account_owned_asset_types.rs": "#658 permits a terminal cancelled record only for Arc-finality deposits under the existing terminal height/challenge constraints. Status validation changes; no public-input layout change: recipient, evidence, route-binding and deposit-ID encodings do not change.",
+      "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "#658 adds the new verifyDepositRejection(bytes,bytes) view and the public ARC_REFUND_PROGRAM_VKEY getter. The view checks the refund prefix and checkpoint, and verifies all bytes under 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9. It does not consume the deposit or advance the checkpoint. Refunds need a newly deployed verifier and a refund-capable vault with corresponding governed route bindings. Existing withdrawal and checkpoint methods, programVKey, events and verifier storage are unchanged.",
+      "crates/types/src/market_nav_asset_types.rs": "#655 validates a lowercase escrow-condition digest; #658 admits cancelled deposit status; #659 adds an optional committed FastPay mint-version floor to the state-root preimage. Update nodes and state readers so they agree on that state at activation. The chain/token route allowlist does not change.",
+      "crates/execution/src/nav_vault_asset_execution.rs": "#656 changes deposit admission/renewal. #658 adds native header-sync verification under the header-sync program key 0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee and gated cancellation of unconsumed Arc deposits. Use the dedicated recovery guests and updated prover; header sync does not replace the governed deposit key. #664's activated NAV valuation scale changes packet overlays and settlement amounts: affected settlement proofs and reserve packets are recomputed."
     }
   }
 }

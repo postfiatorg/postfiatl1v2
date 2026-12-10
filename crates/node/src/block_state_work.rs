@@ -370,7 +370,11 @@ mod tests {
     }
 
     fn pay_new_account(data_dir: &Path) -> io::Result<MempoolEntry> {
-        pay(data_dir, &create_dev_key_file().expect("key").address, 1_000)
+        pay(
+            data_dir,
+            &create_dev_key_file().expect("key").address,
+            1_000,
+        )
     }
 
     fn node(chain_id: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -436,9 +440,13 @@ mod tests {
 
         // Far from the cap a payment that creates an account is admitted,
         // proposed and applied, and it grows the state.
-        let empty = postfiat_storage::ledger_state_file_bytes(&store.read_ledger().expect("ledger"))
-            .expect("size");
-        assert_eq!(exhausted_state_file_bytes(&store, Some(&genesis)).unwrap(), None);
+        let empty =
+            postfiat_storage::ledger_state_file_bytes(&store.read_ledger().expect("ledger"))
+                .expect("size");
+        assert_eq!(
+            exhausted_state_file_bytes(&store, Some(&genesis)).unwrap(),
+            None
+        );
         pay_new_account(&data_dir).expect("admission far from the cap");
         batch(&data_dir, "grow.batch.json").expect("proposal far from the cap");
         let receipts = apply_batch(ApplyBatchOptions {
@@ -485,7 +493,10 @@ mod tests {
             assert!(error.to_string().contains("growth headroom"), "{error}");
             assert!(!data_dir.join("refused.batch.json").exists());
             let mempool = store.read_mempool().expect("mempool");
-            assert!(mempool.pending.iter().all(|entry| entry.tx_id != queued.tx_id));
+            assert!(mempool
+                .pending
+                .iter()
+                .all(|entry| entry.tx_id != queued.tx_id));
             assert!(mempool.is_empty());
 
             // A batch that does not grow the state is still proposable, and
@@ -497,15 +508,29 @@ mod tests {
             assert_eq!(refusal(Some(grown), &LedgerState::empty()), None);
             let mut larger = ledger.clone();
             larger.collected_private_fees.insert("fee".into(), 7);
-            assert!(refusal(Some(grown), &larger).unwrap().contains("growth headroom"));
-            assert_eq!(refusal(None, &larger), None, "the keyed engine has no such bound");
+            assert!(refusal(Some(grown), &larger)
+                .unwrap()
+                .contains("growth headroom"));
+            assert_eq!(
+                refusal(None, &larger),
+                None,
+                "the keyed engine has no such bound"
+            );
             // The same three states decide admission.
             let admission = |after: &LedgerState| {
                 admission_state_growth_refusal(&store, &ledger, after).map(|(_, code, _)| code)
             };
             assert_eq!(admission(&larger), Some("state_size_limit"));
-            assert_eq!(admission(&ledger), None, "a neutral transaction is admitted");
-            assert_eq!(admission(&LedgerState::empty()), None, "so is a shrinking one");
+            assert_eq!(
+                admission(&ledger),
+                None,
+                "a neutral transaction is admitted"
+            );
+            assert_eq!(
+                admission(&LedgerState::empty()),
+                None,
+                "so is a shrinking one"
+            );
         });
 
         // The state the guard kept is unchanged and the chain is at the same tip.
@@ -523,10 +548,11 @@ mod tests {
         let (_dir, data_dir) = node("postfiat-state-shrink-test");
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
-        let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key").address;
-        let balance = |ledger: &LedgerState, address: &str| {
-            ledger.account(address).expect("account").balance
-        };
+        let faucet = read_transfer_key_file(&data_dir, None)
+            .expect("faucet key")
+            .address;
+        let balance =
+            |ledger: &LedgerState, address: &str| ledger.account(address).expect("account").balance;
 
         // Far from the cap: an account holding half of the faucet's balance.
         let saver = create_dev_key_file().expect("key").address;
@@ -536,7 +562,10 @@ mod tests {
         let ledger = store.read_ledger().expect("ledger");
         let finalized = size(&ledger);
         let left = balance(&ledger, &faucet);
-        assert!(left > 100_000_000, "the faucet balance has digits to lose: {left}");
+        assert!(
+            left > 100_000_000,
+            "the faucet balance has digits to lose: {left}"
+        );
 
         with_state_file_limit(finalized + finalized / 16, || {
             assert_eq!(
@@ -558,7 +587,10 @@ mod tests {
             let shrinking = pay(&data_dir, &saver, left - 1_000_000)
                 .expect("a shrinking transaction is admitted near the cap");
             let mempool = store.read_mempool().expect("mempool");
-            assert!(mempool.pending.iter().any(|entry| entry.tx_id == shrinking.tx_id));
+            assert!(mempool
+                .pending
+                .iter()
+                .any(|entry| entry.tx_id == shrinking.tx_id));
 
             // Growth stays refused behind it, and the shrinking transaction
             // is proposed and applied under the same cap.
@@ -607,11 +639,18 @@ mod tests {
                 None,
                 "the finalized state of {finalized} bytes is below the headroom of {limit}"
             );
-            assert_eq!(finalized_state_file_bytes(&store, Some(&genesis)).unwrap(), Some(finalized));
+            assert_eq!(
+                finalized_state_file_bytes(&store, Some(&genesis)).unwrap(),
+                Some(finalized)
+            );
 
             // Selection takes a prefix that fits instead of all eight.
             let proposed = batch(&data_dir, "jump.batch.json").expect("a block is still proposed");
-            assert_eq!(proposed.transactions.len(), 4, "the batch was split in half");
+            assert_eq!(
+                proposed.transactions.len(),
+                4,
+                "the batch was split in half"
+            );
             // Nothing was dropped: the other half stays queued.
             let mempool = store.read_mempool().expect("mempool");
             assert_eq!(mempool.pending.len(), 4);
@@ -633,11 +672,17 @@ mod tests {
             // whole batch is refused only when it alone passes the cap. A
             // single transaction that does so is dropped by the caller.
             let post = store.read_ledger().expect("ledger");
-            assert_eq!(batch_state_size_refusal(Some(finalized), &post).unwrap(), None);
+            assert_eq!(
+                batch_state_size_refusal(Some(finalized), &post).unwrap(),
+                None
+            );
             let refusal = with_state_file_limit_inner(applied - 1, || {
                 batch_state_size_refusal(Some(baseline), &post).unwrap()
             });
-            assert!(refusal.expect("refusal").contains("past the"), "one batch past the cap");
+            assert!(
+                refusal.expect("refusal").contains("past the"),
+                "one batch past the cap"
+            );
         });
     }
 }

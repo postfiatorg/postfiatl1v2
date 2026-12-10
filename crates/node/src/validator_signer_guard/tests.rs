@@ -625,8 +625,8 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
     // Atomic view abort: after a durable timeout at (7, 4), fresh same-round
     // prepare and precommit votes are refused even across a signer restart.
     for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
-        let error = reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(7, 4, phase))
-            .unwrap_err();
+        let error =
+            reserve_code(&guard, CONSENSUS_V2_VOTE_CONTEXT, &vote_bytes(7, 4, phase)).unwrap_err();
         assert!(error.contains("validator_signer_stale_round"), "{error}");
     }
     // Later rounds still sign in forward phase order: prepare -> precommit -> timeout.

@@ -229,7 +229,7 @@ pub(super) fn with_fastpay_block_pruning(
     effects: &[postfiat_types::FastPayVersionFenceV1],
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
 ) -> io::Result<Vec<Receipt>> {
-    if !activation.is_some_and(|start| height >= start) {
+    if activation.is_none_or(|start| height < start) {
         return execute(ledger);
     }
     // With no pending direct settlement, even a full legacy parent can admit
@@ -253,8 +253,22 @@ pub(super) fn execute_transparent_batch_with_limits(
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
     with_fastpay_block_pruning(
-        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
-        block_height, effects, |ledger| execute_transparent_batch_with_limits_inner(genesis, governance, ledger, batch, block_height, asset_execution_compatibility, shielded, effects),
+        ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block_height,
+        effects,
+        |ledger| {
+            execute_transparent_batch_with_limits_inner(
+                genesis,
+                governance,
+                ledger,
+                batch,
+                block_height,
+                asset_execution_compatibility,
+                shielded,
+                effects,
+            )
+        },
     )
 }
 
@@ -767,7 +781,9 @@ fn governed_vault_bridge_route_target(
                 require_active: true,
             }
         }
-        AssetTransactionOperation::ArcDepositCancel(op) => deposit_target(&op.asset_id, &op.evidence_root)?,
+        AssetTransactionOperation::ArcDepositCancel(op) => {
+            deposit_target(&op.asset_id, &op.evidence_root)?
+        }
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
             deposit_target(&operation.asset_id, &operation.evidence_root)?
         }
@@ -930,7 +946,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
-        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(
+            governance.dex_fill_budget_v1_activation_height(),
+        )
         .with_orchard_deposit_binding_v1_activation_height(
             governance.orchard_deposit_binding_v1_activation_height(),
         )
@@ -1002,7 +1020,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
-        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(
+            governance.dex_fill_budget_v1_activation_height(),
+        )
         .with_orchard_deposit_binding_v1_activation_height(
             governance.orchard_deposit_binding_v1_activation_height(),
         )
@@ -1106,168 +1126,173 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
         );
     }
     with_fastpay_block_pruning(
-        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
-        block.header.height, &block.fastpay_pre_state_effects, |ledger| {
-        let orchard_balances = shielded
-            .orchard
-            .as_ref()
-            .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
-        // Same fee-claim and memo rules as live execution of the certified block.
-        let compatibility = transparent_block_fee_claim_compatibility(compatibility, governance);
-        let block_height = block.header.height;
-        migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+        ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block.header.height,
+        &block.fastpay_pre_state_effects,
+        |ledger| {
+            let orchard_balances = shielded
+                .orchard
+                .as_ref()
+                .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
+            // Same fee-claim and memo rules as live execution of the certified block.
+            let compatibility =
+                transparent_block_fee_claim_compatibility(compatibility, governance);
+            let block_height = block.header.height;
+            migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
 
-        let mut protective = protective_receipts(
-            genesis,
-            governance,
-            orchard_balances,
-            ledger,
-            batch,
-            block_height,
-            compatibility,
-        );
-        let mut receipts = Vec::with_capacity(batch.transaction_count());
-        for transfer in &batch.transactions {
-            let receipt = execute_transfer_with_compatibility(
+            let mut protective = protective_receipts(
                 genesis,
-                ledger,
-                transfer,
-                block_height,
-                compatibility,
-            );
-            receipts.push(claim_rejected_transfer_fee(
-                genesis,
-                ledger,
-                transfer,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for payment in &batch.payments_v2 {
-            let receipt = execute_payment_v2_with_compatibility(
-                genesis,
-                ledger,
-                payment,
-                block_height,
-                compatibility,
-            );
-            receipts.push(claim_rejected_payment_v2_fee(
-                genesis,
-                ledger,
-                payment,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.asset_transactions {
-            if transaction.unsigned.uses_root_authority() {
-                receipts.push(
-                    protective
-                        .pop_front()
-                        .expect("one receipt per protective edit"),
-                );
-                continue;
-            }
-            let receipt_index = receipts.len();
-            let receipt = execute_asset_transaction_for_archive_replay(
-                genesis,
-                ledger,
-                transaction,
-                block,
-                receipt_index,
                 governance,
                 orchard_balances,
-            )?;
-            receipts.push(claim_rejected_asset_transaction_fee(
-                genesis,
                 ledger,
-                transaction,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.atomic_swap_transactions {
-            let receipt = execute_atomic_swap_transaction_with_compatibility(
-                genesis,
-                ledger,
-                transaction,
+                batch,
                 block_height,
                 compatibility,
             );
-            receipts.push(claim_rejected_atomic_swap_fee(
-                genesis,
-                ledger,
-                transaction,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.fastlane_primary_transactions {
-            receipts.push(execute_fastlane_primary_for_chain_with_compatibility(
-                genesis,
-                ledger,
-                transaction,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.escrow_transactions {
-            let receipt = execute_escrow_transaction_with_compatibility(
-                genesis,
-                ledger,
-                transaction,
-                block_height,
-                compatibility,
-            );
-            receipts.push(claim_rejected_escrow_transaction_fee(
-                genesis,
-                ledger,
-                transaction,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.nft_transactions {
-            let receipt = execute_nft_transaction_with_compatibility(
-                genesis,
-                ledger,
-                transaction,
-                block_height,
-                compatibility,
-            );
-            receipts.push(claim_rejected_nft_transaction_fee(
-                genesis,
-                ledger,
-                transaction,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        for transaction in &batch.offer_transactions {
-            let receipt = execute_offer_transaction_with_compatibility(
-                genesis,
-                ledger,
-                transaction,
-                block_height,
-                compatibility,
-            );
-            receipts.push(claim_rejected_offer_transaction_fee(
-                genesis,
-                ledger,
-                transaction,
-                receipt,
-                block_height,
-                compatibility,
-            ));
-        }
-        Ok(receipts)
-    })
+            let mut receipts = Vec::with_capacity(batch.transaction_count());
+            for transfer in &batch.transactions {
+                let receipt = execute_transfer_with_compatibility(
+                    genesis,
+                    ledger,
+                    transfer,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_transfer_fee(
+                    genesis,
+                    ledger,
+                    transfer,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for payment in &batch.payments_v2 {
+                let receipt = execute_payment_v2_with_compatibility(
+                    genesis,
+                    ledger,
+                    payment,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_payment_v2_fee(
+                    genesis,
+                    ledger,
+                    payment,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.asset_transactions {
+                if transaction.unsigned.uses_root_authority() {
+                    receipts.push(
+                        protective
+                            .pop_front()
+                            .expect("one receipt per protective edit"),
+                    );
+                    continue;
+                }
+                let receipt_index = receipts.len();
+                let receipt = execute_asset_transaction_for_archive_replay(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block,
+                    receipt_index,
+                    governance,
+                    orchard_balances,
+                )?;
+                receipts.push(claim_rejected_asset_transaction_fee(
+                    genesis,
+                    ledger,
+                    transaction,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.atomic_swap_transactions {
+                let receipt = execute_atomic_swap_transaction_with_compatibility(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_atomic_swap_fee(
+                    genesis,
+                    ledger,
+                    transaction,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.fastlane_primary_transactions {
+                receipts.push(execute_fastlane_primary_for_chain_with_compatibility(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.escrow_transactions {
+                let receipt = execute_escrow_transaction_with_compatibility(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_escrow_transaction_fee(
+                    genesis,
+                    ledger,
+                    transaction,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.nft_transactions {
+                let receipt = execute_nft_transaction_with_compatibility(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_nft_transaction_fee(
+                    genesis,
+                    ledger,
+                    transaction,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            for transaction in &batch.offer_transactions {
+                let receipt = execute_offer_transaction_with_compatibility(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                );
+                receipts.push(claim_rejected_offer_transaction_fee(
+                    genesis,
+                    ledger,
+                    transaction,
+                    receipt,
+                    block_height,
+                    compatibility,
+                ));
+            }
+            Ok(receipts)
+        },
+    )
 }
 
 fn archived_bridge_claim_supply_compatibility(
@@ -3134,11 +3159,18 @@ fn execute_governance_actions(
                 }
             }
             if let Some(state) = activation.arc_finality_bootstrap.as_ref() {
-                if state.deposit_refunds_enabled && [
-                    governance.pfusdc_arc_recovery_v1_activation_height(),
-                    governance.bridge_exit_root_activation_height(),
-                ].iter().any(|h| h.is_none_or(|h| h == 0 || h > block_height)) {
-                    return Err("Arc refunds require active recovery and bridge exit root amendments".into());
+                if state.deposit_refunds_enabled
+                    && [
+                        governance.pfusdc_arc_recovery_v1_activation_height(),
+                        governance.bridge_exit_root_activation_height(),
+                    ]
+                    .iter()
+                    .any(|h| h.is_none_or(|h| h == 0 || h > block_height))
+                {
+                    return Err(
+                        "Arc refunds require active recovery and bridge exit root amendments"
+                            .into(),
+                    );
                 }
                 if ledger
                     .arc_finality_state(&state.route_profile_hash, state.route_epoch)
@@ -4108,12 +4140,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
                 .and_then(|height| u32::try_from(height).ok())
                 .unwrap_or(0)
         }
-        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => {
-            governance
-                .pfusdc_arc_recovery_v1_activation_height()
-                .and_then(|height| u32::try_from(height).ok())
-                .unwrap_or(0)
-        }
+        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => governance
+            .pfusdc_arc_recovery_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => governance
             .orchard_ingress_binding_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -5254,8 +5284,24 @@ pub(super) fn execute_ordered_shielded_block(
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
     with_fastpay_block_pruning(
-        ledger, postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
-        height, effects, |ledger| execute_ordered_shielded_block_inner(genesis, ledger, shielded, batch, height, compatibility, governance, archive, check_atomic, effects),
+        ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        height,
+        effects,
+        |ledger| {
+            execute_ordered_shielded_block_inner(
+                genesis,
+                ledger,
+                shielded,
+                batch,
+                height,
+                compatibility,
+                governance,
+                archive,
+                check_atomic,
+                effects,
+            )
+        },
     )
 }
 

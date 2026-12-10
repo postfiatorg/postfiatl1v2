@@ -73,7 +73,9 @@ const UNSIGNED_BURN = [
     ['chain_id', 'string'], ['genesis_hash', 'string'], ['protocol_version', 'u32'],
     ['address_namespace', 'string'], ['transaction_kind', 'string'],
     ['signature_algorithm_id', 'string'], ['source', 'string'], ['fee', 'u64'],
-    ['sequence', 'u64'], ['operation', 'const:asset_burn'], ['owner', 'string'],
+    ['sequence', 'u64'], ['operation', 'const:asset_burn'],
+    // AssetBurnOperation.orchard_delivery: first operation field, omitted when None (#660).
+    ['orchard_delivery', 'hex96', true], ['owner', 'string'],
     ['issuer', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
 ];
 const SIGNED_BURN = [
@@ -138,9 +140,10 @@ function serializeField(value, type, at) {
         if (value !== type.slice(6)) throw refusal(400, 'private_action_malformed', `${at} must be ${type.slice(6)}`);
         return JSON.stringify(value);
     }
-    if (type === 'string' || type === 'hex128') {
+    if (type === 'string' || type === 'hex128' || type === 'hex96') {
         if (typeof value !== 'string' || LONE_SURROGATE.test(value)
-            || (type === 'hex128' && !/^[0-9a-f]{32}$/.test(value))) {
+            || (type === 'hex128' && !/^[0-9a-f]{32}$/.test(value))
+            || (type === 'hex96' && !HEX96.test(value))) {
             throw refusal(400, 'private_action_malformed', `${at} is malformed`);
         }
         return JSON.stringify(value);

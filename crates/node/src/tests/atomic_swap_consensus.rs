@@ -1811,6 +1811,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     .expect("commit atomic journal setup batch");
     assert_eq!(setup_receipts.len(), 12);
     assert!(setup_receipts.iter().all(|receipt| receipt.accepted));
+    // From fastpay_pruning_v1 (height 1 on a new chain) every block enables fence-aware minting.
+    setup_ledger.fastpay_mint_version = Some(1);
     assert_eq!(
         seed_store.read_ledger().expect("read setup ledger"),
         setup_ledger

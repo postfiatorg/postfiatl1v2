@@ -1128,7 +1128,7 @@ pub fn prune_finalized_fastpay_records(
     height: u64,
     direct_effects: &[postfiat_types::FastPayVersionFenceV1],
 ) {
-    if !activation.is_some_and(|start| height >= start) || ledger.fastpay_version_fences.is_empty()
+    if activation.is_none_or(|start| height < start) || ledger.fastpay_version_fences.is_empty()
     {
         return;
     }
