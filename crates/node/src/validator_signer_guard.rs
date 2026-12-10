@@ -627,8 +627,12 @@ impl SignerGuard {
     }
 
     /// FastPay rules at the next height this guard knows of (its highest
-    /// signed round or its floor); `LEGACY` without a trusted genesis or
-    /// height.
+    /// signed round plus one, or its floor); `LEGACY` without a trusted
+    /// genesis or height. The guard holds no trusted committed height (an
+    /// imported export's committed height only raises the marks), so this
+    /// can lead the chain by a block after an uncommitted proposal or lag it
+    /// after missed rounds. Node admission checks the real tip, so the
+    /// difference affects liveness, never block validity.
     pub(super) fn fastpay_rules(&self) -> postfiat_types::FastPayProfileRules {
         let floor = self.consensus.lock().ok().and_then(|state| {
             let signed = state.families.values().map(|mark| mark.height + 1).max();

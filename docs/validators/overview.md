@@ -88,6 +88,14 @@ users remains open. This does not establish deployment on the recorded fleet.
 Since #423 and #432, `safe_rollout` installs a staged signer unit, starts it
 before transport and RPC, and checks the roster of a two-user host from the
 signer's own directory ([Safe Validator Rollout](../runbooks/safe-validator-rollout.md)).
+On a chain whose genesis sets `fastpay_compact_recovery_activation_height`,
+start the signer with `--genesis-file` (the chain's genesis); without it the
+signer's FastPay guard keeps the 16-input limit after that height. The guard
+does not read the chain: it takes the next height from its highest signed
+round (or its floor) plus one. A signer that signed an uncommitted proposal
+at the height before activation allows up to 64 inputs one block early, and
+one that missed rounds keeps 16 until it signs again; node admission uses the
+real tip, so this affects liveness only.
 Since #390, chain creation writes no spendable faucet key into a validator
 data directory, and release builds have no `faucet` command or RPC method;
 since #418, `init` needs an explicit faucet target and release transfers an
