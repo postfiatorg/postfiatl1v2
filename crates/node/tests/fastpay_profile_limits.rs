@@ -1514,20 +1514,98 @@ fn root_fastpay_largest_block_of_anchored_effects_against_block_limits() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Read2 F1: a block-anchored pre-state effect is checked with the profile
-/// rules of its anchoring block's height (`FastPayFenceRules::at`, which
-/// takes `Genesis::fastpay_profile_rules_at`), and runs through the same
-/// `apply_owned_transfer_certificate_v3_with_fee_v1` as the fence replay.
-/// Without the field a quorum-signed 17-input certificate is refused at
-/// every height (main's 16); with the field at 8 it is refused when anchored
-/// at 7 and accepted when anchored at 8.
+/// The confirmed consensusless fence a block anchors for `cert`.
+fn confirmed_fence(
+    committee: &FastPayRecoveryCommitteeV1,
+    cert: &OwnedTransferCertificateV3,
+    decided_at_height: u64,
+) -> FastPayVersionFenceV1 {
+    FastPayVersionFenceV1 {
+        schema: FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+        operation: FastPayOperationKindV1::Transfer,
+        origin: FastPayFenceOriginV1::Consensusless,
+        committee_epoch: committee.committee_epoch,
+        registry_root: committee.registry_root.clone(),
+        lock_id: cert.order.recovery.lock_id.clone(),
+        inputs: cert.order.inputs.clone(),
+        decision: FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: postfiat_execution::fastpay_transfer_order_digest_v3(&cert.order),
+            certificate_digest: postfiat_execution::fastpay_transfer_certificate_digest_v3(cert)
+                .unwrap(),
+        },
+        certificate: Some(FastPayCertificateV1::Transfer(cert.clone())),
+        decided_at_height,
+        next_versions: cert
+            .order
+            .inputs
+            .iter()
+            .map(|input| OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version + 1,
+            })
+            .collect(),
+    }
+}
+
+/// Proposes the next block on `dir` carrying `effects` as a block built
+/// elsewhere would (the requester's effects on the current tip).
+fn propose_with_effects(
+    dir: &Path,
+    genesis: &Genesis,
+    faucet: &RootBackup,
+    key: &EverydayBackup,
+    receiver: &str,
+    effects: &[FastPayVersionFenceV1],
+) -> std::io::Result<postfiat_node::BlockProposalFile> {
+    use postfiat_node::*;
+    submit_ordinary_transfer(dir, genesis, faucet, key, receiver);
+    let batch = dir.join("effects-batch.json");
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: dir.to_path_buf(),
+        batch_file: batch.clone(),
+        max_transactions: 1,
+    })?;
+    let tip = NodeStore::new(dir).read_chain_tip()?;
+    let proposer = block_proposer(BlockProposerOptions {
+        data_dir: dir.into(),
+        block_height: tip.height + 1,
+        view: 0,
+    })?
+    .proposer;
+    propose_batch_with_required_parent_and_effects_with_timings(
+        BatchProposalOptions {
+            data_dir: dir.into(),
+            verify_block_log: false,
+            batch_kind: Some("transparent".into()),
+            batch_file: batch,
+            proposal_file: dir.join("effects-proposal.json"),
+            view: Some(0),
+            timeout_certificate_file: None,
+            key_file: Some(dir.join(VALIDATOR_KEYS_FILE)),
+            validator_id: Some(proposer),
+        },
+        &RequiredBlockParent {
+            height: tip.height,
+            block_hash: tip.block_hash,
+            state_root: tip.state_root,
+        },
+        effects,
+    )
+    .map(|report| report.proposal)
+}
+
+/// Read2 F1, through the real block paths: a quorum-signed 17-input
+/// certificate valid for the parents of blocks 7 and 8 is refused when a
+/// block at 7 carries it and accepted at 8 (switch-on height 8), where the
+/// committed block replays from the archive; without the field it is
+/// refused at both. An expired certificate is refused at 8.
 #[test]
 fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
     for activation in [None, Some(8)] {
         let name = format!("anchored-{activation:?}");
-        let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
+        let (dir, genesis, _, faucet, key, _, inputs, receiver) = setup_seeded_root_chain_with(
             &root,
             &name,
             4,
@@ -1537,55 +1615,92 @@ fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
         );
         let members = registered_members(&dir);
         let committee = build_committee(&genesis, &members, 1, 50);
-        let mut base = NodeStore::new(&dir).read_ledger().unwrap();
+        let store = NodeStore::new(&dir);
+        let mut base = store.read_ledger().unwrap();
         base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
-        let reveal = build_signed_reveal(
-            &key,
-            &committee,
-            &members,
-            inputs,
-            &[],
-            "PFT",
-            vec![],
-            4,
-            6,
-            9,
-            members.len(),
-        );
-        let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
-            certificate: FastPayCertificateV1::Transfer(certificate),
-        } = reveal.operation
-        else {
-            unreachable!()
-        };
-        assert_eq!(certificate.order.inputs.len(), 17);
-        let domain = committee.certificate_domain();
-        let public = committee.validator_public_keys();
-        let anchored = |anchor_height: u64| {
-            let context = FastPayRecoveryVerificationContext {
-                validator_public_keys: &public,
-                expected_domain: &domain,
-                committee_epoch: 1,
-                policy: base.fastpay_recovery_policy.as_ref().unwrap(),
-                quorum: committee.quorum,
-                profile_rules: genesis.fastpay_profile_rules_at(anchor_height),
+        store.write_ledger(&base).unwrap();
+        let certificate = |valid_from, expires, closes| {
+            let reveal = build_signed_reveal(
+                &key,
+                &committee,
+                &members,
+                inputs.clone(),
+                &[],
+                "PFT",
+                vec![],
+                valid_from,
+                expires,
+                closes,
+                members.len(),
+            );
+            let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(cert),
+            } = reveal.operation
+            else {
+                unreachable!()
             };
-            postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
-                &mut base.clone(),
-                &certificate,
-                context,
-                certificate.order.recovery.valid_from_height,
-                false,
-            )
+            assert_eq!(cert.order.inputs.len(), 17);
+            cert
         };
-        for anchor in [7, 8, 100] {
-            let result = anchored(anchor);
-            match activation {
-                Some(a) if anchor >= a => assert!(result.is_ok(), "{anchor}: {result:?}"),
-                _ => assert!(
-                    matches!(result, Err(OwnedTransferError::ResourceLimitExceeded)),
-                    "{anchor}: {result:?}"
-                ),
+        let (live, expired) = (certificate(6, 12, 15), certificate(4, 6, 9));
+        advance_to(&dir, &genesis, &faucet, &key, &receiver, 6);
+        for (tip, cert) in [(6, &live), (7, &live), (7, &expired)] {
+            assert_eq!(store.read_chain_tip().unwrap().height, tip);
+            let copy = root.join(format!(
+                "{name}-{tip}-{}",
+                cert.order.recovery.expires_at_height
+            ));
+            copy_dir_recursive(&dir, &copy);
+            let fence = confirmed_fence(&committee, cert, cert.order.recovery.valid_from_height);
+            let proposed =
+                propose_with_effects(&copy, &genesis, &faucet, &key, &receiver, &[fence]);
+            // The direct path on a second copy of the same tip.
+            fs::remove_dir_all(&copy).unwrap();
+            copy_dir_recursive(&dir, &copy);
+            let direct = postfiat_node::owned_apply_v3_typed(
+                NodeOptions {
+                    data_dir: copy.clone(),
+                },
+                cert.clone(),
+                &members[0].0,
+            );
+            let accepted = activation == Some(8) && tip == 7 && std::ptr::eq(cert, &live);
+            assert_eq!(proposed.is_ok(), accepted, "{tip}: {:?}", proposed.err());
+            assert_eq!(direct.is_ok(), accepted, "{tip}: {:?}", direct.err());
+            if !accepted {
+                let (proposed, direct) = (
+                    proposed.unwrap_err().to_string(),
+                    direct.unwrap_err().to_string(),
+                );
+                if std::ptr::eq(cert, &live) {
+                    assert!(proposed.contains("ResourceLimitExceeded"), "{proposed}");
+                    assert!(direct.contains("resource limit exceeded"), "{direct}");
+                } else {
+                    assert!(direct.contains("Expired"), "{direct}");
+                }
+            }
+            if accepted {
+                // The locally held effect is anchored by the committed block 8,
+                // and a peer at 7 without it applies that certified block.
+                let peer = root.join(format!("{name}-peer"));
+                copy_dir_recursive(&dir, &peer);
+                advance_to(&copy, &genesis, &faucet, &key, &receiver, 8);
+                let blocks = NodeStore::new(&copy).read_blocks().unwrap();
+                let block = blocks.blocks.last().unwrap();
+                assert_eq!(block.header.height, 8);
+                assert_eq!(block.fastpay_pre_state_effects.len(), 1);
+                postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+                    data_dir: peer.clone(),
+                    batch_file: copy.join("advance.json"),
+                    certificate_file: Some(copy.join("test-certificate.json")),
+                })
+                .unwrap();
+                let tip = |dir: &Path| NodeStore::new(dir).read_chain_tip().unwrap();
+                assert_eq!(tip(&peer).state_root, tip(&copy).state_root);
+                assert_eq!(tip(&peer).height, 8);
+            }
+            if tip == 6 {
+                advance_to(&dir, &genesis, &faucet, &key, &receiver, 7);
             }
         }
     }
