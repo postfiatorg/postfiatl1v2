@@ -191,7 +191,7 @@ fn semantic_value(l: &LedgerState) -> serde_json::Value {
 proptest! {
     #[test]
     fn round_trip_every_namespace(
-        multiplicity in prop::collection::vec(0..4usize, 59),
+        multiplicity in prop::collection::vec(0..4usize, 60),
         map_key in ".{0,12}",
     ) {
         // Each seed row is a typed, synthetic storage value. Consensus validity
@@ -434,7 +434,7 @@ fn complete_row_codec_matches_frozen_fixture() {
     }
     assert_eq!(
         postfiat_crypto_provider::bytes_to_hex(&hash.finalize()),
-        "b41152810938cb55722557448dda8bf8020b13fe9447f4b61a74efe7341a80097d193aab48b78d0e4be9de8bc0b9579e"
+        "ff1545f72f9f03271902c64a471cfaa463f0fdb35f883321e9ad4b6e6ca19cf32b54d47aba7966db7851e12bb96b83bc"
     );
 }
 

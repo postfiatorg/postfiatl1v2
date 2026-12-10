@@ -184,6 +184,24 @@ enum Command {
         #[arg(long)]
         prove: bool,
     },
+    /// Execute or Groth16-prove a deposit-free Arc header witness.
+    ArcHeaderSync {
+        #[arg(long)]
+        witness: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        prove: bool,
+    },
+    /// Execute or Groth16-prove a finalized Arc deposit cancellation witness.
+    ArcRefund {
+        #[arg(long)]
+        witness: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        prove: bool,
+    },
     /// Execute or Groth16-prove a canonical PFTL egress witness.
     Egress {
         /// Frozen ELF for the selected verifier release. Default: embedded pfETH ELF.
@@ -289,6 +307,16 @@ async fn main() -> Result<()> {
             output_dir,
             prove,
         } => prove_arc_ingress(witness, output_dir, prove).await,
+        Command::ArcHeaderSync {
+            witness,
+            output_dir,
+            prove,
+        } => prove_arc_recovery(witness, output_dir, prove, true).await,
+        Command::ArcRefund {
+            witness,
+            output_dir,
+            prove,
+        } => prove_arc_recovery(witness, output_dir, prove, false).await,
         Command::Egress {
             elf,
             egress_release,
@@ -520,6 +548,39 @@ fn route_profile_info(profile_path: PathBuf, output: Option<PathBuf>) -> Result<
         fs::write(path, &encoded)?;
     }
     println!("{}", String::from_utf8(encoded)?);
+    Ok(())
+}
+
+async fn prove_arc_recovery(path: PathBuf, output: PathBuf, prove: bool, header: bool) -> Result<()> {
+    #[cfg(debug_assertions)]
+    anyhow::ensure!(!prove, "Groth16 proving requires a --release build");
+    let input = fs::read(path)?;
+    let (elf, values, cbor) = if header {
+        let witness = serde_json::from_slice(&input)?;
+        let values = pfusdc_arc_ingress_program::verify_arc_header_sync_v1(&witness)
+            .map_err(|e| anyhow::anyhow!("{}", e.code()))?;
+        (Elf::Static(include_bytes!("../../../programs/pfusdc-arc-ingress/elf/pfusdc-arc-header-sync")),
+         values, serde_cbor::to_vec(&witness)?)
+    } else {
+        let witness = serde_json::from_slice(&input)?;
+        let values = postfiat_pfusdc_proofs::verify_arc_refund_v1(&witness).map_err(anyhow::Error::msg)?;
+        (Elf::Static(include_bytes!("../../../programs/pfusdc-egress/elf/pfusdc-arc-refund")),
+         values, serde_cbor::to_vec(&witness)?)
+    };
+    let client = ProverClient::from_env().await;
+    let mut stdin = SP1Stdin::new();
+    stdin.write_vec(cbor);
+    let (executed, _) = client.execute(elf.clone(), stdin.clone()).await?;
+    anyhow::ensure!(executed.to_vec() == values, "Arc recovery statement mismatch");
+    fs::create_dir_all(&output)?;
+    fs::write(output.join("public-values.bin"), &values)?;
+    if prove {
+        let pk = client.setup(elf).await?;
+        let proof = client.prove(&pk, stdin).groth16().await?;
+        client.verify(&proof, pk.verifying_key(), None)?;
+        anyhow::ensure!(proof.public_values.to_vec() == values, "Arc proof output mismatch");
+        fs::write(output.join("proof-calldata.bin"), proof.bytes())?;
+    }
     Ok(())
 }
 

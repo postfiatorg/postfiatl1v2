@@ -118,6 +118,36 @@ impl RootBackup {
     pub fn public_key(&self, domain: &Domain) -> Result<Vec<u8>> {
         Ok(self.restore(domain)?.public_key)
     }
+    /// Derive the canonical 32-byte X-Wing message-key seed (Contract C1 §4.3)
+    /// from the root backup's 32-byte master entropy via RFC 5869 HKDF-SHA256:
+    /// `HKDF-SHA256(ikm = entropy, salt = chain_id, info = "postfiat-l1-v2/message-key/v1", L = 32)`.
+    pub fn derive_message_key_seed(&self, chain_id: &str) -> Result<Zeroizing<[u8; 32]>> {
+        if self.profile != 1
+            || chain_id.is_empty()
+            || chain_id.len() > 255
+            || self.chain_id != chain_id
+        {
+            return Err("backup domain or chain_id mismatch");
+        }
+        let key = signature::root_key_from_seeds(&root_seeds(&self.entropy));
+        if RootAddress::derive(
+            self.general_hash,
+            key.public_key
+                .as_slice()
+                .try_into()
+                .expect("root public key size"),
+        ) != self.address
+        {
+            return Err("backup address mismatch");
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        let (mut prk, hkdf) =
+            Hkdf::<sha2::Sha256>::extract(Some(chain_id.as_bytes()), &self.entropy);
+        prk.as_mut_slice().zeroize();
+        hkdf.expand(b"postfiat-l1-v2/message-key/v1", seed.as_mut())
+            .expect("valid HKDF output length");
+        Ok(seed)
+    }
     pub fn sign_governance_relay(
         &self,
         domain: &Domain,
@@ -174,10 +204,18 @@ impl EverydayBackup {
     }
 
     pub fn generate_for(id: &str) -> Result<Self> {
+        let seed = random_entropy()?;
+        Self::from_seed_for(id, &seed)
+    }
+
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self> {
+        Self::from_seed_for(EVERYDAY.algorithm_id(), seed)
+    }
+
+    pub fn from_seed_for(id: &str, seed: &[u8; 32]) -> Result<Self> {
         let scheme =
             postfiat_types::root_accounts::everyday_scheme(id).ok_or("unknown everyday scheme")?;
-        let seed = random_entropy()?;
-        let key = Self::derive(scheme, &seed)?;
+        let key = Self::derive(scheme, seed)?;
         Ok(Self {
             profile: if scheme == EVERYDAY { 1 } else { 2 },
             scheme: scheme.algorithm_id().into(),
@@ -349,15 +387,22 @@ fn sign_hash_witness(
     context: &[u8],
     message: &[u8],
 ) -> std::result::Result<Vec<u8>, signature::SignatureError> {
-    let started = std::time::Instant::now();
-    let result = signature::sign(ROOT, secret, context, message);
-    if std::env::var_os("POSTFIAT_ROOT_SIGN_TIMING").is_some() {
-        eprintln!(
-            "root_signature_microseconds={}",
-            started.elapsed().as_micros()
-        );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let started = std::time::Instant::now();
+        let result = signature::sign(ROOT, secret, context, message);
+        if std::env::var_os("POSTFIAT_ROOT_SIGN_TIMING").is_some() {
+            eprintln!(
+                "root_signature_microseconds={}",
+                started.elapsed().as_micros()
+            );
+        }
+        result
     }
-    result
+    #[cfg(target_arch = "wasm32")]
+    {
+        signature::sign(ROOT, secret, context, message)
+    }
 }
 
 fn sign_root_operation(

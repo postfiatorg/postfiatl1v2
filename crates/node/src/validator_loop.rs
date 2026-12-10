@@ -1457,7 +1457,8 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
 }
 
 /// Removes old vote-request artifacts under `<vote-dir>/requests/` whose
-/// proposal height falls below the retention window.
+/// proposal height falls below the retention window, and stale staging
+/// directories under `<vote-dir>/proposal-requests/`.
 ///
 /// Serve workers write `.batch.json` before `.proposal.json`, so fresh
 /// orphan files and unparseable `.proposal.json` files are left untouched.
@@ -1466,6 +1467,13 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profil
     struct ProposalHeightOnly {
         block_height: u64,
     }
+
+    // Proposal staging directories are removed by their owner when the request
+    // ends; this only sweeps what a killed process left behind.
+    crate::transport_runtime::prune_stale_transport_proposal_request_dirs(
+        vote_dir,
+        crate::transport_runtime::STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
 
     let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
     if keep_from == 0 {
@@ -1798,7 +1806,78 @@ fn enter_height(
         "height",
         serde_json::json!({ "height": height, "pruned_unexecutable_entries": pruned }),
     );
+    adopt_saved_timeout_certificates(runtime, state);
     Ok(())
+}
+
+/// Moves a validator that starts in the middle of a height to the view its
+/// saved timeout certificates prove. A restart begins every height at view 0,
+/// but the signer keeps its round floor on disk and refuses anything below
+/// it: when all validators restart after the same view changes, none can sign
+/// at view 0 and none holds a certificate in memory to move the others. The
+/// certificates this loop formed or received are on disk under
+/// `timeouts/h<height>/v<view>/`; each is verified again before it is used,
+/// and `adopt_certificate` sends it to every peer.
+fn adopt_saved_timeout_certificates(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) {
+    let dir = runtime
+        .loop_dir
+        .join("timeouts")
+        .join(format!("h{}", state.height));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut saved = Vec::new();
+    for entry in entries.flatten() {
+        let Some(view) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix('v'))
+            .and_then(|view| view.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        for name in ["certificate.json", "received-certificate.json"] {
+            let path = entry.path().join(name);
+            if path.is_file() {
+                saved.push((view, path));
+            }
+        }
+    }
+    saved.sort();
+    // Highest view first: one verified certificate is enough, and a lower one
+    // is tried only when a higher file is unreadable or does not verify.
+    for (view, path) in saved.into_iter().rev() {
+        if view < state.view {
+            break;
+        }
+        let certificate = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<BlockTimeoutCertificateFile>(&bytes)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|certificate| {
+                if certificate.block_height != state.height || certificate.view != view {
+                    return Err("certificate is for another height or view".to_owned());
+                }
+                postfiat_node::verify_block_timeout_certificate(
+                    &runtime.config.data_dir,
+                    &certificate,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(certificate)
+            });
+        match certificate {
+            Ok(certificate) => {
+                adopt_certificate(runtime, state, certificate, path, "saved");
+                return;
+            }
+            Err(error) => runtime.event(
+                "saved_certificate_refused",
+                serde_json::json!({ "height": state.height, "view": view, "error": error }),
+            ),
+        }
+    }
 }
 
 fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
@@ -2364,9 +2443,13 @@ fn find_reproposal_batch(
         .find_map(|(proposal_file, batch_file)| {
             let proposal: BlockProposalFile =
                 serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
+            // `payload_hash` is the prepare QC's: the payload commitment of the
+            // block reference, which on a root-account chain is not the
+            // proposal file's own payload hash.
             (proposal.block_height == height
-                && proposal.payload_hash == payload_hash
-                && batch_file.is_file())
+                && batch_file.is_file()
+                && postfiat_node::proposal_payload_commitment(&runtime.config.data_dir, &proposal)
+                    .is_ok_and(|commitment| commitment == payload_hash))
             .then_some((batch_file, proposal.batch_kind))
         })
 }
@@ -3162,6 +3245,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         quorum_early_full_propagation: !flag_present(flags, "--no-quorum-early-full-propagation"),
     };
     config.validate()?;
+    transport_runtime::announce_validator_session_hello(event_log.as_deref())?;
     let guards = transport_runtime::prepare_transport_validator_serve_process(
         &data_dir,
         signer_socket.as_deref(),
@@ -3445,6 +3529,7 @@ mod admission_route_tests {
                     amount: 1,
                     fee: 100,
                     sequence,
+                    orchard_deposit_binding: None,
                 };
                 SignedTransfer {
                     algorithm_id: unsigned.signature_algorithm_id.clone(),

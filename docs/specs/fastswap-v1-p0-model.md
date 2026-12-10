@@ -24,6 +24,26 @@ n=4 f=1 q=3 states=2,416,676 transitions=8,897,518 result=PASS
 n=6 f=1 q=5 states=1,844,292 transitions=8,600,633 result=PASS
 ```
 
+Depth 18 is too shallow to reach one invariant. Driving both conflicting swaps
+to effects finality takes 24 steps at n=4 and 36 steps at n=6, so the depth-18
+runs never exercise `ConflictingObjectConsumed`. An earlier version of the
+model let an honest validator prepare the second swap after it had applied the
+first, and the n=4 run failed at depth 24 while passing at depth 23. Production
+admission refuses that prepare because the spent input object is gone
+(`InputMissing`, `crates/execution/src/fastswap.rs`); the model now carries the
+same rule. Deeper n=4 runs with the rule:
+
+```text
+n=4 f=1 q=3 depth=24 states=21,141,381 transitions=81,795,368 result=PASS
+n=4 f=1 q=3 depth=26 states=39,059,155 transitions=153,821,060 result=PASS
+n=6 f=1 q=5 depth=24 states=17,497,529 transitions=80,488,519 result=PASS
+```
+
+The n=6 run at depth 24 is still short of the 36 steps that invariant needs at
+n=6; it has not been run that deep. The unit test
+`honest_validator_refuses_prepare_after_conflicting_swap_consumed_the_input`
+replays the n=4 trace directly.
+
 The negative control disables stale-QC rejection and permits an unjustified
 cross-value lock change. It constructs both Confirm and Cancel DecisionQCs for
 one swap at depth 17 and exits nonzero. This proves the checker reaches the

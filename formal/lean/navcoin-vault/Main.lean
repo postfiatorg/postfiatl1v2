@@ -147,4 +147,141 @@ def main : IO Unit := do
     | Except.ok _ =>
       assertCheck "navcoin_vault_safety_v1: value-disabled B23 route refuses the mint" false
 
+  -- 7. Option D Issuer/Operator Separation, Controlled Sources & Key Epoch Rotation
+  let issuerAddr := "pf" ++ String.mk (List.replicate 64 'a')
+  let operatorAddr := "pf" ++ String.mk (List.replicate 64 'b')
+  let issuerAuth0 : OptionDAuthority := {
+    accountAddress := issuerAddr
+    rootPublicKeyHex := "root_pk_ml_dsa_87"
+    activeKeyHex := "everyday_key_v1"
+    keyEpoch := 1
+    retiredKeys := []
+  }
+  let govAsset : NavAssetGovernance := {
+    assetId := "asset_nav_1"
+    issuer := issuerAddr
+    reserveOperator := operatorAddr
+    issuerAuthority := issuerAuth0
+    finalizedEpoch := 0
+    finalizedNavPerUnit := 0
+    finalizedReservePacketHash := ""
+    finalizedAtHeight := 0
+    halted := false
+    allowControlledSources := false
+  }
+  -- Controlled sources rejected when allow_controlled_sources = false
+  match navReserveSubmit govAsset operatorAddr 1 1_050_000 "pkt_hash_1" 42 0 0 with
+  | Except.error err =>
+    assertCheck s!"Option D / SP1: nonzero controlled_value rejected when disallowed ({err})"
+      (err == "controlled_value_forbidden")
+  | Except.ok _ =>
+    assertCheck "Option D / SP1: nonzero controlled_value rejected when disallowed" false
+  -- Reserve operator may submit a clean packet, but cannot finalize it
+  match navReserveSubmit govAsset operatorAddr 1 1_050_000 "pkt_hash_1" 0 0 0 with
+  | Except.error err => throw (IO.userError s!"navReserveSubmit failed: {err}")
+  | Except.ok pkt1 =>
+    match navEpochFinalize govAsset pkt1 operatorAddr "everyday_key_v1" 1 100 with
+    | Except.error err =>
+      assertCheck s!"Option D: reserve operator cannot finalize NAV epoch ({err})"
+        (err == "nav_issuer_mismatch")
+    | Except.ok _ =>
+      assertCheck "Option D: reserve operator cannot finalize NAV epoch" false
+    -- Inactive Option D epoch (0) cannot finalize
+    let inactiveAsset := { govAsset with issuerAuthority := { issuerAuth0 with keyEpoch := 0 } }
+    match navEpochFinalize inactiveAsset pkt1 issuerAddr "everyday_key_v1" 0 100 with
+    | Except.error err =>
+      assertCheck s!"Option D: inactive epoch 0 cannot finalize ({err})" (err == "bad_key_epoch")
+    | Except.ok _ =>
+      assertCheck "Option D: inactive epoch 0 cannot finalize" false
+    -- Issuer with active Option D epoch finalizes epoch 1
+    match navEpochFinalize govAsset pkt1 issuerAddr "everyday_key_v1" 1 100 with
+    | Except.error err => throw (IO.userError s!"issuer navEpochFinalize failed: {err}")
+    | Except.ok (govFin1, pktFin1) =>
+      assertCheck "Option D: issuer finalizes NAV epoch 1"
+        (govFin1.finalizedEpoch == 1 && govFin1.finalizedNavPerUnit == 1_050_000 && pktFin1.finalized)
+      -- Rotate issuer key to epoch 2 and verify revoked key is blocked at all epochs
+      match rotateEverydayKey govFin1.issuerAuthority "everyday_key_v2" with
+      | none => throw (IO.userError "rotateEverydayKey failed")
+      | some auth2 =>
+        let govRotated := { govFin1 with issuerAuthority := auth2 }
+        match navReserveSubmit govRotated operatorAddr 2 1_060_000 "pkt_hash_2" 0 0 0 with
+        | Except.error err => throw (IO.userError s!"navReserveSubmit epoch 2 failed: {err}")
+        | Except.ok pkt2 =>
+          match navEpochFinalize govRotated pkt2 issuerAddr "everyday_key_v1" 2 110 with
+          | Except.error err =>
+            assertCheck s!"Option D: rotated epoch blocks revoked key ({err})" (err == "bad_key_epoch")
+          | Except.ok _ =>
+            assertCheck "Option D: rotated epoch blocks revoked key" false
+          match navEpochFinalize govRotated pkt2 issuerAddr "everyday_key_v2" 1 110 with
+          | Except.error err =>
+            assertCheck s!"Option D: rotated epoch blocks stale epoch ({err})" (err == "bad_key_epoch")
+          | Except.ok _ =>
+            assertCheck "Option D: rotated epoch blocks stale epoch" false
+          match navEpochFinalize govRotated pkt2 issuerAddr "everyday_key_v2" 2 110 with
+          | Except.error err => throw (IO.userError s!"rotated issuer finalize failed: {err}")
+          | Except.ok (govFin2, _) =>
+            assertCheck "Option D: rotated issuer key finalizes epoch 2"
+              (govFin2.finalizedEpoch == 2 && govFin2.finalizedReservePacketHash == "pkt_hash_2")
+
+            -- 8. Pillar 07 Deterministic Fee Conservation, Rounding & Round-Trip No-Arbitrage
+            match quotePrimaryIssue 1_000_000 1_060_000 1_000_000 10_050 with
+            | none => throw (IO.userError "quotePrimaryIssue failed")
+            | some iq =>
+              assertCheck s!"Pillar 07 issue conservation: reserve={iq.reserveAtoms} + spread={iq.spreadAtoms} == due={iq.settlementDueAtoms}"
+                (iq.reserveAtoms + iq.spreadAtoms == iq.settlementDueAtoms &&
+                 iq.reserveAtoms == 1_060_000 && iq.spreadAtoms == 5_300)
+            match quotePrimaryRedeem 1_000_000 1_060_000 1_000_000 9_950 with
+            | none => throw (IO.userError "quotePrimaryRedeem failed")
+            | some rq =>
+              assertCheck s!"Pillar 07 redeem conservation: payout={rq.payoutAtoms} + spread={rq.spreadAtoms} == reserve={rq.reserveDebitedAtoms}"
+                (rq.payoutAtoms + rq.spreadAtoms == rq.reserveDebitedAtoms &&
+                 rq.payoutAtoms == 1_054_700 && rq.spreadAtoms == 5_300)
+            let rtPayout := redeemPayout (issueMint 1_000_000 1_060_000 1_000_000 10_050)
+              1_060_000 1_000_000 9_950
+            assertCheck s!"Pillar 07 create-then-redeem no arbitrage: payout={rtPayout} ≤ 1_000_000"
+              (rtPayout ≤ 1_000_000)
+
+            -- 9. Route Activation, Finalized Epoch Binding & Strict Epoch Monotonicity
+            let pol1 : PrimaryMarketPolicyV2 := {
+              policyEpoch := 1
+              issueMultiplierBps := 10_050
+              redeemMultiplierBps := 9_950
+              issueCapacityAtoms := 10_000_000
+              redeemCapacityAtoms := 10_000_000
+              maxOrderAtoms := 2_000_000
+              minOrderAtoms := 1_000
+              validFromHeight := 100
+              expiresAtHeight := 500
+              maxNavAgeBlocks := 50
+              pricingNavEpoch := 2
+              pricingReservePacketHash := "pkt_hash_2"
+            }
+            let route1 : GovernedRouteV2 := {
+              routeId := "route_v2_main"
+              nativeNavAssetId := "asset_nav_1"
+              routeSupplyCap := 10_000_000
+              packetNotionalCap := 1_000_000
+              routeEpoch := 1
+              latestFinalizedNavEpoch := 2
+              liveValueEnabled := true
+              paused := false
+              policy := pol1
+              activeReservationsCount := 0
+              exportEntitlementsCount := 0
+            }
+            match validateLivePrimaryMarketPricing route1 govFin2 2 "pkt_hash_2" 120 with
+            | Except.ok () => assertCheck "Live primary market matches finalized NAV packet" true
+            | Except.error err => throw (IO.userError s!"live pricing check failed: {err}")
+            match validateLivePrimaryMarketPricing route1 govFin2 1 "pkt_hash_1" 120 with
+            | Except.error err =>
+              assertCheck s!"Mismatched NAV packet rejected ({err})"
+                (err == "pftl_uniswap_pricing_binding_mismatch")
+            | Except.ok () => assertCheck "Mismatched NAV packet rejected" false
+            let pol2 := { pol1 with policyEpoch := 2 }
+            match advanceRouteEpoch route1 govFin2 operatorAddr 1 2 pol2 true 125 with
+            | Except.error err => throw (IO.userError s!"advanceRouteEpoch failed: {err}")
+            | Except.ok route2 =>
+              assertCheck s!"Route epoch strictly monotone: {route1.routeEpoch} -> {route2.routeEpoch}"
+                (route2.routeEpoch == 2 && route2.policy.policyEpoch == 2)
+
   IO.println "=== ALL CHECKS PASSED ==="

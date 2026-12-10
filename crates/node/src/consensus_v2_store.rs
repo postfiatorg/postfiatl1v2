@@ -316,8 +316,57 @@ pub(crate) fn persist_consensus_v2_precommit_authorization_with<T>(
                 .map_err(|error| {
                     invalid_data(format!("consensus v2 precommit authorization: {error}"))
                 })?;
+        // Persist the already-verified prepare QC before writing safety state
+        // that references it (fast no-op if the identical QC is already on disk).
+        write_verified_consensus_v2_qc_locked(data_dir, prepare_qc)?;
         write_consensus_v2_safety_state(data_dir, &next)?;
         after_persist(&domain, &validators, &next)
+    })
+}
+
+/// Persist a QC that the caller has ALREADY cryptographically verified against
+/// the live `(domain, validators)` for `certificate.round.height`, while
+/// already holding `with_safety_guard(data_dir, certificate.round.height, ...)`.
+fn write_verified_consensus_v2_qc_locked(
+    data_dir: &Path,
+    certificate: &ConsensusV2QuorumCertificate,
+) -> io::Result<ConsensusV2QcRef> {
+    let reference = consensus_v2_qc_ref(certificate)
+        .map_err(|error| invalid_data(format!("consensus v2 QC reference: {error}")))?;
+    let path = consensus_v2_qc_path(data_dir, &certificate.domain, &certificate.certificate_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let existing: ConsensusV2QuorumCertificate =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    invalid_data(format!(
+                        "consensus v2 QC `{}` parse failed: {error}",
+                        path.display()
+                    ))
+                })?;
+            if existing != *certificate {
+                return Err(invalid_data(
+                    "consensus v2 QC ID already contains different certificate",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut bytes = serde_json::to_vec_pretty(certificate).map_err(invalid_data)?;
+            bytes.push(b'\n');
+            atomic_write(&path, bytes)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(reference)
+}
+
+/// Persist a QC that the caller has ALREADY cryptographically verified against
+/// the live `(domain, validators)` for `certificate.round.height`.
+pub(crate) fn write_verified_consensus_v2_qc(
+    data_dir: &Path,
+    certificate: &ConsensusV2QuorumCertificate,
+) -> io::Result<ConsensusV2QcRef> {
+    with_safety_guard(data_dir, certificate.round.height, || {
+        write_verified_consensus_v2_qc_locked(data_dir, certificate)
     })
 }
 
@@ -341,34 +390,7 @@ pub fn persist_consensus_v2_qc(
     // height without adding a safety check for this certificate.
     verify_consensus_v2_qc(&domain, &validators, certificate)
         .map_err(|error| invalid_data(format!("consensus v2 QC: {error}")))?;
-    let reference = consensus_v2_qc_ref(certificate)
-        .map_err(|error| invalid_data(format!("consensus v2 QC reference: {error}")))?;
-    with_safety_guard(data_dir, certificate.round.height, || {
-        let path = consensus_v2_qc_path(data_dir, &certificate.domain, &certificate.certificate_id);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let existing: ConsensusV2QuorumCertificate = serde_json::from_slice(&bytes)
-                    .map_err(|error| {
-                        invalid_data(format!(
-                            "consensus v2 QC `{}` parse failed: {error}",
-                            path.display()
-                        ))
-                    })?;
-                if existing != *certificate {
-                    return Err(invalid_data(
-                        "consensus v2 QC ID already contains different certificate",
-                    ));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut bytes = serde_json::to_vec_pretty(certificate).map_err(invalid_data)?;
-                bytes.push(b'\n');
-                atomic_write(&path, bytes)?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(reference.clone())
-    })
+    write_verified_consensus_v2_qc(data_dir, certificate)
 }
 
 fn is_valid_consensus_v2_qc_id(certificate_id: &str) -> bool {
@@ -1240,17 +1262,6 @@ mod tests {
         reloaded_graph
             .resolve_verified(&domain, &validators, &persisted_qc)
             .expect("resolve persisted prepare QC after restart");
-        let timeout_state =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect("persist timeout authorization");
-        assert_eq!(timeout_state.highest_timeout_round, Some(round));
-        assert!(timeout_state.last_signed_timeout_digest.is_some());
-        let duplicate_timeout =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect_err("duplicate timeout after restart must fail closed");
-        assert!(duplicate_timeout
-            .to_string()
-            .contains("timeout vote would violate durable round monotonicity"));
         let locked = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
             .expect("persist precommit authorization");
         assert_eq!(
@@ -1266,6 +1277,17 @@ mod tests {
         assert!(duplicate_precommit
             .to_string()
             .contains("newer non-nil prepare QC"));
+        let timeout_state =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect("persist timeout authorization");
+        assert_eq!(timeout_state.highest_timeout_round, Some(round));
+        assert!(timeout_state.last_signed_timeout_digest.is_some());
+        let duplicate_timeout =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect_err("duplicate timeout after restart must fail closed");
+        assert!(duplicate_timeout
+            .to_string()
+            .contains("timeout vote would violate durable round monotonicity"));
 
         std::fs::remove_dir_all(data_dir).expect("cleanup consensus v2 store");
     }
@@ -1757,5 +1779,45 @@ mod tests {
         );
 
         std::fs::remove_dir_all(data_dir).expect("cleanup tamper test");
+    }
+
+    #[test]
+    fn timeout_then_same_view_precommit_refusal_preserves_persisted_state() {
+        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        let round = ConsensusV2Round { height: 1, view: 0 };
+        let prepare_qc = test_qc(
+            &domain,
+            &validators,
+            &keys,
+            round,
+            ConsensusV2Phase::Prepare,
+        );
+        persist_consensus_v2_qc(&data_dir, &prepare_qc).expect("persist valid prepare QC");
+
+        // Persist a timeout at round (1, 0) with no high_qc, then reload from disk.
+        let timed_out = persist_consensus_v2_timeout_authorization(&data_dir, round, None)
+            .expect("persist timeout authorization");
+        let reloaded_before = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after timeout");
+        assert_eq!(reloaded_before, timed_out);
+        assert_eq!(reloaded_before.highest_timeout_round, Some(round));
+        assert!(reloaded_before.highest_precommit_round.is_none());
+        assert!(reloaded_before.locked_qc.is_none());
+
+        // Attempting a same-view precommit with a valid prepare QC must fail closed
+        // and leave persisted lock and signing marks completely unchanged.
+        let err = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
+            .expect_err("same-view precommit after persisted timeout must be rejected");
+        assert!(
+            err.to_string().contains("durable cross-phase round"),
+            "{err}"
+        );
+        let reloaded_after = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after rejected precommit");
+        assert_eq!(reloaded_after, reloaded_before);
+        assert!(reloaded_after.locked_qc.is_none());
+        assert!(reloaded_after.highest_precommit_round.is_none());
+
+        std::fs::remove_dir_all(data_dir).expect("cleanup timeout-precommit store test");
     }
 }

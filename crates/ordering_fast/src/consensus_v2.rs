@@ -1090,7 +1090,7 @@ pub fn authorize_consensus_v2_timeout_vote(
             "consensus v2 timeout vote would violate durable round monotonicity",
         ));
     }
-    require_consensus_v2_monotone_round(state, round)?;
+    require_consensus_v2_monotone_round(state, round, ConsensusV2SigningPhase::Timeout)?;
     if let Some(reference) = high_qc {
         if reference.round.height != round.height
             || reference.round.view > round.view
@@ -1152,7 +1152,7 @@ fn apply_consensus_v2_prepare_vote_to_safety(
             "consensus v2 prepare vote would violate durable round monotonicity",
         ));
     }
-    require_consensus_v2_monotone_round(state, proposal.round)?;
+    require_consensus_v2_monotone_round(state, proposal.round, ConsensusV2SigningPhase::Prepare)?;
     if let Some(locked_qc) = &state.locked_qc {
         let unlocks = proposal.valid_qc.as_ref().is_some_and(|valid_qc| {
             valid_qc.round > locked_qc.round
@@ -1211,7 +1211,11 @@ fn apply_consensus_v2_precommit_vote_to_safety(
             "consensus v2 precommit vote is not authorized by a newer non-nil prepare QC",
         ));
     }
-    require_consensus_v2_monotone_round(state, prepare_qc.round)?;
+    require_consensus_v2_monotone_round(
+        state,
+        prepare_qc.round,
+        ConsensusV2SigningPhase::Precommit,
+    )?;
     let reference = consensus_v2_qc_ref(prepare_qc)?;
     if let Some(locked_qc) = &state.locked_qc {
         if reference.round < locked_qc.round
@@ -1436,22 +1440,63 @@ fn validate_timeout_vote_shape(vote: &ConsensusV2TimeoutVote) -> Result<(), Orde
     validate_signature_shape(&vote.signature)
 }
 
-/// All signing phases share one durable round floor. Derive it from the
-/// existing persisted marks so restored v2 state retains the same protection
-/// without changing signed artifacts or historical certificate verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsensusV2SigningPhase {
+    Prepare,
+    Precommit,
+    Timeout,
+}
+
+/// All signing phases share one durable round floor with strict in-view phase
+/// progression (`prepare(r) -> precommit(r) -> timeout(r)`).
+///
+/// This enforces atomic view abort (once a validator times out at view `r`, it
+/// cannot subsequently sign a prepare or precommit vote at `r`) while keeping
+/// valid same-view progression (`prepare(r) -> precommit(r)`,
+/// `prepare(r) -> timeout(r)`, and `precommit(r) -> timeout(r)`). Restored v2
+/// state retains the same protection without changing signed artifacts, state
+/// schema, or historical certificate verification.
 fn require_consensus_v2_monotone_round(
     state: &ConsensusV2SafetyState,
     round: ConsensusV2Round,
+    phase: ConsensusV2SigningPhase,
 ) -> Result<(), OrderingError> {
-    if [
-        state.highest_prepare_round,
-        state.highest_precommit_round,
-        state.highest_timeout_round,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|highest| highest > round)
-    {
+    let regresses = match phase {
+        ConsensusV2SigningPhase::Prepare => {
+            state
+                .highest_prepare_round
+                .is_some_and(|highest| highest >= round)
+                || state
+                    .highest_precommit_round
+                    .is_some_and(|highest| highest >= round)
+                || state
+                    .highest_timeout_round
+                    .is_some_and(|highest| highest >= round)
+        }
+        ConsensusV2SigningPhase::Precommit => {
+            state
+                .highest_prepare_round
+                .is_some_and(|highest| highest > round)
+                || state
+                    .highest_precommit_round
+                    .is_some_and(|highest| highest >= round)
+                || state
+                    .highest_timeout_round
+                    .is_some_and(|highest| highest >= round)
+        }
+        ConsensusV2SigningPhase::Timeout => {
+            state
+                .highest_prepare_round
+                .is_some_and(|highest| highest > round)
+                || state
+                    .highest_precommit_round
+                    .is_some_and(|highest| highest > round)
+                || state
+                    .highest_timeout_round
+                    .is_some_and(|highest| highest >= round)
+        }
+    };
+    if regresses {
         return Err(OrderingError::new(
             "consensus v2 signing would regress the durable cross-phase round",
         ));

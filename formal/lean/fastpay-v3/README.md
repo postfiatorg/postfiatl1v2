@@ -6,9 +6,9 @@ linked to the Rust code. Lean checks the theorems about the model; it does not c
 model matches the Rust. The model was written by reading the Rust, and it helped find three
 bugs in it (PR #366).
 
-- 82 public theorems (95 with private lemmas), kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 109 public theorems (130 with private lemmas), kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
-- 27 executable model checks (`lake exe fastpay_v3_check`).
+- 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
 
 ## What is modelled
@@ -84,6 +84,31 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   `certified_payment_cannot_be_cancelled_bft`, `traceFixed_certified_payment_never_cancelled`,
   `cancel_attestations_exclude_conflicting_certificate`, `fixed_refuses_reviewer_cross_lock_cancel`,
   `fixed_reveal_batch_multisubset_invariant`, `fixed_recovery_confirm_liveness`.
+- Compact recovery, Option D epoch authority & guards, and minimum fee floor (`CompactRecovery.lean`,
+  27 public theorems):
+  - Height-gated activation (`fastpay_compact_recovery_activation_height`), root-key profile gating,
+    profile cap switch `(7, 16) -> (25, 64)`, and exact ML-DSA-87 wire-size arithmetic verifying
+    compact reveal (`116,398` B) and compact cancel (`116,425` B) fit within `131,072` B while `N = 30`
+    exceeds it (`compact_size_bound_25v_64inputs_le_131072`, `compact_reveal_exact_25v_64inputs`,
+    `compact_cancel_exact_25v_64inputs`, `compact_cancel_30v_exceeds_131072`,
+    `activeProfileCaps_pre_activation`, `activeProfileCaps_post_activation`).
+  - Compact binary reveal/cancel round-trip, canonical uniqueness (refusing non-minimal lock IDs and
+    explicit attestations), signed preimage preservation, identical ledger step equivalence, and refusal
+    below activation or outside the root-key profile (`compact_expand_roundtrip`,
+    `expand_compact_roundtrip`, `compact_expand_injective_on_canonical`,
+    `compact_expand_preserves_signed_preimage`, `compact_and_legacy_produce_identical_ledger_step`,
+    `compact_rejected_below_activation_or_non_root_profile`).
+  - Option D epoch-bound FastPay authority across everyday key rotation (R3), rejection of uncertified
+    votes on superseded epochs, spending-meter guard enforcement, guarded deposit root approval, and
+    unwrap change-object root-owner preservation (`certified_fastpay_settles_across_everyday_key_rotation`,
+    `uncertified_vote_rejected_after_epoch_supersede`, `fastpay_guard_blocks_everyday_spend_above_limit`,
+    `fastpay_guard_enabled_requires_root_approval`, `change_object_preserves_root_owner`).
+  - Sui-inspired minimum fee floor `25 + ceil(bytes/512) + max(0, outputs - inputs)*1000 + inputs`:
+    strict positivity, monotonicity in bytes and outputs, net new-object surcharge, and exact match
+    with all five Rust `train_a_regression_tests.rs` vectors (`fastpayMinimumFeeAtoms_pos`,
+    `fastpayMinimumFeeAtoms_mono_bytes`, `fastpayMinimumFeeAtoms_mono_outputs`,
+    `fastpayMinimumFeeAtoms_mono_bytes_outputs`, `fastpayMinimumFeeAtoms_net_new_object_surcharge`,
+    `fastpayMinimumFeeAtoms_regression_vectors`).
 - Helper and outcome lemmas: the rest (`FixedSpec.lean` and the list lemmas).
 
 ## What the model omits
@@ -97,10 +122,12 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
   certified or revealed at the decision height (`fastpay_cancel_relevant_committees`, and the
   wait while two are relevant after a rotation) is not modelled, nor are attestation domain and
   epoch fields, committee rotation, or cross-epoch certificates.
-- Fee v1 (`fastpay_fee_v1_activation_height`), the input-count cap, memos and the owned-object
-  per-account cap.
+- Memos validation, per-account owned-object soft cap (`MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP`),
+  and wire-level byte parsing of hex/base64 strings (the compact codec is modeled structurally with
+  explicit minimal/non-minimal encoding forms alongside exact ML-DSA-87 byte-size arithmetic).
 - Block anchoring, the consensusless fast path's checkpoints, mempool and replay order, and the
-  activation gate itself: the model has the two rule sets side by side, not the height switch.
+  recovery v2 activation gate itself (`StateMachine.lean` keeps the v1/v2 rule sets side by side;
+  `CompactRecovery.lean` models the compact recovery activation gate and `(7,16) -> (25,64)` cap switch).
 - Reveal pruning (there is none in Rust either; the table is capped at 4096 for ever).
 - The Rust decision keeps the reveal with the smallest certificate digest after deduplication;
   the model keeps the last one. Both apply the same order.
@@ -111,11 +138,11 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
 cd formal/lean/fastpay-v3
 lake build                               # warnings are errors
 lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline theorems
-lake exe fastpay_v3_check                # 27 executable model checks
+lake exe fastpay_v3_check                # 43 executable model checks
 ```
 
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (95, including private
-lemmas) and every transitively referenced package-local definition (359) for
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (130, including private
+lemmas) and every transitively referenced package-local definition (509) for
 `scripts/check-lean-formal-proofs` (PR #369). The checker builds with `--wfail`, audits the axioms
 of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
 definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables

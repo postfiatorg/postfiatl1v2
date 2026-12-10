@@ -11,6 +11,15 @@ fn setup_two_asset_ingress_fixture(
         setup_two_asset_ingress_fixture_with_genesis(prefix, None)
     }
 
+    /// A new chain without `orchard_deposit_binding_v1`, so its ingress burns sign no delivery
+    /// and edited payloads can stage legacy deposits.
+    fn legacy_deposit_genesis(chain_id: &str) -> Genesis {
+        let mut genesis = Genesis::for_new_chain(chain_id, 1)
+            .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
+        genesis.orchard_deposit_binding_v1_activation_height = None;
+        genesis
+    }
+
     fn setup_two_asset_ingress_fixture_with_genesis(
         prefix: &str,
         orchard_ingress_binding_v1_activation_height: Option<u64>,
@@ -22,11 +31,31 @@ fn setup_two_asset_ingress_fixture(
         String,
         String,
     ) {
+        setup_two_asset_ingress_fixture_on_genesis(
+            prefix,
+            orchard_ingress_binding_v1_activation_height.map(|height| {
+                let mut custom_genesis =
+                    Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
+                custom_genesis.orchard_ingress_binding_v1_activation_height = Some(height);
+                custom_genesis
+            }),
+        )
+    }
+
+    /// `None` initializes a new chain; `Some` initializes exactly that genesis.
+    fn setup_two_asset_ingress_fixture_on_genesis(
+        prefix: &str,
+        custom_genesis: Option<Genesis>,
+    ) -> (
+        PathBuf,
+        Genesis,
+        PathBuf,
+        DevKeyFile,
+        String,
+        String,
+    ) {
         let data_dir = unique_test_dir(prefix);
-        if let Some(height) = orchard_ingress_binding_v1_activation_height {
-            let mut custom_genesis =
-                Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
-            custom_genesis.orchard_ingress_binding_v1_activation_height = Some(height);
+        if let Some(custom_genesis) = custom_genesis {
             lifecycle_queries::init_with_genesis(
                 data_dir.clone(),
                 "validator-0".to_string(),
@@ -275,7 +304,10 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before() {
         let (data_dir, genesis, holder_key_file, holder_key, asset_a, asset_b) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-ingress-binding");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-ingress-binding",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let ledger = store.read_ledger().expect("ledger");
         let shielded = store.read_shielded().expect("shielded");
@@ -1814,7 +1846,10 @@ fn setup_two_asset_ingress_fixture(
         // 1,500 atoms, both AssetOrchardEgressV1 and AssetOrchardPrivateEgressV1 refuse
         // with asset_orchard_accounting_underflow without mutating ledger or shielded state.
         let (data_dir, genesis, holder_key_file, holder_key, live_asset, _) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-r20-underflow-backstop");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-r20-underflow-backstop",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let mut ledger = store.read_ledger().expect("ledger");
         let mut shielded = store.read_shielded().expect("shielded");
@@ -1967,7 +2002,10 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness() {
         let (data_dir, genesis, holder_key_file, holder_key, asset_a, asset_b) =
-            setup_two_asset_ingress_fixture("postfiat-orchard-rollout-decoupling");
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-rollout-decoupling",
+                Some(legacy_deposit_genesis("postfiat-local")),
+            );
         let store = NodeStore::new(&data_dir);
         let validators = local_validator_ids(1).expect("validators");
         let validator_keys =

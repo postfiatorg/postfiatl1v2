@@ -88,6 +88,8 @@ pub struct FastPayRecoveryPolicyV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryCapabilitiesV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_version: Option<u64>,
     pub schema: String,
     pub domain: OwnedCertificateDomain,
     pub committee_epoch: u64,
@@ -1080,6 +1082,11 @@ pub struct OwnedTransferCertificateV3 {
 }
 
 impl OwnedTransferCertificateV3 {
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
@@ -1118,9 +1125,24 @@ pub struct OwnedUnwrapCertificateV3 {
 }
 
 impl OwnedUnwrapCertificateV3 {
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
+}
+
+/// Same stable sort by validator as `canonicalize_votes`, over references.
+fn votes_eq_ignoring_order<T: PartialEq>(left: &[T], right: &[T], key: fn(&T) -> &String) -> bool {
+    fn sorted<T>(votes: &[T], key: fn(&T) -> &String) -> Vec<&T> {
+        let mut refs: Vec<&T> = votes.iter().collect();
+        refs.sort_by(|a, b| key(a).cmp(key(b)));
+        refs
+    }
+    left.len() == right.len() && sorted(left, key) == sorted(right, key)
 }
 
 /// Shared by admission and V2 commitments; arrival order is not a shape constraint.
@@ -1371,6 +1393,34 @@ impl FastPayCancelAttestationV1 {
 }
 
 impl FastPayCertificateV1 {
+    pub fn canonicalize_votes(&mut self) {
+        match self {
+            Self::Transfer(value) => value.canonicalize_votes(),
+            Self::Unwrap(value) => value.canonicalize_votes(),
+        }
+    }
+
+    /// Equal after `canonicalize_votes` on both sides, without cloning.
+    pub fn eq_ignoring_vote_order(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Transfer(left), Self::Transfer(right)) => {
+                let OwnedTransferCertificateV3 { order, owner_pubkey_hex, owner_signature_hex, votes } = left;
+                order == &right.order
+                    && owner_pubkey_hex == &right.owner_pubkey_hex
+                    && owner_signature_hex == &right.owner_signature_hex
+                    && votes_eq_ignoring_order(votes, &right.votes, |v| &v.validator_id)
+            }
+            (Self::Unwrap(left), Self::Unwrap(right)) => {
+                let OwnedUnwrapCertificateV3 { order, owner_pubkey_hex, owner_signature_hex, votes } = left;
+                order == &right.order
+                    && owner_pubkey_hex == &right.owner_pubkey_hex
+                    && owner_signature_hex == &right.owner_signature_hex
+                    && votes_eq_ignoring_order(votes, &right.votes, |v| &v.validator_id)
+            }
+            _ => false,
+        }
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         match self {
             Self::Transfer(value) => value.validate_commitment_shape(),
@@ -1601,6 +1651,47 @@ pub struct FastPayVersionFenceV1 {
 }
 
 impl FastPayVersionFenceV1 {
+    pub fn canonicalize_votes(&mut self) {
+        if let Some(certificate) = self.certificate.as_mut() {
+            certificate.canonicalize_votes();
+        }
+    }
+
+    /// Equality that forgives only the order of certificate votes.
+    /// Equal after `canonicalize_votes` on both sides: cheap fields first,
+    /// votes compared as sorted references without cloning.
+    pub fn eq_ignoring_vote_order(&self, other: &Self) -> bool {
+        // Exhaustive so a new field cannot be skipped silently.
+        let Self {
+            schema,
+            operation,
+            origin,
+            committee_epoch,
+            registry_root,
+            lock_id,
+            inputs,
+            decision,
+            certificate,
+            decided_at_height,
+            next_versions,
+        } = self;
+        lock_id == &other.lock_id
+            && decided_at_height == &other.decided_at_height
+            && committee_epoch == &other.committee_epoch
+            && operation == &other.operation
+            && origin == &other.origin
+            && schema == &other.schema
+            && registry_root == &other.registry_root
+            && inputs == &other.inputs
+            && next_versions == &other.next_versions
+            && decision == &other.decision
+            && match (certificate, &other.certificate) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.eq_ignoring_vote_order(right),
+                _ => false,
+            }
+    }
+
     pub fn validate_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_VERSION_FENCE_SCHEMA_V1
             || self.committee_epoch == 0
@@ -1726,18 +1817,7 @@ fn fastpay_commit_certificate(
     // orders votes by validator. Normalize the commitment without rewriting state.
     certificate.validate_commitment_shape()?;
     let mut canonical = certificate.clone();
-    match &mut canonical {
-        FastPayCertificateV1::Transfer(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-        FastPayCertificateV1::Unwrap(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-    }
+    canonical.canonicalize_votes();
     // The strict encoder still rejects duplicate validators after sorting.
     let encoded = canonical.canonical_bytes()?;
     let length = u64::try_from(encoded.len())
@@ -2404,6 +2484,7 @@ mod fastpay_recovery_type_tests {
 
     fn capabilities(validator_count: usize, quorum: usize) -> FastPayRecoveryCapabilitiesV1 {
         FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain(),
             committee_epoch: 7,
@@ -2609,6 +2690,102 @@ mod fastpay_recovery_type_tests {
                 .state_commitment_bytes_for_version(FastPayRecoveryCommitmentVersion::V2)
                 .expect("changed fence")
         );
+    }
+
+    fn two_vote_fence() -> FastPayVersionFenceV1 {
+        let mut certificate = retained_certificate();
+        let FastPayCertificateV1::Transfer(transfer) = &mut certificate else {
+            unreachable!()
+        };
+        transfer.votes.insert(
+            0,
+            OwnedTransferVote {
+                validator_id: "validator-1".to_string(),
+                signature_hex: "dd".repeat(32),
+            },
+        );
+        let input = certificate.inputs()[0].clone();
+        FastPayVersionFenceV1 {
+            schema: FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),
+            operation: FastPayOperationKindV1::Transfer,
+            origin: FastPayFenceOriginV1::OrderedRecovery,
+            committee_epoch: 7,
+            registry_root: "22".repeat(48),
+            lock_id: certificate.recovery().lock_id.clone(),
+            inputs: vec![input.clone()],
+            decision: FastPayRecoveryDecisionV1::Confirmed {
+                order_digest: "44".repeat(48),
+                certificate_digest: "55".repeat(48),
+            },
+            certificate: Some(certificate),
+            decided_at_height: 120,
+            next_versions: vec![OwnedObjectRef {
+                id: input.id,
+                version: input.version + 1,
+            }],
+        }
+    }
+
+    fn votes_of(fence: &mut FastPayVersionFenceV1) -> &mut Vec<OwnedTransferVote> {
+        match fence.certificate.as_mut() {
+            Some(FastPayCertificateV1::Transfer(value)) => &mut value.votes,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn fence_equality_forgives_only_vote_order() {
+        let fence = two_vote_fence();
+        let reference = |other: &FastPayVersionFenceV1| {
+            let (mut left, mut right) = (fence.clone(), other.clone());
+            left.canonicalize_votes();
+            right.canonicalize_votes();
+            left == right
+        };
+        let check = |other: &FastPayVersionFenceV1, expected: bool| {
+            assert_eq!(fence.eq_ignoring_vote_order(other), expected, "{other:?}");
+            assert_eq!(other.eq_ignoring_vote_order(&fence), expected, "{other:?}");
+            assert_eq!(reference(other), expected, "{other:?}");
+        };
+        check(&fence, true);
+        let mut reordered = fence.clone();
+        votes_of(&mut reordered).reverse();
+        check(&reordered, true);
+        let mut lock = fence.clone();
+        lock.lock_id = "66".repeat(48);
+        check(&lock, false);
+        let mut signers = fence.clone();
+        votes_of(&mut signers)[0].validator_id = "validator-2".to_string();
+        check(&signers, false);
+        let mut fewer = fence.clone();
+        votes_of(&mut fewer).pop();
+        check(&fewer, false);
+        // Duplicate validator: same multiset size, different signer set.
+        let mut duplicate = fence.clone();
+        let first = votes_of(&mut duplicate)[1].clone();
+        votes_of(&mut duplicate)[0] = first;
+        check(&duplicate, false);
+        let mut signature = fence.clone();
+        votes_of(&mut signature)[1].signature_hex = "ee".repeat(32);
+        check(&signature, false);
+        let mut height = fence.clone();
+        height.decided_at_height += 1;
+        check(&height, false);
+        let mut registry = fence.clone();
+        registry.registry_root = "77".repeat(48);
+        check(&registry, false);
+        let mut origin = fence.clone();
+        origin.origin = FastPayFenceOriginV1::Consensusless;
+        check(&origin, false);
+        let mut owner = fence.clone();
+        let Some(FastPayCertificateV1::Transfer(value)) = owner.certificate.as_mut() else {
+            unreachable!()
+        };
+        value.owner_signature_hex = "ff".repeat(32);
+        check(&owner, false);
+        let mut bare = fence.clone();
+        bare.certificate = None;
+        check(&bare, false);
     }
 
     #[test]

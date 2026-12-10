@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Run the four-validator Linux soak and publish its SOAK stage report."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path, help="destination JSON file")
+    parser.add_argument("--full", action="store_true", help="default to 1000 blocks (fast default 120)")
+    args = parser.parse_args()
+    env = os.environ.copy()
+    env.setdefault("RAYON_NUM_THREADS", "2")
+    env.setdefault("PF_SOAK_BLOCKS", "1000" if args.full else "120")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    # Publish atomically, including when Cargo fails before the test starts.
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
+        report = Path(directory).resolve() / "soak.json"
+        env["PF_SOAK_REPORT"] = str(report)
+        result = subprocess.run(
+            ["cargo", "test", "--locked", "--release", "-p", "postfiat-node",
+             "--test", "prod_soak_harness", "--", "--ignored", "--exact",
+             "production_soak", "--nocapture"],
+            cwd=Path(__file__).resolve().parents[1], env=env, stdout=sys.stderr,
+        )
+        if report.exists():
+            data = json.loads(report.read_text())
+        else:
+            data = {"stage": "SOAK", "pass": False, "error": "Cargo produced no SOAK report",
+                    "p50_ms": None, "p95_ms": None, "height_slope_ms_per_block": None,
+                    "rss_mb_start": None, "rss_mb_end": None, "crash_recovery_ok": False}
+        if result.returncode:
+            data["pass"] = False
+        output = json.dumps(data, indent=2, allow_nan=False) + "\n"
+        report.write_text(output)
+        os.replace(report, args.output)
+    sys.stdout.write(output)
+    return 0 if data["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

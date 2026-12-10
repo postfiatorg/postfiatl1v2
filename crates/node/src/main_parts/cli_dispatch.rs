@@ -128,7 +128,7 @@ use postfiat_node::{
     owned_cancel_attest_v3, owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply,
     owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, pftl_uniswap_receipt_witness,
-    pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
+    pfusdc_refund_witness, pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
     ratify_validator_set,
     read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_proposal,
@@ -365,7 +365,32 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// that moves no byte for this long is cut and its connection closed. Inside a
 /// request, `--timeout-ms` bounds the whole read from its first byte
 /// and the whole answer write from its first write call.
-const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
+const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 60_000;
+/// A connection carrying an authenticated validator session waits this long
+/// for its next request: two hours, above the ~30 minutes between one
+/// dialer's uses at the 300 s heartbeat with six rotating proposers. The
+/// limit starts at the first sealed request after the hello; a connection
+/// that sent a hello but no request keeps `TRANSPORT_VALIDATOR_IDLE_CLOSE_MS`.
+const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Sessions have no re-keying: the dialer replaces a session this old with a
+/// fresh ML-KEM exchange before its next request; below the listener's idle
+/// limit, so a live session is retired by its dialer, not cut by its peer.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
+/// TCP keepalive on session connections: a peer host that vanished without
+/// FIN or RST is found dead after idle + interval * retries (~90 s), not the
+/// two-hour session idle limit, so it stops holding a per-address slot.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS: u64 = 60 * 1_000;
+/// Gap between keepalive probes once the idle time has passed.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_INTERVAL_MS: u64 = 10 * 1_000;
+/// Unanswered probes before the kernel resets the connection.
+#[cfg(all(
+    feature = "new-devnet-accounts",
+    any(target_os = "linux", target_os = "macos")
+))]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_RETRIES: u32 = 3;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A
 /// connection that has been answered reads no further request.
@@ -418,6 +443,51 @@ struct AssetOrchardSwapLiveRoundReport {
     round_ok: bool,
 }
 
+/// The data directory and vote-key file a command configures for its session
+/// hello: the commands that take a vote-key file and can open or answer a
+/// validator session. Others keep data_dir/validator_keys.json.
+fn command_session_vote_key(args: &[String]) -> Option<(PathBuf, PathBuf)> {
+    let (command, flags) = args.split_first()?;
+    let key_flag = match command.as_str() {
+        "transport-block-vote-listen"
+        | "transport-validator-serve"
+        | "transport-validator-node"
+        | "transport-peer-certified-batch-round"
+        | "transport-peer-certified-mempool-round"
+        | "transport-peer-certified-batch-loop"
+        | "transport-peer-certified-private-egress-loop"
+        | "pftl-submit-certified-asset-ops"
+        | "submit-certified-asset-ops"
+        | "asset-orchard-swap-live-round" => "--key-file",
+        "run"
+            if matches!(
+                flag_value(flags, "--mode"),
+                Some("peer-certified" | "peer_certified")
+            ) =>
+        {
+            "--key-file"
+        }
+        "rpc-serve" => "--finality-key-file",
+        _ => return None,
+    };
+    if flag_present(flags, "--finality-signer-socket") {
+        return None;
+    }
+    let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+    flag_value(flags, key_flag).map(|key| (PathBuf::from(data_dir), PathBuf::from(key)))
+}
+
+/// Registers the command's vote-key file for its data directory, once per
+/// process; the caller holds the guard until the process exits.
+fn register_command_session_vote_key(
+    args: &[String],
+) -> Result<Option<postfiat_node::ValidatorKeyFileRegistration>, String> {
+    match command_session_vote_key(args) {
+        Some((data_dir, key_file)) => register_session_vote_key(&data_dir, &key_file),
+        None => Ok(None),
+    }
+}
+
 fn main() {
     #[cfg(feature = "keyed-ledger")]
     postfiat_node::keyed_ledger::install_ledger_reader();
@@ -429,7 +499,13 @@ fn main() {
     }
     let is_rpc = args.first().is_some_and(|command| command == "rpc");
     let is_rpc_probe = args.first().is_some_and(|command| command == "rpc-probe");
-    let result = run_cli(args.clone());
+    // Held until the process exits: delivery workers and late vote requests
+    // outlive the command and may still open sessions.
+    let session_vote_key = register_command_session_vote_key(&args);
+    let result = match &session_vote_key {
+        Ok(_) => run_cli(args.clone()),
+        Err(error) => Err(error.clone()),
+    };
     // A round's vote record may still wait for late answers (SCT-08 item 4).
     transport_runtime::wait_for_pending_block_vote_records();
     transport_runtime::wait_for_pending_attendance_broadcasts();
@@ -623,12 +699,20 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-fastpay-fee-v1-activation-height"
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-pfusdc-arc-recovery-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
         | "ratify-asset-orchard-sound-circuits-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
+        | "ratify-solana-epoch-history-bounds-v1-activation-height"
+        | "ratify-navcoin-valuation-scale-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"
@@ -781,6 +865,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "blocks"
         | "block-attendance"
         | "pfusdc-egress-witness"
+        | "pfusdc-refund-witness"
         | "pfusdc-checkpoint-witness"
         | "pftl-uniswap-receipt-witness"
         | "pftl-uniswap-mint-packet-digest"
@@ -953,7 +1038,150 @@ include!("cli_dispatch_parts/group_03.rs");
 include!("cli_dispatch_parts/group_04.rs");
 include!("cli_dispatch_parts/group_05.rs");
 
+/// Flags of `upgrade` that take a value (see `docs/specs/validator-rpc-profiles-v1.md` 3.1).
+const UPGRADE_VALUE_FLAGS: &[&str] = &[
+    "--manifest-file",
+    "--channel-url",
+    "--binary-file",
+    "--keyset-file",
+    "--data-dir",
+    "--installed-manifest-file",
+    "--catch-up-source",
+    "--exclude-path",
+    "--rotate-keyset",
+    "--signer-guard-dir",
+    "--binary-path",
+    "--backup-dir",
+    "--service-units",
+    "--rpc-host",
+    "--rpc-port",
+    "--health-timeout-ms",
+    "--arch",
+];
+
+/// Flags of `upgrade` that take no value.
+const UPGRADE_SWITCH_FLAGS: &[&str] = &["--check", "--yes", "--json"];
+
+const UPGRADE_USAGE: &str = "usage:
+  postfiat-node upgrade [OPTIONS]
+
+Applies a 2-of-3 signed release, or with --check only reports on it.
+Without --check it stops the node's services, swaps the binary and restarts them.
+
+options:
+  --check                         read-only preflight; changes no files or services
+  --manifest-file PATH            local release manifest (instead of --channel-url)
+  --channel-url URL               release channel (default: the fixed release channel)
+  --binary-file PATH              local candidate binary instead of downloading it
+  --keyset-file PATH              pinned release keyset (default /etc/postfiat/release-keyset.json)
+  --data-dir PATH                 node data directory (default /var/lib/postfiat/validator-0)
+  --installed-manifest-file PATH  installed release manifest (default /etc/postfiat/release-manifest.json; `none` leaves it alone)
+  --catch-up-source HOST:PORT     RPC of another node to catch up from after a rollback
+  --exclude-path NAME             data-dir entry left out of backup and rollback (repeatable)
+  --rotate-keyset FILE            apply a release keyset rotation and exit
+  --signer-guard-dir PATH         double-sign guard directory, never copied (default /var/lib/postfiat/signer-guard)
+  --binary-path PATH              installed binary to swap (default /usr/local/bin/postfiat-node)
+  --backup-dir PATH               backups, journal and lock (default /var/lib/postfiat/backups)
+  --service-units UNITS           comma-separated systemd units to stop and start (`none` for no units)
+  --rpc-host HOST                 RPC host for the health probe (default 127.0.0.1)
+  --rpc-port PORT                 RPC port for the health probe (default 27650)
+  --health-timeout-ms MS          health wait before an automatic rollback (default 60000)
+  --arch ARCH                     linux-x86_64 or linux-aarch64 (default: this host's)
+  --yes                           confirm without a terminal (required when stdin is not a TTY, unless --check)
+  --json                          print the postfiat-node-upgrade-report-v1 JSON report
+  -h, --help                      print this help and exit
+
+spec: docs/specs/validator-rpc-profiles-v1.md section 3
+";
+
+const TOP_USAGE: &str = "usage:
+  postfiat-node top [OPTIONS]
+
+Read-only terminal dashboard of a node over its RPC.
+
+options:
+  --rpc-host HOST                 RPC host (default 127.0.0.1; loopback unless --allow-remote-rpc)
+  --rpc-port PORT                 RPC port (default 27650)
+  --allow-remote-rpc              allow a non-loopback --rpc-host
+  --data-dir PATH                 data directory for disk figures (never opened as a store)
+  --uptime-feed-url URL           signed postfiat-validator-uptime-v1 feed
+  --uptime-feed-file PATH         the same feed from a local file
+  --observer-keyset-file PATH     observer keyset for the feed (default /etc/postfiat/observer-keyset.json)
+  --release-manifest-url URL      signed release manifest for upgrade alerts
+  --release-manifest-file PATH    the same manifest from a local file
+  --release-keyset-file PATH      release keyset (default /etc/postfiat/release-keyset.json)
+  --refresh-ms MS                 poll interval, 500..=60000 (default 2000)
+  --timeout-ms MS                 RPC timeout (default 5000)
+  --now-unix SECONDS              fixed clock for the snapshot
+  --once                          render one snapshot and exit
+  --json                          print postfiat-node-top-snapshot-v1 JSON
+  --no-color                      no ANSI colors
+  -h, --help                      print this help and exit
+
+spec: docs/specs/validator-rpc-profiles-v1.md section 4
+";
+
+/// Flags of `top` that take a value.
+const TOP_VALUE_FLAGS: &[&str] = &[
+    "--rpc-host",
+    "--rpc-port",
+    "--data-dir",
+    "--uptime-feed-url",
+    "--uptime-feed-file",
+    "--observer-keyset-file",
+    "--release-manifest-url",
+    "--release-manifest-file",
+    "--release-keyset-file",
+    "--refresh-ms",
+    "--timeout-ms",
+    "--now-unix",
+];
+
+fn is_help_flag(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h" | "help")
+}
+
+/// A help flag in argument position. The argument after a value flag is its
+/// value, so `--data-dir help` names a path and is not a help request.
+fn help_requested(flags: &[String], value_flags: &[&str]) -> bool {
+    let mut index = 0;
+    while index < flags.len() {
+        let arg = flags[index].as_str();
+        if is_help_flag(arg) {
+            return true;
+        }
+        index += if value_flags.contains(&arg) { 2 } else { 1 };
+    }
+    false
+}
+
+/// The first argument `upgrade` does not know, or a value flag with no value.
+fn upgrade_argument_error(flags: &[String]) -> Option<String> {
+    let mut index = 0;
+    while index < flags.len() {
+        let arg = flags[index].as_str();
+        if UPGRADE_VALUE_FLAGS.contains(&arg) {
+            if index + 1 >= flags.len() {
+                return Some(format!("{arg} needs a value"));
+            }
+            index += 2;
+        } else if UPGRADE_SWITCH_FLAGS.contains(&arg) {
+            index += 1;
+        } else {
+            return Some(format!(
+                "unknown argument `{arg}` for `upgrade`; run `postfiat-node upgrade --help`"
+            ));
+        }
+    }
+    None
+}
+
 fn run_upgrade_command(flags: &[String]) -> i32 {
+    // Help first: before any lock, keyset, network or file is touched.
+    if help_requested(flags, UPGRADE_VALUE_FLAGS) {
+        print!("{UPGRADE_USAGE}");
+        return 0;
+    }
     use postfiat_node::release_upgrade::{
         execute_upgrade, format_upgrade_human_report, LiveUpgradeSystemHooks, UpgradeOptions,
         DEFAULT_INSTALLED_MANIFEST_FILE, DEFAULT_RELEASE_KEYSET_FILE, DEFAULT_SIGNER_GUARD_DIR, DEFAULT_UPGRADE_BACKUP_DIR,
@@ -997,6 +1225,9 @@ fn run_upgrade_command(flags: &[String]) -> i32 {
         if flag_present(flags, removed) {
             return parse_err(format!("{removed} is not an option of `upgrade`"));
         }
+    }
+    if let Some(message) = upgrade_argument_error(flags) {
+        return parse_err(message);
     }
     let exclude_paths: Vec<String> = flags
         .windows(2)

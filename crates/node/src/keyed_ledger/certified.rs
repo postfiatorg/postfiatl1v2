@@ -91,6 +91,23 @@ impl Domains {
         })
     }
 
+    /// Size of the canonical encoding, counted without allocating it.
+    pub(super) fn encoded_bytes(&self) -> io::Result<usize> {
+        struct Count(usize);
+        impl io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, &self.encoding_v1())?;
+        Ok(count.0)
+    }
+
     pub(super) fn digest(&self) -> io::Result<Hash> {
         digest(&hash_hex(
             "postfiat.ledger_engine.replay_inputs.v1",
@@ -241,12 +258,25 @@ pub(super) fn execute(
             return Err(invalid("FastPay pre-state effect already anchored"));
         }
     }
-    replay::replay_confirmed_fastpay_fences_dependency_ordered(
-        &mut ledger,
-        &post.shielded,
-        &block.fastpay_pre_state_effects,
-        post.governance.fastpay_fee_v1_activation_height(),
-    )?;
+    // A root-key chain settles its direct effects in the payload, at their phase.
+    if genesis.root_account_hash.is_none() {
+        replay::replay_confirmed_fastpay_fences_dependency_ordered(
+            &mut ledger,
+            &post.shielded,
+            &block.fastpay_pre_state_effects,
+            post.governance.fastpay_fee_v1_activation_height(),
+        )?;
+    } else if !block.fastpay_pre_state_effects.iter().all(|fence| {
+        fence.inputs.iter().all(|input| {
+            ledger
+                .owned_object(&input.id)
+                .is_some_and(|object| object.version == input.version)
+        })
+    }) {
+        return Err(invalid(
+            "FastPay input must already exist in the certified parent",
+        ));
+    }
     let supply = native_pft_live_total(&ledger, &post.shielded)?;
     #[cfg(test)]
     let payload_start = std::time::Instant::now();
@@ -387,6 +417,8 @@ impl Evidence {
 // execution in this process. It is rebuilt from genesis, including on import.
 pub(super) struct Verifier {
     pub genesis: Genesis,
+    /// Hash of `genesis`, computed once when the verifier is bound to it.
+    pub genesis_hash: String,
     replay_parent: Mutex<Option<ReplayParent>>,
     checkpoint_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, u64>>,
@@ -418,6 +450,7 @@ impl ReplayParent {
 impl Verifier {
     pub fn new(genesis: Genesis, id: Hash, initial: Domains) -> io::Result<Self> {
         Ok(Self {
+            genesis_hash: genesis_hash(&genesis),
             genesis,
             replay_parent: Mutex::new(None),
             checkpoint_parent: Mutex::new(None),
@@ -432,6 +465,7 @@ impl Verifier {
     pub fn for_checkpoint(&self) -> Self {
         Self {
             genesis: self.genesis.clone(),
+            genesis_hash: self.genesis_hash.clone(),
             origin: self.origin.clone(),
             parents: Mutex::new(self.parents.lock().unwrap().clone()),
             base: Mutex::new(self.base.lock().unwrap().clone()),
@@ -589,6 +623,20 @@ impl Verifier {
         Ok(())
     }
 
+    /// Bytes of the state a journal replay has rebuilt so far: the parent it
+    /// keeps for the next block and that block's domains. `None` when the
+    /// last verified block was not replayed here.
+    pub fn replayed_host_state_bytes(&self) -> io::Result<Option<usize>> {
+        let parent = self.replay_parent.lock().unwrap();
+        let cursor = self.cursor.lock().unwrap();
+        match (parent.as_ref(), cursor.as_ref()) {
+            (Some(parent), Some((id, domains))) if parent.id == *id => Ok(Some(
+                super::runtime::host_state_bytes(&parent.mirror, domains)?,
+            )),
+            _ => Ok(None),
+        }
+    }
+
     pub fn prepare(
         &self,
         view: &View,
@@ -605,6 +653,13 @@ impl Verifier {
         Ok(())
     }
     pub fn verify(&self, view: &View, bytes: &[u8]) -> io::Result<Block> {
+        // Replaying a block asks for the genesis hash many times; hash the
+        // genesis once per block here instead of at each of those calls.
+        postfiat_execution::with_genesis_hash_memo(&self.genesis, || {
+            self.verify_with_genesis_hash(view, bytes)
+        })
+    }
+    fn verify_with_genesis_hash(&self, view: &View, bytes: &[u8]) -> io::Result<Block> {
         let evidence: Evidence = serde_json::from_slice(bytes)?;
         let parent = self.domains(view.id())?;
         evidence.check_parent(&parent)?;

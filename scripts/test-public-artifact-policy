@@ -82,8 +82,8 @@ EXPECTED = {
     "wallet-extension/icons/icon128.png": "4e05b9a7cc8d83b110b6d0ce7dc98702a705f8c8427d98e8a6284cc6cbfd0c39",
     "wallet-extension/icons/icon16.png": "3caf5822b89ea2d234e250e4445dc63b854be6ed4b20681e27ed84196d847e8b",
     "wallet-extension/icons/icon48.png": "b2a4f3d0e8204e866c5e05d157ae734b3e84467087620b5920e1ffe32ea886a2",
-    "wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm": "e85026628272af30d0095a42592efb2cc5d82bf2466e259a4af2080a39701d01",
-    "wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm": "e85026628272af30d0095a42592efb2cc5d82bf2466e259a4af2080a39701d01",
+    "wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm": "7022e35cd4f00b09068c6073790256eaa02e7e0fcaf62de242ba742085c61ff6",
+    "wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm": "7022e35cd4f00b09068c6073790256eaa02e7e0fcaf62de242ba742085c61ff6",
     # Hash-pinned new-NAVCoin proof fixtures and receipt-qualification evidence.
     "ops/new-navcoin/evidence/gpu-fixture/fixture-proof/proof-calldata.bin": "b3d950c859846746ed0a5ed4d88215acf7bc579bf57ae53c028058c617f2066a",
     "ops/new-navcoin/evidence/gpu-fixture/fixture-proof/proof.bin": "5951668359ed1ff16fb22b30938fd841cfead2855b338193586fe05c828634b9",
@@ -118,6 +118,10 @@ EXPECTED = {
     "crates/ethereum-contracts/test/fixtures/navcoin-export-values.bin": "9d503dcd153004c7d8f9bc458603dcc8b1660fd9cf42da9589e69140d00bd8b0",
     "crates/ethereum-contracts/test/fixtures/navcoin-rotation-values.bin": "24201839040a8d804ce8570a6175c54936f326243b3490e4ae013dbe1e7dd496",
     "crates/ethereum-contracts/test/fixtures/navcoin-rotation-child-values.bin": "2b324aaac9e3a68c61589658366aef6c5071d916096e1c32127bd74067852018",
+    # Hash-pinned Arc Tier-4 contract bytecode test fixtures (PR #658).
+    "crates/ethereum-contracts/test/fixtures/tier4-bb2ea0595/ERC20BridgeVaultV2.bin": "5958c19e4f588c9b7c00a4f9bcf98515843c0f91ef46e5361772b4b5c9130b5c",
+    "crates/ethereum-contracts/test/fixtures/tier4-bb2ea0595/PFTLFinalityVerifierV1.bin": "c7c5889f4d81e0fc6a10520eb151b25781e1ada042b0407ba4c4e5300fd262af",
+    "crates/ethereum-contracts/test/fixtures/tier4-bb2ea0595/PfUsdcIngressAnchorV1.bin": "d09661a323b910576bee1f5d2f99da4d6eba2ef7b4f0189b81fa61aacdda8d49",
     "docs/assets/navcoin-export-fork.png": "e74bac971bf81d6204471c8506c344bf029eb129d1f9d4d675d4cf578cdce442",
 }
 

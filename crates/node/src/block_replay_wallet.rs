@@ -68,6 +68,16 @@ pub(super) fn verify_blocks_read_only(store: &NodeStore) -> io::Result<BlockVeri
     verify_blocks_from_store(store, RegistryReplayPolicy::Historical)
 }
 
+#[cfg(test)]
+pub(crate) type DamageReadBlocks = Box<dyn Fn(&mut BlockLog)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test damage the blocks `verify_blocks` reads, on this thread.
+    pub(crate) static DAMAGE_READ_BLOCKS: std::cell::RefCell<Option<DamageReadBlocks>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn verify_blocks_from_store(
     store: &NodeStore,
     policy: RegistryReplayPolicy<'_>,
@@ -75,6 +85,14 @@ pub(super) fn verify_blocks_from_store(
     postfiat_storage::pq_pool::audit(store.data_dir(), &store.read_shielded()?, None)?;
     let genesis = store.read_genesis()?;
     let blocks = store.read_blocks()?;
+    #[cfg(test)]
+    let blocks = DAMAGE_READ_BLOCKS.with(|damage| {
+        let mut blocks = blocks;
+        if let Some(damage) = damage.borrow().as_ref() {
+            damage(&mut blocks);
+        }
+        blocks
+    });
     let ordered_batches = store.read_ordered_batches()?;
     let archive = store.read_batch_archive()?;
     let receipts = store.read_receipts()?;
@@ -644,10 +662,15 @@ pub(super) fn verify_archived_payload(
             if genesis.ledger_engine_activation_height.is_some() {
                 verify_governance_action_batch_id(genesis, &batch)?;
                 verify_archived_payload_id(block, &batch.batch_id)?;
-                return verify_archived_payload_receipt_count(
-                    block,
-                    crate::cobalt_handoff::governance_batch_action_count(&batch) as u64,
-                );
+                // A root-key commitment binds the receipt ids, and the keyed commit
+                // and replay compare them with execution; refusals, direct effects
+                // and storage amendments make the count unpredictable from the batch.
+                let count = if genesis.root_account_hash.is_some() {
+                    block.receipt_ids.len()
+                } else {
+                    crate::cobalt_handoff::governance_batch_action_count(&batch)
+                };
+                return verify_archived_payload_receipt_count(block, count as u64);
             }
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
@@ -3298,11 +3321,18 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
         .cloned()
         .collect::<Vec<_>>();
     for (lock_id, effect) in &anchored {
-        if !ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|fence| fence == effect)
-        {
+        let matches = match ledger.fastpay_fence(lock_id) {
+            Some(live) => live == effect,
+            None => ledger.fastpay_mint_version.is_some_and(|floor| {
+                effect.inputs.iter().all(|i| {
+                    i.version < floor
+                        && ledger
+                            .owned_object(&i.id)
+                            .is_none_or(|o| o.version > i.version)
+                })
+            }),
+        };
+        if !matches {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("anchored FastPay effect `{lock_id}` does not match live ledger evidence"),
@@ -3414,6 +3444,15 @@ pub(super) fn fastpay_block_effects(
     shielded: &ShieldedState,
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    project_fastpay_block_effects(store, ledger, shielded, local)
+}
+
+fn project_fastpay_block_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    local: Vec<postfiat_types::FastPayVersionFenceV1>,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     if ledger.everyday_key_owners.is_none() || local.is_empty() {
         return Ok(local);
     }
@@ -3457,6 +3496,18 @@ pub(super) fn fastpay_block_effects(
     Ok(kept)
 }
 
+/// Whether some local effect differs from a supplied one only in vote order.
+pub(super) fn fastpay_effects_only_reordered(
+    local: &[postfiat_types::FastPayVersionFenceV1],
+    supplied: &[postfiat_types::FastPayVersionFenceV1],
+) -> bool {
+    local.iter().any(|local| {
+        supplied
+            .iter()
+            .any(|effect| effect != local && effect.eq_ignoring_vote_order(local))
+    })
+}
+
 pub(super) fn reconcile_fastpay_pre_state_effects(
     store: &NodeStore,
     ledger: &mut LedgerState,
@@ -3471,9 +3522,21 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
         validate_fastpay_anchor_height(ledger, supplied, height)?;
     }
-    let local = fastpay_block_effects(store, ledger, shielded)?;
+    // A local effect the block carries only in another vote order is undone
+    // with the whole local suffix, then the block's copies replay as on a
+    // fresh peer. Every other case keeps the projection as before. The parent
+    // is kept only when an unanchored effect could be such a reordered copy.
+    let unanchored = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    let parent = (ledger.everyday_key_owners.is_some()
+        && fastpay_effects_only_reordered(&unanchored, supplied))
+    .then(|| ledger.clone());
+    let local = project_fastpay_block_effects(store, ledger, shielded, unanchored.clone())?;
+    let reordered = fastpay_effects_only_reordered(&local, supplied);
     for expected in &local {
-        if !supplied.iter().any(|effect| effect == expected) {
+        if !supplied
+            .iter()
+            .any(|effect| effect.eq_ignoring_vote_order(expected))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "block proposal omitted a locally durable unanchored FastPay effect",
@@ -3487,6 +3550,12 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
         .is_some()
     {
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
+    }
+    if reordered {
+        if let Some(parent) = parent {
+            *ledger = parent;
+        }
+        rollback_unanchored_fastpay_effects_for_certified_block(store, ledger, &unanchored)?;
     }
     let fastpay_fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
     replay_confirmed_fastpay_fences_dependency_ordered(
@@ -3727,6 +3796,7 @@ pub(crate) fn scan_native_pft_supply(
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -4519,6 +4589,7 @@ pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<Si
         amount: options.amount,
         fee: options.fee,
         sequence: options.sequence,
+        orchard_deposit_binding: None,
     };
     unsigned
         .validate()
@@ -4807,6 +4878,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
             amount: options.amount,
             fee,
             sequence: options.sequence,
+            orchard_deposit_binding: None,
         };
         unsigned
             .validate()

@@ -46,6 +46,7 @@ _SDK_TYPES = {
     "postfiat.message.v1.X402PaymentRequired": mp.X402PaymentRequired,
     "postfiat.message.v1.X402PaymentSignature": mp.X402PaymentSignature,
     "postfiat.message.v1.X402PaymentResponse": mp.X402PaymentResponse,
+    "postfiat.message.v1.MessageKeyBinding": mp.MessageKeyBinding,
 }
 
 
@@ -141,6 +142,8 @@ class MessageProtocolVectorTests(unittest.TestCase):
                 ("postfiat.message.v1.X402PaymentRequired", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["required_hex"])),
                 ("postfiat.message.v1.X402PaymentSignature", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["signature_hex"])),
                 ("postfiat.message.v1.X402PaymentResponse", bytes.fromhex(C1_VECTORS["V7_X402_HEADERS"]["response_hex"])),
+                ("postfiat.message.v1.Envelope", bytes.fromhex(C1_VECTORS["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["envelope_hex"])),
+                ("postfiat.message.v1.MessageKeyBinding", bytes.fromhex(C1_VECTORS["V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING"]["key_binding_hex"])),
             ]
             for msg_type, raw in checks:
                 dec = subprocess.run(
@@ -169,7 +172,7 @@ class MessageProtocolVectorTests(unittest.TestCase):
             decoded = cls.decode(raw, **strict)
             self.assertEqual(decoded.encode(), raw, f"{label} {msg_type} does not re-encode byte for byte")
             checked += 1
-        self.assertEqual(checked, 17)
+        self.assertEqual(checked, 21)
 
     def test_payment_ref_hashes_are_48_bytes(self) -> None:
         h48, h32 = b"\x11" * mp.CHAIN_HASH_BYTES, b"\x11" * 32
