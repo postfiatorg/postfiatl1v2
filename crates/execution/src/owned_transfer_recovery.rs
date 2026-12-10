@@ -1084,6 +1084,72 @@ pub fn fastpay_unwrap_certificate_digest_v3(
     ))
 }
 
+/// Enable fence-aware minting before ordered execution, including on the
+/// activation block when carried direct effects defer collection.
+pub fn begin_fastpay_pruning_block(
+    ledger: &mut LedgerState,
+    activation: Option<u64>,
+    height: u64,
+    direct_effects: &[postfiat_types::FastPayVersionFenceV1],
+) {
+    if activation.is_some_and(|start| height >= start) {
+        ledger.fastpay_mint_version.get_or_insert(1);
+        if direct_effects.is_empty() {
+            prune_finalized_fastpay_records(ledger, activation, height, direct_effects);
+        }
+    }
+}
+
+/// Collect at the ordered block boundary, after reconciling speculative state.
+/// The current block's direct effects must remain available to phased execution
+/// and the inverse journal. A later block can retire them.
+pub fn prune_finalized_fastpay_records(
+    ledger: &mut LedgerState,
+    activation: Option<u64>,
+    height: u64,
+    direct_effects: &[postfiat_types::FastPayVersionFenceV1],
+) {
+    if !activation.is_some_and(|start| height >= start) || ledger.fastpay_version_fences.is_empty()
+    {
+        return;
+    }
+    use std::collections::{BTreeMap, BTreeSet};
+    let keep: BTreeSet<_> = direct_effects.iter().map(|f| f.lock_id.as_str()).collect();
+    let versions: BTreeMap<_, _> = ledger.owned_objects.iter()
+        .map(|object| (object.id.as_str(), object.version)).collect();
+    let mut terminal = BTreeSet::new();
+    let mut spent = BTreeSet::new();
+    let mut mint_version = ledger.fastpay_mint_version.unwrap_or(1);
+    for fence in &ledger.fastpay_version_fences {
+        if keep.contains(fence.lock_id.as_str())
+            || (fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery && fence.decided_at_height >= height)
+            || fence.inputs.is_empty()
+            || !fence.inputs.iter().all(|i| versions.get(i.id.as_str()).is_none_or(|v| *v > i.version))
+        {
+            continue;
+        }
+        // A valid fence has already checked version + 1 for every input.
+        // Keep an unadvanceable fence rather than weakening its replay guard.
+        let Some(next) = fence.inputs.iter().map(|i| i.version).max().and_then(|v| v.checked_add(1)) else {
+            continue;
+        };
+        mint_version = mint_version.max(next);
+        terminal.insert(fence.lock_id.clone());
+        spent.extend(fence.inputs.iter().map(|i| (i.id.clone(), i.version)));
+    }
+    if !ledger.fastpay_recovery_reveals.is_empty() {
+        let decided: BTreeSet<_> = ledger.fastpay_version_fences.iter().map(|f| f.lock_id.as_str()).collect();
+        ledger.fastpay_recovery_reveals.retain(|r| {
+            !decided.contains(r.lock_id.as_str()) && !r.certificate.inputs().iter().any(|i|
+                spent.contains(&(i.id.clone(), i.version)))
+        });
+    }
+    if !terminal.is_empty() {
+        ledger.fastpay_mint_version = Some(mint_version);
+        ledger.fastpay_version_fences.retain(|f| !terminal.contains(&f.lock_id));
+    }
+}
+
 /// A retained reveal already owns its eventual terminal fence slot. Validators
 /// include their outstanding local reservations when promising a new vote.
 pub fn ensure_fastpay_obligation_capacity<'a>(
@@ -1126,6 +1192,19 @@ fn fastpay_obligation_capacity<'a>(
         .collect();
     if obligations.len().saturating_add(fresh) > postfiat_types::MAX_FASTPAY_VERSION_FENCES {
         return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    Ok(())
+}
+
+fn ensure_current_fastpay_reveal_inputs(
+    ledger: &LedgerState,
+    inputs: &[postfiat_types::OwnedObjectRef],
+) -> Result<(), OwnedTransferError> {
+    for input in inputs {
+        let object = ledger.owned_object(&input.id).ok_or(OwnedTransferError::UnknownInput)?;
+        if object.version != input.version {
+            return Err(OwnedTransferError::VersionMismatch);
+        }
     }
     Ok(())
 }
@@ -1228,6 +1307,9 @@ pub fn record_fastpay_recovery_reveal_v1(
     );
     if ledger.everyday_key_owners.is_some() {
         return record_fastpay_recovery_reveal_v2(ledger, certificate, context, current_height);
+    }
+    if ledger.fastpay_mint_version.is_some() {
+        ensure_current_fastpay_reveal_inputs(ledger, certificate.inputs())?;
     }
     let recovery = certificate.recovery();
     if current_height <= recovery.expires_at_height {
@@ -1800,6 +1882,9 @@ pub fn record_fastpay_recovery_reveal_v2(
     );
     if certificate.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    if ledger.fastpay_mint_version.is_some() {
+        ensure_current_fastpay_reveal_inputs(ledger, certificate.inputs())?;
     }
     let recovery = certificate.recovery();
     if current_height <= recovery.expires_at_height {

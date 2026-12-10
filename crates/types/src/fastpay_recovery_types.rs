@@ -88,6 +88,8 @@ pub struct FastPayRecoveryPolicyV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryCapabilitiesV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_version: Option<u64>,
     pub schema: String,
     pub domain: OwnedCertificateDomain,
     pub committee_epoch: u64,
@@ -2482,6 +2484,7 @@ mod fastpay_recovery_type_tests {
 
     fn capabilities(validator_count: usize, quorum: usize) -> FastPayRecoveryCapabilitiesV1 {
         FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain(),
             committee_epoch: 7,

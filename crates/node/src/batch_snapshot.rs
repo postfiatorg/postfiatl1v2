@@ -1179,6 +1179,7 @@ pub fn apply_bridge_batch_with_replay(
         .as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
     let fences_before = ledger.fastpay_version_fences.len();
+    let reveals_before = ledger.fastpay_recovery_reveals.len();
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store,
         &genesis,
@@ -1212,7 +1213,8 @@ pub fn apply_bridge_batch_with_replay(
     // it only when the final ledger, after any root-account settlement,
     // differs from the stored parent; held effects can leave it unchanged.
     let fastpay_changed = (!fastpay_pre_state_effects.is_empty()
-        || ledger.fastpay_version_fences.len() != fences_before)
+        || ledger.fastpay_version_fences.len() != fences_before
+        || ledger.fastpay_recovery_reveals.len() != reveals_before)
         && genesis.ledger_engine_activation_height.is_none()
         && *store.read_block_ledger()? != ledger;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
