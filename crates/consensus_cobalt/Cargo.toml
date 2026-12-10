@@ -81,3 +81,6 @@ required-features = ["cobalt-unsafe-simulation"]
 [[example]]
 name = "rbc_nonuniform_tcp_drill"
 required-features = ["cobalt-unsafe-simulation"]
+
+[lints]
+workspace = true

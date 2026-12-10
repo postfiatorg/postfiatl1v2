@@ -179,6 +179,8 @@ struct FastSwapSnapshotStateV1 {
     terminal_tombstones: Vec<(FastSwapIdV1, FastSwapTerminalTombstoneV1)>,
     asset_rules: Vec<(FastAssetRuleHashV1, FastAssetRuleV1)>,
     holder_permits: Vec<(FastHolderPermitIdV1, FastHolderPermitV1)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked_holder_permits: Vec<(FastHolderPermitIdV1, u64)>,
     policy_snapshots: Vec<(FastSwapPolicyHashV1, FastSwapPolicySnapshotV1)>,
     prepare_fences: Vec<(u64, FastLanePrepareFenceV1)>,
     pending_fee_burns: Vec<FastSwapWalFeeBurnV1>,
@@ -225,6 +227,11 @@ impl FastSwapSnapshotStateV1 {
                 .holder_permits
                 .iter()
                 .map(|(key, value)| (*key, value.clone()))
+                .collect(),
+            revoked_holder_permits: state
+                .revoked_holder_permits
+                .iter()
+                .map(|(key, value)| (*key, *value))
                 .collect(),
             policy_snapshots: state
                 .policy_snapshots
@@ -300,6 +307,11 @@ impl FastSwapSnapshotStateV1 {
             "holder permits"
         );
         require_sorted!(
+            self.revoked_holder_permits,
+            |row: &(FastHolderPermitIdV1, u64)| row.0,
+            "revoked holder permits"
+        );
+        require_sorted!(
             self.policy_snapshots,
             |row: &(FastSwapPolicyHashV1, FastSwapPolicySnapshotV1)| row.0,
             "policies"
@@ -350,6 +362,7 @@ impl FastSwapSnapshotStateV1 {
             terminal_tombstones: self.terminal_tombstones.into_iter().collect(),
             asset_rules: self.asset_rules.into_iter().collect(),
             holder_permits: self.holder_permits.into_iter().collect(),
+            revoked_holder_permits: self.revoked_holder_permits.into_iter().collect(),
             policy_snapshots: self.policy_snapshots.into_iter().collect(),
             prepare_fences: self.prepare_fences.into_iter().collect(),
             pending_fee_burns,
@@ -856,6 +869,21 @@ impl FastSwapStore {
             }
             _ => None,
         }))
+    }
+
+    /// Every exit this store applied, in WAL order.
+    pub fn applied_exits(&self) -> Result<Vec<FastLaneExitEffectsV1>, FastSwapStoreError> {
+        Ok(read_records(
+            &self.wal_path,
+            &self.integrity_key,
+            self.allow_legacy_migration,
+        )?
+        .into_iter()
+        .filter_map(|record| match record {
+            FastSwapWalRecordV1::ApplyExit { effects, .. } => Some(effects),
+            _ => None,
+        })
+        .collect())
     }
 
     pub fn applied_exit_effects(
@@ -1369,7 +1397,11 @@ fn apply_record(
                     .objects
                     .get(key)
                     .ok_or(FastSwapStoreError::Conflict("exit input is absent"))?;
-                if object.owner_pubkey != effects.claim.owner_pubkey
+                if object.owner_address != effects.claim.owner_address
+                    || !object.matches_owner(
+                        effects.claim.owner_address.as_deref().unwrap_or(""),
+                        &effects.claim.owner_pubkey,
+                    )
                     || object.asset_id != effects.claim.asset_id
                     || object.asset_rule_hash != effects.claim.asset_rule_hash
                     || !matches!(
@@ -1401,7 +1433,8 @@ fn apply_record(
             }
             if state.imported_deposits.contains(&receipt.deposit_id) {
                 if let Some(existing) = state.objects.get(&receipt.initial_object_key) {
-                    if existing.owner_pubkey != receipt.destination_owner_pubkey
+                    if existing.owner_address != receipt.owner_address
+                        || existing.owner_pubkey != receipt.destination_owner_pubkey
                         || existing.asset_id != receipt.asset_id
                         || existing.asset_rule_hash != receipt.asset_rule_hash
                         || existing.amount_atoms != receipt.amount_atoms
@@ -1425,6 +1458,7 @@ fn apply_record(
             state.objects.insert(
                 receipt.initial_object_key,
                 FastAssetObjectV1 {
+                    owner_address: receipt.owner_address.clone(),
                     key: receipt.initial_object_key,
                     owner_pubkey: receipt.destination_owner_pubkey.clone(),
                     asset_id: receipt.asset_id,
@@ -1875,6 +1909,7 @@ mod tests {
             quorum: 5,
         };
         let object = FastAssetObjectV1 {
+            owner_address: None,
             key: FastObjectKeyV1 {
                 object_id: FastObjectIdV1([3; 32]),
                 version: 1,
@@ -1899,6 +1934,7 @@ mod tests {
             terminal_tombstones: BTreeMap::new(),
             asset_rules: BTreeMap::new(),
             holder_permits: BTreeMap::new(),
+            revoked_holder_permits: BTreeMap::new(),
             policy_snapshots: BTreeMap::new(),
             prepare_fences: BTreeMap::new(),
             pending_fee_burns: BTreeMap::new(),

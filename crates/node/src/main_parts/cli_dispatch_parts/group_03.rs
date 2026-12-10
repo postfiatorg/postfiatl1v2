@@ -12,6 +12,18 @@ fn rpc_owned_lane_enabled(flags: &[String]) -> Result<bool, String> {
     }
 }
 
+fn signing_appointment(flags: &[String]) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
+    match (flag_value(flags, "--account"), flag_value(flags, "--key-epoch")) {
+        (None, None) => Ok(None),
+        #[cfg(feature = "new-devnet-accounts")]
+        (Some(account), Some(epoch)) => Ok(Some((
+            account.parse().map_err(|_| "invalid root account address")?,
+            epoch.parse().map_err(|_| "invalid everyday key epoch")?,
+        ))),
+        _ => Err("appointed signing requires the root-profile build, --account and --key-epoch".into()),
+    }
+}
+
 fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
     match command {
         "transport-certified-send-outbox-resume" => {
@@ -351,10 +363,35 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             // Off by default: private action admission and its round service.
             let allow_private_action_admission =
                 flag_present(flags, "--allow-private-action-admission");
+            let rpc_profile = match flag_value(flags, "--rpc-profile") {
+                Some(raw) => RpcServeProfile::parse(raw)?,
+                None => RpcServeProfile::Standard,
+            };
+            let max_replica_lag_blocks = match flag_value(flags, "--max-replica-lag-blocks") {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| "--max-replica-lag-blocks must be a u64".to_string())?,
+                None => DEFAULT_MAX_REPLICA_LAG_BLOCKS,
+            };
+            validate_rpc_replica_profile_flags(
+                rpc_profile,
+                flags,
+                &bind_host,
+                allow_mempool_submit,
+                allow_mempool_submit_finality,
+                allow_orchard_batch_create,
+                allow_private_action_admission,
+                Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR)),
+            )?;
             // FastPay is a normal signed payment capability. Operators may
             // disable it explicitly during an incident, but ordinary startup
-            // must not silently remove the lane.
-            let owned_lane_enabled = rpc_owned_lane_enabled(flags)?;
+            // must not silently remove the lane. Non-voting replica profiles
+            // disable owned-lane writes by default so read_only remains true.
+            let owned_lane_enabled = if rpc_profile.is_replica() {
+                false
+            } else {
+                rpc_owned_lane_enabled(flags)?
+            };
             let finality_topology_file = flag_value(flags, "--finality-topology")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("remote-topology.json"));
@@ -484,7 +521,64 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 return Err("--max-child-dispatch-per-peer must be positive".to_string());
             }
             let keep_alive = flag_present(flags, "--keep-alive");
-            rpc_serve_with_report(
+            let disable_fastpay_rpc_v2 = flag_present(flags, "--disable-fastpay-rpc-v2")
+                || std::env::var("POSTFIAT_DISABLE_FASTPAY_RPC_V2")
+                    .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                    .unwrap_or(false);
+            let fastpay_v2_tls_port_raw = flag_value(flags, "--fastpay-v2-tls-port")
+                .map(str::to_string)
+                .or_else(|| std::env::var("POSTFIAT_FASTPAY_V2_TLS_PORT").ok())
+                .filter(|v| !v.trim().is_empty());
+            let fastpay_v2_cfg = if owned_lane_enabled && !disable_fastpay_rpc_v2 {
+                if let Some(port_str) = fastpay_v2_tls_port_raw {
+                    let tls_port = port_str
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| "--fastpay-v2-tls-port must be a valid u16".to_string())?;
+                    let v2_bind_host = flag_value(flags, "--fastpay-v2-bind-host")
+                        .map(str::to_string)
+                        .or_else(|| std::env::var("POSTFIAT_FASTPAY_V2_BIND_HOST").ok())
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| bind_host.clone());
+                    let tls_cert_path = flag_value(flags, "--fastpay-v2-tls-cert")
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::var("POSTFIAT_FASTPAY_V2_TLS_CERT").ok().map(PathBuf::from))
+                        .ok_or_else(|| "fastpay-v2 TLS requires --fastpay-v2-tls-cert or POSTFIAT_FASTPAY_V2_TLS_CERT".to_string())?;
+                    let tls_key_path = flag_value(flags, "--fastpay-v2-tls-key")
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::var("POSTFIAT_FASTPAY_V2_TLS_KEY").ok().map(PathBuf::from))
+                        .ok_or_else(|| "fastpay-v2 TLS requires --fastpay-v2-tls-key or POSTFIAT_FASTPAY_V2_TLS_KEY".to_string())?;
+                    let tls_client_ca_path = flag_value(flags, "--fastpay-v2-tls-client-ca")
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var("POSTFIAT_FASTPAY_V2_TLS_CLIENT_CA")
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                                .map(PathBuf::from)
+                        });
+                    let node_id = status(NodeOptions {
+                        data_dir: data_dir.clone(),
+                    })
+                    .map(|s| s.node_id)
+                    .unwrap_or_else(|_| "validator".to_string());
+                    Some(postfiat_node::fastpay_rpc_v2::FastPayRpcV2ServerConfig {
+                        data_dir: data_dir.clone(),
+                        bind_host: v2_bind_host,
+                        tls_port,
+                        tls_cert_path,
+                        tls_key_path,
+                        tls_client_ca_path,
+                        event_log: event_log.clone(),
+                        node_id,
+                        timeout_ms,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            rpc_serve_with_report_and_fastpay_v2(
                 RpcServeOptions {
                     data_dir,
                     spool_dir,
@@ -518,7 +612,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     max_child_dispatch_concurrent,
                     max_child_dispatch_per_peer,
                     keep_alive,
+                    rpc_profile,
+                    max_replica_lag_blocks,
                 },
+                fastpay_v2_cfg,
                 &mut std::io::stdout().lock(),
             )
         }
@@ -543,7 +640,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .transpose()
                 .map_err(|_| "--deadline-ms must be a u64".to_string())?
                 .unwrap_or(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS);
-            postfiat_node::validator_signer_serve(
+            postfiat_node::validator_signer_serve_with_roles(
                 postfiat_node::ValidatorSignerServeOptions {
                     state_dir: flag_value(flags, "--state-dir").map(PathBuf::from)
                         .ok_or_else(|| "validator-signer-serve requires --state-dir".to_string())?,
@@ -554,6 +651,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(str::parse::<u64>)
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
+                    import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
+                    import_fastswap_state: flag_value(flags, "--import-fastswap-state").map(PathBuf::from),
+                    import_consensus_marks: flag_value(flags, "--import-consensus-marks").map(PathBuf::from),
                     key_file,
                     proposal_key_file: flag_value(flags, "--proposal-key-file").map(PathBuf::from),
                     socket: socket.clone(),
@@ -562,6 +662,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     deadline_ms,
                     max_connections: None,
                 },
+                flag_value(flags, "--link-key-file").map(std::path::Path::new),
+                flag_value(flags, "--committee-key-file").map(std::path::Path::new),
                 |description| {
                     let ready = serde_json::json!({
                         "schema": "postfiat.validator_signer.ready.v1",
@@ -569,9 +671,92 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         "describe": description,
                     });
                     println!("{ready}");
+                    if let Err(error) = postfiat_node::notify_systemd_ready() {
+                        eprintln!("validator-signer-serve: systemd notify failed: {error}");
+                    }
                 },
             )
             .map_err(|error| format!("validator-signer-serve failed: {error}"))
+        }
+        "validator-signer-lower-marks" => {
+            // Offline, with the signer stopped (it holds the guard lock), as
+            // the signer user: the node user cannot open the guard directory.
+            let state_dir = flag_value(flags, "--state-dir").ok_or("missing --state-dir")?;
+            let committed_height = flag_value(flags, "--committed-height")
+                .ok_or("missing --committed-height")?
+                .parse::<u64>()
+                .map_err(|_| "--committed-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .ok_or("missing --to-height")?
+                .parse::<u64>()
+                .map_err(|_| "--to-height must be a u64".to_string())?;
+            let reason = flag_value(flags, "--reason").ok_or("missing --reason")?;
+            let key_file = flag_value(flags, "--key-file");
+            let proposal_key_file = flag_value(flags, "--proposal-key-file");
+            if proposal_key_file.is_some() && key_file.is_none() {
+                return Err(
+                    "validator-signer-lower-marks requires --key-file with --proposal-key-file"
+                        .to_string(),
+                );
+            }
+            let consensus_export = flag_value(flags, "--consensus-export")
+                .map(|path| -> Result<postfiat_node::ConsensusSignerExportV1, String> {
+                    if key_file.is_none() {
+                        return Err(
+                            "validator-signer-lower-marks requires --key-file with --consensus-export"
+                                .to_string(),
+                        );
+                    }
+                    let raw = std::fs::read(path)
+                        .map_err(|error| format!("read --consensus-export {path}: {error}"))?;
+                    serde_json::from_slice(&raw)
+                        .map_err(|error| format!("parse --consensus-export {path}: {error}"))
+                })
+                .transpose()?;
+            let key_binding = match (&consensus_export, key_file) {
+                (Some(_), Some(key_file)) => Some(
+                    postfiat_node::load_validator_signer_role_binding(
+                        Path::new(key_file),
+                        proposal_key_file.map(Path::new),
+                        flag_value(flags, "--committee-key-file").map(Path::new),
+                    )
+                    .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?,
+                ),
+                _ => None,
+            };
+            let bound_export = match (&consensus_export, &key_binding) {
+                (Some(export), Some((key_fingerprints, vote_keys))) => {
+                    Some(postfiat_node::LowerMarksConsensusExport {
+                        export,
+                        key_fingerprints,
+                        vote_keys,
+                    })
+                }
+                _ => None,
+            };
+            let lowered = postfiat_node::lower_validator_signer_marks(
+                Path::new(state_dir),
+                committed_height,
+                to_height,
+                reason,
+                bound_export,
+            )
+            .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?;
+            let mut output = serde_json::json!({
+                "schema": "postfiat-validator-signer-lowered-v1",
+                "committed_height": committed_height,
+                "to_height": to_height,
+                "lowered": lowered,
+                "journal": Path::new(state_dir).join("lowered.journal").display().to_string(),
+            });
+            if let Some(export) = consensus_export.as_ref() {
+                if let Some(floor) = export.lower_marks_floor() {
+                    output["consensus_export_floor"] = serde_json::json!(floor);
+                }
+                output["consensus_export_validator_id"] = serde_json::json!(export.validator_id);
+            }
+            println!("{output}");
+            Ok(())
         }
         "validator-keys" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
@@ -912,11 +1097,18 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        #[cfg(debug_assertions)]
         "faucet" => {
-            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let key_file = faucet_key(NodeOptions {
-                data_dir: PathBuf::from(data_dir),
-            })
+            let key_file = if flag_present(flags, "--key-file") {
+                let path = flag_value(flags, "--key-file")
+                    .ok_or_else(|| "--key-file requires a path".to_string())?;
+                faucet_key_from_file(Path::new(path))
+            } else {
+                let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+                faucet_key(NodeOptions {
+                    data_dir: PathBuf::from(data_dir),
+                })
+            }
             .map_err(|error| format!("faucet failed: {error}"))?;
             let json = serde_json::to_string_pretty(&key_file)
                 .map_err(|error| format!("faucet serialization failed: {error}"))?;
@@ -1011,6 +1203,15 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{summary}");
             Ok(())
         }
+        "fastpay-wal-export-v1" => {
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let summary = fastpay_wal_export_v1(NodeOptions {
+                data_dir: PathBuf::from(data_dir),
+            })
+            .map_err(|error| format!("fastpay-wal-export-v1 failed: {error}"))?;
+            println!("{summary}");
+            Ok(())
+        }
         "wallet-keygen" => {
             let chain_id = flag_value(flags, "--chain-id").unwrap_or(DEFAULT_CHAIN_ID);
             let master_seed_hex = required_secret_flag(
@@ -1070,6 +1271,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     }
                 }
                 let quote = read_wallet_sign_transfer_quote_file(Path::new(quote_file))?;
+                if let Some((owner, _)) = signing_appointment(flags)? {
+                    if owner.to_string() != quote.from {
+                        return Err("transfer quote sender does not match the signing account".into());
+                    }
+                }
                 WalletSignTransferOptions {
                     key_file: PathBuf::from(key_file),
                     chain_id: quote.chain_id,
@@ -1112,7 +1318,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     sequence,
                 }
             };
-            let signed = wallet_sign_transfer(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_transfer(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed)
                 .map_err(|error| format!("wallet-sign-transfer serialization failed: {error}"))?;
@@ -1180,7 +1390,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_asset_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_asset_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-asset-transaction serialization failed: {error}")
@@ -1249,7 +1463,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_escrow_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_escrow_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-escrow-transaction serialization failed: {error}")
@@ -1318,7 +1536,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_offer_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_offer_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-offer-transaction serialization failed: {error}")
@@ -1438,7 +1660,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "transfer", Path::new(data_dir))?;
             let receipt = transfer(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1459,7 +1681,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "batch-transfer", Path::new(data_dir))?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1480,7 +1702,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "mempool-submit-transfer", Path::new(data_dir))?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -2064,12 +2287,28 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-rejected-tx-fee-v2-activation-height"
         | "ratify-require-memo-v2-activation-height"
         | "ratify-recipient-format-v2-activation-height"
+        | "ratify-fastpay-fee-v1-activation-height"
+        | "ratify-nft-scaling-v1-activation-height"
+        | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-orchard-deposit-binding-v1-activation-height"
+        | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-pfusdc-arc-recovery-v1-activation-height"
+        | "ratify-orchard-ingress-binding-v1-activation-height"
+        | "ratify-asset-orchard-sound-circuits-v1-activation-height"
+        | "ratify-governance-bft-quorum-v1-activation-height"
+        | "ratify-fastpay-committee-rules-v1-activation-height"
+        | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-bridge-activation-height"
         | "ratify-replicated-state-v2-activation-height"
         | "ratify-bridge-exit-root-activation-height"
         | "ratify-external-lane-export-root-activation-height"
+        | "ratify-consensus-v2-timeout-qc-merge-activation-height"
         | "ratify-shielded-atomic-batch-activation-height"
         | "ratify-recipient-format-activation-height"
         | "ratify-asset-orchard-pricing-enforcement-activation-height"
@@ -2110,6 +2349,66 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
                     "--recipient-format-v2-activation-height",
                 ),
+                "ratify-fastpay-fee-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-fee-v1-activation-height",
+                ),
+                "ratify-nft-scaling-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+                    "--nft-scaling-v1-activation-height",
+                ),
+                "ratify-asset-gate-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+                    "--asset-gate-v1-activation-height",
+                ),
+                "ratify-dex-fill-budget-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+                    "--dex-fill-budget-v1-activation-height",
+                ),
+                "ratify-orchard-deposit-binding-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+                    "--orchard-deposit-binding-v1-activation-height",
+                ),
+                "ratify-navcoin-vault-safety-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+                    "--navcoin-vault-safety-v1-activation-height",
+                ),
+                "ratify-vault-bridge-deposit-liveness-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-deposit-liveness-v1-activation-height",
+                ),
+                "ratify-pfusdc-arc-recovery-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+                    "--pfusdc-arc-recovery-v1-activation-height",
+                ),
+                "ratify-orchard-ingress-binding-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+                    "--orchard-ingress-binding-v1-activation-height",
+                ),
+                "ratify-asset-orchard-sound-circuits-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    "--asset-orchard-sound-circuits-v1-activation-height",
+                ),
+                "ratify-governance-bft-quorum-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+                    "--governance-bft-quorum-v1-activation-height",
+                ),
+                "ratify-fastpay-committee-rules-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-committee-rules-v1-activation-height",
+                ),
+                "ratify-fastpay-recovery-v2-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+                    "--fastpay-recovery-v2-activation-height",
+                ),
+                "ratify-fastpay-pruning-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-pruning-v1-activation-height",
+                ),
+                "ratify-escrow-security-v2-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+                    "--escrow-security-v2-activation-height",
+                ),
                 "ratify-orchard-aware-bridge-claim-activation-height" => (
                     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
                     "--orchard-aware-bridge-claim-activation-height",
@@ -2133,6 +2432,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-external-lane-export-root-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
                     "--external-lane-export-root-activation-height",
+                ),
+                "ratify-consensus-v2-timeout-qc-merge-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT,
+                    "--consensus-v2-timeout-qc-merge-activation-height",
                 ),
                 "ratify-shielded-atomic-batch-activation-height" => (
                     GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
@@ -2698,15 +3001,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let control_file =
                 flag_value(flags, "--control-file").ok_or("missing --control-file")?;
             let validator = flag_value(flags, "--validator").ok_or("missing --validator")?;
-            let validator_key_file =
-                flag_value(flags, "--validator-key-file").ok_or("missing --validator-key-file")?;
             let vote_file = flag_value(flags, "--vote-file").ok_or("missing --vote-file")?;
             let vote = postfiat_node::fastswap_control_vote_sign(
                 postfiat_node::FastSwapControlVoteSignOptions {
                     data_dir: PathBuf::from(data_dir),
                     control_file: PathBuf::from(control_file),
                     validator: validator.to_string(),
-                    validator_key_file: PathBuf::from(validator_key_file),
+                    validator_key_file: flag_value(flags, "--validator-key-file").map(PathBuf::from),
+                    signer_socket: flag_value(flags, "--signer-socket").map(PathBuf::from),
                     vote_file: PathBuf::from(vote_file),
                 },
             )

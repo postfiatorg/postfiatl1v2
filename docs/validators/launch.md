@@ -11,6 +11,21 @@ Validator launch is package-driven.
     validators were launched earlier and are Foundation-administered; no
     outside validator can join ([Network Status](../status/network-status.md)).
 
+## Released tooling (checked 2026-11-30)
+
+The public `v0.5.0-devnet2` artifacts, verification instructions and
+[validator guide](https://postfiat.org/run-a-validator/) are available.
+[#334](https://github.com/postfiatorg/postfiatl1v2/pull/334) raised the block-log
+bound, but that release still refuses the height-2059 signed full snapshot at
+its separate 512 MiB canonical-export bound. #350 (`31aee26f4`, 30 November)
+fixes import from the release after `v0.5.0-devnet2`; pruned seeding remains
+open in #320. Public read servers and a full snapshot are reported deployed
+on 30 November ([RPC access](../rpc/overview.md#public-devnet-2-reads-2026-11-30)).
+These are installation/reader capabilities, not an implemented launch
+certificate or admission to the six-validator voting committee. See
+[Release Process](../release-process.md) and
+[snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+
 ## Launch Flow
 
 1. build release package;

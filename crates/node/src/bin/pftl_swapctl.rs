@@ -26,6 +26,7 @@ enum Command {
 
 #[derive(Debug)]
 struct ExecuteConfig {
+    account_data_dir: Option<PathBuf>,
     address: SocketAddr,
     key_file: PathBuf,
     principal: String,
@@ -42,6 +43,7 @@ struct ExecuteConfig {
 
 #[derive(Debug)]
 struct ResumeConfig {
+    account_data_dir: Option<PathBuf>,
     address: SocketAddr,
     record_file: PathBuf,
     request_timeout: Duration,
@@ -90,7 +92,8 @@ fn execute(config: ExecuteConfig) -> io::Result<()> {
             "private record already exists; use `resume` to preserve the signed lineage",
         ));
     }
-    let input_reference = resolve_input_reference(&config.input_reference)?;
+    let input_reference =
+        resolve_input_reference(&config.input_reference, config.account_data_dir.as_deref())?;
     let quote_request = PftlSwapQuoteRequestV1 {
         direction: config.direction,
         nav_amount_atoms: config.nav_amount_atoms,
@@ -133,7 +136,25 @@ fn execute(config: ExecuteConfig) -> io::Result<()> {
         expiry_height: quote.expiry_height,
         idempotency_key: config.idempotency_key,
     };
-    let signed_intent = sign_pftl_swap_intent_with_key_file(&config.key_file, intent)?;
+    let signed_intent = match config.account_data_dir.as_deref() {
+        None => sign_pftl_swap_intent_with_key_file(&config.key_file, intent)?,
+        #[cfg(feature = "new-devnet-accounts")]
+        Some(dir) => {
+            validate_private_file(&config.key_file, "everyday backup")?;
+            let mut bytes = Zeroizing::new(Vec::with_capacity(8193));
+            File::open(&config.key_file)?
+                .take(8193)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 8192 {
+                return Err(invalid_data("everyday backup exceeds size bound"));
+            }
+            let backup = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid_data("invalid everyday backup"))?;
+            postfiat_node::sign_pftl_swap_intent_with_appointment(dir, &backup, intent)?
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        Some(_) => return Err(invalid_data("appointed account support is unavailable")),
+    };
     let mut record = PrivateSwapRecord {
         schema: RECORD_SCHEMA.to_string(),
         state: "signed".to_string(),
@@ -141,19 +162,25 @@ fn execute(config: ExecuteConfig) -> io::Result<()> {
         signed_intent,
         response: None,
     };
-    write_private_record(&config.record_file, &record, false)?;
+    write_private_record(
+        &config.record_file,
+        &record,
+        false,
+        config.account_data_dir.as_deref(),
+    )?;
     submit_and_persist(
         config.address,
         config.request_timeout,
         config.completion_timeout,
         &config.record_file,
         &mut record,
+        config.account_data_dir.as_deref(),
     )
 }
 
 fn resume(config: ResumeConfig) -> io::Result<()> {
     let mut record = read_private_record(&config.record_file)?;
-    validate_private_record(&record)?;
+    validate_private_record(&record, config.account_data_dir.as_deref())?;
     if record.state == "committed" {
         print_public_result(&config.record_file, &record)?;
         return Ok(());
@@ -164,6 +191,7 @@ fn resume(config: ResumeConfig) -> io::Result<()> {
         config.completion_timeout,
         &config.record_file,
         &mut record,
+        config.account_data_dir.as_deref(),
     )
 }
 
@@ -173,8 +201,9 @@ fn submit_and_persist(
     completion_timeout: Duration,
     record_file: &Path,
     record: &mut PrivateSwapRecord,
+    account_data_dir: Option<&Path>,
 ) -> io::Result<()> {
-    validate_private_record(record)?;
+    validate_private_record(record, account_data_dir)?;
     let request = json!({"signed_intent": &record.signed_intent});
     let mut response = request_json(address, "POST", "/v1/swap", Some(&request), request_timeout)?;
     require_success(&response, "swap")?;
@@ -231,7 +260,7 @@ fn submit_and_persist(
     }
     record.state = "committed".to_string();
     record.response = Some(response.body);
-    write_private_record(record_file, record, true)?;
+    write_private_record(record_file, record, true, account_data_dir)?;
     print_public_result(record_file, record)
 }
 
@@ -295,12 +324,15 @@ fn print_public_result(record_file: &Path, record: &PrivateSwapRecord) -> io::Re
     Ok(())
 }
 
-fn resolve_input_reference(source: &InputReference) -> io::Result<String> {
+fn resolve_input_reference(
+    source: &InputReference,
+    account_data_dir: Option<&Path>,
+) -> io::Result<String> {
     match source {
         InputReference::Literal(value) => Ok(value.clone()),
         InputReference::PrivateRecord(path) => {
             let record = read_private_record(path)?;
-            validate_private_record(&record)?;
+            validate_private_record(&record, account_data_dir)?;
             if record.state != "committed" {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -328,12 +360,19 @@ fn resolve_input_reference(source: &InputReference) -> io::Result<String> {
     }
 }
 
-fn validate_private_record(record: &PrivateSwapRecord) -> io::Result<()> {
+fn validate_private_record(
+    record: &PrivateSwapRecord,
+    account_data_dir: Option<&Path>,
+) -> io::Result<()> {
     if record.schema != RECORD_SCHEMA || !matches!(record.state.as_str(), "signed" | "committed") {
         return Err(invalid_data("private swap record metadata is invalid"));
     }
     record.quote.validate()?;
-    record.signed_intent.verify()?;
+    if let Some(dir) = account_data_dir {
+        record.signed_intent.verify_at(dir)?;
+    } else {
+        record.signed_intent.verify()?;
+    }
     if record.signed_intent.intent.quote_id != record.quote.quote_id {
         return Err(invalid_data(
             "private swap record signed intent does not match quote",
@@ -363,8 +402,13 @@ fn read_private_record(path: &Path) -> io::Result<PrivateSwapRecord> {
     serde_json::from_slice(&bytes).map_err(invalid_data)
 }
 
-fn write_private_record(path: &Path, record: &PrivateSwapRecord, replace: bool) -> io::Result<()> {
-    validate_private_record(record)?;
+fn write_private_record(
+    path: &Path,
+    record: &PrivateSwapRecord,
+    replace: bool,
+    account_data_dir: Option<&Path>,
+) -> io::Result<()> {
+    validate_private_record(record, account_data_dir)?;
     if path.exists() {
         if !replace {
             return Err(io::Error::new(
@@ -624,8 +668,10 @@ fn parse_execute(mut values: BTreeMap<String, String>) -> io::Result<ExecuteConf
     };
     let request_timeout = parse_duration(&mut values, "--request-timeout-ms", 180_000)?;
     let completion_timeout = parse_duration(&mut values, "--completion-timeout-ms", 300_000)?;
+    let account_data_dir = values.remove("--account-data-dir").map(PathBuf::from);
     reject_unknown(values)?;
     Ok(ExecuteConfig {
+        account_data_dir,
         address,
         key_file,
         principal,
@@ -646,8 +692,10 @@ fn parse_resume(mut values: BTreeMap<String, String>) -> io::Result<ResumeConfig
     let record_file = PathBuf::from(take_required(&mut values, "--record-file")?);
     let request_timeout = parse_duration(&mut values, "--request-timeout-ms", 180_000)?;
     let completion_timeout = parse_duration(&mut values, "--completion-timeout-ms", 300_000)?;
+    let account_data_dir = values.remove("--account-data-dir").map(PathBuf::from);
     reject_unknown(values)?;
     Ok(ResumeConfig {
+        account_data_dir,
         address,
         record_file,
         request_timeout,
@@ -724,8 +772,8 @@ fn usage_error() -> io::Error {
 
 fn usage() -> &'static str {
     "usage:
-  pftl_swapctl execute --address 127.0.0.1:8798 --key-file PATH --principal PF_ADDRESS --controlled-wallet-id ID --direction issue|redeem --output-mode private|transparent --nav-amount-atoms N (--input-reference REF | --input-reference-record PATH) --idempotency-key ID --record-file PATH [--request-timeout-ms N] [--completion-timeout-ms N]
-  pftl_swapctl resume --address 127.0.0.1:8798 --record-file PATH [--request-timeout-ms N] [--completion-timeout-ms N]"
+  pftl_swapctl execute --address 127.0.0.1:8798 --key-file PATH [--account-data-dir LOCAL_NODE] --principal PF_ADDRESS --controlled-wallet-id ID --direction issue|redeem --output-mode private|transparent --nav-amount-atoms N (--input-reference REF | --input-reference-record PATH) --idempotency-key ID --record-file PATH [--request-timeout-ms N] [--completion-timeout-ms N]
+  pftl_swapctl resume --address 127.0.0.1:8798 [--account-data-dir LOCAL_NODE] --record-file PATH [--request-timeout-ms N] [--completion-timeout-ms N]"
 }
 
 fn invalid_data(error: impl ToString) -> io::Error {
@@ -828,7 +876,7 @@ mod tests {
         let record = signed_record(&root);
         let record_file = root.join("records").join("nested").join("swap.json");
 
-        write_private_record(&record_file, &record, false)
+        write_private_record(&record_file, &record, false, None)
             .expect("write record into new directory");
 
         for dir in [root.join("records"), root.join("records").join("nested")] {

@@ -33,6 +33,7 @@ fi
 
 work_dir="${REPRO_WORK_DIR:-$(mktemp -d)}"
 data_dir="$work_dir/node"
+faucet_key="$work_dir/faucet_key.json"
 recipient="pf0000000000000000000000000000000000000002"
 amount=1000
 cleanup() {
@@ -42,7 +43,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$node_bin" init --data-dir "$data_dir" --chain-id postfiat-local --node-id validator-0 --validators 1 >/dev/null
+"$node_bin" init --data-dir "$data_dir" --chain-id postfiat-local --node-id validator-0 --validators 1 --faucet-key-output "$faucet_key" >/dev/null
 faucet="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["address"])' "$data_dir/faucet_account.json")"
 
 quote_fields() {
@@ -80,7 +81,7 @@ for receipt in json.load(sys.stdin):
 
 if [ "$mode" = "repro" ]; then
   echo "# pending: faucet -> $recipient, sequence 1 (creates the recipient)"
-  "$node_bin" mempool-submit-transfer --data-dir "$data_dir" --to "$recipient" --amount "$amount" | submit_fields
+  "$node_bin" mempool-submit-transfer --data-dir "$data_dir" --key-file "$faucet_key" --to "$recipient" --amount "$amount" | submit_fields
   expected_sequence=2
   batch_size=2
 else
@@ -100,7 +101,7 @@ if [ "$quote_sequence" != "$expected_sequence" ]; then
 fi
 
 echo "# mempool-submit-transfer faucet -> $recipient amount $amount (sequence $expected_sequence)"
-submit_json="$("$node_bin" mempool-submit-transfer --data-dir "$data_dir" --to "$recipient" --amount "$amount")"
+submit_json="$("$node_bin" mempool-submit-transfer --data-dir "$data_dir" --key-file "$faucet_key" --to "$recipient" --amount "$amount")"
 echo "$submit_json" | submit_fields
 declared_fee="$(echo "$submit_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["transfer"]["unsigned"]["fee"])')"
 

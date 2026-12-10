@@ -36,6 +36,8 @@ fn export_tx_at(
 ) -> SignedAssetTransaction {
     let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: chain.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&chain.genesis),
         protocol_version: chain.genesis.protocol_version,
@@ -1459,7 +1461,7 @@ fn external_lane_export_root_orders_leaves_by_receipt_across_lanes() {
     let mut old = packet("base-other", 0, "0d");
     old.exported_at_height = 8;
     second.exports = vec![old, packet("base-other", 1, "0b")];
-    ledger.external_lanes = vec![first, second];
+    ledger.external_lanes = postfiat_types::ledger_vec(vec![first, second]);
     let receipts = ["0a", "0e", "0b", "0c"]
         .iter()
         .map(|tx| export_receipt(&tx.repeat(48), *tx != "0e"))
@@ -1717,6 +1719,7 @@ fn external_lane_block_encodings_without_the_export_root_hash_as_on_main() {
                 bridge_exit_root,
                 pftl_uniswap_receipt_root,
                 external_lane_export_root: None,
+                time_and_late_votes_root: None,
                 receipt_ids: &receipt_ids,
                 fastpay_pre_state_effects: effects,
             };

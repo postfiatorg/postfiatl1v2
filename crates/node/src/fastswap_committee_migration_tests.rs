@@ -141,7 +141,7 @@ fn node(shape: Shape) -> Node {
                 validator_id: member.validator_id.clone(),
                 signature: Vec::new(),
             };
-            vote.signature = ml_dsa_65_sign_with_context(
+            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
                 key,
                 &vote.signing_bytes().expect("vote bytes"),
                 FASTLANE_CHECKPOINT_CONTEXT_V1,
@@ -549,6 +549,7 @@ fn committee_migrate_store_reopens_after_epoch_two_deposit_import() {
     let mut ledger = node_store.read_ledger().expect("ledger");
     let rule = ledger.fast_lane_asset_rules[0].clone();
     let receipt = postfiat_types::FastLaneDepositReceiptV1 {
+        owner_address: None,
         deposit_id: postfiat_types::FastSwapDepositIdV1([23; 48]),
         accepted: true,
         code: "fastlane_deposit_applied".to_owned(),

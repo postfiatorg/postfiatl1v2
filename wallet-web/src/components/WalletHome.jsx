@@ -1,6 +1,7 @@
+import { confirmWalletQuote } from '../lib/quote-review.js';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import * as evm from '../lib/evm.js';
-import { formatBalance, formatAssetBalance, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
+import { formatAmountInput, formatBalance, formatAssetBalance, validAssetPrecision, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
 import { displayAssetSymbol, navcoinMarketForAsset } from '../lib/navcoin-markets.js';
 import {
   FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -237,26 +238,14 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     }
     setPublishBusy(true);
     try {
-      const result = await txBuilder.publishPublicKey(backupJson, address);
-      if (result.receipt?.accepted !== true || (result.receipt.code && result.receipt.code !== 'accepted')) {
-        throw new Error(`Activation rejected: ${result.receipt?.code || 'missing accepted receipt code'} ${result.receipt?.message || ''}`.trim());
-      }
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteTransfer(address, address, 1));
+      await txBuilder.publishPublicKey(backupJson, address, reviewedQuote);
       await confirmPublishedPublicKey();
       setPublishSuccess('FastPay activated. This wallet can now receive FastPay transfers.');
       onCopy?.('FastPay activated');
     } catch (e) {
-      // A connection can close after the mutation commits but before its
-      // response arrives. Reconcile ledger state before surfacing a retry so
-      // the wallet never blindly resubmits an ambiguous activation.
-      try {
-        await confirmPublishedPublicKey();
-        setPublishSuccess('FastPay activated. This wallet can now receive FastPay transfers.');
-        onCopy?.('FastPay activated');
-        return;
-      } catch (_) {
-        const detail = humanRpcErrorMessage(e, 'Public-key activation failed');
-        setPublishError(`${automatic ? 'Automatic FastPay activation failed' : 'Activation failed'}: ${detail}`);
-      }
+      const detail = humanRpcErrorMessage(e, 'Public-key activation failed');
+      setPublishError(`${automatic ? 'Automatic FastPay activation failed' : 'Activation failed'}: ${detail}`);
     } finally {
       setPublishBusy(false);
     }
@@ -277,19 +266,21 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0) { setWrapError('Enter a valid amount'); return; }
-    if (balance === null || BigInt(atoms + 1) > BigInt(balance)) {
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a positive amount with up to six decimal places. Use a period for decimals and no grouping separators.'); return; }
+    if (balance === null || atoms + 1n > BigInt(balance)) {
       setWrapError(`Insufficient Account balance. Available: ${formatBalance(balance ?? 0)} PFT`);
       return;
     }
     setWrapBusy(true);
     setFastpayRefreshing(true);
     try {
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteDeposit(address, publicKeyHex, wrapAmt));
       const result = await txBuilder.depositToFastPay(
         backupJson,
         address,
         publicKeyHex,
-        Number(wrapAmt),
+        wrapAmt,
+        reviewedQuote,
       );
       setWrapSuccess(`Deposited ${formatBalance(atoms)} PFT to FastPay through consensus. Receipt: ${result.receipt.code}.`);
       setPublishedPublicKey(publicKeyHex);
@@ -312,9 +303,9 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0) { setWrapError('Enter a valid amount'); return; }
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a positive amount with up to six decimal places. Use a period for decimals and no grouping separators.'); return; }
     if (fastpayStatus !== 'ok') { setWrapError('FastPay balance is unavailable. Refresh before unwrapping.'); return; }
-    if (BigInt(atoms) > BigInt(fastpayBalance ?? 0)) {
+    if (atoms > BigInt(fastpayBalance ?? 0)) {
       setWrapError(`Insufficient FastPay balance. Available: ${formatBalance(fastpayBalance ?? 0)} PFT`);
       return;
     }
@@ -329,17 +320,19 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       const validators = Array.isArray(validatorsResp.result)
         ? validatorsResp.result
         : (validatorsResp.result.validators || []);
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteOwned('unwrap', address, wrapAmt, 0));
       const result = await txBuilder.unwrapOwnedTransfer(
         backupJson,
         publicKeyHex,
         fastpayObjects,
         address,
-        Number(wrapAmt),
+        wrapAmt,
         0,
         validators,
+        reviewedQuote,
       );
-      setWrapSuccess(`Unwrapped ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
-      onCopy('Unwrap successful');
+      setWrapSuccess(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'} for ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
+      onCopy(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
       setWrapAmt('');
       await Promise.allSettled([
         fetchFastpayBalance({ showLoading: false }),
@@ -485,9 +478,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   };
   const getAssetBalance = (asset) => asset?.balance ?? asset?.amount ?? 0;
   const getAssetBalanceLabel = (asset) => {
-    const id = asset?.asset_id || asset?.id;
     const code = getAssetCode(asset);
-    return `${formatAssetBalance(id, getAssetBalance(asset))} ${code}`;
+    return `${formatAssetBalance(asset.precision, getAssetBalance(asset))} ${code}`;
   };
   const settlementAssets = [...new Map(markets.map(market => [market.settlementAssetId, market])).values()];
   const settlementAssetIds = new Set(settlementAssets.map(market => market.settlementAssetId));
@@ -496,7 +488,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       const asset = assets.find(item => (item.asset_id || item.id) === market.settlementAssetId);
       return [
         normalizeCode(market.settlementSymbol),
-        `${formatAssetBalance(market.settlementAssetId, getAssetBalance(asset))} ${normalizeCode(market.settlementSymbol)}`,
+        `${formatAssetBalance(asset?.precision ?? market.settlementDecimals, getAssetBalance(asset))} ${normalizeCode(market.settlementSymbol)}`,
         asset ? 'Settlement asset on PFTL' : 'Settlement asset on PFTL · no balance',
       ];
     }),
@@ -552,10 +544,12 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   const pftlPortfolioUsdE8 = assets.reduce((total, asset) => {
     const assetId = asset.asset_id || asset.id;
     const balanceAtoms = BigInt(String(getAssetBalance(asset)));
-    if (String(asset.code || '').toUpperCase() === 'PFUSDC') return total + balanceAtoms * 100n;
+    if (!validAssetPrecision(asset.precision)) return total;
+    const scale = 10n ** BigInt(asset.precision);
+    if (String(asset.code || '').toUpperCase() === 'PFUSDC') return total + balanceAtoms * 100_000_000n / scale;
     const market = navcoinMarketForAsset(markets, assetId);
     const nav = market ? navByAssetId[assetId] : null;
-    return nav ? total + (balanceAtoms * BigInt(nav)) / (10n ** BigInt(market.decimals)) : total;
+    return nav ? total + (balanceAtoms * BigInt(nav)) / scale : total;
   }, 0n);
   const ethereumPortfolioUsdE8 = ethereumStatus === 'ready'
     ? ethereumUsdc * 100n + markets.reduce((total, market) => {
@@ -566,6 +560,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     : 0n;
   const knownPortfolioUsdE8 = pftlPortfolioUsdE8 + ethereumPortfolioUsdE8;
   const pricedAssetIds = new Set(assets.filter(asset => {
+    if (!validAssetPrecision(asset.precision)) return false;
     const assetId = asset.asset_id || asset.id;
     return String(asset.code || '').toUpperCase() === 'PFUSDC'
       || Boolean(navcoinMarketForAsset(markets, assetId) && navByAssetId[assetId]);
@@ -658,7 +653,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-tile">
           <div className="pf-eyebrow" style={{ fontSize: 10 }}>Stable balance</div>
           <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>
-            {stableAsset ? formatAssetBalance(stableAsset.asset_id || stableAsset.id, getAssetBalance(stableAsset)) : '0'}{' '}
+            {stableAsset ? formatAssetBalance(stableAsset.precision, getAssetBalance(stableAsset)) : '0'}{' '}
             <span style={{ fontSize: 14, color: 'var(--muted)' }}>pfUSDC</span>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>Spendable on PFTL</div>
@@ -666,7 +661,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-tile">
           <div className="pf-eyebrow" style={{ fontSize: 10 }}>NAV asset</div>
           <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>
-            {navAsset ? formatAssetBalance(navAsset.asset_id || navAsset.id, getAssetBalance(navAsset)) : '0'}{' '}
+            {navAsset ? formatAssetBalance(navAsset.precision, getAssetBalance(navAsset)) : '0'}{' '}
             <span style={{ fontSize: 14, color: 'var(--muted)' }}>A666</span>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>{markets.length ? 'Verified NAV market available' : 'Market details unavailable'}</div>
@@ -771,26 +766,26 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
               <div className="pf-card">
                 <div className="pf-eyebrow" style={{ marginBottom: 10 }}>Amount to wrap</div>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value.replace(/[^0-9.]/g, ''))} placeholder="0" inputMode="decimal"
+                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value)} placeholder="0" inputMode="decimal"
                     style={{ background: 'transparent', border: 'none', outline: 'none', color: wrapAmt ? 'var(--text)' : 'var(--dim)', fontSize: 38, fontWeight: 700, letterSpacing: '-0.03em', width: '100%' }} />
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatBalance(accountBalance).replace(/,/g, ''))}>Max</button>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(String(Math.floor(Number(formatBalance(accountBalance).replace(/,/g, '')) / 2)))}>Half</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(accountBalance, 6))}>Max</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(BigInt(accountBalance) / 2n, 6))}>Half</button>
                 </div>
               </div>
             ) : (
               <div className="pf-card">
                 <div className="pf-eyebrow" style={{ marginBottom: 10 }}>Amount to move to Account</div>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value.replace(/[^0-9.]/g, ''))} placeholder="0" inputMode="decimal"
+                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value)} placeholder="0" inputMode="decimal"
                     style={{ background: 'transparent', border: 'none', outline: 'none', color: wrapAmt ? 'var(--text)' : 'var(--dim)', fontSize: 38, fontWeight: 700, letterSpacing: '-0.03em', width: '100%' }} />
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatBalance(fastpayBalance ?? 0).replace(/,/g, ''))}>Max</button>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(String(Math.floor(Number(formatBalance(fastpayBalance ?? 0).replace(/,/g, '')) / 2)))}>Half</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(fastpayBalance ?? 0, 6))}>Max</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(BigInt(fastpayBalance ?? 0) / 2n, 6))}>Half</button>
                 </div>
                 {fastpayObjects.length === 0 && (
                   <div className="pf-notice" style={{ marginTop: 10 }}>No FastPay owned objects are available to unwrap.</div>

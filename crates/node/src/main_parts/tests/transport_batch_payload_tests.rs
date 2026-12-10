@@ -103,7 +103,8 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
-                    Some(listener),
+                    false,
+                    &mut Some(listener),
                     &shutdown_requested,
                 )
             }));
@@ -223,6 +224,20 @@ mod transport_batch_payload_tests {
         validator_count: usize,
         storage_activation_height: Option<u64>,
     ) -> ConsensusV2TransportFleet {
+        consensus_v2_transport_fleet_with_block_clock(
+            label,
+            validator_count,
+            storage_activation_height,
+            None,
+        )
+    }
+
+    fn consensus_v2_transport_fleet_with_block_clock(
+        label: &str,
+        validator_count: usize,
+        storage_activation_height: Option<u64>,
+        block_clock_activation_height: Option<u64>,
+    ) -> ConsensusV2TransportFleet {
         let root = std::env::temp_dir().join(format!(
             "postfiat-{label}-{}-{}",
             std::process::id(),
@@ -234,14 +249,17 @@ mod transport_batch_payload_tests {
         let data_dirs = (0..validator_count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-consensus-v2-transport-test".to_string(),
-                    node_id: format!("validator-{index}"),
-                    validator_count: validator_count as u32,
-                    activation_height: 2,
-                    storage_activation_height,
-                })
+                init_consensus_v2_with_block_clock(
+                    InitConsensusV2Options {
+                        data_dir: data_dir.clone(),
+                        chain_id: "postfiat-consensus-v2-transport-test".to_string(),
+                        node_id: format!("validator-{index}"),
+                        validator_count: validator_count as u32,
+                        activation_height: 2,
+                        storage_activation_height,
+                    },
+                    block_clock_activation_height,
+                )
                 .expect("init validator");
                 data_dir
             })
@@ -301,16 +319,19 @@ mod transport_batch_payload_tests {
         }
         let topology_file = root.join("topology.json");
         let (base_port, listeners, rpc_listeners) = reserve_consensus_v2_test_ports(validator_count);
-        write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: "postfiat-consensus-v2-transport-test".to_string(),
-            validators: validator_count as u32,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
-            output_file: topology_file.clone(),
-            activation_height: 2,
-            storage_activation_height,
-        })
+        write_consensus_v2_topology_with_block_clock(
+            TopologyConsensusV2Options {
+                chain_id: "postfiat-consensus-v2-transport-test".to_string(),
+                validators: validator_count as u32,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
+                output_file: topology_file.clone(),
+                activation_height: 2,
+                storage_activation_height,
+            },
+            block_clock_activation_height,
+        )
         .expect("write topology");
         let (_, validators) =
             live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
@@ -473,6 +494,8 @@ mod transport_batch_payload_tests {
                 max_child_dispatch_concurrent: 8,
                 max_child_dispatch_per_peer: 4,
                 keep_alive: false,
+                rpc_profile: RpcServeProfile::Standard,
+                max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
             }, Some(recovery_rpc_listener))
             .expect("serve recovery finality RPC")
         });
@@ -1006,6 +1029,7 @@ mod transport_batch_payload_tests {
             .balance;
         let before_owned_count = before_deposit.owned_objects.len();
         let deposit = postfiat_types::OwnedDepositV1 {
+            everyday_intent: None,
             domain: postfiat_types::FastSwapChainDomainV1 {
                 chain_id: deposit_genesis.chain_id,
                 genesis_hash: postfiat_types::FastSwapOpaqueHashV1(deposit_genesis_hash),
@@ -1283,7 +1307,8 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
-                Some(listener),
+                false,
+                &mut Some(listener),
                 &shutdown_requested,
             )
         })
@@ -2198,7 +2223,8 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
-                    Some(listener),
+                    false,
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -2293,6 +2319,8 @@ mod transport_batch_payload_tests {
             let certificate_vote = certificate
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .find(|vote| vote.validator == entry.validator);
             if entry.validator == late {
@@ -2420,7 +2448,8 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
-                    Some(listener),
+                    false,
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -2853,6 +2882,9 @@ mod transport_batch_payload_tests {
         /// Answer with the validator's permanent refusal: it already voted for
         /// a conflicting proposal at this height.
         RefuseConflicting,
+        /// Answer with a `connection` rejection: the validator's service did
+        /// not take the connection (at its open-connection cap).
+        RefuseConnection,
         /// Hold the request this long before the validator sees it (a peer
         /// still busy with the phase), then forward it.
         Hold(Duration),
@@ -2937,7 +2969,9 @@ mod transport_batch_payload_tests {
                                 std::thread::sleep(hold);
                                 return;
                             }
-                            ProxyVote::Refuse | ProxyVote::RefuseConflicting => {
+                            ProxyVote::Refuse
+                            | ProxyVote::RefuseConflicting
+                            | ProxyVote::RefuseConnection => {
                                 request["block_height"] = serde_json::json!(1_000_000u64);
                                 line = format!("{request}\n");
                                 upstream_stream = None;
@@ -2983,6 +3017,15 @@ mod transport_batch_payload_tests {
                             }
                             response = format!("{reply}\n");
                         }
+                        if matches!(action, ProxyVote::RefuseConnection) {
+                            let mut reply: serde_json::Value =
+                                serde_json::from_str(&response).expect("rejection json");
+                            reply["kind"] = serde_json::json!("connection");
+                            reply["error"] = serde_json::json!(
+                                "transport validator service refused the connection: 256 connections open, the limit is 256; connect again later"
+                            );
+                            response = format!("{reply}\n");
+                        }
                         if matches!(action, ProxyVote::RefuseConflicting) {
                             let mut reply: serde_json::Value =
                                 serde_json::from_str(&response).expect("rejection json");
@@ -2998,7 +3041,10 @@ mod transport_batch_payload_tests {
                         if client_writer.write_all(response.as_bytes()).is_err() {
                             return;
                         }
-                        if matches!(action, ProxyVote::Refuse | ProxyVote::RefuseConflicting) {
+                        if matches!(
+                            action,
+                            ProxyVote::Refuse | ProxyVote::RefuseConflicting | ProxyVote::RefuseConnection
+                        ) {
                             return;
                         }
                     }
@@ -3030,6 +3076,13 @@ mod transport_batch_payload_tests {
         }
     }
 
+    thread_local! {
+        /// The block clock activation height of the next vote-phase fixture
+        /// this thread builds; `None` (the default) leaves it off.
+        static VOTE_PHASE_FIXTURE_BLOCK_CLOCK: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     fn vote_phase_round_fixture(
         tag: &str,
         proxies: &[(usize, ProxyVote, ProxyVote)],
@@ -3059,14 +3112,17 @@ mod transport_batch_payload_tests {
         let data_dirs = (0..validator_count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: chain_id.clone(),
-                    node_id: format!("validator-{index}"),
-                    validator_count: validator_count as u32,
-                    activation_height: 1,
-                    storage_activation_height: None,
-                })
+                init_consensus_v2_with_block_clock(
+                    InitConsensusV2Options {
+                        data_dir: data_dir.clone(),
+                        chain_id: chain_id.clone(),
+                        node_id: format!("validator-{index}"),
+                        validator_count: validator_count as u32,
+                        activation_height: 1,
+                        storage_activation_height: None,
+                    },
+                    VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(std::cell::Cell::get),
+                )
                 .expect("init validator");
                 data_dir
             })
@@ -3113,16 +3169,19 @@ mod transport_batch_payload_tests {
         let topology_file = root.join("topology.json");
         let (base_port, mut listeners, _rpc_listeners) =
             reserve_consensus_v2_test_ports(validator_count);
-        write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id,
-            validators: validator_count as u32,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
-            output_file: topology_file.clone(),
-            activation_height: 1,
-            storage_activation_height: None,
-        })
+        write_consensus_v2_topology_with_block_clock(
+            TopologyConsensusV2Options {
+                chain_id,
+                validators: validator_count as u32,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
+                output_file: topology_file.clone(),
+                activation_height: 1,
+                storage_activation_height: None,
+            },
+            VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(std::cell::Cell::get),
+        )
         .expect("write topology");
         let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("context");
         let validator_ids = validators.validator_ids();
@@ -3211,7 +3270,8 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
-                Some(listener),
+                false,
+                &mut Some(listener),
                 &shutdown_requested,
             )
         });
@@ -3352,7 +3412,12 @@ mod transport_batch_payload_tests {
         let mempool_mutation_lock = std::sync::Arc::new(Mutex::new(()));
         let lock = std::sync::Arc::clone(&mempool_mutation_lock);
         let round_start = Instant::now();
+        // A test that makes outgoing request threads fail asks it here.
+        let client_threads = crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(std::cell::Cell::get);
         let round: RoundHandle = std::thread::spawn(move || {
+            crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+                .with(|left| left.set(client_threads));
             let _mutation_guard = lock.try_lock().expect("mempool mutation lock free");
             transport_peer_certified_batch_round(options)
         });
@@ -3413,6 +3478,90 @@ mod transport_batch_payload_tests {
         );
         assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
         assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+    }
+
+    /// Six validators, quorum 5, every peer silent: the system refuses three
+    /// of the five prepare request threads. With two answers at most still
+    /// possible the round sees the quorum out of reach at once, instead of
+    /// waiting for the phase deadline.
+    #[test]
+    fn vote_requests_without_a_thread_end_the_round_early() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let silent = ProxyVote::Silent;
+        let fixture = vote_phase_round_fixture(
+            "vote-no-thread",
+            &(1..=5).map(|index| (index, silent, silent)).collect::<Vec<_>>(),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(|left| left.set(Some(2)));
+        let (result, elapsed, _) = run_vote_phase_round(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            UNIT_SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            Duration::from_secs(30),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST.with(|left| left.set(None));
+        let error = result
+            .expect("round still running")
+            .expect_err("no peer voted");
+        eprintln!("no-thread round: elapsed={elapsed:?} error={error}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the round waited {elapsed:?} for vote requests that never started: {error}"
+        );
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+    }
+
+    /// A `connection` rejection (the peer's service at its open-connection
+    /// cap) in the early-quorum prepare phase: the real retry loop asks again
+    /// past the retry budget, at least 1 s apart, until the phase deadline.
+    #[test]
+    fn connection_refused_prepare_votes_are_asked_apart_until_the_phase_deadline() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const SEND_RETRIES: usize = 2;
+        let forward = ProxyVote::Forward(Duration::ZERO);
+        let fixture = vote_phase_round_fixture(
+            "vote-connection-refusal",
+            &[
+                (1, ProxyVote::RefuseConnection, forward),
+                (2, ProxyVote::RefuseConnection, forward),
+            ],
+        );
+        let (result, elapsed, lock_free) = run_vote_phase_round(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            Duration::from_secs(30),
+        );
+        let refused = fixture
+            .proxied
+            .iter()
+            .map(|(index, _)| fixture.requests(*index, 0))
+            .collect::<Vec<_>>();
+        eprintln!("connection refusal: elapsed={elapsed:?} prepare_requests={refused:?}");
+        let error = result
+            .expect("round still running")
+            .expect_err("two refused peers leave the round below quorum");
+        assert!(lock_free);
+        assert!(
+            refused.iter().all(|requests| *requests > SEND_RETRIES + 1),
+            "a connection refusal used the retry budget: {refused:?} {error}"
+        );
+        let at_most = elapsed.as_secs() as usize + 1;
+        assert!(
+            refused.iter().all(|requests| *requests <= at_most),
+            "a connection refusal was asked again within 1 s: {refused:?} in {elapsed:?}"
+        );
+        assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
     }
 
@@ -5128,23 +5277,6 @@ mod transport_batch_payload_tests {
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
     }
 
-    /// Early-quorum round (the live finality path) with one validator answering
-    /// `late_phase` (0 prepare, 1 precommit) 8 s late and the others at once.
-    /// Returns the round time.
-    fn round_time_with_one_vote_late(tag: &str, late_phase: Option<usize>) -> Duration {
-        let delay = |phase| Duration::from_secs(if late_phase == Some(phase) { 8 } else { 0 });
-        let (prepare, precommit) = (ProxyVote::Forward(delay(0)), ProxyVote::Forward(delay(1)));
-        early_quorum_round_with_one_proxied_validator(
-            tag,
-            prepare,
-            precommit,
-            UNIT_TIMEOUT_MS,
-            PEER_VOTE_PHASE_DEADLINE_MS,
-            Duration::from_secs(40),
-        )
-        .0
-    }
-
     /// Early-quorum round with the validator after the proposer answering as
     /// given and the others at once, under the given transport timeout and
     /// vote phase deadline. Returns the round time and that validator's vote
@@ -5246,6 +5378,8 @@ mod transport_batch_payload_tests {
                         max_child_dispatch_concurrent: 8,
                         max_child_dispatch_per_peer: 4,
                         keep_alive: false,
+                        rpc_profile: RpcServeProfile::Standard,
+                        max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
                     },
                     Some(rpc_listener),
                 )
@@ -5369,13 +5503,38 @@ mod transport_batch_payload_tests {
         );
     }
 
+    /// Once an early quorum of prepares exists the round goes on without
+    /// waiting for a prepare that answers 8 s late.
     #[test]
     fn a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round() {
         let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let elapsed = round_time_with_one_vote_late("late-prepare-8s", Some(0));
-        assert!(elapsed < Duration::from_secs(8), "round took {elapsed:?}");
+        // The late prepare reply is held 8 s and then until the round has
+        // returned, as in the precommit test above: the result does not
+        // depend on the runner's speed. A whole round has taken 8.4 s on a
+        // hosted runner with the prepare phase done in 1 s.
+        let late_hold = Duration::from_secs(120);
+        let late_gate: &'static LateReplyGate = Box::leak(Box::default());
+        let wait_limit_ms = (late_hold * 2).as_millis() as u64;
+        let (elapsed, requests) = early_quorum_round_with_one_proxied_validator(
+            "late-prepare-8s",
+            ProxyVote::ForwardPastGate(Duration::from_secs(8), late_gate, late_hold),
+            ProxyVote::Forward(Duration::ZERO),
+            wait_limit_ms,
+            wait_limit_ms,
+            late_hold * 3,
+        );
+        let late_replies_before_return = late_gate.passed_on();
+        late_gate.open();
+        assert_eq!(
+            requests[0], 1,
+            "the late validator was not asked for its prepare before the round returned"
+        );
+        assert_eq!(
+            late_replies_before_return, 0,
+            "round took {elapsed:?}: it waited for the late prepare instead of going on at the early quorum"
+        );
     }
 
     #[test]
@@ -5578,7 +5737,8 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
-                    Some(listener),
+                    false,
+                    &mut Some(listener),
                     &shutdown_requested,
                 )
             });
@@ -6002,8 +6162,17 @@ mod transport_batch_payload_tests {
             state_root: "state-root".to_string(),
             block_height: 6,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
+            compact_vote_activation_height: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         };
         let batch_json = r#"{"schema":"test-batch","batch_id":"batch-1"}"#;
         let proposal_json = serde_json::json!({
@@ -6177,4 +6346,6 @@ mod transport_batch_payload_tests {
             "{error}"
         );
     }
+
+    include!("block_clock_late_vote_tests.rs");
 }

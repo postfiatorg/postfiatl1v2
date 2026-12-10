@@ -281,7 +281,8 @@ def main() -> None:
         ("verify_external_lane_export_witness_v1", lane_guest),
         ("verify_external_lane_checkpoint_witness_v1", lane_guest),
         ("external_lane_export_egress_public_values(lane, packet, &checkpoint)", lane_statement),
-        ("verify_pftl_finality_segment_v1(", lane_statement),
+        ("verify_pftl_finality_segment_at(", lane_statement),
+        ("witness.genesis.compact_vote_activation_height,", lane_statement),
         ("pub fn external_lane_export_egress_public_values(", lane_values),
     ):
         if marker not in source:

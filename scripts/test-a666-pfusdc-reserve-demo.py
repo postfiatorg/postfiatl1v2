@@ -382,6 +382,27 @@ class ReserveDemoTests(unittest.TestCase):
         self.assertEqual(result["nav_amount_atoms"], 1_000_000)
         self.assertEqual(result["base_value_atoms"], 902_000)
 
+    def test_redeem_rounding_follows_vault_safety_activation(self) -> None:
+        # 1,000,001 atoms at NAV 0.902 are worth 902,000.902 settlement atoms.
+        self.assertEqual(demo.derive_redeem_amounts(1_000_001, 90_200_000, 9_995)[0], 902_001)
+        self.assertEqual(
+            demo.derive_redeem_amounts(1_000_001, 90_200_000, 9_995, "floor")[0], 902_000
+        )
+        field = demo.VAULT_SAFETY_ACTIVATION_FIELD
+        self.assertEqual(demo.redeem_base_rounding({}, 10, 20), "ceil")
+        self.assertEqual(demo.redeem_base_rounding({field: 21}, 10, 20), "ceil")
+        self.assertEqual(demo.redeem_base_rounding({field: 10}, 10, 20), "floor")
+        with self.assertRaisesRegex(demo.DemoError, "crosses the vault safety"):
+            demo.redeem_base_rounding({field: 15}, 10, 20)
+
+        args, _, advanced = self.redeem_inputs()
+        advanced["source_settlement_custody"][0]["principal_atoms"] = 902_001
+        advanced[field] = args.current_height + 1
+        dump(args.route_status, advanced)
+        args.nav_amount_atoms = 1_000_001
+        result = demo.cmd_build_redeem(args)
+        self.assertEqual(result["base_value_atoms"], 902_000)
+
     def test_redeem_cannot_use_spread_escrow_or_another_source(self) -> None:
         args, _, advanced = self.redeem_inputs()
         original = deepcopy(advanced)

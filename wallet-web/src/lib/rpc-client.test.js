@@ -6,7 +6,9 @@ import {
   humanRpcErrorMessage,
   parseAccountResult,
   parseOwnedObjectsResult,
+  parseRpcJson,
   pollOwnedObjectsTotal,
+  stringifyRpcJson,
 } from './rpc-client.js';
 import {
   clearCustodyMaterialRegistry,
@@ -381,6 +383,32 @@ test('submitSignedAssetTransactionFinality uses certified asset finality RPC met
   ]]);
 });
 
+test('submitSignedOfferTransaction uses the RPC parameter name the node reads', async () => {
+  // The node reads the transaction from `signed_offer_transaction_json`
+  // (crates/node/src/rpc_dispatch.rs, `mempool_submit_signed_offer_transaction`,
+  // and the SDK's validator for that request). Until the third review of #523
+  // this client sent `signed_offer_json`, which the node does not read, so
+  // every offer submit from the wallet failed with
+  // `missing --signed-offer-transaction-json`.
+  const calls = [];
+  const rpc = new RpcClient('ws://127.0.0.1:8080/rpc');
+  rpc.call = async (method, params, timeoutMs) => {
+    calls.push([method, params, timeoutMs]);
+    return { ok: true, result: { tx_id: 'offer-tx' } };
+  };
+
+  const result = await rpc.submitSignedOfferTransaction('signed-offer-json');
+
+  assert.equal(result.result.tx_id, 'offer-tx');
+  assert.deepEqual(calls, [[
+    'mempool_submit_signed_offer_transaction',
+    { signed_offer_transaction_json: 'signed-offer-json' },
+    30000,
+  ]]);
+  // The key the node does not read is not sent beside it.
+  assert.equal('signed_offer_json' in calls[0][1], false);
+});
+
 test('submitSignedEscrowTransactionFinality uses certified escrow finality RPC method', async () => {
   const calls = [];
   const rpc = new RpcClient('ws://127.0.0.1:8080/rpc');
@@ -435,4 +463,39 @@ test('pollOwnedObjectsTotal returns a timeout result when the total never catche
 
   assert.equal(result.ok, false);
   assert.equal(result.snapshot.totalValue, 100);
+});
+
+test('parseRpcJson preserves > MAX_SAFE_INTEGER 100B PFT integers without rounding', () => {
+  const raw = JSON.stringify({
+    version: 'postfiat-local-rpc-v1',
+    id: 'web-1',
+    ok: true,
+    result: {
+      address: 'pf100b',
+      safe: 9007199254740991,
+      ratio: 1.5,
+      note: 'quoted 99999999999999999 stays string',
+    },
+  }).replace('"safe":9007199254740991', '"safe":9007199254740991,"balance":99999999999999999,"supply":100000000000000000');
+
+  const parsed = parseRpcJson(raw);
+  assert.equal(parsed.result.safe, 9007199254740991);
+  assert.equal(parsed.result.ratio, 1.5);
+  assert.equal(parsed.result.balance, '99999999999999999');
+  assert.equal(parsed.result.supply, '100000000000000000');
+  assert.equal(parsed.result.note, 'quoted 99999999999999999 stays string');
+
+  const account = parseAccountResult(parsed);
+  assert.equal(account.balance, '99999999999999999');
+  assert.equal(BigInt(account.balance), 99_999_999_999_999_999n);
+
+  const encoded = stringifyRpcJson({
+    method: 'transfer_fee_quote',
+    params: { amount: 99_999_999_999_999_999n, sequence: 1 },
+  });
+  assert.equal(
+    encoded,
+    '{"method":"transfer_fee_quote","params":{"amount":99999999999999999,"sequence":1}}',
+  );
+  assert.equal(parseRpcJson(encoded).params.amount, '99999999999999999');
 });

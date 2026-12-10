@@ -1,27 +1,229 @@
 # PostFiat L1 Current State
 
-The fleet row records the latest operator report. Earlier direct RPC observations below retain their own timestamps, roots and binary hashes.
+The fleet row records the direct read of 30 November 2026. Earlier observations
+below retain their own timestamps, roots and binary hashes; they are history,
+not claims about the current deployment.
 
 <!-- component-observations -->
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/ops/b24-live/known-releases.txt) | postfiat-wan-devnet-2 / 1903 | 2026-11-25 20:15 UTC | Six validators reported on sol-exit-r2 |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
-| [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45701171620) | Source build / n/a | 2026-11-25T21:22:27Z | Verified (workflow success, comparison success) |
+| [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
 [Observation records, source revisions, artifacts and observers](component-observations.json)
 
 <!-- /component-observations -->
 
+Updated: `2026-11-30T04:24:51Z` (read-only `status` and `server_info` on all six validators).
+
 Latest deployment receipt on this
 page: `2026-10-30T11:21:09Z`, release `vote-records-20261030`, tip 1168; none is
-recorded here for the releases of 19 to 24 November. The dated rollout records
+recorded here for the releases of 19 to 26 November. The dated rollout records
 below retain their original observations. Their links into `release/*`
 branches on GitHub no longer resolve: those branches were archived and deleted
 on 21 November ([Master State](master-state.md#the-archive)).
 
 Status: **canonical operational-state reference**
+
+!!! note "2026-11-30: fleet read at height 2059, release `v0.5.0-devnet2`"
+
+    Read-only `status` and `server_info` returned the same height, tip and
+    state root on all six validators. Validators 0–4 were read through the
+    existing local forwards; validator 5 was read on its own host's loopback
+    (its local forward is intentionally unavailable). No service was changed.
+
+    | Validator | `status` request, UTC | `server_info` request, UTC | Height | Build | Mempool | Manifest verified |
+    | --- | --- | --- | --- | --- | --- | --- |
+    | 0 | 04:23:40 | 04:23:42 | 2059 | `9f04bf2a` | 0 | true |
+    | 1 | 04:23:43 | 04:23:44 | 2059 | `9f04bf2a` | 0 | true |
+    | 2 | 04:23:45 | 04:23:47 | 2059 | `9f04bf2a` | 0 | true |
+    | 3 | 04:23:49 | 04:23:51 | 2059 | `9f04bf2a` | 0 | true |
+    | 4 | 04:23:52 | 04:23:54 | 2059 | `9f04bf2a` | 0 | true |
+    | 5 | 04:24:49 | 04:24:51 | 2059 | `9f04bf2a` | 0 | true |
+
+    All six reported these exact values:
+
+    - State root: `21cdfa5ce82d19d2ce184630b3be603a72b3e8b2fdde3300885950bb7ca4a509e588c6ab99393a225b94e7318df40477`.
+    - Tip hash: `8a7dbbf70a22d853315e7291ef032eb28d21d98d806a60c7cc5bfd2baf70fed9c2951edd39accd813c47ebef205845af`.
+    - Node binary SHA-256: `318a18b32195913e3b8ef477b4a30aa1043fe31ae6ad75bcf41224fb7c418e89`, profile `release`.
+    - Deployment manifest SHA-256: `9968477254718910a812305218f333e319c07be078925684a6afbf5fd760e056`.
+    - Chain `postfiat-wan-devnet-2`, six active validators. This agreement
+      is an RPC observation, not an independent replay or signature audit.
+
+    The binary hash matches the x86_64 asset of
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2),
+    published 2026-11-28 at 19:36:29Z, release sequence 3. Its source is
+    `9f04bf2a22c7b0e74ce927d20c91e9d18def6c16`, an ancestor of the reviewed
+    `main` at `f6fd31608`. The release notes name the fleet deployment
+    `train-a-r9`; its rollout script is in
+    [ops/devnet-2/train-a-r9](https://github.com/postfiatorg/postfiatl1v2/tree/39c6f7c7c/ops/devnet-2/train-a-r9).
+    The 28 November rollout time is reported in the owner's handoff; this
+    read establishes what answered on 30 November, not the rollout sequence.
+    The release manifest and the fleet's deployment manifest are different
+    artifacts. The release notes disclose that one person holds all three
+    release keys; two signatures do not establish two independent operators.
+    The script-based fleet rollout, rather than `postfiat-node upgrade`, is
+    reported in the owner's handoff and release notes; it was not repeated here.
+
+    Source checked on 30 November: Train A merged as
+    [#295](https://github.com/postfiatorg/postfiatl1v2/pull/295)
+    (`fe4955093`, 2026-11-27 19:42:08Z). Its asset gate, NFT scaling and
+    FastPay fee rules have separate governed activation heights. Neither
+    `status` nor `server_info` reports those heights, so this read does
+    not establish which are active. Installing the code is not activation.
+
+    **Source/deployment update later on 30 November, not a new fleet read:**
+    #334's larger block-log bound and bounded-window catch-up are in this
+    release, but its separate 512 MiB canonical-export bound refuses the
+    height-2059 full snapshot. [#350](https://github.com/postfiatorg/postfiatl1v2/pull/350)
+    (`31aee26f4`) fixes import and transactional rebuild/verify-only from the
+    release after `v0.5.0-devnet2`. Pruned snapshot seeding remains open in
+    [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+    The Foundation's deployment handoff reports two public read servers
+    and a six-hourly signed full snapshot; see [RPC access](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+    and [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+    This validator read did not audit those deployments or repeat an import.
+
+    **Source update 1 December, not a fleet read:** the merges of 30 November
+    to 1 December (#362 to #404, `main` at `6814cbc97`) came after this read
+    and after the release source `9f04bf2a`, so `v0.5.0-devnet2` contains none
+    of them. At that review no release had been cut from them. They are listed in
+    [Master State](master-state.md#source-changes-after-the-observed-release-2026-12-01).
+
+    **Source update 2 December, not a fleet read:** the merges of 1 to
+    2 December (#371 to #459, `main` at `86ce9f3ed`) are not in
+    `v0.5.0-devnet2` either, and at that review no release had been cut from
+    them. Among them, the validator block loop (#374) and the forward-only
+    wallet proxy (#415) change how blocks are started. The devnet's release has
+    neither, so its blocks still come from certified rounds started by hand
+    or by RPC finality submits through the deployed wallet proxy. They are
+    listed in
+    [Master State](master-state.md#source-changes-after-the-observed-release-2026-12-02).
+
+    Reported in the owner's handoff of 30 November, not independently
+    exercised here: Task Node's NFT migration screen moved old-chain NFTs to
+    this chain, and a Hive governance session ran on 29 November. Neither
+    demonstrates admission of an outside voting validator nor a transfer of
+    on-chain governance authority. See
+    [the dated handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md).
+
+    The status responses also report `storage_full_verification_stale`
+    (last full verification height 927). Matching tips do not replace a
+    fresh full-state verification. Bridge readiness, proving-session state,
+    live refunds, governance authority and feature activations were not
+    queried: this pass used only `status` and `server_info`.
+
+!!! note "2026-11-27: fleet read at height 1915, release `pq-r3`"
+
+    A read-only `status` read of all six validators on 2026-11-27 at
+    09:01:27–09:01:34Z, each through its local forward (127.0.0.1:27650 to
+    27655), found all six at height 1915 with one state root
+    `ef5e41baae1b9cfc9b22b6f19ae59f5c1c1494968fd76f72fe1dafdf7889ca64521fc7717ba9768799b1ca17855e7104`,
+    one tip
+    `ef4b9c66d62e07db6fa586703f4e5208401f4d0ec1273cb5eeb56b7c8086f6f66bfc13574f90003d245ec511820f9c81`,
+    build revision `9dcb689e`, profile `release`, node binary
+    `c563a4dcf48ad4359ab0f37fb7a626efed2b2b6808fc1ebd57e2963900326fb6`, one
+    deployment manifest (`25edebe2ba40…`), `deployment_manifest_verified` true
+    and empty mempools. A read-only `blocks` read of heights 1909 to 1915 on
+    all six (09:02:10–09:02:28Z) returned the same blocks on each; a `tx` read
+    of each block's receipt on validator 0 (09:03:00–09:03:03Z) gave:
+
+    | Height | Batch | Receipt |
+    | --- | --- | --- |
+    | 1910 | governance | governance amendment applied |
+    | 1911 | transparent | transparent transfer |
+    | 1912 | shielded | `pq_payment_v1` from a public account into `PFT-PQ-SHIELDED-POOL-V1` |
+    | 1913 | shielded | PQ payment pair appended; committed in view 1 after a view-0 timeout certificate signed by all six |
+    | 1914 | shielded | `pq_payment_v1` from `PFT-PQ-SHIELDED-POOL-V1` to a public account |
+    | 1915 | governance | vault bridge route profile activated |
+
+    Block headers carry no time. The six report `last_run_unix` between
+    20:50:42 and 20:56:07 UTC on 26 November.
+
+    Reported in the [handoff of 27 November](../handoffs/2026-11-27___antigravity__pfsh03_merged_big_milestone_specs_and_wave1_to_dravlic.md),
+    not established by this read: the release is `pq-r3`; PFSH03 post-quantum
+    private payments were activated at block 1910 and used end to end from the
+    signed Mac app (shield 1912, private send and its receipt 1913, unshield
+    1914); it was merged as #280 and [tasknode #444](https://github.com/postfiatorg/tasknode/pull/444).
+
+    At the 27 November read, the running build was not a commit of the then-current
+    `main`. `9dcb689e47a4` ("fix(pq):
+    allow pq_pool_v1 state domain on postfiat-wan-devnet-2", 26 November
+    20:47:30 UTC) is a commit of #280's branch. `main` received #280 as one
+    squashed commit, `b121df606` (27 November 01:43 UTC): the merged form, newer
+    than the running build; by the handoff it also holds #280's final CI and
+    hygiene commits beyond `pq-r3`. That read did not establish deployment of
+    later source changes; the 30 November observation above supersedes its
+    release identity.
+
+    Proving window: #257, the daily launcher, was merged on 27 November at
+    00:41 UTC. It includes `4fab6da9d` (26 November 18:33 UTC, "ask for a GPU
+    two hours ahead; alert when deposits stay closed") and `f08360812` (21:00
+    UTC, "rent a Vast 5090 for deposits when Colab has no G4"). On 26 November
+    at 17:13 UTC the window was not open: the Task Node showed Solana deposits
+    and withdrawals closed.
+
+    B24 job: `ops/b24-live/release_pin.py` refuses a fleet release that
+    `ops/b24-live/known-releases.txt` does not list; that file lists
+    `sol-exit-r2` and `sol-exit-r3`. With `pq-r3` on the validators the job
+    refuses until `ops/b24-live/rehearsal_tool.sh pq-r3 9dcb689e c563a4dcf48ad4359ab0f37fb7a626efed2b2b6808fc1ebd57e2963900326fb6` has
+    run on the machine that runs the job and its line is added. That step is
+    open.
+
+    The lane-export identity check (`build-lane-export-identity`) fails on
+    `main` from `b121df606` on, because #280 changed the export program's
+    inputs. The handoff calls this expected and leaves it to its own step.
+
+!!! note "2026-11-26: fleet read at height 1906, release `sol-exit-r3`"
+
+    A read-only `status` read of all six validators on 2026-11-26 at
+    10:13:19–10:13:24Z found all six at height 1906 with one state root
+    `c5fcc4bf3b1c7a740a9b4edc0ec11bc9b52d07fd23ac68ec3e02c5a04f7f13d2a2e99fa2a6c6f3313e987b7a385c3db0`,
+    build revision `2356caf1` and node binary
+    `5e3a5e9862fdac81894dc013225d5947ef407f5338e14be8e92ec6a3dc6c83fb`. A
+    second read at 10:14:28–10:14:35Z found one tip
+    `8617c1e2f9c5b52152380755ea6d1ecc730578ab76b06d0133a452b4d398029b60fd83e7876c2114dea6e9d3b62a77b2`,
+    `deployment_manifest_verified` true on all six, one manifest
+    (`cc8b778e24b6…`) and empty mempools. Validators 0 to 4 were read through
+    local forwards; the forward to validator 5 was refused, so validator 5 was
+    read with the same `status` call on its own host.
+
+    The release `sol-exit-r3` is `main` at `2356caf1` (#237), rolled one host
+    at a time from 20:59 to 21:32 UTC on 25 November, with no scheduled height.
+    It contains #236 (one settlement path for Solana exits, restricted host
+    doors, a stricter deposit watcher),
+    #237 (a Solana exit payout or refund settles with five of six validators),
+    #243 (`status` answers during a block commit) and #215 (FastPay inventory
+    revision, opt-in). The roll was interrupted after three validators; from
+    21:03 to 21:32 UTC three validators ran each build and Solana withdrawals
+    were closed, because withdrawal readiness needs five agreeing validators.
+    Before the roll, the exact binary replayed all 1,903 blocks to a report
+    byte-identical with the running release's
+    ([26 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-26.md)).
+
+    `main` is ahead of the validators. On 26 November ten pull requests merged
+    after `2356caf1` (#244 to #248, #252 to #256) were not deployed.
+
+    Proving changed on 26 November: no proving machine runs all day. A proving
+    session runs during a daily window, planned for 17:00 to 19:00 UTC. Outside
+    a session Solana deposits and both withdrawal paths (Solana and Ethereum)
+    are closed, on purpose, to cut cost. On 26 November the daily timers were
+    not enabled yet and the window's launcher (#257) was not merged; a session
+    that stops inside a window is not restarted.
+
+    B24 reading, read-only `nav_reserve_proof_status` on validator 0 at
+    10:14:56Z (height 1906): the newest packet is epoch 10, NAV per unit
+    1.006077, submitted at height 1901 and finalized; the profile's
+    `max_epoch_gap_blocks` is 128. The B24 job selects its release from the
+    fleet (#235).
+
+    Validator 5 holds a FastPay certified payment without signing since its
+    key rotation and answers with an unsigned held-effect receipt. A wallet
+    proxy resent such certificates for weeks. #239, merged on 25 November,
+    makes the proxy end the delivery on that receipt; at the 26 November
+    handoff the proxy that resent them did not yet run it.
 
 !!! note "2026-11-25: fleet read at height 1897, second Solana exit release"
 

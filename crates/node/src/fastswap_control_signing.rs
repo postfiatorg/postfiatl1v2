@@ -6,12 +6,15 @@
 //! active (last) FastSwap committee, as in `verify_fastlane_control_certificate`.
 
 use super::*;
-use postfiat_crypto_provider::{ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context};
+#[cfg(test)]
+use postfiat_crypto_provider::ml_dsa_65_sign_with_context;
+#[cfg(test)]
+use postfiat_types::FASTSWAP_SCHEMA_VERSION_V1;
 use postfiat_types::{
     FastLaneControlActionV1, FastLaneControlCertificateV1, FastLaneControlVoteV1,
     FastLanePrepareFenceV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
     FastSwapCommitteeRootV1, FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
-    FASTLANE_CONTROL_CONTEXT_V1, FASTSWAP_SCHEMA_VERSION_V1,
+    FASTLANE_CONTROL_CONTEXT_V1,
 };
 use zeroize::Zeroizing;
 
@@ -45,7 +48,12 @@ pub struct FastSwapControlVoteSignOptions {
     pub data_dir: PathBuf,
     pub control_file: PathBuf,
     pub validator: String,
-    pub validator_key_file: PathBuf,
+    /// `--validator-key-file`: the key file signs in this process.
+    pub validator_key_file: Option<PathBuf>,
+    /// `--signer-socket`: the validator signer signs instead, after checking
+    /// the action against its own record of control votes. Exactly one of
+    /// the two.
+    pub signer_socket: Option<PathBuf>,
     pub vote_file: PathBuf,
 }
 
@@ -87,7 +95,11 @@ fn load_control_context(data_dir: &Path) -> io::Result<ControlContext> {
     active
         .validate()
         .map_err(|error| refused(format!("{error:?}")))?;
-    if active.domain.chain != chain_domain(&genesis)? {
+    if active.domain.chain != chain_domain(&genesis)?
+        || !active
+            .domain
+            .matches_validator_profile(genesis.validator_profile.is_some())
+    {
         return Err(refused(
             "active FastSwap committee domain does not match genesis",
         ));
@@ -112,7 +124,7 @@ fn chain_domain(genesis: &Genesis) -> io::Result<FastSwapChainDomainV1> {
 }
 
 /// (kind, target): the anti-equivocation slot of a control action.
-fn control_slot(action: &FastLaneControlActionV1) -> io::Result<(&'static str, u64)> {
+pub(crate) fn control_slot(action: &FastLaneControlActionV1) -> io::Result<(&'static str, u64)> {
     match action {
         FastLaneControlActionV1::ActivateCommittee { committee, .. } => {
             Ok(("activate_committee", committee.domain.committee_epoch))
@@ -254,11 +266,8 @@ fn registry_committee(
     active: &FastSwapCommitteeV1,
     committee_epoch: u64,
 ) -> io::Result<FastSwapCommitteeV1> {
-    let governance = NodeStore::new(data_dir).read_governance()?;
-    let active_ids = active_validator_ids(&governance)?;
-    let mut validators = load_validator_pubkeys(data_dir)?
+    let mut validators = load_lane_registry_keys(data_dir)?
         .into_iter()
-        .filter(|(id, _)| active_ids.contains(id))
         .map(|(validator_id, public_key_hex)| {
             Ok(FastSwapValidatorV1 {
                 validator_id,
@@ -272,7 +281,7 @@ fn registry_committee(
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: active.domain.chain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: active.domain.fastswap_schema_version,
             committee_epoch,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: count,
@@ -303,17 +312,55 @@ pub fn fastswap_control_vote_sign(
         .iter()
         .find(|validator| validator.validator_id == options.validator)
         .ok_or_else(|| refused("signer is not in the active FastSwap committee"))?;
-    let key_file = read_validator_key_file(&options.validator_key_file)?;
-    let key_record = validator_key_record(&key_file, &options.validator)?;
-    if key_record.algorithm_id != ML_DSA_65_ALGORITHM
-        || hex_to_bytes(&key_record.public_key_hex)
-            .map_err(|error| refused(format!("{error:?}")))?
-            != member.public_key
-    {
-        return Err(refused(
-            "signing key does not match the active FastSwap committee",
-        ));
+    enum Key {
+        File(ValidatorKeyRecord),
+        Signer(crate::SocketSigner),
     }
+    let key = match (&options.validator_key_file, &options.signer_socket) {
+        (Some(path), None) => {
+            let key_file = read_validator_key_file(path)?;
+            let key_record = validator_key_record(&key_file, &options.validator)?;
+            if key_record.algorithm_id
+                != context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?
+                    .algorithm_id()
+                || hex_to_bytes(&key_record.public_key_hex)
+                    .map_err(|error| refused(format!("{error:?}")))?
+                    != member.public_key
+            {
+                return Err(refused(
+                    "signing key does not match the active FastSwap committee",
+                ));
+            }
+            Key::File(key_record.clone())
+        }
+        (None, Some(socket)) => {
+            let signer =
+                crate::SocketSigner::connect(socket, crate::validator_signer_client_deadline())?;
+            let described = crate::ValidatorSigner::validator_key(
+                &signer,
+                FASTLANE_CONTROL_CONTEXT_V1,
+                Some(&options.validator),
+            )?;
+            if hex_to_bytes(&described.public_key_hex)
+                .map_err(|error| refused(format!("{error:?}")))?
+                != member.public_key
+            {
+                return Err(refused(
+                    "the validator signer's key does not match the active FastSwap committee",
+                ));
+            }
+            Key::Signer(signer)
+        }
+        _ => {
+            return Err(refused(
+                "give exactly one of --validator-key-file and --signer-socket",
+            ))
+        }
+    };
 
     let action_digest = action
         .digest()
@@ -376,18 +423,77 @@ pub fn fastswap_control_vote_sign(
     let signing_bytes = vote
         .signing_bytes()
         .map_err(|error| refused(format!("{error:?}")))?;
-    let private_key = Zeroizing::new(
-        hex_to_bytes(&key_record.private_key_hex)
-            .map_err(|_| refused("validator key is not hex"))?,
-    );
-    vote.signature =
-        ml_dsa_65_sign_with_context(&private_key, &signing_bytes, FASTLANE_CONTROL_CONTEXT_V1)
-            .map_err(|_| refused("ML-DSA-65 signing failed"))?;
+    vote.signature = match &key {
+        Key::File(key_record) => {
+            let private_key = Zeroizing::new(
+                hex_to_bytes(&key_record.private_key_hex)
+                    .map_err(|_| refused("validator key is not hex"))?,
+            );
+            postfiat_crypto_provider::signature::sign(
+                context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?,
+                &private_key,
+                FASTLANE_CONTROL_CONTEXT_V1,
+                &signing_bytes,
+            )
+            .map_err(|_| refused("committee signing failed"))?
+        }
+        Key::Signer(signer) => {
+            let payload = serde_json::to_string(&crate::FastSwapSigningPayloadV1::Control {
+                vote: vote.clone(),
+                action: action.clone(),
+            })
+            .map_err(io::Error::other)?;
+            signer.sign_with_payload(
+                &options.validator,
+                FASTLANE_CONTROL_CONTEXT_V1,
+                &signing_bytes,
+                Some(&payload),
+            )?
+        }
+    };
     state.vote = Some(vote.clone());
     write_json_file(&state_path, &state)?;
     set_private_file_permissions(&state_path)?;
     write_json_file(&options.vote_file, &vote)?;
     Ok(vote)
+}
+
+/// This validator's control votes as `fastswap-control-vote-sign` recorded
+/// them under `data_dir`: `(committee epoch, kind, target, action digest)`,
+/// for the signer's import at initialization.
+pub fn fastswap_control_signing_records(
+    data_dir: &Path,
+    validator: &str,
+) -> io::Result<Vec<(u64, String, u64, String)>> {
+    let directory = data_dir.join(FASTSWAP_CONTROL_SIGNING_STATE_DIR);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let state: FastSwapControlSigningStateV1 =
+            read_json_file(&path, "FastSwap control signing state")?;
+        if state.validator_id == validator {
+            records.push((
+                state.signer_committee_epoch,
+                state.kind,
+                state.target,
+                bytes_to_hex(&state.action_digest.0),
+            ));
+        }
+    }
+    records.sort();
+    Ok(records)
 }
 
 fn verify_control_vote(
@@ -410,7 +516,7 @@ fn verify_control_vote(
         .map_err(|error| refused(format!("{error:?}")))?;
     if vote.committee != committee.domain
         || &vote.action_digest != action_digest
-        || !ml_dsa_65_verify_with_context(
+        || !committee.verify_member_signature(
             &member.public_key,
             &bytes,
             &vote.signature,
@@ -636,7 +742,7 @@ mod tests {
         let mut committee = fx.epoch1.clone();
         committee.domain.chain = chain_domain(&genesis).unwrap();
         committee.domain.committee_root = committee.computed_root().unwrap();
-        ledger.fastswap_committees = vec![committee.clone()];
+        ledger.fastswap_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
         ledger
             .fast_lane_reserves
             .push(postfiat_types::FastLaneReserveBalanceV1 {
@@ -756,10 +862,11 @@ mod tests {
     fn sign(fx: &Fixture, control_file: &Path, validator: &str) -> io::Result<PathBuf> {
         let vote_file = fx.root.join(format!("{validator}.control-vote.json"));
         fastswap_control_vote_sign(FastSwapControlVoteSignOptions {
+            signer_socket: None,
             data_dir: fx.root.clone(),
             control_file: control_file.to_path_buf(),
             validator: validator.to_string(),
-            validator_key_file: key_file(fx),
+            validator_key_file: Some(key_file(fx)),
             vote_file: vote_file.clone(),
         })?;
         Ok(vote_file)

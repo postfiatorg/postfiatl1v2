@@ -335,7 +335,7 @@ pub(super) fn write_v2_account_tx_index(data_dir: &Path) -> BTreeMap<String, Vec
         from.get_or_insert(block.header.height);
         to = Some(block.header.height);
         blocks += 1;
-        for row in account_tx_rows_for_block(block, &archive, &receipt_by_tx).expect("rows") {
+        for row in account_tx_rows_for_block(false, None, block, &archive, &receipt_by_tx).expect("rows") {
             rows += 1;
             accounts
                 .entry(row.from_address.clone())
@@ -438,11 +438,11 @@ fn an_older_schema_index_is_reported_and_not_read_until_rebuilt() {
     assert_eq!(index_files(&data_dir), v2_files);
     assert!(!account_tx(query(&data_dir, RECIPIENT_C)).expect("account tx").index_used);
 
-    // The build rebuilds it as v4, and the v2 shard files are gone.
+    // The build rebuilds it as v6, and the v2 shard files are gone.
     let rebuilt = build(&data_dir);
     assert!(rebuilt.index_usable && rebuilt.disk_index_usable, "{rebuilt:?}");
     let meta = json(&fs::read(data_dir.join(ACCOUNT_TX_DISK_INDEX_FILE)).expect("meta"));
-    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v4");
+    assert_eq!(meta["schema"], "postfiat-account-tx-disk-index-v6");
     assert!(index_files(&data_dir).keys().all(|path| !path.ends_with(".json")
         || !path.starts_with(ACCOUNT_TX_ACCOUNT_SHARDS_DIR)
         || path.matches('/').count() == 2));

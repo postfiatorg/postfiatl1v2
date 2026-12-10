@@ -50,6 +50,7 @@ fn signed_transfer_for(
     sequence: u64,
 ) -> SignedTransfer {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -61,6 +62,7 @@ fn signed_transfer_for(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let signature =
         ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes()).expect("sign transfer");
@@ -82,6 +84,7 @@ fn signed_payment_for(
     memos: Vec<PaymentMemo>,
 ) -> SignedPaymentV2 {
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -172,7 +175,7 @@ fn live_and_replayed(
         batch,
         &block,
         governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect("archive replay");
     assert_eq!(
@@ -274,6 +277,8 @@ fn transparent_batch_enforces_require_memo_after_activation() {
     let exchange_key = key(22);
     let flag_batch = |sequence: u64, set_flags: u32, clear_flags: u32| {
         let unsigned = postfiat_types::UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: fixture.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&fixture.genesis),
             protocol_version: fixture.genesis.protocol_version,
@@ -494,6 +499,8 @@ fn recipient_failures_claim_fees_with_both_gates_and_replay_identically() {
 fn issued_payment_v2_uses_recipient_validation_and_exposes_memos() {
     let fixture = batch_fixture();
     let unsigned = postfiat_types::UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: fixture.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&fixture.genesis),
         protocol_version: fixture.genesis.protocol_version,
@@ -541,7 +548,7 @@ fn issued_payment_v2_uses_recipient_validation_and_exposes_memos() {
         payload_json: serde_json::to_string(&batch).unwrap(),
     };
     let by_tx = receipts.iter().map(|receipt| (receipt.tx_id.as_str(), receipt)).collect();
-    let rows = account_tx_rows_for_archived_block(&block, &archive, &by_tx).unwrap();
+    let rows = account_tx_rows_for_archived_block(false, None, &block, &archive, &by_tx).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].memo_count, Some(1));
     assert_eq!(rows[0].memos.as_ref().unwrap()[0].memo_data_text.as_deref(), Some("cust-42"));

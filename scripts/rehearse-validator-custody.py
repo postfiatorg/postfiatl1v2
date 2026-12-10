@@ -78,11 +78,13 @@ def main():
             stream.bind(('127.0.0.1', 0)); return stream.getsockname()[1]
 
     try:
+        faucet_key = runtime / 'faucet_key.json'
         initialized = command('init', [node, 'init-consensus-v2', '--data-dir', data, '--chain-id', 'isolated-custody-rehearsal',
-                        '--node-id', 'validator-0', '--validators', '4', '--activation-height', '10', '--storage-activation-height', '1'])
-        faucet = json.loads((data / 'faucet_key.json').read_text())
+                        '--node-id', 'validator-0', '--validators', '4', '--activation-height', '10', '--storage-activation-height', '1',
+                        '--faucet-key-output', faucet_key])
+        faucet = json.loads(faucet_key.read_text())
         batch = runtime / 'activation-batch.json'
-        command('batch', [node, 'batch-transfer', '--data-dir', data, '--to', faucet['address'], '--amount', '1', '--batch-file', batch])
+        command('batch', [node, 'batch-transfer', '--data-dir', data, '--key-file', faucet_key, '--to', faucet['address'], '--amount', '1', '--batch-file', batch])
         command('activate-store', [node, 'apply-batch', '--data-dir', data, '--batch-file', batch])
         key = keys / 'validator_keys.json'
         (data / 'validator_keys.json').rename(key); os.chown(key, signer_uid, group); key.chmod(0o600)

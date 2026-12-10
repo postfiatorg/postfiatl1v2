@@ -2,7 +2,10 @@ pub fn ratify_validator_set(options: RatifyValidatorSetOptions) -> io::Result<Go
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let lifecycle = GovernanceAmendmentLifecycle {
         activation_height: options.activation_height,
         veto_until_height: options.veto_until_height,
@@ -34,6 +37,14 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
     {
         config.quorum = postfiat_types::external_lane_amendment_threshold(config.validators.len());
     }
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = config.quorum.min(quorum);
+    }
+    if options.kind == postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1 {
+        config.quorum = config
+            .quorum
+            .max(postfiat_types::pq_exit_freeze_quorum(config.validators.len()));
+    }
     if let Some(quorum) = solana_exit_draft_quorum(
         &store,
         &genesis,
@@ -60,7 +71,9 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
     if postfiat_types::external_lane_release_cap_amendment_lane(&amendment.kind).is_some()
         || postfiat_types::external_lane_committee_amendment_parts(&amendment.kind).is_some()
     {
-        let active = active_validator_ids(&store.read_governance()?)?;
+        let next_height = next_block_height_from_chain_tip(&store, &genesis)?;
+        let (next_governance, _) = validator_set_state_for_block(&store, &genesis, next_height)?;
+        let active = active_validator_ids(&next_governance)?;
         let refusal = postfiat_types::external_lane_amendment_lane_refusal(
             &amendment.kind,
             genesis.external_lanes().iter().map(|lane| lane.id.as_str()),
@@ -97,8 +110,36 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
     Ok(amendment)
 }
 
-/// The quorum a Solana exit decision is drafted with under the second release, or `None` when
-/// the kind keeps the declared set's unanimity.
+/// The quorum an amendment is drafted with once governance BFT quorum v1 is
+/// active at the next block, or `None` before it (the declared set's
+/// unanimity stays).
+///
+/// Before the gate a node accepts any declared quorum, so a drafted
+/// amendment is safe only when every declared validator signs it; the first
+/// activation of the gate on a running chain is therefore unanimous. From the
+/// gate on, every node refuses a governance action below ⌊2n/3⌋ + 1 of the
+/// active set, so the drafting tools ask for that many and one offline
+/// validator no longer blocks an activation.
+fn governance_bft_draft_quorum(
+    store: &NodeStore,
+    genesis: &Genesis,
+    validators: usize,
+) -> io::Result<Option<usize>> {
+    let next_height = next_block_height_from_chain_tip(store, genesis)?;
+    if !postfiat_types::governance_bft_quorum_v1_active(
+        genesis,
+        &store.read_governance()?,
+        next_height,
+    ) {
+        return Ok(None);
+    }
+    bft_quorum_threshold(validators)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+/// The quorum a Solana exit decision is drafted with, or `None` when `kind`
+/// is not a Solana exit decision at `activation_height`.
 fn solana_exit_draft_quorum(
     store: &NodeStore,
     genesis: &Genesis,
@@ -108,13 +149,17 @@ fn solana_exit_draft_quorum(
 ) -> io::Result<Option<usize>> {
     // From the second release, closing Solana burns, settling a payout, setting the
     // minimum and re-opening after a close need the same threshold; the first opening
-    // stays unanimous. Before it every decision stays unanimous.
+    // stays unanimous. Before it every first-release decision stays unanimous, even
+    // once governance_bft_quorum_v1 is active.
     let second = postfiat_types::solana_exit::second_release_active(
         &genesis.chain_id,
         &genesis_hash(genesis),
         activation_height,
     );
-    if !(second && postfiat_types::solana_exit::is_decision(kind, true)) {
+    if !second {
+        return Ok(postfiat_types::solana_exit::is_decision(kind, false).then_some(validators));
+    }
+    if !postfiat_types::solana_exit::is_decision(kind, true) {
         return Ok(None);
     }
     let reopening =
@@ -167,7 +212,6 @@ pub fn sign_governance_amendment_authorization(
 ) -> io::Result<SignedGovernanceAuthorizationV2> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
     let amendment = read_amendment_file(&options.amendment_file)?;
     verify_governance_amendment_evidence(&genesis, &amendment)?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
@@ -194,6 +238,8 @@ pub fn sign_governance_amendment_authorization(
             "governance authorization expiry precedes proposal slot",
         ));
     }
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let validators = active_validator_ids(&governance)?;
     if amendment.validators != validators {
         return Err(io::Error::new(
@@ -211,7 +257,6 @@ pub fn sign_governance_amendment_authorization(
                 "validator has no accepting vote in governance amendment",
             )
         })?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &validators)?;
     let registry_record = validator_registry_record(&registry, &options.validator)?;
     let key_file = read_validator_key_file(&options.validator_key_file)?;
@@ -262,8 +307,8 @@ pub fn assemble_signed_governance_amendment(
 ) -> io::Result<GovernanceAmendment> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let mut amendment = read_amendment_file(&options.amendment_file)?;
     let mut authorizations = options
         .authorization_files
@@ -273,7 +318,7 @@ pub fn assemble_signed_governance_amendment(
     authorizations.sort_by(|left, right| left.validator.cmp(&right.validator));
     amendment.signed_authorizations = authorizations;
     let batch = GovernanceActionBatch::new("authorization-check", vec![amendment.clone()]);
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -365,7 +410,7 @@ pub fn sign_cobalt_authority_transition(
     let key_record = validator_key_record(&key_file, &options.validator)?;
     if key_record.algorithm_id != registry_record.algorithm_id
         || key_record.public_key_hex != registry_record.public_key_hex
-        || key_record.algorithm_id != ML_DSA_65_ALGORITHM
+        || genesis.validator_scheme(&key_record.algorithm_id).is_err()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -378,7 +423,7 @@ pub fn sign_cobalt_authority_transition(
         old_registry_root: transition.old_registry_root.clone(),
         proposal_slot: transition.activation_height,
         expires_at_height: options.expires_at_height,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id:key_record.algorithm_id.clone(),
         signature_hex: String::new(),
     };
     let signing_bytes = crate::cobalt_handoff::cobalt_authority_transition_approval_signing_bytes(
@@ -388,10 +433,9 @@ pub fn sign_cobalt_authority_transition(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     approval.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign_with_context(
-            &private_key,
-            &signing_bytes,
-            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1,
+        &postfiat_crypto_provider::signature::sign(
+            genesis.validator_scheme(&key_record.algorithm_id).map_err(invalid_data)?, &private_key,
+            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1, &signing_bytes,
         )
         .map_err(invalid_data)?,
     );
@@ -536,7 +580,10 @@ pub fn create_fastswap_governance_bootstrap(
         bytes_to_hex(&bootstrap_id.0)
     );
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let lifecycle = GovernanceAmendmentLifecycle {
         activation_height: options.activation_height,
         veto_until_height: options.veto_until_height,
@@ -564,8 +611,8 @@ pub fn assemble_signed_fastswap_governance_bootstrap(
 ) -> io::Result<GovernanceActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let raw = read_bounded_json_text_file(&options.payload_file, "FastSwap bootstrap payload")?;
     let payload = serde_json::from_str::<postfiat_types::FastSwapGovernanceBootstrapPayloadV1>(
         &raw,
@@ -575,7 +622,7 @@ pub fn assemble_signed_fastswap_governance_bootstrap(
     let bootstrap = postfiat_types::FastSwapGovernanceBootstrapV1 { amendment, payload };
     let batch = build_governance_action_batch_with_fastswap_bootstraps(&genesis, vec![bootstrap])?;
     verify_governance_action_batch_id(&genesis, &batch)?;
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -626,7 +673,7 @@ pub fn create_fastpay_recovery_governance_bootstrap(
 /// Builds the unsigned governance batch that carries a FastPay recovery
 /// payload. Validator authorizations are added later by
 /// `governance-authorization-sign` and the `-assemble` command.
-pub(crate) fn unsigned_fastpay_recovery_governance_batch(
+pub fn unsigned_fastpay_recovery_governance_batch(
     genesis: &Genesis,
     payload: postfiat_types::FastPayRecoveryGovernancePayloadV1,
     validators: Vec<String>,
@@ -641,7 +688,12 @@ pub(crate) fn unsigned_fastpay_recovery_governance_batch(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
     );
     let domain = cobalt_domain(genesis);
-    let config = EssentialSubsetConfig::all_of(validators);
+    // The BFT quorum of the validator set, the minimum the FastPay committee
+    // rules v1 accept. `support` names who will sign: all validators by
+    // default, or the ones that are up.
+    let mut config = EssentialSubsetConfig::all_of(validators);
+    config.quorum = bft_quorum_threshold(config.validators.len())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let amendment = ratify_governance_amendment_with_lifecycle(
         &domain,
         &config,
@@ -659,7 +711,7 @@ pub(crate) fn unsigned_fastpay_recovery_governance_batch(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch = build_governance_action_batch_with_fastpay_recovery_bootstrap(genesis, bootstrap)?;
     verify_governance_action_batch_id(genesis, &batch)?;
@@ -671,8 +723,8 @@ pub fn assemble_signed_fastpay_recovery_governance_bootstrap(
 ) -> io::Result<GovernanceActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let raw = read_bounded_json_text_file(&options.payload_file, "FastPay recovery payload")?;
     let payload = serde_json::from_str::<postfiat_types::FastPayRecoveryGovernancePayloadV1>(
         &raw,
@@ -681,12 +733,12 @@ pub fn assemble_signed_fastpay_recovery_governance_bootstrap(
     let amendment = read_amendment_file(&options.signed_amendment_file)?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch =
         build_governance_action_batch_with_fastpay_recovery_bootstrap(&genesis, bootstrap)?;
     verify_governance_action_batch_id(&genesis, &batch)?;
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -784,7 +836,15 @@ pub fn create_vault_bridge_route_profile_governance(
     }
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    let is_solana_exit_registration = kind.ends_with(postfiat_types::solana_exit::PROFILE_HASH)
+        && profile == postfiat_types::solana_exit::descriptor();
+    if !is_solana_exit_registration {
+        if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())?
+        {
+            config.quorum = quorum;
+        }
+    }
     let amendment = ratify_governance_amendment_with_lifecycle(
         &domain,
         &config,
@@ -825,8 +885,8 @@ pub fn assemble_signed_vault_bridge_route_profile_governance(
 ) -> io::Result<GovernanceActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let raw = read_bounded_json_text_file(&options.profile_file, "vault bridge route profile")?;
     let profile = serde_json::from_str::<postfiat_types::VaultBridgeRouteProfileV1>(&raw)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -863,7 +923,7 @@ pub fn assemble_signed_vault_bridge_route_profile_governance(
         crate::solana_exit_governance::require_operator_release(
             &genesis.chain_id, &genesis_hash(&genesis), options.proposal_slot)?;
     }
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -903,7 +963,10 @@ pub fn create_validator_registry_update(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let previous_record = options
         .previous_record_file
         .as_deref()
@@ -939,7 +1002,6 @@ pub fn sign_validator_registry_update_authorization(
 ) -> io::Result<SignedGovernanceAuthorizationV2> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
     let update = read_validator_registry_update_file(&options.update_file)?;
     let domain = cobalt_domain(&genesis);
     verify_cobalt_validator_registry_update(&domain, &update)
@@ -964,8 +1026,9 @@ pub fn sign_validator_registry_update_authorization(
             "validator registry authorization expiry precedes proposal slot",
         ));
     }
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &validators)?;
     if update.validators != validators || update.previous_registry_root != registry_root {
         return Err(io::Error::new(
@@ -1032,8 +1095,8 @@ pub fn assemble_signed_validator_registry_update(
 ) -> io::Result<ValidatorRegistryUpdateRecord> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let registry = read_validator_registry_file(&options.data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.proposal_slot)?;
     let mut update = read_validator_registry_update_file(&options.update_file)?;
     let mut authorizations = options
         .authorization_files
@@ -1047,7 +1110,7 @@ pub fn assemble_signed_validator_registry_update(
         Vec::new(),
         vec![update.clone()],
     );
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -1527,13 +1590,28 @@ pub fn verify_governance_replay_package(
             } else {
                 None
             };
+            if genesis.validator_profile.is_some() {
+                return Err(invalid_data("legacy registry replay bundle cannot attest a profile registry transition"));
+            }
+            // This offline package supplies a verified update and its two registries.
+            let expected = validator_registry_update_new_validators(&update);
+            let projected;
+            let (names, signing_registry) = if genesis.compact_votes_at(evidence.height) {
+                let mut history = GovernanceState::new(genesis.validator_count);
+                set_active_validator_ids(&mut history, expected.clone())?;
+                history.validator_registry_updates.push(update.clone());
+                projected = consensus_artifacts::vote_registry_at(&genesis, &history, &registry, evidence.height)?;
+                (&projected.0, &projected.1)
+            } else {
+                (&expected, &registry)
+            };
             verify_external_block_certificate(
                 &genesis,
                 &evidence,
                 &certificate,
                 expected_proposal_hash.as_deref(),
-                &registry,
-                &validator_registry_update_new_validators(&update),
+                signing_registry,
+                names,
             )?;
             if certificate.certificate.registry_root != update.new_registry_root {
                 return Err(io::Error::new(
@@ -1638,6 +1716,10 @@ pub fn verify_governance_amendment_replay_bundle(
     for amendment in &bundle.ordered_amendments {
         verify_cobalt_governance_amendment(&domain, amendment)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if consensus_artifacts::requires_signed_pq_governance(amendment) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "PQ governance requires certified block replay with the historical validator registry"));
+        }
         if !seen_amendment_ids.insert(amendment.amendment_id.as_str()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1776,7 +1858,10 @@ fn verify_governance_amendment_replay_supersession_records(
     domain: &CobaltDomain,
     bundle: &GovernanceAmendmentReplayBundle,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_supersessions(&bundle.ordered_amendments);
+    let expected = expected_governance_amendment_supersessions_with_previous(
+        initial_amendment_replay_validator_count(bundle),
+        &bundle.ordered_amendments,
+    );
     if expected.len() != bundle.ordered_supersession_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1786,14 +1871,15 @@ fn verify_governance_amendment_replay_supersession_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_superseding_ids = HashSet::new();
-    for (index, (superseded, superseding)) in expected.iter().enumerate() {
+    for (index, (superseded, superseding, replayed_previous_value)) in expected.iter().enumerate() {
         let record = &bundle.ordered_supersession_records[index];
-        verify_governance_amendment_supersession_record_for_domain(
+        verify_governance_amendment_supersession_record_for_domain_with_previous(
             domain,
             superseded,
             superseding,
             record,
             true,
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.supersession_record_id.as_str()) {
             return Err(io::Error::new(
@@ -1815,7 +1901,10 @@ fn verify_governance_amendment_replay_rollback_records(
     domain: &CobaltDomain,
     bundle: &GovernanceAmendmentReplayBundle,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_rollbacks(&bundle.ordered_amendments);
+    let expected = expected_governance_amendment_rollbacks_with_previous(
+        initial_amendment_replay_validator_count(bundle),
+        &bundle.ordered_amendments,
+    );
     if expected.len() != bundle.ordered_rollback_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1825,15 +1914,18 @@ fn verify_governance_amendment_replay_rollback_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_rollback_ids = HashSet::new();
-    for (index, (rolled_back, restored, rollback)) in expected.iter().enumerate() {
+    for (index, (rolled_back, restored, rollback, replayed_previous_value)) in
+        expected.iter().enumerate()
+    {
         let record = &bundle.ordered_rollback_records[index];
-        verify_governance_amendment_rollback_record_for_domain(
+        verify_governance_amendment_rollback_record_for_domain_with_previous(
             domain,
             rolled_back,
             restored,
             rollback,
             record,
             true,
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.rollback_record_id.as_str()) {
             return Err(io::Error::new(
@@ -2718,6 +2810,7 @@ fn apply_governance_batch_internal(
     allow_unsigned_test_fixture: bool,
 ) -> io::Result<Vec<Receipt>> {
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
@@ -2761,20 +2854,30 @@ fn apply_governance_batch_internal(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
-    };
+    let supplied_effects = certificate_material.external_certificate.as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
+    )?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
-    if crate::solana_exit_governance::needs_signatures(&genesis,&batch,block_height)
-        || (historical_replay.is_none() && !allow_unsigned_test_fixture) {
+    let verified_registry = if genesis.validator_profile.is_some() || crate::solana_exit_governance::needs_signatures(
+        &genesis,
+        &batch,
+        block_height,
+    ) || (historical_replay.is_none() && !allow_unsigned_test_fixture)
+        || postfiat_types::governance_bft_quorum_v1_active(&genesis, &governance, block_height)
+        || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
+            &governance,
+            &batch,
+            block_height,
+        )
+        || batch
+            .amendments
+            .iter()
+            .any(|a| consensus_artifacts::requires_pq_registry(a, &governance, block_height))
+    {
         let registry = due_activations.registry.clone().unwrap_or(
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
         );
@@ -2785,18 +2888,15 @@ fn apply_governance_batch_internal(
             &batch,
             block_height,
         )?;
-    }
+        Some(registry)
+    } else {
+        None
+    };
     verify_storage_commitment_action_readiness(&store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
-    let receipts = crate::execution_actions::execute_governance_batch_with_replay(
-        &mut governance,
-        Some(&mut ledger),
-        Some(&genesis),
-        &batch,
-        block_height,
-        false,
-        shielded.asset_orchard_balances(),
-    );
+    ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
+    ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
+    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false)?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -2896,6 +2996,18 @@ pub fn verify_governance_with_options(
             amendment,
             CobaltGovernanceMode::Canonical,
         )?;
+    }
+    if let Some(profile) = &genesis.validator_profile {
+        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, tip.height)
+            .map_err(invalid_data)?;
+        if epoch.members.len() != governance.active_validator_count as usize
+            || !epoch.members.iter().map(|member| &member.validator_id)
+                .eq(active_validator_ids(&governance)?.iter())
+        {
+            return Err(invalid_data("active validators differ from the committed profile epoch"));
+        }
     }
     verify_governance_amendment_activation_records(&genesis, &governance)?;
     verify_governance_amendment_supersession_records(&genesis, &governance)?;

@@ -30,6 +30,10 @@ use std::time::Instant;
 pub trait FastSwapRpcTransportV1: Clone + Send + Sync + 'static {
     fn call(&self, validator_id: &str, request: &RpcRequest) -> Result<RpcResponse, String>;
 
+    fn for_committee(&self, _committee: &FastSwapCommitteeV1) -> Self {
+        self.clone()
+    }
+
     fn encode_fastswap_payload(&self, json: &str) -> Result<String, String> {
         Ok(json.to_owned())
     }
@@ -86,7 +90,7 @@ pub fn preview_fastswap<T: FastSwapRpcTransportV1>(
             format!("fastswap-preview-{validator_id}"),
             signed_json.clone(),
         );
-        let transport = transport.clone();
+        let transport = transport.for_committee(committee);
         let sender = sender.clone();
         std::thread::spawn(move || {
             let result = transport
@@ -167,7 +171,7 @@ pub fn preview_fast_asset_control<T: FastSwapRpcTransportV1>(
             format!("fastlane-asset-control-preview-{validator_id}"),
             signed_json.clone(),
         );
-        let transport = transport.clone();
+        let transport = transport.for_committee(committee);
         let sender = sender.clone();
         std::thread::spawn(move || {
             let result = transport
@@ -623,6 +627,7 @@ where
         .map_err(|_| FastSwapClientError::Serialization)?;
     let mut applied = Vec::new();
     let mut failed = Vec::new();
+    let transport = transport.for_committee(committee);
     for validator_id in progress.replication_pending.clone() {
         let request = fastlane_asset_control_catch_up_request(
             format!("fastlane-asset-control-catch-up-{validator_id}"),
@@ -630,7 +635,7 @@ where
             decision_qc.clone(),
             signed.clone(),
         );
-        let result = call_certified_catch_up(transport, &validator_id, &request)
+        let result = call_certified_catch_up(&transport, &validator_id, &request)
             .and_then(|response| {
                 response
                     .result_as::<FastSwapVoteV1>()
@@ -980,7 +985,7 @@ fn collect_new_round_votes<T: FastSwapRpcTransportV1>(
             swap_id_hex.clone(),
             target_round,
         );
-        let transport = transport.clone();
+        let transport = transport.for_committee(committee);
         let sender = sender.clone();
         std::thread::spawn(move || {
             let result = transport
@@ -1026,7 +1031,7 @@ fn retrieve_vote_certificate<T: FastSwapRpcTransportV1>(
             phase,
             round,
         );
-        let transport = transport.clone();
+        let transport = transport.for_committee(committee);
         let sender = sender.clone();
         std::thread::spawn(move || {
             let result = transport
@@ -1136,6 +1141,7 @@ where
         .map_err(|_| FastSwapClientError::Serialization)?;
     let mut applied = Vec::new();
     let mut failed = Vec::new();
+    let transport = transport.for_committee(committee);
     for validator_id in session.replication_pending.clone() {
         let request = fastswap_catch_up_request(
             format!("fastswap-catch-up-{validator_id}"),
@@ -1143,7 +1149,7 @@ where
             decision_qc.clone(),
             signed.clone(),
         );
-        let result = call_certified_catch_up(transport, &validator_id, &request)
+        let result = call_certified_catch_up(&transport, &validator_id, &request)
             .and_then(|response| {
                 response
                     .result_as::<FastSwapVoteV1>()
@@ -1195,7 +1201,7 @@ where
         let validator_id = validator.validator_id.clone();
         let rpc_id = format!("fastswap-{stage}-{validator_id}");
         let rpc_request = request(rpc_id);
-        let transport = transport.clone();
+        let transport = transport.for_committee(committee);
         let sender = sender.clone();
         std::thread::spawn(move || {
             let result = transport

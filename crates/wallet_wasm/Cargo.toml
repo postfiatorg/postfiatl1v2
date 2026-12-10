@@ -10,8 +10,14 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+new-devnet-accounts = ["postfiat-execution/new-devnet-accounts", "postfiat-rpc-sdk/new-devnet-accounts"]
+
 [dependencies]
+unicode-normalization = "0.1"
+bip39 = { version = "2.2", default-features = false, features = ["zeroize"] }
 postfiat-crypto-provider = { path = "../crypto_provider" }
+postfiat-execution = { path = "../execution" }
 postfiat-rpc-sdk = { path = "../rpc_sdk" }
 postfiat-types = { path = "../types" }
 wasm-bindgen = "0.2"
@@ -20,10 +26,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
 getrandom = { version = "0.2", features = ["js"] }
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "schnorr", "ecdsa", "sha256"] }
+sha2 = { workspace = true }
+sha3 = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 postfiat-node = { path = "../node" }
-postfiat-execution = { path = "../execution" }
 postfiat-storage = { path = "../storage" }
 tempfile = "3"
+
+[lints]
+workspace = true

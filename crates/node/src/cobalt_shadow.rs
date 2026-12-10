@@ -29,9 +29,10 @@ use postfiat_consensus_cobalt::{
     RbcReady, TrustGraph,
 };
 use postfiat_crypto_provider::{
-    bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_keygen, ml_dsa_65_sign_with_context,
-    ml_dsa_65_validate_public_key, ml_dsa_65_verify_with_context, ML_DSA_65_ALGORITHM,
-    ML_DSA_65_SIGNATURE_BYTES,
+    bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_sign_with_context,
+    ml_dsa_65_validate_public_key, ml_dsa_65_verify_with_context,
+    signature::{self, SignatureScheme},
+    ML_DSA_65_ALGORITHM,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -600,12 +601,26 @@ pub struct CobaltShadowService {
     pending_missing_ranges: Vec<CobaltShadowMissingRange>,
 }
 
+fn cobalt_scheme(algorithm: &str) -> io::Result<SignatureScheme> {
+    postfiat_types::validator_profile::signer_scheme(algorithm).map_err(crypto_error)
+}
+
 impl CobaltShadowService {
     pub fn initialize(
         data_dir: impl Into<PathBuf>,
         identity: CobaltShadowIdentity,
         limits: CobaltShadowLimits,
     ) -> io::Result<Self> {
+        Self::initialize_with_scheme(data_dir, identity, limits, SignatureScheme::MlDsa65)
+    }
+
+    pub fn initialize_with_scheme(
+        data_dir: impl Into<PathBuf>,
+        identity: CobaltShadowIdentity,
+        limits: CobaltShadowLimits,
+        scheme: SignatureScheme,
+    ) -> io::Result<Self> {
+        cobalt_scheme(scheme.algorithm_id())?;
         validate_identity(&identity)?;
         limits.validate()?;
         let data_dir = data_dir.into();
@@ -616,12 +631,12 @@ impl CobaltShadowService {
                 "Cobalt shadow state already exists",
             ));
         }
-        let key_pair = ml_dsa_65_keygen().map_err(crypto_error)?;
+        let key_pair = signature::keygen(scheme).map_err(crypto_error)?;
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
         let private = CobaltShadowPrivateState {
             schema: COBALT_SHADOW_PRIVATE_SCHEMA.to_string(),
             node_id: identity.node_id.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().into(),
             public_key_hex: public_key_hex.clone(),
             private_key_hex: bytes_to_hex(&key_pair.private_key),
             pending_beacons: BTreeMap::new(),
@@ -635,7 +650,7 @@ impl CobaltShadowService {
             live_authority: false,
             controls_block_consensus: false,
             public_key_hex,
-            signer_algorithm: ML_DSA_65_ALGORITHM.to_string(),
+            signer_algorithm: scheme.algorithm_id().into(),
             boot_count: 1,
             outbound_high_watermark: 0,
             inbound_high_watermarks: BTreeMap::new(),
@@ -899,10 +914,8 @@ impl CobaltShadowService {
         validate_hash("registry root", &registry_root)?;
         let key_file = read_validator_key_file(validator_key_file)?;
         let key_record = validator_key_record(&key_file, &self.state.identity.node_id)?;
-        if key_record.algorithm_id != ML_DSA_65_ALGORITHM {
-            return Err(invalid(
-                "validator binding requires an ML-DSA-65 validator key",
-            ));
+        if key_record.algorithm_id != self.state.signer_algorithm {
+            return Err(invalid("validator and Cobalt binding schemes differ"));
         }
         let mut binding = CobaltShadowValidatorBinding {
             schema: COBALT_SHADOW_VALIDATOR_BINDING_SCHEMA.to_string(),
@@ -921,7 +934,8 @@ impl CobaltShadowService {
         let private_key =
             Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(crypto_error)?);
         binding.signature_hex = bytes_to_hex(
-            &ml_dsa_65_sign_with_context(
+            &postfiat_consensus_cobalt::sign_cobalt_bytes(
+                cobalt_scheme(&self.state.signer_algorithm)?,
                 private_key.as_slice(),
                 binding.statement_hash.as_bytes(),
                 VALIDATOR_BINDING_SIGNATURE_CONTEXT,
@@ -974,7 +988,8 @@ impl CobaltShadowService {
             if !seen.insert(validator_binding.node_id.clone()) {
                 return Err(invalid("duplicate validator binding"));
             }
-            if validator_binding.chain_id != self.state.identity.chain_id
+            if validator_binding.validator_algorithm != self.state.signer_algorithm
+                || validator_binding.chain_id != self.state.identity.chain_id
                 || validator_binding.genesis_hash != self.state.identity.genesis_hash
                 || validator_binding.protocol_version != self.state.identity.protocol_version
                 || validator_binding.registry_root != binding.registry_root
@@ -1316,7 +1331,11 @@ impl CobaltShadowService {
         for (node_id, public_key_hex) in peers {
             validate_node_id(node_id)?;
             let public_key = hex_to_bytes(public_key_hex).map_err(crypto_error)?;
-            ml_dsa_65_validate_public_key(&public_key).map_err(crypto_error)?;
+            signature::validate_public_key(
+                cobalt_scheme(&self.state.signer_algorithm)?,
+                &public_key,
+            )
+            .map_err(crypto_error)?;
         }
         Ok(())
     }
@@ -1805,7 +1824,8 @@ impl CobaltShadowService {
         signed.statement_hash = signed_history_range_statement_hash(&signed)?;
         let private_key = Zeroizing::new(self.protocol_private_key()?);
         signed.signature_hex = bytes_to_hex(
-            &ml_dsa_65_sign_with_context(
+            &postfiat_consensus_cobalt::sign_cobalt_bytes(
+                cobalt_scheme(&self.state.signer_algorithm)?,
                 private_key.as_slice(),
                 signed.statement_hash.as_bytes(),
                 HISTORY_RANGE_SIGNATURE_CONTEXT,
@@ -2297,7 +2317,8 @@ impl CobaltShadowService {
     }
 
     fn signature_committee(&self) -> io::Result<CobaltSignatureCommittee> {
-        let mut committee = CobaltSignatureCommittee::default();
+        let mut committee = CobaltSignatureCommittee::for_algorithm(&self.state.signer_algorithm)
+            .map_err(consensus_error)?;
         for (validator, public_key_hex) in &self.state.peer_public_keys {
             committee
                 .insert_hex(validator.clone(), public_key_hex)
@@ -2686,9 +2707,14 @@ impl CobaltShadowService {
 
     fn sign_bytes(&self, bytes: &[u8], context: &[u8]) -> io::Result<String> {
         let private_key = hex_to_bytes(&self.private.private_key_hex).map_err(crypto_error)?;
-        ml_dsa_65_sign_with_context(&private_key, bytes, context)
-            .map(|signature| bytes_to_hex(&signature))
-            .map_err(crypto_error)
+        postfiat_consensus_cobalt::sign_cobalt_bytes(
+            cobalt_scheme(&self.state.signer_algorithm)?,
+            &private_key,
+            bytes,
+            context,
+        )
+        .map(|signature| bytes_to_hex(&signature))
+        .map_err(crypto_error)
     }
 
     fn sign_equivocation_for_drill(
@@ -2733,8 +2759,8 @@ impl CobaltShadowService {
         if self.private.schema != COBALT_SHADOW_PRIVATE_SCHEMA
             || self.state.schema != COBALT_SHADOW_STATE_SCHEMA
             || self.private.node_id != self.state.identity.node_id
-            || self.private.algorithm_id != ML_DSA_65_ALGORITHM
-            || self.state.signer_algorithm != ML_DSA_65_ALGORITHM
+            || self.private.algorithm_id != self.state.signer_algorithm
+            || cobalt_scheme(&self.state.signer_algorithm).is_err()
             || self.private.public_key_hex != self.state.public_key_hex
             || self.state.authority_mode != COBALT_SHADOW_AUTHORITY_MODE
             || self.state.live_authority
@@ -2782,15 +2808,18 @@ impl CobaltShadowService {
             return Err(invalid("persisted protocol decision lock mismatch"));
         }
         let public_key = hex_to_bytes(&self.state.public_key_hex).map_err(crypto_error)?;
-        ml_dsa_65_validate_public_key(&public_key).map_err(crypto_error)?;
+        signature::validate_public_key(cobalt_scheme(&self.state.signer_algorithm)?, &public_key)
+            .map_err(crypto_error)?;
         let private_key = hex_to_bytes(&self.private.private_key_hex).map_err(crypto_error)?;
-        let proof = ml_dsa_65_sign_with_context(
+        let proof = postfiat_consensus_cobalt::sign_cobalt_bytes(
+            cobalt_scheme(&self.state.signer_algorithm)?,
             &private_key,
             b"postfiat-cobalt-shadow-key-pair-check",
             STATE_SIGNATURE_CONTEXT,
         )
         .map_err(crypto_error)?;
-        if !ml_dsa_65_verify_with_context(
+        if !postfiat_consensus_cobalt::verify_cobalt_bytes(
+            cobalt_scheme(&self.state.signer_algorithm)?,
             &public_key,
             b"postfiat-cobalt-shadow-key-pair-check",
             &proof,
@@ -2805,7 +2834,8 @@ impl CobaltShadowService {
         unsigned.state_signature_hex.clear();
         let canonical = serde_json::to_vec(&unsigned).map_err(json_error)?;
         if hash_hex("postfiat.cobalt.shadow.state.v1", &canonical) != expected_hash
-            || !ml_dsa_65_verify_with_context(
+            || !postfiat_consensus_cobalt::verify_cobalt_bytes(
+                cobalt_scheme(&self.state.signer_algorithm)?,
                 &public_key,
                 expected_hash.as_bytes(),
                 &signature,
@@ -2865,7 +2895,8 @@ pub fn build_registry_binding_manifest(
     let mut peers = BTreeMap::new();
     for binding in &validator_bindings {
         validate_validator_binding(binding)?;
-        if binding.chain_id != domain.chain_id
+        if binding.validator_algorithm != first.validator_algorithm
+            || binding.chain_id != domain.chain_id
             || binding.genesis_hash != domain.genesis_hash
             || binding.protocol_version != domain.protocol_version
             || binding.registry_root != registry_root
@@ -3004,7 +3035,14 @@ pub fn assemble_protocol_transcript_at_activation_height_extending(
         genesis_hash: binding.trust_graph.genesis_hash.clone(),
         protocol_version: binding.trust_graph.protocol_version,
     };
-    let mut committee = CobaltSignatureCommittee::default();
+    let mut committee = CobaltSignatureCommittee::for_algorithm(
+        &binding
+            .validator_bindings
+            .first()
+            .ok_or_else(|| invalid("empty Cobalt roster"))?
+            .validator_algorithm,
+    )
+    .map_err(consensus_error)?;
     for (validator, public_key_hex) in &binding.peers {
         committee
             .insert_hex(validator.clone(), public_key_hex)
@@ -3677,20 +3715,19 @@ pub fn validate_validator_binding(binding: &CobaltShadowValidatorBinding) -> io:
     })?;
     validate_hash("validator binding registry root", &binding.registry_root)?;
     validate_hash("validator binding statement", &binding.statement_hash)?;
-    if binding.validator_algorithm != ML_DSA_65_ALGORITHM {
-        return Err(invalid("unsupported validator binding algorithm"));
-    }
+    let scheme = cobalt_scheme(&binding.validator_algorithm)?;
     let cobalt_public_key = hex_to_bytes(&binding.cobalt_public_key_hex).map_err(crypto_error)?;
-    ml_dsa_65_validate_public_key(&cobalt_public_key).map_err(crypto_error)?;
+    signature::validate_public_key(scheme, &cobalt_public_key).map_err(crypto_error)?;
     let validator_public_key =
         hex_to_bytes(&binding.validator_public_key_hex).map_err(crypto_error)?;
-    ml_dsa_65_validate_public_key(&validator_public_key).map_err(crypto_error)?;
+    signature::validate_public_key(scheme, &validator_public_key).map_err(crypto_error)?;
     let expected_hash = validator_binding_statement_hash(binding)?;
     if expected_hash != binding.statement_hash {
         return Err(invalid("validator binding statement hash mismatch"));
     }
     let signature = hex_to_bytes(&binding.signature_hex).map_err(crypto_error)?;
-    if !ml_dsa_65_verify_with_context(
+    if !postfiat_consensus_cobalt::verify_cobalt_bytes(
+        scheme,
         &validator_public_key,
         binding.statement_hash.as_bytes(),
         &signature,
@@ -3853,9 +3890,13 @@ fn verify_peer_signature(
         .ok_or_else(|| invalid("sender is not in peer registry"))?;
     let public_key = hex_to_bytes(public_key_hex).map_err(crypto_error)?;
     let signature = hex_to_bytes(signature_hex).map_err(crypto_error)?;
-    if signature.len() != ML_DSA_65_SIGNATURE_BYTES
-        || !ml_dsa_65_verify_with_context(&public_key, payload, &signature, context)
-    {
+    if !postfiat_consensus_cobalt::verify_cobalt_bytes(
+        cobalt_scheme(&state.signer_algorithm)?,
+        &public_key,
+        payload,
+        &signature,
+        context,
+    ) {
         return Err(invalid("message signature verification failed"));
     }
     Ok(())
@@ -4021,11 +4062,15 @@ fn validate_v2_state(
     private: &CobaltShadowPrivateState,
     state: &CobaltShadowStateV2,
 ) -> io::Result<()> {
+    if private.algorithm_id != ML_DSA_65_ALGORITHM || state.signer_algorithm != ML_DSA_65_ALGORITHM
+    {
+        return Err(invalid(
+            "v2 migration requires ML-DSA-65 legacy state and key",
+        ));
+    }
     if state.schema != COBALT_SHADOW_STATE_V2_SCHEMA
         || private.schema != COBALT_SHADOW_PRIVATE_SCHEMA
         || private.node_id != state.identity.node_id
-        || private.algorithm_id != ML_DSA_65_ALGORITHM
-        || state.signer_algorithm != ML_DSA_65_ALGORITHM
         || private.public_key_hex != state.public_key_hex
         || state.authority_mode != COBALT_SHADOW_AUTHORITY_MODE
         || state.live_authority

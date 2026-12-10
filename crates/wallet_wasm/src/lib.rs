@@ -7,6 +7,14 @@ use wasm_bindgen::prelude::*;
 mod b23_signing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod b23_signing_tests;
+pub mod identity_signing;
+pub mod nft_signing;
+pub mod pillar78_builders;
+#[cfg(feature = "new-devnet-accounts")]
+pub mod root_account_signing;
+pub mod unified_kdf;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod w3_signing_tests;
 
 use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_sign_with_context, ML_DSA_65_ALGORITHM};
 use postfiat_rpc_sdk::{
@@ -16,7 +24,6 @@ use postfiat_rpc_sdk::{
     wallet_fastpay_unwrap_lock_id_v1, wallet_identity_from_backup,
     wallet_sign_asset_transaction_from_fields, wallet_sign_asset_transaction_from_quote,
     wallet_sign_escrow_transaction_from_fields, wallet_sign_escrow_transaction_from_quote,
-    wallet_sign_offer_transaction_from_quote,
     wallet_sign_owned_deposit as sdk_wallet_sign_owned_deposit,
     wallet_sign_owned_transfer_order_v3, wallet_sign_owned_unwrap_order_v3,
     wallet_sign_payment_v2_from_fields, wallet_sign_transfer_from_fields,
@@ -30,11 +37,27 @@ use postfiat_types::{
     OwnedUnwrapOrder, OwnedUnwrapOrderV3, PftlUniswapMintPacketV2,
 };
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const PFTL_SWAP_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.intent.v1";
 const PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.signed_intent.v1";
 const PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1: &[u8] = b"postfiat.pftl_swap.intent.v1";
+
+fn check_wallet_fee(fee: u64) -> Result<(), String> {
+    postfiat_rpc_sdk::WalletFeeLimit::default()
+        .check(fee)
+        .map_err(|error| error.to_string())
+}
+
+fn check_quoted_wallet_fee(response: &RpcResponse) -> Result<(), String> {
+    let fee = response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("minimum_fee"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("Missing or invalid minimum_fee")?;
+    check_wallet_fee(fee)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,14 +98,6 @@ struct BrowserPftlSwapIntentV1 {
     idempotency_key: String,
 }
 
-struct BrowserWalletBackup(WalletBackupFile);
-
-impl Drop for BrowserWalletBackup {
-    fn drop(&mut self) {
-        self.0.master_seed_hex.zeroize();
-    }
-}
-
 fn browser_pftl_swap_bounded_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -115,6 +130,7 @@ fn browser_pftl_swap_lower_hex(value: &str, len: usize) -> bool {
 
 impl BrowserPftlSwapIntentV1 {
     fn validate(&self, backup: &WalletBackupFile, wallet_address: &str) -> Result<(), String> {
+        check_wallet_fee(self.maximum_fee_atoms)?;
         let valid = self.schema == PFTL_SWAP_INTENT_SCHEMA_V1
             && self.chain_id == backup.chain_id
             && browser_pftl_swap_bounded_id(&self.chain_id)
@@ -143,15 +159,84 @@ impl BrowserPftlSwapIntentV1 {
     }
 }
 
+const MAX_SAFE_JS_INTEGER_U64: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_JS_INTEGER_I64: i64 = 9_007_199_254_740_991;
+
+fn serde_value_to_js_lossless(value: &serde_json::Value) -> Result<JsValue, JsValue> {
+    match value {
+        serde_json::Value::Null => Ok(JsValue::NULL),
+        serde_json::Value::Bool(flag) => Ok(JsValue::from_bool(*flag)),
+        serde_json::Value::Number(number) => {
+            if let Some(unsigned) = number.as_u64() {
+                if unsigned <= MAX_SAFE_JS_INTEGER_U64 {
+                    Ok(JsValue::from_f64(unsigned as f64))
+                } else {
+                    Ok(JsValue::from(unsigned))
+                }
+            } else if let Some(signed) = number.as_i64() {
+                if (-MAX_SAFE_JS_INTEGER_I64..=MAX_SAFE_JS_INTEGER_I64).contains(&signed) {
+                    Ok(JsValue::from_f64(signed as f64))
+                } else {
+                    Ok(JsValue::from(signed))
+                }
+            } else if let Some(float) = number.as_f64() {
+                Ok(JsValue::from_f64(float))
+            } else {
+                Err(JsValue::from_str("js convert: unsupported JSON number"))
+            }
+        }
+        serde_json::Value::String(text) => Ok(JsValue::from_str(text)),
+        serde_json::Value::Array(items) => {
+            let array = js_sys::Array::new_with_length(items.len() as u32);
+            for (index, item) in items.iter().enumerate() {
+                array.set(index as u32, serde_value_to_js_lossless(item)?);
+            }
+            Ok(array.into())
+        }
+        serde_json::Value::Object(entries) => {
+            let object = js_sys::Object::new();
+            for (key, entry) in entries {
+                let js_val = serde_value_to_js_lossless(entry)?;
+                let descriptor = js_sys::Object::new();
+                for (attr_key, attr_val) in [
+                    ("value", js_val),
+                    ("writable", JsValue::TRUE),
+                    ("enumerable", JsValue::TRUE),
+                    ("configurable", JsValue::TRUE),
+                ] {
+                    let set_ok =
+                        js_sys::Reflect::set(&descriptor, &JsValue::from_str(attr_key), &attr_val)
+                            .map_err(|e| {
+                                let detail = e
+                                    .as_string()
+                                    .unwrap_or_else(|| "descriptor set failed".to_string());
+                                JsValue::from_str(&format!("js convert: {detail}"))
+                            })?;
+                    if !set_ok {
+                        return Err(JsValue::from_str("js convert: descriptor set failed"));
+                    }
+                }
+                let defined =
+                    js_sys::Reflect::define_property(&object, &JsValue::from_str(key), &descriptor)
+                        .map_err(|e| {
+                            let detail = e
+                                .as_string()
+                                .unwrap_or_else(|| "property define failed".to_string());
+                            JsValue::from_str(&format!("js convert: {detail}"))
+                        })?;
+                if !defined {
+                    return Err(JsValue::from_str("js convert: property define failed"));
+                }
+            }
+            Ok(object.into())
+        }
+    }
+}
+
 fn to_json_js_value<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let json =
-        serde_json::to_string(value).map_err(|e| JsValue::from_str(&format!("serialize: {e}")))?;
-    js_sys::JSON::parse(&json).map_err(|e| {
-        let detail = e
-            .as_string()
-            .unwrap_or_else(|| "unknown parse error".to_string());
-        JsValue::from_str(&format!("js parse: {detail}"))
-    })
+    let json_value =
+        serde_json::to_value(value).map_err(|e| JsValue::from_str(&format!("serialize: {e}")))?;
+    serde_value_to_js_lossless(&json_value)
 }
 
 /// Fill and validate a proof-bound PFTL -> Ethereum mint packet locally.
@@ -238,20 +323,16 @@ pub fn wallet_sign_pftl_swap_intent(
     backup_json: String,
     intent_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup_json = Zeroizing::new(backup_json);
-    let backup = BrowserWalletBackup(
-        serde_json::from_str(&backup_json)
-            .map_err(|error| JsValue::from_str(&format!("backup parse: {error}")))?,
-    );
+    let backup = parse_browser_backup(backup_json)?;
     let intent: BrowserPftlSwapIntentV1 = serde_json::from_str(intent_json)
         .map_err(|error| JsValue::from_str(&format!("PFTL swap intent parse: {error}")))?;
-    let identity = wallet_identity_from_backup(&backup.0)
+    let identity = wallet_identity_from_backup(&backup)
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
     intent
-        .validate(&backup.0, &identity.address)
+        .validate(&backup, &identity.address)
         .map_err(|error| JsValue::from_str(&error))?;
     let key_pair =
-        derive_wallet_key_pair(&backup.0).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        derive_wallet_key_pair(&backup).map_err(|error| JsValue::from_str(&error.to_string()))?;
     let signing_bytes = serde_json::to_vec(&intent)
         .map_err(|error| JsValue::from_str(&format!("PFTL swap intent serialize: {error}")))?;
     let signature = ml_dsa_65_sign_with_context(
@@ -279,15 +360,26 @@ pub fn wallet_sign_pftl_swap_intent(
 #[wasm_bindgen]
 pub fn wallet_sign_transfer(
     backup_json: &str,
-    quote_json: &str,
-    intent_json: &str,
+    quote_json: Option<String>,
+    intent_json: Option<String>,
 ) -> Result<JsValue, JsValue> {
+    let (Some(quote_json), Some(intent_json)) = (quote_json, intent_json) else {
+        return Err(JsValue::from_str(
+            "transfer quote and intent must be valid JSON",
+        ));
+    };
     let backup: WalletBackupFile = serde_json::from_str(backup_json)
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let quote: TransferFeeQuoteSummary = serde_json::from_str(quote_json)
-        .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
-    let intent: BrowserTransferIntent = serde_json::from_str(intent_json)
-        .map_err(|e| JsValue::from_str(&format!("transfer intent parse: {e}")))?;
+    let quote: TransferFeeQuoteSummary = serde_json::from_str(&quote_json).map_err(|e| {
+        JsValue::from_str(&format!(
+            "transfer quote and intent must be valid JSON: {e}"
+        ))
+    })?;
+    let intent: BrowserTransferIntent = serde_json::from_str(&intent_json).map_err(|e| {
+        JsValue::from_str(&format!(
+            "transfer quote and intent must be valid JSON: {e}"
+        ))
+    })?;
 
     let identity =
         wallet_identity_from_backup(&backup).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -296,6 +388,7 @@ pub fn wallet_sign_transfer(
             "transfer quote does not match the reviewed sender, recipient, and amount",
         ));
     }
+    check_wallet_fee(quote.minimum_fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(
         &backup,
         WalletSignTransferFields {
@@ -328,6 +421,7 @@ pub fn wallet_sign_transfer_fields(
     let fields: WalletSignTransferFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -346,6 +440,7 @@ pub fn wallet_sign_payment_v2(backup_json: &str, fields_json: &str) -> Result<Js
     let fields: WalletSignPaymentV2Fields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_payment_v2_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -383,6 +478,7 @@ pub fn wallet_sign_asset_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
 
+    check_quoted_wallet_fee(&quote_response).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_asset_transaction_from_quote(&backup, &quote_response)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -404,6 +500,7 @@ pub fn wallet_sign_asset_transaction_fields(
     let fields: WalletSignAssetTransactionFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_asset_transaction_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -425,6 +522,7 @@ pub fn wallet_sign_escrow_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
 
+    check_quoted_wallet_fee(&quote_response).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_escrow_transaction_from_quote(&backup, &quote_response)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -446,35 +544,31 @@ pub fn wallet_sign_escrow_transaction_fields(
     let fields: WalletSignEscrowTransactionFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_escrow_transaction_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     to_json_js_value(&signed)
 }
 
-/// Sign an offer transaction using a fee quote from the RPC server.
+/// Sign an offer transaction using a fee quote from the RPC server, only when
+/// the quote is for the request the caller sent.
 ///
 /// backup_json: WalletBackupFile as JSON string
 /// quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
+/// request_json: the offer_fee_quote request the caller sent, as a JSON string.
+///   It is a required argument, so the TypeScript declaration has it as a
+///   required string. Without it nothing is signed: on its own a quote lets the
+///   node choose the terms of an offer, and the offer a cancellation cancels.
 /// Returns: SignedOfferTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_offer_transaction(
     backup_json: &str,
     quote_json: &str,
+    request_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let quote_response: RpcResponse = serde_json::from_str(quote_json)
-        .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
-
-    let signed = wallet_sign_offer_transaction_from_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let reviewed_operation = &quote_response
-        .result
-        .as_ref()
-        .ok_or_else(|| JsValue::from_str("offer quote result missing"))?["operation"];
-    let envelope = b23_signing::offer_envelope_for_browser(&signed, reviewed_operation)
-        .map_err(|e| JsValue::from_str(&e))?;
+    let envelope = b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json)
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&envelope)
 }
 
@@ -491,7 +585,7 @@ pub fn wallet_sign_offer_transaction_fields(
     let backup: WalletBackupFile = serde_json::from_str(backup_json)
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let envelope = b23_signing::sign_offer_fields_for_browser(&backup, fields_json)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&envelope)
 }
 
@@ -506,6 +600,7 @@ pub fn wallet_sign_owned_transfer(backup_json: &str, order_json: &str) -> Result
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let order: OwnedTransferOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -556,6 +651,7 @@ pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<J
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let order: OwnedUnwrapOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -586,6 +682,36 @@ pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<J
     js_sys::Reflect::set(&result, &"order".into(), &order_json.into())
         .map_err(|_| JsValue::from_str("reflect set failed"))?;
     Ok(result.into())
+}
+
+/// Identify the locally signed envelope using the node's canonical transaction ID.
+#[wasm_bindgen]
+pub fn wallet_transaction_id(kind: &str, signed_json: &str) -> Result<String, JsValue> {
+    let id = match kind {
+        "transfer" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::transfer_tx_id(&tx))
+        }
+        "payment_v2" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::payment_v2_tx_id(&tx))
+        }
+        "asset" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::asset_transaction_tx_id(&tx)),
+        "escrow" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::escrow_transaction_tx_id(&tx)),
+        "offer" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::offer_transaction_tx_id(&tx)),
+        "fastlane_primary" => {
+            let tx: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_str(signed_json)
+                    .map_err(|_| js_sys::Error::new("Invalid FastLane transaction"))?;
+            return tx
+                .tx_id()
+                .map(|id| bytes_to_hex(&id.0))
+                .map_err(|_| js_sys::Error::new("Invalid FastLane transaction ID").into());
+        }
+        _ => return Err(js_sys::Error::new("Unknown signed transaction kind").into()),
+    };
+    id.map_err(|_| js_sys::Error::new("Invalid signed transaction").into())
 }
 
 /// Sign a recovery-safe FastPay v3 transfer against the exact live capability
@@ -669,6 +795,22 @@ pub fn wallet_verify_fastpay_apply_ack(
     wallet_verify_fastpay_apply_ack_v1(&acknowledgement, validator_public_key_hex)
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
     Ok(true)
+}
+
+/// Verify collected witnesses and serialize the quorum filing before submission.
+#[cfg(feature = "new-devnet-accounts")]
+#[wasm_bindgen]
+pub fn wallet_build_fastpay_recovery_filing(
+    committee_json: &str,
+    transaction_json: &str,
+) -> Result<String, JsValue> {
+    let parse = |error: serde_json::Error| JsValue::from_str(&error.to_string());
+    let committee = serde_json::from_str(committee_json).map_err(parse)?;
+    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_str(transaction_json).map_err(parse)?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, transaction.operation)
+        .map_err(|error| JsValue::from_str(&error))?;
+    serde_json::to_string(&filing).map_err(parse)
 }
 
 /// Canonical, domain-separated signing bytes for an owned-transfer order.
@@ -946,10 +1088,7 @@ pub fn parse_rpc_response(response_json: &str) -> Result<JsValue, JsValue> {
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     }
     if let Some(res) = &response.result {
-        let res_str = serde_json::to_string(res)
-            .map_err(|e| JsValue::from_str(&format!("result serialize: {e}")))?;
-        let parsed = js_sys::JSON::parse(&res_str)
-            .map_err(|_| JsValue::from_str("result JSON.parse failed"))?;
+        let parsed = serde_value_to_js_lossless(res)?;
         js_sys::Reflect::set(&result, &"result".into(), &parsed)
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     } else {
@@ -974,4 +1113,707 @@ fn counter() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn pq_network(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, JsError> {
+    let genesis = postfiat_crypto_provider::hex_to_bytes(genesis_hex)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| JsError::new("invalid genesis"))?;
+    postfiat_types::pq_address::network_frame(chain, &genesis).map_err(JsError::new)
+}
+
+/// Encode only the recipient's public owner commitment and ML-KEM encapsulation key.
+#[wasm_bindgen]
+pub fn pq_encode_address(
+    chain: &str,
+    genesis_hex: &str,
+    owner: &[u8],
+    kem: &[u8],
+) -> Result<String, JsError> {
+    Ok(postfiat_types::pq_address::encode(
+        &pq_network(chain, genesis_hex)?,
+        owner
+            .try_into()
+            .map_err(|_| JsError::new("invalid owner commitment"))?,
+        kem.try_into()
+            .map_err(|_| JsError::new("invalid encapsulation key"))?,
+    ))
+}
+
+/// Check the public checksum and network before asking the native prover to pay.
+#[wasm_bindgen]
+pub fn pq_check_address(chain: &str, genesis_hex: &str, address: &str) -> Result<(), JsError> {
+    postfiat_types::pq_address::decode(&pq_network(chain, genesis_hex)?, address)
+        .map_err(JsError::new)?;
+    Ok(())
+}
+
+/// Decode the same canonical payment as a validator. Amount strings preserve all u64 bits.
+#[wasm_bindgen]
+pub fn pq_review_payment(action_json: &str) -> Result<String, JsError> {
+    use postfiat_types::{private_action_hash, ShieldedAction};
+    if action_json.len() > postfiat_types::pq_payment::REQUEST_LIMIT {
+        return Err(JsError::new("payment too large"));
+    }
+    let action: ShieldedAction =
+        serde_json::from_str(action_json).map_err(|_| JsError::new("invalid payment"))?;
+    let ShieldedAction::PqPaymentV1(ref payment) = action else {
+        return Err(JsError::new("wrong pool"));
+    };
+    let (terms, _, inner) = payment.parts().map_err(JsError::new)?;
+    let atoms = |start| u64::from_le_bytes(inner[start..start + 8].try_into().unwrap());
+    let exit = atoms(64);
+    Ok(serde_json::json!({
+        "mode":terms.mode, "asset":bytes_to_hex(&terms.asset),
+        "mint":atoms(56).to_string(), "exit":exit.to_string(),
+        "recipient":(exit > 0).then(|| format!("pf{}", bytes_to_hex(&inner[84..104]))),
+        "fee":(terms.public_fee + atoms(104)).to_string(),
+        "payer":terms.account.as_ref().map(|a| format!("pf{}",bytes_to_hex(&a.id))),
+        "sequence":terms.account.as_ref().map(|a| a.sequence.to_string()),
+        "action_hash":private_action_hash(&action).map_err(|_| JsError::new("invalid payment"))?,
+    })
+    .to_string())
+}
+
+// ===========================================================================
+// Wave 3 client-side WASM exports:
+// - Unified v2 BIP-39 KDF (Pillar 5/6 parity)
+// - Pillar 4 NFT envelopes & on-chain NFT signing
+// - Pillar 6 `identity_set` dual-key (ML-DSA-65 + BIP-340 Schnorr) signing
+// - Pillar 7/8 transaction builders & delegated 0-PFT credential acceptance
+// ===========================================================================
+
+fn parse_browser_backup(backup_json: String) -> Result<WalletBackupFile, JsValue> {
+    let backup_json = Zeroizing::new(backup_json);
+    serde_json::from_str(&backup_json).map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))
+}
+
+// --- Unified v2 BIP-39 KDF ---
+
+/// Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
+/// Zero secret material crosses the WASM boundary.
+#[wasm_bindgen]
+pub fn wallet_bip39_derive_public_preview(
+    mnemonic_nfkd: String,
+    passphrase_nfkd: String,
+    chain_id: &str,
+    genesis_hash_hex: &str,
+    account_index: u32,
+    address_index: u32,
+) -> Result<JsValue, JsValue> {
+    let mnemonic_nfkd = Zeroizing::new(mnemonic_nfkd);
+    let passphrase_nfkd = Zeroizing::new(passphrase_nfkd);
+    let seed64 = unified_kdf::bip39_seed64_from_nfkd(&mnemonic_nfkd, &passphrase_nfkd)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let preview = unified_kdf::derive_unified_public_preview(
+        seed64.as_slice(),
+        chain_id,
+        genesis_hash_hex,
+        account_index,
+        address_index,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&preview)
+}
+
+/// Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
+/// from BIP-39 inputs normalized internally to NFKD.
+#[wasm_bindgen]
+pub fn wallet_bip39_derive_wallet_init(
+    mnemonic_nfkd: String,
+    passphrase_nfkd: String,
+    chain_id: &str,
+    genesis_hash_hex: &str,
+    account_index: u32,
+    address_index: u32,
+) -> Result<JsValue, JsValue> {
+    let mnemonic_nfkd = Zeroizing::new(mnemonic_nfkd);
+    let passphrase_nfkd = Zeroizing::new(passphrase_nfkd);
+    let seed64 = unified_kdf::bip39_seed64_from_nfkd(&mnemonic_nfkd, &passphrase_nfkd)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let init = unified_kdf::derive_unified_wallet_init(
+        seed64.as_slice(),
+        chain_id,
+        genesis_hash_hex,
+        account_index,
+        address_index,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&init)
+}
+
+/// Derive the public Pillar 6 v2 Nostr identity (`nostr_pubkey_hex` + `npub`) from a 64-byte BIP-39 seed.
+#[wasm_bindgen]
+pub fn wallet_derive_nostr_v2_public_identity(
+    bip39_seed64_hex: String,
+    account_index: u32,
+    key_index: u32,
+) -> Result<JsValue, JsValue> {
+    let bip39_seed64_hex = Zeroizing::new(bip39_seed64_hex);
+    let seed64 = unified_kdf::decode_bip39_seed64_hex(&bip39_seed64_hex)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let kp = unified_kdf::derive_nostr_v2_keypair(seed64.as_slice(), account_index, key_index)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let public_identity = unified_kdf::NostrPublicIdentity {
+        derivation_version: kp.derivation_version,
+        account_index: kp.account_index,
+        key_index: kp.key_index,
+        nostr_pubkey_hex: kp.pubkey_xonly_hex.clone(),
+        npub: kp.npub.clone(),
+    };
+    to_json_js_value(&public_identity)
+}
+
+/// Encode a 32-byte lowercase hex x-only Nostr public key as NIP-19 bech32 `npub1...`.
+#[wasm_bindgen]
+pub fn wallet_encode_npub(xonly_pubkey_hex: &str) -> Result<String, JsValue> {
+    unified_kdf::encode_npub(xonly_pubkey_hex).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Decode a NIP-19 bech32 `npub1...` into a 64-char lowercase hex x-only public key.
+#[wasm_bindgen]
+pub fn wallet_decode_npub(npub: &str) -> Result<String, JsValue> {
+    unified_kdf::decode_npub(npub).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+/// from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+#[wasm_bindgen]
+pub fn wallet_derive_c1_message_key_seed(
+    master_entropy_hex: String,
+    chain_id: &str,
+) -> Result<String, JsValue> {
+    let master_entropy_hex = Zeroizing::new(master_entropy_hex);
+    let entropy = Zeroizing::new(
+        postfiat_crypto_provider::hex_to_bytes(&master_entropy_hex)
+            .map_err(|e| JsValue::from_str(&format!("master_entropy hex decode: {e}")))?,
+    );
+    let seed = unified_kdf::derive_c1_message_key_seed(entropy.as_slice(), chain_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(bytes_to_hex(seed.as_slice()))
+}
+
+// --- Pillar 4 NFT signing ---
+
+/// Compute the deterministic on-chain SHA3-384 `nft_id` for `(chain_id, issuer, collection_id, serial)`.
+#[wasm_bindgen]
+pub fn wallet_compute_nft_id(
+    chain_id: &str,
+    issuer: &str,
+    collection_id: &str,
+    serial: u64,
+) -> Result<String, JsValue> {
+    nft_signing::compute_onchain_nft_id(chain_id, issuer, collection_id, serial)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compute the deterministic bit-63-partitioned migrated NFT serial (returned as a decimal string
+/// so JS callers never lose precision beyond `Number.MAX_SAFE_INTEGER`).
+#[wasm_bindgen]
+pub fn wallet_compute_nft_migrated_serial(
+    source_chain: &str,
+    nftoken_id: &str,
+) -> Result<String, JsValue> {
+    let serial = nft_signing::compute_nft_migrated_serial(source_chain, nftoken_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(serial.to_string())
+}
+
+/// Sign a Pillar 4 `pf.nft.metadata.v1` envelope locally with ML-DSA-65.
+#[wasm_bindgen]
+pub fn wallet_sign_nft_metadata_envelope(
+    backup_json: String,
+    metadata_json: &str,
+    created_at_unix_ms: u64,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let metadata: nft_signing::NftMetadataInput = serde_json::from_str(metadata_json)
+        .map_err(|e| JsValue::from_str(&format!("nft metadata parse: {e}")))?;
+    let signed = nft_signing::sign_nft_metadata_envelope(&backup, &metadata, created_at_unix_ms)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&signed)
+}
+
+/// Sign a Pillar 4 `pf.nft.claim.v1` migration claim envelope locally with ML-DSA-65.
+#[wasm_bindgen]
+pub fn wallet_sign_nft_claim_envelope(
+    backup_json: String,
+    claim_json: &str,
+    created_at_unix_ms: u64,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let claim: nft_signing::NftMigrationClaimInput = serde_json::from_str(claim_json)
+        .map_err(|e| JsValue::from_str(&format!("nft claim parse: {e}")))?;
+    let signed = nft_signing::sign_nft_claim_envelope(&backup, &claim, created_at_unix_ms)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&signed)
+}
+
+/// Verify a raw signed PUBLIC Pillar 2/4 NFT envelope without re-serializing protobuf bytes.
+#[wasm_bindgen]
+pub fn wallet_verify_nft_envelope(
+    envelope_hex: &str,
+    expected_schema_name: &str,
+    expected_sender_account: &str,
+    expected_metadata_hash_sha3_384: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let envelope_bytes = postfiat_crypto_provider::hex_to_bytes(envelope_hex)
+        .map_err(|e| JsValue::from_str(&format!("envelope hex decode: {e}")))?;
+    let summary = nft_signing::verify_signed_public_nft_envelope(
+        &envelope_bytes,
+        expected_schema_name,
+        expected_sender_account,
+        expected_metadata_hash_sha3_384.as_deref(),
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&summary)
+}
+
+/// Sign an on-chain NFT transaction (`nft_mint`, `nft_transfer`, `nft_burn`) from an RPC fee quote.
+#[wasm_bindgen]
+pub fn wallet_sign_nft_transaction(
+    backup_json: String,
+    quote_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let quote_response: RpcResponse = serde_json::from_str(quote_json)
+        .map_err(|e| JsValue::from_str(&format!("nft quote parse: {e}")))?;
+    let signed = nft_signing::sign_nft_transaction_quote(&backup, &quote_response)
+        .map_err(|e| js_sys::Error::new(&e))?;
+    to_json_js_value(&signed)
+}
+
+/// Sign an on-chain NFT transaction (`nft_mint`, `nft_transfer`, `nft_burn`) from explicit fields.
+#[wasm_bindgen]
+pub fn wallet_sign_nft_transaction_fields(
+    backup_json: String,
+    fields_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let fields: postfiat_rpc_sdk::WalletSignNftTransactionFields =
+        serde_json::from_str(fields_json)
+            .map_err(|e| JsValue::from_str(&format!("nft fields parse: {e}")))?;
+    let signed = nft_signing::sign_nft_transaction_fields(&backup, fields)
+        .map_err(|e| js_sys::Error::new(&e))?;
+    to_json_js_value(&signed)
+}
+
+/// Build a Train A `nft_burn` payload (supporting optional `issuer` for `ISSUER_BURNABLE`).
+#[wasm_bindgen]
+pub fn wallet_build_train_a_nft_burn_payload(
+    nft_id_hex: &str,
+    owner: &str,
+    issuer: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let payload = nft_signing::build_train_a_nft_burn_payload(nft_id_hex, owner, issuer.as_deref())
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+// --- Pillar 6 Identity signing ---
+
+/// Enforce the Pillar 6 §1 client-side v1 signing guard (`"collaboration"` or `"nostr_v1_derivation"`).
+#[wasm_bindgen]
+pub fn wallet_validate_v1_signing_guard(purpose: &str, message: &str) -> Result<bool, JsValue> {
+    identity_signing::validate_v1_signing_guard(purpose, message)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(true)
+}
+
+/// Compute the salted SHA3-384 handle reservation commitment.
+#[wasm_bindgen]
+pub fn wallet_compute_handle_reservation_commitment(
+    handle: &str,
+    nostr_pubkey_hex: &str,
+    salt_hex: &str,
+) -> Result<String, JsValue> {
+    identity_signing::compute_handle_reservation_commitment(handle, nostr_pubkey_hex, salt_hex)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compute the deterministic `link_id` for an identity link.
+#[wasm_bindgen]
+pub fn wallet_compute_identity_link_id(
+    account: &str,
+    kind: &str,
+    target: &str,
+    identity_sequence: u64,
+) -> Result<String, JsValue> {
+    identity_signing::validate_canonical_pf_account("account", account)
+        .map_err(|e| JsValue::from_str(&e))?;
+    let link_kind: identity_signing::IdentityLinkKind =
+        serde_json::from_value(serde_json::Value::String(kind.to_string()))
+            .map_err(|e| JsValue::from_str(&format!("invalid link kind: {e}")))?;
+    Ok(identity_signing::compute_identity_link_id(
+        account,
+        link_kind,
+        target,
+        identity_sequence,
+    ))
+}
+
+/// Sign a Pillar 6 `identity_set` `mint` dual-key bundle (ML-DSA-65 + BIP-340 Schnorr)
+/// using unified v2 BIP-39 Nostr derivation.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_set_mint_v2(
+    backup_json: String,
+    bip39_seed64_hex: String,
+    params_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let bip39_seed64_hex = Zeroizing::new(bip39_seed64_hex);
+    let params: identity_signing::IdentityMintParams = serde_json::from_str(params_json)
+        .map_err(|e| JsValue::from_str(&format!("identity mint params parse: {e}")))?;
+    let bundle = identity_signing::sign_identity_set_mint_v2(&backup, &bip39_seed64_hex, params)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&bundle)
+}
+
+/// Sign a Pillar 6 `identity_set` `mint` dual-key bundle preserving a legacy v1 Nostr key.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_set_mint_v1(
+    backup_json: String,
+    nostr_v1_secret_hex: String,
+    params_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let nostr_v1_secret_hex = Zeroizing::new(nostr_v1_secret_hex);
+    let params: identity_signing::IdentityMintParams = serde_json::from_str(params_json)
+        .map_err(|e| JsValue::from_str(&format!("identity mint params parse: {e}")))?;
+    let bundle = identity_signing::sign_identity_set_mint_v1(&backup, &nostr_v1_secret_hex, params)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&bundle)
+}
+
+/// Sign a Pillar 6 `identity_set` `rotate` dual-key bundle to a new unified v2 Nostr key.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_set_rotate_v2(
+    backup_json: String,
+    bip39_seed64_hex: String,
+    params_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(backup_json)?;
+    let bip39_seed64_hex = Zeroizing::new(bip39_seed64_hex);
+    let params: identity_signing::IdentityRotateParams = serde_json::from_str(params_json)
+        .map_err(|e| JsValue::from_str(&format!("identity rotate params parse: {e}")))?;
+    let bundle = identity_signing::sign_identity_set_rotate_v2(&backup, &bip39_seed64_hex, params)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&bundle)
+}
+
+/// Verify both the ML-DSA-65 binding signature and BIP-340 Nostr Schnorr proof on a bundle.
+#[wasm_bindgen]
+pub fn wallet_verify_identity_set_bundle(bundle_json: &str) -> Result<bool, JsValue> {
+    let bundle: identity_signing::SignedIdentitySetBundle = serde_json::from_str(bundle_json)
+        .map_err(|e| JsValue::from_str(&format!("identity bundle parse: {e}")))?;
+    identity_signing::verify_signed_identity_set_bundle(&bundle).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Verify a standalone BIP-340 Nostr binding proof for an `identity_set` `mint` or `rotate`.
+#[wasm_bindgen]
+pub fn wallet_verify_nostr_binding_proof(
+    nostr_pubkey_hex: &str,
+    nostr_proof_sig_hex: &str,
+    op: &str,
+    chain_id: &str,
+    account: &str,
+    tx_sequence: u64,
+) -> Result<bool, JsValue> {
+    identity_signing::verify_nostr_binding_proof(
+        nostr_pubkey_hex,
+        nostr_proof_sig_hex,
+        op,
+        chain_id,
+        account,
+        tx_sequence,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Sign destination-account ML-DSA-65 co-signature for `identity_set` `rotate_account`.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_rotate_account_cosig(
+    new_account_backup_json: String,
+    old_account: &str,
+    identity_sequence: u64,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(new_account_backup_json)?;
+    let proof = identity_signing::sign_identity_rotate_account_cosig(
+        &backup,
+        old_account,
+        identity_sequence,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&proof)
+}
+
+/// Sign human-controller ML-DSA-65 co-signature for an `agent_controller` identity link.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_controller_link_proof(
+    controller_backup_json: String,
+    agent_account: &str,
+    tx_sequence: u64,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(controller_backup_json)?;
+    let proof =
+        identity_signing::sign_identity_controller_link_proof(&backup, agent_account, tx_sequence)
+            .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&proof)
+}
+
+/// Sign linked-key ML-DSA-65 self-unlink proof committing strictly to `link_id`.
+#[wasm_bindgen]
+pub fn wallet_sign_identity_self_unlink_proof(
+    linked_backup_json: String,
+    link_id: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(linked_backup_json)?;
+    let proof = identity_signing::sign_identity_self_unlink_proof(&backup, link_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&proof)
+}
+
+/// Validate a serialized `IdentitySetOperationPayload` locally before submission.
+#[wasm_bindgen]
+pub fn wallet_validate_identity_set_operation(operation_json: &str) -> Result<bool, JsValue> {
+    let op: identity_signing::IdentitySetOperationPayload = serde_json::from_str(operation_json)
+        .map_err(|e| JsValue::from_str(&format!("identity operation parse: {e}")))?;
+    identity_signing::validate_identity_set_operation(&op).map_err(|e| JsValue::from_str(&e))?;
+    Ok(true)
+}
+
+// --- Pillar 7 & Pillar 8 transaction builders & delegated credential signing ---
+
+/// Build and validate a Pillar 7 `nav_fee_schedule_attach` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_nav_fee_schedule_attach(
+    issuer: &str,
+    asset_id: &str,
+    schedule_json: &str,
+) -> Result<JsValue, JsValue> {
+    let schedule: pillar78_builders::NavFeeScheduleInputV1 = serde_json::from_str(schedule_json)
+        .map_err(|e| JsValue::from_str(&format!("nav fee schedule parse: {e}")))?;
+    let payload =
+        pillar78_builders::build_nav_fee_schedule_attach_payload(issuer, asset_id, schedule)
+            .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 7 `nav_fee_schedule_set` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_nav_fee_schedule_set(
+    issuer: &str,
+    asset_id: &str,
+    schedule_json: &str,
+) -> Result<JsValue, JsValue> {
+    let schedule: pillar78_builders::NavFeeScheduleInputV1 = serde_json::from_str(schedule_json)
+        .map_err(|e| JsValue::from_str(&format!("nav fee schedule parse: {e}")))?;
+    let payload = pillar78_builders::build_nav_fee_schedule_set_payload(issuer, asset_id, schedule)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 7 `nav_fee_schedule_cancel` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_nav_fee_schedule_cancel(
+    issuer: &str,
+    asset_id: &str,
+) -> Result<JsValue, JsValue> {
+    let payload = pillar78_builders::build_nav_fee_schedule_cancel_payload(issuer, asset_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 7 `nav_fee_claim` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_nav_fee_claim(
+    recipient: &str,
+    asset_id: &str,
+    amount: u64,
+) -> Result<JsValue, JsValue> {
+    let payload = pillar78_builders::build_nav_fee_claim_payload(recipient, asset_id, amount)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Compute the deterministic Pillar 8 aggregated bridge hold key for `(asset_id, recipient)`.
+#[wasm_bindgen]
+pub fn wallet_compute_asset_bridge_hold_key(
+    asset_id: &str,
+    recipient: &str,
+) -> Result<String, JsValue> {
+    pillar78_builders::compute_asset_bridge_hold_key(asset_id, recipient)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compute the deterministic Pillar 8 `issuer_id` for `(chain_id, admin_account, registration_nonce)`.
+#[wasm_bindgen]
+pub fn wallet_compute_credential_issuer_id(
+    chain_id: &str,
+    admin_account: &str,
+    registration_nonce: u64,
+) -> Result<String, JsValue> {
+    pillar78_builders::compute_credential_issuer_id(chain_id, admin_account, registration_nonce)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compute the deterministic Pillar 8 `credential_id` for `(subject, issuer_id, credential_type)`.
+#[wasm_bindgen]
+pub fn wallet_compute_credential_id(
+    subject: &str,
+    issuer_id: &str,
+    credential_type: &str,
+) -> Result<String, JsValue> {
+    pillar78_builders::compute_credential_id(subject, issuer_id, credential_type)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Build and validate a Pillar 8 `bridge_hold_claim` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_bridge_hold_claim(
+    recipient: &str,
+    asset_id: &str,
+    amount: u64,
+) -> Result<JsValue, JsValue> {
+    let payload = pillar78_builders::build_bridge_hold_claim_payload(recipient, asset_id, amount)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 8 `bridge_hold_return` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_bridge_hold_return(
+    recipient: &str,
+    asset_id: &str,
+    amount: u64,
+    burn: bool,
+) -> Result<JsValue, JsValue> {
+    let payload =
+        pillar78_builders::build_bridge_hold_return_payload(recipient, asset_id, amount, burn)
+            .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 8 `offer_prune_ineligible` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_offer_prune_ineligible(
+    pruner: &str,
+    offer_ids_json: &str,
+) -> Result<JsValue, JsValue> {
+    let offer_ids: Vec<String> = serde_json::from_str(offer_ids_json)
+        .map_err(|e| JsValue::from_str(&format!("offer_ids parse: {e}")))?;
+    let payload = pillar78_builders::build_offer_prune_ineligible_payload(pruner, offer_ids)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserIssuerRegisterInput {
+    admin_account: String,
+    domain: String,
+    signing_accounts: Vec<String>,
+    allowed_credential_types: Vec<String>,
+    #[serde(default)]
+    vendor_dids: Vec<String>,
+    registration_nonce: u64,
+}
+
+/// Build and validate a Pillar 8 `issuer_register` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_issuer_register(params_json: &str) -> Result<JsValue, JsValue> {
+    let input: BrowserIssuerRegisterInput = serde_json::from_str(params_json)
+        .map_err(|e| JsValue::from_str(&format!("issuer_register params parse: {e}")))?;
+    let payload = pillar78_builders::build_issuer_register_payload(
+        &input.admin_account,
+        &input.domain,
+        input.signing_accounts,
+        input.allowed_credential_types,
+        input.vendor_dids,
+        input.registration_nonce,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 8 `asset_access_set` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_asset_access_set(payload_json: &str) -> Result<JsValue, JsValue> {
+    let payload: pillar78_builders::AssetAccessSetPayload = serde_json::from_str(payload_json)
+        .map_err(|e| JsValue::from_str(&format!("asset_access_set parse: {e}")))?;
+    let validated = pillar78_builders::build_asset_access_set_payload(payload)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&validated)
+}
+
+/// Build and validate a Pillar 8 `credential_accept` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_credential_accept(
+    subject: &str,
+    credential_id: &str,
+) -> Result<JsValue, JsValue> {
+    let payload = pillar78_builders::build_credential_accept_payload(subject, credential_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Build and validate a Pillar 8 `credential_delete` operation payload.
+#[wasm_bindgen]
+pub fn wallet_build_credential_delete(
+    caller: &str,
+    credential_id: &str,
+) -> Result<JsValue, JsValue> {
+    let payload = pillar78_builders::build_credential_delete_payload(caller, credential_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
+}
+
+/// Sign a Pillar 8 delegated 0-PFT credential acceptance locally with the subject's ML-DSA-65 key.
+#[wasm_bindgen]
+pub fn wallet_sign_delegated_credential_accept(
+    subject_backup_json: String,
+    input_json: &str,
+) -> Result<JsValue, JsValue> {
+    let backup = parse_browser_backup(subject_backup_json)?;
+    let input: pillar78_builders::DelegatedCredentialAcceptInput = serde_json::from_str(input_json)
+        .map_err(|e| JsValue::from_str(&format!("delegated accept input parse: {e}")))?;
+    let signed = pillar78_builders::sign_delegated_credential_accept(&backup, &input)
+        .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&signed)
+}
+
+/// Verify a Pillar 8 delegated 0-PFT credential acceptance signature.
+#[wasm_bindgen]
+pub fn wallet_verify_delegated_credential_accept(
+    input_json: &str,
+    signed_json: &str,
+) -> Result<bool, JsValue> {
+    let input: pillar78_builders::DelegatedCredentialAcceptInput = serde_json::from_str(input_json)
+        .map_err(|e| JsValue::from_str(&format!("delegated accept input parse: {e}")))?;
+    let signed: pillar78_builders::SignedDelegatedCredentialAccept =
+        serde_json::from_str(signed_json)
+            .map_err(|e| JsValue::from_str(&format!("delegated accept sig parse: {e}")))?;
+    pillar78_builders::verify_delegated_credential_accept(&input, &signed)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Assemble and verify a Pillar 8 `credential_create_and_accept` payload.
+#[wasm_bindgen]
+pub fn wallet_build_credential_create_and_accept(
+    signing_account: &str,
+    input_json: &str,
+    signed_json: &str,
+) -> Result<JsValue, JsValue> {
+    let input: pillar78_builders::DelegatedCredentialAcceptInput = serde_json::from_str(input_json)
+        .map_err(|e| JsValue::from_str(&format!("delegated accept input parse: {e}")))?;
+    let signed: pillar78_builders::SignedDelegatedCredentialAccept =
+        serde_json::from_str(signed_json)
+            .map_err(|e| JsValue::from_str(&format!("delegated accept sig parse: {e}")))?;
+    let payload = pillar78_builders::build_credential_create_and_accept_payload(
+        signing_account,
+        &input,
+        &signed,
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    to_json_js_value(&payload)
 }

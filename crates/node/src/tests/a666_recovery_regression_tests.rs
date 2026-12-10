@@ -220,6 +220,8 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
         block_one_certificate
             .certificate
             .votes
+            .legacy()
+            .unwrap()
             .iter()
             .all(|vote| vote.validator != AR03_OFFLINE_VALIDATOR),
         "offline validator must not contribute a vote to the first commit"
@@ -363,6 +365,8 @@ fn ar03_quorum_first_commit_with_offline_validator_converges_after_recovery() {
         block_two_certificate
             .certificate
             .votes
+            .legacy()
+            .unwrap()
             .iter()
             .any(|vote| vote.validator == AR03_OFFLINE_VALIDATOR),
         "recovered validator must vote in the post-recovery commit"

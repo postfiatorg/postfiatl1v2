@@ -190,6 +190,7 @@
             ASSET_BURN_TRANSACTION_KIND,
             2,
             AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                orchard_delivery: None,
                 owner: recipient.clone(),
                 issuer: faucet_key.address.clone(),
                 asset_id: asset_id.clone(),
@@ -511,7 +512,7 @@
                 recipient: recipient.clone(),
                 asset_id: asset_id.clone(),
                 amount: 35,
-                condition: "node-issued-secret".to_string(),
+                condition: postfiat_types::escrow_condition_hash("node-issued-secret").unwrap(),
                 finish_after: 3,
                 cancel_after: 6,
             });
@@ -910,7 +911,7 @@
             right_recipient: pft_owner.clone(),
             right_asset_id: asset_id.clone(),
             right_amount: 30,
-            condition: "atomic-shared-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("atomic-shared-secret").unwrap(),
             finish_after: 3,
             cancel_after: 8,
             left_sequence: None,
@@ -935,7 +936,7 @@
         assert_ne!(template.left.escrow_id, template.right.escrow_id);
         assert_eq!(
             template.condition_hash,
-            postfiat_types::escrow_condition_hash("atomic-shared-secret")
+            postfiat_types::escrow_condition_hash(&template.condition)
                 .expect("condition hash")
         );
 
@@ -1536,10 +1537,14 @@
 
         let clawback_operation = AssetTransactionOperation::AssetClawback(
             AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder.clone(),
                 issuer: faucet_key.address.clone(),
                 asset_id: asset_id.clone(),
                 amount: 15,
+                offer_ids: Vec::new(),
+                escrow_ids: Vec::new(),
+                include_bridge_hold: false,
             },
         );
         let clawback_quote = asset_fee_quote(AssetFeeQuoteOptions {
@@ -1826,6 +1831,7 @@
             data_dir: data_dir.clone(),
             account: owner.clone(),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("owner account_nfts after mint");
@@ -1837,6 +1843,7 @@
             issuer: faucet_key.address.clone(),
             collection_id: Some("NFT-003".to_string()),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("issuer_nfts after mint");
@@ -1980,6 +1987,7 @@
             data_dir: data_dir.clone(),
             account: owner.clone(),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("owner account_nfts after transfer");
@@ -1988,6 +1996,7 @@
             data_dir: data_dir.clone(),
             account: recipient.clone(),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("recipient account_nfts after transfer");
@@ -2023,6 +2032,7 @@
         let burn_operation = NftTransactionOperation::NftBurn(NftBurnOperation {
             nft_id: nft_id.clone(),
             owner: recipient.clone(),
+            issuer: String::new(),
         });
         let burn_quote = nft_fee_quote(NftFeeQuoteOptions {
             data_dir: data_dir.clone(),
@@ -2090,6 +2100,7 @@
             data_dir: data_dir.clone(),
             account: recipient.clone(),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("recipient live account_nfts after burn");
@@ -2098,6 +2109,7 @@
             data_dir: data_dir.clone(),
             account: recipient.clone(),
             include_burned: true,
+            cursor: None,
             limit: Some(10),
         })
         .expect("recipient burned account_nfts after burn");
@@ -2108,6 +2120,7 @@
             issuer: faucet_key.address.clone(),
             collection_id: Some("NFT-003".to_string()),
             include_burned: false,
+            cursor: None,
             limit: Some(10),
         })
         .expect("issuer live nfts after burn");
@@ -2117,6 +2130,7 @@
             issuer: faucet_key.address.clone(),
             collection_id: Some("NFT-003".to_string()),
             include_burned: true,
+            cursor: None,
             limit: Some(10),
         })
         .expect("issuer burned nfts after burn");

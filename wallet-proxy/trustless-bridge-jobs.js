@@ -12,6 +12,7 @@ const TX_RE = /^0x[0-9a-f]{64}$/;
 const BYTES32_RE = /^(?:0x)?[0-9a-f]{64}$/;
 const RECEIPT_ID_RE = /^(?:0x)?(?:[0-9a-f]{64}|[0-9a-f]{96})$/;
 const PFT_RE = /^pf[0-9a-f]{40}$/;
+const DISCOVERY_PFT_RE = /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const EVM_RE = /^0x[0-9a-f]{40}$/;
 const ROUTE_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
 const TERMINAL_STAGES = new Set(['accepted', 'failed']);
@@ -879,7 +880,7 @@ function create(runtime = {}, options = {}) {
 
     function jobsForRecipient(pftlRecipient, limit = 20) {
         const recipient = String(pftlRecipient || '').trim().toLowerCase();
-        if (!PFT_RE.test(recipient)) {
+        if (!DISCOVERY_PFT_RE.test(recipient)) {
             throw Object.assign(new Error('invalid PFTL bridge recipient'), {
                 code: 'invalid_bridge_recipient',
             });

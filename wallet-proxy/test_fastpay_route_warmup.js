@@ -20,6 +20,28 @@ async function main() {
         while ((newline = buffer.indexOf('\n')) >= 0) {
           const request = JSON.parse(buffer.slice(0, newline));
           buffer = buffer.slice(newline + 1);
+          if (request.method === 'fastpay_recovery_committee') {
+            socket.write(`${JSON.stringify({
+              version: 'postfiat-local-rpc-v1',
+              id: request.id,
+              ok: true,
+              result: {
+                schema: 'postfiat-fastpay-recovery-committee-v1',
+                active: true,
+                committee: {
+                  committee_epoch: 1,
+                  registry_root: 'root-epoch-1',
+                  quorum: 5,
+                  validators: Array.from({ length: VALIDATOR_COUNT }, (_, idx) => ({
+                    validator_id: `validator-${idx}`,
+                  })),
+                },
+              },
+              error: null,
+              events: [],
+            })}\n`);
+            continue;
+          }
           const count = (statusCounts.get(validatorId) || 0) + 1;
           statusCounts.set(validatorId, count);
           // The initial route-prime wave is immediate. A later health refresh is

@@ -57,6 +57,18 @@ admission height separately controls when validators accept new orders. Earlier
 committees remain available for recovery; a V2-to-V1 downgrade is rejected.
 See [release compatibility](../specs/release-history-compatibility-20260916.md).
 
+On the validator hot path, FastPay v3 avoids opening `redb` during both steady-state
+and post-block `owned_sign_v3` / `owned_apply_v3` calls while preserving
+persist-before-vote and persist-before-ack durability: input locks sync to
+`owned_locks.wal`, speculative effects append to CRC32C-framed
+`fastpay_speculative_effects_v2.wal`, finalized block commits atomically refresh
+`chain_tip_generation.v1` and `fastpay_ledger_snapshot.v1.json` and prune
+anchored WAL entries (`prune_fastpay_speculative_wal_after_block_commit`), and
+persistent TLS 1.3 Protobuf RPC v2 sockets keep a `300 s` idle read timeout
+(`FASTPAY_V2_IDLE_READ_TIMEOUT_SECS`) across consensus block pauses. See
+[FastPay For Agents](../integrate/fastpay-for-agents.md) and
+[FastPay RPC v2](../rpc/methods.md#fastpay-rpc-v2-direct-tls-13-binary-protobuf-transport).
+
 ## FastSwap DvP lane
 
 FastSwap is a separate dual-owner object protocol. Both owners sign the same
@@ -118,8 +130,17 @@ caps.
 - **Releases.** The first withdrawal rules are active from block 1841 and the
   second from block 1890 (every bucket of the shared custody can exit, refund path). The
   second release's height is the `SECOND_RELEASES` entry in
-  `crates/types/src/solana_exit.rs`; the live build `04600868` is cut from the
-  release branch `release/sol-exit-r2`, which sets it.
+  `crates/types/src/solana_exit.rs`; it was set by the release branch
+  `release/sol-exit-r2` (build `04600868`, live from 24 November) and is on
+  `main` since #234. From 25 November the validators ran `sol-exit-r3`
+  (`2356caf1`), in which a Solana exit payout or refund settles with five of
+  six validators. The 30 November 2026 read found `v0.5.0-devnet2`
+  (`9f04bf2a`) on all six, superseding the 27 November `pq-r3` observation
+  ([Network Status](../status/network-status.md)).
+- **When the route is open.** Since 26 November proofs are made only during a
+  daily proving session, planned for 17:00 to 19:00 UTC; outside it Solana
+  deposits and withdrawals are closed on purpose
+  ([Network Status](../status/network-status.md#usdc-bridges)).
 - **Limits on 24 November** ([handoff of 25 November](../status/handoff-2026-11-25.md)):
   one withdrawal burns from one bucket and its series; withdrawals below 0.30 USDC are
   refused; the vault accepted 25 USDC more; a withdrawal takes about four
@@ -132,6 +153,9 @@ caps.
 - `crates/execution/src/entrypoints.rs`
 - `crates/execution/src/owned_transfer.rs`
 - `crates/execution/src/owned_transfer_recovery.rs`
+- `crates/node/src/fastpay_rpc_v2.rs`
+- `crates/node/src/fastpay_recovery_node.rs`
+- `crates/node/src/storage_commit.rs`
 - `crates/execution/src/fastswap.rs`
 - `crates/node/src/atomic_swap_rpc_server.rs`
 - `crates/node/src/fastswap_service.rs`

@@ -36,25 +36,25 @@
         MlDsa65KeyPair,
         postfiat_types::FxFixPacketV1,
     ) {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let operator_key = ml_dsa_65_keygen().expect("operator keygen");
         let base_issuer_key = ml_dsa_65_keygen().expect("base issuer keygen");
         let quote_issuer_key = ml_dsa_65_keygen().expect("quote issuer keygen");
-        let operator = address_from_public_key(&operator_key.public_key);
-        let base_issuer = address_from_public_key(&base_issuer_key.public_key);
-        let quote_issuer = address_from_public_key(&quote_issuer_key.public_key);
+        let operator = fixture_address(&operator_key.public_key);
+        let base_issuer = fixture_address(&base_issuer_key.public_key);
+        let quote_issuer = fixture_address(&quote_issuer_key.public_key);
         let mut ledger = LedgerState::new(vec![
-            Account::new(
+            fixture_account(
                 operator.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&operator_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 base_issuer.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&base_issuer_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 quote_issuer.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&quote_issuer_key.public_key)),
@@ -92,6 +92,17 @@
         let receipt = execute_asset_transaction(&genesis, &mut ledger, &register, 10);
         assert!(receipt.accepted, "{}: {}", receipt.code, receipt.message);
         assert_eq!(ledger.fx_fix_states.len(), 1);
+
+        let mut pause_ledger = ledger.clone();
+        let pause = signed_asset_transaction_with_minimum_fee(
+            &genesis, &pause_ledger, &operator_key, postfiat_types::FX_FIX_PAUSE_TRANSACTION_KIND_V1, 2,
+            AssetTransactionOperation::FxFixPauseV1(postfiat_types::FxFixPauseOperationV1 {
+                operator: packet.operator.clone(), fix_packet_hash: packet.packet_hash.clone(), paused: true,
+            }),
+        );
+        let receipt = execute_asset_transaction(&genesis, &mut pause_ledger, &pause, 10);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert!(pause_ledger.fx_fix_states[0].paused);
 
         let duplicate = signed_asset_transaction_with_minimum_fee(
             &genesis,
@@ -394,4 +405,56 @@
             reservation_id,
             "b1ca42c657d42037af4c701b9b22e88e2c904c7181f5650af3237c04a59aa9cc5cd4c62e302b337f9aa6370330feac47"
         );
+    }
+
+    #[test]
+    fn registered_fx_fix_can_pause_and_resume() {
+        let (genesis, mut ledger, key, packet) = fx_fix_ledger_fixture();
+        let register = AssetTransactionOperation::FxFixRegisterV1(postfiat_types::FxFixRegisterOperationV1 {
+            operator: packet.operator.clone(),
+            packet: packet.clone(),
+        });
+        for (seq, operation) in [
+            (1, register),
+            (2, AssetTransactionOperation::FxFixPauseV1(postfiat_types::FxFixPauseOperationV1 {
+                operator: packet.operator.clone(),
+                fix_packet_hash: packet.packet_hash.clone(),
+                paused: true,
+            })),
+            (3, AssetTransactionOperation::FxFixPauseV1(postfiat_types::FxFixPauseOperationV1 {
+                operator: packet.operator.clone(),
+                fix_packet_hash: packet.packet_hash.clone(),
+                paused: false,
+            })),
+        ] {
+            let tx = signed_asset_transaction_with_minimum_fee(
+                &genesis, &ledger, &key, operation.transaction_kind(), seq, operation,
+            );
+            let receipt = execute_asset_transaction(&genesis, &mut ledger, &tx, 10 + seq);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(ledger.fx_fix_states[0].paused, seq == 2);
+        }
+    }
+
+    #[test]
+    fn fast_ingress_lifecycle_requires_registered_nav_asset() {
+        let (genesis, mut ledger, key, packet) = fx_fix_ledger_fixture();
+        let operation = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
+            postfiat_types::VaultBridgeFastIngressLifecycleOperation {
+                operator: packet.operator,
+                asset_id: packet.base_asset_id,
+                route_profile_hash: "11".repeat(48),
+                source_assertion_id: "22".repeat(32),
+                source_proof_kind: postfiat_types::NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into(),
+                source_proof_hash: "33".repeat(48),
+                source_public_values_hash: "44".repeat(48),
+                source_proof_bytes: vec![1],
+                source_public_values: vec![2],
+            },
+        );
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &genesis, &ledger, &key, operation.transaction_kind(), 1, operation,
+        );
+        let receipt = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
+        assert_eq!(receipt.code, "missing_nav_asset", "{receipt:?}");
     }

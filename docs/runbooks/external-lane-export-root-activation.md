@@ -42,7 +42,7 @@ The domain was introduced by `b2747f396` (2026-11-10) and is defined at `crates/
 | A666 export (`0x004e44ac…`) | Ethereum mainnet `0xb79FF97E…` (`deployments/a666-mainnet-20260727/ethereum/deployment-state.json:6`, key `:88`) | not established | deployed 2026-07-27, before `b2747f396`; whether this program verifies PFTL block ids is not recorded |
 | pftl-uniswap-receipt (`0x003af40e…`, `programs/pftl-uniswap-receipt/program-info.json:8`) | none recorded | no | the committed ELF's strings name the three older block-id domains only |
 | Sepolia pfUSDC rehearsals (`deployments/pfusdc-eth-sepolia-20260725/`, `deployments/pfusdc-tier4-*-202607*/`) | Ethereum Sepolia | no | deployed July 2026, before `b2747f396` |
-| pft-lane-export | not on main; on its branch only rehearsed on a local fork | not established | — |
+| pft-lane-export | Source and relay merged through `82d921f90`; external verifier deployment not established by this docs pass (checked 2026-11-30) | not established by this pass | [Identity observation and deployment boundary](../status/network-status.md#last-recorded-release-and-height) |
 
 The proof public-input inventory (`docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json`) lists one PFTL finality consumer, the bridge finality egress (`:750`); its other entries verify on PFTL or are not production proofs. Every "no" row whose verifier pins the chain being activated needs one of the three outcomes above.
 

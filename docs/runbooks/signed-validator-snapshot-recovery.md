@@ -2,6 +2,27 @@
 
 Status: controlled-testnet operator procedure
 
+!!! warning "Release boundary checked 2026-11-30"
+    Use **the release after `v0.5.0-devnet2` or later** to import the public
+    full snapshot at height 2059. `v0.5.0-devnet2` includes
+    [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334)'s 4 GiB
+    `blocks.json` bound, but its separate 512 MiB canonical-export bound
+    still refuses this snapshot. [#350](https://github.com/postfiatorg/postfiatl1v2/pull/350)
+    (`31aee26f4`, merged 30 November) raises that export bound to 8 GiB and
+    streams the export bytes. It also fixes `storage-rebuild-transactional`
+    and its `--verify-only` path; the published v0.5.0 binary is unchanged.
+
+    Import still holds the block log and sorted export records in memory;
+    the fix is not a constant-memory or unbounded-history claim. Catch-up
+    shrinks oversized RPC block windows down to one block; a single block
+    exceeding the reply limit still fails. Pruned checkpoint seeding remains
+    unresolved in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
+    (read 30 November). Use full history, not the historical pruned-role design.
+
+Use it also for a validator whose pull catch-up logs that no peer still holds
+the blocks it needs (history pruned on every peer); see
+[Quorum delivery rollout](quorum-delivery-rollout.md).
+
 This procedure replaces manual validator-directory copying. It preserves the
 chain state and mempool policy while excluding validator keys, faucet private
 keys, leases, sockets, logs, RPC spool files, and the certified-send outbox.
@@ -15,6 +36,31 @@ keys, leases, sockets, logs, RPC spool files, and the certified-send outbox.
 - Import into a new empty directory. Do not overlay a live data directory.
 - The replacement remains RPC/read-only until chain, genesis, protocol,
   height, tip, state root, and signed publisher identity all verify.
+
+## Public devnet-2 snapshot (2026-11-30)
+
+The Foundation's deployment handoff reports a signed full snapshot at
+[latest.json](https://archive.testnet.postfiat.org/l1v2/snapshot/latest.json),
+refreshed every six hours. The manifest names the archive file, SHA-256,
+chain ID, height, tip, state root and publisher. Fetch it once, use that
+file/hash pair, and check the downloaded archive before extracting it.
+The height-2059 snapshot requires the fixed release described above.
+
+Pin publisher `pfd4d86c91e96cfe7404205460da76b73ebd3a1d3f` and the public
+key file SHA-256
+`67de1bf85c5a291526856ce55a6344db3118d4d5a87d15d7eede31361beb8cf7`
+through an independently trusted channel. A convenience copy is
+[snapshot-publisher.public.json](https://archive.testnet.postfiat.org/l1v2/snapshot/snapshot-publisher.public.json);
+do not trust a key merely because the snapshot server supplied it.
+The archive checksum is not a substitute for the publisher signature checked
+by `snapshot-import-signed`.
+
+A non-voting follower imports into its own empty directory and installs no
+validator signer. Do not seed it by copying a validator directory and deleting
+known key filenames: other secrets and host-local integrity keys can remain.
+After import, follow either [public read server](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+with `rpc-catch-up --follow` on the packaged timer. A follower does not join
+the voting committee.
 
 ## One-time publisher key
 

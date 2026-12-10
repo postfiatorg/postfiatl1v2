@@ -209,8 +209,8 @@ fn b23_rev3_opt_in_requires_exact_holders_and_one_route() {
 
 fn rev3_add_bob(ledger: &mut LedgerState) -> (MlDsa65KeyPair, String) {
     let key = ml_dsa_65_keygen_from_seed(&[0x74; 32]);
-    let bob = address_from_public_key(&key.public_key);
-    ledger.accounts.push(Account::new(
+    let bob = fixture_address(&key.public_key);
+    ledger.accounts.push(fixture_account(
         bob.clone(),
         100_000,
         Some(bytes_to_hex(&key.public_key)),
@@ -343,24 +343,26 @@ fn signed_escrow_transaction(
     sequence: u64,
     operation: EscrowTransactionOperation,
 ) -> SignedEscrowTransaction {
-    let public_key_hex = bytes_to_hex(&key_pair.public_key);
+    let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: transaction_kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        source: address_from_public_key(&key_pair.public_key),
+        signature_algorithm_id: fixture_algorithm().into(),
+        source: fixture_address(&key_pair.public_key),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())
+    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
         .expect("sign escrow transaction");
     SignedEscrowTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex,
         signature_hex: bytes_to_hex(&signature),
     }
@@ -438,6 +440,7 @@ fn b23_rev3_private_redemption_is_explicitly_disabled() {
         &mut ledger,
         &private_redeem,
         11,
+        AssetExecutionCompatibility::strict(),
     )
     .unwrap_err();
     assert_eq!(error.0, "pftl_uniswap_private_redemption_disabled");
@@ -452,7 +455,8 @@ fn b23_rev3_private_redemption_is_explicitly_disabled() {
         apply_asset_orchard_private_primary_redeem_route_transition(
             &mut ledger,
             &private_redeem,
-            11
+            11,
+            AssetExecutionCompatibility::strict(),
         )
         .unwrap_err()
         .0,
@@ -560,6 +564,7 @@ fn b23_rev3_escrow_finish_buyer_redeems_and_cancel_conserves() {
 
 #[test]
 fn b23_rev3_funding_signing_bytes_keep_absent_extension_unchanged() {
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let (genesis, ledger, key, mut op) = rev3_funding_fixture();
     op.funding_sequence = None;
     let tx = signed_asset_transaction_with_minimum_fee(

@@ -11,6 +11,7 @@ import {
 import { CHAIN_ID, LEGACY_CHAIN_IDS, ACCOUNT_INDEX, isValidAddress, truncateMiddle } from './lib/utils.js';
 import { SwapServer } from './lib/swap-server.js';
 
+import PqPayments from './components/PqPayments.jsx';
 import Onboard from './components/Onboard.jsx';
 import LockScreen from './components/LockScreen.jsx';
 import WalletHome from './components/WalletHome.jsx';
@@ -49,6 +50,7 @@ const NAV_ITEMS = [
   { id: 'nav', label: 'Assets', badge: 'A' },
   { id: 'market', label: 'Trade', badge: 'T' },
   { id: 'bridge', label: 'Bridge', badge: 'B' },
+  { id: 'private', label: 'Private payments', badge: 'P' },
   { id: 'send', label: 'Send', badge: 'S' },
   { id: 'activity', label: 'Activity', badge: 'R' },
   { id: 'more', label: 'Settings', badge: '⚙' },
@@ -56,6 +58,11 @@ const NAV_ITEMS = [
 const isOn = (tab, id) => tab === id || (id === 'nav' && tab === 'navDetail');
 
 export default function App() {
+  if (location.pathname === '/private') return <PqPayments />;
+  return <AccountWallet />;
+}
+
+function AccountWallet() {
   const [tab, setTab] = useState('onboard');
   const [coinId, setCoinId] = useState(null);
   const [markets, setMarkets] = useState([]);
@@ -79,6 +86,7 @@ export default function App() {
   const [proxyAuthToken, setProxyAuthToken] = useState('');
   const [controlledLocalSession, setControlledLocalSession] = useState(false);
   const creatingRef = useRef(false);
+  const [pendingRestore, setPendingRestore] = useState(null);
 
   // --- Init ---
   useEffect(() => {
@@ -368,44 +376,32 @@ export default function App() {
   // --- Unlock ---
   const handleUnlock = async (passphrase) => {
     if (!passphrase) throw new Error('Passphrase required');
-    const vault = await loadVault();
+    const vault = pendingRestore || await loadVault();
     if (!vault) throw new Error('No wallet found');
-
-    try {
-      const seed = await decryptVault(vault.blob, passphrase);
-      const wasm = getWasm();
-      const result = wasm.wallet_keygen(CHAIN_ID, seed, ACCOUNT_INDEX);
-      if (result.address !== vault.metadata?.address) {
-        const legacy = LEGACY_CHAIN_IDS
-          .map(chainId => ({ chainId, result: wasm.wallet_keygen(chainId, seed, ACCOUNT_INDEX) }))
-          .find(candidate => candidate.result.address === vault.metadata?.address);
-        if (!legacy) throw new Error('Address mismatch — corrupt vault');
-
-        const previousAddress = vault.metadata.address;
-        const metadata = {
-          ...vault.metadata,
-          address: result.address,
-          public_key_hex: result.public_key_hex,
-          chain_id: CHAIN_ID,
-          migrated_from_chain_id: legacy.chainId,
-          migrated_from_address: previousAddress,
-          migrated_at: new Date().toISOString(),
-        };
-        await saveVault('default', vault.blob, metadata);
-        setWalletNotice(
-          `This devnet wallet was upgraded from the retired ${legacy.chainId} signing domain. `
-          + `Its current address is ${result.address}; request devnet PFT for this address. `
-          + `The prior test-only address ${previousAddress} was derived with the stale domain and cannot sign for the current network; do not fund it again.`,
-        );
+    const seed = await decryptVault(vault.blob, passphrase);
+    const index = Object.hasOwn(vault.metadata || {}, 'account_index') ? vault.metadata.account_index : ACCOUNT_INDEX;
+    if (!Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new Error('Invalid backup account index');
+    const domains = new Set([CHAIN_ID, ...LEGACY_CHAIN_IDS, vault.metadata?.chain_id]);
+    for (const domain of domains) {
+      if (typeof domain !== 'string' || !domain || domain !== domain.trim() ||
+          /\p{Cc}/u.test(domain) || new TextEncoder().encode(domain).length > 256) continue;
+      const result = getWasm().wallet_keygen(domain, seed, index);
+      if (result.address !== vault.metadata?.address) continue;
+      if (pendingRestore) {
+        await saveVault('default', vault.blob, {
+          ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex,
+        });
+        setPendingRestore(null);
       }
+      setWalletNotice(domain === CHAIN_ID ? '' : `This wallet retains its original address and signing domain ${domain}.`);
       setDecryptedState(seed, result.backup_json);
       setWalletAddress(result.address);
       setWalletPublicKeyHex(result.public_key_hex);
       resetAutoLock(handleLock);
       setTab('wallet');
-    } catch (e) {
-      throw e;
+      return;
     }
+    throw new Error('Address mismatch — check your backup');
   };
 
   // --- Remove wallet ---
@@ -478,16 +474,15 @@ export default function App() {
   };
 
   // --- Import backup ---
-  const handleImportBackup = async (backupData, passphrase) => {
+  const handleImportBackup = async (backupData) => {
     if (!backupData.vault || !backupData.metadata) {
       throw new Error('Invalid backup file structure');
     }
     if (!isValidAddress(backupData.metadata.address)) {
       throw new Error('Invalid address in backup file');
     }
-    await saveVault('default', backupData.vault, backupData.metadata);
-    setWalletAddress(backupData.metadata.address);
-    setWalletPublicKeyHex(backupData.metadata.public_key_hex || null);
+    setPendingRestore({ blob: backupData.vault, metadata: backupData.metadata });
+    clearAutoLock();
     clearSensitiveMemory();
     setTab('locked');
   };
@@ -533,7 +528,11 @@ export default function App() {
       <div className="pf-root">
         {error && <div className="pf-error" style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 200, borderRadius: 0 }}>{error}</div>}
         <LockScreen
-          address={walletAddress}
+          restoring={Boolean(pendingRestore)}
+          onCancelRestore={() => {
+            setPendingRestore(null);
+            setTab(walletAddress ? 'locked' : 'onboard');
+          }}
           onUnlock={handleUnlock}
           onRemove={handleRemoveWallet}
           wasmReady={wasmReady}
@@ -644,6 +643,7 @@ export default function App() {
               visible={tab === 'wallet'}
             />
           )}
+          {tab === 'private' && <PqPayments />}
           {tab === 'send' && (
             <Send
               markets={markets}

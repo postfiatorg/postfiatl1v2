@@ -250,7 +250,7 @@ def call_method(client: PostFiatRpcClient, args: argparse.Namespace) -> Any:
     if method == "fee":
         return client.fee()
     if method == "validators":
-        return client.validators()
+        return client.validators(args.height)
     if method == "manifests":
         return client.manifests()
     if method == "metrics":
@@ -550,6 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tx-id")
     parser.add_argument("--batch-kind")
     parser.add_argument("--batch-id")
+    parser.add_argument("--height", type=int, help="certifying validator registry at this block")
     parser.add_argument("--from-height", type=int)
     parser.add_argument("--to-height", type=int)
     parser.add_argument("--limit", type=int)
@@ -629,6 +630,10 @@ def validate_args(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["pq-wallet"]:
+        from .pq_wallet import main as wallet_main
+        return wallet_main(argv[1:])
     args = build_parser().parse_args(argv)
     validate_args(args)
     label, endpoint = parse_endpoint_ref(args.endpoint)

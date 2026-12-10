@@ -1482,8 +1482,8 @@ fn exit_review_registration_holds_rotation_until_open_or_retired() {
     if let Some(route) = ledger.solana_route.as_mut() {
         route.profile.expires_at_height = H;
     }
-    for route in ledger.additional_solana_routes.values_mut() {
-        route.profile.expires_at_height = H;
+    for key in ledger.additional_solana_routes.keys().cloned().collect::<Vec<_>>() {
+        ledger.additional_solana_routes.get_mut(&key).unwrap().profile.expires_at_height = H;
     }
     for bucket in ledger
         .vault_bridge_bucket_states
@@ -1954,6 +1954,7 @@ fn exit_review5_open_rejects_unreconciled_supply() {
         H + 1,
         false,
         &orchard,
+        None,
     )
     .remove(0);
     assert!(receipt.accepted, "{}", receipt.message);
@@ -1983,6 +1984,7 @@ fn exit_review5_standalone_asset_burn_cannot_orphan_backing() {
     let (g, gov, mut ledger) = archived_parent();
     let (owner, public, private) = funded_holder(&mut ledger, SERIES);
     let op = postfiat_types::AssetBurnOperation {
+        orchard_delivery: None,
         owner: owner.clone(),
         issuer: ledger.asset_definition(SERIES).unwrap().issuer.clone(),
         asset_id: SERIES.into(),
@@ -2090,6 +2092,7 @@ fn exit_review6_registration_reconciles_public_and_orchard_claims() {
     let registration = committee.registration(&g, &gov, H);
     let (owner, public, private) = funded_holder(&mut ledger, SERIES);
     let burn = postfiat_types::AssetBurnOperation {
+        orchard_delivery: None,
         owner: owner.clone(),
         issuer: ledger.asset_definition(SERIES).unwrap().issuer.clone(),
         asset_id: SERIES.into(),
@@ -2120,6 +2123,7 @@ fn exit_review6_registration_reconciles_public_and_orchard_claims() {
             H,
             false,
             balances,
+            None,
         )
         .remove(0)
     };

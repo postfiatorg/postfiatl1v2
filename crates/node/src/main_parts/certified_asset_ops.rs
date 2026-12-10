@@ -334,6 +334,12 @@ fn certified_asset_op_source(
         postfiat_types::AssetTransactionOperation::TrustSet(operation) => Ok(&operation.account),
         postfiat_types::AssetTransactionOperation::IssuedPayment(operation) => Ok(&operation.from),
         postfiat_types::AssetTransactionOperation::IssuedPaymentV2(operation) => Ok(&operation.from),
+        postfiat_types::AssetTransactionOperation::FundProtection(op) => Ok(&op.funder),
+        postfiat_types::AssetTransactionOperation::RootPayment(op) => Ok(&op.account),
+        postfiat_types::AssetTransactionOperation::RecoverOwnedObject(op) => Ok(&op.account),
+        postfiat_types::AssetTransactionOperation::SetFastPayGuard(op) => Ok(&op.account),
+        postfiat_types::AssetTransactionOperation::AppointEverydayKey(op)
+        | postfiat_types::AssetTransactionOperation::ReplaceEverydayKey(op) => Ok(&op.account),
         postfiat_types::AssetTransactionOperation::AccountSet(operation) => Ok(&operation.account),
         postfiat_types::AssetTransactionOperation::AssetBurn(operation) => Ok(&operation.owner),
         postfiat_types::AssetTransactionOperation::AssetClawback(operation) => Ok(&operation.issuer),
@@ -354,6 +360,8 @@ fn certified_asset_op_source(
         postfiat_types::AssetTransactionOperation::NavRedeemSettle(operation) => Ok(&operation.issuer),
         postfiat_types::AssetTransactionOperation::NavReserveAttest(operation) => Ok(&operation.attestor),
         postfiat_types::AssetTransactionOperation::NavAttestorRegister(operation) => Ok(&operation.attestor),
+        postfiat_types::AssetTransactionOperation::ArcHeaderSync(op) => Ok(&op.submitter),
+        postfiat_types::AssetTransactionOperation::ArcDepositCancel(op) => Ok(&op.submitter),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositPropose(operation) => Ok(&operation.proposer),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => Ok(&operation.challenger),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositAttest(operation) => Ok(&operation.attestor),
@@ -385,6 +393,8 @@ fn certified_asset_op_source(
         postfiat_types::AssetTransactionOperation::PftlUniswapReturnImport(operation) => Ok(&operation.operator),
         postfiat_types::AssetTransactionOperation::ExternalLaneReleaseV1(operation) => Ok(&operation.submitter),
         postfiat_types::AssetTransactionOperation::ExternalLaneExportV1(operation) => Ok(&operation.sender),
+        postfiat_types::AssetTransactionOperation::BridgeHoldClaim(operation) => Ok(&operation.recipient),
+        postfiat_types::AssetTransactionOperation::BridgeHoldReturn(operation) => Ok(&operation.recipient),
     }
 }
 

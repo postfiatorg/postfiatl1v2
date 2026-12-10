@@ -25,9 +25,9 @@ testnet opens.
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/ops/b24-live/known-releases.txt) | postfiat-wan-devnet-2 / 1903 | 2026-11-25 20:15 UTC | Six validators reported on sol-exit-r2 |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
-| [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45701171620) | Source build / n/a | 2026-11-25T21:22:27Z | Verified (workflow success, comparison success) |
+| [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
 [Observation records, source revisions, artifacts and observers](../status/component-observations.json)
 
@@ -65,32 +65,37 @@ cargo build --release -p postfiat-node
 sha256sum target/release/postfiat-node         # record your own binary hash
 ```
 
-Compare your recorded hash against the published release checksum once one
-exists (see the gap note below). For the controlled devnet, the deployed
+As of 30 November 2026, compare your recorded hash against the published
+`v0.5.0-devnet2` checksum (verification note below). For the controlled devnet, the deployed
 binary hash is recorded in [current state](../status/chain-state-current.md);
 your locally built hash will differ unless you build the exact deployed
 source revision with the same toolchain.
 
-!!! warning "Gap: no public release artifact to download or verify"
+!!! note "Public devnet release available, checked 2026-11-30"
 
-    [Release-gate inventory](../status/release-gate-inventory.md) rows 6
-    (release verification battery) and 7 (release artifacts: CycloneDX SBOM,
-    signed deployment manifest, checksums, second-builder reproduction) are
-    OPEN — no public-testnet release candidate has run the battery and no
-    signed public download exists. Until row 7 closes, the only honest path
-    is building from source as above; there is no signature or checksum file
-    a stranger can verify a download against.
-    [Release process](../release-process.md) steps 2–3 define what those
-    artifacts will be.
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+    supplies signed release-manifest verification, binaries, checksums, SBOM
+    and unit bundles. Follow [Release Process](../release-process.md) and use
+    `scripts/verify-release` before executing a downloaded binary. This
+    closes the old absence-of-downloads claim, not the separate
+    public-testnet or outside-validator admission gates.
 
 ## 2. Key generation and custody
 
-l1v2 validator identity is an ML-DSA-65 (FIPS 204) key pair. The current,
-real custody posture is a **plaintext software key file**:
+l1v2 validator identity is an ML-DSA-65 (FIPS 204) key pair. The custody
+posture of the recorded fleet is a **plaintext software key file**:
 `validator_keys.json` inside the validator data directory, protected only by
-host filesystem permissions. The long-running services make this explicit —
-they refuse to start without the `--unsafe-devnet-file-signer`
-acknowledgement flag.
+host filesystem permissions. In that key-file mode the long-running services
+make this explicit — they refuse to start without the
+`--unsafe-devnet-file-signer` acknowledgement flag.
+
+Since #364, `deployment-validator-units-stage` writes units for a separate
+signer process by default: the key file sits under the signer's own user,
+outside the node's data directory, and the node signs through
+`--finality-signer-socket`. `--signer-shape key-file` keeps the key-file units
+for local test networks. The key is still a software key; see
+[Run a validator with a separate signer](validator-signer-move.md) and the
+[signer policy](public-rpc-operator-policy.md#two-user-units).
 
 !!! danger "Open custody gap — do not place real value behind these keys"
 
@@ -150,6 +155,14 @@ emitting key material.
 
 ## 3. Join the network
 
+**Non-voting access, 2026-11-30:** the Foundation reports public read servers
+and a signed full snapshot of `postfiat-wan-devnet-2`. A follower holds no
+validator signing key and votes on nothing. For the height-2059 snapshot use
+[full signed recovery](signed-validator-snapshot-recovery.md) from the release
+after `v0.5.0-devnet2` (#350); the v0.5.0 binary still hits its 512 MiB
+canonical-export bound. [RPC Overview](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+lists the read servers. This does not close the voting-admission gates below.
+
 !!! warning "Gap: there is no public genesis to join yet"
 
     Joining requires a published genesis envelope (payload + ratification
@@ -170,7 +183,8 @@ emitting key material.
 ```bash
 # single node
 target/release/postfiat-node init --data-dir .postfiat/node0 \
-  --chain-id postfiat-local --node-id validator-0
+  --chain-id postfiat-local --node-id validator-0 \
+  --faucet-key-output .postfiat/node0.faucet_key.json
 target/release/postfiat-node run --unsafe-devnet-json-storage --data-dir .postfiat/node0
 target/release/postfiat-node status --data-dir .postfiat/node0
 
@@ -185,6 +199,52 @@ Multi-host topology files are generated with `postfiat-node topology` (or
 pair runs `transport-validator-serve` and `rpc-serve` against one data
 directory — see the generated units described in the
 [public RPC operator policy](public-rpc-operator-policy.md).
+On `main` since #374, `transport-validator-node` runs the same transport
+service plus a block loop: the validators share transactions, propose blocks
+and change view on their own timers, with no proxy starting rounds. It
+replaces `transport-validator-serve` on a validator that drives the chain
+(never both on one data directory); `rpc-serve` keeps running beside it, and
+its finality submits wait for the loop. The example unit is
+[`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
+The controlled devnet's release predates it.
+
+**Transport connection limits.** The service admits up to 256 open connections,
+reads up to 16 frames and answers up to 16 requests concurrently. It reserves
+240 connections, 14 frame reads and 14 request slots for source IPs resolved
+from the configured topology. Other addresses share 16 connections and two
+places in each group, with up to four connections and one place per address.
+Topology addresses receive a share based on how many validators use that IP.
+A shared NAT or loopback address uses one combined share. Idle connections
+use only the connection budget. Streams and catch-up sessions reconnect
+after an idle close.
+
+Outbound responses have a whole-frame deadline of at most 90 seconds.
+Configured read timeouts and vote-phase deadlines can shorten that budget.
+Certified batch delivery allows 90 seconds for its durable acknowledgement.
+
+A frame has 10 seconds from its first byte. An answer has 10 seconds from
+its first write and one second between write progress updates. A lower
+`--timeout-ms` shortens the I/O budget. The frame size limit includes its
+newline. The pass retains up to 1,024 summaries and 1 MiB of serialized
+summary data in total. Counts include all handled requests.
+
+Each open connection has a thread, and at a leader turn a validator runs 4 to
+6 outgoing request threads per peer (prepare, precommit, late prepare,
+late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
+per-peer queue), plus about 64 others: 256 + 6 x 24 + 64 = 464 at 25
+validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
+`TasksMax=4096`. Known limit: where the system refuses a thread, the
+late-vote relay fails its attendance thread (that vote is not relayed), and
+the all-votes prepare and precommit requests, the own vote, the vote record,
+the deliveries and the loop's per-peer queue stop the process; so keep
+`TasksMax` well above the sum.
+`--max-connections` counts connections admitted during the pass. Admission
+refusals use an immediate best-effort response. The pass counts each refusal
+and logs the first example at drain. The validator node keeps its listener
+bound across passes. Fully read requests can finish validation and apply.
+All answer writes share the pass deadline for waiting on the socket. After
+that deadline, completed answers use immediate writes. Shutdown closes
+active streams and joins the workers.
 
 **First sync.** A joining node catches up from an existing RPC endpoint:
 
@@ -315,8 +375,8 @@ readiness, and key-file permissions
 ```bash
 scripts/testnet-validator-doctor \
   --data-dir /var/lib/postfiat/validator-0 \
-  --validator-service postfiat-validator-0.service \
-  --rpc-service postfiat-rpc-0.service
+  --validator-service validator-0=postfiat-validator-0.service \
+  --rpc-service validator-0=postfiat-validator-0-rpc.service
 ```
 
 **RPC health and cross-endpoint consistency:**
@@ -370,36 +430,43 @@ validate it with `scripts/test-postfiat-logrotate`
 
 If an incident develops, follow the [incident response runbook](incident-response.md).
 
-!!! warning "Gap: no public monitoring endpoints or managed alerting"
+!!! warning "Managed alerting remains separate (updated 2026-11-30)"
 
+    Public read servers now expose `status` and `/l1v2/healthz`
+    ([access](../rpc/overview.md#public-devnet-2-reads-2026-11-30)). This does
+    not qualify production alerting, independent fault drills or an SLA.
     [Release-gate inventory](../status/release-gate-inventory.md) row 18
-    (operations readiness) is OPEN: production alerting, independent fault
-    drills, and multi-region operations evidence do not exist. The alert
-    spool above only writes local JSON events — delivery to a pager is an
-    operator-supplied, separately monitored component, and there is no
-    project-hosted status or monitoring endpoint a public operator can
-    subscribe to.
+    remains the historical operations-readiness assessment. The alert spool
+    above writes local JSON events; pager delivery is an operator-supplied,
+    separately monitored component, not a subscription to these read servers.
 
 ## 7. Upgrade and rollback
 
 Releases are defined by the [release process](../release-process.md). The
 verification steps an operator can perform on a published release:
 
-1. **Verify the signed tag and checksums** (release process step 5): a
-   release is a signed annotated git tag plus signed checksums. Check the tag
-   signature, then `sha256sum` your downloaded or built `postfiat-node`
-   against the released checksum.
-2. **Reproduce the binary** (step 3): build the exact tagged source on a
-   clean builder and compare your node hash — the process requires a
-   second-builder reproduction before promotion, and any operator can be that
-   second builder.
-3. **Verify the signed deployment manifest**: generated service units verify
-   the signed manifest and the actual runtime binary, topology, and circuit
-   metadata in `ExecStartPre` before every start, against the publisher's
-   public key installed at `/etc/postfiat/deployment.public.json`
-   ([signed deployment manifest](signed-deployment-manifest.md)).
+1. **Verify the public release before executing its binary.** As checked on
+   30 November 2026,
+   [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+   publishes both architectures, checksums, SBOM, unit bundles, a keyset and
+   a 2-of-3 signed release manifest. Use `scripts/verify-release` and the
+   independently obtained keyset, following [Release Process](../release-process.md).
+   The release notes disclose one holder of all three keys; this is not
+   independent-operator approval.
+2. **Reproduce the binary.** The 28 November release notes record two
+   clean-runner builds with identical checksums. An operator can rebuild the
+   exact release source and compare independently; this docs pass did not.
+3. **Keep manifest types separate.** Public release verification uses
+   `postfiat.release_manifest.v3`. The Foundation fleet's
+   `postfiat.deployment_manifest.v2` additionally binds its runtime, topology
+   and service artifacts ([signed deployment manifest](signed-deployment-manifest.md)).
+   The 30 November fleet read reported the deployment manifest verified; it
+   was not a fresh independent verification of both signature sets.
 4. **Upgrade one node at a time** with health checks between nodes. The
-   supported fleet entrypoint is `scripts/postfiat-safe-rollout`
+   28 November `train-a-r9` fleet rollout used `ops/devnet-2/train-a-r9/roll.sh`,
+   not `postfiat-node upgrade` (release notes checked 30 November).
+   `upgrade` qualification there covers a read replica and test-chain validators.
+   The general guarded fleet entrypoint is `scripts/postfiat-safe-rollout`
    ([safe validator rollout](safe-validator-rollout.md)): verified preflight,
    mandatory signed backup, canary-first strict ordering, per-file SHA-256
    checks, and no destructive operations. A release that changes
@@ -418,8 +485,9 @@ verification steps an operator can perform on a published release:
 !!! note "Storage: transactional `redb` store and its qualification packet"
 
     Validators have run the transactional `redb` store since height 930
-    (2026-08-31). The current binary is `eea96ba6…` (release
-    `store-handle-20261021`, source `86706699`). Give each store one writer
+    (2026-08-31). The October qualification below is for binary `eea96ba6…`
+    (release `store-handle-20261021`, source `86706699`), not the
+    `v0.5.0-devnet2` binary observed on 30 November 2026. Give each store one writer
     process; see the live-canary postmortem above. Its storage evidence packet
     is `~/.cache/storage-packet-20261023/packet-r3/` on the work server (not
     in git), checksum manifest `357f06ee…`. Check it offline with
@@ -430,12 +498,16 @@ verification steps an operator can perform on a published release:
     deployment decision
     ([storage milestone](../plans/completed/storage-scaling-milestone.md#g5-offline-qualification-packet)).
 
-!!! warning "Gap: no public-testnet release has run this process"
+!!! warning "Public artifacts are not public-testnet admission (2026-11-30)"
 
-    [Release-gate inventory](../status/release-gate-inventory.md) rows 6–8
-    and 10 are per-release gates with no committed receipt binding them to a
-    public-testnet candidate, and row 9 (protected-branch enforcement) is
-    UNKNOWN. Steps 1–3 above are therefore not yet performable by an
-    outsider: there is no signed public release tag, checksum set, SBOM, or
-    reproduction record to verify. The commands and procedures exist; the
-    artifacts do not.
+    `v0.5.0-devnet2` has public downloadable release artifacts, so the former
+    absence-of-artifacts blocker is superseded. It remains a controlled-devnet
+    prerelease. Pruned snapshot seeding is open in
+    [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320); use
+    [full signed snapshots](signed-validator-snapshot-recovery.md) from the
+    release after `v0.5.0-devnet2` for the height-2059 chain (#350). The
+    published v0.5.0 binary still refuses its canonical export over 512 MiB.
+    The 2026-09-01 [release-gate inventory](../status/release-gate-inventory.md)
+    is historical, not a recomputation for this candidate. A release, a
+    snapshot import and a matching fleet tip do not close all launch gates
+    or admit an outside voting validator.

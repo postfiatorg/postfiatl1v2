@@ -163,6 +163,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             fuzz_nav_reserve_submit_operation(iterations)?,
             fuzz_consensus_round_monotonicity(iterations)?,
             fuzz_fastpay_recovery_committee_window(iterations)?,
+            fuzz_fastpay_rpc_v2_codec(iterations)?,
         ],
         "transaction-codec" => vec![fuzz_transaction_codec(iterations)?],
         "atomic-swap-codec" => vec![fuzz_atomic_swap_codec(iterations)?],
@@ -199,6 +200,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "fastpay-recovery-committee-window" => {
             vec![fuzz_fastpay_recovery_committee_window(iterations)?]
         }
+        "fastpay-rpc-v2-codec" => vec![fuzz_fastpay_rpc_v2_codec(iterations)?],
         other => return Err(format!("unknown fuzz target `{other}`").into()),
     };
 
@@ -224,6 +226,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
     let key_pair = ml_dsa_65_keygen()?;
     let genesis = Genesis::new("postfiat-fuzz");
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -235,6 +238,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
         amount: 7,
         fee: MIN_TRANSFER_FEE,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     let valid = SignedTransfer {
@@ -480,6 +484,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         terminal_tombstone: None,
     };
     let deposit = FastLaneDepositV1 {
+        everyday_intent: None,
         domain: signed.intent.domain.chain.clone(),
         source_address: signed.intent.party_0.owner_address.clone(),
         source_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -493,6 +498,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         nonce: [32; 32],
     };
     let exit_claim = FastLaneExitClaimV1 {
+        owner_address: None,
         exit_claim_id: postfiat_types::FastSwapExitClaimIdV1([33; 48]),
         committee: signed.intent.domain.clone(),
         owner_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -542,6 +548,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         signature: vec![43; 64],
     };
     let mut holder_permit = FastHolderPermitV1 {
+        recovery_address: None,
         permit_id: FastHolderPermitIdV1::ZERO,
         asset_id: signed.intent.party_0.offered_asset_id,
         owner_pubkey: signed.intent.party_1.owner_pubkey.clone(),
@@ -710,6 +717,7 @@ fn signed_fuzz_fastswap() -> Result<SignedFastSwapIntentV1, Box<dyn Error>> {
         fee_burn_pft: 1,
     };
     let intent = FastSwapIntentV1 {
+        owner_authorities: None,
         domain: FastSwapCommitteeDomainV1 {
             chain: FastSwapChainDomainV1 {
                 chain_id: "postfiat-fuzz-fastswap".to_owned(),
@@ -778,6 +786,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
         expires_at_height: 100,
         swap_nonce: repeated_hex('2'),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: address_from_public_key(&issuer_0_key.public_key),
@@ -787,6 +797,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: address_from_public_key(&issuer_1_key.public_key),
@@ -802,12 +814,14 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
     let transaction = SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: bytes_to_hex(&signature_0),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -912,6 +926,7 @@ fn signed_fuzz_transfer(
 ) -> Result<SignedTransfer, Box<dyn Error>> {
     let public_key_hex = bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -923,6 +938,7 @@ fn signed_fuzz_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     Ok(SignedTransfer {
@@ -1071,6 +1087,7 @@ fn fuzz_owned_object_asset_invariants(
 
         let fresh_ledger = || {
             LedgerState::new(vec![Account {
+                root_authority: None,
                 address: "source".to_string(),
                 balance: 1_000,
                 sequence: 0,
@@ -1128,6 +1145,7 @@ fn fuzz_owned_object_asset_invariants(
         collision_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "same-id".to_string(),
                 version: 1,
                 owner_pubkey_hex: "existing-owner".to_string(),
@@ -1154,6 +1172,7 @@ fn fuzz_owned_object_asset_invariants(
         issued_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1171,6 +1190,7 @@ fn fuzz_owned_object_asset_invariants(
         report.assert_invariant(issued_unwrap_ledger == before);
 
         let mut credit_overflow_ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: "recipient".to_string(),
             balance: u64::MAX,
             sequence: 0,
@@ -1180,6 +1200,7 @@ fn fuzz_owned_object_asset_invariants(
         credit_overflow_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "native".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1254,6 +1275,7 @@ fn fuzz_owned_object_asset_invariants(
         certified_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued-certified".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1421,6 +1443,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
             0,
         )?);
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("native-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1555,6 +1578,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut issued = LedgerState::new(vec![Account::new("issued-exclusion", 1, None)]);
         issued.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1664,6 +1688,7 @@ fn fuzz_issued_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut unsupported_owned = ledger.clone();
         unsupported_owned.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -3384,6 +3409,50 @@ fn fuzz_consensus_round_monotonicity(
             report.assert_invariant(next.highest_prepare_round == state.highest_prepare_round);
             report.assert_invariant(next.highest_precommit_round == state.highest_precommit_round);
         }
+    }
+    Ok(report)
+}
+
+fn fuzz_fastpay_rpc_v2_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn Error>> {
+    use postfiat_node::fastpay_rpc_v2::{
+        decode_fastpay_rpc_v2_frame, FastPayRpcV2DecodeError, FASTPAY_RPC_V2_VERSION,
+        MAX_FASTPAY_V2_FRAME_BYTES,
+    };
+    let mut report = FuzzTargetReport::new("fastpay-rpc-v2-codec", iterations, iterations + 1);
+    // Reject unknown versions and oversized frames deterministically.
+    report.assert_invariant(matches!(
+        decode_fastpay_rpc_v2_frame(&[1, 0, 0, 0, 1, 0]),
+        Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(1))
+    ));
+    let oversized_len = (MAX_FASTPAY_V2_FRAME_BYTES as u32 + 1).to_be_bytes();
+    report.assert_invariant(matches!(
+        decode_fastpay_rpc_v2_frame(&[
+            FASTPAY_RPC_V2_VERSION,
+            oversized_len[0],
+            oversized_len[1],
+            oversized_len[2],
+            oversized_len[3],
+        ]),
+        Err(FastPayRpcV2DecodeError::FrameTooLarge(_))
+    ));
+    let seed = [
+        FASTPAY_RPC_V2_VERSION,
+        0,
+        0,
+        0,
+        8,
+        0x08,
+        0x01,
+        0x10,
+        0x01,
+        0x1a,
+        0x02,
+        b'v',
+        b'0',
+    ];
+    for mutated in mutated_inputs(&seed, iterations) {
+        let res = decode_fastpay_rpc_v2_frame(&mutated);
+        report.record_parse(res.is_ok());
     }
     Ok(report)
 }

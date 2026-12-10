@@ -5,28 +5,63 @@ evidence reports.
 
 ## Crates
 
+The workspace contains 32 Rust crates (all inheriting `[workspace.lints]` from
+root `Cargo.toml`, each with its own `README.md`; see `crates/README.md` in the
+repository) plus three standalone Foundry Solidity directories:
+
 ```text
 crates/
-  types/              protocol data types
-  crypto_provider/    account and validator signing boundary
-  execution/          deterministic state transition
-  ordering_fast/      fast certified ordering path
-  consensus_cobalt/   Cobalt governance and adversarial examples
-  privacy/            shielded state semantics
-  privacy_orchard/    Orchard/Halo2 adapter
-  storage/            persistence and snapshots
-  network/            validator transport
-  node/               node, CLI, RPC, wallet, operations
-  rpc_sdk/            Rust RPC SDK
-  bridge/             external checkpoint and receipt-proof verification
-  pft-token-contracts/ PFT ERC-20 token and Base lock contracts
-  ethereum-contracts/ Ethereum bridge/controller contracts
+  # Core protocol
+  types/                  protocol data types, envelopes, headers, receipts
+  crypto_provider/        post-quantum signing and verification (ML-DSA-65, SLH-DSA)
+  execution/              deterministic state transition
+  ordering_fast/          quorum-certified fast ordering path
+  mempool_dag/            mempool batching and DAG batch references
+  consensus_cobalt/       Cobalt validator-trust governance lane
+  state_engine/           keyed authenticated state engine (SHA3-384 tree, WAL, checkpoints)
+  storage/                transactional redb persistence, snapshots, integrity MACs
+  network/                validator transport primitives and fault injection
+  node/                   validator node binary, CLI, RPC, wallet flows, operations
+
+  # Privacy, bridges, and proof statements
+  privacy/                shielded state semantics
+  privacy_orchard/        Asset-Orchard / Halo2 shielded adapter
+  privacy_binius/         PFSH02/PFSH03 post-quantum shielded proof verification
+  privacy_binius_wallet/  user-owned post-quantum shielded wallet
+  proofs/                 shared proof abstractions
+  bridge/                 external checkpoint and receipt-proof verification
+  pfusdc_proofs/          pfUSDC ingress/egress SP1 proof statements
+  pft_lane_proofs/        external lane export proof statements
+  pftl_uniswap_proofs/    Uniswap receipt transition proof statements
+  nav_reserve_protocol/   NAVCoin reserve packet and source-root helpers
+
+  # SDK and browser wallet
+  rpc_sdk/                Rust RPC client, response validators, client CLIs
+  wallet_wasm/            WASM wallet core for browser and extension wallets
+
+  # Harnesses, models, and independent oracles
+  arc-conformance/        conformance fixture capture and receipt checks
+  bench_harness/          throughput and storage corpus benchmarks
+  fuzz_harness/           seeded invariant fuzzing harness
+  fastpay-prototype/      FastPay safety and cancellation prototype
+  fastswap_model/         explicit-state FastSwapV1 model
+  cobalt_decision_oracle/ independent Cobalt decision oracle
+  cobalt_adversarial_oracle/ independent Cobalt E1 adversarial oracle
+  cobalt_e1_harness/      Cobalt E1 campaign runner
+  cobalt_e2_harness/      Cobalt E2 campaign runner
+  cobalt_e3_harness/      Cobalt E3 campaign runner
+
+  # Non-Rust Foundry Solidity contract directories (built with Forge, not Cargo)
+  ethereum-contracts/     Ethereum pfUSDC vault, verifier, and controller contracts
+  pft-token-contracts/    PFT ERC-20 token and Base lock contracts
+  arc-sp1-contracts/      SP1 verifier and ARC settlement contracts
 ```
 
 Outside `crates/`: `programs/` holds the SP1 proof programs (guests), `solana/`
-the Solana vault, recorder and egress-verifier programs, and `ops/` the operator
-scripts and service units for the live bridges, the payout service and the NAV
-reading jobs (`ops/sol-live`, `ops/withdraw`, `ops/b24-live`).
+the Solana vault, recorder and egress-verifier programs, `formal/` the Lean
+specifications, and `ops/` the operator scripts and service units for the live
+bridges, payout service, and NAV reading jobs (`ops/sol-live`, `ops/withdraw`,
+`ops/b23`, `ops/b24-live`).
 
 ## Clients and external-lane tooling
 
@@ -54,22 +89,28 @@ The `testnet-cobalt-*`, `testnet-orchard-*` and `testnet-live-*` families were
 archived outside the repository during the open-source cleanup;
 `scripts/README.md` lists the retained scripts.
 
-## Docs
+## Docs: reference versus archive
 
-The canonical docs live under `docs/`. MkDocs publishes the curated subset
-configured in `mkdocs.yml`; source-only archives, runbooks, specs, and status
-logs remain in the same tree but are excluded from the hosted site when needed.
+`docs/` separates maintained reference documentation from dated historical
+engineering records:
 
-- `docs/whitepaper.md`: the protocol design.
-- `docs/status/network-status.md`, `docs/status/master-state.md` and
-  `docs/status/chain-state-current.md`: the running network (summary, what runs
-  and which branch, full log).
-- `docs/integrate/`: exchange and wallet integration.
-- `docs/runbooks/`: operator procedures.
-- `docs/specs/`: specifications; the site publishes the ones listed under
-  Reference.
-- `docs/handoffs/`, `docs/plans/`, `docs/review/`, `docs/postmortems/` and the
-  dated files in `docs/status/`: internal engineering records.
+- **Maintained reference (published in `mkdocs.yml` nav):**
+  - `docs/whitepaper.md`: protocol design.
+  - `docs/start/`, `docs/architecture/`, `docs/quantum/`, `docs/integrate/`,
+    `docs/rpc/`, `docs/python/`, `docs/wallets/`, `docs/privacy/`,
+    `docs/navcoins/`, `docs/validators/`, `docs/runbooks/`, `docs/security/`,
+    `docs/governance/`: active engineering reference pages.
+  - `docs/specs/`: protocol specifications; active reference specs are
+    explicitly whitelisted in `mkdocs.yml` under Reference.
+  - `docs/status/network-status.md`, `docs/status/master-state.md`,
+    `docs/status/chain-state-current.md`, `docs/status/code-quality-baseline.md`:
+    active status summaries and code-quality baseline metrics.
+- **Archive and point-in-time engineering records (excluded from active nav):**
+  - `docs/archive/`: retired root documents and historical roadmaps (excluded
+    from MkDocs site builds via `archive/**`).
+  - `docs/handoffs/`, `docs/plans/`, `docs/review/`, `docs/postmortems/`, and
+    dated files under `docs/status/`: point-in-time records kept for audit
+    history, not current operating truth.
 
 ## Reports
 

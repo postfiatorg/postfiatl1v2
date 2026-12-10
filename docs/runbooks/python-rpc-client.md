@@ -167,7 +167,7 @@ public read as a `--method` value, with the node's parameter names as flags
 Canonical helper functions:
 
 - `create_wallet(chain_id, wallet_dir, account_index=0)`
-- `request_faucet_pft(data_dir, to_address, amount, validator_data_dirs=None)`
+- `request_faucet_pft(data_dir, faucet_key_file, to_address, amount, validator_data_dirs=None)`
 - `send_pft(client, wallet, to_address, amount, memo_type=None,
   memo_format=None, memo_data=None)`
 - `wrap_fastpay(client, wallet, amount, asset="PFT")`
@@ -208,7 +208,12 @@ from postfiat_rpc import (
 )
 
 wallet = create_wallet(chain_id="postfiat-local", wallet_dir="wallets")
-request_faucet_pft(data_dir="devnet/local/validator-0", to_address=wallet.address, amount=1000)
+request_faucet_pft(
+    data_dir="devnet/local/node0",
+    faucet_key_file="devnet/local/faucet_key.json",
+    to_address=wallet.address,
+    amount=1000,
+)
 
 client = PostFiatRpcClient("127.0.0.1:27650")
 sent = send_pft(client, wallet=wallet, to_address="pfrecipient...", amount=100)

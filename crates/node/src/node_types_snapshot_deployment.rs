@@ -212,19 +212,28 @@ pub struct DeploymentValidatorUnitsStageOptions {
     pub swap_circuit_metadata_file: PathBuf,
     pub private_egress_circuit_metadata_file: PathBuf,
     pub output_dir: PathBuf,
-    /// `--signer-shape`: who holds the validator key. The default keeps it in
-    /// rpc-serve's data directory; `two-user` adds a signer unit.
+    /// `--signer-shape`: who holds the validator key. The default,
+    /// `two-user`, adds a signer unit that holds it; `key-file` keeps it in
+    /// the data directory and is for local test networks only.
     pub signer_shape: DeploymentSignerShape,
+    /// `--key-file-validators ID,...`: validators staged in the key-file
+    /// shape whatever `signer_shape` says, so a packet can move validators
+    /// to the signer one at a time while the rest keep their key-file units.
+    pub key_file_validators: Vec<String>,
 }
 
-/// How the staged rpc unit signs as the validator.
+/// How the staged rpc and transport units sign as the validator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DeploymentSignerShape {
-    /// rpc-serve reads `<data-dir>/validator_keys.json` (`--finality-key-file`).
-    #[default]
+    /// Local test networks only: rpc-serve and the transport validator read
+    /// `<data-dir>/validator_keys.json` (`--finality-key-file`,
+    /// `--unsafe-devnet-file-signer --key-file`).
     KeyFile,
+    /// The default (decision 10 of the network-scaling milestone):
     /// `postfiat-<validator>-signer.service` runs `validator-signer-serve` as
-    /// `postfiat-signer`, and rpc-serve signs through its socket with no key file.
+    /// `postfiat-signer`, and rpc-serve and the transport validator sign
+    /// through its socket with no key file.
+    #[default]
     TwoUser,
 }
 
@@ -262,17 +271,7 @@ pub struct DevKeyFile {
     pub private_key_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WalletBackupFile {
-    pub schema: String,
-    pub algorithm_id: String,
-    pub kdf: String,
-    pub derivation_domain: String,
-    pub chain_id: String,
-    pub account_index: u32,
-    pub key_role: String,
-    pub master_seed_hex: String,
-}
+pub use postfiat_rpc_sdk::WalletBackupFile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletKeyReport {
@@ -331,10 +330,16 @@ pub struct ValidatorKeyFile {
     pub validators: Vec<ValidatorKeyRecord>,
 }
 
+fn default_faucet_key_present() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalKeyValidationReport {
     pub schema: String,
     pub node_id: String,
+    #[serde(default = "default_faucet_key_present")]
+    pub faucet_key_present: bool,
     pub faucet_key_valid: bool,
     pub faucet_key_permissions_valid: bool,
     pub faucet_address: String,
