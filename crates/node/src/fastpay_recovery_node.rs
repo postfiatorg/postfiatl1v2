@@ -344,7 +344,10 @@ fn read_fastpay_ledger_snapshot_sidecar(
     let path = data_dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE);
     let raw = std::fs::read(&path).ok()?;
     let snapshot: FastPayLedgerSnapshotSidecarV1 = serde_json::from_slice(&raw).ok()?;
-    if snapshot.genesis.ledger_engine_activation_height.is_some()
+    // The snapshot embeds a genesis; trust it only when it is the store's.
+    let store_genesis = NodeStore::new(data_dir).read_genesis().ok()?;
+    if genesis_hash(&snapshot.genesis) != genesis_hash(&store_genesis)
+        || snapshot.genesis.ledger_engine_activation_height.is_some()
         || snapshot.schema != FASTPAY_LEDGER_SNAPSHOT_SIDECAR_SCHEMA_V1
         || snapshot.generation != expected_sidecar.generation
         || snapshot.finalized_height != expected_sidecar.finalized_height
@@ -1257,15 +1260,31 @@ struct FastPayOperationGuard {
 fn try_load_fastpay_state_cached(
     store: &NodeStore,
     take_ownership: bool,
-    outer_lease_held: bool,
+    outer_lease: Option<&std::sync::Arc<postfiat_storage::transactional::TransactionalStore>>,
 ) -> io::Result<Option<LoadedFastPayState>> {
     // Check the <256 B tip-generation sidecar + stat(db_path) + O(1) WAL head
     // hash. This helper opens no redb handle itself; its caller
     // `lock_and_load_fastpay_state` has already taken the redb lease when a
     // transactional database exists.
+    let outer_lease_held = outer_lease.is_some();
     let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
         return Ok(None);
     };
+    // A crash between the database commit and the sidecar refresh leaves the
+    // sidecar behind the durable tip: trust it only when it names that tip.
+    let Some(transactional) = outer_lease else {
+        return Ok(None);
+    };
+    let meta = transactional.meta()?;
+    if meta.generation != sidecar.generation
+        || meta.finalized_height != sidecar.finalized_height
+        || meta.finalized_block_hash != sidecar.finalized_block_hash
+        || meta.finalized_state_root != sidecar.finalized_state_root
+        || meta.ordered_history_accumulator != sidecar.ordered_history_accumulator
+        || meta.scheduled_activation_height != sidecar.scheduled_activation_height
+    {
+        return Ok(None);
+    }
     let active = sidecar
         .scheduled_activation_height
         .is_some_and(|activation| sidecar.finalized_height >= activation);
@@ -1332,6 +1351,15 @@ fn try_load_fastpay_state_cached(
         take_ownership,
         outer_lease_held,
     )
+}
+
+/// The height and genesis hash a FastPay operation would act on.
+#[cfg(test)]
+pub(crate) fn loaded_fastpay_height_and_genesis_hash(
+    store: &NodeStore,
+) -> io::Result<(u64, String)> {
+    let (_guard, state) = lock_and_load_fastpay_state(store, false)?;
+    Ok((state.height, genesis_hash(&state.genesis)))
 }
 
 fn lock_and_load_fastpay_state(
@@ -1414,9 +1442,7 @@ fn load_fastpay_state(
         });
     }
     if store.storage_backend_mode()?.is_transactional() {
-        if let Some(cached) =
-            try_load_fastpay_state_cached(store, take_ownership, outer_lease.is_some())?
-        {
+        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, outer_lease)? {
             return Ok(cached);
         }
 

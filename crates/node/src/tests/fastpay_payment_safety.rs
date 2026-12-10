@@ -4284,6 +4284,66 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_rebuild_cold_cache_with_one_redb_op
 
 include!("fastpay_fence_status_tests.rs");
 
+/// A crash between the database commit and the sidecar refresh leaves both
+/// sidecars one block behind; a snapshot can also embed a genesis that is not
+/// the store's. The FastPay state then comes from the cold path: the durable
+/// tip and the store genesis.
+#[test]
+fn fastpay_cached_state_is_bound_to_the_durable_tip_and_store_genesis() {
+    let (root, dirs, _owner) = active_fastpay_fixture();
+    let dir = &dirs[0];
+    let store = NodeStore::new(dir);
+    let store_genesis = genesis_hash(&store.read_genesis().unwrap());
+    let sidecars = [
+        CHAIN_TIP_GENERATION_SIDECAR_FILE,
+        FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE,
+    ];
+    crate::invalidate_fastpay_ledger_cache(dir);
+    crate::fastpay_recovery_node::loaded_fastpay_height_and_genesis_hash(&store).unwrap();
+    let stale: Vec<_> = sidecars
+        .iter()
+        .map(|name| std::fs::read(dir.join(name)).unwrap())
+        .collect();
+    let stale_height = store.read_chain_tip().unwrap().height;
+    let batch_file = root.join("stale-sidecar-batch.json");
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: dir.clone(),
+        key_file: None,
+        to: "pffastpayanchor00000000000000000000000002".into(),
+        amount: 1,
+        batch_file: batch_file.clone(),
+    })
+    .unwrap();
+    let (certificate_file, _) = active_fastpay_certify(dir, &root, batch_file.clone());
+    apply_batch(ApplyBatchOptions {
+        data_dir: dir.clone(),
+        batch_file,
+        certificate_file: Some(certificate_file),
+    })
+    .unwrap();
+    let tip = store.read_chain_tip().unwrap().height;
+    assert_eq!(tip, stale_height + 1);
+    for (name, bytes) in sidecars.iter().zip(&stale) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    crate::invalidate_fastpay_ledger_cache(dir);
+    let loaded = crate::fastpay_recovery_node::loaded_fastpay_height_and_genesis_hash(&store);
+    assert_eq!(loaded.unwrap(), (tip, store_genesis.clone()));
+
+    // Fresh sidecars at the durable tip; then a snapshot with another genesis.
+    crate::invalidate_fastpay_ledger_cache(dir);
+    crate::fastpay_recovery_node::loaded_fastpay_height_and_genesis_hash(&store).unwrap();
+    let path = dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE);
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["genesis"]["fastpay_compact_recovery_activation_height"] = 8.into();
+    std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    crate::invalidate_fastpay_ledger_cache(dir);
+    let loaded = crate::fastpay_recovery_node::loaded_fastpay_height_and_genesis_hash(&store);
+    assert_eq!(loaded.unwrap(), (tip, store_genesis));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A cancel attestation is a lock in the same durable table as a vote: a
 /// validator that voted for a conflicting order refuses to attest, and after
 /// attesting it refuses to vote for a conflicting order. (This fixture keeps
