@@ -1877,6 +1877,27 @@ fn durable_certified_send_job_matches_request(
         && job.certificate_hash == certificate_hash
 }
 
+fn write_synced_staging_file(
+    path: &Path,
+    contents: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("certified send durable staging {label} create failed: {error}")
+        })?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            format!("certified send durable staging {label} write failed: {error}")
+        })
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn enqueue_durable_certified_send_job(
     data_dir: &Path,
@@ -1894,8 +1915,63 @@ fn enqueue_durable_certified_send_job(
     send_retries: usize,
     retry_backoff_ms: u64,
 ) -> Result<PathBuf, String> {
+    let targets = [target.to_string()];
+    let mut results = enqueue_durable_certified_send_jobs_batch(
+        data_dir,
+        topology,
+        source,
+        &targets,
+        batch_kind,
+        block_height,
+        certificate_id,
+        block_hash,
+        expected_state_root,
+        batch_file,
+        certificate_file,
+        timeout_ms,
+        send_retries,
+        retry_backoff_ms,
+    );
+    results
+        .pop()
+        .map(|(_, result)| result)
+        .unwrap_or_else(|| Err("certified send batch enqueue produced no result".to_string()))
+}
+
+/// Enqueue durable certified-send outbox jobs for multiple peer targets sharing
+/// the same certified block. Reads and hashes the batch/certificate once,
+/// stages and fsyncs each peer's private `.staging-*` bundle in parallel,
+/// publishes each via atomic directory rename, and performs a single
+/// `sync_certified_send_directory(outbox_dir)` barrier before returning so
+/// every job is 100% crash-durable before `local_apply` starts.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_durable_certified_send_jobs_batch(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    source: &str,
+    targets: &[String],
+    batch_kind: &str,
+    block_height: u64,
+    certificate_id: &str,
+    block_hash: &str,
+    expected_state_root: &str,
+    batch_file: &Path,
+    certificate_file: &Path,
+    timeout_ms: u64,
+    send_retries: usize,
+    retry_backoff_ms: u64,
+) -> Vec<(String, Result<PathBuf, String>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let fail_all = |error: String| -> Vec<(String, Result<PathBuf, String>)> {
+        targets
+            .iter()
+            .map(|target| (target.clone(), Err(error.clone())))
+            .collect()
+    };
     if send_retries > MAX_TRANSPORT_SEND_RETRIES {
-        return Err(format!(
+        return fail_all(format!(
             "certified send retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
         ));
     }
@@ -1904,56 +1980,99 @@ fn enqueue_durable_certified_send_job(
         || block_hash.trim().is_empty()
         || expected_state_root.trim().is_empty()
     {
-        return Err("certified send job identity or expected state is incomplete".to_string());
+        return fail_all(
+            "certified send job identity or expected state is incomplete".to_string(),
+        );
     }
-    if topology.peer(source).is_none() || topology.peer(target).is_none() || source == target {
-        return Err("certified send job source/target is not a distinct topology route".to_string());
+    if topology.peer(source).is_none() {
+        return fail_all(
+            "certified send job source/target is not a distinct topology route".to_string(),
+        );
     }
+
+    let mut results: Vec<Option<Result<PathBuf, String>>> = vec![None; targets.len()];
+    let mut valid_target_indices = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        if topology.peer(target).is_none() || source == target {
+            results[index] = Some(Err(
+                "certified send job source/target is not a distinct topology route".to_string(),
+            ));
+        } else {
+            valid_target_indices.push(index);
+        }
+    }
+    if valid_target_indices.is_empty() {
+        return targets
+            .iter()
+            .zip(results)
+            .map(|(target, result)| {
+                (
+                    target.clone(),
+                    result.unwrap_or_else(|| Err("missing certified send result".to_string())),
+                )
+            })
+            .collect();
+    }
+
+    let finish_with_shared_error = |error: String,
+                                    results: Vec<Option<Result<PathBuf, String>>>|
+     -> Vec<(String, Result<PathBuf, String>)> {
+        targets
+            .iter()
+            .zip(results)
+            .map(|(target, existing)| (target.clone(), existing.unwrap_or_else(|| Err(error.clone()))))
+            .collect()
+    };
 
     let outbox_dir = certified_send_outbox_dir(data_dir);
     let outbox_was_present = outbox_dir.exists();
-    std::fs::create_dir_all(&outbox_dir).map_err(|error| {
+    if let Err(error) = std::fs::create_dir_all(&outbox_dir).map_err(|error| {
         format!(
             "certified send outbox create `{}` failed: {error}",
             outbox_dir.display()
         )
-    })?;
-    if !outbox_was_present {
-        sync_certified_send_directory(data_dir, "data directory")?;
+    }) {
+        return finish_with_shared_error(error, results);
     }
-    cleanup_orphan_certified_send_staging_dirs(data_dir)?;
-    let job_id = durable_certified_send_job_id(
-        &topology.topology_id,
-        source,
-        target,
-        block_height,
-        certificate_id,
-        block_hash,
-    );
-    ensure_durable_certified_send_job_not_quarantined(data_dir, &job_id)?;
+    if !outbox_was_present {
+        if let Err(error) = sync_certified_send_directory(data_dir, "data directory") {
+            return finish_with_shared_error(error, results);
+        }
+    }
+    if let Err(error) = cleanup_orphan_certified_send_staging_dirs(data_dir) {
+        return finish_with_shared_error(error, results);
+    }
 
-    let batch_bytes = std::fs::read(batch_file).map_err(|error| {
+    let batch_bytes = match std::fs::read(batch_file).map_err(|error| {
         format!(
             "certified send batch read `{}` failed: {error}",
             batch_file.display()
         )
-    })?;
-    let certificate_bytes = std::fs::read(certificate_file).map_err(|error| {
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => return finish_with_shared_error(error, results),
+    };
+    let certificate_bytes = match std::fs::read(certificate_file).map_err(|error| {
         format!(
             "certified send certificate read `{}` failed: {error}",
             certificate_file.display()
         )
-    })?;
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => return finish_with_shared_error(error, results),
+    };
     let limit = transport_frame_limit(data_dir);
     if batch_bytes.len() as u64 > limit {
-        return Err(format!(
-            "certified send batch exceeded {limit} bytes"
-        ));
+        return finish_with_shared_error(
+            format!("certified send batch exceeded {limit} bytes"),
+            results,
+        );
     }
     if certificate_bytes.len() as u64 > limit {
-        return Err(format!(
-            "certified send certificate exceeded {limit} bytes"
-        ));
+        return finish_with_shared_error(
+            format!("certified send certificate exceeded {limit} bytes"),
+            results,
+        );
     }
     let batch_hash = postfiat_crypto_provider::hash_hex(
         "postfiat.certified_send_job.batch.v1",
@@ -1964,144 +2083,306 @@ fn enqueue_durable_certified_send_job(
         &certificate_bytes,
     );
 
-    let job_dir = outbox_dir.join(&job_id);
-    let job_file = job_dir.join("job.json");
-    if job_file.exists() {
-        let existing = read_durable_certified_send_job(&job_file)?;
-        if let Err(detail) = validate_durable_certified_send_payloads(&job_file, &existing) {
-            let error = format!("certified send active job `{job_id}` is corrupt: {detail}");
-            quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
-            return Err(error);
-        }
-        if durable_certified_send_job_matches_request(
-            &existing,
-            topology,
-            source,
-            target,
-            batch_kind,
-            block_height,
-            certificate_id,
-            block_hash,
-            expected_state_root,
-            &batch_hash,
-            &certificate_hash,
-        ) {
-            return Ok(job_file);
-        }
-        let error = format!(
-            "certified send job `{job_id}` conflicts with its persisted active record"
-        );
-        quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
-        return Err(error);
-    }
-
-    let completed_job_file = certified_send_completed_dir(data_dir)
-        .join(&job_id)
-        .join("job.json");
-    if completed_job_file.exists() {
-        let existing = read_durable_certified_send_job(&completed_job_file)?;
-        let valid_tombstone = validate_completed_durable_certified_send_job(
-            &completed_job_file,
-            &existing,
-        );
-        let matching_request = durable_certified_send_job_matches_request(
-            &existing,
-            topology,
-            source,
-            target,
-            batch_kind,
-            block_height,
-            certificate_id,
-            block_hash,
-            expected_state_root,
-            &batch_hash,
-            &certificate_hash,
-        );
-        if valid_tombstone.is_ok() && matching_request {
-            return Ok(completed_job_file);
-        }
-        let detail = valid_tombstone
-            .err()
-            .unwrap_or_else(|| "enqueue request does not match tombstone".to_string());
-        let error = format!("certified send tombstone `{job_id}` conflicts: {detail}");
-        quarantine_durable_certified_send_job(
-            data_dir,
-            &job_id,
-            &completed_job_file,
-            &error,
-        )?;
-        return Err(error);
-    }
-
     let outbox_max_jobs = certified_send_outbox_max_jobs();
-    let queued_jobs = std::fs::read_dir(&outbox_dir)
-        .map_err(|error| format!("certified send outbox read failed: {error}"))?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("job.json").is_file())
-        .take(outbox_max_jobs + 1)
-        .count();
-    if queued_jobs >= outbox_max_jobs {
-        return Err(format!(
-            "certified send outbox reached bounded capacity {outbox_max_jobs}"
-        ));
-    }
-
-    let durable_batch_file = job_dir.join("batch.json");
-    let durable_certificate_file = job_dir.join("certificate.json");
-    let job = DurableCertifiedSendJob {
-        schema: CERTIFIED_SEND_JOB_SCHEMA.to_string(),
-        job_id: job_id.clone(),
-        topology_id: topology.topology_id.clone(),
-        chain_id: topology.chain_id.clone(),
-        genesis_hash: topology.genesis_hash.clone(),
-        protocol_version: topology.protocol_version,
-        source: source.to_string(),
-        target: target.to_string(),
-        batch_kind: batch_kind.to_string(),
-        block_height,
-        certificate_id: certificate_id.to_string(),
-        block_hash: block_hash.to_string(),
-        expected_state_root: expected_state_root.to_string(),
-        batch_file: durable_batch_file.display().to_string(),
-        batch_hash,
-        certificate_file: durable_certificate_file.display().to_string(),
-        certificate_hash,
-        timeout_ms,
-        send_retries,
-        retry_backoff_ms,
-        attempt_count: 0,
-        completed: false,
-        last_error: None,
-        ack: None,
+    let queued_jobs = match std::fs::read_dir(&outbox_dir)
+        .map_err(|error| format!("certified send outbox read failed: {error}"))
+    {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().join("job.json").is_file())
+            .take(outbox_max_jobs + 1)
+            .count(),
+        Err(error) => return finish_with_shared_error(error, results),
     };
 
-    let staging_dir = next_certified_send_staging_dir(&outbox_dir, &job_id)?;
-    let staging_batch_file = staging_dir.join("batch.json");
-    let staging_certificate_file = staging_dir.join("certificate.json");
-    let staging_job_file = staging_dir.join("job.json");
-    postfiat_storage::atomic_write(&staging_batch_file, &batch_bytes)
-        .map_err(|error| format!("certified send durable staging batch write failed: {error}"))?;
-    postfiat_storage::atomic_write(&staging_certificate_file, &certificate_bytes).map_err(
-        |error| format!("certified send durable staging certificate write failed: {error}"),
-    )?;
-    write_durable_certified_send_job(&staging_job_file, &job)?;
-    sync_certified_send_directory(&staging_dir, "staging directory")?;
-    if job_dir.exists() {
-        return Err(format!(
-            "certified send job `{job_id}` appeared while its complete staging directory was being published"
-        ));
+    struct PendingOutboxJob {
+        result_indices: Vec<usize>,
+        job_id: String,
+        job_dir: PathBuf,
+        job_file: PathBuf,
+        job_json: Vec<u8>,
     }
-    std::fs::rename(&staging_dir, &job_dir).map_err(|error| {
-        format!(
-            "certified send staging publish `{}` -> `{}` failed: {error}",
-            staging_dir.display(),
-            job_dir.display()
-        )
-    })?;
-    sync_certified_send_directory(&outbox_dir, "outbox directory after job publish")?;
-    let published = read_durable_certified_send_job(&job_file)?;
-    validate_durable_certified_send_payloads(&job_file, &published)?;
-    Ok(job_file)
+
+    let mut pending_jobs = Vec::<PendingOutboxJob>::new();
+    let mut pending_by_job_id = BTreeMap::<String, usize>::new();
+    let mut planned_new_jobs = 0usize;
+
+    for index in valid_target_indices {
+        let target = &targets[index];
+        let job_id = durable_certified_send_job_id(
+            &topology.topology_id,
+            source,
+            target,
+            block_height,
+            certificate_id,
+            block_hash,
+        );
+        if let Some(&pending_slot) = pending_by_job_id.get(&job_id) {
+            pending_jobs[pending_slot].result_indices.push(index);
+            continue;
+        }
+        if let Err(error) = ensure_durable_certified_send_job_not_quarantined(data_dir, &job_id) {
+            results[index] = Some(Err(error));
+            continue;
+        }
+        let job_dir = outbox_dir.join(&job_id);
+        let job_file = job_dir.join("job.json");
+        if job_file.exists() {
+            let check = (|| -> Result<PathBuf, String> {
+                let existing = read_durable_certified_send_job(&job_file)?;
+                if let Err(detail) = validate_durable_certified_send_payloads(&job_file, &existing)
+                {
+                    let error =
+                        format!("certified send active job `{job_id}` is corrupt: {detail}");
+                    quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
+                    return Err(error);
+                }
+                if durable_certified_send_job_matches_request(
+                    &existing,
+                    topology,
+                    source,
+                    target,
+                    batch_kind,
+                    block_height,
+                    certificate_id,
+                    block_hash,
+                    expected_state_root,
+                    &batch_hash,
+                    &certificate_hash,
+                ) {
+                    return Ok(job_file.clone());
+                }
+                let error = format!(
+                    "certified send job `{job_id}` conflicts with its persisted active record"
+                );
+                quarantine_durable_certified_send_job(data_dir, &job_id, &job_file, &error)?;
+                Err(error)
+            })();
+            results[index] = Some(check);
+            continue;
+        }
+
+        let completed_job_file = certified_send_completed_dir(data_dir)
+            .join(&job_id)
+            .join("job.json");
+        if completed_job_file.exists() {
+            let check = (|| -> Result<PathBuf, String> {
+                let existing = read_durable_certified_send_job(&completed_job_file)?;
+                let valid_tombstone = validate_completed_durable_certified_send_job(
+                    &completed_job_file,
+                    &existing,
+                );
+                let matching_request = durable_certified_send_job_matches_request(
+                    &existing,
+                    topology,
+                    source,
+                    target,
+                    batch_kind,
+                    block_height,
+                    certificate_id,
+                    block_hash,
+                    expected_state_root,
+                    &batch_hash,
+                    &certificate_hash,
+                );
+                if valid_tombstone.is_ok() && matching_request {
+                    return Ok(completed_job_file.clone());
+                }
+                let detail = valid_tombstone
+                    .err()
+                    .unwrap_or_else(|| "enqueue request does not match tombstone".to_string());
+                let error = format!("certified send tombstone `{job_id}` conflicts: {detail}");
+                quarantine_durable_certified_send_job(
+                    data_dir,
+                    &job_id,
+                    &completed_job_file,
+                    &error,
+                )?;
+                Err(error)
+            })();
+            results[index] = Some(check);
+            continue;
+        }
+
+        if queued_jobs.saturating_add(planned_new_jobs) >= outbox_max_jobs {
+            results[index] = Some(Err(format!(
+                "certified send outbox reached bounded capacity {outbox_max_jobs}"
+            )));
+            continue;
+        }
+
+        let durable_batch_file = job_dir.join("batch.json");
+        let durable_certificate_file = job_dir.join("certificate.json");
+        let job = DurableCertifiedSendJob {
+            schema: CERTIFIED_SEND_JOB_SCHEMA.to_string(),
+            job_id: job_id.clone(),
+            topology_id: topology.topology_id.clone(),
+            chain_id: topology.chain_id.clone(),
+            genesis_hash: topology.genesis_hash.clone(),
+            protocol_version: topology.protocol_version,
+            source: source.to_string(),
+            target: target.clone(),
+            batch_kind: batch_kind.to_string(),
+            block_height,
+            certificate_id: certificate_id.to_string(),
+            block_hash: block_hash.to_string(),
+            expected_state_root: expected_state_root.to_string(),
+            batch_file: durable_batch_file.display().to_string(),
+            batch_hash: batch_hash.clone(),
+            certificate_file: durable_certificate_file.display().to_string(),
+            certificate_hash: certificate_hash.clone(),
+            timeout_ms,
+            send_retries,
+            retry_backoff_ms,
+            attempt_count: 0,
+            completed: false,
+            last_error: None,
+            ack: None,
+        };
+        let job_json = match serde_json::to_vec_pretty(&job)
+            .map_err(|error| format!("certified send job serialization failed: {error}"))
+        {
+            Ok(json) if json.len() as u64 <= CERTIFIED_SEND_JOB_MAX_BYTES => json,
+            Ok(_) => {
+                results[index] = Some(Err(format!(
+                    "certified send job exceeded {CERTIFIED_SEND_JOB_MAX_BYTES} bytes"
+                )));
+                continue;
+            }
+            Err(error) => {
+                results[index] = Some(Err(error));
+                continue;
+            }
+        };
+        planned_new_jobs = planned_new_jobs.saturating_add(1);
+        let slot = pending_jobs.len();
+        pending_by_job_id.insert(job_id.clone(), slot);
+        pending_jobs.push(PendingOutboxJob {
+            result_indices: vec![index],
+            job_id,
+            job_dir,
+            job_file,
+            job_json,
+        });
+    }
+
+    if !pending_jobs.is_empty() {
+        let stage_and_rename = |pending: &PendingOutboxJob| -> Result<(), String> {
+            let staging_dir = next_certified_send_staging_dir(&outbox_dir, &pending.job_id)?;
+            let publish = (|| -> Result<(), String> {
+                write_synced_staging_file(
+                    &staging_dir.join("batch.json"),
+                    &batch_bytes,
+                    "batch",
+                )?;
+                write_synced_staging_file(
+                    &staging_dir.join("certificate.json"),
+                    &certificate_bytes,
+                    "certificate",
+                )?;
+                write_synced_staging_file(
+                    &staging_dir.join("job.json"),
+                    &pending.job_json,
+                    "job",
+                )?;
+                sync_certified_send_directory(&staging_dir, "staging directory")?;
+                if pending.job_dir.exists() {
+                    return Err(format!(
+                        "certified send job `{}` appeared while its complete staging directory was being published",
+                        pending.job_id
+                    ));
+                }
+                std::fs::rename(&staging_dir, &pending.job_dir).map_err(|error| {
+                    format!(
+                        "certified send staging publish `{}` -> `{}` failed: {error}",
+                        staging_dir.display(),
+                        pending.job_dir.display()
+                    )
+                })
+            })();
+            if publish.is_err() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+            publish
+        };
+
+        let publish_outcomes: Vec<Result<(), String>> = if pending_jobs.len() == 1 {
+            vec![stage_and_rename(&pending_jobs[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles = pending_jobs
+                    .iter()
+                    .map(|pending| scope.spawn(|| stage_and_rename(pending)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err("certified send outbox staging thread panicked".to_string())
+                        })
+                    })
+                    .collect()
+            })
+        };
+
+        let any_renamed = publish_outcomes.iter().any(Result::is_ok);
+        let outbox_sync_result = if any_renamed {
+            sync_certified_send_directory(&outbox_dir, "outbox directory after job publish")
+        } else {
+            Ok(())
+        };
+
+        let verify_published = |pending: &PendingOutboxJob,
+                                outcome: &Result<(), String>|
+         -> Result<PathBuf, String> {
+            if let Err(error) = outcome {
+                return Err(error.clone());
+            }
+            if let Err(error) = &outbox_sync_result {
+                return Err(error.clone());
+            }
+            let published = read_durable_certified_send_job(&pending.job_file)?;
+            validate_durable_certified_send_payloads(&pending.job_file, &published)?;
+            Ok(pending.job_file.clone())
+        };
+
+        let verified_outcomes: Vec<Result<PathBuf, String>> = if pending_jobs.len() == 1 {
+            vec![verify_published(&pending_jobs[0], &publish_outcomes[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles = pending_jobs
+                    .iter()
+                    .zip(&publish_outcomes)
+                    .map(|(pending, outcome)| scope.spawn(|| verify_published(pending, outcome)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err("certified send outbox verification thread panicked".to_string())
+                        })
+                    })
+                    .collect()
+            })
+        };
+
+        for (pending, outcome) in pending_jobs.into_iter().zip(verified_outcomes) {
+            for result_index in pending.result_indices {
+                results[result_index] = Some(outcome.clone());
+            }
+        }
+    }
+
+    targets
+        .iter()
+        .zip(results)
+        .map(|(target, result)| {
+            (
+                target.clone(),
+                result.unwrap_or_else(|| Err("missing certified send result".to_string())),
+            )
+        })
+        .collect()
 }
 
 fn read_durable_certified_send_job_with_bytes(
@@ -2978,7 +3259,8 @@ struct TransportPeerCertifiedBatchRoundReport {
     certified_sends_deferred: bool,
     deferred_certified_send_jobs: Vec<TransportPeerDeferredSendJobReport>,
     /// SCT-08 item 4 vote record write: `written`, `already_recorded`,
-    /// `pending_late_votes`, `conflict_kept_existing:<hash>` or `failed:<error>`.
+    /// `pending_write`, `pending_late_votes`, `conflict_kept_existing:<hash>` or
+    /// `failed:<error>`.
     block_vote_record: String,
     certification: BatchCertificateRoundReport,
     local_vote_file: String,
