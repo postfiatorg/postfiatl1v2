@@ -2021,8 +2021,10 @@ fn frame_permit_deadline(deadline: Instant, pass_ending: &OnceLock<Instant>) -> 
     })
 }
 
+const TRANSPORT_INBOUND_FRAME_READ_CAP_MS: u64 = 10_000;
+
 fn transport_frame_read_budget(timeout_ms: u64) -> Duration {
-    Duration::from_millis(timeout_ms.clamp(1, TRANSPORT_VALIDATOR_IDLE_CLOSE_MS))
+    Duration::from_millis(timeout_ms.clamp(1, TRANSPORT_INBOUND_FRAME_READ_CAP_MS))
 }
 
 impl std::io::Write for TransportValidatorAnswerWriter<'_> {
