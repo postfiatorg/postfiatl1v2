@@ -965,10 +965,21 @@ pub fn check_fastlane_primary_filing_form(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    check_fastlane_primary_filing_form_at(&genesis, transaction, block_height)
+}
+
+/// The filing form check at a given next block height; an admission reads
+/// that height once and passes it here and to its dry run.
+pub(crate) fn check_fastlane_primary_filing_form_at(
+    genesis: &Genesis,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+    block_height: u64,
+) -> io::Result<()> {
     transaction
         .check_fastpay_filing_form(
             genesis.root_account_hash.is_some(),
-            genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?),
+            genesis.fastpay_profile_rules_at(block_height),
         )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
@@ -979,9 +990,11 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // One read of the next height for the form check and the dry run.
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     // The cheap form check first: an inactive compact filing is refused
     // before it is decoded.
-    check_fastlane_primary_filing_form(data_dir, &transaction)?;
+    check_fastlane_primary_filing_form_at(&genesis, &transaction, block_height)?;
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -1037,7 +1050,6 @@ pub fn admit_fastlane_primary_to_mempool(
             ));
         }
     }
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let compatibility = asset_execution_compatibility_from_store(&store)?;
     let execution = PendingExecution {
         genesis: &genesis,
@@ -7350,5 +7362,29 @@ mod mempool_batch_tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+}
+
+#[cfg(test)]
+mod filing_form_height_tests {
+    use super::*;
+
+    /// The admission's one height decides the form: a compact filing is
+    /// refused at 7 and passes at the switch-on height 8; without the field it
+    /// is refused at 8.
+    #[test]
+    fn filing_form_check_takes_the_admission_height() {
+        let mut genesis = Genesis::new_with_validator_count("form-height", 4);
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(8);
+        let compact = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![0; 4],
+            },
+        };
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 7).is_err());
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 8).is_ok());
+        genesis.fastpay_compact_recovery_activation_height = None;
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 8).is_err());
     }
 }
