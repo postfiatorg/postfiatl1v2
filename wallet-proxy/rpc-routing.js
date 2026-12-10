@@ -1052,16 +1052,28 @@ wss } = runtime;
         if (upstreamStopped) {
             return Promise.reject(rpcTransportError('rpc_connection_closed', 'the proxy is shutting down'));
         }
+        let pending;
         if (!ENABLE_UPSTREAM_KEEPALIVE) {
-            return rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
+            pending = rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
+        } else {
+            const kind = mempoolSubmitKind(request?.method);
+            if (!kind) {
+                pending = upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
+            } else {
+                pending = mempoolSubmitGate(host, port).run(
+                    kind,
+                    timeoutMs,
+                    (remainingMs) => upstreamRpcConnection(host, port, channel).requestLine(request, remainingMs),
+                );
+            }
         }
-        const kind = mempoolSubmitKind(request?.method);
-        if (!kind) return upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
-        return mempoolSubmitGate(host, port).run(
-            kind,
-            timeoutMs,
-            (remainingMs) => upstreamRpcConnection(host, port, channel).requestLine(request, remainingMs),
-        );
+        if (!isTipHeightSourceMethod(request?.method)) {
+            return pending;
+        }
+        return pending.then((line) => {
+            observeTipHeightFromResponseLine(request, line, host, port);
+            return line;
+        });
     }
 
     async function rpcTcpRequest(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
@@ -1431,8 +1443,160 @@ wss } = runtime;
     const ENDPOINT_UNHEALTHY_COOLDOWN_MS = Number.isFinite(runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS)
         ? runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS
         : 5_000;
+    const PROPOSER_TIP_TTL_MS = Number.isFinite(runtime.PROPOSER_TIP_TTL_MS) && runtime.PROPOSER_TIP_TTL_MS > 0
+        ? runtime.PROPOSER_TIP_TTL_MS
+        : 15_000;
     const unhealthyEndpoints = new Map();
     let forwardRoundRobinIndex = 0;
+    let latestObservedTip = null;
+
+    function isProposerPreferredSubmitMethod(method) {
+        if (typeof method !== 'string' || method.length === 0) return false;
+        if (method === 'consensus_v2_timeout_vote') return false;
+        return FINALITY_MEMPOOL_SUBMIT_METHODS.has(method)
+            || PLAIN_MEMPOOL_SUBMIT_METHODS.has(method)
+            || method.startsWith('mempool_submit_');
+    }
+
+    function isTipHeightSourceMethod(method) {
+        return method === 'status'
+            || method === 'server_info'
+            || method === 'ledger'
+            || method === 'blocks'
+            || method === 'account'
+            || isProposerPreferredSubmitMethod(method);
+    }
+
+    function parseTipHeight(value) {
+        if (typeof value === 'bigint') return value >= 0n ? value : null;
+        if (typeof value === 'number') {
+            return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+        }
+        if (typeof value === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value)) {
+            return BigInt(value);
+        }
+        return null;
+    }
+
+    function extractBlocksTipHeight(blocks) {
+        if (!Array.isArray(blocks) || blocks.length === 0) return null;
+        let maxHeight = null;
+        for (const block of blocks) {
+            const height = parseTipHeight(
+                block?.header?.height ?? block?.block_height ?? block?.height,
+            );
+            if (height !== null && (maxHeight === null || height > maxHeight)) {
+                maxHeight = height;
+            }
+        }
+        return maxHeight;
+    }
+
+    function extractTipHeightFromResponse(request, response) {
+        const method = request?.method;
+        if (!isTipHeightSourceMethod(method)) return null;
+        if (!response || typeof response !== 'object' || Array.isArray(response)) return null;
+        if (response.ok !== true) return null;
+        const expectedVersion = typeof request?.version === 'string' && request.version.length > 0
+            ? request.version
+            : null;
+        if (expectedVersion !== null && response.version !== undefined && response.version !== expectedVersion) {
+            return null;
+        }
+        const result = response.result;
+        if (!result || typeof result !== 'object') return null;
+
+        if (method === 'status') {
+            return parseTipHeight(result.block_height ?? result.height);
+        }
+        if (method === 'server_info') {
+            return parseTipHeight(result.ledger?.height ?? result.block_height ?? result.ledger_index);
+        }
+        if (method === 'ledger') {
+            return parseTipHeight(result.ledger_index ?? result.block_height ?? result.height);
+        }
+        if (method === 'blocks') {
+            if (request?.params?.from_height !== undefined && request?.params?.from_height !== null) {
+                return null;
+            }
+            if (Array.isArray(result)) {
+                return extractBlocksTipHeight(result);
+            }
+            return parseTipHeight(result.block_height ?? result.height)
+                ?? extractBlocksTipHeight(result.blocks);
+        }
+        if (method === 'account') {
+            return parseTipHeight(result.block_height ?? result.ledger_index);
+        }
+        if (isProposerPreferredSubmitMethod(method)) {
+            return parseTipHeight(
+                result.finality?.block?.header?.height
+                ?? result.block?.header?.height
+                ?? result.certificate?.block_height
+                ?? result.certificate?.height
+                ?? result.round?.certification?.height
+                ?? result.block_height
+                ?? result.height,
+            );
+        }
+        return null;
+    }
+
+    function isObservedTipFresh(now = upstreamClockMs()) {
+        if (!latestObservedTip) return false;
+        const ageMs = now - latestObservedTip.observedAtMs;
+        return ageMs >= 0 && ageMs <= PROPOSER_TIP_TTL_MS;
+    }
+
+    function recordObservedTipHeight(height, now = upstreamClockMs(), fromReplica = false) {
+        if (typeof height !== 'bigint' || height < 0n) return;
+        if (!isObservedTipFresh(now)) {
+            latestObservedTip = { height, observedAtMs: now };
+            return;
+        }
+        if (height > latestObservedTip.height) {
+            latestObservedTip = { height, observedAtMs: now };
+            return;
+        }
+        if (height === latestObservedTip.height && !fromReplica) {
+            latestObservedTip = { height, observedAtMs: now };
+        }
+    }
+
+    function observeTipHeightFromResponseLine(request, line, host, port) {
+        if (!isTipHeightSourceMethod(request?.method)) return;
+        if (typeof line !== 'string' || line.length === 0) return;
+        try {
+            const parsed = JSON.parse(line);
+            const height = extractTipHeightFromResponse(request, parsed);
+            if (height === null) return;
+            const fromReplica = isReadReplicaEndpoint({ host, port });
+            recordObservedTipHeight(height, upstreamClockMs(), fromReplica);
+        } catch (_) {
+            // Opportunistic height observation must never interfere with RPC forwarding.
+        }
+    }
+
+    function preferredNextProposerEndpoint(fleet = RPC_FLEET, now = upstreamClockMs()) {
+        if (!RPC_FLEET_CONFIGURED || !Array.isArray(fleet) || fleet.length === 0) return null;
+        if (!isObservedTipFresh(now)) return null;
+        const seen = new Set();
+        for (const entry of fleet) {
+            if (!entry || typeof entry.validatorId !== 'string' || entry.validatorId.length === 0) {
+                return null;
+            }
+            if (seen.has(entry.validatorId)) return null;
+            seen.add(entry.validatorId);
+        }
+        // Sort validator IDs lexicographically to match Rust leader_for_view (BTreeSet<String>).
+        const sorted = [...fleet].sort((a, b) => (
+            a.validatorId < b.validatorId ? -1 : (a.validatorId > b.validatorId ? 1 : 0)
+        ));
+        const nextHeight = latestObservedTip.height + 1n;
+        const candidate = sorted[Number(nextHeight % BigInt(sorted.length))];
+        if (!candidate || !isEndpointHealthy(candidate, now)) return null;
+        return candidate;
+    }
 
     function endpointAddressKey(endpoint) {
         return `${endpoint.host}:${endpoint.port}`;
@@ -1461,6 +1625,7 @@ wss } = runtime;
         unhealthyEndpoints.clear();
         forwardRoundRobinIndex = 0;
         replicaRoundRobinIndex = 0;
+        latestObservedTip = null;
     }
 
     // Read replicas (RPC_READ_REPLICAS, same form as RPC_FLEET): non-voting
@@ -1495,7 +1660,7 @@ wss } = runtime;
         'account_lines', 'account_nfts', 'account_offers', 'account_tx',
         'asset_info', 'blocks', 'book_offers', 'bridge_status', 'fee', 'ledger',
         'nav_reserve_proof_status', 'navcoin_bridge_routes',
-        'navcoin_bridge_supply_status', 'receipts', 'tx', 'validators',
+        'navcoin_bridge_supply_status', 'offer_info', 'receipts', 'tx', 'validators',
         'vault_bridge_route', 'vault_bridge_status',
     ]);
     const REPLICA_DECLINE_CODES = new Set([
@@ -1574,9 +1739,12 @@ wss } = runtime;
             : [preferredEndpoint, ...fleet];
         const rest = rotated.slice(1);
         const restHealthy = rest.filter((entry) => isEndpointHealthy(entry, now));
+        if (!isEndpointHealthy(rotated[0], now)) {
+            return restHealthy.length > 0 ? restHealthy : rotated;
+        }
         return restHealthy.length > 0
             ? [rotated[0], ...restHealthy]
-            : (isEndpointHealthy(rotated[0], now) ? [rotated[0]] : rotated);
+            : [rotated[0]];
     }
 
     async function rpcForwardLine(request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', preferredEndpoint = null) {
@@ -1586,6 +1754,9 @@ wss } = runtime;
                 if (line !== null) return { line, endpoint: preferredEndpoint };
             }
             preferredEndpoint = null;
+        }
+        if (!preferredEndpoint && isProposerPreferredSubmitMethod(request?.method)) {
+            preferredEndpoint = preferredNextProposerEndpoint(RPC_FLEET);
         }
         const candidates = failoverCandidatesForEndpoint(preferredEndpoint, RPC_FLEET);
         let lastError = null;
@@ -1757,6 +1928,15 @@ wss } = runtime;
                 endpoint: { validatorId: 'primary', host: RPC_HOST, port: RPC_PORT },
                 route: null,
             };
+        }
+        if (isProposerPreferredSubmitMethod(method)) {
+            const preferredProposer = preferredNextProposerEndpoint(RPC_FLEET);
+            if (preferredProposer) {
+                return {
+                    endpoint: preferredProposer,
+                    route: null,
+                };
+            }
         }
         const candidates = orderedForwardCandidates(RPC_FLEET);
         return {
