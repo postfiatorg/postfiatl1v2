@@ -90,6 +90,7 @@ fn sign_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
     let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -174,7 +175,7 @@ fn sign_escrow_create(
             recipient: recipient.to_string(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount,
-            condition: format!("pending-view-{tag}"),
+            condition: postfiat_types::escrow_condition_hash(&format!("pending-view-{tag}")).unwrap(),
             finish_after: 0,
             cancel_after: 1_000_000,
         }),
@@ -1899,6 +1900,7 @@ fn exercise_root_admission(member_count: usize) {
         amount: FUNDING,
         fee: quote.minimum_fee,
         sequence: quote.sequence,
+        orchard_deposit_binding: None,
     };
     let tx = SignedTransfer {
         signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),

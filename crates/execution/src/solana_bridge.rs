@@ -86,9 +86,10 @@ pub(super) fn apply_proof(
         } else {
             ledger.solana_route.as_mut()
         };
+        let enforce_bounds = compatibility.solana_epoch_history_bounds_v1_active(genesis, height);
         client
             .expect("route loaded above")
-            .apply_verified_handoff(&operation.public_values)
+            .apply_verified_handoff_with_bounds(&operation.public_values, enforce_bounds)
             .map_err(|e| ("invalid_solana_handoff", e))?;
         return Ok(());
     }
@@ -143,6 +144,18 @@ fn credit_verified(
         "solana_source_mismatch",
         "invalid Solana certificate epoch".into(),
     ))?;
+    if compatibility.solana_epoch_history_bounds_v1_active(genesis, height)
+        && certificate_epoch
+            < route
+                .client
+                .epoch
+                .saturating_sub(postfiat_types::MAX_EPOCH_LAG)
+    {
+        return Err((
+            "solana_certificate_epoch_stale",
+            "Solana deposit certificate epoch exceeds MAX_EPOCH_LAG".into(),
+        ));
+    }
     let signing_client = route.client_at(certificate_epoch).ok_or((
         "solana_source_mismatch",
         "certificate epoch has no authenticated client".into(),
@@ -2600,5 +2613,166 @@ mod tests {
             deposit_atoms - subscribe_atoms
         );
         assert_eq!(bucket.nav_subscription_allocations_atoms, subscribe_atoms);
+    }
+
+    #[test]
+    fn solana_epoch_history_bounds_v1_rejects_stale_deposits_and_preserves_pre_activation_replay() {
+        let (genesis, mut ledger, mut route, base_values) = setup();
+        let anchor = route.client.clone(); // epoch 10, slots_per_epoch = 100
+        let anchor_epoch = anchor.epoch;
+        route.epoch_history.insert(anchor_epoch, anchor.clone());
+
+        // Advance route client to epoch 30 (lag from anchor 10 is 20 > MAX_EPOCH_LAG=16).
+        let tip_epoch = anchor_epoch + postfiat_types::MAX_EPOCH_LAG + 4; // 30
+        let boundary_epoch = tip_epoch - postfiat_types::MAX_EPOCH_LAG; // 14 (exact lag = 16)
+        let stale_epoch = boundary_epoch - 1; // 13 (lag = 17 > 16)
+        for epoch in (anchor_epoch + 1)..=tip_epoch {
+            let prev = route.client.clone();
+            route.epoch_history.insert(prev.epoch, prev);
+            route.client = SolanaLightClient {
+                epoch,
+                validator_set_hash: format!("{:064x}", epoch),
+                total_stake: "600".into(),
+                known_key_table_hash: anchor.known_key_table_hash.clone(),
+                handoff: None,
+            };
+        }
+
+        let build_deposit_for_epoch =
+            |epoch: u64, fast_finality: u8, deposit_byte: u8| -> Vec<u8> {
+                let mut v = base_values.clone();
+                let set_hash = if epoch == anchor_epoch {
+                    hex_to_bytes(&anchor.validator_set_hash).unwrap()
+                } else {
+                    hex_to_bytes(&format!("{:064x}", epoch)).unwrap()
+                };
+                v[8..40].copy_from_slice(&set_hash);
+                v[56] = fast_finality;
+                let slot = epoch * 100 + 11;
+                v[57..65].copy_from_slice(&slot.to_le_bytes());
+                // Unique deposit_id at offset 235..267.
+                v[235..267].fill(deposit_byte);
+                v
+            };
+
+        // Verify fast_finality flag decoding for both 0 and 1.
+        let slow_deposit = build_deposit_for_epoch(anchor_epoch, 0, 0x21);
+        let fast_deposit = build_deposit_for_epoch(boundary_epoch, 1, 0x22);
+        assert!(
+            !SolanaDepositPublicValues::decode(&slow_deposit)
+                .unwrap()
+                .fast_finality
+        );
+        assert!(
+            SolanaDepositPublicValues::decode(&fast_deposit)
+                .unwrap()
+                .fast_finality
+        );
+
+        // Pre-activation (activation height unset, or height < activation): stale anchor-epoch
+        // deposit (lag = 20 > MAX_EPOCH_LAG) still succeeds for byte-identical legacy replay.
+        let hash = route.profile.profile_hash().unwrap();
+        let pre_compat = AssetExecutionCompatibility::strict()
+            .with_solana_epoch_history_bounds_v1_activation_height(Some(20));
+        let mut pre_ledger = ledger.clone();
+        pre_ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
+        credit_verified(
+            &genesis,
+            &mut pre_ledger,
+            &route,
+            &hash,
+            &slow_deposit,
+            19,
+            pre_compat,
+            &[],
+            &mut Vec::new(),
+        )
+        .expect("pre-activation stale-epoch deposit must replay unchanged");
+
+        // Post-activation (height >= activation): prune epoch_history and enforce MAX_EPOCH_LAG.
+        let mut pruned_route = route.clone();
+        pruned_route.prune_epoch_history();
+        assert_eq!(
+            pruned_route.epoch_history.len(),
+            postfiat_types::MAX_EPOCH_LAG as usize + 1
+        );
+        assert_eq!(
+            pruned_route.epoch_history.get(&anchor_epoch),
+            Some(&anchor),
+            "anchor retained in map to preserve validate_asset_state invariant"
+        );
+        assert!(!pruned_route.epoch_history.contains_key(&stale_epoch));
+        assert!(pruned_route.epoch_history.contains_key(&boundary_epoch));
+
+        ledger.solana_route = postfiat_types::ledger_option(Some(pruned_route.clone()));
+        ledger
+            .validate_asset_state(&genesis.chain_id)
+            .expect("validate_asset_state must pass after epoch_history pruning");
+
+        let post_compat = AssetExecutionCompatibility::strict()
+            .with_solana_epoch_history_bounds_v1_activation_height(Some(20));
+
+        // 1) Deposit targeting retained anchor epoch (lag = 20 > MAX_EPOCH_LAG) MUST be rejected!
+        let anchor_stale_err = credit_verified(
+            &genesis,
+            &mut ledger,
+            &pruned_route,
+            &hash,
+            &slow_deposit,
+            20,
+            post_compat,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(anchor_stale_err.0, "solana_certificate_epoch_stale");
+
+        // 2) Deposit targeting stale_epoch = tip - MAX_EPOCH_LAG - 1 MUST be rejected (even on unpruned map)!
+        let stale_deposit = build_deposit_for_epoch(stale_epoch, 1, 0x23);
+        let stale_err = credit_verified(
+            &genesis,
+            &mut ledger,
+            &route,
+            &hash,
+            &stale_deposit,
+            20,
+            post_compat,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.0, "solana_certificate_epoch_stale");
+
+        // 3) Deposit at exact boundary epoch = tip - MAX_EPOCH_LAG MUST succeed!
+        credit_verified(
+            &genesis,
+            &mut ledger,
+            &pruned_route,
+            &hash,
+            &fast_deposit,
+            20,
+            post_compat,
+            &[],
+            &mut Vec::new(),
+        )
+        .expect("deposit at exact MAX_EPOCH_LAG boundary must be accepted");
+
+        // 4) Genesis-level activation (`Genesis::for_new_chain` -> Some(1)) also enforces without
+        //    requiring a separate governance amendment on compatibility.
+        let mut new_genesis = Genesis::for_new_chain(&genesis.chain_id, 1);
+        new_genesis.solana_epoch_history_bounds_v1_activation_height = Some(1);
+        let genesis_err = credit_verified(
+            &new_genesis,
+            &mut ledger,
+            &pruned_route,
+            &hash,
+            &slow_deposit,
+            10,
+            AssetExecutionCompatibility::strict(),
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(genesis_err.0, "solana_certificate_epoch_stale");
     }
 }

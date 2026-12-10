@@ -360,6 +360,8 @@ fn certified_asset_op_source(
         postfiat_types::AssetTransactionOperation::NavRedeemSettle(operation) => Ok(&operation.issuer),
         postfiat_types::AssetTransactionOperation::NavReserveAttest(operation) => Ok(&operation.attestor),
         postfiat_types::AssetTransactionOperation::NavAttestorRegister(operation) => Ok(&operation.attestor),
+        postfiat_types::AssetTransactionOperation::ArcHeaderSync(op) => Ok(&op.submitter),
+        postfiat_types::AssetTransactionOperation::ArcDepositCancel(op) => Ok(&op.submitter),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositPropose(operation) => Ok(&operation.proposer),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => Ok(&operation.challenger),
         postfiat_types::AssetTransactionOperation::VaultBridgeDepositAttest(operation) => Ok(&operation.attestor),

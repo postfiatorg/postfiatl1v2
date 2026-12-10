@@ -68,11 +68,7 @@ pub fn derive(
     ))
 }
 pub fn address(network: &Network, dest: &StealthAddress) -> Result<String, &'static str> {
-    Ok(pq_address::encode(
-        &network.frame()?,
-        &dest.addr,
-        &dest.ek_bytes,
-    ))
+    pq_address::encode(&network.frame()?, &dest.addr, &dest.ek_bytes)
 }
 pub fn decode(network: &Network, text: &str) -> Result<StealthAddress, &'static str> {
     let (addr, ek_bytes) = pq_address::decode(&network.frame()?, text)?;

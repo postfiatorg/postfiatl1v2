@@ -70,6 +70,50 @@ fn another_writer_invalidates_parked_handles() -> io::Result<()> {
 }
 
 #[test]
+fn read_only_sibling_leaves_parked_writer_resumable() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut first = Engine::create(&dir, config()?, std::iter::empty(), transition, None)?;
+    first.submit(1, [1; 48], &[1])?;
+    first.park_writer()?;
+
+    // A sibling opens, reads and parks without writing. The first handle
+    // keeps its verified state and takes the lease back.
+    let mut reader = Engine::open_wait(&dir, config()?, transition, None)?;
+    assert_eq!(reader.view()?.height(), 1);
+    reader.park_writer()?;
+    assert!(first.resume_writer()?);
+    assert_eq!(first.verify_durable_tip()?.0, 1);
+    first.park_writer()?;
+    // Neither handle has written, so the reader may resume as well.
+    assert!(reader.resume_writer()?);
+    reader.park_writer()?;
+    assert!(first.resume_writer()?);
+
+    // Once the first handle writes, the reader's parked state is stale.
+    first.submit(2, [2; 48], &[2])?;
+    first.park_writer()?;
+    assert!(!reader.resume_writer()?);
+    drop(reader);
+
+    // A sibling that exits after reading leaves its `PARKED` file behind.
+    let mut exited = Engine::open_wait(&dir, config()?, transition, None)?;
+    exited.park_writer()?;
+    drop(exited);
+    assert!(first.resume_writer()?);
+    assert_eq!(first.verify_durable_tip()?.0, 2);
+    first.park_writer()?;
+
+    // A sibling that advances the store still forces a full open.
+    let mut writer = Engine::open_wait(&dir, config()?, transition, None)?;
+    writer.submit(3, [3; 48], &[3])?;
+    writer.park_writer()?;
+    assert!(!first.resume_writer()?);
+    assert!(first.view().is_err());
+    Ok(())
+}
+
+#[test]
 fn restore_tip_after_uncertain_append_and_checkpoint() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("engine");
@@ -277,27 +321,36 @@ fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut child_held_redb_before_commit_lock = false;
-    while std::time::Instant::now() < wait_deadline {
-        match postfiat_storage::transactional::with_writer_lease_deadline(
-            std::time::Duration::from_millis(25),
-            || store.transactional_store_lease(),
-        ) {
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    && err.to_string().contains("storage_writer_busy") =>
-            {
-                child_held_redb_before_commit_lock = true;
-                break;
-            }
-            Ok(lease) => {
-                drop(lease);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    // The probe stands in for another process, so it runs on a thread that
+    // does not hold the commit lock (debug builds refuse opening the lease
+    // on the holding thread).
+    let child_held_redb_before_commit_lock = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> io::Result<bool> {
+                let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < wait_deadline {
+                    match postfiat_storage::transactional::with_writer_lease_deadline(
+                        std::time::Duration::from_millis(25),
+                        || store.transactional_store_lease(),
+                    ) {
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                && err.to_string().contains("storage_writer_busy") =>
+                        {
+                            return Ok(true);
+                        }
+                        Ok(lease) => {
+                            drop(lease);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(false)
+            })
+            .join()
+            .expect("lease probe thread")
+    })?;
     drop(commit_lock);
     let out = child.wait_with_output()?;
     assert!(
@@ -350,5 +403,208 @@ fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()
         String::from_utf8_lossy(&status_out.stdout),
         String::from_utf8_lossy(&status_out.stderr),
     );
+    Ok(())
+}
+
+/// The engine's budget follows the bytes the engine owns. Unrelated process
+/// memory cannot halt it, and runaway engine state still does.
+#[test]
+fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::Result<()> {
+    const BUDGET: usize = 32 << 20;
+    let limited = || {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48])?,
+            },
+            Limits {
+                record: 4096,
+                stage: 65536,
+                resident: BUDGET,
+                leases: 8,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+    };
+    // Resident memory the engine does not own, four times its whole
+    // budget, as a verifying key or a cache would be. Sampling `VmRSS`
+    // refused every reservation below from here on.
+    let mut unrelated = vec![0u8; 4 * BUDGET];
+    for page in unrelated.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut db = Engine::create(&dir, limited()?, std::iter::empty(), transition, None)?;
+    db.submit(1, [1; 48], &[1])?;
+
+    // The mirror's byte count is exact after decode, growth, replacement and
+    // deletion, with no rescan, and a snapshot shares the rows.
+    let exact =
+        |mirror: &Mirror| -> usize { mirror.rows().iter().map(|(k, v)| k.len() + v.len()).sum() };
+    let (mut ledger, mut mirror) = restore_ledger(&db.view()?)?;
+    let decoded = mirror.row_bytes();
+    assert!(decoded > 0);
+    assert_eq!(decoded, exact(&mirror));
+    let snapshot = mirror.clone();
+    ledger.collected_private_fees.insert("fee".into(), 7);
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), exact(&mirror));
+    assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 1);
+    ledger
+        .collected_private_fees
+        .insert("fee".into(), 1_000_000);
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 7);
+    ledger.collected_private_fees.remove("fee");
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), decoded);
+    assert_eq!(snapshot.row_bytes(), decoded);
+    assert_eq!(mirror.rows(), snapshot.rows());
+
+    // What the runtime reports for this state is what the engine charges.
+    let records = crate::create_validator_key_record("validator-0".into())?;
+    let registry = crate::ValidatorRegistry {
+        validators: vec![crate::ValidatorRegistryRecord {
+            node_id: records.node_id,
+            public_key_hex: records.public_key_hex,
+            algorithm_id: records.algorithm_id,
+        }],
+    };
+    let domains = certified::Domains::genesis(&crate::Genesis::new("memory-budget"), registry)?;
+    assert_eq!(
+        domains.encoded_bytes()?,
+        serde_json::to_vec(&domains)?.len() + r#","applied_updates":[]"#.len()
+    );
+    let host = runtime::host_state_bytes(&mirror, &domains)?;
+    assert_eq!(host, 2 * decoded + domains.encoded_bytes()?);
+    db.set_host_state_bytes(host);
+    let usage = db.memory_usage();
+    assert_eq!((usage.host, usage.reserved, usage.limit), (host, 0, BUDGET));
+    assert_eq!(usage.index, db.view()?.rows() as usize * 160);
+    assert!(usage.total() < BUDGET);
+
+    // Submit, park, resume and reopen all work under that process memory.
+    db.submit(2, [2; 48], &[2])?;
+    db.park_writer()?;
+    assert!(db.resume_writer()?);
+    drop(db);
+    let mut db = Engine::open(&dir, limited()?, transition, None)?;
+    assert_eq!(
+        db.memory_usage().host,
+        0,
+        "a reopened engine starts unreported"
+    );
+    db.set_host_state_bytes(host);
+    db.submit(3, [3; 48], &[3])?;
+    assert_eq!(std::hint::black_box(&unrelated)[4096], 1);
+
+    // Runaway engine state is refused: the 64 KiB stage no longer fits.
+    db.set_host_state_bytes(BUDGET - 4096);
+    let error = db.submit(4, [4; 48], &[4]).unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view()?.height(), 3);
+    // The refusal ends when the state shrinks. Nothing was written.
+    db.set_host_state_bytes(host);
+    db.submit(4, [4; 48], &[4])?;
+    assert_eq!(db.view()?.height(), 4);
+    Ok(())
+}
+
+/// The host's state is checked before a block is durable, not reported after
+/// it. A block that grows it past the budget is refused with nothing
+/// written, a block that does not grow it is published, and a reopened
+/// engine is charged for the state its replay rebuilds.
+#[test]
+fn host_state_budget_is_checked_before_publication_and_during_restore() -> io::Result<()> {
+    const BUDGET: usize = 32 << 20;
+    const STAGE: usize = 65536;
+    let limited = || {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48])?,
+            },
+            Limits {
+                record: 4096,
+                stage: STAGE,
+                resident: BUDGET,
+                leases: 8,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut db = Engine::create(&dir, limited()?, std::iter::empty(), transition, None)?;
+    db.submit_with_host_state(1, [1; 48], &[1], 4096)?;
+    assert_eq!(db.memory_usage().host, 4096, "a published block reports");
+    let index = db.memory_usage().index;
+    assert!(index > 0);
+
+    // Growth that leaves no room for the next stage reservation is refused
+    // before the journal is written. The tip and the report do not move.
+    let room = BUDGET - STAGE - index;
+    let error = db
+        .submit_with_host_state(2, [2; 48], &[2], room + 1)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view()?.height(), 1);
+    assert_eq!(db.memory_usage().host, 4096);
+    assert_eq!(db.memory_usage().reserved, 0);
+    drop(db);
+    let mut db = Engine::open(&dir, limited()?, transition, None)?;
+    assert_eq!(db.view()?.height(), 1, "the refused block is not durable");
+
+    // Growth that leaves that room is published, and the tip it publishes
+    // can be followed: the next stage reservation still fits.
+    db.submit_with_host_state(2, [2; 48], &[2], room)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (2, room));
+    assert!(db.memory_usage().total() + STAGE <= BUDGET);
+    // At the limit a block that grows the state by one byte is refused,
+    // while an empty block and a shrinking block are published, so the
+    // capacity can be recovered.
+    let error = db
+        .submit_with_host_state(3, [3; 48], &[3], room + 1)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    db.submit_with_host_state(3, [3; 48], &[3], room)?;
+    db.submit_with_host_state(4, [4; 48], &[4], room / 2)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (4, room / 2));
+    db.submit_with_host_state(5, [5; 48], &[5], room)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (5, room));
+    drop(db);
+
+    // Restore: a clone of the configuration reports the state rebuilt for
+    // each replayed block, as the runtime's verifier does, so the reopened
+    // engine is charged before its host has the handle.
+    let config = limited()?;
+    let meter = config.clone();
+    let replayed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = replayed.clone();
+    let db = Engine::open(
+        &dir,
+        config,
+        move |view: &View, evidence: &[u8]| {
+            let block = transition(view, evidence)?;
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            meter.set_host_state_bytes(1000 * block.height as usize);
+            Ok(block)
+        },
+        None,
+    )?;
+    let replayed = replayed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(replayed > 0, "the journal was replayed");
+    assert_eq!(db.view()?.height(), 5);
+    assert_eq!(db.memory_usage().host, 5000);
+    assert_eq!(db.config().memory_usage(), db.memory_usage());
     Ok(())
 }

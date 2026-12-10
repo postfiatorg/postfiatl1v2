@@ -1367,6 +1367,7 @@
             amount,
             fee,
             sequence,
+            orchard_deposit_binding: None,
         };
         let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
             .expect("sign transfer");

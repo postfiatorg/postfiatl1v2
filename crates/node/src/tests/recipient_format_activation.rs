@@ -62,6 +62,7 @@ fn recipient_format_signed_transfer(
         amount: ACCOUNT_RESERVE * 3,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key_file.private_key_hex).expect("private key bytes");
     let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -389,7 +390,7 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
 
 // XR-01 (exchange-readiness review 2026-10-23): an Orchard deposit's funding
 // transfer targets the 41-character `FEE_COLLECTOR_ADDRESS` sink. It must stay
-// on plain `execute_transfer`, outside the governed recipient and fee-claim
+// on the ungoverned funding entry point, outside the governed recipient and fee-claim
 // wrappers, or every Orchard deposit fails once the recipient rule is active.
 #[test]
 fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
@@ -408,10 +409,10 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
         .join("\n");
     assert_eq!(
         source
-            .matches("execute_transfer(genesis, &mut trial_ledger, &payload.funding_transfer)")
+            .matches("execute_orchard_deposit_funding_transfer(genesis, &mut trial_ledger, &payload.funding_transfer)")
             .count(),
         1,
-        "the Orchard deposit funding transfer must execute through plain execute_transfer"
+        "the Orchard deposit funding transfer must execute through the ungoverned funding entry point"
     );
     for governed in [
         "execute_transfer_with_compatibility",
@@ -462,6 +463,8 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
                 policy_id: String::new(),
                 disclosure_hash: String::new(),
             },
+            1,
+            AssetExecutionCompatibility::strict(),
         );
         assert_eq!(receipt.code, "orchard_private_pool_disabled_at_launch");
         assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));

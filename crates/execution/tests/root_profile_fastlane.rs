@@ -547,6 +547,7 @@ fn check_everyday_intents(
         amount: 1,
         fee: 500,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let transfer = || SignedTransfer {
         unsigned: unsigned.clone(),

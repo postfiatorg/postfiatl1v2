@@ -155,6 +155,7 @@ impl SummaryChain {
     /// One block with a faucet transfer, through the validator's commit path.
     pub(super) fn commit_block(&self) {
         let write = self.transfer_block_write();
+        let _lease = self.store.transactional_store_lease().expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -169,6 +170,7 @@ impl SummaryChain {
     fn commit_block_with_governance(&self, governance: GovernanceState) {
         let mut write = self.transfer_block_write_under(&governance);
         write.governance = Some(governance);
+        let _lease = self.store.transactional_store_lease().expect("writer lease");
         let lock = self.store.lock_ordered_commit().expect("commit lock");
         write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
             .expect("commit block");
@@ -589,6 +591,7 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let chain = SummaryChain::new("unlink");
     chain.commit_block();
     let write = chain.transfer_block_write();
+    let _lease = chain.store.transactional_store_lease().expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     let summary_path = chain
         .dir
@@ -942,6 +945,7 @@ fn read_summary_answers_an_older_fastpay_committee_epoch_as_the_store() {
         &chain.store.read_governance().expect("governance"),
         ledger,
     );
+    let _lease = chain.store.transactional_store_lease().expect("writer lease");
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
     write_ordered_commit_with_journal_timed_locked(&chain.store, &lock, write)
         .expect("commit epoch 2");

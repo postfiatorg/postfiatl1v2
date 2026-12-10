@@ -1262,3 +1262,60 @@ fn each_genesis_binding_and_the_signed_domain_are_checked_alone() {
         );
     }
 }
+
+#[test]
+fn arc_refund_binds_rejection_and_withdrawal_to_one_finalized_mixed_root() {
+    use postfiat_types::{
+        bridge_settlement_proof_v1, bridge_settlement_root_v1, ArcRefundWitnessV1,
+        BridgeDepositRejectionLeafV1,
+    };
+    let mut exit = fixture();
+    let (validators, keys) = committee();
+    let domain = exit
+        .block
+        .header
+        .consensus_v2_commit
+        .as_ref()
+        .unwrap()
+        .proposal
+        .domain
+        .clone();
+    let leaf = BridgeDepositRejectionLeafV1 {
+        policy_hash: "42".repeat(48),
+        route_binding: "24".repeat(32),
+        deposit_id: "11".repeat(32),
+    };
+    let hashes = vec![
+        exit.merkle_proof.leaf.commitment().unwrap(),
+        leaf.commitment().unwrap(),
+    ];
+    let root = bridge_settlement_root_v1(&hashes).unwrap();
+    exit.block = signed_block_record(
+        &domain,
+        &validators,
+        &keys,
+        10,
+        exit.prior_checkpoint_block_id.clone(),
+        "bb".repeat(48),
+        "cc".repeat(48),
+        Some(root),
+        "transactions",
+        "bb".repeat(48),
+        vec![exit.receipt.tx_id.clone()],
+    );
+    exit.merkle_proof =
+        bridge_settlement_proof_v1(&hashes, 0, exit.merkle_proof.leaf.clone()).unwrap();
+    verify_egress_witness_v1(&exit).unwrap();
+    let mut refund = ArcRefundWitnessV1 {
+        checkpoint: checkpoint_of(exit),
+        rejection: bridge_settlement_proof_v1(&hashes, 1, leaf.clone()).unwrap(),
+    };
+    assert!(super::verify_arc_refund_v1(&refund)
+        .unwrap()
+        .starts_with(&leaf.canonical_bytes().unwrap()));
+    refund.rejection.leaf.deposit_id = "22".repeat(32);
+    assert!(super::verify_arc_refund_v1(&refund).is_err());
+    refund.rejection.leaf = leaf;
+    refund.checkpoint.block.header.bridge_exit_root = Some("11".repeat(48));
+    assert!(super::verify_arc_refund_v1(&refund).is_err());
+}

@@ -2056,6 +2056,481 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
     .is_err());
 }
 
+/// The one live Arc deposit with a real Groth16 proof, ready to propose on a
+/// ledger whose Arc finality state is the governed bootstrap.
+fn arc_real_proof_propose_fixture() -> (Genesis, LedgerState, VaultBridgeDepositProposeOperation) {
+    let route: postfiat_types::VaultBridgeRouteProfileV1 = serde_json::from_slice(include_bytes!(
+        "../../../docs/evidence/arc-mvp-20260828/route-profile.corrected.json"
+    ))
+    .expect("decode qualified Arc route");
+    let evidence: VaultBridgeDepositEvidence = serde_json::from_slice(include_bytes!(
+        "../../../docs/evidence/arc-mvp-20260828/deposit-evidence.json"
+    ))
+    .expect("decode qualified Arc deposit evidence");
+    let bootstrap: postfiat_types::PfUsdcArcFinalityStateV1 = serde_json::from_slice(
+        include_bytes!("../../../docs/evidence/arc-mvp-20260828/arc-finality-bootstrap.json"),
+    )
+    .expect("decode Arc finality bootstrap");
+    let proof = include_bytes!(
+        "../../../docs/evidence/arc-mvp-20260828/arc-ingress-proof/proof-calldata.bin"
+    )
+    .to_vec();
+    let public_values = include_bytes!(
+        "../../../docs/evidence/arc-mvp-20260828/arc-ingress-proof/public-values.bin"
+    )
+    .to_vec();
+    let route_policy_hash = route.profile_hash().expect("Arc route profile hash");
+    assert_eq!(bootstrap.route_profile_hash, route_policy_hash);
+    let issuer = "arc-proof-operator".to_string();
+    let profile = NavProofProfile::new_with_bridge_observer_min_confirmations(
+        issuer.clone(),
+        route.verifier_kind.clone(),
+        format!("vault_bridge:{}", route.source_domain()),
+        route.max_snapshot_age_blocks,
+        route.challenge_window_blocks,
+        route.max_epoch_gap_blocks,
+        route.settle_deadline_blocks,
+        route.min_challenge_bond,
+        route.min_attestations,
+        10,
+        0,
+        route.verifier_policy_hash.clone(),
+        route.verifier_program_vkey.clone(),
+        route.verifier_proof_encoding.clone(),
+        route.max_proof_bytes,
+        route.max_public_values_bytes,
+    )
+    .expect("Arc proof profile")
+    .with_vault_bridge_route_policy_hash(route_policy_hash.clone())
+    .expect("route-bound Arc proof profile");
+    let asset_id = "a7".repeat(48);
+    let nav_asset = NavTrackedAsset::new(
+        asset_id.clone(),
+        issuer.clone(),
+        issuer.clone(),
+        profile.profile_id.clone(),
+        "USDC_ATOMS",
+        issuer,
+    )
+    .expect("Arc NAV asset");
+    let mut ledger = LedgerState::new(Vec::new());
+    ledger.nav_proof_profiles.push(profile);
+    ledger.nav_assets.push(nav_asset);
+    ledger.arc_finality_states.push(bootstrap);
+    let operation = VaultBridgeDepositProposeOperation {
+        proposer: "arc-proof-proposer".to_string(),
+        asset_id,
+        evidence_root: vault_bridge_deposit_evidence_root(&evidence).expect("Arc evidence root"),
+        evidence,
+        policy_hash: route_policy_hash,
+        source_proof_kind: NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1.to_string(),
+        source_proof_hash: postfiat_types::pfusdc_ingress_proof_hash_v1(&proof),
+        source_public_values_hash: postfiat_types::pfusdc_ingress_public_values_hash_v1(
+            &public_values,
+        ),
+        source_proof_bytes: proof,
+        source_public_values: public_values,
+        expires_at_height: 1_000,
+    };
+    (fixture_genesis("postfiat-arc-real-proof-test"), ledger, operation)
+}
+
+#[test]
+fn pfusdc_arc_header_sync_activation_and_proof_domain_fail_closed() {
+    let (_, mut ledger, propose) = arc_real_proof_propose_fixture();
+    let state = ledger.arc_finality_states[0].clone();
+    let mut public_values = b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1".to_vec();
+    public_values.extend(state.arc_chain_id.to_be_bytes());
+    public_values.extend((state.latest_block_height + 1).to_be_bytes());
+    public_values.extend([7; 96]);
+    let op = postfiat_types::ArcHeaderSyncOperation {
+        submitter: "any-relayer".into(), policy_hash: state.route_profile_hash.clone(), route_epoch: state.route_epoch,
+        proof: propose.source_proof_bytes, public_values,
+    };
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), None);
+    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 9, rules).unwrap_err().0, "arc_recovery_inactive");
+    // A real deposit proof cannot authenticate this distinct statement.
+    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 10, rules).unwrap_err().0, "sp1_proof_invalid");
+    assert_eq!(ledger.arc_finality_states[0], state);
+}
+
+#[test]
+fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
+    let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    asset.max_supply = Some(propose.evidence.amount_atoms - 1);
+    ledger.nav_assets[0].asset_id = asset.asset_id.clone();
+    propose.asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    let cancel = postfiat_types::ArcDepositCancelOperation {
+        submitter: "independent-relayer".into(), asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone()
+    };
+    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 9, rules, &[]).unwrap_err().0, "arc_recovery_inactive");
+    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_refundable");
+    ledger.arc_finality_states[0].deposit_refunds_enabled = true;
+    let mut fits = ledger.clone();
+    fits.asset_definitions[0].max_supply = None;
+    assert_eq!(apply_arc_deposit_cancel(&mut fits, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_rejected");
+    apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap();
+    ledger.vault_bridge_deposits[0].validate().unwrap();
+    assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
+    assert!(apply_arc_deposit_cancel(&mut ledger, &cancel, 11, rules, &[]).is_err());
+    let claim = VaultBridgeDepositClaimOperation {
+        claimer: propose.evidence.pftl_recipient.clone(), recipient: propose.evidence.pftl_recipient.clone(),
+        asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone(), policy_hash: propose.policy_hash.clone(),
+        amount_atoms: propose.evidence.amount_atoms, route_epoch: 0,
+    };
+    assert_eq!(apply_vault_bridge_deposit_claim_with_orchard(&genesis, &mut ledger, &claim, 11, rules, &[]).unwrap_err().0,
+        "vault_bridge_deposit_not_finalized");
+    propose.expires_at_height = 2000;
+    assert_eq!(apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 1001, rules).unwrap_err().0,
+        "arc_deposit_cancelled");
+    assert!(ledger.vault_bridge_allocations.is_empty());
+}
+
+/// Both Arc recovery kinds as signed account transactions. The cap-rejected
+/// deposit cancel is accepted; header sync needs an SP1 proof of its own
+/// statement, which no fixture has, so the real deposit proof is refused.
+#[test]
+fn arc_recovery_kinds_execute_as_signed_account_transactions() {
+    let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
+    let relayer_key = ml_dsa_65_keygen().expect("relayer keygen");
+    let relayer = fixture_address(&relayer_key.public_key);
+    ledger.accounts.push(fixture_account(
+        relayer.clone(),
+        1_000_000,
+        Some(bytes_to_hex(&relayer_key.public_key)),
+    ));
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    asset.max_supply = Some(propose.evidence.amount_atoms - 1);
+    ledger.nav_assets[0].asset_id = asset.asset_id.clone();
+    propose.asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    ledger.arc_finality_states[0].deposit_refunds_enabled = true;
+
+    let state = ledger.arc_finality_states[0].clone();
+    let mut public_values = b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1".to_vec();
+    public_values.extend(state.arc_chain_id.to_be_bytes());
+    public_values.extend((state.latest_block_height + 1).to_be_bytes());
+    public_values.extend([7; 96]);
+    let sync = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &relayer_key,
+        postfiat_types::ARC_HEADER_SYNC_V1,
+        1,
+        AssetTransactionOperation::ArcHeaderSync(postfiat_types::ArcHeaderSyncOperation {
+            submitter: relayer.clone(),
+            policy_hash: state.route_profile_hash.clone(),
+            route_epoch: state.route_epoch,
+            proof: propose.source_proof_bytes.clone(),
+            public_values,
+        }),
+    );
+    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &sync, 10, rules);
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.code, "sp1_proof_invalid", "{receipt:?}");
+    assert_eq!(ledger.arc_finality_states[0], state);
+
+    let cancel = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &relayer_key,
+        postfiat_types::ARC_DEPOSIT_CANCEL_V1,
+        ledger.account(&relayer).unwrap().sequence + 1,
+        AssetTransactionOperation::ArcDepositCancel(postfiat_types::ArcDepositCancelOperation {
+            submitter: relayer.clone(),
+            asset_id: propose.asset_id.clone(),
+            evidence_root: propose.evidence_root.clone(),
+        }),
+    );
+    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &cancel, 10, rules);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
+}
+
+#[test]
+fn arc_deposit_in_the_pinned_or_an_older_block_is_proposable_from_the_liveness_gate() {
+    let (genesis, bootstrap_ledger, operation) = arc_real_proof_propose_fixture();
+    let values = postfiat_types::PfUsdcArcIngressPublicValuesV1::from_canonical_bytes(
+        &operation.source_public_values,
+    )
+    .expect("Arc public values");
+    let legacy = AssetExecutionCompatibility::strict();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    let propose = |ledger: &mut LedgerState, height, compatibility| {
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &genesis,
+            ledger,
+            &operation,
+            height,
+            compatibility,
+        )
+    };
+
+    // Both rules advance the bootstrap to the deposit's block.
+    for compatibility in [legacy, liveness] {
+        let mut ledger = bootstrap_ledger.clone();
+        propose(&mut ledger, 10, compatibility).expect("a newer Arc block advances finality");
+        assert_eq!(ledger.arc_finality_states[0].latest_block_height, values.arc_block_height);
+        assert_eq!(ledger.arc_finality_states[0].latest_block_hash, values.arc_block_hash);
+        assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+        // The deposit_id stays single-use under both rules.
+        let before = ledger.clone();
+        let err = propose(&mut ledger, 11, compatibility).expect_err("deposit replay");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+        assert_eq!(ledger, before);
+    }
+
+    // Another deposit of the same Arc block was admitted first: finality is
+    // already pinned at this deposit's block.
+    let mut same_block = bootstrap_ledger.clone();
+    same_block.arc_finality_states[0].latest_block_height = values.arc_block_height;
+    same_block.arc_finality_states[0].latest_block_hash = values.arc_block_hash.clone();
+    // A deposit of a newer Arc block was admitted first.
+    let mut newer_first = bootstrap_ledger.clone();
+    newer_first.arc_finality_states[0].latest_block_height = values.arc_block_height + 25;
+    newer_first.arc_finality_states[0].latest_block_hash = "e1".repeat(32);
+
+    for pinned in [&same_block, &newer_first] {
+        let pinned_state = pinned.arc_finality_states[0].clone();
+        // Before the gate (unset, or a block below it) the deposit is refused.
+        for (height, compatibility) in [(10, legacy), (9, liveness)] {
+            let mut ledger = pinned.clone();
+            let err = propose(&mut ledger, height, compatibility)
+                .expect_err("historical rule strands the deposit");
+            assert_eq!(err.0, "pfusdc_arc_finality_state_rejected");
+            assert_eq!(&ledger, pinned);
+        }
+        let mut ledger = pinned.clone();
+        propose(&mut ledger, 10, liveness).expect("deposit is admitted from the gate");
+        assert_eq!(
+            ledger.arc_finality_states[0], pinned_state,
+            "pinned finality neither moves back nor changes"
+        );
+        assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+        assert_eq!(
+            ledger.vault_bridge_deposits[0].evidence.deposit_id,
+            values.deposit_id
+        );
+        let err = propose(&mut ledger, 11, liveness).expect_err("deposit replay");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    }
+
+    // Outside the pinned validator set the deposit is still refused.
+    let mut rotated = newer_first.clone();
+    rotated.arc_finality_states[0].validator_set_commitment = "e2".repeat(32);
+    let err = propose(&mut rotated, 10, liveness).expect_err("previous validator set");
+    assert_eq!(err.0, "pfusdc_arc_finality_state_rejected");
+    // A different block at the pinned height is a conflict.
+    let mut conflicting = same_block.clone();
+    conflicting.arc_finality_states[0].latest_block_hash = "e3".repeat(32);
+    let err = propose(&mut conflicting, 10, liveness).expect_err("conflicting pinned block");
+    assert_eq!(err.0, "pfusdc_arc_finality_state_rejected");
+}
+
+#[test]
+fn arc_expired_unclaimed_deposit_is_renewed_with_its_real_proof_from_the_liveness_gate() {
+    let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
+        .expect("first proposal");
+    let finality = ledger.arc_finality_states[0].clone();
+    let first = ledger.vault_bridge_deposits[0].clone();
+
+    let expired_height = operation.expires_at_height + 1;
+    let mut renewal = operation.clone();
+    renewal.expires_at_height = expired_height + 1_000;
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger.clone(),
+        &renewal,
+        expired_height,
+        AssetExecutionCompatibility::strict(),
+    )
+    .expect_err("historical rule strands the expired deposit");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect("expired unclaimed Arc deposit is proposed again");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+    let renewed = &ledger.vault_bridge_deposits[0];
+    assert_eq!(renewed.evidence, first.evidence);
+    assert_eq!(renewed.evidence_root, first.evidence_root);
+    assert_eq!(renewed.submitted_at_height, expired_height);
+    assert_eq!(renewed.expires_at_height, expired_height + 1_000);
+    assert_eq!(renewed.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+    assert_eq!(ledger.arc_finality_states[0], finality);
+}
+
+#[test]
+fn arc_deposit_is_single_use_across_assets_sharing_the_arc_route() {
+    let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    // A second NAV asset governed by the same Arc route profile.
+    let original = ledger.nav_assets[0].clone();
+    let other_asset_id = "b7".repeat(48);
+    let other_asset = NavTrackedAsset::new(
+        other_asset_id.clone(),
+        original.issuer.clone(),
+        original.issuer.clone(),
+        original.proof_profile.clone(),
+        "USDC_ATOMS",
+        original.issuer.clone(),
+    )
+    .expect("second Arc NAV asset");
+    ledger.nav_assets.push(other_asset);
+    let mut other = operation.clone();
+    other.asset_id = other_asset_id;
+
+    // On its own the second asset can take the deposit: the proof binds the
+    // route, not the asset.
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger.clone(),
+        &other,
+        10,
+        liveness,
+    )
+    .expect("the route proof is valid for either asset");
+
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
+        .expect("first asset records the deposit");
+    let before = ledger.clone();
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other,
+        11,
+        liveness,
+    )
+    .expect_err("second asset replays the same Arc deposit");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger, before);
+
+    // Expiry does not release the deposit to another asset.
+    let expired_height = operation.expires_at_height + 1;
+    let mut other_renewal = other.clone();
+    other_renewal.expires_at_height = expired_height + 1_000;
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other_renewal,
+        expired_height,
+        liveness,
+    )
+    .expect_err("another asset cannot take over an expired deposit");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger, before);
+
+    // The original asset renews its own expired record.
+    let mut renewal = operation.clone();
+    renewal.expires_at_height = expired_height + 1_000;
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect("renewal on the original asset");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+    assert_eq!(ledger.vault_bridge_deposits[0].asset_id, operation.asset_id);
+    assert_eq!(ledger.vault_bridge_deposits[0].submitted_at_height, expired_height);
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other_renewal,
+        expired_height + 1,
+        liveness,
+    )
+    .expect_err("still single-use after the renewal");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+}
+
+#[test]
+fn arc_expired_deposit_is_renewed_after_a_later_validator_set_rotation() {
+    let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
+        .expect("admitted under validator set A");
+    let set_a = ledger.arc_finality_states[0].validator_set_commitment.clone();
+
+    // A later Arc block rotated the validator set A -> B.
+    let state = &mut ledger.arc_finality_states[0];
+    state.latest_block_height += 40;
+    state.latest_block_hash = "e4".repeat(32);
+    state.validator_set_commitment = "e5".repeat(32);
+    state.latest_block_validator_set_commitment_in = Some(set_a);
+    let rotated_finality = ledger.arc_finality_states[0].clone();
+
+    let expired_height = operation.expires_at_height + 1;
+    let mut renewal = operation.clone();
+    renewal.expires_at_height = expired_height + 1_000;
+
+    // Without the admitted record the same proof is outside the active set.
+    let mut never_admitted = ledger.clone();
+    never_admitted.vault_bridge_deposits.clear();
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut never_admitted,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect_err("a new deposit signed by the replaced validator set");
+    assert_eq!(err.0, "pfusdc_arc_finality_state_rejected");
+
+    // Neither expired nor past the snapshot age: still a duplicate.
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger.clone(),
+        &renewal,
+        11,
+        liveness,
+    )
+    .expect_err("live record is not renewable");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect("the admitted deposit is renewed after the rotation");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+    let renewed = &ledger.vault_bridge_deposits[0];
+    assert_eq!(renewed.submitted_at_height, expired_height);
+    assert_eq!(renewed.expires_at_height, expired_height + 1_000);
+    assert_eq!(renewed.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+    assert_eq!(
+        ledger.arc_finality_states[0], rotated_finality,
+        "a renewal never moves the pinned finality"
+    );
+}
+
 #[test]
 fn arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations() {
     let route: postfiat_types::VaultBridgeRouteProfileV1 = serde_json::from_slice(include_bytes!(
@@ -2634,6 +3109,8 @@ fn lane_c_ethereum_finality_claim_credits_spendable_directly_and_skips_bonded_es
     ledger.nav_assets.push(nav_asset);
     ledger.vault_bridge_deposits.push(deposit);
 
+    let unclaimed_ledger = ledger.clone();
+
     // (a)+(b): claim credits spendable balance with no escrow campaign.
     let claim = VaultBridgeDepositClaimOperation {
         claimer: recipient.clone(),
@@ -2681,6 +3158,63 @@ fn lane_c_ethereum_finality_claim_credits_spendable_directly_and_skips_bonded_es
         "unexpected replay rejection code: {}",
         err.0
     );
+
+    // (d): from the deposit liveness gate an expired record can be proposed
+    // again only while it is unclaimed. A claimed deposit is refused by the
+    // replay guard; the unclaimed one passes it and goes on to proof
+    // verification (which this placeholder proof then fails).
+    let record = ledger.vault_bridge_deposits[0].clone();
+    let renewal_height = record.expires_at_height + 1;
+    let renewal = VaultBridgeDepositProposeOperation {
+        proposer: "proof-proposer".to_string(),
+        asset_id: record.asset_id.clone(),
+        evidence_root: record.evidence_root.clone(),
+        evidence: record.evidence.clone(),
+        policy_hash: record.policy_hash.clone(),
+        source_proof_kind: record.source_proof_kind.clone(),
+        source_proof_hash: record.source_proof_hash.clone(),
+        source_public_values_hash: record.source_public_values_hash.clone(),
+        source_proof_bytes: vec![1],
+        source_public_values: vec![1],
+        expires_at_height: renewal_height + 1_000,
+    };
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(renewal_height));
+    let mut claimed_ledger = ledger.clone();
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut claimed_ledger,
+        &renewal,
+        renewal_height,
+        liveness,
+    )
+    .expect_err("a claimed deposit must never be proposed again");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert!(err.1.contains("already claimed"), "{}", err.1);
+    assert_eq!(claimed_ledger, ledger);
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut unclaimed_ledger.clone(),
+        &renewal,
+        renewal_height,
+        liveness,
+    )
+    .expect_err("placeholder proof bytes do not verify");
+    assert!(
+        !err.0.starts_with("duplicate_"),
+        "an expired unclaimed deposit passes the replay guard: {} {}",
+        err.0,
+        err.1
+    );
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut unclaimed_ledger.clone(),
+        &renewal,
+        renewal_height,
+        AssetExecutionCompatibility::strict(),
+    )
+    .expect_err("historical rule");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
 
     // (c): deposit registration must detect the replayed source nullifier.
     let replay_nullifier = source_nullifier;

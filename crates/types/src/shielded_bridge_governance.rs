@@ -66,6 +66,14 @@ pub const GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT: &str =
     "nft_scaling_v1_activation_height";
 pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
     "asset_gate_v1_activation_height";
+pub const GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT: &str =
+    "dex_fill_budget_v1_activation_height";
+/// Orchard deposit binding gate (one-way, earliest committed height wins): from
+/// this height a native Orchard deposit's funding transfer must sign the digest
+/// of its Orchard action, and an AssetOrchard ingress burn must sign
+/// `orchard_delivery` on every genesis profile.
+pub const GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT: &str =
+    "orchard_deposit_binding_v1_activation_height";
 /// NAVCoin vault safety gate (one-way, earliest committed height wins): from
 /// this height primary redemption and NAV redeem settlement round the base
 /// value down, backing capacity rounds the required backing up, the alignment
@@ -73,6 +81,16 @@ pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// Vault-bridge deposit liveness gate (one-way, earliest committed height
+/// wins): from this height a pfUSDC Arc ingress proof for the pinned Arc block
+/// or an older one under the pinned validator set is admitted (so several
+/// deposits of one Arc block, and a late older deposit, can all be proposed),
+/// and an expired, unclaimed deposit record can be proposed again with the
+/// same evidence. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT: &str =
+    "vault_bridge_deposit_liveness_v1_activation_height";
+pub const GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT: &str =
+    "pfusdc_arc_recovery_v1_activation_height";
 /// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
 /// height wins): from this height `asset_orchard_ingress_v2` must carry a valid
 /// `commitment_opening` whose Sinsemilla commitment under the chain's pool
@@ -117,6 +135,17 @@ pub const GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT: &str =
 /// genesis value (`Genesis::fastpay_recovery_v2_activation_height`) wins over it.
 pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
     "fastpay_recovery_v2_activation_height";
+pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_pruning_v1_activation_height";
+pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
+    "escrow_security_v2_activation_height";
+/// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement gate.
+pub const GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT: &str =
+    "solana_epoch_history_bounds_v1_activation_height";
+/// NAVCoin strict valuation-unit scaling gate: fixed `10^6` for `usdc`/`micro_usd`
+/// and explicit rejection of unknown/overflowing valuation units.
+pub const GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_valuation_scale_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1156,6 +1185,9 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
+                if state.deposit_refunds_enabled && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
+                    return Err("Arc refunds require a bootstrap-bound route amendment".into());
+                }
                 let expected_route_binding =
                     vault_bridge_route_binding(&profile_hash, self.profile.route_epoch)?;
                 if state.route_profile_hash != profile_hash
@@ -2004,6 +2036,27 @@ impl GovernanceState {
         self.earliest_amendment_value(GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT)
     }
 
+    /// Execution gate for the vault-bridge deposit liveness rules; one-way.
+    pub fn vault_bridge_deposit_liveness_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+    pub fn pfusdc_arc_recovery_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn dex_fill_budget_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for `orchard_deposit_binding_v1`; one-way.
+    pub fn orchard_deposit_binding_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT)
+    }
+
     /// Execution gate for the NAVCoin vault safety rules; one-way.
     pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
@@ -2041,6 +2094,25 @@ impl GovernanceState {
     /// Execution gate for FastPay recovery v2; one-way.
     pub fn fastpay_recovery_v2_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT)
+    }
+    pub fn fastpay_pruning_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT)
+    }
+
+    pub fn solana_epoch_history_bounds_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn navcoin_valuation_scale_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+        )
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

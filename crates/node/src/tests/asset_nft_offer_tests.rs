@@ -512,7 +512,7 @@
                 recipient: recipient.clone(),
                 asset_id: asset_id.clone(),
                 amount: 35,
-                condition: "node-issued-secret".to_string(),
+                condition: postfiat_types::escrow_condition_hash("node-issued-secret").unwrap(),
                 finish_after: 3,
                 cancel_after: 6,
             });
@@ -911,7 +911,7 @@
             right_recipient: pft_owner.clone(),
             right_asset_id: asset_id.clone(),
             right_amount: 30,
-            condition: "atomic-shared-secret".to_string(),
+            condition: postfiat_types::escrow_condition_hash("atomic-shared-secret").unwrap(),
             finish_after: 3,
             cancel_after: 8,
             left_sequence: None,
@@ -936,7 +936,7 @@
         assert_ne!(template.left.escrow_id, template.right.escrow_id);
         assert_eq!(
             template.condition_hash,
-            postfiat_types::escrow_condition_hash("atomic-shared-secret")
+            postfiat_types::escrow_condition_hash(&template.condition)
                 .expect("condition hash")
         );
 

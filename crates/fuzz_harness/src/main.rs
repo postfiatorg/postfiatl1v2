@@ -238,6 +238,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
         amount: 7,
         fee: MIN_TRANSFER_FEE,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     let valid = SignedTransfer {
@@ -937,6 +938,7 @@ fn signed_fuzz_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())?;
     Ok(SignedTransfer {

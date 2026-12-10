@@ -162,51 +162,121 @@ fn verify(c: &C, batch: &GovernanceActionBatch, slot: u64, gate: bool) -> io::Re
     )
 }
 
-/// Every plain amendment kind the Cobalt validation accepts, in its order.
-fn plain_kinds() -> Vec<&'static str> {
-    vec![
-        postfiat_types::GOVERNANCE_KIND_VALIDATOR_SET,
-        postfiat_types::GOVERNANCE_KIND_CRYPTO_POLICY,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
-        postfiat_types::GOVERNANCE_KIND_AUTHORITY_MODE,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
-        postfiat_types::SOLANA_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
-        postfiat_types::PQ_REHEARSAL_V1,
-        postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
-        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_ORCHARD_POOL_PAUSE,
-        postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
-    ]
+#[test]
+fn escrow_security_v2_signed_schedule_on_legacy_genesis() {
+    let root = unique_test_dir("escrow-security-v2-governance");
+    let dir = root.join("validator-0");
+    let genesis = Genesis::new("escrow-security-legacy");
+    assert_eq!(genesis.escrow_security_v2_activation_height, None);
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone()).unwrap();
+    let chain = initialized_chain(root, dir, 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&chain, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    for height in [10, 11] {
+        assert_eq!(
+            governance_amendment_lifecycle_rejection(&batch.amendments[0], height)
+                .unwrap()
+                .0,
+            "invalid_escrow_security_v2_activation_height"
+        );
+    }
+    assert!(slot < 10);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        genesis_hash(&chain.store.read_genesis().unwrap()),
+        genesis_hash(&genesis)
+    );
+    let governance = chain.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &genesis,
+            &governance,
+        ),
+    ] {
+        assert_eq!(rules.escrow_security_v2_activation_height, Some(10));
+    }
+    let mut explicit = genesis;
+    explicit.escrow_security_v2_activation_height = Some(20);
+    assert_eq!(
+        postfiat_types::escrow_security_v2_activation_height(&explicit, &governance),
+        Some(20)
+    );
 }
 
+/// Every plain amendment kind the Cobalt validation accepts, in its order, by
+/// constant name (for the source comparison) and by value.
+macro_rules! plain_kind_table {
+    ($($kind:ident),* $(,)?) => {
+        fn plain_kinds() -> Vec<&'static str> {
+            vec![$(postfiat_types::$kind),*]
+        }
+
+        fn plain_kind_names() -> Vec<&'static str> {
+            vec![$(stringify!($kind)),*]
+        }
+    };
+}
+
+plain_kind_table!(
+    GOVERNANCE_KIND_VALIDATOR_SET,
+    GOVERNANCE_KIND_CRYPTO_POLICY,
+    GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
+    GOVERNANCE_KIND_AUTHORITY_MODE,
+    GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
+    SOLANA_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
+    PQ_REHEARSAL_V1,
+    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
+    GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_ORCHARD_POOL_PAUSE,
+    GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
+);
+
 /// The list above is the whole plain-kind match in the Cobalt validation:
-/// adding a kind there without adding it here fails this test.
+/// adding, removing or renaming a kind there without doing the same here fails
+/// this test.
 #[test]
 fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
     let source = include_str!("../../../consensus_cobalt/src/internal_validation.rs");
@@ -214,12 +284,22 @@ fn governance_bft_kind_list_matches_the_cobalt_whitelist() {
         .rfind("    match kind {\n        GOVERNANCE_KIND_VALIDATOR_SET")
         .unwrap();
     let end = start + source[start..].find("=> Ok(()),").unwrap();
-    let arms = source[start..end].matches("GOVERNANCE_KIND_").count()
-        + source[start..end]
-            .matches("SOLANA_ACTIVATION_HEIGHT")
-            .count()
-        + source[start..end].matches("PQ_REHEARSAL_V1").count();
-    assert_eq!(arms, plain_kinds().len());
+    let arms: Vec<&str> = source[start..end]
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| {
+            token.starts_with("GOVERNANCE_KIND_")
+                || *token == "SOLANA_ACTIVATION_HEIGHT"
+                || *token == "PQ_REHEARSAL_V1"
+        })
+        .collect();
+    let names = plain_kind_names();
+    let arm_set: std::collections::BTreeSet<&str> = arms.iter().copied().collect();
+    let name_set: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(arm_set.len(), arms.len(), "duplicate arm in the Cobalt match");
+    assert_eq!(name_set.len(), names.len(), "duplicate kind in plain_kinds");
+    assert_eq!(arm_set, name_set);
+    let values: std::collections::BTreeSet<&str> = plain_kinds().into_iter().collect();
+    assert_eq!(values.len(), names.len(), "two kind constants share a value");
 }
 
 /// For every plain kind: without the rule a quorum of 4 of 6 passes the

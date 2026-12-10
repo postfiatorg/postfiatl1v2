@@ -1,11 +1,75 @@
 'use strict';
 
+const { isIP } = require('net');
 const { rpcTransportError } = require('./rpc-transport-errors');
 const {
     parseJsonPreservingUnsafeIntegers,
     parseJsonWithBigInts,
     stringifyJsonWithBigInts,
 } = require('./json-exact');
+
+const REPLICA_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const REPLICA_HOSTNAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+function parseReadReplicas(value) {
+    if (value === undefined || value === null) return [];
+    if (typeof value !== 'string') {
+        throw new Error('invalid RPC_READ_REPLICAS: expected a string');
+    }
+    return value.split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+            const eq = part.indexOf('=');
+            if (eq <= 0) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            const validatorId = part.slice(0, eq);
+            const endpoint = part.slice(eq + 1);
+            if (!REPLICA_ID_PATTERN.test(validatorId) || !endpoint || /\s/.test(endpoint)) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            let host;
+            let portStr;
+            if (endpoint.startsWith('[')) {
+                const closeBracket = endpoint.indexOf(']');
+                if (closeBracket <= 1 || endpoint[closeBracket + 1] !== ':') {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                host = endpoint.slice(1, closeBracket);
+                if (isIP(host) !== 6) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                portStr = endpoint.slice(closeBracket + 2);
+            } else {
+                if (endpoint.includes('[') || endpoint.includes(']')) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                const colon = endpoint.lastIndexOf(':');
+                if (colon <= 0) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                host = endpoint.slice(0, colon);
+                if (
+                    !host
+                    || host.length > 253
+                    || host.includes(':')
+                    || (isIP(host) !== 4 && !REPLICA_HOSTNAME_PATTERN.test(host))
+                ) {
+                    throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+                }
+                portStr = endpoint.slice(colon + 1);
+            }
+            if (!/^[0-9]+$/.test(portStr)) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            const port = Number.parseInt(portStr, 10);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                throw new Error(`invalid RPC_READ_REPLICAS entry: ${part}`);
+            }
+            return { validatorId, host, port };
+        });
+}
 
 function create(runtime) {
     const { A651_ASSET_ID,
@@ -1396,6 +1460,90 @@ wss } = runtime;
     function clearUnhealthyEndpoints() {
         unhealthyEndpoints.clear();
         forwardRoundRobinIndex = 0;
+        replicaRoundRobinIndex = 0;
+    }
+
+    // Read replicas (RPC_READ_REPLICAS, same form as RPC_FLEET): non-voting
+    // followers that answer committed-state reads from their own store. A
+    // validator's rpc-serve shares one database file with consensus, so wallet
+    // reads sent there take turns with block production. With replicas set,
+    // the reads below go to a replica first and reach a validator only when
+    // the replica declines (it is behind, wedged/overloaded, or does not serve
+    // the method) or cannot be reached. Unset: every read goes to the
+    // validators, as before.
+    const READ_REPLICAS = parseReadReplicas(
+        runtime.RPC_READ_REPLICAS !== undefined
+            ? runtime.RPC_READ_REPLICAS
+            : process.env.RPC_READ_REPLICAS,
+    );
+    if (READ_REPLICAS.length > 0) {
+        const activeValidators = RPC_FLEET_CONFIGURED && Array.isArray(RPC_FLEET)
+            ? RPC_FLEET
+            : (typeof RPC_HOST === 'string' && RPC_HOST.length > 0 && Number.isInteger(RPC_PORT)
+                ? [{ host: RPC_HOST, port: RPC_PORT }]
+                : []);
+        for (const replica of READ_REPLICAS) {
+            if (activeValidators.some((v) => v && v.host === replica.host && v.port === replica.port)) {
+                throw new Error(
+                    `invalid RPC_READ_REPLICAS entry: ${replica.validatorId} overlaps validator endpoint ${replica.host}:${replica.port}`,
+                );
+            }
+        }
+    }
+    const REPLICA_READ_METHODS = new Set([
+        'account', 'account_assets', 'account_bridge_holds', 'account_escrows',
+        'account_lines', 'account_nfts', 'account_offers', 'account_tx',
+        'asset_info', 'blocks', 'book_offers', 'bridge_status', 'fee', 'ledger',
+        'nav_reserve_proof_status', 'navcoin_bridge_routes',
+        'navcoin_bridge_supply_status', 'receipts', 'tx', 'validators',
+        'vault_bridge_route', 'vault_bridge_status',
+    ]);
+    const REPLICA_DECLINE_CODES = new Set([
+        'replica_lagging',
+        'method_not_served_by_profile',
+        'rpc_rate_limited',
+        'storage_unavailable',
+        'rpc_child_timeout',
+        'rpc_server_error',
+    ]);
+    let replicaRoundRobinIndex = 0;
+
+    function isReadReplicaEndpoint(endpoint) {
+        if (!endpoint || READ_REPLICAS.length === 0) return false;
+        return READ_REPLICAS.some(
+            (replica) => replica.host === endpoint.host && replica.port === endpoint.port,
+        );
+    }
+
+    function replicaForRead(method) {
+        if (READ_REPLICAS.length === 0 || !REPLICA_READ_METHODS.has(method)) return null;
+        const replica = READ_REPLICAS[replicaRoundRobinIndex % READ_REPLICAS.length];
+        replicaRoundRobinIndex = (replicaRoundRobinIndex + 1) % READ_REPLICAS.length;
+        return replica;
+    }
+
+    // The replica's reply line, or null when a validator must answer instead.
+    async function replicaReadLine(replica, request, timeoutMs, channel) {
+        try {
+            const line = await rpcTcpRequestLine(replica.host, replica.port, request, timeoutMs, channel);
+            const parsed = JSON.parse(line);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+            const expectedVersion = typeof request?.version === 'string' && request.version.length > 0
+                ? request.version
+                : 'postfiat-local-rpc-v1';
+            if (parsed.version !== expectedVersion) return null;
+            if (typeof parsed.ok !== 'boolean') return null;
+            if (parsed.ok === true) {
+                if (!Object.prototype.hasOwnProperty.call(parsed, 'result')) return null;
+                return line;
+            }
+            const err = parsed.error;
+            if (!err || typeof err !== 'object' || Array.isArray(err)) return null;
+            if (typeof err.code !== 'string' || err.code.length === 0) return null;
+            return REPLICA_DECLINE_CODES.has(err.code) ? null : line;
+        } catch (_) {
+            return null;
+        }
     }
 
     function orderedForwardCandidates(fleet = RPC_FLEET, now = upstreamClockMs()) {
@@ -1432,6 +1580,13 @@ wss } = runtime;
     }
 
     async function rpcForwardLine(request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', preferredEndpoint = null) {
+        if (isReadReplicaEndpoint(preferredEndpoint)) {
+            if (REPLICA_READ_METHODS.has(request?.method)) {
+                const line = await replicaReadLine(preferredEndpoint, request, timeoutMs, channel);
+                if (line !== null) return { line, endpoint: preferredEndpoint };
+            }
+            preferredEndpoint = null;
+        }
         const candidates = failoverCandidatesForEndpoint(preferredEndpoint, RPC_FLEET);
         let lastError = null;
         for (const endpoint of candidates) {
@@ -1595,6 +1750,8 @@ wss } = runtime;
         if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3', 'owned_cancel_attest_v3'].includes(method)) {
             throw new Error(`${method} requires request-aware routing`);
         }
+        const replica = replicaForRead(method);
+        if (replica) return { endpoint: replica, route: null };
         if (!RPC_FLEET_CONFIGURED) {
             return {
                 endpoint: { validatorId: 'primary', host: RPC_HOST, port: RPC_PORT },
@@ -1742,6 +1899,37 @@ wss } = runtime;
     }
 
     async function readFleetRpcMajority(method, params, timeoutMs = WALLET_SUBSCRIPTION_READ_TIMEOUT_MS) {
+        const replica = replicaForRead(method);
+        if (replica) {
+            const line = await replicaReadLine(replica, {
+                version: 'postfiat-local-rpc-v1',
+                id: `proxy-live-${method}-${replica.validatorId}-${Date.now()}`,
+                method,
+                params,
+            }, timeoutMs, 'default');
+            let response = null;
+            try { response = line === null ? null : parseJsonPreservingUnsafeIntegers(line); } catch (_) { response = null; }
+            if (response && typeof response === 'object' && !Array.isArray(response)) {
+                const source = {
+                    method,
+                    consensus_count: response.ok === true ? 1 : 0,
+                    fleet_count: 1,
+                    validators: [replica.validatorId],
+                    read_replica: true,
+                };
+                return response.ok === true
+                    ? { ok: true, result: JSON.parse(readGroupKey(method, response.result || null)), source, error: null }
+                    : {
+                        ok: false,
+                        result: null,
+                        source,
+                        error: {
+                            code: 'proxy_wallet_feed_read_failed',
+                            message: conciseRpcError(response.error, `${method} unavailable from read replica`),
+                        },
+                    };
+            }
+        }
         const reads = RPC_FLEET.map(async (endpoint) => {
             const request = {
                 version: 'postfiat-local-rpc-v1',
@@ -2059,21 +2247,25 @@ wss } = runtime;
 
     function sendWalletNotification(ws, subscription, snapshot, reason) {
         if (ws.readyState !== 1 || subscription.stopped) return;
-        ws.send(JSON.stringify({
-            version: 'postfiat-local-rpc-v1',
-            method: 'wallet_update',
-            params: {
-                subscription_id: subscription.id,
-                reason,
-                interval_ms: subscription.params.interval_ms,
-                snapshot,
-            },
-            events: [{
-                event_type: 'proxy_wallet_feed',
-                subject: subscription.id,
-                message: 'wallet snapshot changed',
-            }],
-        }));
+        try {
+            ws.send(JSON.stringify({
+                version: 'postfiat-local-rpc-v1',
+                method: 'wallet_update',
+                params: {
+                    subscription_id: subscription.id,
+                    reason,
+                    interval_ms: subscription.params.interval_ms,
+                    snapshot,
+                },
+                events: [{
+                    event_type: 'proxy_wallet_feed',
+                    subject: subscription.id,
+                    message: 'wallet snapshot changed',
+                }],
+            }));
+        } catch (_) {
+            // Socket closed concurrently while pushing a notification.
+        }
     }
 
     function startWalletSubscription(ws, request, subscriptions) {
@@ -2810,7 +3002,11 @@ FINALITY_MEMPOOL_SUBMIT_METHODS,
 FINALITY_UPSTREAM_CHANNEL,
 MempoolSubmitGate,
 PLAIN_MEMPOOL_SUBMIT_METHODS,
+READ_REPLICAS,
+REPLICA_DECLINE_CODES,
+REPLICA_READ_METHODS,
 mempoolSubmitKind,
+parseReadReplicas,
 stopUpstreamRpc,
 UpstreamRpcLanePool,
 addProxyRouteEvent,
@@ -2862,4 +3058,4 @@ waitForFastpayConvergedGroup,
 walletSnapshotDigest };
 }
 
-module.exports = { create };
+module.exports = { create, parseReadReplicas };

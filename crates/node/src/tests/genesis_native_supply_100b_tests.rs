@@ -186,7 +186,7 @@ fn genesis_file_and_topology_support_100b_supply_with_30b_external_lane() {
     fs::create_dir_all(&root).expect("create root dir");
 
     // Plain 100B genesis file (no external lanes).
-    let plain_genesis = Genesis::new_with_validator_count("postfiat-mainnet-plain", 4)
+    let plain_genesis = Genesis::for_new_chain("postfiat-mainnet-plain", 4)
         .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
     let plain_genesis_path = root.join("plain-genesis.json");
     fs::write(

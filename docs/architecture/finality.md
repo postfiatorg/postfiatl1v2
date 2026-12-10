@@ -57,9 +57,16 @@ a conflicting state transition.
 
 Prepare, precommit, and timeout authorization share one durable round floor:
 the maximum of their three persisted high-water marks. Every phase rejects a
-round below that floor; phases at the same round may still complete. The floor
-is derived from the existing state fields, including after restart or snapshot
-restore. Authorization persists the new state before returning a signature.
+round below that floor, and since PR `#666` (`ca25d7d93`,
+`require_consensus_v2_monotone_round` in
+`crates/ordering_fast/src/consensus_v2.rs:1450` and
+`crates/node/src/validator_signer_guard.rs`), signing a timeout at view `r`
+enforces atomic view abort by refusing any fresh prepare or precommit vote at
+view `r` (while exact idempotent retries of previously authorized votes remain
+permitted by `validator_signer_guard` and `prepare(r) -> precommit(r) -> timeout(r)`
+remains valid). The floor and view-abort rule are derived from the existing
+state fields, including after restart or snapshot restore. Authorization
+persists the new state before returning a signature.
 The production transport uses these same types and store calls from
 `crates/ordering_fast`; the ordering crate is no longer merely a disconnected
 reference model for activated consensus v2.

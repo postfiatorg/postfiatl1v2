@@ -1251,8 +1251,10 @@ fn try_load_fastpay_state_cached(
     take_ownership: bool,
     outer_lease_held: bool,
 ) -> io::Result<Option<LoadedFastPayState>> {
-    // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
-    // O(1) WAL head hash without opening redb or acquiring a writer lease.
+    // Check the <256 B tip-generation sidecar + stat(db_path) + O(1) WAL head
+    // hash. This helper opens no redb handle itself; its caller
+    // `lock_and_load_fastpay_state` has already taken the redb lease when a
+    // transactional database exists.
     let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
         return Ok(None);
     };
@@ -1337,22 +1339,9 @@ fn lock_and_load_fastpay_state(
     let uses_keyed_ledger = false;
 
     let transactional_mode = store.storage_backend_mode()?.is_transactional();
-    if !uses_keyed_ledger && transactional_mode {
-        let mutation_lock = store.lock_ordered_commit()?;
-        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, false)? {
-            return Ok((
-                FastPayOperationGuard {
-                    _mutation_lock: mutation_lock,
-                    _store_lease: None,
-                },
-                cached,
-            ));
-        }
-        // Cache miss: drop `.ordered-commit.lock` before acquiring the redb
-        // writer lease so we never invert lock order with `status()` or commits.
-        drop(mutation_lock);
-    }
-
+    // Take the redb lease before `.ordered-commit.lock` even on a ledger cache
+    // hit: every caller checks its signer through the validator registry and
+    // governance under the guard, and those reads open redb.
     let lease_start = std::time::Instant::now();
     let store_lease = if uses_keyed_ledger {
         // Keyed-ledger always requires the transactional store; surface any
@@ -2466,6 +2455,7 @@ pub(super) fn owned_recovery_capabilities_v3_locked(
     let height = fastpay_height(store)?;
     let committee = active_fastpay_recovery_committee(&ledger, height)?;
     let report = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+        mint_version: ledger.fastpay_mint_version,
         schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
         domain: owned_certificate_domain_v3(store.data_dir())?,
         committee_epoch: committee.committee_epoch,
@@ -3087,6 +3077,14 @@ fn rollback_fastpay_speculative_effect(
         ));
     }
     let mut scratch = LedgerState::empty();
+    scratch.fastpay_mint_version = ledger.fastpay_mint_version;
+    if scratch.fastpay_mint_version.is_some() {
+        // Reconstruct the live fences the mint saw before this effect was recorded.
+        scratch
+            .fastpay_version_fences
+            .clone_from(&ledger.fastpay_version_fences);
+        scratch.fastpay_version_fences.pop();
+    }
     if ledger.everyday_key_owners.is_some() {
         // Invert the journal using the same account authority as the forward
         // execution. The legacy scratch ledger intentionally has no accounts.

@@ -224,6 +224,8 @@ pub struct Engine {
     parked: bool,
     // A held inode prevents reuse while a parked process can still reference it.
     writer_generation: Option<File>,
+    // Length of every live WAL segment when this handle last parked.
+    parked_wal: Option<Vec<(u64, i64, i64)>>,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -515,6 +517,7 @@ impl Engine {
             _lock: lock,
             parked: false,
             writer_generation: None,
+            parked_wal: None,
             session: Arc::new(()),
             base: view.snapshot(),
             commitment: pack.commitment,
@@ -536,6 +539,7 @@ impl Engine {
             reclaim: vec![],
             retired,
         };
+        db.track_index();
         for (h, p) in names {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
@@ -578,6 +582,24 @@ impl Engine {
         }
         db.collect()?;
         Ok(db)
+    }
+    fn track_index(&self) {
+        self.view.config.set_index_rows(self.view.rows);
+    }
+    /// Engine-owned memory currently charged against [`Limits::resident`].
+    pub fn memory_usage(&self) -> MemoryUsage {
+        self.view.config.memory_usage()
+    }
+    /// Report the bytes of decoded state the host keeps resident for this
+    /// engine. They count against [`Limits::resident`] until replaced, so a
+    /// host whose state outgrows the budget fails its next reservation.
+    pub fn set_host_state_bytes(&self, bytes: usize) {
+        self.view.config.set_host_state_bytes(bytes);
+    }
+    /// The engine's configuration. Its clones share this engine's memory
+    /// accounting.
+    pub fn config(&self) -> &Config {
+        &self.view.config
     }
     /// Height of the installed checkpoint generation.
     pub fn installed_manifest(&self) -> [u8; 32] {
@@ -720,6 +742,7 @@ impl Engine {
                     self.segment_sums.entry(first).or_default().update(&record);
                     self.tip_record = Some(tip_record);
                     self.view = view;
+                    self.track_index();
                     self.tip_evidence = Some(e);
                     ancestry.observe(self.view.height, self.view.id)?;
                     pos += total;
@@ -838,11 +861,24 @@ impl Engine {
             for worker in self.reclaim.drain(..) {
                 worker.join().map_err(|_| bad("index retirement failed"))?;
             }
+            use std::os::unix::fs::MetadataExt;
             if self.writer_generation.is_none() {
                 self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
             }
+            self.parked_wal = Some(
+                self.segments
+                    .iter()
+                    .map(|segment| {
+                        let meta = segment.file.metadata()?;
+                        Ok((meta.len(), meta.mtime(), meta.mtime_nsec()))
+                    })
+                    .collect::<Result<_>>()?,
+            );
             Ok(())
         })();
+        if result.is_err() {
+            self.parked_wal = None;
+        }
         // Even a stopped writer must release the lease so recovery can open it.
         self.stopped |= result.is_err();
         self._lock.unlock()?;
@@ -851,6 +887,12 @@ impl Engine {
     }
 
     /// Return false with the lease released if the cached state needs a reopen.
+    ///
+    /// Another handle that opens the store removes `PARKED`. If that handle
+    /// wrote nothing, so the installed generation, every live WAL segment and
+    /// the tip record are exactly what this handle parked, this handle claims
+    /// the lease again and keeps its verified state. Any difference on disk
+    /// still stops this handle and requires a full open.
     pub fn resume_writer(&mut self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         if !self.parked {
@@ -872,13 +914,58 @@ impl Engine {
                 Err(e) => Err(e),
             }
         })();
-        if matches!(generation_matches, Ok(true)) {
+        let resumed = match generation_matches {
+            // Any failed check means the store may have changed: reopen.
+            Ok(false) => Ok(self.reclaim_unchanged().unwrap_or(false)),
+            other => other,
+        };
+        if matches!(resumed, Ok(true)) {
             self.parked = false;
         } else {
             self._lock.unlock()?;
-            self.stopped = matches!(generation_matches, Ok(false));
+            self.stopped = matches!(resumed, Ok(false));
         }
-        generation_matches
+        resumed
+    }
+
+    /// With the writer lock held, take the lease back from a handle that left
+    /// the durable state untouched. Removing its `PARKED` invalidates it, as open does.
+    fn reclaim_unchanged(&mut self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parked) = &self.parked_wal else {
+            return Ok(false);
+        };
+        self.check_durable_tip()?;
+        let mut live = 0;
+        for entry in fs::read_dir(self.dir.join("wal"))? {
+            let name = entry?.file_name();
+            let Some(h) = name.to_str().and_then(|n| u64::from_str_radix(n, 16).ok()) else {
+                return Ok(false);
+            };
+            live += usize::from(h > self.installed_height);
+        }
+        if live != self.segments.len() || parked.len() != self.segments.len() {
+            return Ok(false);
+        }
+        for (segment, (len, mtime, mtime_nsec)) in self.segments.iter().zip(parked) {
+            let held = segment.file.metadata()?;
+            let named = fs::symlink_metadata(segment_path(&self.dir, segment.start))?;
+            if !named.is_file()
+                || (named.dev(), named.ino()) != (held.dev(), held.ino())
+                || named.len() != *len
+                || (named.mtime(), named.mtime_nsec()) != (*mtime, *mtime_nsec)
+            {
+                return Ok(false);
+            }
+        }
+        match fs::remove_file(self.dir.join("PARKED")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        // The next park publishes a fresh generation for this handle.
+        self.writer_generation = None;
+        Ok(true)
     }
 
     fn active_segment(&self) -> Result<&Segment> {
@@ -913,6 +1000,10 @@ impl Engine {
     /// individually authenticated when read. This is not an archive scrub.
     pub fn verify_durable_tip(&self) -> Result<(u64, Hash, Hash)> {
         self.ready()?;
+        self.check_durable_tip()?;
+        Ok((self.view.height, self.view.id, self.view.wrapped()))
+    }
+    fn check_durable_tip(&self) -> Result<()> {
         if pack::pointer(&self.dir, "GENESIS")? != self.genesis
             || pack::pointer(&self.dir, "CURRENT")? != self.installed
         {
@@ -941,7 +1032,7 @@ impl Engine {
                 .ok_or_else(|| bad("missing durable tip location"))?
                 .verify(&self.dir)?;
         }
-        Ok((self.view.height, self.view.id, self.view.wrapped()))
+        Ok(())
     }
     /// Compute an unsigned candidate's wrapped root by staging only its changed
     /// paths. No WAL, witness, published view or retry evidence is modified.
@@ -998,6 +1089,24 @@ impl Engine {
 
     /// Verify, stage and durably publish the next evidence item.
     pub fn submit(&mut self, h: u64, id: Hash, e: &[u8]) -> Result<Tip> {
+        self.publish(h, id, e, None)
+    }
+    /// [`Engine::submit`] for a host that holds decoded state for the engine.
+    /// `host_bytes` is what the host will hold once this block is published.
+    /// The block is refused with nothing written when it grows engine-owned
+    /// memory and would leave no room for the next stage reservation. An
+    /// empty or shrinking block is never refused here. On success the report
+    /// is replaced, as by [`Engine::set_host_state_bytes`].
+    pub fn submit_with_host_state(
+        &mut self,
+        h: u64,
+        id: Hash,
+        e: &[u8],
+        host_bytes: usize,
+    ) -> Result<Tip> {
+        self.publish(h, id, e, Some(host_bytes))
+    }
+    fn publish(&mut self, h: u64, id: Hash, e: &[u8], host: Option<usize>) -> Result<Tip> {
         if self.stopped {
             return Err(bad("writer stopped; reopen and reconcile"));
         }
@@ -1034,6 +1143,23 @@ impl Engine {
             file.clone(),
             self.offset,
         )?;
+        // Every edit of this block is retained while a checkpoint is in
+        // flight, a delete as much as an insert. Check the memory this block
+        // leaves charged before any byte of it is durable.
+        let compacting = self.compacting.upgrade().is_some();
+        let retained = if compacting {
+            let overlay = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+            let added = patch
+                .iter()
+                .filter(|(path, _)| !overlay.contains_key(path))
+                .count();
+            overlay.len().saturating_add(added)
+        } else {
+            0
+        };
+        self.view
+            .config
+            .publication_fits(next.rows, retained, host)?;
         let tip_record = TipRecord::new(active_start, self.offset, &record)?;
         let end = self
             .offset
@@ -1072,16 +1198,17 @@ impl Engine {
             w.advance((self.view.height, self.view.id), tip)?;
             self.view.config.event("witness advance")?
         }
-        if self.compacting.upgrade().is_some() {
-            self.overlay
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(patch);
-        } else {
-            self.overlay
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+        {
+            let mut overlay = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+            if compacting {
+                overlay.extend(patch);
+            } else {
+                overlay.clear();
+            }
+            self.view.config.set_overlay_entries(overlay.len());
+        }
+        if let Some(host) = host {
+            self.view.config.set_host_state_bytes(host);
         }
         self.segment_sums
             .entry(active_start)
@@ -1090,6 +1217,7 @@ impl Engine {
         self.tip_record = Some(tip_record);
         self.tip_evidence = Some(retained);
         self.view = next;
+        self.track_index();
         self.offset = end;
         self.stopped = false;
         Ok(tip)
@@ -1112,6 +1240,7 @@ impl Engine {
         let cut = self.view.snapshot();
         let job = Arc::new(());
         self.overlay = Overlay::default();
+        self.view.config.set_overlay_entries(0);
         self.compacting = Arc::downgrade(&job);
         let _ = self.active_segment()?;
         self.stopped = true;
@@ -1312,7 +1441,13 @@ impl BuiltCheckpoint {
 type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
 fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     // Only changed paths enter this merge. A delete carries Tree::Empty.
-    let changes = std::mem::take(&mut *overlay.lock().unwrap_or_else(PoisonError::into_inner));
+    // The drained entries leave the retained charge here and are covered by
+    // the reservation below until they are merged.
+    let changes = {
+        let mut retained = overlay.lock().unwrap_or_else(PoisonError::into_inner);
+        c.set_overlay_entries(0);
+        std::mem::take(&mut *retained)
+    };
     let _merge = c.memory(
         changes
             .len()
@@ -1320,7 +1455,7 @@ fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     )?;
     let changes = changes.into_iter().collect::<Vec<_>>();
     // Reserve in small slabs before allocating branches. Once a slab is
-    // spent its resident branches are covered by the next RSS observation.
+    // spent its resident branches are covered by the per-row index charge.
     let slabs = (0..=rayon::current_num_threads())
         .map(|_| std::sync::Mutex::new((0usize, None)))
         .collect::<Vec<_>>();

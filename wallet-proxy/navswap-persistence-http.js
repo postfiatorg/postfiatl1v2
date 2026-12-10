@@ -1416,11 +1416,11 @@ wss } = runtime;
         // The local wallet is frequently reached through an SSH/tmux tunnel
         // whose browser-facing hostname cannot be known at service startup.
         // Accept only the exact HTTP(S) origin represented by Host (or the
-        // reverse proxy's X-Forwarded-Host); foreign origins remain forbidden.
-        const forwardedHost = String(req.headers['x-forwarded-host'] || '')
-            .split(',')[0]
-            .trim();
-        const requestHost = forwardedHost || String(req.headers.host || '').trim();
+        // reverse proxy's X-Forwarded-Host ONLY when the peer is trusted);
+        // foreign origins remain forbidden.
+        const requestHost = typeof runtime.requestHostForOriginCheck === 'function'
+            ? runtime.requestHostForOriginCheck(req)
+            : String(req.headers.host || '').trim();
         if (!requestHost) return false;
         try {
             const parsed = new URL(origin);

@@ -173,6 +173,15 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
     } else {
         ordered_batches.clear();
     }
+    // The block boundary of fastpay_pruning_v1 (height 1 on a new chain) is part of the post-state.
+    let mut ledger = ledger.clone();
+    postfiat_execution::begin_fastpay_pruning_block(
+        &mut ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block_height,
+        &[],
+    );
+    let ledger = &ledger;
     let validator_keys = read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))
         .expect("read activation validator keys");
     let certificate_validators =
@@ -537,6 +546,12 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
     );
     assert_eq!(amendment_receipts.len(), 1);
     assert!(amendment_receipts[0].accepted, "{amendment_receipts:?}");
+    postfiat_execution::begin_fastpay_pruning_block(
+        &mut ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(&genesis, &governance),
+        1,
+        &[],
+    );
     let amendment_journal = activation_test_journal(
         &store,
         &genesis,
@@ -1019,6 +1034,7 @@ fn ordered_history_v2_shadow_stays_exact_then_activation_stops_legacy_appends() 
         &[],
         false,
     );
+    let _lease = store.transactional_store_lease().expect("writer lease");
     let commit_lock = store.lock_ordered_commit().expect("lock first commit");
     write_ordered_commit_with_journal_locked(
         &store,
@@ -1065,6 +1081,7 @@ fn ordered_history_v2_shadow_stays_exact_then_activation_stops_legacy_appends() 
         &[],
         false,
     );
+    let _lease = store.transactional_store_lease().expect("writer lease");
     let commit_lock = store.lock_ordered_commit().expect("lock active commit");
     write_ordered_commit_with_journal_locked(
         &store,
@@ -4057,6 +4074,241 @@ fn keyed_ledger_read_parent_skips_cut_and_sync_fallback_advances_current() -> io
         crate::keyed_ledger::runtime::installed_height_for_test(&store, &genesis)?,
         5
     );
+    assert_ne!(
+        std::fs::read(dir.path().join("ledger-engine/CURRENT"))?,
+        initial_current
+    );
+    crate::keyed_ledger::forget_test_parent(dir.path())
+}
+
+/// Regression for the live stall: a validator applying blocks while sibling
+/// handles open the engine between blocks must keep its verified state (no
+/// full reopen, no replay), keep the installed cut close to the tip, apply
+/// each block in flat time, and never re-serialize genesis per block.
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
+    use crate::keyed_ledger::runtime::{
+        installed_height_for_test, parent, reopen_count_for_test, sibling_read_for_test,
+        CUT_REPLAY_BOUND_BLOCKS,
+    };
+    use postfiat_execution::{genesis_hash_thread_serialization_count, genesis_hash_uncached};
+    const BLOCKS: u64 = 48;
+    let dir = tempfile::tempdir()?;
+    let mut genesis = engine_test_genesis();
+    genesis.chain_id = "engine-live-stall-regression".into();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    assert_eq!(genesis_hash(&genesis), genesis_hash_uncached(&genesis));
+
+    // The live genesis is about 800 KB because of its root-account validator
+    // profile. A genesis valid without that feature caps every field, so the
+    // chain below runs on a small genesis and the hashing cost is measured on
+    // a document of the live size: the 20 calls per block of 48 blocks.
+    // Serializations are counted on this thread only, and a thread always
+    // keeps the genesis it hashed last, so concurrent tests that hash other
+    // geneses cannot change these counts.
+    let mut large = genesis.clone();
+    large.chain_id = format!("engine-live-stall-large-{}", "x".repeat(800_000));
+    let genesis_json_bytes = large.to_json().map_err(io::Error::other)?.len();
+    assert!(genesis_json_bytes >= 800_000);
+    let uncached = std::time::Instant::now();
+    let large_hash = genesis_hash_uncached(&large);
+    let uncached = uncached.elapsed();
+    let before = genesis_hash_thread_serialization_count();
+    let cached = std::time::Instant::now();
+    for _ in 0..20 * BLOCKS {
+        assert_eq!(genesis_hash(&large), large_hash);
+    }
+    let cached = cached.elapsed() / (20 * BLOCKS as u32);
+    let large_serializations = genesis_hash_thread_serialization_count() - before;
+    assert!(
+        large_serializations <= 1,
+        "{large_serializations} serializations for {} calls",
+        20 * BLOCKS
+    );
+    // A mutated large genesis must miss the memo and hash to its own value.
+    let mut mutated = large.clone();
+    mutated.chain_id.push('y');
+    assert_ne!(genesis_hash(&mutated), large_hash);
+    assert_eq!(genesis_hash(&mutated), genesis_hash_uncached(&mutated));
+    assert_eq!(genesis_hash(&large), large_hash);
+
+    // A sibling process reading the ledger: a separate engine handle that
+    // opens the store, takes the writer lease from the parked validator,
+    // catches up and parks. It runs on its own thread, as a process would.
+    let sibling = |install_cut: bool| -> io::Result<u64> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| sibling_read_for_test(&store, &genesis, install_cut))
+                .join()
+                .expect("sibling reader panicked")
+        })
+    };
+
+    // Prime this thread's memo with the chain genesis; the loop adds nothing.
+    assert_eq!(genesis_hash(&genesis), genesis_hash_uncached(&genesis));
+    let serializations = genesis_hash_thread_serialization_count();
+    let reopens = reopen_count_for_test();
+    let mut apply_ms = Vec::new();
+    let mut max_lag = 0;
+    let executed = crate::keyed_ledger::trace_executions(|| {
+        for height in 1..=BLOCKS {
+            // A status-style read and a sibling handle before and after each apply.
+            assert_eq!(store.read_chain_tip()?.height, height - 1);
+            assert_eq!(sibling(false)?, height - 1);
+            parent(&store, &genesis)?;
+            let journal = backend_equivalence_transfer_journal(&store, &genesis);
+            assert_eq!(sibling(false)?, height - 1);
+            let start = std::time::Instant::now();
+            crate::storage_commit::apply_transactional_ordered_commit_delta(
+                &store,
+                &genesis,
+                &journal,
+                Some(1),
+            )?;
+            apply_ms.push(start.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(sibling(false)?, height);
+            parent(&store, &genesis)?;
+            assert_eq!(store.read_chain_tip()?.height, height);
+            // Let a background cut land, as it does between live blocks.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while crate::keyed_ledger::runtime::has_active_cut_for_test(dir.path())? {
+                assert!(std::time::Instant::now() < deadline, "cut stuck at {height}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let installed = installed_height_for_test(&store, &genesis)?;
+            let lag = height - installed;
+            max_lag = max_lag.max(lag);
+            // (a) the installed cut leaves zero early and stays in the window.
+            if height >= 5 {
+                assert!(installed > 0, "installed cut still at genesis at {height}");
+            }
+            assert!(
+                lag <= CUT_REPLAY_BOUND_BLOCKS,
+                "height {height} would replay {lag} blocks on reopen"
+            );
+        }
+        Ok(())
+    })?;
+    let serialized = genesis_hash_thread_serialization_count() - serializations;
+    let reopened = reopen_count_for_test() - reopens;
+    // (b) four sibling opens per block never cost the validator its verified
+    // state: no full reopen, and each block executes once, never from block 1.
+    assert_eq!(reopened, 0, "sibling reads forced {reopened} full reopens");
+    assert_eq!(
+        executed,
+        (1..=BLOCKS).collect::<Vec<_>>(),
+        "the validator re-executed blocks"
+    );
+
+    // A sibling that writes (here it installs a cut) must still force a full
+    // reopen, and that reopen replays only the bounded suffix.
+    let before_cut = std::fs::read(dir.path().join("ledger-engine/CURRENT"))?;
+    assert_eq!(sibling(true)?, BLOCKS);
+    assert_ne!(
+        std::fs::read(dir.path().join("ledger-engine/CURRENT"))?,
+        before_cut
+    );
+    let replayed = crate::keyed_ledger::trace_executions(|| parent(&store, &genesis).map(|_| ()))?;
+    assert_eq!(reopen_count_for_test() - reopens, 1);
+    assert!(replayed.is_empty(), "reopen at the cut replayed {replayed:?}");
+    assert_eq!(installed_height_for_test(&store, &genesis)?, BLOCKS);
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
+    assert_eq!(store.read_chain_tip()?.height, BLOCKS + 1);
+    assert_eq!(reopen_count_for_test() - reopens, 1);
+
+    // A cold reopen (a restart) replays only the bounded suffix.
+    crate::keyed_ledger::forget_test_parent(dir.path())?;
+    let reopen = std::time::Instant::now();
+    let replayed = crate::keyed_ledger::trace_executions(|| parent(&store, &genesis).map(|_| ()))?;
+    let reopen = reopen.elapsed();
+    assert!(
+        replayed.len() as u64 <= CUT_REPLAY_BOUND_BLOCKS,
+        "cold reopen re-executed {replayed:?}"
+    );
+    assert!(!replayed.contains(&1), "cold reopen replayed from block 1");
+
+    // (c) flat apply time: the late window is not slower than the early one
+    // beyond noise. Medians of 12 blocks each; O(H) growth fails this.
+    let median = |window: &[f64]| {
+        let mut sorted = window.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[sorted.len() / 2]
+    };
+    let early = median(&apply_ms[4..16]);
+    let late = median(&apply_ms[BLOCKS as usize - 12..]);
+    eprintln!(
+        "LIVE_STALL_BENCH blocks={BLOCKS} sibling_opens_per_block=3 genesis_json_bytes={genesis_json_bytes} \
+         uncached_genesis_hash_us={} cached_genesis_hash_us={} \
+         large_genesis_serializations_per_960_calls={large_serializations} early_median_apply_ms={early:.2} \
+         late_median_apply_ms={late:.2} max_apply_ms={:.2} max_installed_lag={max_lag} \
+         chain_genesis_serializations={serialized} validator_full_reopens={reopened} \
+         validator_executions={} cold_reopen_ms={:.2} cold_reopen_replayed={}",
+        uncached.as_micros(),
+        cached.as_micros(),
+        apply_ms.iter().copied().fold(0.0, f64::max),
+        executed.len(),
+        reopen.as_secs_f64() * 1e3,
+        replayed.len(),
+    );
+    assert!(
+        late <= early * 3.0 + 25.0,
+        "apply time grew with height: early {early:.2} ms, late {late:.2} ms"
+    );
+    // (d) the validator thread never serializes genesis while applying blocks.
+    assert_eq!(
+        serialized, 0,
+        "genesis serialized {serialized} times across {BLOCKS} blocks"
+    );
+    crate::keyed_ledger::forget_test_parent(dir.path())
+}
+
+/// An overdue installed cut must not wait behind a background cut that is slow
+/// and then lost: the commit joins that cut and installs synchronously.
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn keyed_ledger_overdue_cut_joins_active_background_cut() -> io::Result<()> {
+    use crate::keyed_ledger::runtime::{
+        abandon_slow_cut_for_test, has_active_cut_for_test, installed_height_for_test,
+    };
+    let dir = tempfile::tempdir()?;
+    let mut genesis = engine_test_genesis();
+    genesis.chain_id = "engine-overdue-cut-join".into();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let apply = || {
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            &journal,
+            Some(1),
+        )
+    };
+    let initial_current = std::fs::read(dir.path().join("ledger-engine/CURRENT"))?;
+    // Keep height 1 from starting its own background cut.
+    let barrier = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+    barrier.lock()?;
+    apply()?;
+    drop(barrier);
+    // A background cut that stays active across the next blocks and never installs.
+    abandon_slow_cut_for_test(&store, &genesis, std::time::Duration::from_secs(3))?;
+    apply()?;
+    apply()?;
+    assert!(has_active_cut_for_test(dir.path())?);
+    assert_eq!(installed_height_for_test(&store, &genesis)?, 0);
+    // Height 4 with nothing installed is overdue. The commit joins the active
+    // cut, finds the installed cut still behind, and installs before returning.
+    apply()?;
+    assert!(!has_active_cut_for_test(dir.path())?);
+    assert_eq!(installed_height_for_test(&store, &genesis)?, 4);
     assert_ne!(
         std::fs::read(dir.path().join("ledger-engine/CURRENT"))?,
         initial_current

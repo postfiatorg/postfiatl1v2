@@ -118,22 +118,30 @@ pub(super) fn bridge(
     effects: &[FastPayVersionFenceV1],
     height: u64,
 ) -> io::Result<Vec<Receipt>> {
-    single_phase_section(
-        genesis,
+    super::execution_actions::with_fastpay_block_pruning(
         ledger,
-        shielded,
-        effects,
-        governance.fastpay_fee_v1_activation_height(),
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         height,
-        false,
-        |_| {
-            Ok(super::execute_bridge_batch(
+        effects,
+        |ledger| {
+            single_phase_section(
                 genesis,
-                bridge,
-                batch,
-                governance.bridge_witness_epoch,
-                registry,
-            ))
+                ledger,
+                shielded,
+                effects,
+                governance.fastpay_fee_v1_activation_height(),
+                height,
+                false,
+                |_| {
+                    Ok(super::execute_bridge_batch(
+                        genesis,
+                        bridge,
+                        batch,
+                        governance.bridge_witness_epoch,
+                        registry,
+                    ))
+                },
+            )
         },
     )
 }
@@ -154,28 +162,38 @@ pub(super) fn governance(
         .as_ref()
         .and_then(|approval| approval.relay_fee.as_ref())
         .is_some_and(|fee| fee.scheme == postfiat_types::root_accounts::ROOT.algorithm_id());
-    single_phase_section(
-        genesis,
+    super::execution_actions::with_fastpay_block_pruning(
         ledger,
-        shielded,
-        effects,
-        governance.fastpay_fee_v1_activation_height(),
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         height,
-        root_payer,
-        |state| {
-            super::execution_actions::governance_relay_account(genesis, state, batch, height)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Ok(
-                super::execution_actions::execute_governance_batch_with_replay(
-                    governance,
-                    Some(state),
-                    Some(genesis),
-                    batch,
-                    height,
-                    archive,
-                    shielded.asset_orchard_balances(),
-                    registry,
-                ),
+        effects,
+        |ledger| {
+            single_phase_section(
+                genesis,
+                ledger,
+                shielded,
+                effects,
+                governance.fastpay_fee_v1_activation_height(),
+                height,
+                root_payer,
+                |state| {
+                    super::execution_actions::governance_relay_account(
+                        genesis, state, batch, height,
+                    )
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    Ok(
+                        super::execution_actions::execute_governance_batch_with_replay(
+                            governance,
+                            Some(state),
+                            Some(genesis),
+                            batch,
+                            height,
+                            archive,
+                            shielded.asset_orchard_balances(),
+                            registry,
+                        ),
+                    )
+                },
             )
         },
     )

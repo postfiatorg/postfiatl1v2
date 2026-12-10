@@ -19,6 +19,9 @@ rows = {kind: {} for kind in kinds | assets}
 # A missing receipt, a new kind, or a signature failure cannot satisfy the gate.
 business_refusals = {
     "vault_bridge_fast_ingress_lifecycle": {"pfusdc_fast_ingress_mint_missing"},
+    # Acceptance needs an SP1 Groth16 proof of a header-sync statement; no fixture
+    # has one, so the real Arc deposit proof is refused by the verifier.
+    "arc_header_sync_v1": {"sp1_proof_invalid"},
 }
 checks = [
     ("postfiat-execution", {"PFT_TEST_ROOT_ACCOUNTS": "1"}, []),
