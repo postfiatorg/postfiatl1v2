@@ -3024,7 +3024,7 @@ fn verify_replayed_blocks_observing(
         FastPayFenceRules::at(
             genesis,
             governance.fastpay_fee_v1_activation_height(),
-            blocks.blocks.last().map_or(0, |b| b.header.height) + 1,
+            crate::lifecycle_queries::logical_next_height(store, blocks)?,
         ),
     )?;
     replay_state_root = archived_replay_state_root(

@@ -1630,6 +1630,22 @@ pub(super) fn logical_tip_hash(store: &NodeStore, blocks: &BlockLog) -> io::Resu
         .unwrap_or_else(|| "genesis".to_string()))
 }
 
+/// The logical tip height: the last retained block, or the history
+/// checkpoint height when the retained block log is empty, or 0.
+pub(super) fn logical_tip_height(store: &NodeStore, blocks: &BlockLog) -> io::Result<u64> {
+    match blocks.blocks.last() {
+        Some(tip) => Ok(tip.header.height),
+        None => history_base_height(store),
+    }
+}
+
+/// The height of the block after the logical tip, with checked addition.
+pub(super) fn logical_next_height(store: &NodeStore, blocks: &BlockLog) -> io::Result<u64> {
+    logical_tip_height(store, blocks)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chain tip height overflow"))
+}
+
 pub(super) fn build_history_checkpoint_state(
     store: &NodeStore,
     prune_up_to_height: u64,

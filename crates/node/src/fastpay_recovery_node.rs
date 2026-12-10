@@ -2179,11 +2179,7 @@ pub(super) fn fastpay_height(store: &NodeStore) -> io::Result<u64> {
         .map(|tip| tip.height)
         .or_else(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Ok(store
-                    .read_blocks()?
-                    .blocks
-                    .last()
-                    .map_or(0, |block| block.header.height))
+                crate::lifecycle_queries::logical_tip_height(store, &store.read_blocks()?)
             } else {
                 Err(error)
             }
