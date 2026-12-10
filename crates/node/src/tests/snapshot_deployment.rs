@@ -344,6 +344,31 @@ fn deployment_runtime_identity_cache_hits_and_invalidates_on_tamper_and_expiry()
     atomic_write(&record_file, original_record_bytes).expect("restore record file");
     assert!(read_at(in_window_now).expect("restored record").manifest_verified);
 
+    // A transient verified-record read error (e.g. unreadable permissions) must
+    // report unverified without caching a negative hit once readability recovers.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let orig_perms = fs::metadata(&record_file).expect("record meta").permissions();
+        fs::set_permissions(&record_file, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 record");
+        if fs::File::open(&record_file).is_err() {
+            let unreadable = read_at(in_window_now).expect("unreadable record reports unverified");
+            assert!(!unreadable.manifest_verified);
+            let (_, misses_before_recover) = deployment_runtime_identity_cache_stats();
+            fs::set_permissions(&record_file, orig_perms).expect("restore record perms");
+            let recovered = read_at(in_window_now).expect("recovered record");
+            assert!(
+                recovered.manifest_verified,
+                "recovered verified record must not stay negatively cached"
+            );
+            let (_, misses_after_recover) = deployment_runtime_identity_cache_stats();
+            assert!(misses_after_recover > misses_before_recover);
+        } else {
+            fs::set_permissions(&record_file, orig_perms).expect("restore record perms");
+        }
+    }
+
     fs::remove_dir_all(root).expect("cleanup");
 }
 

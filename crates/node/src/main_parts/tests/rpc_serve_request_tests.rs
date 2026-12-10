@@ -3140,8 +3140,9 @@ mod rpc_serve_request_tests {
         .expect("init node");
 
         fn slow_read_status(options: NodeOptions) -> std::io::Result<StatusReport> {
+            let report = postfiat_node::read_status(options)?;
             thread::sleep(RPC_SERVE_HEALTH_STAMP_MAX_AGE + Duration::from_millis(50));
-            postfiat_node::read_status(options)
+            Ok(report)
         }
 
         let cache = Mutex::new(RpcServeHealthCache::default());
@@ -3155,6 +3156,46 @@ mod rpc_serve_request_tests {
             "a slow successful refresh must not expire its own health stamp before insertion"
         );
         assert_eq!(first.block_tip_hash, second.block_tip_hash);
+
+        // A delayed refresh that captured an older tip must NOT overwrite a
+        // newer cached status published while it was stalled.
+        let shared_cache = Arc::new(Mutex::new(RpcServeHealthCache::default()));
+        let barrier_cache = Arc::clone(&shared_cache);
+        let root_for_slow = root.clone();
+        let slow_handle = thread::spawn(move || {
+            fn delayed_older_read(options: NodeOptions) -> std::io::Result<StatusReport> {
+                let report = postfiat_node::read_status(options)?;
+                thread::sleep(Duration::from_millis(200));
+                Ok(report)
+            }
+            rpc_serve_cached_status_with(&root_for_slow, &barrier_cache, delayed_older_read)
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut newer_report = first.clone();
+        newer_report.block_height = first.block_height + 5;
+        newer_report.block_tip_hash = "newer-tip-hash".to_string();
+        let newer_started = Instant::now();
+        {
+            let mut guard = shared_cache.lock().expect("lock cache");
+            guard.status = Some(newer_report.clone());
+            guard.status_started_at = Some(newer_started);
+            guard.status_checked_at = Some(newer_started);
+        }
+        slow_handle
+            .join()
+            .expect("slow thread")
+            .expect("slow read result");
+        {
+            let guard = shared_cache.lock().expect("lock cache");
+            let cached = guard.status.as_ref().expect("cached status");
+            assert_eq!(
+                cached.block_height, newer_report.block_height,
+                "delayed earlier refresh must not overwrite a newer cached height"
+            );
+            assert_eq!(cached.block_tip_hash, newer_report.block_tip_hash);
+            assert_eq!(guard.status_checked_at, Some(newer_started));
+        }
+
         let _ = fs::remove_dir_all(root);
     }
 }

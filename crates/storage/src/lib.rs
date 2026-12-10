@@ -484,7 +484,7 @@ impl NodeStore {
 
     pub fn read_genesis_arc(&self) -> io::Result<Arc<Genesis>> {
         let path = self.data_dir.join(GENESIS_FILE);
-        if self.allow_legacy_migration {
+        if self.allow_legacy_migration || !cfg!(unix) {
             let raw = self.read_body_with_mac(&path, "genesis")?;
             let genesis = Genesis::from_json(&raw)
                 .map_err(|error| parse_error(&path, "genesis", error))?;
@@ -495,12 +495,11 @@ impl NodeStore {
         let key_tag = self
             .integrity_key
             .mac(b"postfiat.storage.genesis-cache-key.v1", b"");
-        let pre_stamp = genesis_file_stamp(&path).ok();
-        if let Some(ref stamp) = pre_stamp {
+        if let Ok(stamp) = genesis_file_stamp(&path) {
             if let Ok(cache) = genesis_cache().lock() {
                 if let Some(entry) = cache
                     .iter()
-                    .find(|entry| entry.stamp == *stamp && entry.key_tag == key_tag)
+                    .find(|entry| entry.stamp == stamp && entry.key_tag == key_tag)
                 {
                     #[cfg(test)]
                     GENESIS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -512,14 +511,21 @@ impl NodeStore {
         #[cfg(test)]
         GENESIS_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
 
-        let raw = match self.read_body_with_mac(&path, "genesis") {
-            Ok(raw) => raw,
+        let (raw, stamp) = match read_text_with_verified_genesis_stamp(&path, "genesis") {
+            Ok(result) => result,
             Err(error) => {
                 invalidate_genesis_cache_for_path(&path);
                 return Err(error);
             }
         };
-        let genesis = match Genesis::from_json(&raw) {
+        let body = match self.verify_file_body(&path, "genesis", raw) {
+            Ok(body) => body,
+            Err(error) => {
+                invalidate_genesis_cache_for_path(&path);
+                return Err(error);
+            }
+        };
+        let genesis = match Genesis::from_json(&body) {
             Ok(genesis) => Arc::new(genesis),
             Err(error) => {
                 invalidate_genesis_cache_for_path(&path);
@@ -527,23 +533,20 @@ impl NodeStore {
             }
         };
 
-        let post_stamp = genesis_file_stamp(&path).ok();
-        if let (Some(pre), Some(post)) = (pre_stamp, post_stamp) {
-            if pre == post {
-                if let Ok(mut cache) = genesis_cache().lock() {
-                    cache.retain(|entry| {
-                        !(entry.stamp.canonical_path == post.canonical_path
-                            && entry.key_tag == key_tag)
-                    });
-                    cache.push(CachedGenesisEntry {
-                        raw_path: path,
-                        stamp: post,
-                        key_tag,
-                        genesis: Arc::clone(&genesis),
-                    });
-                    while cache.len() > GENESIS_CACHE_MAX_ENTRIES {
-                        cache.remove(0);
-                    }
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = genesis_cache().lock() {
+                cache.retain(|entry| {
+                    !(entry.stamp.canonical_path == stamp.canonical_path
+                        && entry.key_tag == key_tag)
+                });
+                cache.push(CachedGenesisEntry {
+                    raw_path: path,
+                    stamp,
+                    key_tag,
+                    genesis: Arc::clone(&genesis),
+                });
+                while cache.len() > GENESIS_CACHE_MAX_ENTRIES {
+                    cache.remove(0);
                 }
             }
         }
@@ -5028,8 +5031,7 @@ pub fn take_mempool_reads() -> u64 {
 const GENESIS_CACHE_MAX_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GenesisFileStamp {
-    canonical_path: PathBuf,
+struct GenesisFileIdentity {
     len: u64,
     #[cfg(unix)]
     dev: u64,
@@ -5043,8 +5045,12 @@ struct GenesisFileStamp {
     ctime_sec: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
-    #[cfg(not(unix))]
-    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenesisFileStamp {
+    canonical_path: PathBuf,
+    identity: GenesisFileIdentity,
 }
 
 struct CachedGenesisEntry {
@@ -5065,29 +5071,104 @@ fn genesis_cache() -> &'static Mutex<Vec<CachedGenesisEntry>> {
     GENESIS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[cfg(unix)]
+fn genesis_identity_from_metadata(meta: &fs::Metadata) -> GenesisFileIdentity {
+    GenesisFileIdentity {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
 fn genesis_file_stamp(path: &Path) -> io::Result<GenesisFileStamp> {
-    let meta = fs::metadata(path)?;
-    let canonical_path = fs::canonicalize(path)?;
     #[cfg(unix)]
     {
+        let meta = fs::metadata(path)?;
+        let canonical_path = fs::canonicalize(path)?;
         Ok(GenesisFileStamp {
             canonical_path,
-            len: meta.len(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
+            identity: genesis_identity_from_metadata(&meta),
         })
     }
     #[cfg(not(unix))]
     {
-        Ok(GenesisFileStamp {
-            canonical_path,
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis stat-keyed cache requires Unix file identity",
+        ))
+    }
+}
+
+/// Read `path` from a single open file descriptor and bind its Unix `fstat`
+/// identity to the exact bytes read, verifying that the handle did not change
+/// during the read and that `path` still resolves to the same file object.
+/// Retries once on concurrent replacement and fails closed if still changing.
+fn read_text_with_verified_genesis_stamp(
+    path: &Path,
+    label: &str,
+) -> io::Result<(String, Option<GenesisFileStamp>)> {
+    #[cfg(not(unix))]
+    {
+        return Ok((read_text(path, label)?, None));
+    }
+    #[cfg(unix)]
+    {
+        for attempt in 0..2 {
+            let file = File::open(path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to open {label} `{}`: {error}", path.display()),
+                )
+            })?;
+            let meta_before = file.metadata()?;
+            enforce_serialized_size(label, meta_before.len(), state_file_max_bytes(path))?;
+            let id_before = genesis_identity_from_metadata(&meta_before);
+
+            let mut raw = String::new();
+            BufReader::new(&file)
+                .read_to_string(&mut raw)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("failed to read {label} `{}`: {error}", path.display()),
+                    )
+                })?;
+
+            let meta_after = file.metadata()?;
+            let id_after = genesis_identity_from_metadata(&meta_after);
+            let path_stable = id_before == id_after
+                && fs::metadata(path)
+                    .ok()
+                    .is_some_and(|path_meta| genesis_identity_from_metadata(&path_meta) == id_after);
+            if path_stable {
+                let canonical_path = fs::canonicalize(path)?;
+                if fs::metadata(&canonical_path)
+                    .ok()
+                    .is_some_and(|canon_meta| genesis_identity_from_metadata(&canon_meta) == id_after)
+                {
+                    return Ok((
+                        raw,
+                        Some(GenesisFileStamp {
+                            canonical_path,
+                            identity: id_after,
+                        }),
+                    ));
+                }
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} `{}` changed concurrently during read", path.display()),
+            ));
+        }
+        unreachable!("loop returns on attempt 0 or 1")
     }
 }
 
