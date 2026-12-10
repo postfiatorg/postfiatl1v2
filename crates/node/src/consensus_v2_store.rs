@@ -1240,17 +1240,6 @@ mod tests {
         reloaded_graph
             .resolve_verified(&domain, &validators, &persisted_qc)
             .expect("resolve persisted prepare QC after restart");
-        let timeout_state =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect("persist timeout authorization");
-        assert_eq!(timeout_state.highest_timeout_round, Some(round));
-        assert!(timeout_state.last_signed_timeout_digest.is_some());
-        let duplicate_timeout =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect_err("duplicate timeout after restart must fail closed");
-        assert!(duplicate_timeout
-            .to_string()
-            .contains("timeout vote would violate durable round monotonicity"));
         let locked = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
             .expect("persist precommit authorization");
         assert_eq!(
@@ -1266,6 +1255,17 @@ mod tests {
         assert!(duplicate_precommit
             .to_string()
             .contains("newer non-nil prepare QC"));
+        let timeout_state =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect("persist timeout authorization");
+        assert_eq!(timeout_state.highest_timeout_round, Some(round));
+        assert!(timeout_state.last_signed_timeout_digest.is_some());
+        let duplicate_timeout =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect_err("duplicate timeout after restart must fail closed");
+        assert!(duplicate_timeout
+            .to_string()
+            .contains("timeout vote would violate durable round monotonicity"));
 
         std::fs::remove_dir_all(data_dir).expect("cleanup consensus v2 store");
     }
@@ -1757,5 +1757,45 @@ mod tests {
         );
 
         std::fs::remove_dir_all(data_dir).expect("cleanup tamper test");
+    }
+
+    #[test]
+    fn timeout_then_same_view_precommit_refusal_preserves_persisted_state() {
+        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        let round = ConsensusV2Round { height: 1, view: 0 };
+        let prepare_qc = test_qc(
+            &domain,
+            &validators,
+            &keys,
+            round,
+            ConsensusV2Phase::Prepare,
+        );
+        persist_consensus_v2_qc(&data_dir, &prepare_qc).expect("persist valid prepare QC");
+
+        // Persist a timeout at round (1, 0) with no high_qc, then reload from disk.
+        let timed_out = persist_consensus_v2_timeout_authorization(&data_dir, round, None)
+            .expect("persist timeout authorization");
+        let reloaded_before = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after timeout");
+        assert_eq!(reloaded_before, timed_out);
+        assert_eq!(reloaded_before.highest_timeout_round, Some(round));
+        assert!(reloaded_before.highest_precommit_round.is_none());
+        assert!(reloaded_before.locked_qc.is_none());
+
+        // Attempting a same-view precommit with a valid prepare QC must fail closed
+        // and leave persisted lock and signing marks completely unchanged.
+        let err = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
+            .expect_err("same-view precommit after persisted timeout must be rejected");
+        assert!(
+            err.to_string().contains("durable cross-phase round"),
+            "{err}"
+        );
+        let reloaded_after = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after rejected precommit");
+        assert_eq!(reloaded_after, reloaded_before);
+        assert!(reloaded_after.locked_qc.is_none());
+        assert!(reloaded_after.highest_precommit_round.is_none());
+
+        std::fs::remove_dir_all(data_dir).expect("cleanup timeout-precommit store test");
     }
 }
