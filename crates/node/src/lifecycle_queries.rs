@@ -579,6 +579,16 @@ fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
+/// The PQ rehearsal domain is pinned by `PQ_REHEARSAL_GENESIS_HASH`, so it keeps the
+/// historical constructor; every other new chain gets the new-chain defaults.
+fn consensus_v2_init_base_genesis(chain_id: String, validator_count: u32) -> Genesis {
+    if chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID {
+        Genesis::new_with_validator_count(chain_id, validator_count)
+    } else {
+        Genesis::for_new_chain(chain_id, validator_count)
+    }
+}
+
 fn build_consensus_v2_genesis_for_init(
     options: &InitConsensusV2Options,
     native_supply_atoms: u64,
@@ -591,14 +601,9 @@ fn build_consensus_v2_genesis_for_init(
             "consensus v2 activation height must be positive",
         ));
     }
-    // The PQ rehearsal domain is pinned by PQ_REHEARSAL_GENESIS_HASH, so it keeps the
-    // historical constructor; every other new chain gets the new-chain defaults.
-    let base = if options.chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID {
-        Genesis::new_with_validator_count(options.chain_id.clone(), options.validator_count)
-    } else {
-        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
-    };
-    let mut genesis = base.with_native_supply_atoms(native_supply_atoms);
+    let mut genesis =
+        consensus_v2_init_base_genesis(options.chain_id.clone(), options.validator_count)
+            .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
@@ -1519,7 +1524,7 @@ pub fn write_consensus_v2_topology_with_native_supply_and_activations(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::for_new_chain(options.chain_id, options.validators)
+    let mut genesis = consensus_v2_init_base_genesis(options.chain_id, options.validators)
         .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;

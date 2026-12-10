@@ -54,6 +54,25 @@ fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
     let written = NodeStore::new(&dir).read_genesis().unwrap();
     assert_eq!(serde_json::to_vec(&written).unwrap(), serde_json::to_vec(&expected).unwrap());
     assert_eq!(written.dex_fill_budget_v1_activation_height, Some(1));
+
+    // The consensus v2 topology carries the same genesis as the init of each chain.
+    for (chain_id, expected_hash) in [
+        (pq_payment_fixture::CHAIN_ID, genesis_hash(&rehearsal)),
+        ("postfiat-new-chain-init", genesis_hash(&expected)),
+    ] {
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: chain_id.into(),
+            validators: 6,
+            base_port: 1,
+            rpc_base_port: None,
+            hosts: None,
+            output_file: dir.join(format!("{chain_id}.topology.json")),
+            activation_height: 1000,
+            storage_activation_height: None,
+        })
+        .unwrap();
+        assert_eq!(topology.genesis_hash, expected_hash, "{chain_id}");
+    }
 }
 
 #[cfg(feature = "new-devnet-accounts")]
