@@ -3306,6 +3306,7 @@
             .sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
         committee.domain.committee_root = committee.computed_root().expect("committee root");
         let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+            issuer_approvals: Vec::new(),
             committee: committee.clone(),
             asset_rules: vec![postfiat_types::FastAssetRuleV1 {
                 asset_id: postfiat_types::FastAssetIdV1::native_pft(),
@@ -3459,6 +3460,7 @@
         committee.registry_root = committee.computed_root().expect("historical committee root");
         let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height,
                 max_validity_blocks: 20,

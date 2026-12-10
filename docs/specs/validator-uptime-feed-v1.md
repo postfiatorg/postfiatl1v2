@@ -71,6 +71,46 @@ A block is scored against the validators of its own certificate (the `validators
 
 All arithmetic is in whole basis points. 95% is exactly 9500.
 
+### 2.4 Chains with the block clock: metric v2
+
+Everything above is metric v1. It applies to every chain whose genesis does not set `block_clock_activation_height`, including `postfiat-wan-devnet-2`, which can never set it. Metric v2 applies only to a chain whose blocks carry a time. An observer picks the metric from the chain: v2 when the blocks it reads carry `block_time_ms`.
+
+**What a block carries.** From the activation height on, every block has a time (`block_time_ms`) and a list of late votes (`late_votes`). Both are covered by the block id and by every vote for the block.
+
+- A voter refuses a block whose time is not later than its parent's, or is more than 10 seconds ahead of the voter's own clock. There is no lower bound, so a later view can propose a locked block again with its original time.
+- A validator whose clock runs 10 seconds or more behind the chain refuses every block and is scored absent. More than f such validators stop the chain. `status` and `top` warn from 5 seconds behind.
+
+**What a late vote is.** When a validator voted for a block but its vote is in none of that block's certificates, it signs an attendance vote: a signature, under its own signing context, over the chain id, the genesis hash, the height and the block id. It sends the vote itself to every validator. Each receiver checks the signature before keeping it.
+
+**When a late vote counts.** A later block may carry a late vote for block B if either is true:
+
+- it is one of the f + 1 blocks after B, where f = (n − 1) / 3 for the n validators at B (2 blocks at 6 validators, 6 at 16, 9 at 25); or
+- its time is at most the genesis `late_vote_window_ms` (30 seconds on a new chain) after B's time.
+
+It may never be more than 64 blocks after B. A vote that arrives after that is lost; it is not counted. The f + 1 rule means one dishonest proposer cannot hide a rival's vote: f + 1 leaders in a row include an honest one.
+
+**What this costs on a quiet chain.** With a heartbeat block every 5 minutes, a late vote can arrive up to f + 1 heartbeats after its block and still count. So up to f + 1 heartbeat intervals of absence are counted as present: 10 minutes at 6 validators, 30 minutes at 16. The node signs an attendance vote only for a block it voted for. An operator who changes the code can sign for blocks it never saw, within the same bound.
+
+**What every voter checks.** A voter refuses a block unless every late vote it carries:
+
+- is for a block it may carry under the rule above;
+- names that block's id;
+- comes from a validator in the committee at that block, signed with its key at that block (a later key rotation or removal changes nothing);
+- is not already carried by a block in between;
+- appears once, in height and validator order.
+
+A block carries at most (validators outside a quorum) times 64 late votes: the f + 1 blocks and the time window never reach past 64 blocks. A late vote may repeat a vote that is already in one node's copy of the block's certificate; it is still valid, and counts once.
+
+**The score.** `metric_version = "accepted-votes-observer-brackets-v2"`, with `credit_sources` `precommit_certificate`, `prepare_certificate`, `block_certificate` and `late_vote_on_chain`. A vote counts when it is in one of the block's certificates or a later block carries it as a late vote. No vote record is read. The 95% rule uses this present share (founder decision D2).
+
+**The on-time share.** Each day also states `on_time_blocks`: blocks whose own certificate holds the validator's vote. It is published beside `signed_blocks` and has no threshold of its own. It is on every day under v2 and on none under v1.
+
+**When a day is whole.** A block counts only once no later block can carry a late vote for it: both its f + 1 blocks exist and the tip's time is the window or more after it, or 64 blocks have passed. A day is incomplete until every one of its blocks is settled. The observer reads the window from the chain (`late_vote_window_ms` in `status`).
+
+**What differs between sources.** Late votes and their carrying blocks are the same on every node. Which votes a node's copy of a certificate holds can differ when a block was committed at a different view on different nodes. A validator in one copy and in no late vote can then be present for one observer and absent for another. The two-of-three rule absorbs such a block.
+
+**Attendance read.** `postfiat-node block-attendance --from-height H [--to-height H]` and the `block_attendance` RPC give, per height and validator: in the certificate, late on chain (with the carrying height), pending (a later block may still carry a late vote for it: until both the f + 1 blocks and the time window have passed) or absent, and per validator the present share and the on-time share over heights whose window has closed.
+
 ## 3. What an observer signs
 
 Each observer has its own ML-DSA-65 key (pure FIPS 204, never prehash; public key 1,952 bytes, signature 3,309 bytes). It signs with the context string
@@ -112,25 +152,39 @@ A consumer installs a `postfiat.observer_keyset.v1` file out of band. It names t
 
 ## 4. How a consumer reads the feed
 
-A consumer does these steps in order. The top-level `validators` array is a convenience; step 5 is what makes it safe to read.
+A consumer does these steps in order. **Only the rows the consumer rebuilds in step 5 may be read, acted on or shown.** The top-level `validators` array that comes with the feed is checked in step 6 and never used: a feed can pass while that array still holds a row the consumer does not have, for example a row that only a stale observer made agree.
+
+Before anything else, the consumer checks its pinned keyset file. It has exactly the fields of `postfiat-observer-keyset-v1.schema.json` and no others, at the top, in `chain` and in each observer entry, each of its type: `threshold` and `total_observers` are whole numbers, not text, booleans or fractions. The schema is `postfiat.observer_keyset.v1`, `threshold` is 2 and `total_observers` is 3. There are exactly three observers with distinct ids, regions, operator groups and ML-DSA-65 keys, each key 3,904 lowercase hex digits. Any other keyset is refused, with every feed read under it.
+
+Every timestamp, in the feed and in the consumer's own memory, has exactly one form, `YYYY-MM-DDTHH:MM:SSZ`, with a year from 1970 to 9999: no fraction, no offset, no date alone. Every date is `YYYY-MM-DD` in the same years.
 
 1. Validate the feed against the JSON Schema. Refuse a feed for another chain than the pinned keyset, a window that is not 30 whole UTC days, or one observer listed twice.
-2. Check each attestation on its own. It counts only if all of these hold:
+2. Check each attestation on its own. It counts only if all of these hold. The first group is about the attestation itself:
    - the observer is pinned and its key, region and operator group match (3.1);
    - the digest matches and the ML-DSA-65 signature verifies over the claim body;
+   - `observed_at` is a timestamp of the one form and falls on the evaluation day, `window_end <= observed_at < window_end + 24h`;
+   - `finalized_height` is not zero and `validator_claims` holds at least one claim;
+   - the claims are sorted by `validator_id` with no id twice, and no two validators share one `ml_dsa_public_key`;
+   - every claim row follows from its own facts (section 5.5);
+   - if the consumer holds a last accepted `observed_at` for this observer, it is a timestamp of the one form. An unreadable entry drops the attestation outright, as a wrong observer, and step 6 never excuses it.
+
+   The last two are about when it is read. They depend on the consumer's clock and memory:
    - `observed_at` is at most 3600 seconds old and at most 60 seconds ahead of the consumer's clock;
-   - `observed_at` is not earlier than the last attestation the consumer accepted from that observer, so an older feed cannot replace a newer one;
-   - `observed_at` falls on the evaluation day, `window_end <= observed_at < window_end + 24h`;
-   - every claim row follows from its own facts (section 5.5).
+   - `observed_at` is not earlier than the last attestation the consumer accepted from that observer. An older statement never replaces a newer one from the same observer.
 
    Before any attestation is read, the feed's `chain` and `quorum_policy.observer_keyset_id` must equal the pinned keyset's `chain` and `keyset_id`. A feed under another keyset id is refused whole, also when the observer keys are the same.
 
-   An attestation that fails any check is dropped. **One wrong observer does not stop the feed.**
-3. If fewer than two attestations count, the feed is **indeterminate**: the consumer blocks new validator bindings and new credit grants, and changes nothing else. It never revokes access on an indeterminate feed. An observer outage or a partition cannot mass-revoke healthy operators.
-4. For each validator, group the counted claims by `(ml_dsa_public_key, registry_active, liveness_met, access_state, reward_eligible, grace_started_at)`: who the validator is, where it stands, and everything a consumer acts on (access follows from `access_state`; the credit and the date grace runs from are named). Two observers that share a state and differ on the credit or on the grace date do not agree. A group of two or three is agreement. Without one, that validator has no quorum and is treated as in step 3; other validators are unaffected.
-5. The validator's row is one observer's signed claim, copied whole. With three agreeing observers it is the one with the middle `mean_daily_participation_bps`; with two, the lower one. Ties go to the lower `observer_id`; an unknown score sorts lowest. The top-level row adds `source_observer_id` and `agreeing_observer_ids`. The consumer rebuilds the rows this way and refuses the feed if the served `validators` array differs in any byte.
+   An attestation that fails any check is dropped. **One wrong or stale observer does not stop the feed.** A dropped attestation never counts towards a quorum, whatever the reason.
+3. If fewer attestations count than the keyset's `threshold` (two), the feed is **indeterminate**: the consumer blocks new validator bindings and new credit grants, and changes nothing else. It never revokes access on an indeterminate feed. An observer outage or a partition cannot mass-revoke healthy operators.
 
-This is the only rule for disagreement. Copying one observer's row whole means a single odd observer can move neither the score nor any date.
+   Replays: a feed replayed after its attestations are an hour old is indeterminate, because none of them counts. A feed older than what the consumer already accepted is indeterminate only when at least two of its observers have newer accepted statements. If only one has moved on, the feed is still read on the other two, which are fresh and no older than anything accepted from them.
+4. For each validator, group the counted claims by `(ml_dsa_public_key, registry_active, liveness_met, access_state, reward_eligible, grace_started_at)`: who the validator is, where it stands, and everything a consumer acts on (access follows from `access_state`; the credit and the date grace runs from are named). Two observers that share a state and differ on the credit or on the grace date do not agree. A group of at least `threshold` (two or three) is agreement, with one more condition for a group of two: both claims must also agree on `first_active_date` and have the same `recovery_floor_date`, where two `first_active_date` values that both fall on or before `window_start` count as equal (both are past the ramp-in and span the same window days). Without agreement, that validator has no quorum and is treated as in step 3: no new access or credit for it, and nobody revoked. Other validators are unaffected. Two fresh observers that agree are enough, also when the third is stale or disagrees.
+5. The validator's row is one observer's signed claim, copied whole. With three agreeing observers it is the one with the middle `mean_daily_participation_bps`; with two, the lower one. Ties go to the lower `observer_id`; an unknown score sorts lowest. The top-level row adds `source_observer_id` and `agreeing_observer_ids`. The consumer rebuilds the rows this way from the counted attestations and acts on those rows only.
+6. The consumer then checks the served `validators` array. It must equal, byte for byte, the rows rebuilt from the counted attestations, or the rows rebuilt from the counted attestations together with some that were dropped only for when they are read (the last two checks of step 2). Otherwise the feed is refused. This keeps a feed readable after one of its observers goes stale: it was bundled while all three were fresh, so its served rows name the third observer. The served array is checked, never used. A stale attestation therefore never helps a validator reach agreement and never picks a row.
+
+This is the only rule for disagreement. With three agreeing observers, copying the middle row whole means a single odd observer can move neither the score nor any date.
+
+With a group of two, the row is the lower scorer's, copied whole. The two agreed on the key, on `recovery_floor_date`, and on `first_active_date` (treating any two dates on or before `window_start` as equal, since both are outside the ramp-in and span the same window days), so one observer alone still sets the score, `days` and the counts, but never a ramp-in or recovery date. A stale or disagreeing third leaves a group of two, so this case is common. The score is deliberately not agreed: honest observers count slightly different polls, and requiring the same score would leave most validators without a row.
 
 ## 5. Access lifecycle
 
@@ -166,6 +220,8 @@ A validator becomes `active` the day it is ratified; `first_active_date` is that
 
 **Who is new.** `first_active_date` is the day of ratification. An observer that sees a validator enter the registry dates it from that day. An observer that starts and finds a validator already in the registry did not see it ratified: it takes the date from its activation file (`--activation-file`, the ratification dates, read once on the first run), and for a validator not named there it uses a date older than the ramp-in. A new or restarted observer therefore never grants a ramp-in of its own; without the dates it reports `insufficient_observed_days` until it has observed 25 days, and the other two observers carry the row.
 
+**What this does to a group of two.** An observer started without the activation file dates every validator it found in the registry from its first run minus 30 days, which is on or before `window_start`. An observer that saw the ratification, or had the file, keeps the real date. For any validator past its ramp-in, both dates fall on or before `window_start`, so step 4 treats them as equal and a group of two still forms a row when the third observer is stale or out. Disagreement on `first_active_date` only drops a validator from a group of two when at least one observer places `first_active_date` after `window_start` (inside its ramp-in, where an observer without the activation file already disagrees on `reward_eligible` until it has 25 observed days). **Run every observer with the activation file** so newly ratified validators carry exact dates across restarts as well.
+
 **Leaving the feed.** A validator that is out of the registry, `revoked`, and has been out for more than 30 days is dropped from an observer's claims.
 
 ### 5.3 Lapsed and revoked
@@ -200,4 +256,4 @@ Any party may bundle the three attestations and serve the feed; it needs no key.
 python3 scripts/test-validator-uptime-schema.py
 ```
 
-It needs `jsonschema` and `dilithium-py` from `requirements-test.txt` and runs in the `python-sdk` CI job. It rebuilds the fixture byte for byte, verifies the three ML-DSA-65 signatures against the pinned keyset, and runs the rejection cases (swapped, zeroed, self-signed and invented signers; a changed field in a claim and in a served row; replay; stale; disagreement) and the lifecycle cases. Every producer and consumer, in any language, accepts and rejects the same feeds as this script.
+It needs `jsonschema` and `dilithium-py` from `requirements-test.txt` and runs in the `python-sdk` CI job. It rebuilds the fixture byte for byte, verifies the three ML-DSA-65 signatures against the pinned keyset, and runs the rejection cases (swapped, zeroed, self-signed and invented signers; a changed field in a claim and in a served row; replay; stale; disagreement) and the lifecycle cases. It also builds and runs the freshness vectors in `docs/specs/schemas/postfiat-validator-uptime-v1.freshness-vectors.json`: two fresh observers that agree beside a stale, future-dated or disagreeing third, a stale observer that would complete a quorum, bundles replayed after an hour or after newer statements, unreadable memory entries and dates outside 1970 to 9999, keyset files with extra, missing or mistyped fields or uppercase keys, and the date rule for a group of two (treating two `first_active_date` values on or before `window_start` as equal, while still rejecting disagreement after `window_start`, across the `window_start` boundary, or on `recovery_floor_date`). Each vector pins the outcome, the served bytes, and for a read feed the source observer of each row and the bytes of the rows acted on. The node's checker reads the same file in `cargo test -p postfiat-node --lib validator_uptime`. Every producer and consumer, in any language, accepts and rejects the same feeds as this script.

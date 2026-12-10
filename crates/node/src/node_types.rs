@@ -1,3 +1,21 @@
+/// Where chain creation places the genesis faucet account's key material.
+/// Chain creation never writes a spendable key inside the validator's data
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GenesisFaucetKeyTarget {
+    /// Refused by `init_chain*` so the genesis supply is never locked to an
+    /// unrecoverable key.
+    #[default]
+    None,
+    /// Generate a new keypair and write the private key file (mode 0600) to
+    /// this path, which must be outside `data_dir` and must not already exist.
+    WriteOutsideDataDir(PathBuf),
+    /// Read an existing public-only JSON account file (refusing any file
+    /// containing `private_key_hex`) and assign the genesis faucet balance to
+    /// its validated ML-DSA-65 public key and derived address.
+    PublicAccountFile(PathBuf),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOptions {
     pub data_dir: PathBuf,
@@ -29,6 +47,17 @@ pub struct InitConsensusV2Options {
 pub struct TopologyOptions {
     pub chain_id: String,
     pub validators: u32,
+    pub base_port: u16,
+    pub rpc_base_port: Option<u16>,
+    pub hosts: Option<Vec<String>>,
+    pub output_file: PathBuf,
+}
+
+/// `topology --genesis-file`: the chain id, validator count, native supply,
+/// activation heights and external lanes all come from the genesis file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyFromGenesisFileOptions {
+    pub genesis_file: PathBuf,
     pub base_port: u16,
     pub rpc_base_port: Option<u16>,
     pub hosts: Option<Vec<String>>,
@@ -1358,6 +1387,11 @@ pub struct MarketOpsReplayBundle {
     pub parameter_hash: String,
     pub previous_market_state_hash: String,
     pub expected_envelope_hash: String,
+    /// `vault_safe_v1` when the envelope's backing and alignment figures use
+    /// the `navcoin_vault_safety_v1` rounding (requirements rounded up).
+    /// Absent for the legacy rounding of every envelope finalized before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_rounding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1879,7 +1913,7 @@ pub struct AssetOrchardIngressCreateOptions {
     pub asset_id: String,
     pub amount: u64,
     pub fee: u64,
-    pub note_seed_hex: String,
+    pub note_seed_hex: Option<String>,
     pub encrypted_output_hex: Option<String>,
     pub ingress_file: PathBuf,
     pub note_file: PathBuf,
@@ -3489,6 +3523,8 @@ pub struct OwnedObjectsInventoryRevision {
 /// the caller asked to omit the per-object owner key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedObjectsRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_address: Option<String>,
     pub id: String,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3500,6 +3536,7 @@ pub struct OwnedObjectsRow {
 impl OwnedObjectsRow {
     pub fn from_object(object: OwnedObject, omit_owner_key: bool) -> Self {
         Self {
+            owner_address: object.owner_address,
             id: object.id,
             version: object.version,
             owner_pubkey_hex: (!omit_owner_key).then_some(object.owner_pubkey_hex),
@@ -3511,6 +3548,7 @@ impl OwnedObjectsRow {
     /// The full object; an omitted owner key is the report's owner.
     pub fn as_object(&self, report: &OwnedObjectsReport) -> OwnedObject {
         OwnedObject {
+            owner_address: self.owner_address.clone(),
             id: self.id.clone(),
             version: self.version,
             owner_pubkey_hex: self
@@ -4292,6 +4330,14 @@ pub struct BlockProposalFile {
     pub pftl_uniswap_receipt_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// Set by the proposer from the block clock activation height on; the
+    /// voters check it against the parent's time and their own clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    /// Late votes for recent blocks, chosen by the proposer; every voter
+    /// checks each one before it votes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<postfiat_types::LateBlockVote>,
     pub receipt_count: u64,
     pub receipt_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4329,6 +4375,13 @@ pub struct BlockCertificateFile {
     pub fastpay_pre_state_effects: Vec<postfiat_types::FastPayVersionFenceV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus_v2_commit: Option<postfiat_types::ConsensusV2Commit>,
+    /// The block's time and late votes, carried to the validators that apply
+    /// the block: they are not derivable from the batch, and the certificate's
+    /// votes sign them through the block time and late votes root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<postfiat_types::LateBlockVote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4369,6 +4422,7 @@ pub struct BlockTimeoutCertificate {
     #[serde(default)]
     pub registry_root: String,
     pub high_qc_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub votes: Vec<BlockTimeoutVote>,
 }
 

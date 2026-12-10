@@ -15,7 +15,7 @@ Rust `postfiat-node` and `postfiat-rpc-sdk` binaries used by the node.
 | Function | What it does |
 | --- | --- |
 | `create_wallet()` | Creates a transparent ML-DSA wallet key file and backup file. |
-| `request_faucet_pft()` | Creates and applies a local faucet funding batch. |
+| `request_faucet_pft()` | Creates and applies a local faucet funding batch using the required `faucet_key_file` stored outside every validator data directory. |
 | `send_pft()` | Gets a fee quote, signs it, submits the signed transfer, and can finalize it locally. |
 | `send_payment()` | XRP-style alias for native PFT `Payment`, including bounded memo fields. |
 | `wrap_fastpay()` | Locally signs an account-to-FastPay PFT deposit, submits it through consensus, verifies the accepted receipt, and resolves the created owned object. |
@@ -76,6 +76,16 @@ fail-closed confirm-or-cancel decisions without giving the proxy custody.
   `OwnedUnwrapOrderV3` flow through `owned_unwrap_sign_v3` and
   `owned_unwrap_apply_v3`. An absent or inactive recovery capability fails
   closed before signing.
+- Both take the signing roster from `fastpay_recovery_committee` for the
+  capability's committee epoch (#459), not from `validators()`, so the
+  validators the client reaches may be more or fewer than the committee. The
+  committee must be active at the current height and match the capability's
+  quorum, size and registry root; only distinct committee members' votes and
+  acknowledgements count. Both pass the committee to `postfiat-rpc-sdk` as
+  `--committee-file` when they verify the acknowledgements, and `send_fastpay`
+  also keeps it in its journal for a retry. They fall back to `validators()`
+  only when the node answers `fastpay_recovery_committee` with an
+  unsupported-method error.
 
 The default owned-object lookup limit is 2048 for `wrap_fastpay`,
 `send_fastpay`, `unwrap_fastpay`, and the `pftl_transfer.py unwrap-fastpay`
@@ -98,7 +108,8 @@ wallet = create_wallet(
 )
 
 request_faucet_pft(
-    data_dir="devnet/local/validator-0",
+    data_dir="devnet/local/node0",
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address=wallet.address,
     amount=1_000,
 )
@@ -339,6 +350,7 @@ validators = [
 
 request_faucet_pft(
     data_dir=validators[0],
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address=wallet.address,
     amount=1_000,
     validator_data_dirs=validators,

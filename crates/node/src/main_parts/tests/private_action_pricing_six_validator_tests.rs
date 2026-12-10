@@ -20,8 +20,8 @@ mod private_action_pricing_six_validator_tests {
     use postfiat_types::{ShieldedAction, ShieldedSwapActionPayload};
 
     /// `write_pricing_state` finalizes the NAV epoch at height 1, so with this
-    /// bound the epoch prices claims through height 9.
-    const MAX_NAV_AGE_BLOCKS: u32 = 8;
+    /// bound the epoch prices claims through height 10.
+    const MAX_NAV_AGE_BLOCKS: u32 = 9;
     const NAV_LIVE_THROUGH: u64 = 1 + MAX_NAV_AGE_BLOCKS as u64;
 
     /// The pre-608 claim form for the governed NAV state (epoch 7, packet,
@@ -106,7 +106,7 @@ mod private_action_pricing_six_validator_tests {
         admit_and_accept(&fleet, &fleet.ingress_action_for(&base, 17, 51));
         admit_and_accept(&fleet, &fleet.ingress_action_for(&quote, 34, 52));
         admit_and_accept(&fleet, &fleet.ingress_action_for(&unrouted, 34, 53));
-        assert_eq!(fleet.height(), 8);
+        assert_eq!(fleet.height(), 9);
 
         // Four real swap proofs, each violating exactly one rule.
         let mode = swap_proof(&fleet, &fleet.data_dirs[0], [51, 52], &claim(&base, &quote, "at_nav"), "mode");

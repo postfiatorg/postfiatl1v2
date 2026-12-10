@@ -1,5 +1,8 @@
 #![allow(clippy::manual_is_multiple_of, clippy::needless_borrow)]
 
+#[cfg(feature = "new-devnet-accounts")]
+pub mod root_accounts;
+
 include!("protocol_requests.rs");
 include!("response_validation.rs");
 
@@ -7,6 +10,10 @@ mod wallet_sdk;
 pub use wallet_sdk::*;
 mod atomic_swap_wallet;
 pub use atomic_swap_wallet::*;
+#[cfg(feature = "new-devnet-accounts")]
+mod fastpay_filing;
+#[cfg(feature = "new-devnet-accounts")]
+pub use fastpay_filing::build_fastpay_recovery_filing;
 mod fastswap_wallet;
 pub use fastswap_wallet::*;
 mod fastswap_session;

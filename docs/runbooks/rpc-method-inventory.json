@@ -12,12 +12,12 @@
     "authorized_protocol_mutation_public": 12,
     "controlled_write_gated": 17,
     "operator_or_local_only": 40,
-    "owned_lane_gated": 8,
+    "owned_lane_gated": 9,
     "privacy_alpha_gated": 4,
     "private_action_gated": 2,
-    "read_only_public": 92,
+    "read_only_public": 93,
     "sdk_only_or_unknown": 0,
-    "total_methods": 175
+    "total_methods": 177
   },
   "gaps": [
     {
@@ -36,10 +36,10 @@
       "severity": "authenticated_protocol_surface"
     }
   ],
-  "generated_utc": "2026-11-27T20:23:41Z",
+  "generated_utc": "2026-12-01T10:04:43Z",
   "git": {
     "dirty": true,
-    "revision": "02a7abbece62a4127a88da85543fee50c9533bb4"
+    "revision": "e4be40e8cf03cd33dea9b61954d1c7ae6af8c369"
   },
   "methods": [
     {
@@ -425,6 +425,22 @@
       "remote_rpc_implemented": false,
       "requires_finality_submit_switch": false,
       "sdk_constant": false
+    },
+    {
+      "authorized_protocol_mutation_public": false,
+      "controlled_write_allowed_when_enabled": false,
+      "method": "block_attendance",
+      "node_dispatch": true,
+      "notes": "read-only per-height attendance from blocks alone: in certificate, late vote carried on chain, or absent",
+      "owned_lane_allowed_when_enabled": false,
+      "posture": "read_only_public",
+      "privacy_alpha_allowed_when_enabled": false,
+      "python_client": true,
+      "remote_enabled_by_default": true,
+      "remote_read_allowed": true,
+      "remote_rpc_implemented": true,
+      "requires_finality_submit_switch": false,
+      "sdk_constant": true
     },
     {
       "authorized_protocol_mutation_public": false,
@@ -1966,6 +1982,22 @@
       "authorized_protocol_mutation_public": false,
       "controlled_write_allowed_when_enabled": false,
       "method": "owned_apply_v3",
+      "node_dispatch": false,
+      "notes": "",
+      "owned_lane_allowed_when_enabled": true,
+      "posture": "owned_lane_gated",
+      "privacy_alpha_allowed_when_enabled": false,
+      "python_client": true,
+      "remote_enabled_by_default": true,
+      "remote_read_allowed": false,
+      "remote_rpc_implemented": true,
+      "requires_finality_submit_switch": false,
+      "sdk_constant": false
+    },
+    {
+      "authorized_protocol_mutation_public": false,
+      "controlled_write_allowed_when_enabled": false,
+      "method": "owned_cancel_attest_v3",
       "node_dispatch": false,
       "notes": "",
       "owned_lane_allowed_when_enabled": true,

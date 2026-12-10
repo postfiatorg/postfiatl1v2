@@ -6,8 +6,7 @@ import test from 'node:test';
 import { parseNavcoinUnits } from './navcoin-primary-route.js';
 import * as utils from './utils.js';
 
-// The pfUSDC withdraw field's own pattern (BridgeWithdraw.jsx `atoms()`).
-const WITHDRAW_AMOUNT_RE = /^\d+(\.\d{0,6})?$/;
+import { parseUsdcAtoms } from './evm.js';
 
 function component(name) {
   return readFileSync(new URL(`../components/${name}`, import.meta.url), 'utf8');
@@ -26,7 +25,7 @@ test('MAX amounts are written as plain decimals the amount fields accept', () =>
     const field = utils.formatAmountInput(atoms, 6);
     assert.equal(field, expected);
     assert.equal(parseNavcoinUnits(field, 6), atoms, `NAV-coin field accepts ${field}`);
-    assert.match(field, WITHDRAW_AMOUNT_RE, `withdraw field accepts ${field}`);
+    assert.equal(parseUsdcAtoms(field), atoms, `withdraw field accepts ${field}`);
   }
   assert.equal(utils.formatAmountInput('1234500000', 6), '1234.5');
   assert.equal(utils.formatAmountInput(1_234_500n, 3), '1234.5');
@@ -58,4 +57,68 @@ test('MAX buttons fill the amount field with formatAmountInput', () => {
   const withdraw = component('BridgeWithdraw.jsx');
   assert.match(withdraw, /setAmount\(formatAmountInput\(maximum, 6\)\)/);
   assert.doesNotMatch(withdraw, /setAmount\(units\(/);
+});
+
+test('W4 issued balances use the asset precision', () => {
+  assert.equal(utils.formatAssetBalance(2, 12345n), '123.45');
+  assert.equal(utils.formatAssetBalance(0, 12345n), '12,345');
+  assert.equal(utils.formatAssetBalance(18, 1n), '0.000000000000000001');
+  assert.equal(utils.formatAssetBalance(undefined, 100n), '100 atoms');
+});
+
+test('issued sends use exact positive u64 amounts at the declared precision', () => {
+  assert.equal(utils.parseIssuedAssetAmount('1', 2), 100n);
+  assert.equal(utils.parseIssuedAssetAmount('.5', 2), 50n);
+  assert.equal(utils.parseIssuedAssetAmount('01', 0), 1n);
+  assert.equal(utils.parseIssuedAssetAmount('18.446744073709551615', 18), 2n ** 64n - 1n);
+  for (const precision of [undefined, null, '2', -1, 19]) {
+    assert.throws(() => utils.parseIssuedAssetAmount('1', precision), /precision/);
+  }
+  for (const amount of ['0', '0.001', '184467440737095516.16']) {
+    assert.throws(() => utils.parseIssuedAssetAmount(amount, 2), /positive asset amount/);
+  }
+});
+
+test('native send accepts only exact u64 decimal amounts and preserves the text field', () => {
+  for (const value of ['0.0000005', '1e2', '1,23', '1,000', '-5', '+1', '18446744073709.551616']) {
+    assert.equal(utils.pftToAtoms(value), 0n, value);
+  }
+  assert.equal(utils.pftToAtoms('18446744073709.551615'), 2n ** 64n - 1n);
+  assert.match(component('Send.jsx'), /setAmt\(e.target.value\)/);
+});
+
+test('wrap and withdrawal fields also retain the text pasted for validation', () => {
+  for (const name of ['WalletHome.jsx', 'BridgeWithdraw.jsx']) {
+    assert.doesNotMatch(component(name), /set(?:WrapAmt|Amount)\(\w+\.target\.value\.replace/);
+  }
+});
+
+test('Send checks the configured chain, genesis and protocol before review', () => {
+  const domain = { chain_id: utils.CHAIN_ID, genesis_hash: utils.GENESIS_HASH, protocol_version: utils.PROTOCOL_VERSION };
+  for (const change of [{ chain_id: 'other' }, { genesis_hash: '00'.repeat(48) }, { protocol_version: 2 }]) {
+    assert.throws(() => utils.assertWalletNetwork({ ...domain, ...change }), /signing network/);
+  }
+  assert.doesNotThrow(() => utils.assertWalletNetwork(domain));
+});
+
+test('Ethereum deposit preserves the literal amount for validation', () => {
+  assert.match(component('Bridge.jsx'), /setAmount\(event.target.value\)/);
+});
+
+test('native and issued amounts require digits after a decimal point', () => {
+  assert.equal(utils.pftToAtoms('1.'), 0n);
+  assert.throws(() => utils.parseIssuedAssetAmount('1.', 6), /asset amount/);
+});
+
+test('bridge, public NAV and private NAV reject incomplete and over-precision amounts', async () => {
+  const { usdcToAtoms } = await import('./evm.js');
+  const { parsePrivateNavcoinAmountAtoms } = await import('./pftl-private-primary.js');
+  for (const input of ['1.', '1.0000001', '0.1.2', '1,23']) {
+    assert.equal(parseNavcoinUnits(input, 6), null, input);
+    assert.throws(() => parsePrivateNavcoinAmountAtoms(input));
+    assert.throws(() => usdcToAtoms(input));
+  }
+  for (const name of ['Bridge.jsx', 'BridgeWithdraw.jsx']) {
+    assert.match(component(name), /evm\.parseUsdcAtoms\(amount\)/);
+  }
 });

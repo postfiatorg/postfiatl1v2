@@ -54,7 +54,12 @@ add their separately checked continuity and quorum-intersection requirements.
 Progress requires a correct proposer, timely communication, and justification
 that permits the correct validators to vote under their existing locks.
 A timeout certificate selects the highest prepare certificate among the votes
-it actually contains. The signing floor preserves this recovery mechanism:
+it actually contains. When two different prepare certificates of that rank
+name the same block, the released rule refuses the timeout certificate; from
+`consensus_v2_timeout_qc_merge_activation_height` (on `main` since #367) it
+takes the one with the smallest certificate ID
+([activation runbook](../runbooks/consensus-v2-timeout-qc-merge.md)).
+The signing floor preserves this recovery mechanism:
 a validator may advance to a newer view with valid timeout evidence and
 complete prepare and precommit there. Recovery tests cover failed proposers
 and restart; they establish the tested executions.

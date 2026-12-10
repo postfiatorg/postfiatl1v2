@@ -53,6 +53,7 @@ fn fastpay_signer_committee_rotation_dry_run() {
     )
     .expect("epoch 1");
     let policy = postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 2,
         max_validity_blocks: 4,
@@ -200,6 +201,10 @@ fn fastpay_signer_committee_rotation_dry_run() {
         registry_file: None,
         valid_from_height: Some(30),
         new_orders_through_height: None,
+        verify_batch_file: None,
+        proposal_slot: None,
+        min_window_blocks: Some(1),
+        commitment_version: None,
     })
     .expect_err("only previous new_orders_through + 1 is accepted");
     let prepared = fastpay_committee_prepare(FastPayCommitteePrepareOptions {
@@ -207,6 +212,10 @@ fn fastpay_signer_committee_rotation_dry_run() {
         registry_file: None,
         valid_from_height: None,
         new_orders_through_height: None,
+        verify_batch_file: None,
+        proposal_slot: None,
+        min_window_blocks: Some(1),
+        commitment_version: None,
     })
     .expect("prepare epoch 2");
     let payload: postfiat_types::FastPayRecoveryGovernancePayloadV1 =
@@ -376,6 +385,7 @@ fn fastpay_signer_committee_rotation_dry_run() {
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: epoch2.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: epoch2.committee_epoch,
             lock_id: "00".repeat(48),

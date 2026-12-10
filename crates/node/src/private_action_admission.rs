@@ -825,6 +825,20 @@ pub fn private_action_submit(
             "wrong pool for action",
         ));
     }
+    if matches!(
+        &action,
+        ShieldedAction::AssetOrchardIngressV2(payload) if payload.commitment_opening.is_some()
+    ) && postfiat_types::orchard_ingress_binding_v1_activation_height(
+        &state.genesis,
+        &state.governance,
+    )
+    .is_none()
+    {
+        return Err(refused(
+            ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+            "AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset",
+        ));
+    }
     let action_hash = postfiat_types::private_action_hash(&action)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if action_hash != request.action_hash {

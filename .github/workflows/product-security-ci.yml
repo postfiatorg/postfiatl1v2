@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (main, manual, scheduled, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   public-tree-hygiene:
     runs-on: ubuntu-latest
@@ -71,7 +77,7 @@ jobs:
         with:
           command: check
       - name: Verify vendored Halo2 source and licenses
-        run: scripts/verify-vendored-halo2
+        run: scripts/test-verify-vendored-halo2
       - name: Generate deterministic CycloneDX SBOM
         run: |
           scripts/test-generate-cargo-sbom
@@ -112,6 +118,7 @@ jobs:
         run: |
           python -m pytest python/tests
           python -m unittest discover -s ops/withdraw
+          python -m unittest discover -s ops/chain-watch
           python scripts/test-a666-remote-sync-round.py
           python scripts/test-a666-ce22-remote-finality-op.py
           python scripts/test-validator-uptime-schema.py
@@ -134,6 +141,8 @@ jobs:
           npm ci
           npm audit --audit-level=moderate
           npm test
+      - name: Extension wallet tests
+        run: npm --prefix wallet-extension test
       - name: Browser wallet dependencies, tests, and static build
         working-directory: wallet-web
         run: |

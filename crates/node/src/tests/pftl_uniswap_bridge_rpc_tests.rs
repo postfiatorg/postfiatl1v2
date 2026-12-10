@@ -453,7 +453,7 @@
         assert_eq!(packet.ledger_hash, routes.routes[0].ledger_hash);
 
         let supply = navcoin_bridge_supply_status(NavcoinBridgeSupplyStatusOptions {
-            data_dir,
+            data_dir: data_dir.clone(),
             route_id: "pftl-uniswap-a777".to_string(),
         })
         .expect("consensus supply status");
@@ -464,6 +464,45 @@
         assert_eq!(supply.source_debited_export_packet_atoms, 40);
         assert_eq!(supply.available_return_import_atoms, 0);
         assert!(supply.invariant_holds);
+        // Unset: no field, so clients keep the historical ceil rounding.
+        assert_eq!(supply.navcoin_vault_safety_v1_activation_height, None);
+        assert!(serde_json::to_value(&supply.supply)
+            .expect("supply json")
+            .get("navcoin_vault_safety_v1_activation_height")
+            .is_none());
+
+        // Once governance sets the height, the read reports it.
+        let mut governance = GovernanceState::new(1);
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: "vault-safety".to_string(),
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "ce".repeat(48),
+            protocol_version: 1,
+            instance_id: "i".to_string(),
+            proposal_id: "p".to_string(),
+            certificate_id: "c".to_string(),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: 2_100,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        postfiat_storage::NodeStore::new(&data_dir)
+            .write_governance(&governance)
+            .expect("write governance");
+        let supply = navcoin_bridge_supply_status(NavcoinBridgeSupplyStatusOptions {
+            data_dir,
+            route_id: "pftl-uniswap-a777".to_string(),
+        })
+        .expect("consensus supply status with governance");
+        assert_eq!(supply.navcoin_vault_safety_v1_activation_height, Some(2_100));
     }
 
     fn route_authority_test_committee(epoch: u64) -> postfiat_types::FastSwapCommitteeV1 {

@@ -52,7 +52,7 @@ case "$LOG_DIR" in
     ;;
 esac
 
-rm -rf "$BASE_DIR" "$LOG_DIR"
+rm -rf "$BASE_DIR" "$LOG_DIR" "${BASE_DIR%/}.faucet_key.json"
 mkdir -p "$BASE_DIR" "$LOG_DIR" "$(dirname "$REPORT")"
 
 init_stdout="$LOG_DIR/node-init.stdout"

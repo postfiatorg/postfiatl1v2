@@ -33,7 +33,7 @@ def prepare(snapshot):
     positions=r['native_spendable_balances_atoms'];assert sum(positions.values())==r['pftl_spendable_supply_atoms']
     def redeem(owner,amount):
         nonlocal available
-        gross=(amount*nav['nav_per_unit']+999999)//1_000_000;payout=gross*9980//10000
+        gross=redeem_base(amount,nav['nav_per_unit'],s,s['tip']['height']+1);payout=gross*9980//10000
         assert gross<=available;available-=gross
         if not any(x['account']==owner and x['asset_id']==PFUSDC for x in ledger['trustlines']):
             settlement=item(ledger['asset_definitions'],'asset_id',PFUSDC)

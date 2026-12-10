@@ -3,7 +3,7 @@
 //! their code.
 
 use postfiat_ordering_fast::consensus_v2_block_ref_with_external_lane_export_root;
-use postfiat_pfusdc_proofs::{verify_checkpoint_witness_v1, verify_pftl_finality_segment_v1};
+use postfiat_pfusdc_proofs::{verify_checkpoint_witness_v1, verify_pftl_finality_segment_at};
 use postfiat_types::{
     external_lane_export_egress_public_values, ConsensusV2Domain, ExternalLaneExportCheckpointV1,
     ExternalLaneExportInclusionV1, ExternalLaneExportProofWitnessV1,
@@ -33,8 +33,17 @@ pub fn verify_external_lane_export_witness_v1(
     let header = &witness.block.header;
     let packet = &witness.packet;
 
-    // (i) finality, unchanged.
-    let segment = verify_pftl_finality_segment_v1(
+    let pins = witness
+        .genesis
+        .external_lane_verifier_pins(&packet.lane_id)?;
+    if pins.pftl_genesis_hash != witness.genesis_hash
+        || pins.pftl_chain_id != witness.chain_id
+        || witness.genesis.protocol_version != witness.protocol_version
+    {
+        return Err("witness genesis is not the genesis the finality check proved".to_string());
+    }
+    // The authenticated genesis selects the format for every ancestry and target height.
+    let segment = verify_pftl_finality_segment_at(
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
@@ -43,6 +52,8 @@ pub fn verify_external_lane_export_witness_v1(
         &witness.block,
         witness.committee_epoch,
         &witness.committee,
+        postfiat_pfusdc_proofs::RegistryAuthorizationEpoch::BlockDomainEpoch,
+        witness.genesis.compact_vote_activation_height,
     )?;
     let committed = &segment.committed_block;
 
@@ -71,16 +82,39 @@ pub fn verify_external_lane_export_witness_v1(
     // The finality check and the root check above already bound these fields
     // to the signed block id. This recomputation restates that binding, so the
     // statement fails closed if the two ever diverge.
-    let recomputed = consensus_v2_block_ref_with_external_lane_export_root(
-        &domain,
-        header.height,
-        header.parent_hash.clone(),
-        committed.payload_hash.clone(),
-        header.state_root.clone(),
-        header.bridge_exit_root.clone(),
-        header.pftl_uniswap_receipt_root.clone(),
-        export_root,
-    )
+    // On a chain with the block clock the block id also binds the root over
+    // the block's time and late votes (a different block id domain). The
+    // statement does not use either, so it takes the root from the
+    // finality-signed block and the witness carries no late votes: nothing
+    // in the guest grows with the validator count.
+    if !header.late_votes.is_empty() {
+        return Err("the witness carries the block's late votes; strip them".to_string());
+    }
+    let recomputed = match committed.time_and_late_votes_root.clone() {
+        Some(time_root) => {
+            postfiat_ordering_fast::consensus_v2_block_ref_with_time_and_late_votes_root(
+                &domain,
+                header.height,
+                header.parent_hash.clone(),
+                committed.payload_hash.clone(),
+                header.state_root.clone(),
+                header.bridge_exit_root.clone(),
+                header.pftl_uniswap_receipt_root.clone(),
+                Some(export_root.to_string()),
+                time_root,
+            )
+        }
+        None => consensus_v2_block_ref_with_external_lane_export_root(
+            &domain,
+            header.height,
+            header.parent_hash.clone(),
+            committed.payload_hash.clone(),
+            header.state_root.clone(),
+            header.bridge_exit_root.clone(),
+            header.pftl_uniswap_receipt_root.clone(),
+            export_root,
+        ),
+    }
     .map_err(|error| format!("export block id: {error}"))?;
     if recomputed.block_id != committed.block_id || recomputed.block_id != header.block_hash {
         return Err("export block fields do not hash to the finalized block id".to_string());
@@ -88,15 +122,6 @@ pub fn verify_external_lane_export_witness_v1(
 
     // (iv) the lane policy is the one of the genesis the finality domain
     // signed: same hash, chain id and protocol version.
-    let pins = witness
-        .genesis
-        .external_lane_verifier_pins(&packet.lane_id)?;
-    if pins.pftl_genesis_hash != witness.genesis_hash
-        || pins.pftl_chain_id != witness.chain_id
-        || witness.genesis.protocol_version != witness.protocol_version
-    {
-        return Err("witness genesis is not the genesis the finality check proved".to_string());
-    }
     let lane = witness
         .genesis
         .external_lanes

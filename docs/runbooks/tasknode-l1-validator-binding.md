@@ -101,7 +101,7 @@ second binary:
 
 ```sh
 printf '%s' "$CHALLENGE" | postfiat-node tasknode-bind --validator-id validator-0 \
-  --signer-socket /run/postfiat-signer/signer.sock
+  --signer-socket /run/postfiat-signer/validator-0/signer.sock
 ```
 
 It reads the challenge from stdin exactly as Task Node issued it, prints

@@ -42,6 +42,8 @@ fn signed_offer_prune(
     let address = address_from_public_key(&key.public_key);
     let public_key_hex = bytes_to_hex(&key.public_key);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -60,6 +62,7 @@ fn signed_offer_prune(
     };
     let signature = ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).expect("sign");
     let account = Account {
+        root_authority: None,
         address,
         balance: 10_000_000,
         sequence: 0,
@@ -109,6 +112,11 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
     ] {
         assert!(
             ratify(kind, 0, "zero.json").is_err(),
@@ -142,6 +150,21 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             }
             GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT => {
                 compatibility.nft_scaling_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => {
+                compatibility.navcoin_vault_safety_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => {
+                compatibility.pfusdc_arc_recovery_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
+                compatibility.vault_bridge_deposit_liveness_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+                compatibility.asset_orchard_sound_circuits_v1_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => {
+                compatibility.fastpay_recovery_v2_active(height)
             }
             _ => compatibility.asset_gate_v1_active(height),
         };
@@ -203,6 +226,7 @@ fn review_key(seed: u8) -> ReviewKey {
 
 fn review_account(key: &ReviewKey) -> Account {
     Account {
+        root_authority: None,
         address: key.address.clone(),
         balance: 10_000_000,
         sequence: 0,
@@ -219,6 +243,8 @@ fn review_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -479,6 +505,8 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         )
         .expect("escrow");
         let unsigned = postfiat_types::UnsignedEscrowTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
@@ -628,4 +656,23 @@ fn asset_fee_quote_includes_the_implicit_line_fee_after_the_asset_gate() {
         )
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FastPay recovery v2 from genesis: a new chain sets the height in genesis
+/// (block 1 on), an existing genesis without the field is unchanged, and
+/// zero is refused.
+#[test]
+fn fastpay_recovery_v2_activates_from_genesis_or_governance() {
+    let mut genesis = postfiat_types::Genesis::new("postfiat-recovery-v2-genesis");
+    let governance = postfiat_types::GovernanceState::new(1);
+    let json = serde_json::to_value(&genesis).expect("genesis json");
+    assert!(json.get("fastpay_recovery_v2_activation_height").is_none());
+    let off = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(!off.fastpay_recovery_v2_active(1) && !off.fastpay_recovery_v2_active(u64::MAX));
+    genesis.fastpay_recovery_v2_activation_height = Some(1);
+    genesis.validate().expect("positive height is valid");
+    let on = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(on.fastpay_recovery_v2_active(1));
+    genesis.fastpay_recovery_v2_activation_height = Some(0);
+    assert!(genesis.validate().is_err());
 }

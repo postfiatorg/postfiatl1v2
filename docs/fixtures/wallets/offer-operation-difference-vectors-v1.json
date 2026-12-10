@@ -1,0 +1,1297 @@
+{
+ "schema": "postfiat.offer_operation_difference_vectors.v1",
+ "description": "Offer operations a wallet requested and the operations a node quoted. `difference` is what python/postfiat_rpc/wallet.py `_operation_difference` returns for the pair. The Python wallet (python/tests/test_signing_quote_checks.py) and the Rust SDK's `offer_operation_difference` (crates/rpc_sdk/src/wallet_sdk.rs) both run every case.",
+ "rule": "The first path where `quoted` is not the operation `requested`, or null. The tag must match, where a missing tag and a null tag are the same; a field on both sides must be equal in value and JSON type; a field on one side only is a difference unless the operation's Rust type reads the absent key as exactly the other side's value, which for offers is only offer_create.expiration_height (0). A key the type does not have is required on both sides.",
+ "cases": [
+  {
+   "name": "the same operation",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": null
+  },
+  {
+   "name": "requested expiry 0, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": null
+  },
+  {
+   "name": "request leaves the key out, quote says 0",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0
+   },
+   "difference": null
+  },
+  {
+   "name": "both leave the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": null
+  },
+  {
+   "name": "requested expiry 500, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "request leaves the key out, quote has an expiry",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry 0, quote has an expiry",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry 500, quote says 0",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry 500, quote says 501",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 501
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry 1, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 1
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "another owner",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-other",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.owner"
+  },
+  {
+   "name": "another taker_gets_asset_id",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "XPT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_asset_id"
+  },
+  {
+   "name": "another taker_gets_amount",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 2500,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "another taker_pays_asset_id",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_pays_asset_id"
+  },
+  {
+   "name": "another taker_pays_amount",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 1,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_pays_amount"
+  },
+  {
+   "name": "quote has no owner",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.owner"
+  },
+  {
+   "name": "request has no owner",
+   "requested": {
+    "operation": "offer_create",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.owner"
+  },
+  {
+   "name": "quote has no taker_gets_amount",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote has a key the operation does not have",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": 1
+   },
+   "difference": "operation.extra"
+  },
+  {
+   "name": "request has a misspelled key",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_heigth": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "quote amount is a float",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25.0,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "request amount is a float",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25.0,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote amount is a string",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": "25",
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "request amount is a string",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": "25",
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote amount is a bool",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": true,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote amount is null",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": null,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote amount is a list",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": [
+     25
+    ],
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.taker_gets_amount"
+  },
+  {
+   "name": "quote expiry is a float",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500.0
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry is the float 0.0, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0.0
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry is false, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": false
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "requested expiry is null, quote leaves the key out",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": null
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "quote expiry is null",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": null
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "request leaves the key out, quote expiry is the float 0.0",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 0.0
+   },
+   "difference": "operation.expiration_height"
+  },
+  {
+   "name": "same key on both sides, same value, nested object",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": [
+      1,
+      2
+     ]
+    }
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": [
+      1,
+      2
+     ]
+    }
+   },
+   "difference": null
+  },
+  {
+   "name": "same key on both sides, another nested value",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": [
+      1,
+      2
+     ]
+    }
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": [
+      2,
+      1
+     ]
+    }
+   },
+   "difference": "operation.extra.a[0]"
+  },
+  {
+   "name": "same key on both sides, a nested key on one side",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": 1
+    }
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": 1,
+     "b": null
+    }
+   },
+   "difference": "operation.extra.b"
+  },
+  {
+   "name": "same key on both sides, another JSON type",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": {
+     "a": 1
+    }
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     1
+    ]
+   },
+   "difference": "operation.extra"
+  },
+  {
+   "name": "a list element with an absent expiration_height",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     {
+      "x": 1
+     }
+    ]
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     {
+      "x": 1,
+      "expiration_height": 0
+     }
+    ]
+   },
+   "difference": "operation.extra[0].expiration_height"
+  },
+  {
+   "name": "a list element with another expiration_height",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     {
+      "x": 1
+     }
+    ]
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     {
+      "x": 1,
+      "expiration_height": 7
+     }
+    ]
+   },
+   "difference": "operation.extra[0].expiration_height"
+  },
+  {
+   "name": "lists of another length",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     1
+    ]
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500,
+    "extra": [
+     1,
+     2
+    ]
+   },
+   "difference": "operation.extra"
+  },
+  {
+   "name": "another kind of operation",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "difference": "operation.operation"
+  },
+  {
+   "name": "offer_create where an offer_cancel was requested",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.operation"
+  },
+  {
+   "name": "the quote's operation is not an object",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": "offer_create",
+   "difference": "operation.operation"
+  },
+  {
+   "name": "the quote's operation is null",
+   "requested": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": null,
+   "difference": "operation.operation"
+  },
+  {
+   "name": "no operation tag on either side",
+   "requested": {
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": null
+  },
+  {
+   "name": "a null tag in the request and no tag in the quote",
+   "requested": {
+    "operation": null,
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.operation"
+  },
+  {
+   "name": "a null tag in the request and a tag in the quote",
+   "requested": {
+    "operation": null,
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.operation"
+  },
+  {
+   "name": "the tag on one side only",
+   "requested": {
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": "offer_create",
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": "operation.operation"
+  },
+  {
+   "name": "the tag is not a string on both sides",
+   "requested": {
+    "operation": 1,
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "quoted": {
+    "operation": 1,
+    "owner": "pf-owner",
+    "taker_gets_asset_id": "PFT",
+    "taker_gets_amount": 25,
+    "taker_pays_asset_id": "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    "taker_pays_amount": 10,
+    "expiration_height": 500
+   },
+   "difference": null
+  },
+  {
+   "name": "the same offer_cancel",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "difference": null
+  },
+  {
+   "name": "offer_cancel with another offer_id",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "owner": "pf-owner"
+   },
+   "difference": "operation.offer_id"
+  },
+  {
+   "name": "offer_cancel with another owner",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-other"
+   },
+   "difference": "operation.owner"
+  },
+  {
+   "name": "offer_cancel with a key of another operation",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner",
+    "offer_ids": []
+   },
+   "difference": "operation.offer_ids"
+  },
+  {
+   "name": "offer_cancel with no owner",
+   "requested": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+    "owner": "pf-owner"
+   },
+   "quoted": {
+    "operation": "offer_cancel",
+    "offer_id": "abababababababababababababababababababababababababababababababababababababababababababababababab"
+   },
+   "difference": "operation.owner"
+  },
+  {
+   "name": "the same offer_prune_ineligible",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "difference": null
+  },
+  {
+   "name": "offer_prune_ineligible with the ids in another order",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+     "abababababababababababababababababababababababababababababababababababababababababababababababab"
+    ]
+   },
+   "difference": "operation.offer_ids[0]"
+  },
+  {
+   "name": "offer_prune_ineligible with fewer ids",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab"
+    ]
+   },
+   "difference": "operation.offer_ids"
+  },
+  {
+   "name": "offer_prune_ineligible with no ids",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": []
+   },
+   "difference": "operation.offer_ids"
+  },
+  {
+   "name": "offer_prune_ineligible with another pruner",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-other",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "difference": "operation.pruner"
+  },
+  {
+   "name": "offer_prune_ineligible with an id that is a number",
+   "requested": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     "abababababababababababababababababababababababababababababababababababababababababababababababab",
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "quoted": {
+    "operation": "offer_prune_ineligible",
+    "pruner": "pf-owner",
+    "offer_ids": [
+     1,
+     "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+   },
+   "difference": "operation.offer_ids[0]"
+  }
+ ]
+}

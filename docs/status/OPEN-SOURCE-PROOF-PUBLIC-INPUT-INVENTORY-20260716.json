@@ -3,9 +3,9 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
-    "crates/privacy_orchard/src/asset_orchard.rs": "187a742085453f6dff6c3972626c79c8f9f8336e154118fd404e7bdd90acfa86",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "91b616b8fd562e0bba1ccc7cbe1cc17d5ee003928686f420ce9b39efcf59be55",
-    "crates/privacy_orchard/src/verify.rs": "f0f8f017cbf4b3b3d667008bac3a8be04122377cbf1ffa46662c4629678a086b",
+    "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
+    "crates/privacy_orchard/src/verify.rs": "0d364c5c749466b77bbf8dcb17dbc796603a0ad8849d8bffeac5de45a6f07549",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -101,33 +101,37 @@
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
-    "crates/types/src/pfusdc_tier4_types.rs": "3160d5b33ad4a8684158f3f25ab2c5eb33d28228ba2e68036657290834360bae",
-    "crates/execution/src/nav_vault_asset_execution.rs": "9c44af5eb5ab483699d6b00627121f571fe00f470c97b592ff747139363dfad2",
+    "crates/types/src/pfusdc_tier4_types.rs": "c15c961086468d7048010f19b3f757e11fd74c0d2ce1360410a248730afb0c36",
+    "crates/execution/src/nav_vault_asset_execution.rs": "38b7b36cc18d46be4bbdd9e362a1859f616e5e28d2531e6cd810f276bd32cd82",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
-    "crates/pft_lane_proofs/src/lib.rs": "27976ace6354d94176807bb2b85578b515f2838ea4fe262170f39b412ba8841e",
+    "crates/pft_lane_proofs/src/lib.rs": "de212851a3c6ee33d7c7ed8e966184a553aa4e8e628d29a75d7285aaf6f83286",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
-    "crates/types/src/external_lane_egress_types.rs": "fcfe3758c93f8c62bc673249bb2246df9d147d367ab34bd1daa6656221912274",
+    "crates/types/src/external_lane_egress_types.rs": "161aee4edd3db26e44132276d8e6d9f3b390198119ecc43b79c5dc3ec4c89f07",
     "programs/pft-lane-export/src/main.rs": "40f142081eab3add4bc0aa3f015d27f1e1af41494c543689d3d8fa06b71a8214",
     "programs/pfusdc-eth-mainnet-ingress/src/main.rs": "11d327304e54bc01f5412a04231fddf10ab1d84aa2ecb649c0148e11919dde53",
     "programs/pfusdc-eth-mainnet-ingress/Cargo.toml": "29533a05e9f47acf6f1241cefbafe7823a4201e24f6c93c73ca4db5e31dd9f29",
     "programs/pfusdc-eth-mainnet-ingress/Cargo.lock": "06d5e683afcf1f0b708dacab9e43ce5a8ffac1b46dcc1ce82c933a65053c0082",
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
-    "crates/types/src/account_owned_asset_types.rs": "404d7cdc2bae170f9cdc4bda17b392ef46ede0cf43a4415fde81f3dd2f7ac834",
-    "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
+    "crates/types/src/account_owned_asset_types.rs": "6a1aa795cf010733982da570b5a23bcb160e4549309d52ef6db95488482d274d",
+    "crates/types/src/market_nav_asset_types.rs": "81a4261f7671dd7281cec7d4c0ed25648cd107ed293cf80792d174dc22d46b46",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "c8a66e28a38f8e0b19ab99c41bd6fa864407d0d7400a22e895ba71ba453dbe23"
+    "crates/node/src/execution_actions.rs": "10e25b90694170630b386af21b0da14c721689f1216040e1e16cf120726ca0b6"
   },
   "systems": [
     {
       "name": "AssetOrchard swap",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.swap.pricing_bound.v4",
-      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v3",
+      "live_circuit_id": "asset_orchard.swap.pricing_bound.v5",
+      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v4",
+      "replay_only_circuit_ids": [
+        "asset_orchard.swap.pricing_bound.v4",
+        "asset_orchard.swap.pricing_bound.v3"
+      ],
       "public_instance_length": 28,
       "public_instance_layout_hash": "4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1",
       "public_instances": [
@@ -287,14 +291,18 @@
         "RedPallas spend signatures over the action sighash",
         "nullifier uniqueness and replicated-state availability"
       ],
-      "compatibility_note": "H_action retains the v3 proof-binding constant while live proof verification requires the v4 VK; replay v3 is reachable only through the archive policy. Circuit selection, not H_action alone, prevents cross-version acceptance."
+      "compatibility_note": "H_action retains the v3 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v4, v3 is archive-replay-only, and v5 is refused on every path; at and after H, every path including archive replay requires v5. Circuit selection, not H_action alone, prevents cross-version acceptance."
     },
     {
       "name": "AssetOrchard private egress",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.private_egress.v2",
-      "replay_only_circuit_id": "asset_orchard.private_egress.v1",
+      "live_circuit_id": "asset_orchard.private_egress.v3",
+      "replay_only_circuit_id": "asset_orchard.private_egress.v2",
+      "replay_only_circuit_ids": [
+        "asset_orchard.private_egress.v2",
+        "asset_orchard.private_egress.v1"
+      ],
       "public_instance_length": 13,
       "public_instance_layout_hash": "21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44",
       "public_instances": [
@@ -341,7 +349,7 @@
         {
           "index": 8,
           "name": "fee",
-          "binding": "v1 action requires zero"
+          "binding": "constant-constrained to zero in circuit and required zero by host validation"
         },
         {
           "index": 9,
@@ -376,7 +384,7 @@
         "RedPallas spend signature",
         "nullifier uniqueness and public-credit state transition"
       ],
-      "compatibility_note": "H_action retains the v1 proof-binding constant while live proof verification requires the v2 VK; v1 is archive-replay-only."
+      "compatibility_note": "H_action retains the v1 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v2, v1 is archive-replay-only, and v3 is refused on every path; at and after H, every path including archive replay requires v3."
     },
     {
       "name": "Legacy NAV SP1 Groth16 aggregate",
@@ -1303,10 +1311,10 @@
     },
     {
       "name": "PFT lane export egress",
-      "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
+      "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x008e3070879d6dc1f4a49f97b300767ea0f847abc33f2aa338e56225549e7416",
-      "elf_sha256": "d9354039fbab503e4b404ab2f0f223365804c19881337d140a4e2ec3dd9c8abd",
+      "program_vkey": "0x007c8d50c8d6291cd68582bc1aca13be935994bdbeb83fbc3037f35e19b21d30",
+      "elf_sha256": "1a868c387c0b4755ccaf48324addaedad357b121166688d102f8674498561baf",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1650,6 +1658,70 @@
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Main's source with cargo fmt applied and the one unwrap clippy rejects replaced by the Solana pins already bound in the branch; no rule changes.",
       "tools/nav-reserve-proof/fuzz/Cargo.lock": "Re-pinned. Only change: solana-epoch-schedule 3.4.0 and solana-sdk-macro 3.0.1, which crates/types now needs, are added."
+    }
+  },
+  "navcoin_vault_safety_source_refresh": {
+    "date": "2026-11-30",
+    "branch": "fix/lean-navcoin-rounding-and-pause",
+    "scope": "Re-pins two sources changed by the navcoin_vault_safety_v1 activation (PR #368). Redeem rounding does not touch proof public inputs: no public-value layout, binding, guest, verifier or pfUSDC ingress host code changed. A private redemption proof still binds the settlement value it carries; from the activation height execution requires the floor-based value instead of the ceil-based one. No ELF was rebuilt.",
+    "sources": {
+      "crates/execution/src/nav_vault_asset_execution.rs": "Re-pinned. Changed: the settlement conversion takes a rounding direction; redemption, NAV redeem settlement and market-ops finalize choose it by the activation height. The pfUSDC ingress markers and code are unchanged.",
+      "crates/node/src/execution_actions.rs": "Re-pinned. Changed: the activation height is read from governance into the execution compatibility and passed to private-primary redemption. No statement source rule changes."
+    }
+  },
+  "fastpay_committee_rules_source_refresh": {
+    "date": "2026-11-30",
+    "branch": "scale/fastpay-committee-any-size",
+    "scope": "Re-pin of execution_actions.rs for the FastPay committee rules v1 gate (PR #365). No proof statement, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds the fastpay_committee_rules_v1_activation_height kind to the scheduled-after-amendment check and the current-value read, passes the gate into the execution compatibility builders and into the FastPay committee rotation. The ingress route policy selection is unchanged."
+    }
+  },
+  "registry_update_projection_source_refresh": {
+    "date": "2026-12-01",
+    "branch": "fix/one-pending-registry-update-20261201",
+    "scope": "Re-pin of execution_actions.rs for the governance BFT quorum v1 registry update rules (PR #401). No proof statement, public-value layout, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Under governance BFT quorum v1 a validator registry update is refused while another is pending, beyond a 100,000-block activation horizon, or when its projection onto the current registry fails the activation checks. The governance batch executor takes the current registry for that projection. The ingress route policy selection is unchanged."
+    }
+  },
+  "orchard_ingress_binding_v1_source_refresh": {
+    "date": "2026-12-03",
+    "branch": "fix/orchard-ingress-binding",
+    "scope": "Re-pin of execution_actions.rs for the orchard_ingress_binding_v1 activation height. No SP1 proof statement, public-value layout, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds orchard_ingress_binding_v1_activation_height to governance scheduling, materialized current-value read, earliest-wins not-earlier refusal, supersession/rollback replay verification, and execution compatibility; refuses commitment_opening while activation height is unset, accepts valid commitment_opening in the pre-activation scheduled window, and requires valid commitment_opening and disclosed-egress governed policy enforcement from activation onward. The Ethereum ingress route policy selection is unchanged."
+    }
+  },
+  "governance_amendment_replay_source_refresh": {
+    "date": "2026-12-03",
+    "branch": "fix/governance-amendment-replay",
+    "scope": "Re-pin of execution_actions.rs for generalized governance supersession and rollback replay verification. No proof statement, public-value layout, route policy, execution rule, or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Removes governance_amendment_has_materialized_current_value and recorded_superseded_current_value so expected_governance_amendment_supersessions_with_previous and expected_governance_amendment_rollbacks_with_previous always compute expected previous_value by replaying GovernanceState through governance_amendment_current_value. Execution, state roots, and ingress route policy selection are unchanged."
+    }
+  },
+  "ledger_engine_fixture_source_refresh": {
+    "date": "2026-12-06",
+    "branch": "feat/ledger-on-engine-2",
+    "scope": "Re-pin the node executor after adding test-only differential replay around the transparent, governance, shielded and bridge batch entry points.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "The differential fixtures call the existing dispatchers with an engine-reloaded parent and compare complete results. The ingress route selection and proof public inputs retain their existing definitions."
+    }
+  },
+  "validator_profile_source_refresh": {
+    "date": "2026-12-07",
+    "branch": "feat/sig-validators",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #568 adds validator-profile governance dispatch and replay handling, and forwards the profile to simulated bridge transfers. Ethereum mainnet pfUSDC ingress logic is unchanged."
+    }
+  },
+  "bridge_proof_compact_vote_source_refresh": {
+    "date": "2026-12-07",
+    "branch": "fix/bridge-proofs-compact-vote-height",
+    "sources": {
+      "crates/types/src/external_lane_egress_types.rs": "PR #586 moves the genesis hash of external_lane_verifier_pins into Genesis::validated_hash, shared with the pfUSDC and Uniswap proofs, through one private hash helper; the pins keep their order of checks and their values.",
+      "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
     }
   }
 }

@@ -1,5 +1,17 @@
 # Release Process
 
+!!! note "Release record checked 2026-11-30"
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+    was published on 28 November at 19:36:29Z from `main` at
+    `9f04bf2a22c7b0e74ce927d20c91e9d18def6c16`, release sequence 3.
+    All six validators report its x86_64 binary hash in the
+    [30 November read](status/chain-state-current.md). The fleet label is
+    `train-a-r9` and its rollout uses the script in `ops/devnet-2/train-a-r9/`,
+    not `postfiat-node upgrade`. The release notes qualify that command on
+    a read replica and test-chain validators, not a fleet validator.
+    The public release manifest and the fleet deployment manifest are
+    distinct artifacts; their hashes must not be substituted for one another.
+
 PostFiat L1 is currently controlled pre-testnet software. A tagged release is
 an immutable engineering artifact, not a mainnet-readiness claim.
 
@@ -62,7 +74,13 @@ key holder's machine and are never in this repository.
 
 **Every release:**
 
-1. Tag the commit on `main`. The `release-build` workflow builds
+1. Record the lane export guest identity first. If the
+   `pft-lane-export-identity` run on the commit to be tagged warns or fails
+   that the identity moved, run `scripts/refresh-pft-lane-export-identity`
+   on that commit, merge the result and tag the merge commit instead. The
+   `lane export guest identity` job of `release-build` rebuilds the guest at
+   the tag and the release directory is not assembled when it differs.
+   Tag the commit on `main`. The `release-build` workflow builds
    `postfiat-node` for `linux-x86_64` and `linux-aarch64` and assembles the
    release directory with `scripts/release-assemble`: the unit bundle, the
    SBOM and `SHA256SUMS`. Each binary is built on a runner of its own
@@ -73,7 +91,74 @@ key holder's machine and are never in this repository.
    `postfiat-node release-build-info` with `SHA256SUMS`. A different hash stops
    the release. (With one developer this is a second clean build, not a second
    person.)
-3. The release lead builds the unsigned manifest from the release directory.
+3. **Before signing, replay devnet-2 from its first block.** The candidate
+   imports the public signed full snapshot of `postfiat-wan-devnet-2` into an
+   empty folder and re-executes every block from height 1; each header's state
+   root and receipt ids must match. The `replay` job of `release-build` runs
+   it on the x86_64 binary before the release directory is assembled; the
+   release lead runs it again on the binary that will be signed:
+
+   ```sh
+   scripts/release-replay-check release/postfiat-node-linux-x86_64 --work-dir /tmp/replay-check
+   ```
+
+   It fetches only a tar named `postfiat-wan-devnet-2-h<height>-<time>Z.tar`
+   from the snapshot URL's host (no redirect to another host), checks its size
+   against the announced `Content-Length` and its SHA-256 against
+   `latest.json`, retries a cut-off download three times over 9 minutes (the
+   archive pauses about 8 minutes every 6 hours to export), and trusts only the
+   publisher key whose SHA-256 it pins (`67de1bf8…8cf7`, publisher
+   `pfd4d86c…3d3f`). It prints the signed manifest's export time and height
+   and refuses a snapshot exported more than 7 days ago.
+
+   | Exit | Meaning | Whose fault |
+   |---|---|---|
+   | 0 | every block matched | — |
+   | 1 | setup: candidate not executable, work directory not empty, URL not https, key file unreadable | the command line |
+   | 2 | usage | the command line |
+   | 3 | the archive serves something else: another SHA-256, a name outside the pattern, a redirect to another host, a tar that does not unpack safely | the archive, not the candidate; ask its operator |
+   | 4 | the publisher key is not the pinned one | the archive or the pin, not the candidate; stop |
+   | 5 | the candidate refused the import (its `error:` line) or imported another tip | the candidate |
+   | 6 | the candidate's replay failed; the first differing height when it names one | the candidate |
+   | 7 | download cut off or failed four times | archive or network: **re-run** |
+   | 8 | candidate killed by SIGKILL/SIGTERM (the OOM killer, a cancelled job), disk or memory full on its error line, output not JSON | the runner: **re-run**; a second exit 8 in a row points at the candidate's memory use |
+   | 9 | snapshot older than 7 days | the archive's exporter has stopped, not the candidate (an idle chain is re-exported at the same height; the PASS line shows the height) |
+   | 10 | the candidate crashed (another signal, or exited without an `error:` line) | the candidate |
+
+   Only 7 and 8 mean "re-run, not the code" (Re-run failed jobs keeps the node
+   builds); 5, 6 and 10 stop the release. Limits: the candidate judges its own
+   replay, so a release that weakens `verify-blocks` or its devnet-2
+   tolerances passes; only code paths devnet-2 used are exercised; rules that
+   switch on at a future height are not tested; the aarch64 binary is not
+   replayed. The replay is the node's own `verify-blocks`, not the history
+   checkpoint builder, which is a separate replay and fails at block 12
+   ([#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)).
+   On 30 November it took 18 minutes for 2,059 blocks on the build machine
+   (import 13 minutes at 2.5 GiB, replay 6 minutes at 1.6 GiB); the job's
+   limit is 90 minutes.
+
+   The `local-chains` job runs real chains with the x86_64 candidate on one
+   machine, over loopback. It creates chains of 11, 12, 16 and 25 validators
+   and finalizes three transfer blocks on each; every validator must reach the
+   same tip, and the proposers must take turns in the validator set's text
+   order. Chains above ten validators could not be created before
+   [#353](https://github.com/postfiatorg/postfiatl1v2/pull/353); with that fix
+   reverted the test fails at once with `required validator keys must be
+   sorted unique`. Then six validators run from the generated units, each
+   signing through its own signer process, finalize blocks, lose one signer
+   and get it back. A failure in either stops the release. To run them by hand
+   on the binary that will be signed:
+
+   ```sh
+   POSTFIAT_LOCAL_CHAIN_NODE=$PWD/release/postfiat-node-linux-x86_64 \
+     cargo test --locked -p postfiat-node --test large_validator_chains -- --ignored --nocapture
+   POSTFIAT_LOCAL_CHAIN_NODE=$PWD/release/postfiat-node-linux-x86_64 \
+     cargo test --locked -p postfiat-node --test validator_signer_six_chain -- --ignored --nocapture
+   ```
+
+   Limits: one machine, so no network distance; three blocks per size; the
+   aarch64 binary is not run.
+4. The release lead builds the unsigned manifest from the release directory.
    `--release-sequence` is one more than the last release of the chain; the
    checkpoint is a finalized block the signers have checked on their own nodes.
 
@@ -94,14 +179,14 @@ key holder's machine and are never in this repository.
 
    For a release that activates at a height, add `--activation-height H
    --advance-warning-blocks N`.
-4. Sign with two of the three keys, after checking the manifest against what
+5. Sign with two of the three keys, after checking the manifest against what
    was built and verified:
 
    ```sh
    postfiat-node release-manifest-sign --manifest-file release-manifest.json --key-file release-lead-1.key.json
    ```
 
-5. Check the result, then publish the release directory under
+6. Check the result, then publish the release directory under
    `<url-base>/<release-id>/` and the manifest also as
    `<url-base>/latest/release-manifest.json`:
 
@@ -140,12 +225,29 @@ This section describes what is enforced today, not a target.
   finding of such a review is fixed, or named as open in the pull request,
   before the merge.**
 - Pull-request jobs that must be green before a merge: `rust-ci / check`,
-  `rust-ci / test`, `docs-build / build`, and the `product-security-ci` jobs
+  `rust-ci / test`, `docs-build / build`, the `product-security-ci` jobs
   (`public-tree-hygiene`, `rust-supply-chain`, `python-sdk`,
-  `wallet-and-proxy`, `evm-contracts`). GitHub does not enforce this on `main`;
-  the person merging does.
-- `build-lane-export-identity` fails on `main`: the committed SP1 program and
-  verification key do not match a rebuild. It is a known open item.
+  `wallet-and-proxy`, `evm-contracts`) and
+  `pft-lane-export-identity / build-lane-export-identity`. GitHub does not
+  enforce this on `main`; the person merging does.
+- Lane export guest identity. The SP1 guest `programs/pft-lane-export` links
+  `crates/types`, `crates/consensus_cobalt` and other crates, so most changes
+  there move its ELF and key. While `verifier_pins` in
+  `programs/pft-lane-export/releases.json` is empty:
+    - on a pull request `build-lane-export-identity` fails only when its two
+      builds differ; a moved identity is a warning, and nothing is recorded in
+      the pull request;
+    - on `main` a moved identity fails the check. Record it in a pull request
+      of its own with `scripts/refresh-pft-lane-export-identity`;
+    - `release-build` fails when the tagged commit does not build the
+      committed identity (step 1 of every release).
+
+    Once `verifier_pins` lists any entry, that is once a verifier contract on
+    any network other than a local fork or a local Anvil chain has been
+    constructed with a lane export key this repository committed and not
+    retired on chain, a moved identity fails every pull request, the refresh
+    script refuses, and the move is a governed key rotation. The rules are in
+    `programs/pft-lane-export/README.md`, "Identity policy".
 
 The secret-backed `product-security-ci / official-mainnet-fork` job is required
 on the exact post-merge release revision before tagging; it is deliberately not

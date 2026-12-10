@@ -545,16 +545,23 @@ fn auto_prune_empty_implicit_trustline(
     }
     let reserved = issued_asset_reserved_total_for_account(ledger, account, asset_id, None, None)?;
     // A pending vault-bridge redemption (a Solana exit burn) may be cancelled
-    // and refunded to this line; keep it until the redemption settles.
-    let family = ledger
-        .asset_definition(asset_id)
+    // and refunded to the line of its own source series (its family and
+    // bucket); keep that line until the redemption ends. A family line, or a
+    // series without a recorded bucket, is kept by any pending family burn.
+    let asset = ledger.asset_definition(asset_id);
+    let family = asset
         .map(|asset| asset.asset_family_id.as_str())
         .filter(|family| !family.is_empty())
         .unwrap_or(asset_id);
+    let bucket = asset
+        .map(|asset| asset.source_bucket_id.as_str())
+        .filter(|bucket| !bucket.is_empty());
     let pending_redemption = ledger.vault_bridge_redemptions.iter().any(|redemption| {
         redemption.owner == account
             && redemption.state == postfiat_types::VAULT_BRIDGE_REDEMPTION_STATE_PENDING
-            && (redemption.asset_id == asset_id || redemption.asset_id == family)
+            && (redemption.asset_id == asset_id
+                || (redemption.asset_id == family
+                    && bucket.is_none_or(|bucket| redemption.bucket_id == bucket)))
     });
     if reserved == 0 && !pending_redemption {
         ledger.trustlines.remove(index);
@@ -905,10 +912,7 @@ pub fn credit_issued_asset_from_shielded_pool_with_compatibility(
 }
 
 fn trustline_index(ledger: &LedgerState, account: &str, asset_id: &str) -> Option<usize> {
-    ledger
-        .trustlines
-        .iter()
-        .position(|line| line.account == account && line.asset_id == asset_id)
+    ledger.trustline_for_account_asset_position(account, asset_id)
 }
 
 /// Post-activation (`asset_gate_v1`) implicit line creator.
@@ -1060,17 +1064,11 @@ fn apply_prepared_issued_asset_credit(
 }
 
 fn escrow_index(ledger: &LedgerState, escrow_id: &str) -> Option<usize> {
-    ledger
-        .escrows
-        .iter()
-        .position(|escrow| escrow.escrow_id == escrow_id)
+    ledger.escrow_position(escrow_id)
 }
 
 fn offer_index(ledger: &LedgerState, offer_id: &str) -> Option<usize> {
-    ledger
-        .offers
-        .iter()
-        .position(|offer| offer.offer_id == offer_id)
+    ledger.offer_position(offer_id)
 }
 
 fn lock_offer_reserve(
@@ -1450,6 +1448,17 @@ fn issued_asset_supply_with_non_nav_spread(
             ));
         }
     }
+    let mut owned_supply = 0u64;
+    if cfg!(feature = "new-devnet-accounts") && ledger.everyday_key_owners.is_some() {
+        let mut ids = std::collections::BTreeSet::new();
+        for object in ledger.owned_objects.iter().filter(|o| o.asset == asset_id) {
+            if !ids.insert(&object.id) {
+                return Err(("issued_supply_duplicate_custody", "duplicate issued FastPay object".into()));
+            }
+            owned_supply = owned_supply.checked_add(object.value)
+                .ok_or_else(|| ("issued_supply_overflow", "issued FastPay object supply overflow".to_string()))?;
+        }
+    }
     let trustline_supply = ledger
         .trustlines
         .iter()
@@ -1609,6 +1618,7 @@ fn issued_asset_supply_with_non_nav_spread(
         })?;
     trustline_supply
         .checked_add(ledger.collected_private_fees.get(asset_id).copied().unwrap_or(0))
+        .and_then(|supply| supply.checked_add(owned_supply))
         .and_then(|supply| supply.checked_add(source_custody))
         .and_then(|supply| supply.checked_add(open_escrow_supply))
         .and_then(|supply| supply.checked_add(open_offer_supply))
@@ -1681,6 +1691,10 @@ fn assert_issued_supply_ledger_inventory_complete(ledger: &LedgerState) {
     // Compile-time exhaustiveness: adding a ledger lane requires an explicit
     // issued-supply classification here and at the global node+Orchard boundary.
     let LedgerState {
+        account_parameters: _,
+        everyday_retirement_height: _,
+        everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -1713,6 +1727,7 @@ fn assert_issued_supply_ledger_inventory_complete(ledger: &LedgerState) {
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves: _,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,

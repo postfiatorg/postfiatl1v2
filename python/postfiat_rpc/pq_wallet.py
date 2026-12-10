@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 
+from .compact_votes import accepting_voters
 from .client import (Endpoint, PostFiatRpcClient, PQ_POOL_ID, PqCursorExpired,
                      RpcClientError, pq_public_pages, private_action_hash, private_action_intent_id)
 
@@ -81,7 +82,7 @@ def snapshot(client, validator=None):
             raise ValueError("missing finalized block")
         header = blocks[0]["header"]
         cert = header["certificate"]
-        votes = {v["validator"] for v in cert["votes"] if v["accept"]}
+        votes = accepting_voters(validator, point["height"], cert)
         if (header["height"] != point["height"] or header["state_root"] != point["state_root"]
                 or header["block_hash"] != point["block_hash"] or
                 not 0 < cert["quorum"] <= len(votes.intersection(cert["validators"]))):

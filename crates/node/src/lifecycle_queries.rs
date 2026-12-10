@@ -1,4 +1,6 @@
 use super::*;
+use crate::mempool_pending_view::{PendingExecution, PendingStage};
+use zeroize::Zeroize;
 
 pub const DEFAULT_FAUCET_BALANCE: u64 = postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS;
 pub const FAUCET_KEY_FILE: &str = "faucet_key.json";
@@ -323,7 +325,17 @@ pub(super) fn record_asset_orchard_private_egress_state_apply_timing(
 }
 
 pub fn init(options: InitOptions) -> io::Result<StatusReport> {
-    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
+    init_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+}
+
+pub fn init_with_native_supply(
+    options: InitOptions,
+    native_supply_atoms: u64,
+) -> io::Result<StatusReport> {
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validator_count)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
@@ -332,21 +344,247 @@ pub fn init(options: InitOptions) -> io::Result<StatusReport> {
 /// The file is parsed with unknown fields refused and validated (lane rules
 /// included) before anything is written.
 pub fn init_from_genesis_file(options: InitFromGenesisFileOptions) -> io::Result<StatusReport> {
-    let json = std::fs::read_to_string(&options.genesis_file).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "read genesis file {}: {error}",
-                options.genesis_file.display()
-            ),
-        )
-    })?;
-    let genesis = Genesis::from_json(&json)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let genesis = read_genesis_file_for_init(&options.genesis_file)?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
 
 pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        None,
+    )
+}
+
+pub fn init_consensus_v2_with_native_supply(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(options, native_supply_atoms, None, None)
+}
+
+/// `init_consensus_v2` with the genesis heartbeat block activation height
+/// set (`None` gives the same genesis as `init_consensus_v2`).
+pub fn init_consensus_v2_with_heartbeat_activation(
+    options: InitConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+        None,
+    )
+}
+
+pub fn init_consensus_v2_with_native_supply_and_heartbeat_activation(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+        None,
+    )
+}
+
+/// `init_consensus_v2` for a chain whose blocks carry a time and late votes
+/// from `block_clock_activation_height` on (1 for a new chain).
+pub fn init_consensus_v2_with_block_clock(
+    options: InitConsensusV2Options,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        block_clock_activation_height,
+    )
+}
+
+pub fn init_consensus_v2_with_native_supply_and_block_clock(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        None,
+        block_clock_activation_height,
+    )
+}
+
+pub fn init_consensus_v2_with_native_supply_and_activations(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(
+        &options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+        block_clock_activation_height,
+    )?;
+    init_with_genesis(options.data_dir, options.node_id, genesis)
+}
+
+pub fn init_chain(
+    options: InitOptions,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS, faucet)
+}
+
+pub fn init_chain_with_native_supply(
+    options: InitOptions,
+    native_supply_atoms: u64,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validator_count)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+/// Initialises a data directory from a genesis file without writing any
+/// spendable faucet key into `data_dir`.
+pub fn init_chain_from_genesis_file(
+    options: InitFromGenesisFileOptions,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = read_genesis_file_for_init(&options.genesis_file)?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+pub fn init_chain_consensus_v2(
+    options: InitConsensusV2Options,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        None,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        None,
+        None,
+        faucet,
+    )
+}
+
+/// `init_chain_consensus_v2` with the genesis heartbeat block activation height
+/// set (`None` gives the same genesis as `init_chain_consensus_v2`).
+pub fn init_chain_consensus_v2_with_heartbeat_activation(
+    options: InitConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+        None,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+        None,
+        faucet,
+    )
+}
+
+/// `init_chain_consensus_v2` for a chain whose blocks carry a time and late
+/// votes from `block_clock_activation_height` on (1 for a new chain).
+pub fn init_chain_consensus_v2_with_block_clock(
+    options: InitConsensusV2Options,
+    block_clock_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        block_clock_activation_height,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply_and_block_clock(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    block_clock_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        None,
+        block_clock_activation_height,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply_and_activations(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    block_clock_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(
+        &options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+        block_clock_activation_height,
+    )?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
+    let json = std::fs::read_to_string(genesis_file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read genesis file {}: {error}", genesis_file.display()),
+        )
+    })?;
+    Genesis::from_json(&json)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn build_consensus_v2_genesis_for_init(
+    options: &InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<Genesis> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -354,30 +592,40 @@ pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusRe
         ));
     }
     let mut genesis =
-        Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
+            .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
+    genesis.block_clock_activation_height = block_clock_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    init_with_genesis(options.data_dir, options.node_id, genesis)
+    Ok(genesis)
 }
 
-pub(super) fn init_with_genesis(
-    data_dir: PathBuf,
-    node_id: String,
-    genesis: Genesis,
-) -> io::Result<StatusReport> {
+fn validate_genesis_for_init(genesis: &Genesis) -> io::Result<u64> {
     // Refuse an invalid genesis (such as duplicate lane ids) before anything,
     // including the data directory, is created.
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    crate::state_commitment::require_validator_ledger_profile(genesis)?;
+    // Heartbeat batches are accepted only where consensus v2 is active.
+    if let Some(height) = genesis.heartbeat_block_activation_height {
+        if !consensus_v2_active_at(&genesis, height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "genesis activates heartbeat blocks at height {height}, where consensus v2 is not active"
+                ),
+            ));
+        }
+    }
     // The export root needs consensus v2 at its activation height; otherwise
     // no block from that height on could be built.
     if let Some(height) = genesis.external_lane_export_root_activation_height {
-        if !consensus_v2_active_at(&genesis, height) {
+        if !consensus_v2_active_at(genesis, height) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -386,39 +634,334 @@ pub(super) fn init_with_genesis(
             ));
         }
     }
+    genesis
+        .genesis_faucet_balance_atoms()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(ancestor)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "path `{}` traverses dangling symlink `{}`",
+                            path.display(),
+                            ancestor.display()
+                        ),
+                    ));
+                }
+                let name = ancestor.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unresolvable output path")
+                })?;
+                missing.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "output path has no parent")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn ensure_key_path_outside_data_dir(
+    data_dir: &Path,
+    key_path: &Path,
+    label: &str,
+) -> io::Result<()> {
+    if key_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path must not be empty"),
+        ));
+    }
+    let resolved_data_dir = resolve_path_without_creating(data_dir)?;
+    let resolved_key = resolve_path_without_creating(key_path)?;
+    if resolved_key == resolved_data_dir
+        || resolved_key.starts_with(&resolved_data_dir)
+        || resolved_data_dir.starts_with(&resolved_key)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{label} `{}` must be outside validator data directory `{}`",
+                key_path.display(),
+                data_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+    ensure_key_path_outside_data_dir(data_dir, key_path, "faucet key output")
+}
+
+/// Refuses any signing key path that resolves inside, equal to, or as an
+/// ancestor of `data_dir`.
+pub fn validate_transfer_key_file_outside_data_dir(
+    data_dir: &Path,
+    key_path: &Path,
+) -> io::Result<()> {
+    ensure_key_path_outside_data_dir(data_dir, key_path, "transfer key file")
+}
+
+fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+    ensure_faucet_key_path_outside_data_dir(data_dir, key_path)?;
+    if std::fs::symlink_metadata(key_path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "faucet key output `{}` already exists; choose a new path outside the validator data directory",
+                key_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn root_faucet_account(
+    hash: postfiat_types::root_accounts::ChainHash,
+    public_key: &[u8],
+    balance: u64,
+) -> io::Result<Account> {
+    use postfiat_types::root_accounts::{RootAddress, EVERYDAY};
+    let root = public_key.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid faucet root public key length",
+        )
+    })?;
+    let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
+    account.root_authority = Some(postfiat_types::RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
+        epochs: Vec::new(),
+        free_edit: false,
+        protection_fees: 0,
+        root_public_key_hex: bytes_to_hex(public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 0,
+    });
+    Ok(account)
+}
+
+fn read_public_faucet_account_file(
+    path: &Path,
+    faucet_balance: u64,
+    _genesis: &Genesis,
+) -> io::Result<Account> {
+    let text = read_bounded_json_text_file(path, "faucet account file")?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid faucet account file `{}`: {error}", path.display()),
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "faucet account file `{}` must be a JSON object",
+                path.display()
+            ),
+        )
+    })?;
+    if object.get("private_key_hex").is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "faucet account file `{}` must not contain private_key_hex",
+                path.display()
+            ),
+        ));
+    }
+    // A checkpoint receiver can pin the canonical faucet record written by init.
+    #[cfg(feature = "new-devnet-accounts")]
+    if _genesis.root_account_hash.is_some() && object.contains_key("root_authority") {
+        let account: Account = serde_json::from_value(value).map_err(invalid_data)?;
+        validate_genesis_faucet_balance(&account, _genesis)?;
+        return Ok(account);
+    }
+    let public_key_hex = object
+        .get("public_key_hex")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "faucet account file `{}` is missing public_key_hex",
+                    path.display()
+                ),
+            )
+        })?
+        .to_string();
+    let public_key = hex_to_bytes(&public_key_hex).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("faucet account file public_key_hex has invalid hex: {error}"),
+        )
+    })?;
+    let legacy = || {
+        ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
+            )
+        })?;
+        Ok::<_, io::Error>(Account::new(
+            address_from_public_key(&public_key),
+            faucet_balance,
+            Some(bytes_to_hex(&public_key)),
+        ))
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let account = match _genesis.root_account_hash {
+        Some(hash) => root_faucet_account(hash, &public_key, faucet_balance)?,
+        None => legacy()?,
+    };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let account = legacy()?;
+    let derived_address = &account.address;
+    if let Some(address_value) = object.get("address") {
+        let address = address_value.as_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "faucet account file address must be a string",
+            )
+        })?;
+        if address != derived_address {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "faucet account file address `{address}` does not match derived address `{derived_address}`"
+                ),
+            ));
+        }
+    }
+    Ok(account)
+}
+
+enum FaucetKeyWrite<'a> {
+    None,
+    #[cfg(feature = "new-devnet-accounts")]
+    Root(&'a Path, &'a postfiat_rpc_sdk::root_accounts::RootBackup),
+    OutsideDataDir(&'a Path, &'a DevKeyFile),
+    LegacyTestFixture(&'a Path, &'a DevKeyFile),
+}
+
+fn finish_init_with_genesis(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    faucet_account: Account,
+    faucet_key_write: FaucetKeyWrite<'_>,
+    public_registry: Option<&ValidatorRegistry>,
+) -> io::Result<StatusReport> {
     let store = NodeStore::new(&data_dir);
     let state = NodeState::initialized(node_id);
-    let faucet_key = create_dev_key_file()?;
-    let faucet_balance = genesis
-        .genesis_faucet_balance_atoms()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let faucet_account = Account::new(
-        faucet_key.address.clone(),
-        faucet_balance,
-        Some(faucet_key.public_key_hex.clone()),
-    );
     let shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;
     store.init(&genesis, &state)?;
     if shielded.pq_fixture.is_some() {
         store.write_shielded(&shielded)?;
     }
     renew_inventory_incarnation(&data_dir)?;
-    store.write_ledger(&genesis_ledger_state(&genesis, faucet_account.clone())?)?;
+    let genesis_ledger = genesis_ledger_state(&genesis, faucet_account.clone())?;
+    if genesis.ledger_engine_activation_height.is_none() {
+        store.write_ledger(&genesis_ledger)?;
+    }
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
-    write_key_file(&data_dir.join(FAUCET_KEY_FILE), &faucet_key)?;
-    ensure_validator_keys(&store, genesis.validator_count)?;
+    match faucet_key_write {
+        FaucetKeyWrite::None => {}
+        #[cfg(feature = "new-devnet-accounts")]
+        FaucetKeyWrite::Root(path, backup) => {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(backup).map_err(invalid_data)?);
+            crate::storage_commit::atomic_write_private_key_bytes(path, &bytes)?;
+        }
+        FaucetKeyWrite::OutsideDataDir(key_path, faucet_key) => {
+            ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
+            write_key_file(key_path, faucet_key)?;
+        }
+        FaucetKeyWrite::LegacyTestFixture(key_path, faucet_key) => {
+            write_key_file(key_path, faucet_key)?;
+        }
+    }
+    if let Some(profile) = genesis.validator_profile.as_ref() {
+        let registry = ValidatorRegistry {
+            validators: profile
+                .validators
+                .iter()
+                .map(|v| ValidatorRegistryRecord {
+                    node_id: v.binding.validator_id.clone(),
+                    algorithm_id: postfiat_types::validator_profile::ACTIVE
+                        .algorithm_id()
+                        .into(),
+                    public_key_hex: v.binding.vote_key.clone(),
+                })
+                .collect(),
+        };
+        if public_registry.is_some_and(|supplied| supplied != &registry) {
+            return Err(invalid_data(
+                "checkpoint registry differs from the genesis validator profile",
+            ));
+        }
+        write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry)?;
+    } else if let Some(registry) = public_registry {
+        validate_validator_registry_for_count(registry, genesis.validator_count)?;
+        write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), registry)?;
+    } else {
+        ensure_validator_keys(&store, genesis.validator_count)?;
+    }
     ensure_validator_registry_genesis(&store)?;
     if genesis.ordered_history_v2_activation_height.is_some() {
-        let tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let commitment = postfiat_storage::OrderedHistoryCommitment::genesis(
             &genesis.chain_id,
             &genesis_hash(&genesis),
             genesis.protocol_version,
         )?;
-        let ledger = store.read_ledger()?;
         let governance = store.read_governance()?;
         let shielded = store.read_shielded()?;
         let bridge = store.read_bridge()?;
+        let tip = if genesis.ledger_engine_activation_height.is_some() {
+            let tip = ChainTipState {
+                schema: CHAIN_TIP_SCHEMA.to_owned(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height: 0,
+                block_hash: "genesis".into(),
+                state_root: replicated_state_root(
+                    &genesis,
+                    &governance,
+                    &genesis_ledger,
+                    &[],
+                    &shielded,
+                    &bridge,
+                )?,
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            };
+            store.write_chain_tip(&tip)?;
+            tip
+        } else {
+            read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
+        };
         let node_state = store.read_node_state()?;
         let registry =
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
@@ -432,7 +975,10 @@ pub(super) fn init_with_genesis(
             &tip,
             &commitment,
             postfiat_storage::CurrentStateUpdate {
-                ledger: Some(&ledger),
+                ledger: genesis
+                    .ledger_engine_activation_height
+                    .is_none()
+                    .then_some(&genesis_ledger),
                 governance: Some(&governance),
                 shielded: Some(&shielded),
                 bridge: Some(&bridge),
@@ -442,8 +988,161 @@ pub(super) fn init_with_genesis(
             genesis.ordered_history_v2_activation_height,
         )?;
         transactional.verify_and_mark_full_integrity()?;
+        #[cfg(feature = "keyed-ledger")]
+        if genesis.ledger_engine_activation_height.is_some() {
+            crate::keyed_ledger::runtime::initialize(&store, &genesis)?;
+        }
     }
     status(NodeOptions { data_dir })
+}
+
+#[cfg(feature = "keyed-ledger")]
+pub(super) fn init_engine_checkpoint_receiver(
+    data_dir: &Path,
+    node_id: &str,
+    genesis_file: &Path,
+    faucet_file: &Path,
+    registry_file: &Path,
+) -> io::Result<Genesis> {
+    let genesis = read_genesis_file_for_init(genesis_file)?;
+    if genesis.ledger_engine_activation_height != Some(1) {
+        return Err(io::Error::other("checkpoint requires engine genesis"));
+    }
+    let balance = validate_genesis_for_init(&genesis)?;
+    let faucet = read_public_faucet_account_file(faucet_file, balance, &genesis)?;
+    let registry = read_validator_registry_file(registry_file)?;
+    finish_init_with_genesis(
+        data_dir.into(),
+        node_id.into(),
+        genesis.clone(),
+        faucet,
+        FaucetKeyWrite::None,
+        Some(&registry),
+    )?;
+    Ok(genesis)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn init_with_generated_root_faucet(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    balance: u64,
+    hash: postfiat_types::root_accounts::ChainHash,
+    path: &Path,
+) -> io::Result<StatusReport> {
+    use postfiat_rpc_sdk::root_accounts::{Domain, RootBackup};
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: hash,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .map_err(invalid_data)?
+            .try_into()
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid genesis digest length")
+            })?,
+        protocol_version: genesis.protocol_version,
+    };
+    let backup =
+        RootBackup::generate(&domain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let public = backup
+        .public_key(&domain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let account = root_faucet_account(hash, &public, balance)?;
+    finish_init_with_genesis(
+        data_dir,
+        node_id,
+        genesis,
+        account,
+        FaucetKeyWrite::Root(path, &backup),
+        None,
+    )
+}
+
+pub(super) fn init_with_genesis_and_faucet(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let faucet_balance = validate_genesis_for_init(&genesis)?;
+    match faucet {
+        GenesisFaucetKeyTarget::None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "genesis faucet key target is required: pass --faucet-key-output PATH or --faucet-account-file PATH so the genesis supply is not locked to an unrecoverable key",
+        )),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
+            preflight_faucet_key_output_path(&data_dir, &key_path)?;
+            #[cfg(feature = "new-devnet-accounts")]
+            if let Some(hash) = genesis.root_account_hash {
+                return init_with_generated_root_faucet(data_dir, node_id, genesis, faucet_balance, hash, &key_path);
+            }
+            let mut faucet_key = create_dev_key_file()?;
+            let faucet_account = Account::new(
+                faucet_key.address.clone(),
+                faucet_balance,
+                Some(faucet_key.public_key_hex.clone()),
+            );
+            let result = finish_init_with_genesis(
+                data_dir,
+                node_id,
+                genesis,
+                faucet_account,
+                FaucetKeyWrite::OutsideDataDir(&key_path, &faucet_key),
+                None,
+            );
+            faucet_key.private_key_hex.zeroize();
+            result
+        }
+        GenesisFaucetKeyTarget::PublicAccountFile(account_path) => {
+            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance, &genesis)?;
+            finish_init_with_genesis(
+                data_dir,
+                node_id,
+                genesis,
+                faucet_account,
+                FaucetKeyWrite::None,
+                None,
+            )
+        }
+    }
+}
+
+pub(super) fn init_with_genesis(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+) -> io::Result<StatusReport> {
+    let faucet_balance = validate_genesis_for_init(&genesis)?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(hash) = genesis.root_account_hash {
+        let path = data_dir.join(FAUCET_KEY_FILE);
+        return init_with_generated_root_faucet(
+            data_dir,
+            node_id,
+            genesis,
+            faucet_balance,
+            hash,
+            &path,
+        );
+    }
+    let mut faucet_key = create_dev_key_file()?;
+    let faucet_account = Account::new(
+        faucet_key.address.clone(),
+        faucet_balance,
+        Some(faucet_key.public_key_hex.clone()),
+    );
+    let faucet_key_path = data_dir.join(FAUCET_KEY_FILE);
+    let result = finish_init_with_genesis(
+        data_dir,
+        node_id,
+        genesis,
+        faucet_account,
+        FaucetKeyWrite::LegacyTestFixture(&faucet_key_path, &faucet_key),
+        None,
+    );
+    faucet_key.private_key_hex.zeroize();
+    result
 }
 
 /// The height-zero ledger: the faucet holds the native supply minus the
@@ -451,7 +1150,23 @@ pub(super) fn init_with_genesis(
 pub fn genesis_ledger_state(genesis: &Genesis, faucet_account: Account) -> io::Result<LedgerState> {
     validate_genesis_faucet_balance(&faucet_account, genesis)?;
     let mut ledger = LedgerState::new(vec![faucet_account]);
-    ledger.external_lanes = genesis.genesis_external_lane_states();
+    ledger.everyday_key_owners = genesis.root_account_hash.map(|_| Default::default());
+    #[cfg(feature = "engine-growth-fixture")]
+    if genesis.ledger_engine_activation_height == Some(1) {
+        // A benchmark-only genesis distribution. Each validator reconstructs
+        // these unfunded accounts from its pinned genesis, including on reopen.
+        let count = match genesis.chain_id.as_str() {
+            "ledger-engine-growth-1000000" => 1_000_000,
+            "ledger-engine-growth-5000000" => 5_000_000,
+            _ => 1,
+        };
+        for i in 1..count {
+            ledger
+                .accounts
+                .push(Account::new(format!("pf{i:040x}"), 0, None));
+        }
+    }
+    ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
     Ok(ledger)
 }
 
@@ -461,6 +1176,25 @@ pub(super) fn validate_genesis_faucet_balance(
     account: &Account,
     genesis: &Genesis,
 ) -> io::Result<()> {
+    #[cfg(feature = "new-devnet-accounts")]
+    match (genesis.root_account_hash, &account.root_authority) {
+        (None, None) => {}
+        (Some(hash), Some(root)) => {
+            let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+            if root_faucet_account(hash, &key, account.balance)? != *account {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "faucet account does not match the genesis root hash",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "faucet account does not match the genesis account profile",
+            ))
+        }
+    }
     let expected = genesis
         .genesis_faucet_balance_atoms()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -583,9 +1317,17 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
     let state = store.read_node_state()?;
     let faucet_key_path = options.data_dir.join(FAUCET_KEY_FILE);
     let validator_key_path = options.data_dir.join(VALIDATOR_KEYS_FILE);
-    validate_private_file_permissions(&faucet_key_path, "development key")?;
+    let (faucet_key_present, faucet_key_valid, faucet_key_permissions_valid, faucet_address) =
+        if std::fs::symlink_metadata(&faucet_key_path).is_ok() {
+            validate_private_file_permissions(&faucet_key_path, "development key")?;
+            let faucet_key = read_key_file(&faucet_key_path)?;
+            (true, true, true, faucet_key.address)
+        } else {
+            let faucet_account =
+                read_faucet_account_file(&options.data_dir.join(FAUCET_ACCOUNT_FILE))?;
+            (false, false, false, faucet_account.address)
+        };
     validate_private_file_permissions(&validator_key_path, "validator key file")?;
-    let faucet_key = read_key_file(&faucet_key_path)?;
     let validator_keys = read_validator_key_file(&validator_key_path)?;
     validate_validator_key_file(&validator_keys)?;
     let required_validator_ids = if options.local_only {
@@ -619,9 +1361,10 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
     Ok(LocalKeyValidationReport {
         schema: "postfiat-local-key-validation-v1".to_string(),
         node_id: state.node_id,
-        faucet_key_valid: true,
-        faucet_key_permissions_valid: true,
-        faucet_address: faucet_key.address,
+        faucet_key_present,
+        faucet_key_valid,
+        faucet_key_permissions_valid,
+        faucet_address,
         validator_keys_valid: true,
         validator_key_permissions_valid: true,
         validator_key_count: validator_keys.validators.len() as u32,
@@ -630,7 +1373,17 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
 }
 
 pub fn write_local_topology(options: TopologyOptions) -> io::Result<NetworkTopology> {
-    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validators)
+    write_local_topology_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+}
+
+pub fn write_local_topology_with_native_supply(
+    options: TopologyOptions,
+    native_supply_atoms: u64,
+) -> io::Result<NetworkTopology> {
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validators)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     write_topology_for_genesis(
         genesis,
@@ -642,8 +1395,118 @@ pub fn write_local_topology(options: TopologyOptions) -> io::Result<NetworkTopol
     )
 }
 
+/// Writes a network topology bound to the domain and validator count of a
+/// genesis file, preserving custom native supply and external lanes.
+pub fn write_topology_from_genesis_file(
+    options: TopologyFromGenesisFileOptions,
+) -> io::Result<NetworkTopology> {
+    let json = std::fs::read_to_string(&options.genesis_file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "read genesis file {}: {error}",
+                options.genesis_file.display()
+            ),
+        )
+    })?;
+    let genesis = Genesis::from_json(&json)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    genesis
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let validators = genesis.validator_count;
+    write_topology_for_genesis(
+        genesis,
+        validators,
+        options.base_port,
+        options.rpc_base_port,
+        options.hosts,
+        options.output_file,
+    )
+}
+
 pub fn write_consensus_v2_topology(
     options: TopologyConsensusV2Options,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        None,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        None,
+        None,
+    )
+}
+
+/// `write_consensus_v2_topology` for a genesis made by
+/// `init_consensus_v2_with_heartbeat_activation` with the same height.
+pub fn write_consensus_v2_topology_with_heartbeat_activation(
+    options: TopologyConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+        None,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+        None,
+    )
+}
+
+/// `write_consensus_v2_topology` for the genesis of
+/// `init_consensus_v2_with_block_clock`.
+pub fn write_consensus_v2_topology_with_block_clock(
+    options: TopologyConsensusV2Options,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+        block_clock_activation_height,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply_and_block_clock(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
+    block_clock_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_activations(
+        options,
+        native_supply_atoms,
+        None,
+        block_clock_activation_height,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply_and_activations(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    block_clock_activation_height: Option<u64>,
 ) -> io::Result<NetworkTopology> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
@@ -651,10 +1514,12 @@ pub fn write_consensus_v2_topology(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validators)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut genesis = Genesis::for_new_chain(options.chain_id, options.validators)
+        .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
+    genesis.block_clock_activation_height = block_clock_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -724,129 +1589,49 @@ pub fn recover_interrupted_ordered_commit(data_dir: &std::path::Path) -> io::Res
 }
 
 pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
+    status_with_pending_count(options, |s| Ok(s.read_mempool()?.len()))
+}
+
+pub(super) fn status_with_pending_count(
+    options: NodeOptions,
+    pending_count: impl FnOnce(&NodeStore) -> io::Result<usize>,
+) -> io::Result<StatusReport> {
     let store = NodeStore::new(options.data_dir);
     let _store_lease = store.transactional_store_lease()?;
     recover_ordered_commit_journal(&store)?;
     let genesis = store.read_genesis()?;
+    crate::state_commitment::require_validator_ledger_profile(&genesis)?;
     let state = store.read_node_state()?;
     let governance = store.read_governance()?;
-    let mempool = store.read_mempool()?;
-    let ledger = store.read_ledger()?;
+    let mempool_pending = pending_count(&store)? as u64;
+    let ledger = store.read_block_ledger()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
     let block_height = chain_tip.height;
     let block_tip_hash = chain_tip.block_hash.clone();
-    let genesis_hash_hex = genesis_hash(&genesis);
-    let deployment_identity = deployment_runtime_identity_from_env()?;
-    if let Some(validator_id) = &deployment_identity.validator_id {
-        if validator_id != &state.node_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "deployment validator binding `{validator_id}` does not match local node `{}`",
-                    state.node_id
-                ),
-            ));
-        }
-    }
-    let mut active_nav_profiles = ledger
-        .nav_assets
-        .iter()
-        .map(|asset| {
-            let profile = ledger
-                .nav_proof_profile(&asset.proof_profile)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "NAV asset `{}` references missing proof profile `{}`",
-                            asset.asset_id, asset.proof_profile
-                        ),
-                    )
-                })?;
-            Ok(postfiat_types::ActiveNavProfileStatus {
-                asset_id: asset.asset_id.clone(),
-                profile_id: profile.profile_id.clone(),
-                verifier_kind: profile.verifier_kind.clone(),
-                source_class: profile.source_class.clone(),
-                max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
-                challenge_window_blocks: profile.challenge_window_blocks,
-                max_epoch_gap_blocks: profile.max_epoch_gap_blocks,
-                settle_deadline_blocks: profile.settle_deadline_blocks,
-                min_attestations: profile.min_attestations,
-                tolerance_bp: profile.tolerance_bp,
-                bridge_observer_min_confirmations: profile.bridge_observer_min_confirmations,
-                valuation_policy_hash: profile.valuation_policy_hash.clone(),
-                public_values_schema: profile.public_values_schema.clone(),
-                source_manifest_hash: profile.source_manifest_hash.clone(),
-                valuation_unit_id: profile.valuation_unit_id.clone(),
-                max_observation_span_blocks: profile.max_observation_span_blocks,
-                allow_controlled_sources: profile.allow_controlled_sources,
-                finalized_epoch: asset.finalized_epoch,
-                nav_per_unit: asset.nav_per_unit,
-                finalized_reserve_packet_hash: asset.finalized_reserve_packet_hash.clone(),
-                halted: asset.halted,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    active_nav_profiles.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
+    // Read only on a chain whose tip carries a time, so status costs the
+    // same as before everywhere else.
+    let block_tip_time_ms = if postfiat_types::block_clock_active_at(&genesis, block_height) {
+        store
+            .read_blocks_window(Some(block_height), 1)?
+            .first()
+            .and_then(|block| block.header.block_time_ms)
+    } else {
+        None
+    };
+    let deployment_identity = deployment_runtime_identity_for_node(&state.node_id)?;
+    let active_nav_profiles = active_nav_profile_statuses(&ledger)?;
     let scheduled_activation_height =
         effective_storage_commitment_activation_height(&genesis, &governance);
-    let commitment_version = if scheduled_activation_height
-        .is_some_and(|activation_height| block_height >= activation_height)
-    {
-        postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1
-    } else {
-        postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1
-    };
+    let commitment_version =
+        storage_commitment_version(&genesis, scheduled_activation_height, block_height);
     let backend_mode = store.storage_backend_mode()?;
     let storage = if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let transactional = store.transactional_store()?;
-        let meta = transactional.meta()?;
-        let counters = transactional.work_counters();
-        let transactional_active = meta
-            .scheduled_activation_height
-            .is_some_and(|activation_height| meta.finalized_height >= activation_height);
-        let fully_verified = meta.last_full_verification_height == Some(meta.finalized_height);
-        postfiat_types::StorageStatusReportV1 {
-            schema: "postfiat-storage-status-v1".to_owned(),
-            storage_format: meta.storage_format,
-            storage_schema: meta.schema,
-            backend: meta.backend,
-            backend_version: meta.backend_version,
-            generation: meta.generation,
-            commitment_version: commitment_version.to_owned(),
-            scheduled_activation_height: meta.scheduled_activation_height,
-            transactional_active,
-            finalized_height: meta.finalized_height,
-            finalized_block_hash: meta.finalized_block_hash,
-            finalized_state_root: meta.finalized_state_root,
-            ordered_batch_count: meta.ordered_batch_count,
-            ordered_history_accumulator: meta.ordered_history_accumulator,
-            last_full_verification_height: meta.last_full_verification_height,
-            last_rebuild_height: meta.last_full_verification_height,
-            migration_packet_root: meta.migration_packet_root,
-            read_transactions: counters.read_transactions,
-            write_transactions: counters.write_transactions,
-            committed_write_transactions: counters.committed_write_transactions,
-            records_read: counters.records_read,
-            records_written: counters.records_written,
-            bytes_read: counters.bytes_read,
-            bytes_written: counters.bytes_written,
-            pages_read: Some(counters.page_reads),
-            pages_written: Some(counters.page_writes),
-            full_history_scans: counters.full_history_scans,
-            full_history_records_read: counters.full_history_records_read,
-            full_history_bytes_read: counters.full_history_bytes_read,
-            fsync_count: counters.committed_write_transactions,
-            durable_commit_micros: counters.durable_commit_micros,
-            integrity_status: if fully_verified {
-                "full_verification_current"
-            } else {
-                "verification_stale_or_missing"
-            }
-            .to_owned(),
-            reason_code: (!fully_verified).then(|| "storage_full_verification_stale".to_owned()),
-        }
+        transactional_storage_status_report(
+            transactional.meta()?,
+            commitment_version,
+            transactional.work_counters(),
+        )
     } else {
         let commitment = if scheduled_activation_height
             .is_some_and(|activation_height| block_height >= activation_height)
@@ -927,9 +1712,109 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             .then(|| "storage_active_generation_missing".to_owned()),
         }
     };
-    Ok(StatusReport {
+    Ok(status_report_from_parts(StatusReportParts {
+        genesis: &genesis,
+        governance_orchard_activation_height:
+            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        governance_sound_circuits_activation_height: governance
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        state,
+        deployment_identity,
+        active_nav_profiles,
+        validator_count: governance.active_validator_count,
+        block_height,
+        block_tip_hash,
+        state_root: chain_tip.state_root,
+        block_tip_time_ms,
+        mempool_pending,
+        storage,
+        fastpay_committee: fastpay_committee_health_for_status(
+            store.data_dir(),
+            &ledger,
+            &governance,
+            block_height,
+        ),
+    }))
+}
+
+/// The deployment identity from the environment, refused when it binds
+/// another validator than `node_id`.
+pub(super) fn deployment_runtime_identity_for_node(
+    node_id: &str,
+) -> io::Result<DeploymentRuntimeIdentity> {
+    let deployment_identity = deployment_runtime_identity_from_env()?;
+    if let Some(validator_id) = &deployment_identity.validator_id {
+        if validator_id != node_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "deployment validator binding `{validator_id}` does not match local node `{node_id}`"
+                ),
+            ));
+        }
+    }
+    Ok(deployment_identity)
+}
+
+pub(super) fn storage_commitment_version(
+    genesis: &Genesis,
+    scheduled_activation_height: Option<u64>,
+    block_height: u64,
+) -> &'static str {
+    if genesis
+        .ledger_engine_activation_height
+        .is_some_and(|height| block_height >= height)
+    {
+        return crate::state_commitment::LEDGER_ENGINE_STATE_DOMAIN;
+    }
+    if scheduled_activation_height
+        .is_some_and(|activation_height| block_height >= activation_height)
+    {
+        postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1
+    } else {
+        postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1
+    }
+}
+
+/// What a status report is made of, read from the store ([`status`]) or from
+/// the commit's read summary ([`crate::read_status`]).
+pub(super) struct StatusReportParts<'a> {
+    pub(super) genesis: &'a Genesis,
+    pub(super) governance_orchard_activation_height: Option<u64>,
+    pub(super) governance_sound_circuits_activation_height: Option<u64>,
+    pub(super) state: NodeState,
+    pub(super) deployment_identity: DeploymentRuntimeIdentity,
+    pub(super) active_nav_profiles: Vec<postfiat_types::ActiveNavProfileStatus>,
+    pub(super) validator_count: u32,
+    pub(super) block_height: u64,
+    pub(super) block_tip_hash: String,
+    pub(super) state_root: String,
+    pub(super) block_tip_time_ms: Option<u64>,
+    pub(super) mempool_pending: u64,
+    pub(super) storage: postfiat_types::StorageStatusReportV1,
+    pub(super) fastpay_committee: Option<postfiat_types::FastPayCommitteeHealthV1>,
+}
+
+pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusReport {
+    let StatusReportParts {
+        genesis,
+        governance_orchard_activation_height,
+        governance_sound_circuits_activation_height,
+        state,
+        deployment_identity,
+        active_nav_profiles,
+        validator_count,
+        block_height,
+        block_tip_hash,
+        state_root,
+        block_tip_time_ms,
+        mempool_pending,
+        storage,
+        fastpay_committee,
+    } = parts;
+    StatusReport {
         chain_id: genesis.chain_id.clone(),
-        genesis_hash: genesis_hash_hex,
+        genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         rpc_schema: "postfiat-local-rpc-v1".to_string(),
         build_git_revision: option_env!("POSTFIAT_BUILD_GIT_REV")
@@ -944,16 +1829,134 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         deployment_validator_id: deployment_identity.validator_id,
         deployment_service_artifacts: deployment_identity.service_artifacts,
         deployment_runtime_artifacts: deployment_identity.runtime_artifacts,
-        validator_count: governance.active_validator_count,
+        validator_count,
         node_id: state.node_id,
         status: state.status,
         last_run_unix: state.last_run_unix,
-        state_root: chain_tip.state_root,
+        state_root,
         block_height,
         block_tip_hash,
-        mempool_pending: mempool.len() as u64,
+        block_tip_time_ms,
+        clock_warning: crate::block_clock::clock_warning(
+            block_tip_time_ms,
+            crate::block_clock::unix_now_ms(),
+        ),
+        compact_vote_activation_height: genesis.compact_vote_activation_height,
+        late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
+            .then(|| postfiat_types::late_vote_window_ms(genesis)),
+        mempool_pending,
         storage: Some(storage),
-    })
+        fastpay_committee,
+        orchard_ingress_binding_v1_activation_height: governance_orchard_activation_height,
+        orchard_ingress_binding_v1_active: governance_orchard_activation_height
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
+        asset_orchard_sound_circuits_v1_activation_height:
+            governance_sound_circuits_activation_height,
+        asset_orchard_sound_circuits_v1_active: governance_sound_circuits_activation_height
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
+    }
+}
+
+/// The `active_nav_profiles` of a status report, sorted by asset.
+pub(super) fn active_nav_profile_statuses(
+    ledger: &LedgerState,
+) -> io::Result<Vec<postfiat_types::ActiveNavProfileStatus>> {
+    let mut active_nav_profiles = ledger
+        .nav_assets
+        .iter()
+        .map(|asset| {
+            let profile = ledger
+                .nav_proof_profile(&asset.proof_profile)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "NAV asset `{}` references missing proof profile `{}`",
+                            asset.asset_id, asset.proof_profile
+                        ),
+                    )
+                })?;
+            Ok(postfiat_types::ActiveNavProfileStatus {
+                asset_id: asset.asset_id.clone(),
+                profile_id: profile.profile_id.clone(),
+                verifier_kind: profile.verifier_kind.clone(),
+                source_class: profile.source_class.clone(),
+                max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
+                challenge_window_blocks: profile.challenge_window_blocks,
+                max_epoch_gap_blocks: profile.max_epoch_gap_blocks,
+                settle_deadline_blocks: profile.settle_deadline_blocks,
+                min_attestations: profile.min_attestations,
+                tolerance_bp: profile.tolerance_bp,
+                bridge_observer_min_confirmations: profile.bridge_observer_min_confirmations,
+                valuation_policy_hash: profile.valuation_policy_hash.clone(),
+                public_values_schema: profile.public_values_schema.clone(),
+                source_manifest_hash: profile.source_manifest_hash.clone(),
+                valuation_unit_id: profile.valuation_unit_id.clone(),
+                max_observation_span_blocks: profile.max_observation_span_blocks,
+                allow_controlled_sources: profile.allow_controlled_sources,
+                finalized_epoch: asset.finalized_epoch,
+                nav_per_unit: asset.nav_per_unit,
+                finalized_reserve_packet_hash: asset.finalized_reserve_packet_hash.clone(),
+                halted: asset.halted,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    active_nav_profiles.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
+    Ok(active_nav_profiles)
+}
+
+/// The `storage` field of a status report on an active transactional store.
+/// `counters` are the work counters of the handle the read used; a read that
+/// opened no database reports zeros.
+pub(super) fn transactional_storage_status_report(
+    meta: postfiat_storage::TransactionalStoreMetaV1,
+    commitment_version: &str,
+    counters: postfiat_storage::transactional::TransactionalWorkCounters,
+) -> postfiat_types::StorageStatusReportV1 {
+    let transactional_active = meta
+        .scheduled_activation_height
+        .is_some_and(|activation_height| meta.finalized_height >= activation_height);
+    let fully_verified = meta.last_full_verification_height == Some(meta.finalized_height);
+    postfiat_types::StorageStatusReportV1 {
+        schema: "postfiat-storage-status-v1".to_owned(),
+        storage_format: meta.storage_format,
+        storage_schema: meta.schema,
+        backend: meta.backend,
+        backend_version: meta.backend_version,
+        generation: meta.generation,
+        commitment_version: commitment_version.to_owned(),
+        scheduled_activation_height: meta.scheduled_activation_height,
+        transactional_active,
+        finalized_height: meta.finalized_height,
+        finalized_block_hash: meta.finalized_block_hash,
+        finalized_state_root: meta.finalized_state_root,
+        ordered_batch_count: meta.ordered_batch_count,
+        ordered_history_accumulator: meta.ordered_history_accumulator,
+        last_full_verification_height: meta.last_full_verification_height,
+        last_rebuild_height: meta.last_full_verification_height,
+        migration_packet_root: meta.migration_packet_root,
+        read_transactions: counters.read_transactions,
+        write_transactions: counters.write_transactions,
+        committed_write_transactions: counters.committed_write_transactions,
+        records_read: counters.records_read,
+        records_written: counters.records_written,
+        bytes_read: counters.bytes_read,
+        bytes_written: counters.bytes_written,
+        pages_read: Some(counters.page_reads),
+        pages_written: Some(counters.page_writes),
+        full_history_scans: counters.full_history_scans,
+        full_history_records_read: counters.full_history_records_read,
+        full_history_bytes_read: counters.full_history_bytes_read,
+        fsync_count: counters.committed_write_transactions,
+        durable_commit_micros: counters.durable_commit_micros,
+        integrity_status: if fully_verified {
+            "full_verification_current"
+        } else {
+            "verification_stale_or_missing"
+        }
+        .to_owned(),
+        reason_code: (!fully_verified).then(|| "storage_full_verification_stale".to_owned()),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1292,7 +2295,27 @@ pub fn block_proposer_for_status(
     }
     let store = NodeStore::new(options.data_dir);
     let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, active_validator_count) = if !governance.validator_changes.is_empty() {
+        let validators = active_validator_ids_for_block(store.data_dir(), options.block_height)?;
+        let count = u32::try_from(validators.len()).map_err(invalid_data)?;
+        (validators, count)
+    } else if cfg!(feature = "new-devnet-accounts")
+        && !governance.validator_registry_updates.is_empty()
+        && store.read_genesis()?.root_account_hash.is_some()
+    {
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+        let validators =
+            crate::block_clock::committee_at(&governance, &registry, options.block_height)?
+                .validators;
+        let count = u32::try_from(validators.len()).map_err(invalid_data)?;
+        (validators, count)
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            governance.active_validator_count,
+        )
+    };
     let proposer =
         leader_for_view(&validators, options.block_height, options.view).map_err(invalid_data)?;
     Ok(BlockProposerReport {
@@ -1303,7 +2326,7 @@ pub fn block_proposer_for_status(
         local_node_id: status_report.node_id.clone(),
         block_height: options.block_height,
         view: options.view,
-        active_validator_count: governance.active_validator_count,
+        active_validator_count,
         local_is_proposer: status_report.node_id == proposer,
         proposer,
     })
@@ -1358,12 +2381,15 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     let local_recent_certificate_vote_count = recent_blocks
         .iter()
         .filter(|block| {
-            block
-                .header
-                .certificate
-                .votes
-                .iter()
-                .any(|vote| vote.accept && vote.validator == status_report.node_id)
+            let certificate = &block.header.certificate;
+            match &certificate.votes {
+                postfiat_types::CertificateVotes::Legacy { votes } => votes
+                    .iter()
+                    .any(|vote| vote.accept && vote.validator == status_report.node_id),
+                votes => votes
+                    .voters(&certificate.validators)
+                    .any(|name| name == status_report.node_id),
+            }
         })
         .count() as u64;
     let local_recent_certificate_participation_ppm = if recent_blocks.is_empty() {
@@ -1485,11 +2511,28 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     })
 }
 
+pub(super) fn quoted_account_scheme(
+    genesis: &Genesis,
+    sender: &postfiat_types::Account,
+    root: bool,
+) -> postfiat_crypto_provider::signature::SignatureScheme {
+    if !root && genesis.root_account_hash.is_some() {
+        if let Some(scheme) = sender
+            .root_authority
+            .as_ref()
+            .and_then(|a| postfiat_types::root_accounts::everyday_scheme(&a.everyday_scheme))
+        {
+            return scheme;
+        }
+    }
+    genesis.account_signature_scheme(root)
+}
+
 pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<TransferFeeQuoteReport> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.from).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1504,7 +2547,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.from, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.from, ledger_sender.sequence)?,
     };
     let sender_sequence = ledger_sender.sequence;
     let memos = payment_v2_quote_memos(&options)?;
@@ -1513,20 +2556,23 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     // for a memo payment the pending `payment_v2` entries as well).
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let mut quote_ledger = ledger;
-    apply_pending_before_new_transfer(
-        &genesis,
-        &mut quote_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        if memos.is_empty() {
-            PendingPrefix::Transfer
-        } else {
-            PendingPrefix::PaymentV2
-        },
-        "mempool dry-run",
-    )?;
+    let stage = if memos.is_empty() {
+        PendingStage::Transfers
+    } else {
+        PendingStage::PaymentV2
+    };
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &[],
+            },
+            stage,
+        )
+        .map_err(|stale| stale.into_error("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.from).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1536,7 +2582,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.from);
+    let mempool_pending_for_sender = mempool.count(&options.from);
     let quote_transaction_kind = if memos.is_empty() {
         TRANSFER_TRANSACTION_KIND
     } else {
@@ -1557,6 +2603,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             if memos.is_empty() {
                 let signed = quote_signed_transfer(
                     &genesis,
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -1573,6 +2620,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             } else {
                 let signed = quote_signed_payment_v2(
                     &genesis,
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -1671,23 +2719,44 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     })
 }
 
-pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
-    if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+pub(super) fn check_asset_json_size(data_dir: &Path, len: usize, label: &str) -> io::Result<()> {
+    if len <= MAX_SIGNED_TRANSFER_JSON_BYTES {
+        return Ok(());
+    }
+    let limit = if cfg!(feature = "new-devnet-accounts")
+        && NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES
+    } else {
+        MAX_SIGNED_TRANSFER_JSON_BYTES
+    };
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("asset operation JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
+            format!("{label} JSON exceeds {limit} bytes"),
         ));
     }
+    Ok(())
+}
+
+pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
+    check_asset_json_size(
+        &options.data_dir,
+        options.operation_json.len(),
+        "asset operation",
+    )?;
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
-    operation
-        .validate()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    operation
+        .validate_for_signer(scheme.algorithm_id())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let source_not_found = || {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1714,7 +2783,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     // An export, and every kind once `asset_gate_v1` is active, is quoted on
     // the ledger asset admission executes it on
-    // (`apply_pending_before_new_asset_transaction`): the later families
+    // through the asset checkpoint. The later families
     // (atomic swaps, FastLane, escrow, NFT, offers) run after it, so a line
     // one of them creates does not lower the quote. An export's source's
     // existence, balance and sequence are read there too: a pending release
@@ -1722,32 +2791,76 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // keeps the ledger after the executable mempool.
     let admission_view =
         is_export || asset_execution_compatibility.asset_gate_v1_active(block_height);
-    let quote_ledger = if admission_view {
-        let shielded = store.read_shielded()?;
-        let orchard_balances = shielded
-            .orchard
-            .as_ref()
-            .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-        let mut export_ledger = ledger;
-        apply_pending_before_new_asset_transaction(
+    let quote_ledger = if operation.is_root_control() {
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "root_profile_inactive",
+            ));
+        }
+        let edits;
+        let pending: &MempoolState = if operation.is_key_edit() {
+            edits = {
+                let mut snapshot = (*mempool.state).clone();
+                snapshot
+                    .pending_asset_transactions
+                    .retain(|e| e.transaction.unsigned.operation.is_key_edit());
+                snapshot
+            };
+            &edits
+        } else {
+            &mempool
+        };
+        let (overlay, active) = crate::mempool_proposals::protective_control_view(
             &genesis,
-            &mut export_ledger,
-            &mempool,
+            &ledger,
+            &pending.pending_asset_transactions,
             block_height,
             asset_execution_compatibility,
-            orchard_balances,
-            "asset fee quote",
-        )?;
-        export_ledger
+        );
+        if operation.is_key_edit()
+            && pending.pending_asset_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "account already has a pending root control",
+            ));
+        }
+        std::sync::Arc::new(overlay)
     } else {
-        ledger_after_executable_mempool(
-            &genesis,
-            ledger,
-            &mempool,
-            block_height,
-            asset_execution_compatibility,
-            &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-        )?
+        let orchard_balances = if admission_view {
+            store
+                .read_shielded()?
+                .orchard
+                .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
+        } else {
+            crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
+        };
+        let stage = if admission_view {
+            PendingStage::Assets
+        } else {
+            PendingStage::Offers
+        };
+        mempool
+            .checkpoint(
+                &ledger,
+                &PendingExecution {
+                    genesis: &genesis,
+                    block_height,
+                    compatibility: asset_execution_compatibility,
+                    orchard_balances: &orchard_balances,
+                },
+                stage,
+            )
+            .map_err(|stale| {
+                if admission_view {
+                    stale.into_error("asset fee quote")
+                } else {
+                    stale.into_error_with_code("mempool dry-run")
+                }
+            })?
     };
     let sender = match quote_ledger.account(&options.source) {
         Some(sender) => sender,
@@ -1773,18 +2886,21 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(
-            &mempool,
-            &options.source,
-            base_sequence.unwrap_or(sender.sequence),
-        )?,
+        None if operation.is_root_control() => sender
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
+        None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
     };
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
-        let signed = quote_signed_asset_transaction(
+        let signed = crate::storage_commit::quote_asset_for_scheme(
             &genesis,
+            quoted_account_scheme(&genesis, sender, operation.is_root_control()),
             options.source.clone(),
             fee,
             sequence,
@@ -1809,10 +2925,19 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         fee = minimum_fee;
     };
 
-    let sender_balance_after_fee = sender.balance.checked_sub(minimum_fee);
-    let sender_meets_reserve_after_fee = sender_balance_after_fee.is_some_and(|balance| {
-        balance >= postfiat_execution::required_account_reserve(&options.source)
-    });
+    let root_control = operation.is_root_control();
+    let prepaid = operation.can_use_prepaid_edit(sender)
+        && sender
+            .root_authority
+            .as_ref()
+            .is_some_and(|authority| authority.free_edit);
+    let minimum_fee = if prepaid { 0 } else { minimum_fee };
+    let spendable_fee = operation.spendable_fee(sender, minimum_fee);
+    let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
+    let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
+        || sender_balance_after_fee.is_some_and(|balance| {
+            balance >= postfiat_execution::required_account_reserve(&options.source)
+        });
     let sequence_source = if options.sequence.is_some() {
         "explicit".to_string()
     } else {
@@ -1823,7 +2948,8 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // `export_checked` cannot be true without it.
     let export_check = match &operation {
         AssetTransactionOperation::ExternalLaneExportV1(export) => Some(
-            mempool_admission_limit_refusal(&mempool, &options.source)
+            mempool
+                .limit_refusal(&options.source)
                 .map(|(_, code, message)| AssetOperationRefusal {
                     code: code.to_string(),
                     message,
@@ -1919,7 +3045,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1934,18 +3060,24 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1955,7 +3087,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_escrow_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
@@ -2045,7 +3177,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2060,18 +3192,24 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let (operation, issuer_transfer_fee, issuer_transfer_fee_recipient) =
         normalize_nft_fee_quote_operation(&quote_ledger, operation)?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
@@ -2083,7 +3221,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_nft_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
@@ -2196,7 +3334,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2211,18 +3349,24 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2232,7 +3376,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (
@@ -2252,16 +3396,19 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             operation.clone(),
         )?;
         let base_offer_fee = minimum_offer_transaction_fee(&signed);
-        let match_fee = offer_transaction_match_fee(&quote_ledger, &signed, block_height);
-        let state_expansion_fee =
-            offer_transaction_state_expansion_fee(&quote_ledger, &signed, block_height);
-        let estimated_cross_count =
-            offer_transaction_estimated_cross_count(&quote_ledger, &signed, block_height);
-        let will_create_residual_offer =
-            offer_transaction_will_create_residual_offer(&quote_ledger, &signed, block_height);
-        let minimum_fee = base_offer_fee
-            .saturating_add(match_fee)
-            .saturating_add(state_expansion_fee);
+        let postfiat_execution::OfferFeeEstimate {
+            match_fee,
+            state_expansion_fee,
+            estimated_cross_count,
+            will_create_residual_offer,
+            minimum_fee,
+        } = postfiat_execution::offer_fee_estimate_with_compatibility(
+            &genesis,
+            &quote_ledger,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+        );
         if fee >= minimum_fee {
             break (
                 base_offer_fee,
@@ -3446,12 +4593,41 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
             format!("owner_public_key_hex must be valid hex: {error}"),
         )
     })?;
-    ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
-        )
-    })?;
+    let legacy_key = || {
+        ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
+            )
+        })
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        use postfiat_types::root_accounts::{everyday_scheme_for_key_width, object_key::ObjectKey};
+        let descriptor = ObjectKey::decode(&owner_public_key);
+        let key = descriptor
+            .as_ref()
+            .map(|object| (object.scheme, object.public_key))
+            .or_else(|| {
+                everyday_scheme_for_key_width(owner_public_key.len())
+                    .map(|s| (s, owner_public_key.as_slice()))
+            });
+        if let Some((scheme, public)) = key {
+            let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
+            if genesis.root_account_hash.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "profile object key requires root accounts",
+                ));
+            }
+            postfiat_crypto_provider::signature::validate_public_key(scheme, public)
+                .map_err(invalid_data)?;
+        } else {
+            legacy_key()?;
+        }
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    legacy_key()?;
     if let Some(asset) = options.asset.as_ref() {
         validate_query_text_field("asset", asset)?;
     }
@@ -3479,6 +4655,17 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     // ledger and the tip read below belong to one commit.
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
+    if genesis.root_account_hash.is_some()
+        && postfiat_types::root_accounts::everyday_scheme_for_key_width(owner_public_key.len())
+            .is_none()
+        && postfiat_types::root_accounts::object_key::ObjectKey::decode(&owner_public_key).is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the root account's everyday public key",
+        ));
+    }
+
     let ledger = read_fastpay_ledger(&store)?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     // Only on request: a gateway that groups answers by everything but
@@ -3500,17 +4687,28 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         (None, None)
     };
     drop(commit_lock);
-    let mut objects = ledger
-        .owned_objects
-        .into_iter()
-        .filter(|object| {
-            object.owner_pubkey_hex == options.owner_public_key_hex
-                && options
-                    .asset
-                    .as_ref()
-                    .is_none_or(|asset| object.asset == *asset)
-        })
-        .collect::<Vec<_>>();
+    let mut objects = {
+        let matches_owner =
+            postfiat_execution::owned_object_filter(&ledger, &options.owner_public_key_hex);
+        ledger
+            .owned_objects
+            .iter()
+            .filter(|object| {
+                matches_owner(object)
+                    && options
+                        .asset
+                        .as_ref()
+                        .is_none_or(|asset| object.asset == *asset)
+            })
+            .cloned()
+            .map(|mut object| {
+                object
+                    .owner_pubkey_hex
+                    .clone_from(&options.owner_public_key_hex);
+                object
+            })
+            .collect::<Vec<_>>()
+    };
     objects.sort_by(|left, right| {
         left.asset
             .cmp(&right.asset)
@@ -3914,14 +5112,9 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
     } else {
         (0, 0, 0, 0, 0)
     };
-    let owner_current_object_count = match options.owner_pubkey_hex.as_deref() {
-        Some(pubkey_hex) => ledger
-            .owned_objects
-            .iter()
-            .filter(|object| object.owner_pubkey_hex == pubkey_hex)
-            .count() as u64,
-        None => 0,
-    };
+    let owner_current_object_count = options.owner_pubkey_hex.as_deref().map_or(0, |key| {
+        postfiat_execution::owned_object_count_for_quota(&ledger, key) as u64
+    });
     let global_current_object_count = ledger.owned_objects.len() as u64;
     Ok(FastPayFeeQuoteReport {
         schema: "postfiat-fastpay-fee-quote-v1".to_string(),
@@ -4715,7 +5908,14 @@ pub(super) fn validate_owner_public_key_hex(value: &str) -> io::Result<()> {
         ));
     }
     let expected_len = ML_DSA_65_PUBLIC_KEY_BYTES * 2;
-    if value.len() != expected_len {
+    if value.len() != expected_len
+        && !(value.len().is_multiple_of(2)
+            && (postfiat_types::root_accounts::everyday_scheme_for_key_width(value.len() / 2)
+                .is_some()
+                || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(
+                    value.len() / 2,
+                )))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -4755,13 +5955,25 @@ pub fn fastpay_recovery_committee_error_code(message: &str) -> Option<&'static s
         .then_some(FASTPAY_RECOVERY_COMMITTEE_UNKNOWN_EPOCH)
 }
 
-/// Reads under the ordered-commit lock, as `owned_recovery_capabilities_v3`
-/// does, so the ledger, the tip and the committee come from one commit.
+/// Answers from the commit's read summary when it names the current tip (no
+/// database open, no writer lease, no ledger decode). Otherwise reads under
+/// the ordered-commit lock, as `owned_recovery_capabilities_v3` does, so the
+/// ledger, the tip and the committee come from one commit.
 pub fn fastpay_recovery_committee(
     data_dir: &Path,
     epoch: Option<u64>,
 ) -> io::Result<FastPayRecoveryCommitteeReport> {
     let store = NodeStore::new(data_dir);
+    if let Some(summary) = crate::rpc_read_summary::current_rpc_read_summary(&store) {
+        return fastpay_recovery_committee_report(
+            &store.read_genesis()?,
+            summary.tip_height(),
+            summary.fastpay_recovery_policy.clone(),
+            &summary.fastpay_recovery_committees,
+            epoch,
+        );
+    }
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     fastpay_recovery_committee_locked(&store, epoch, &commit_lock)
 }
@@ -4774,8 +5986,24 @@ fn fastpay_recovery_committee_locked(
     let genesis = store.read_genesis()?;
     let ledger = store.read_ledger()?;
     let height = read_chain_tip_or_reconstruct_for_genesis_read_only(store, &genesis)?.height;
+    fastpay_recovery_committee_report(
+        &genesis,
+        height,
+        ledger.fastpay_recovery_policy,
+        &ledger.fastpay_recovery_committees,
+        epoch,
+    )
+}
+
+fn fastpay_recovery_committee_report(
+    genesis: &Genesis,
+    height: u64,
+    policy: Option<postfiat_types::FastPayRecoveryPolicyV1>,
+    committees: &[postfiat_types::FastPayRecoveryCommitteeV1],
+    epoch: Option<u64>,
+) -> io::Result<FastPayRecoveryCommitteeReport> {
     let invalid = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
-    let policy = ledger.fastpay_recovery_policy.clone().ok_or_else(|| {
+    let policy = policy.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "FastPay v3 recovery policy is not active",
@@ -4784,8 +6012,7 @@ fn fastpay_recovery_committee_locked(
     policy.validate().map_err(invalid)?;
     // Same selection as owned_recovery_capabilities: the highest epoch whose
     // order range contains the current height.
-    let active_epoch = ledger
-        .fastpay_recovery_committees
+    let active_epoch = committees
         .iter()
         .filter(|c| c.valid_from_height <= height && height <= c.new_orders_through_height)
         .map(|c| c.committee_epoch)
@@ -4800,8 +6027,7 @@ fn fastpay_recovery_committee_locked(
             ))
         }
     };
-    let committee = ledger
-        .fastpay_recovery_committees
+    let committee = committees
         .iter()
         .find(|c| c.committee_epoch == wanted)
         .cloned()
@@ -4814,7 +6040,7 @@ fn fastpay_recovery_committee_locked(
             )
         })?;
     committee.validate().map_err(invalid)?;
-    let genesis_hash = genesis_hash(&genesis);
+    let genesis_hash = genesis_hash(genesis);
     if committee.chain_id != genesis.chain_id
         || committee.genesis_hash != genesis_hash
         || committee.protocol_version != genesis.protocol_version
@@ -4825,7 +6051,7 @@ fn fastpay_recovery_committee_locked(
     }
     Ok(FastPayRecoveryCommitteeReport {
         schema: FASTPAY_RECOVERY_COMMITTEE_REPORT_SCHEMA.to_string(),
-        chain_id: genesis.chain_id,
+        chain_id: genesis.chain_id.clone(),
         genesis_hash,
         protocol_version: genesis.protocol_version,
         height,
@@ -4875,6 +6101,7 @@ pub fn fastpay_admission_differences(
 /// count, quorum, policy). Both reads share one ordered-commit lock.
 pub fn fastpay_admission_export(data_dir: &Path) -> io::Result<FastPayAdmissionFile> {
     let store = NodeStore::new(data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     let report = fastpay_recovery_committee_locked(&store, None, &commit_lock)?;
     let caps = owned_recovery_capabilities_v3_locked(&store, &commit_lock)?;

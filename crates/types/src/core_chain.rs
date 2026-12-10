@@ -8,6 +8,8 @@ use sha3::{Digest, Keccak256, Sha3_256, Sha3_384};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 1_000_000_000;
+/// Target mainnet genesis native supply: 100 billion PFT at 10^6 atoms per PFT.
+pub const MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 100_000_000_000_000_000;
 pub const ADDRESS_NAMESPACE: &str = "postfiat.address.v1";
 pub const ATOMIC_SWAP_TRANSACTION_SIGNING_DOMAIN: &str = "postfiat.atomic_swap_transaction.v1";
 pub const ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN: &str = "postfiat.atomic_swap_transaction.tx_id.v1";
@@ -151,6 +153,9 @@ pub const VAULT_BRIDGE_RECEIPT_STATUS_COUNTED: &str = "counted";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_PAUSED: &str = "paused";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_IMPAIRED: &str = "impaired";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_REJECTED: &str = "rejected";
+pub const ARC_HEADER_SYNC_V1: &str = "arc_header_sync_v1";
+pub const ARC_DEPOSIT_CANCEL_V1: &str = "arc_deposit_cancel_v1";
+pub const VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED: &str = "cancelled";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_PENDING: &str = "pending";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED: &str = "challenged";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED: &str = "finalized";
@@ -167,6 +172,7 @@ pub const VAULT_BRIDGE_REDEMPTION_STATE_PENDING: &str = "pending";
 pub const VAULT_BRIDGE_REDEMPTION_STATE_SETTLED: &str = "settled";
 /// A Solana exit burn whose marker reads cancelled on Solana, credited back on Post Fiat.
 pub const VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED: &str = "refunded";
+pub const NATIVE_PFT_ASSET: &str = "PFT";
 pub const ESCROW_STATE_OPEN: &str = "open";
 pub const ESCROW_STATE_FINISHED: &str = "finished";
 pub const ESCROW_STATE_CANCELED: &str = "canceled";
@@ -269,6 +275,9 @@ pub const MAX_ESCROW_CONDITION_BYTES: usize = 128;
 pub const MAX_ESCROW_FULFILLMENT_BYTES: usize = 128;
 pub const MAX_DEX_CROSSES_PER_TRANSACTION: usize = 64;
 pub const MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION: usize = 64;
+/// Maximum price-ordered candidates evaluated for eligibility and integer fills per matcher pass.
+pub const MAX_DEX_OFFER_SCAN_PER_TRANSACTION: usize =
+    MAX_DEX_CROSSES_PER_TRANSACTION + MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION;
 pub const MAX_OFFER_PRUNE_BATCH: usize = 64;
 pub const MAX_CLAWBACK_LOCKED_TARGETS: usize = 64;
 pub const OFFER_OBJECT_RESERVE: u64 = 10;
@@ -278,6 +287,24 @@ pub const OFFER_TX_ROLE_CANCEL: &str = "offer_cancel";
 pub const MAX_TEXT_FIELD_BYTES: usize = 256;
 pub const MAX_TRANSFER_PUBLIC_KEY_HEX_LEN: usize = 4096;
 pub const MAX_TRANSFER_SIGNATURE_HEX_LEN: usize = 8192;
+
+/// Maximum lowercase-hex public key length accepted on a transfer envelope for
+/// `allowed`. For the default set `{ML-DSA-65}`, this returns
+/// `MAX_TRANSFER_PUBLIC_KEY_HEX_LEN` (4,096) unchanged; when a set allows a
+/// scheme with a longer key (such as ML-DSA-87 at 5,184 hex characters), it
+/// expands to `2 * allowed.max_public_key_len()`.
+pub fn transfer_public_key_hex_cap(allowed: &postfiat_crypto_provider::AllowedSchemes) -> usize {
+    MAX_TRANSFER_PUBLIC_KEY_HEX_LEN.max(allowed.max_public_key_len().saturating_mul(2))
+}
+
+/// Maximum lowercase-hex signature length accepted on a transfer envelope for
+/// `allowed`. For the default set `{ML-DSA-65}`, this returns
+/// `MAX_TRANSFER_SIGNATURE_HEX_LEN` (8,192) unchanged; when a set allows a
+/// scheme with a longer signature (such as ML-DSA-87 at 9,254 hex characters),
+/// it expands to `2 * allowed.max_signature_len()`.
+pub fn transfer_signature_hex_cap(allowed: &postfiat_crypto_provider::AllowedSchemes) -> usize {
+    MAX_TRANSFER_SIGNATURE_HEX_LEN.max(allowed.max_signature_len().saturating_mul(2))
+}
 pub const MAX_PAYMENT_MEMOS: usize = 4;
 pub const MAX_PAYMENT_MEMO_TYPE_BYTES: usize = 64;
 pub const MAX_PAYMENT_MEMO_FORMAT_BYTES: usize = 64;
@@ -328,6 +355,22 @@ pub const NFT_COLLECTION_ALLOWED_FLAGS: u32 =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Genesis {
+    /// Opt in at genesis. An older build refuses this genesis as an unknown field.
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_account_hash: Option<crate::root_accounts::ChainHash>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_window_blocks: Option<std::num::NonZeroU64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_verification_units: Option<std::num::NonZeroU32>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_governance: Option<root_accounts::GovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_profile: Option<crate::validator_profile::ValidatorGenesis>,
     pub chain_id: String,
     pub protocol_version: u32,
     pub validator_count: u32,
@@ -347,6 +390,8 @@ pub struct Genesis {
     pub atomic_swap_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus_v2_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_vote_activation_height: Option<u64>,
     /// Native PFT reserved at genesis for claims held outside PFTL. Absent on
     /// every existing chain, so their genesis bytes and hash are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,9 +401,167 @@ pub struct Genesis {
     /// running chain. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root_activation_height: Option<u64>,
+    /// Height from which a consensus v2 timeout certificate may merge prepare
+    /// QCs for one block signed by different validator subsets
+    /// (`ConsensusV2TimeoutQcRule::MergeSameBlock`). Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged; a running chain
+    /// sets it by governance amendment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus_v2_timeout_qc_merge_activation_height: Option<u64>,
+    /// Height from which governance actions need the BFT quorum of the
+    /// active validators (`GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT`).
+    /// `Some(1)` turns the rule on from the first block. Absent, so existing
+    /// genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_bft_quorum_v1_activation_height: Option<u64>,
+    /// Height from which FastPay recovery v2 rules apply (see
+    /// `GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT`); a new chain
+    /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Reclaim terminal FastPay obligations at and after this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_pruning_v1_activation_height: Option<u64>,
+    /// From this height, new escrows use hash conditions and all finishes enforce expiry.
+    /// When absent, governance can schedule activation on the existing chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_security_v2_activation_height: Option<u64>,
+    /// Height from which Asset-Orchard ingress v2 requires a valid
+    /// `commitment_opening` and disclosed egress runs governed egress-policy
+    /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
+    /// `Some(1)` turns the rule on from the first block on a new chain. Absent,
+    /// so existing genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Count completed DEX fills from this height. An absent field preserves legacy replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex_fill_budget_v1_activation_height: Option<u64>,
+    /// `orchard_deposit_binding_v1`: from this height a native Orchard deposit's
+    /// funding transfer must sign the digest of its Orchard action, and an
+    /// AssetOrchard ingress burn must sign `orchard_delivery` on every genesis
+    /// profile. Governance can also set it (earliest wins). Absent on every
+    /// existing genesis file, so their hashes and replay are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_deposit_binding_v1_activation_height: Option<u64>,
+    /// Height from which a transparent batch may be an empty heartbeat batch
+    /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
+    /// block. Needs consensus v2 at that height. Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged and they never
+    /// accept a heartbeat batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_block_activation_height: Option<u64>,
+    /// Height from which every block header carries a block time and the late
+    /// votes for recent blocks (`block_clock_types.rs`). Set in genesis only, so
+    /// a new chain turns it on from block 1. Absent on every existing chain, so
+    /// their genesis bytes, hashes and blocks are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_clock_activation_height: Option<u64>,
+    /// How long after a block its late votes still count (founder decision
+    /// D1). Only with the block clock; absent means 30 000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
+    /// Genesis-only selection of the carried-over SBK1 devnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_row_version: Option<u32>,
+}
+
+/// The earliest of the genesis option and the governed height; one-way.
+pub fn governance_bft_quorum_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    match (
+        genesis.governance_bft_quorum_v1_activation_height,
+        governance.governance_bft_quorum_v1_activation_height(),
+    ) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+pub fn governance_bft_quorum_v1_active(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+) -> bool {
+    governance_bft_quorum_v1_activation_height(genesis, governance)
+        .is_some_and(|activation| height >= activation)
+}
+
+/// The FastPay recovery v2 activation height: genesis first, else governance.
+pub fn fastpay_recovery_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .fastpay_recovery_v2_activation_height
+        .or_else(|| governance.fastpay_recovery_v2_activation_height())
+}
+pub fn fastpay_pruning_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .fastpay_pruning_v1_activation_height
+        .or_else(|| governance.fastpay_pruning_v1_activation_height())
+}
+
+/// Effective `orchard_deposit_binding_v1` height: the earliest of the genesis
+/// field and the governed amendment; one-way. `None` keeps legacy replay.
+pub fn orchard_deposit_binding_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    [
+        genesis.orchard_deposit_binding_v1_activation_height,
+        governance.orchard_deposit_binding_v1_activation_height(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// Genesis takes precedence over the earliest committed escrow security schedule.
+pub fn escrow_security_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .escrow_security_v2_activation_height
+        .or_else(|| governance.escrow_security_v2_activation_height())
+}
+
+/// The earliest of the genesis option and the governed height for
+/// `orchard_ingress_binding_v1`; one-way.
+pub fn orchard_ingress_binding_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    match (
+        genesis.orchard_ingress_binding_v1_activation_height,
+        governance.orchard_ingress_binding_v1_activation_height(),
+    ) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
 }
 
 impl Genesis {
+    pub fn initial_governance(&self) -> GovernanceState {
+        let mut state = GovernanceState::new(self.validator_count);
+        if let Some(profile) = &self.validator_profile {
+            state.active_validators = profile.validators.iter().map(|r| r.binding.validator_id.clone()).collect();
+        }
+        state
+    }
+
+    pub fn compact_votes_at(&self, height: u64) -> bool {
+        self.compact_vote_activation_height
+            .is_some_and(|activation| height >= activation)
+    }
+
     pub fn new(chain_id: impl Into<String>) -> Self {
         Self {
             chain_id: chain_id.into(),
@@ -372,8 +575,39 @@ impl Genesis {
             pfusdc_source_series_activation_height: None,
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
+            compact_vote_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            consensus_v2_timeout_qc_merge_activation_height: None,
+            governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
+            escrow_security_v2_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            root_account_hash: None,
+            account_window_blocks: None,
+            account_verification_units: None,
+            account_governance: None,
+            validator_profile: None,
+            late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
+        }
+    }
+
+    /// Defaults for newly initialized chains. Historical genesis constructors also serve
+    /// pinned domains and fixtures, so keep their serialized form stable.
+    pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
+        Self {
+            dex_fill_budget_v1_activation_height: Some(1),
+            orchard_deposit_binding_v1_activation_height: Some(1),
+            fastpay_pruning_v1_activation_height: Some(1),
+            escrow_security_v2_activation_height: Some(1),
+            ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
 
@@ -390,8 +624,27 @@ impl Genesis {
             pfusdc_source_series_activation_height: None,
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
+            compact_vote_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            consensus_v2_timeout_qc_merge_activation_height: None,
+            governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
+            escrow_security_v2_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            root_account_hash: None,
+            account_window_blocks: None,
+            account_verification_units: None,
+            account_governance: None,
+            validator_profile: None,
+            late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
         }
     }
 
@@ -410,7 +663,57 @@ impl Genesis {
         Ok(genesis)
     }
 
+    pub fn with_native_supply_atoms(mut self, native_supply_atoms: u64) -> Self {
+        self.native_supply_atoms = Some(native_supply_atoms);
+        self
+    }
+
+    pub fn account_signature_scheme(&self, root_control: bool) -> postfiat_crypto_provider::signature::SignatureScheme {
+        if self.root_account_hash.is_none() {
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65
+        } else if root_control {
+            root_accounts::ROOT
+        } else {
+            root_accounts::EVERYDAY
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        if self.root_account_hash.is_some()
+            || self.validator_profile.is_some()
+            || self.account_governance.is_some()
+            || self.account_window_blocks.is_some()
+            || self.account_verification_units.is_some()
+        {
+            return Err("root accounts require the new-devnet-accounts feature".into());
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        match (&self.root_account_hash, &self.validator_profile) {
+            (Some(_), Some(profile)) => profile.validate(self)?,
+            (None, None) => {}
+            _ => return Err("root-key genesis requires a validator profile".into()),
+        }
+        if self.root_account_hash.is_some() && self.account_governance.is_none() {
+            return Err("root accounts require an independent governance roster at genesis".into());
+        }
+        if let Some(roster) = &self.account_governance {
+            if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
+                return Err("account governance requires root accounts and state commitment v2 at genesis".into());
+            }
+            if !root_accounts::governance_work_fits(usize::from(roster.threshold), self.account_verification_units) {
+                return Err("governance quorum exceeds genesis verification budget".into());
+            }
+            roster.validate()?;
+        }
+        if let Some(limit) = self.account_verification_units {
+            if self.root_account_hash.is_none() || u64::from(limit.get()) < 8 * root_accounts::ROOT_VERIFY_FEE {
+                return Err("account verification budget must fit both a ticket-funded and a paid account edit".into());
+            }
+        }
+        if self.account_window_blocks.is_some() && self.root_account_hash.is_none() {
+            return Err("account window requires the root account profile".into());
+        }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
             return Err("genesis protocol_version must be nonzero".to_string());
@@ -418,18 +721,95 @@ impl Genesis {
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
         }
-        if let Some(native_supply_atoms) = self.native_supply_atoms {
-            if native_supply_atoms != GENESIS_NATIVE_SUPPLY_ATOMS {
-                return Err(format!(
-                    "genesis native_supply_atoms must equal {GENESIS_NATIVE_SUPPLY_ATOMS}"
-                ));
-            }
+        if self.native_supply_atoms == Some(0) {
+            return Err("genesis native_supply_atoms must be nonzero".to_string());
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());
         }
+        if self.consensus_v2_timeout_qc_merge_activation_height == Some(0) {
+            return Err(
+                "genesis consensus_v2_timeout_qc_merge_activation_height must be positive"
+                    .to_string(),
+            );
+        }
+        match (self.ledger_engine_activation_height, self.ledger_engine_row_version) {
+            (None, None) => {}
+            (Some(1), Some(1)) => {
+                // Profile validators sign the replicated state from genesis. Legacy
+                // engine chains activate it with the first ordered block.
+                let replicated_height = if self.validator_profile.is_some() { 0 } else { 1 };
+                if self.ordered_history_v2_activation_height != Some(1)
+                    || self.replicated_state_v2_activation_height != Some(replicated_height)
+                    || self.chain_id.len() > 64
+                {
+                    return Err("ledger engine requires ordered history and replicated state v2 from block one and a chain ID of at most 64 bytes".into());
+                }
+            }
+            _ => return Err("unsupported ledger engine activation height or row version".into()),
+        }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());
+        }
+        if self.governance_bft_quorum_v1_activation_height == Some(0) {
+            return Err(
+                "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
+            );
+        }
+        if self.dex_fill_budget_v1_activation_height == Some(0) {
+            return Err("genesis dex_fill_budget_v1_activation_height must be positive".to_string());
+        }
+        if self.orchard_deposit_binding_v1_activation_height == Some(0) {
+            return Err(
+                "genesis orchard_deposit_binding_v1_activation_height must be positive".to_string(),
+            );
+        }
+        if self.fastpay_recovery_v2_activation_height == Some(0) {
+            return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if self.fastpay_pruning_v1_activation_height == Some(0) {
+            return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());
+        }
+        if self.orchard_ingress_binding_v1_activation_height == Some(0) {
+            return Err(
+                "genesis orchard_ingress_binding_v1_activation_height must be positive".to_string(),
+            );
+        }
+        if let Some(height) = self.compact_vote_activation_height {
+            if height == 0
+                || self
+                    .consensus_v2_activation_height
+                    .is_none_or(|v2| v2 > height)
+            {
+                return Err(
+                    "compact votes require a positive height with consensus v2 active".into(),
+                );
+            }
+        }
+        if let Some(activation) = self.block_clock_activation_height {
+            if activation == 0 {
+                return Err("genesis block_clock_activation_height must be positive".to_string());
+            }
+            // Late votes name the consensus v2 block id, the same at every view.
+            if self
+                .consensus_v2_activation_height
+                .is_none_or(|consensus| consensus > activation)
+            {
+                return Err(
+                    "genesis block_clock_activation_height needs consensus v2 active at or before it"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(window) = self.late_vote_window_ms {
+            if self.block_clock_activation_height.is_none()
+                || window == 0
+                || window > MAX_LATE_VOTE_WINDOW_MS
+            {
+                return Err(format!(
+                    "genesis late_vote_window_ms needs the block clock and must be 1..={MAX_LATE_VOTE_WINDOW_MS}"
+                ));
+            }
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
@@ -633,9 +1013,49 @@ pub struct StatusReport {
     pub state_root: String,
     pub block_height: u64,
     pub block_tip_hash: String,
+    /// The tip block's time, from the block clock activation height on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_tip_time_ms: Option<u64>,
+    /// Set when this machine's clock is behind the tip's time by 5 s or more
+    /// (decision D4): at 10 s it refuses every block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_warning: Option<String>,
+    /// The chain's late-vote window, from the block clock activation height
+    /// on; observers read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
+    /// Once active, readers use this genesis height for historical artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_vote_activation_height: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
+    /// FastPay committee against the validator set; absent before FastPay
+    /// is bootstrapped. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_committee: Option<FastPayCommitteeHealthV1>,
+    /// Effective `orchard_ingress_binding_v1_activation_height` (earliest of
+    /// genesis and governance). Absent while unset; builders attach
+    /// `commitment_opening` only once this height is reported set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Whether `orchard_ingress_binding_v1` is active at `block_height`
+    /// (`false` during the pre-activation window between ratification and the
+    /// activation height, `true` at/after activation). Omitted while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_active: Option<bool>,
+    /// Governed `asset_orchard_sound_circuits_v1_activation_height`. Absent while unset.
+    /// A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
+    /// Whether `asset_orchard_sound_circuits_v1` is active at finalized `block_height`
+    /// (`false` before the activation height including at `activation_height - 1`, `true`
+    /// at/after `activation_height`; mirrors `orchard_ingress_binding_v1_active`). Clients
+    /// selecting the proving circuit for the next block check `block_height + 1 >= activation_height`
+    /// (also reported as `private_readiness.sound_circuits.active_at_next_height`).
+    /// Omitted while unset. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_orchard_sound_circuits_v1_active: Option<bool>,
 }
 
 impl StatusReport {
@@ -684,13 +1104,14 @@ pub struct BlockCertificateVote {
     pub signature_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct BlockCertificate {
     pub validators: Vec<String>,
     pub quorum: usize,
     #[serde(default)]
     pub registry_root: String,
-    pub votes: Vec<BlockCertificateVote>,
+    #[serde(flatten)]
+    pub votes: CertificateVotes<BlockCertificateVote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,6 +1131,14 @@ pub struct BlockHeader {
     pub pftl_uniswap_receipt_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// Milliseconds since the Unix epoch, set by the proposer. Present from
+    /// `Genesis::block_clock_activation_height` on, absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    /// Signed votes for recent blocks that arrived after those blocks'
+    /// certificates closed. Attendance evidence only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<LateBlockVote>,
     pub receipt_count: u64,
     pub certificate_id: String,
     pub certificate: BlockCertificate,
@@ -1002,4 +1431,16 @@ impl BatchArchiveEntry {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::AllowedSchemes {
+    account_operation_schemes(_algorithm, false)
+}
+
+fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
+    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::everyday_scheme(algorithm).unwrap_or(root_accounts::EVERYDAY) };
+    if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
+        return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
+    }
+    postfiat_crypto_provider::AllowedSchemes::default()
 }

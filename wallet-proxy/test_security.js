@@ -304,7 +304,7 @@ async function testS3(proxyUrl) {
   }
 
   // S3.2: Verify proxy validates JSON before forwarding to TCP
-  if (contains(serverJs, 'proxy_invalid_json') && contains(serverJs, 'JSON.parse(msg)')) {
+  if (contains(serverJs, 'proxy_invalid_json') && (contains(serverJs, 'JSON.parse(msg)') || contains(serverJs, 'parseJsonWithBigInts(msg)'))) {
     ok('S3.2: proxy validates JSON before TCP forwarding');
   } else {
     fail('S3.2', 'no JSON validation before TCP');
@@ -490,9 +490,9 @@ async function testS3(proxyUrl) {
   }
 
   // S3.7: Verify RPC client handles malformed responses without crash
-  if (contains(rpcClientJs, 'try') && contains(rpcClientJs, 'JSON.parse') && 
+  if (contains(rpcClientJs, 'try') && (contains(rpcClientJs, 'JSON.parse') || contains(rpcClientJs, 'parseRpcJson')) &&
       contains(rpcClientJs, 'catch') && contains(rpcClientJs, 'console.error')) {
-    ok('S3.7: RPC client wraps JSON.parse in try/catch for malformed responses');
+    ok('S3.7: RPC client wraps JSON parsing in try/catch for malformed responses');
   } else {
     fail('S3.7', 'RPC client may crash on malformed responses');
   }

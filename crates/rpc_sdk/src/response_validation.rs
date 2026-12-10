@@ -29,7 +29,56 @@ fn validate_status_result(result: &Value) -> Result<(), RpcResponseValidationErr
         "block_tip_hash",
     )?;
     u64_field(result, "mempool_pending")?;
+    validate_status_activation_pair(
+        result,
+        block_height,
+        "orchard_ingress_binding_v1_activation_height",
+        "orchard_ingress_binding_v1_active",
+    )?;
+    validate_status_activation_pair(
+        result,
+        block_height,
+        "asset_orchard_sound_circuits_v1_activation_height",
+        "asset_orchard_sound_circuits_v1_active",
+    )?;
     Ok(())
+}
+
+fn validate_status_activation_pair(
+    result: &Value,
+    block_height: u64,
+    height_field: &str,
+    active_field: &str,
+) -> Result<(), RpcResponseValidationError> {
+    let activation_height = if result.get(height_field).is_some() {
+        let parsed = optional_u64_field_value(result, height_field)?;
+        if parsed == Some(0) {
+            return Err(invalid_result(height_field, "expected positive integer"));
+        }
+        parsed
+    } else {
+        None
+    };
+    let active = if result.get(active_field).is_some() {
+        optional_bool_result_field(result, active_field)?;
+        result.get(active_field).and_then(Value::as_bool)
+    } else {
+        None
+    };
+    match (activation_height, active) {
+        (None, Some(true)) => Err(invalid_result(
+            active_field,
+            format!("cannot be true when {height_field} is unset"),
+        )),
+        (Some(height), Some(flag)) if flag != (block_height >= height) => Err(invalid_result(
+            active_field,
+            format!(
+                "expected {} for block_height {block_height} and {height_field} {height}",
+                block_height >= height
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn validate_server_info_result(result: &Value) -> Result<(), RpcResponseValidationError> {
@@ -157,7 +206,17 @@ fn validate_metrics_result(result: &Value) -> Result<(), RpcResponseValidationEr
     Ok(())
 }
 
-fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_ledger_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_ledger_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_ledger_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", LEDGER_SCHEMA)?;
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
@@ -180,7 +239,8 @@ fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationErr
             "expected returned_block_count to match blocks length",
         ));
     }
-    validate_blocks_result(field(result, "blocks")?)?;
+    validate_range_genesis(result, committees)?;
+    validate_block_range(blocks, committees)?;
     Ok(())
 }
 
@@ -401,8 +461,19 @@ fn validate_local_key_result(
             ));
         }
     }
-    expect_bool_eq(result, "faucet_key_valid", true)?;
-    expect_bool_eq(result, "faucet_key_permissions_valid", true)?;
+    let faucet_key_present = match result.get("faucet_key_present") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_result("faucet_key_present", "expected boolean value"))?,
+        None => true,
+    };
+    if faucet_key_present {
+        expect_bool_eq(result, "faucet_key_valid", true)?;
+        expect_bool_eq(result, "faucet_key_permissions_valid", true)?;
+    } else {
+        expect_bool_eq(result, "faucet_key_valid", false)?;
+        expect_bool_eq(result, "faucet_key_permissions_valid", false)?;
+    }
     clean_string_field(result, "faucet_address")?;
     expect_bool_eq(result, "validator_keys_valid", true)?;
     expect_bool_eq(result, "validator_key_permissions_valid", true)?;
@@ -1086,14 +1157,19 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     u64_field(result, "mempool_pending_for_sender")?;
     nonzero_u64_field(result, "base_asset_fee")?;
     u64_field(result, "state_expansion_fee")?;
-    nonzero_u64_field(result, "minimum_fee")?;
+    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
+        u64_field(result, "minimum_fee")?;
+    } else {
+        nonzero_u64_field(result, "minimum_fee")?;
+    }
     nonzero_u64_field(result, "account_reserve")?;
     nonzero_u64_field(result, "transfer_fee_byte_quantum")?;
     nonzero_u64_field(result, "transfer_fee_per_quantum")?;
     nonzero_u64_field(result, "asset_weight_bytes")?;
     optional_u64_result_field(result, "sender_balance_after_fee")?;
     bool_field(result, "sender_meets_reserve_after_fee")?;
-    validate_asset_operation_fields(field(result, "operation")?, transaction_kind)?;
+    validate_asset_operation_fields(field(result, "operation")?, transaction_kind,
+        response_account_algorithm(string_field(result, "source")?, transaction_kind))?;
     Ok(())
 }
 
@@ -2540,7 +2616,30 @@ fn validate_asset_line_result(line: &Value) -> Result<(), RpcResponseValidationE
 }
 
 fn validate_validators_result(result: &Value) -> Result<(), RpcResponseValidationError> {
-    expect_string_eq(result, "schema", VALIDATORS_SCHEMA)?;
+    let profile = cfg!(feature = "new-devnet-accounts")
+        && string_field(result, "schema")? == "postfiat-validators-v2";
+    let (scheme, bindings) = if profile {
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        let scheme = match string_field(result, "vote_scheme")? {
+            value if value == ACTIVE.algorithm_id() => ACTIVE,
+            value if value == EMERGENCY.algorithm_id() => EMERGENCY,
+            _ => {
+                return Err(invalid_result(
+                    "vote_scheme",
+                    "unsupported profile vote scheme",
+                ))
+            }
+        };
+        nonzero_u64_field(result, "epoch")?;
+        lower_hex_field(result, "committee_root", 96)?;
+        (scheme, Some(array_field(result, "bindings")?))
+    } else {
+        expect_string_eq(result, "schema", VALIDATORS_SCHEMA)?;
+        (
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65,
+            None,
+        )
+    };
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
     nonzero_u32_field(result, "protocol_version")?;
@@ -2554,9 +2653,26 @@ fn validate_validators_result(result: &Value) -> Result<(), RpcResponseValidatio
             "expected validator_count to match validators length",
         ));
     }
-    for validator in validators {
+    if bindings.is_some_and(|list| list.len() != validators.len()) {
+        return Err(invalid_result(
+            "bindings",
+            "expected one binding per validator",
+        ));
+    }
+    for (i, validator) in validators.iter().enumerate() {
         clean_string_field(validator, "node_id")?;
-        expect_string_eq(validator, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+        expect_string_eq(validator, "algorithm_id", scheme.algorithm_id())?;
+        if let Some(bindings) = bindings {
+            let binding = &bindings[i];
+            expect_string_eq(binding, "validator_id", string_field(validator, "node_id")?)?;
+            let slot = if scheme == postfiat_types::validator_profile::ACTIVE {
+                "vote_key"
+            } else {
+                "emergency_key"
+            };
+            expect_string_eq(binding, slot, string_field(validator, "public_key_hex")?)?;
+            lower_hex_field(validator, "public_key_hex", 2 * scheme.public_key_len())?;
+        }
         lower_hex_string_field(validator, "public_key_hex")?;
     }
     Ok(())
@@ -2709,6 +2825,24 @@ fn validate_tx_finality_result_with_schema(
     result: &Value,
     schema: &str,
 ) -> Result<(), RpcResponseValidationError> {
+    validate_tx_finality_with_committee(result, schema, None)
+}
+
+fn validate_tx_finality_with_committee(
+    result: &Value,
+    schema: &str,
+    committee: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<(), RpcResponseValidationError> {
+    if let Some(ctx) = committee {
+        if string_field(result, "genesis_hash")? != ctx.genesis_hash
+            || ctx.activation_height == Some(0)
+        {
+            return Err(invalid_result(
+                "genesis_hash",
+                "unexpected genesis or invalid activation height",
+            ));
+        }
+    }
     expect_string_eq(result, "schema", schema)?;
     lower_hex_field(result, "proof_id", 96)?;
     clean_string_field(result, "chain_id")?;
@@ -2751,7 +2885,10 @@ fn validate_tx_finality_result_with_schema(
     let receipt_index = u64_field(result, "receipt_index")?;
     let receipt_count = nonzero_u64_field(result, "receipt_count")?;
     let block = field(result, "block")?;
-    validate_blocks_result(&Value::Array(vec![block.clone()]))?;
+    validate_block_range(
+        std::slice::from_ref(block),
+        committee.map(std::slice::from_ref),
+    )?;
     let block_height = nonzero_u64_field(block, "header.height")?;
     if block_height > block_count {
         return Err(invalid_result(
@@ -2798,11 +2935,45 @@ fn validate_tx_finality_result_with_schema(
     Ok(())
 }
 
+/// Validate a height range served by a trusted node using one independently
+/// supplied registry per returned block, in the same order.
+pub fn validate_blocks_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    let result = public_response_result(response)?;
+    validate_block_range(result_array(result, "result")?, Some(committees))
+}
+
 fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationError> {
-    let blocks = result_array(result, "result")?;
+    validate_block_range(result_array(result, "result")?, None)
+}
+
+fn validate_range_genesis(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    let genesis_hash = string_field(result, "genesis_hash")?;
+    if committees.is_some_and(|range| range.iter().any(|ctx| ctx.genesis_hash != genesis_hash)) {
+        return Err(invalid_result("genesis_hash", "expected trusted genesis"));
+    }
+    Ok(())
+}
+
+fn validate_block_range(
+    blocks: &[Value],
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    if committees.is_some_and(|range| range.len() != blocks.len()) {
+        return Err(invalid_result(
+            "result",
+            "expected a committee for each block",
+        ));
+    }
     let mut previous_height = None;
     let mut previous_block_hash = None;
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
+        let committee = committees.map(|range| &range[index]);
         let height = nonzero_u64_field(block, "header.height")?;
         validate_block_parent_hash(block, height, previous_height, previous_block_hash)?;
         let batch_kind = nonempty_string_field(block, "header.batch_kind")?;
@@ -2832,7 +3003,24 @@ fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationErr
             clean_string_entry(receipt_id, "receipt_ids")?;
         }
         lower_hex_field(block, "header.certificate_id", 96)?;
-        validate_block_certificate_fields(field(block, "header.certificate")?)?;
+        let cert = field(block, "header.certificate")?;
+        if cfg!(feature = "new-devnet-accounts") && cert.get("precommit").is_some() {
+            checked_profile_precommit_count(block, committee)?;
+        } else if let Some(ctx) = committee {
+            if height != ctx.height || ctx.activation_height == Some(0) {
+                return Err(invalid_result(
+                    "header.height",
+                    "expected trusted committee height",
+                ));
+            }
+            if ctx.activation_height.is_some_and(|start| height >= start) {
+                checked_compact_block_vote_count(cert, ctx)?;
+            } else {
+                validate_block_certificate_fields(cert)?;
+            }
+        } else {
+            validate_block_certificate_fields(cert)?;
+        }
         previous_height = Some(height);
         previous_block_hash = Some(string_field(block, "header.block_hash")?);
     }
@@ -2892,6 +3080,12 @@ fn validate_block_parent_hash(
 fn validate_block_certificate_fields(
     certificate: &Value,
 ) -> Result<(), RpcResponseValidationError> {
+    if certificate.get("vote_set").is_some() {
+        return Err(invalid_result(
+            "vote_set",
+            "compact block requires a trusted committee and activation height",
+        ));
+    }
     let quorum = nonzero_u64_field(certificate, "quorum")?;
     lower_hex_field(certificate, "registry_root", 96)?;
     let registry_root = string_field(certificate, "registry_root")?;
@@ -3008,7 +3202,17 @@ fn validate_batch_archive_result(
     Ok(())
 }
 
-fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_archive_window_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_archive_window_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_archive_window_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", HISTORY_ARCHIVE_WINDOW_SCHEMA)?;
     lower_hex_field(result, "bundle_hash", 96)?;
     let proof = field(result, "proof")?;
@@ -3048,7 +3252,8 @@ fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValid
         ));
     }
 
-    validate_blocks_result(&Value::Array(blocks.clone()))?;
+    validate_range_genesis(proof, committees)?;
+    validate_block_range(blocks, committees)?;
     validate_batch_archive_result(&Value::Array(batches.clone()), None)?;
     validate_receipts_result(&Value::Array(receipts.clone()))?;
     if let Some(first_block) = blocks.first() {
@@ -3251,7 +3456,10 @@ fn validate_shielded_archive_payload(payload: &Value) -> Result<(), RpcResponseV
             "orchard_action_v1" => validate_orchard_action_payload(action)?,
             "orchard_deposit_v1" => validate_orchard_deposit_action_payload(action)?,
             "orchard_withdraw_v1" => validate_orchard_withdraw_action_payload(action)?,
-            "shielded_swap_v1" => validate_shielded_swap_action_payload(action)?,
+            "shielded_swap_v1" => validate_shielded_swap_action_payload(
+                action,
+                AssetOrchardSwapResponseCircuitPolicy::ArchiveHistoricalOrCurrent,
+            )?,
             other => {
                 return Err(invalid_result(
                     "kind",
@@ -3565,9 +3773,55 @@ fn validate_mempool_batch_result(result: &Value) -> Result<(), RpcResponseValida
     Ok(())
 }
 
+fn response_account_algorithm(owner: &str, kind: &str) -> &'static str {
+    use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
+    if cfg!(feature = "new-devnet-accounts") && RootAddress::is_canonical(owner) {
+        if matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment") {
+            ROOT.algorithm_id()
+        } else {
+            EVERYDAY.algorithm_id()
+        }
+    } else {
+        ML_DSA_65_ALGORITHM
+    }
+}
+
+fn validate_account_algorithm(unsigned: &Value) -> Result<(), RpcResponseValidationError> {
+    let kind = string_field(unsigned, "transaction_kind")?;
+    let owner_field = match kind {
+        TRANSPARENT_TRANSFER_KIND | PAYMENT_V2_TRANSACTION_KIND => "from",
+        _ => "source",
+    };
+    let owner = string_field(unsigned, owner_field)?;
+    let expected = if cfg!(feature = "new-devnet-accounts") && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
+        && (is_supported_asset_transaction_kind(kind) || is_supported_escrow_transaction_kind(kind)
+            || is_supported_offer_transaction_kind(kind) || is_supported_nft_transaction_kind(kind))
+        && unsigned.get("root_business").is_some_and(Value::is_object) {
+        postfiat_types::root_accounts::ROOT.algorithm_id()
+    } else { response_account_algorithm(owner, kind) };
+    if expected == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+        && unsigned.get("signature_algorithm_id").and_then(Value::as_str) == Some(postfiat_types::root_accounts::SUCCESSOR.algorithm_id()) {
+        return Ok(());
+    }
+    expect_string_eq(unsigned, "signature_algorithm_id", expected)
+}
+
+fn validate_account_envelope_key(envelope: &Value) -> Result<(), RpcResponseValidationError> {
+    let unsigned = field(envelope, "unsigned")?;
+    let algorithm = string_field(unsigned, "signature_algorithm_id")?;
+    expect_string_eq(envelope, "algorithm_id", algorithm)?;
+    for scheme in [postfiat_types::root_accounts::EVERYDAY, postfiat_types::root_accounts::ROOT, postfiat_types::root_accounts::SUCCESSOR] {
+        if algorithm == scheme.algorithm_id() {
+            lower_hex_field(envelope, "public_key_hex", scheme.public_key_len() * 2)?;
+            lower_hex_field(envelope, "signature_hex", scheme.signature_len() * 2)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_signed_transfer_fields(transfer: &Value) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_transfer_fields(field(transfer, "unsigned")?)?;
-    expect_string_eq(transfer, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transfer)?;
     lower_hex_string_field(transfer, "public_key_hex")?;
     lower_hex_string_field(transfer, "signature_hex")?;
     Ok(())
@@ -3579,7 +3833,7 @@ fn validate_unsigned_transfer_fields(unsigned: &Value) -> Result<(), RpcResponse
     nonzero_u32_field(unsigned, "protocol_version")?;
     expect_string_eq(unsigned, "address_namespace", TRANSPARENT_ADDRESS_NAMESPACE)?;
     expect_string_eq(unsigned, "transaction_kind", TRANSPARENT_TRANSFER_KIND)?;
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "from")?;
     clean_string_field(unsigned, "to")?;
     nonzero_u64_field(unsigned, "amount")?;
@@ -3590,7 +3844,7 @@ fn validate_unsigned_transfer_fields(unsigned: &Value) -> Result<(), RpcResponse
 
 fn validate_signed_payment_v2_fields(payment: &Value) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_payment_v2_fields(field(payment, "unsigned")?)?;
-    expect_string_eq(payment, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(payment)?;
     lower_hex_string_field(payment, "public_key_hex")?;
     lower_hex_string_field(payment, "signature_hex")?;
     Ok(())
@@ -3602,7 +3856,7 @@ fn validate_unsigned_payment_v2_fields(unsigned: &Value) -> Result<(), RpcRespon
     nonzero_u32_field(unsigned, "protocol_version")?;
     expect_string_eq(unsigned, "address_namespace", TRANSPARENT_ADDRESS_NAMESPACE)?;
     expect_string_eq(unsigned, "transaction_kind", PAYMENT_V2_TRANSACTION_KIND)?;
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "from")?;
     clean_string_field(unsigned, "to")?;
     nonzero_u64_field(unsigned, "amount")?;
@@ -3643,7 +3897,7 @@ fn validate_signed_asset_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_asset_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3663,11 +3917,26 @@ fn validate_unsigned_asset_transaction_fields(
             "expected supported asset transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
-    nonzero_u64_field(unsigned, "fee")?;
+    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
+        u64_field(unsigned, "fee")?;
+    } else {
+        nonzero_u64_field(unsigned, "fee")?;
+    }
     u64_field(unsigned, "sequence")?;
-    validate_asset_operation_fields(unsigned, transaction_kind)?;
+    // Decode the complete flattened envelope so its common fields are consumed
+    // before an operation with deny_unknown_fields checks its own payload.
+    let transaction: postfiat_types::UnsignedAssetTransaction = serde_json::from_value(unsigned.clone())
+        .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
+    if transaction.root_business.is_some() {
+        transaction.validate().map_err(|_| invalid_result("operation", "expected valid root business authorization"))?;
+    }
+    validate_typed_asset_operation_fields(
+        unsigned, transaction_kind,
+        if transaction.root_business.is_some() { postfiat_types::root_accounts::EVERYDAY.algorithm_id() } else { &transaction.signature_algorithm_id },
+        &transaction.operation,
+    )?;
     Ok(())
 }
 
@@ -3675,7 +3944,7 @@ fn validate_signed_escrow_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_escrow_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3695,7 +3964,7 @@ fn validate_unsigned_escrow_transaction_fields(
             "expected supported escrow transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3707,7 +3976,7 @@ fn validate_signed_nft_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_nft_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3727,7 +3996,7 @@ fn validate_unsigned_nft_transaction_fields(
             "expected supported nft transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3739,7 +4008,7 @@ fn validate_signed_offer_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_offer_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3759,7 +4028,7 @@ fn validate_unsigned_offer_transaction_fields(
             "expected supported offer transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3770,9 +4039,19 @@ fn validate_unsigned_offer_transaction_fields(
 fn validate_asset_operation_fields(
     value: &Value,
     expected_kind: &str,
+    algorithm: &str,
 ) -> Result<(), RpcResponseValidationError> {
     let typed_operation: AssetTransactionOperation = serde_json::from_value(value.clone())
         .map_err(|_| invalid_result("operation", "expected valid asset operation"))?;
+    validate_typed_asset_operation_fields(value, expected_kind, algorithm, &typed_operation)
+}
+
+fn validate_typed_asset_operation_fields(
+    value: &Value,
+    expected_kind: &str,
+    algorithm: &str,
+    typed_operation: &AssetTransactionOperation,
+) -> Result<(), RpcResponseValidationError> {
     if typed_operation.transaction_kind() != expected_kind {
         return Err(invalid_result(
             "operation",
@@ -3780,7 +4059,7 @@ fn validate_asset_operation_fields(
         ));
     }
     typed_operation
-        .validate()
+        .validate_for_signer(algorithm)
         .map_err(|_| invalid_result("operation", "expected valid asset operation"))?;
     let operation = clean_string_field(value, "operation")?;
     if operation != expected_kind {
@@ -3790,6 +4069,16 @@ fn validate_asset_operation_fields(
         ));
     }
     match operation {
+        "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment" if cfg!(feature = "new-devnet-accounts") => {
+            if algorithm != postfiat_types::root_accounts::ROOT.algorithm_id() {
+                return Err(invalid_result("algorithm_id", "expected root control signature"));
+            }
+        }
+        "fund_protection" if cfg!(feature = "new-devnet-accounts") => {
+            if algorithm != postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
+                return Err(invalid_result("algorithm_id", "expected everyday signature"));
+            }
+        }
         ASSET_CREATE_TRANSACTION_KIND => {
             clean_string_field(value, "issuer")?;
             clean_string_field(value, "code")?;
@@ -3938,7 +4227,7 @@ fn validate_asset_operation_fields(
         | FX_FIX_PAUSE_TRANSACTION_KIND_V1
         | FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1
         | FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1
-        | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
+        | ARC_HEADER_SYNC_V1 | ARC_DEPOSIT_CANCEL_V1 | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND
         | VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND
@@ -4035,6 +4324,9 @@ fn validate_asset_operation_fields(
             nonzero_u64_field(value, "burn_height")?;
             nonzero_u64_field(value, "finalized_height")?;
         }
+        // Each root-profile operation was decoded and validated against its
+        // strongly typed Rust variant above, including proof-carrying variants.
+        _ if cfg!(feature = "new-devnet-accounts") && algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id() => {}
         _ => {
             return Err(invalid_result(
                 "operation",
@@ -4162,7 +4454,9 @@ fn validate_offer_operation_fields(
             nonzero_u64_field(value, "taker_gets_amount")?;
             clean_string_field(value, "taker_pays_asset_id")?;
             nonzero_u64_field(value, "taker_pays_amount")?;
-            u64_field(value, "expiration_height")?;
+            // A zero `expiration_height` (no expiry) is not serialized by the
+            // node's `OfferCreateOperation`, so an absent key means 0.
+            u64_field_default_zero(value, "expiration_height")?;
         }
         OFFER_CANCEL_TRANSACTION_KIND => {
             lower_hex_field(value, "offer_id", OFFER_ID_HEX_LEN)?;
@@ -4179,6 +4473,9 @@ fn validate_offer_operation_fields(
 }
 
 fn is_supported_asset_transaction_kind(kind: &str) -> bool {
+    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection" | "set_fastpay_guard" | "root_native_payment") {
+        return true;
+    }
     matches!(
         kind,
         ASSET_CREATE_TRANSACTION_KIND
@@ -4205,7 +4502,7 @@ fn is_supported_asset_transaction_kind(kind: &str) -> bool {
             | NAV_REDEEM_SETTLE_TRANSACTION_KIND
             | NAV_RESERVE_ATTEST_TRANSACTION_KIND
             | NAV_ATTESTOR_REGISTER_TRANSACTION_KIND
-            | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
+            | ARC_HEADER_SYNC_V1 | ARC_DEPOSIT_CANCEL_V1 | VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND
             | VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND
@@ -4268,9 +4565,52 @@ fn is_supported_offer_state(state: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetOrchardSwapResponseCircuitPolicy {
+    /// Archive replay responses may carry any pinned historical or current swap circuit ID (`v3`, `v4`, `v5`).
+    ArchiveHistoricalOrCurrent,
+    /// Unconstrained live batch responses may carry either pre-cutover (`v4`) or sound v1 (`v5`).
+    LiveAnyCutoverGeneration,
+    /// Height-bound live batch responses must carry the exact generation active for `(block_height + 1, activation_height)`.
+    Exact(&'static str),
+}
+
+/// Validates a `shield_batch_swap` RPC response against the exact Asset-Orchard swap circuit
+/// generation expected for the next block (`block_height + 1`) given `activation_height`
+/// (`v4` while unset or below the height, `v5` from the height on).
+pub fn validate_shield_batch_swap_response_for_height(
+    response: &RpcResponse,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), RpcResponseValidationError> {
+    validate_response_kind(response, RpcResponseKind::ShieldBatchSwap)?;
+    if let Some(result) = response.result.as_ref() {
+        let expected_circuit_id =
+            expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
+        validate_shielded_action_batch_result_with_swap_policy(
+            result,
+            "shielded_swap_v1",
+            AssetOrchardSwapResponseCircuitPolicy::Exact(expected_circuit_id),
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_shielded_action_batch_result(
     result: &Value,
     expected_kind: &str,
+) -> Result<(), RpcResponseValidationError> {
+    validate_shielded_action_batch_result_with_swap_policy(
+        result,
+        expected_kind,
+        AssetOrchardSwapResponseCircuitPolicy::LiveAnyCutoverGeneration,
+    )
+}
+
+fn validate_shielded_action_batch_result_with_swap_policy(
+    result: &Value,
+    expected_kind: &str,
+    swap_circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
 ) -> Result<(), RpcResponseValidationError> {
     reject_private_key_material_fields(
         result,
@@ -4293,7 +4633,9 @@ fn validate_shielded_action_batch_result(
             "orchard_action_v1" => validate_orchard_action_payload(action)?,
             "orchard_deposit_v1" => validate_orchard_deposit_action_payload(action)?,
             "orchard_withdraw_v1" => validate_orchard_withdraw_action_payload(action)?,
-            "shielded_swap_v1" => validate_shielded_swap_action_payload(action)?,
+            "shielded_swap_v1" => {
+                validate_shielded_swap_action_payload(action, swap_circuit_policy)?
+            }
             _ => {
                 return Err(invalid_result(
                     "kind",
@@ -4385,7 +4727,10 @@ fn validate_orchard_withdraw_action_payload(
     Ok(())
 }
 
-fn validate_shielded_swap_action_payload(action: &Value) -> Result<(), RpcResponseValidationError> {
+fn validate_shielded_swap_action_payload(
+    action: &Value,
+    circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
+) -> Result<(), RpcResponseValidationError> {
     let swap_json = nonempty_string_field(action, "swap_json")?;
     if swap_json.len() > MAX_RPC_BATCH_ARCHIVE_PAYLOAD_BYTES {
         return Err(invalid_result(
@@ -4413,13 +4758,14 @@ fn validate_shielded_swap_action_payload(action: &Value) -> Result<(), RpcRespon
         .is_some_and(|object| object.contains_key("pool_domain")
             || object.contains_key("randomized_verification_keys"))
     {
-        return validate_asset_orchard_swap_action_payload(&parsed);
+        return validate_asset_orchard_swap_action_payload(&parsed, circuit_policy);
     }
     validate_legacy_shielded_swap_action_payload(&parsed)
 }
 
 fn validate_asset_orchard_swap_action_payload(
     parsed: &Value,
+    circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
 ) -> Result<(), RpcResponseValidationError> {
     for field_name in [
         "version",
@@ -4451,7 +4797,46 @@ fn validate_asset_orchard_swap_action_payload(
         "proof_system_id",
         ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
     )?;
-    expect_string_eq(parsed, "circuit_id", ASSET_ORCHARD_CIRCUIT_ID_V1)?;
+    let circuit_id = string_field(parsed, "circuit_id")?;
+    match circuit_policy {
+        AssetOrchardSwapResponseCircuitPolicy::ArchiveHistoricalOrCurrent => {
+            if !matches!(
+                circuit_id,
+                ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+            ) {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!(
+                        "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3}`, `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}`, or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+                    ),
+                ));
+            }
+        }
+        AssetOrchardSwapResponseCircuitPolicy::LiveAnyCutoverGeneration => {
+            if !matches!(
+                circuit_id,
+                ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+            ) {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!(
+                        "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}` or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+                    ),
+                ));
+            }
+        }
+        AssetOrchardSwapResponseCircuitPolicy::Exact(expected) => {
+            if circuit_id != expected {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!("expected `{expected}`"),
+                ));
+            }
+        }
+    }
     lower_hex_field(parsed, "pool_domain", 64)?;
     lower_hex_field(parsed, "anchor", 64)?;
     validate_fixed_hex_array(parsed, "nullifiers", 2, 64)?;
@@ -6249,7 +6634,7 @@ fn validate_owned_objects_result(result: &Value) -> Result<(), RpcResponseValida
     let owner_public_key_hex = hex_field_any_case(
         result,
         "owner_public_key_hex",
-        OWNED_OWNER_PUBLIC_KEY_HEX_LEN,
+        owned_key_hex_width(string_field(result, "owner_public_key_hex")?.len()),
     )?;
     let requested_asset = match result.get("asset") {
         None | Some(Value::Null) => None,

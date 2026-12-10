@@ -54,6 +54,8 @@ The doctor checks:
 - `postfiat-node` binary checksum and executable status.
 - Data-dir and required public state-file presence.
 - Private key file permissions without emitting key material.
+- No spendable `faucet_key.json` in the data directory; since #390 one is the
+  critical `spendable_faucet_key_present_in_validator_dir`.
 - `status`, `verify-state`, `metrics`, `history-status`,
   `account-tx-index-status`, `validate-local-keys`, and
   `validator-registry-root`.

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use postfiat_crypto_provider::{ml_dsa_65_keygen_from_seed, ml_dsa_65_verify};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -5,8 +7,8 @@ use std::path::Path;
 
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex as crypto_bytes_to_hex, hash_bytes as crypto_hash_bytes,
-    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
-    ml_dsa_65_sign_with_context, ml_dsa_65_verify, ml_dsa_65_verify_with_context,
+    hex_to_bytes as crypto_hex_to_bytes,
+    ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
 };
 use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, NftTransactionOperation,
@@ -50,7 +52,7 @@ use postfiat_types::{
     VAULT_BRIDGE_BUCKET_IMPAIR_TRANSACTION_KIND, VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
     VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND,
     VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND,
-    VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
+    ARC_HEADER_SYNC_V1, ARC_DEPOSIT_CANCEL_V1, VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
     VAULT_BRIDGE_FAST_INGRESS_LIFECYCLE_TRANSACTION_KIND,
     VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND,
     VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
@@ -79,6 +81,7 @@ pub const METHOD_ACCOUNT: &str = "account";
 pub const METHOD_ACCOUNT_TX: &str = "account_tx";
 pub const METHOD_ACCOUNT_TX_INDEX_STATUS: &str = "account_tx_index_status";
 pub const METHOD_BLOCK_VOTE_RECORDS: &str = "block_vote_records";
+pub const METHOD_BLOCK_ATTENDANCE: &str = "block_attendance";
 pub const METHOD_FEE: &str = "fee";
 pub const METHOD_TRANSFER_FEE_QUOTE: &str = "transfer_fee_quote";
 pub const METHOD_OWNED_SIGN: &str = "owned_sign";
@@ -233,6 +236,28 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
+/// A profile catch-up request carries two committee certificates and the signed intent.
+pub const MAX_PROFILE_COMMITTEE_PARAM_BYTES: usize = 1024 * 1024;
+pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_PARAM_BYTES;
+
+/// Escaped transaction text plus envelope fields, checked again after decoding.
+pub const FASTPAY_RPC_JSON_FRAME_LIMIT: usize = 2 * MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES + 4096;
+
+pub fn is_fastpay_rpc_method(method: &str) -> bool {
+    method.starts_with("owned_") || method.starts_with("fastpay_")
+        || matches!(method, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY | METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY)
+}
+
+pub fn is_committee_rpc_method(method: &str) -> bool {
+    method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
+        || method == "fastlane_exit"
+}
+/// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
+pub fn is_large_profile_submission(method: &str) -> bool {
+    matches!(method, METHOD_ASSET_FEE_QUOTE | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
+        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality"
+        | "private_action_submit")
+}
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -269,7 +294,54 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
-const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3: &str =
+    "asset_orchard.swap.pricing_bound.v3";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1: &str = "asset_orchard.swap.pricing_bound.v5";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.private_egress.v2";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1: &str =
+    "asset_orchard.private_egress.v3";
+
+/// Returns whether the sound Asset-Orchard circuits (`v5` swap, `v3` private egress/primary)
+/// are active for the next block after `block_height` (`block_height + 1 >= activation_height`).
+/// Returns `false` when `activation_height` is unset (`None`).
+pub fn asset_orchard_sound_circuits_active_for_next_block(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> bool {
+    activation_height
+        .is_some_and(|height| height > 0 && block_height.saturating_add(1) >= height)
+}
+
+/// Chooses the active Asset-Orchard swap circuit id (`v4` before cutover or unset, `v5` from
+/// the activation height on) from the chain's reported finalized tip `block_height` and
+/// governed `activation_height`.
+pub fn expected_asset_orchard_swap_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
+
+/// Chooses the active Asset-Orchard private-egress / private-primary circuit id (`v2` before
+/// cutover or unset, `v3` from the activation height on) from the chain's reported finalized
+/// tip `block_height` and governed `activation_height`.
+pub fn expected_asset_orchard_private_egress_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -331,6 +403,18 @@ impl RpcRequest {
     }
 
     pub fn validate_protocol(&self) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(false, false)
+    }
+
+    pub fn validate_protocol_for_profile(&self, root_accounts: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(root_accounts, false)
+    }
+
+    pub fn validate_with_validator_profile(&self, selected: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(false, selected)
+    }
+
+    pub fn validate_for_profiles(&self, root_accounts: bool, selected: bool) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -350,7 +434,19 @@ impl RpcRequest {
                     max_bytes: MAX_RPC_PARAM_NAME_BYTES,
                 });
             }
-            validate_param_value(&self.method, key, value)?;
+            let committee_payload = cfg!(feature = "new-devnet-accounts")
+                && selected && is_committee_rpc_method(&self.method)
+                && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
+                    | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
+                    | "order_json" | "cert_json" | "order_json_gzip_base64");
+            let max_bytes = if cfg!(feature = "new-devnet-accounts") && selected
+                && matches!((self.method.as_str(), key.as_str()),
+                    (METHOD_ASSET_FEE_QUOTE, "operation_json") |
+                    (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
+                MAX_PROFILE_COMMITTEE_FRAME_BYTES
+            } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
+                else { profile_param_limit(&self.method, key, value, root_accounts) };
+            validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
     }
@@ -439,6 +535,21 @@ pub fn block_vote_records_request(
         .with_param_value("from_height", u64_value(from_height));
     if let Some(limit) = limit {
         request = request.with_param_value("limit", usize_value(limit));
+    }
+    request
+}
+
+/// Per height and validator, from blocks alone: in the block's certificate,
+/// carried later as a signed late vote, or absent.
+pub fn block_attendance_request(
+    id: impl Into<String>,
+    from_height: u64,
+    to_height: Option<u64>,
+) -> RpcRequest {
+    let mut request = RpcRequest::empty(id, METHOD_BLOCK_ATTENDANCE)
+        .with_param_value("from_height", u64_value(from_height));
+    if let Some(to_height) = to_height {
+        request = request.with_param_value("to_height", u64_value(to_height));
     }
     request
 }
@@ -804,7 +915,15 @@ pub fn blocks_request_from_height(
 }
 
 pub fn validators_request(id: impl Into<String>) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_VALIDATORS)
+    validators_request_at(id, None)
+}
+
+pub fn validators_request_at(id: impl Into<String>, height: Option<u64>) -> RpcRequest {
+    let request = RpcRequest::empty(id, METHOD_VALIDATORS);
+    match height {
+        Some(h) => request.with_param_value("height", u64_value(h)),
+        None => request,
+    }
 }
 
 pub fn manifests_request(id: impl Into<String>) -> RpcRequest {
@@ -1100,12 +1219,51 @@ pub fn shield_batch_swap_request(
         .with_param_value("batch_file", string_value(batch_file))
 }
 
+pub fn read_shielded_swap_json_file(path: impl AsRef<Path>) -> io::Result<String> {
+    read_bounded_text_file(path.as_ref(), "swap JSON", MAX_RPC_SHIELDED_SWAP_JSON_BYTES)
+}
+
 pub fn shield_batch_swap_json_request(
     id: impl Into<String>,
     swap_json: impl Into<String>,
 ) -> RpcRequest {
     RpcRequest::empty(id, METHOD_SHIELD_BATCH_SWAP)
         .with_param_value("swap_json", string_value(swap_json))
+}
+
+/// Builds a `shield_batch_swap` JSON request after validating that the swap action carries
+/// the exact Asset-Orchard circuit generation required for the next block (`block_height + 1`)
+/// given `activation_height` (`v4` while unset or below the height, `v5` from the height on).
+pub fn shield_batch_swap_json_request_for_height(
+    id: impl Into<String>,
+    swap_json: impl Into<String>,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<RpcRequest, RpcRequestValidationError> {
+    let swap_json = swap_json.into();
+    validate_asset_orchard_swap_action_json_for_height(
+        &swap_json,
+        block_height,
+        activation_height,
+    )?;
+    Ok(shield_batch_swap_json_request(id, swap_json))
+}
+
+pub fn validate_asset_orchard_swap_action_json_for_height(
+    swap_json: &str,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), RpcRequestValidationError> {
+    let parsed = validate_shielded_swap_json_request_param(swap_json)?;
+    if parsed
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys"))
+    {
+        let expected_circuit_id =
+            expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
+        validate_json_string_eq_field(&parsed, "circuit_id", expected_circuit_id, "swap_json")?;
+    }
+    Ok(())
 }
 
 pub fn apply_shield_batch_request(
@@ -1851,15 +2009,32 @@ pub fn request_from_json(raw: &str) -> Result<RpcRequest, serde_json::Error> {
 }
 
 pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
+    read_request_file_for_profile(path, false)
+}
+
+pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool) -> io::Result<RpcRequest> {
+    read_request_file_for_profiles(path, |_| (root_accounts, false))
+}
+
+pub fn read_request_file_for_profiles(path: impl AsRef<Path>, profiles: impl FnOnce(&RpcRequest) -> (bool, bool)) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
-    request.validate_protocol().map_err(invalid_protocol_data)?;
+    let (root, validator) = profiles(&request);
+    request.validate_for_profiles(root, validator).map_err(invalid_protocol_data)?;
     Ok(request)
 }
 
 pub fn write_request_file(path: impl AsRef<Path>, request: &RpcRequest) -> io::Result<()> {
+    write_request_file_for_profile(path, request, false)
+}
+
+pub fn write_request_file_for_profile(
+    path: impl AsRef<Path>,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> io::Result<()> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(invalid_protocol_input)?;
     let json = request.to_pretty_json().map_err(invalid_json)?;
     if json.len() > MAX_RPC_REQUEST_BYTES {
@@ -1876,8 +2051,17 @@ pub fn validate_request(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> Result<(), RpcRequestValidationError> {
+    validate_request_for_profile(request, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_for_profile(
+    request: &RpcRequest,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> Result<(), RpcRequestValidationError> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(RpcRequestValidationError::Protocol)?;
     if let Some(expected) = expected_id {
         if request.id != expected {
@@ -1911,8 +2095,18 @@ pub fn validate_request_file(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> io::Result<RpcRequest> {
-    let request = read_request_file(path)?;
-    validate_request(&request, expected_id, expected_kind).map_err(invalid_request_validation)?;
+    validate_request_file_for_profile(path, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_file_for_profile(
+    path: impl AsRef<Path>,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> io::Result<RpcRequest> {
+    let request = read_request_file_for_profile(path, root_accounts)?;
+    validate_request_for_profile(&request, expected_id, expected_kind, root_accounts)
+        .map_err(invalid_request_validation)?;
     Ok(request)
 }
 
@@ -2346,7 +2540,7 @@ pub struct ReceiptSummary {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletBackupFile {
     pub schema: String,
     pub algorithm_id: String,
@@ -2357,6 +2551,24 @@ pub struct WalletBackupFile {
     pub key_role: String,
     pub master_seed_hex: String,
 }
+
+impl fmt::Debug for WalletBackupFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletBackupFile")
+            .field("schema", &self.schema)
+            .field("algorithm_id", &self.algorithm_id)
+            .field("account_index", &self.account_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WalletBackupFile {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.master_seed_hex);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for WalletBackupFile {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletIdentity {
@@ -2594,7 +2806,9 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 }
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
-    if key == "operation_json" {
+    if cfg!(feature = "new-devnet-accounts") && method == "owned_objects" && key == "owner_public_key_hex" {
+        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
+    } else if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
     } else if key == "signed_asset_transaction_json" {
         MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES
@@ -2680,10 +2894,60 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
-fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
+/// Extra space in a selected-profile envelope belongs to complete hash witnesses.
+fn signed_account_param_limit(key: &str, value: &str) -> Option<usize> {
+    let base = match key {
+        "signed_asset_transaction_json" => MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES,
+        "signed_escrow_transaction_json" | "signed_offer_transaction_json"
+        | "signed_nft_transaction_json" | "signed_atomic_swap_transaction_json" => MAX_RPC_SIGNED_TRANSFER_JSON_BYTES,
+        _ => return None,
+    };
+    let width = 2 * postfiat_types::root_accounts::ROOT.signature_len();
+    let swap = key == "signed_atomic_swap_transaction_json";
+    if value.len() <= base || value.len() > base + width * if swap { 4 } else { 2 } {
+        return Some(base);
+    }
+    let Ok(tx) = serde_json::from_str::<Value>(value) else { return Some(base); };
+    let witness = |signature: &Value| {
+        usize::from(signature.as_str().is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit()))) * width
+    };
+    let root = postfiat_types::root_accounts::ROOT.algorithm_id();
+    let extra = if swap {
+        [("leg_0", "authorization_0"), ("leg_1", "authorization_1")].iter().map(|&(leg, slot)| {
+            let auth = &tx[slot];
+            if tx["unsigned"][leg]["root_authority"].is_object() && auth["algorithm_id"].as_str() == Some(root) {
+                witness(&auth["signature_hex"]) + witness(&auth["everyday_approval"])
+            } else { 0 }
+        }).sum()
+    } else if tx["unsigned"]["root_business"].is_object() && tx["algorithm_id"].as_str() == Some(root) {
+        witness(&tx["signature_hex"]) + witness(&tx["unsigned"]["root_business"]["everyday_approval"])
+    } else { 0 };
+    Some(base + extra)
+}
+
+fn profile_param_limit(method: &str, key: &str, value: &Value, root_accounts: bool) -> usize {
+    if let Some(limit) = (cfg!(feature = "new-devnet-accounts") && root_accounts)
+        .then(|| value.as_str().and_then(|s| signed_account_param_limit(key, s)))
+        .flatten()
+    {
+        return limit;
+    }
+    if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+        MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
+    } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
+        (method, key),
+        (METHOD_OWNED_OBJECTS, "owner_public_key_hex") | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+            | ("fastpay_fee_quote", "owner_pubkey_hex")
+    ) {
+        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
+    } else {
+        max_rpc_param_string_bytes(method, key)
+    }
+}
+
+fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
-            let max_bytes = max_rpc_param_string_bytes(method, key);
             if value.len() > max_bytes {
                 return Err(RpcProtocolError::ParamStringTooLong {
                     key: key.to_string(),
@@ -2694,7 +2958,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), Rp
         }
         Value::Array(values) => {
             for value in values {
-                validate_param_value(method, key, value)?;
+                validate_param_value(max_bytes, key, value)?;
             }
             Ok(())
         }
@@ -2841,7 +3105,6 @@ fn validate_request_params(
         | RpcRequestKind::VerifyShielded
         | RpcRequestKind::AccountTxIndexStatus
         | RpcRequestKind::Fee
-        | RpcRequestKind::Validators
         | RpcRequestKind::Manifests => {
             if request.params.as_object().is_some_and(Map::is_empty) {
                 Ok(())
@@ -2851,6 +3114,12 @@ fn validate_request_params(
                     "expected empty object params",
                 ))
             }
+        }
+        RpcRequestKind::Validators => {
+            let params = request_params(&request.params)?;
+            require_only_params(params, &["height"])?;
+            optional_u64_param(params, "height")?;
+            Ok(())
         }
         RpcRequestKind::ValidateLocalKeys { validators } => {
             validate_local_key_request_params(&request.params, validators)
@@ -3082,7 +3351,7 @@ fn validate_request_params(
         RpcRequestKind::FastSwapObjects => {
             let params = request_params(&request.params)?;
             require_only_params(params, &["owner_pubkey", "asset_id", "cursor_object_id", "cursor_version", "limit"])?;
-            string_param(params, "owner_pubkey")?;
+            nonempty_string_param(params, "owner_pubkey")?;
             if params.contains_key("asset_id") {
                 string_param(params, "asset_id")?;
             }
@@ -3129,7 +3398,11 @@ fn validate_request_params(
             &["lock_qc_json", "decision_qc_json", "signed_command_json"],
         ),
         RpcRequestKind::MempoolSubmitFastLanePrimary => {
-            validate_fastswap_string_params(&request.params, &["fastlane_primary_json"])
+            let params = request_params(&request.params)?;
+            require_only_params(params, &["fastlane_primary_json"])?;
+            // Envelope validation already enforced this chain's payload bound.
+            nonempty_string_param(params, "fastlane_primary_json")?;
+            Ok(())
         }
     }
 }
@@ -3280,11 +3553,54 @@ fn validate_offer_fee_quote_request_params(
     params: &Value,
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
-    require_only_params(params, &["source", "operation_json", "sequence"])?;
+    // The proxy parent pins are allowed here so that a caller can give the
+    // offer signer the request it sent as it sent it (`validate_proxy_parent_pins`).
+    require_only_params(params, &[
+        "source",
+        "operation_json",
+        "sequence",
+        "proxy_required_current_height",
+        "proxy_required_state_root",
+        "proxy_required_parent_hash",
+        "proxy_readiness_timeout_ms",
+    ])?;
     string_param(params, "source")?;
     string_param(params, "operation_json")?;
     optional_nonzero_u64_param(params, "sequence")?;
-    Ok(())
+    validate_proxy_parent_pins(params)
+}
+
+/// Checks the proxy parent pins of a request as the node's `rpc serve` reads
+/// them before it answers a fee quote (`crates/node/src/rpc_cli.rs`,
+/// `wait_for_rpc_finality_required_parent`). A wallet proxy sends them so that
+/// the quote waits for a parent block it has seen.
+///
+/// - `proxy_required_current_height` is an unsigned integer, when it is given.
+/// - `proxy_required_state_root` and `proxy_required_parent_hash` are absent,
+///   `null` or a string. Absent and `null` both mean "no requirement".
+/// - A string state root or parent hash needs the height: the node rejects one
+///   without it, because the pin is relative to that height.
+/// - `proxy_readiness_timeout_ms` is an unsigned integer, when it is given.
+///
+/// The pins say nothing about what the request asks for. They are accepted so
+/// that a caller can give the offer signer the request it sent, as it sent it.
+fn validate_proxy_parent_pins(
+    params: &Map<String, Value>,
+) -> Result<(), RpcRequestValidationError> {
+    optional_u64_param(params, "proxy_required_current_height")?;
+    let height_is_given = params.contains_key("proxy_required_current_height");
+    for key in ["proxy_required_state_root", "proxy_required_parent_hash"] {
+        if params.get(key).is_some_and(|value| !value.is_null()) {
+            string_param(params, key)?;
+            if !height_is_given {
+                return Err(invalid_request_params(
+                    key,
+                    format!("{key} requires proxy_required_current_height"),
+                ));
+            }
+        }
+    }
+    optional_u64_param(params, "proxy_readiness_timeout_ms")
 }
 
 fn validate_atomic_settlement_template_request_params(
@@ -3615,7 +3931,7 @@ fn validate_mempool_submit_signed_asset_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_asset_transaction_json"])?;
-    string_param(params, "signed_asset_transaction_json")?;
+    nonempty_string_param(params, "signed_asset_transaction_json")?;
     Ok(())
 }
 
@@ -3624,7 +3940,7 @@ fn validate_mempool_submit_signed_escrow_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_escrow_transaction_json"])?;
-    string_param(params, "signed_escrow_transaction_json")?;
+    nonempty_string_param(params, "signed_escrow_transaction_json")?;
     Ok(())
 }
 
@@ -3633,7 +3949,7 @@ fn validate_mempool_submit_signed_nft_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_nft_transaction_json"])?;
-    string_param(params, "signed_nft_transaction_json")?;
+    nonempty_string_param(params, "signed_nft_transaction_json")?;
     Ok(())
 }
 
@@ -3642,7 +3958,7 @@ fn validate_mempool_submit_signed_offer_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_offer_transaction_json"])?;
-    string_param(params, "signed_offer_transaction_json")?;
+    nonempty_string_param(params, "signed_offer_transaction_json")?;
     Ok(())
 }
 
@@ -4020,12 +4336,25 @@ fn validate_asset_orchard_swap_action_json_object(
         ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
         field_prefix,
     )?;
-    validate_json_string_eq_field(
-        parsed,
-        "circuit_id",
-        ASSET_ORCHARD_CIRCUIT_ID_V1,
-        field_prefix,
-    )?;
+    let circuit_id = parsed
+        .get("circuit_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_request_params(
+                format!("{field_prefix}.circuit_id"),
+                "expected string",
+            )
+        })?;
+    if circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+        && circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    {
+        return Err(invalid_request_params(
+            format!("{field_prefix}.circuit_id"),
+            format!(
+                "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}` or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+            ),
+        ));
+    }
     validate_json_lower_hex_field(parsed, "pool_domain", 64, field_prefix)?;
     validate_json_lower_hex_field(parsed, "anchor", 64, field_prefix)?;
     validate_json_hex_array(parsed, "nullifiers", 2, 64, field_prefix)?;
@@ -4475,6 +4804,14 @@ fn validate_market_ops_status_request_params(
     Ok(())
 }
 
+fn owned_key_hex_width(received: usize) -> usize {
+    if received.is_multiple_of(2) && (postfiat_types::root_accounts::everyday_scheme_for_key_width(received / 2).is_some() || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(received / 2)) {
+        received
+    } else {
+        OWNED_OWNER_PUBLIC_KEY_HEX_LEN
+    }
+}
+
 fn validate_owned_objects_request_params(
     params: &Value,
 ) -> Result<(), RpcRequestValidationError> {
@@ -4490,16 +4827,14 @@ fn validate_owned_objects_request_params(
             "include_inventory_revision",
         ],
     )?;
-    // The node decodes the key case-insensitively (crypto_provider hex_to_bytes)
-    // and requires exactly ML_DSA_65_PUBLIC_KEY_BYTES * 2 characters, so this
-    // mirrors that rather than the lowercase-only rule used for asset ids.
+    // Object inventories echo the case-insensitive key supplied by the client.
     let owner_public_key_hex = params
         .get("owner_public_key_hex")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             invalid_request_params("owner_public_key_hex", "expected string value")
         })?;
-    if owner_public_key_hex.len() != OWNED_OWNER_PUBLIC_KEY_HEX_LEN
+    if owner_public_key_hex.len() != owned_key_hex_width(owner_public_key_hex.len())
         || !owner_public_key_hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
@@ -4683,7 +5018,7 @@ fn optional_string_param(
     Ok(())
 }
 
-fn string_param<'a>(
+fn nonempty_string_param<'a>(
     params: &'a Map<String, Value>,
     key: &str,
 ) -> Result<&'a str, RpcRequestValidationError> {
@@ -4697,6 +5032,14 @@ fn string_param<'a>(
             "expected nonempty string value",
         ));
     }
+    Ok(value)
+}
+
+fn string_param<'a>(
+    params: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, RpcRequestValidationError> {
+    let value = nonempty_string_param(params, key)?;
     let max_bytes = max_rpc_param_string_bytes("", key);
     if value.len() > max_bytes {
         return Err(invalid_request_params(

@@ -1,3 +1,5 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
+
 export const NAVCOIN_ROUTE_SCHEMA = 'postfiat-pftl-uniswap-supply-status-v2';
 export const NAVCOIN_NAV_SCALE = 100_000_000n;
 export const NAVCOIN_BPS_SCALE = 10_000n;
@@ -8,15 +10,9 @@ const EVM_RE = /^0x[0-9a-f]{40}$/;
 export function parseNavcoinUnits(value, decimals = 6) {
   if (!Number.isSafeInteger(decimals) || decimals < 0 || decimals > 18) return null;
   const text = String(value ?? '').trim();
-  const pattern = decimals === 0
-    ? /^(?:0|[1-9][0-9]*)$/
-    : new RegExp(`^(?:0|[1-9][0-9]*)(?:\\.[0-9]{0,${decimals}})?$`);
-  if (!pattern.test(text)) return null;
-  const [whole, fraction = ''] = text.split('.');
-  const scale = 10n ** BigInt(decimals);
-  const atoms = (BigInt(whole) * scale)
-    + BigInt(fraction.padEnd(decimals, '0') || '0');
-  return atoms > 0n ? atoms : null;
+  if (text.startsWith('.') || /^0\d/.test(text)) return null;
+  const atoms = parseDecimalAtoms(text, decimals);
+  return atoms !== null && atoms > 0n ? atoms : null;
 }
 
 export function formatNavcoinUnits(value, decimals = 6, maximumFractionDigits = decimals) {
@@ -63,30 +59,61 @@ export function deriveNavcoinIssueQuote(
   };
 }
 
+// The chain's NAVCoin vault safety rule: from this governed height a
+// redemption's base value rounds down (the vault keeps the remainder); before
+// it, up. The supply status reports the height once governance sets it.
+export const NAVCOIN_VAULT_SAFETY_ACTIVATION_FIELD = 'navcoin_vault_safety_v1_activation_height';
+
+// Base-value rounding of a redemption that executes at `executionHeight`.
+export function navcoinRedeemBaseRounding(supplyStatus, executionHeight) {
+  const activation = positiveBigInt(objectValue(supplyStatus)[NAVCOIN_VAULT_SAFETY_ACTIVATION_FIELD]);
+  const height = nonNegativeBigInt(executionHeight);
+  return activation !== null && height !== null && height >= activation ? 'floor' : 'ceil';
+}
+
+// Rounding of the signed minimum output. Once an activation height is set the
+// minimum is computed with floor: the chain accepts a floor minimum under both
+// rules, so an order signed before the height and executed after it still
+// goes through.
+export function navcoinRedeemMinimumRounding(supplyStatus) {
+  const activation = positiveBigInt(objectValue(supplyStatus)[NAVCOIN_VAULT_SAFETY_ACTIVATION_FIELD]);
+  return activation === null ? 'ceil' : 'floor';
+}
+
 export function deriveNavcoinRedeemQuote(
   amountAtoms,
   navUsdE8,
   multiplierBps,
   nativeDecimals = 6,
   settlementDecimals = 6,
+  baseRounding = 'ceil',
+  minimumRounding = baseRounding,
 ) {
   const amount = positiveBigInt(amountAtoms);
   const nav = positiveBigInt(navUsdE8);
   const multiplier = positiveBigInt(multiplierBps);
   const scales = assetScales(nativeDecimals, settlementDecimals);
   if (!amount || !nav || !multiplier || !scales) return null;
-  const baseReserveAtoms = divideRoundUp(
-    amount * nav * scales.settlement,
-    scales.native * NAVCOIN_NAV_SCALE,
-  );
+  if (!ROUNDINGS.has(baseRounding) || !ROUNDINGS.has(minimumRounding)) return null;
+  const numerator = amount * nav * scales.settlement;
+  const denominator = scales.native * NAVCOIN_NAV_SCALE;
+  const base = rounding => (rounding === 'floor'
+    ? numerator / denominator
+    : divideRoundUp(numerator, denominator));
+  const baseReserveAtoms = base(baseRounding);
   const settlementAtoms = (baseReserveAtoms * multiplier) / NAVCOIN_BPS_SCALE;
+  const minimumSettlementAtoms = (base(minimumRounding) * multiplier) / NAVCOIN_BPS_SCALE;
   return {
     amountAtoms: amount.toString(),
     baseReserveAtoms: baseReserveAtoms.toString(),
+    baseRounding,
     settlementAtoms: settlementAtoms.toString(),
+    minimumSettlementAtoms: minimumSettlementAtoms.toString(),
     spreadAtoms: (baseReserveAtoms - settlementAtoms).toString(),
   };
 }
+
+const ROUNDINGS = new Set(['ceil', 'floor']);
 
 export function evaluateNavcoinResidentMarket({
   market = null,
@@ -159,12 +186,17 @@ export function evaluateNavcoinResidentMarket({
     expected.decimals,
     expected.settlementDecimals,
   );
+  // The redemption executes in a later block: quote with the chain's rule at
+  // the next height.
+  const executionHeight = currentHeight === null ? null : currentHeight + 1n;
   const redeemQuote = deriveNavcoinRedeemQuote(
     amount,
     nav.nav_per_unit,
     status.redeem_multiplier_bps,
     expected.decimals,
     expected.settlementDecimals,
+    navcoinRedeemBaseRounding(status, executionHeight),
+    navcoinRedeemMinimumRounding(status),
   );
   if (amount !== null && amount > JSON_SAFE_INTEGER_MAX) {
     errors.push('amount exceeds the browser signing integer limit');

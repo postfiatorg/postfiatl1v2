@@ -72,11 +72,7 @@ pub fn validate_response_kind(
     validate_response_kind_with_context(response, kind, None)
 }
 
-pub fn validate_response_kind_with_context(
-    response: &RpcResponse,
-    kind: RpcResponseKind,
-    batch_archive_context: Option<&BatchArchiveValidationContext>,
-) -> Result<(), RpcResponseValidationError> {
+fn public_response_result(response: &RpcResponse) -> Result<&Value, RpcResponseValidationError> {
     validate_response(response, None, true)?;
     let result = response
         .result
@@ -88,11 +84,20 @@ pub fn validate_response_kind_with_context(
             "response contains private key material fields",
         ));
     }
+    Ok(result)
+}
+
+pub fn validate_response_kind_with_context(
+    response: &RpcResponse,
+    kind: RpcResponseKind,
+    batch_archive_context: Option<&BatchArchiveValidationContext>,
+) -> Result<(), RpcResponseValidationError> {
+    let result = public_response_result(response)?;
     match kind {
         RpcResponseKind::Status => validate_status_result(result),
         RpcResponseKind::ServerInfo => validate_server_info_result(result),
         RpcResponseKind::Metrics => validate_metrics_result(result),
-        RpcResponseKind::Ledger => validate_ledger_result(result),
+        RpcResponseKind::Ledger => validate_ledger_result(result, None),
         RpcResponseKind::VerifyState => validate_state_verification_result(result),
         RpcResponseKind::VerifyBlocks => validate_block_log_verification_result(result),
         RpcResponseKind::VerifyBridge => validate_bridge_verification_result(result),
@@ -136,7 +141,7 @@ pub fn validate_response_kind_with_context(
         RpcResponseKind::BatchArchive => {
             validate_batch_archive_result(result, batch_archive_context)
         }
-        RpcResponseKind::ArchiveWindow => validate_archive_window_result(result),
+        RpcResponseKind::ArchiveWindow => validate_archive_window_result(result, None),
         RpcResponseKind::MempoolSubmitTransfer => validate_mempool_entry_result(result),
         RpcResponseKind::MempoolSubmitSignedTransfer => validate_mempool_entry_result(result),
         RpcResponseKind::MempoolSubmitSignedPaymentV2 => {
@@ -607,16 +612,160 @@ pub fn decode_tx_finality_summary(
     decode_tx_finality_summary_for_kind(response, RpcResponseKind::Tx)
 }
 
+/// A caller's trusted genesis policy and certifying registry for one height.
+pub struct FinalityCommitteeAtHeight<'a> {
+    pub genesis_hash: &'a str,
+    pub activation_height: Option<u64>,
+    pub height: u64,
+    pub validators: &'a [String],
+    pub registry_root: &'a str,
+}
+
+fn checked_profile_precommit_count(
+    block: &Value,
+    ctx: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<u64, RpcResponseValidationError> {
+    use postfiat_types::{
+        compact_vote::{CompactVoteSet, CompactVoteSetKind},
+        validator_profile::{ACTIVE, EMERGENCY},
+    };
+    let cert = field(block, "header.certificate")?;
+    let commit = field(block, "header.consensus_v2_commit")?;
+    let qc = field(commit, "precommit_qc")?;
+    let reference = field(cert, "precommit")?;
+    let id = string_field(block, "header.certificate_id")?;
+    let height = nonzero_u64_field(block, "header.height")?;
+    let names: Vec<_> = array_field(cert, "validators")?
+        .iter()
+        .map(|name| clean_string_entry(name, "validators").map(str::to_owned))
+        .collect::<Result<_, _>>()?;
+    let q = nonzero_u64_field(cert, "quorum")?;
+    lower_hex_field(cert, "registry_root", 96)?;
+    lower_hex_field(qc, "domain.committee_root", 96)?;
+    expect_string_eq(qc, "phase", "precommit")?;
+    expect_string_eq(qc, "certificate_id", id)?;
+    expect_string_eq(reference, "certificate_id", id)?;
+    if cert.get("votes").is_some()
+        || cert.get("vote_set").is_some()
+        || qc.get("votes").is_some()
+        || names.windows(2).any(|pair| pair[0] >= pair[1])
+        || names.is_empty()
+        || q != ((2 * names.len()) / 3 + 1) as u64
+        || nonzero_u64_field(qc, "quorum")? != q
+        || field(qc, "validators")? != field(cert, "validators")?
+        || nonzero_u64_field(qc, "round.height")? != height
+        || field(qc, "round")? != field(commit, "proposal.round")?
+        || field(qc, "block")? != field(commit, "proposal.block")?
+        || string_field(qc, "block.block_id")? != string_field(block, "header.block_hash")?
+    {
+        return Err(invalid_result(
+            "precommit",
+            "inconsistent profile certificate",
+        ));
+    }
+    if let Some(ctx) = ctx {
+        if ctx.height != height
+            || !ctx
+                .activation_height
+                .is_some_and(|start| start > 0 && start <= height)
+            || ctx.validators != names
+            || ctx.registry_root != string_field(cert, "registry_root")?
+            || ctx.genesis_hash != string_field(qc, "domain.genesis_hash")?
+        {
+            return Err(invalid_result(
+                "precommit",
+                "profile committee differs from trusted context",
+            ));
+        }
+    }
+    let set = CompactVoteSet::from_base64(string_field(qc, "vote_set")?)
+        .map_err(|e| invalid_result("vote_set", e.to_string()))?;
+    set.check_slot(
+        CompactVoteSetKind::Precommit,
+        string_field(qc, "domain.committee_root")?,
+        &names,
+    )
+    .map_err(|e| invalid_result("vote_set", e))?;
+    let positions = array_field(reference, "signer_positions")?;
+    if set.votes.len() < q as usize
+        || positions
+            .iter()
+            .map(Value::as_u64)
+            .ne(set.votes.iter().map(|v| Some(u64::from(v.signer_position))))
+        || !set.votes.first().is_some_and(|v| {
+            [ACTIVE, EMERGENCY].contains(&v.scheme)
+                && set.votes.iter().all(|other| other.scheme == v.scheme)
+        })
+    {
+        return Err(invalid_result(
+            "precommit",
+            "invalid profile precommit signer set",
+        ));
+    }
+    Ok(set.votes.len() as u64)
+}
+
+fn checked_compact_block_vote_count(
+    cert: &Value,
+    ctx: &FinalityCommitteeAtHeight<'_>,
+) -> Result<u64, RpcResponseValidationError> {
+    use postfiat_types::compact_vote::{CompactVoteSet, CompactVoteSetKind};
+    if cert.get("votes").is_some()
+        || array_field(cert, "validators")?
+            .iter()
+            .map(Value::as_str)
+            .ne(ctx.validators.iter().map(|name| Some(name.as_str())))
+        || string_field(cert, "registry_root")? != ctx.registry_root
+        || nonzero_u64_field(cert, "quorum")? != (2 * ctx.validators.len() / 3 + 1) as u64
+    {
+        return Err(invalid_result(
+            "certificate",
+            "compact block committee mismatch",
+        ));
+    }
+    let set = CompactVoteSet::from_base64(string_field(cert, "vote_set")?)
+        .map_err(|e| invalid_result("vote_set", e.to_string()))?;
+    set.check_slot(
+        CompactVoteSetKind::BlockCertificate,
+        ctx.registry_root,
+        ctx.validators,
+    )
+    .map_err(|e| invalid_result("vote_set", e))?;
+    if set
+        .votes
+        .iter()
+        .any(|v| v.scheme != postfiat_crypto_provider::signature::SignatureScheme::MlDsa65)
+    {
+        return Err(invalid_result(
+            "vote_set",
+            "unsupported registry signature scheme",
+        ));
+    }
+    Ok(set.votes.len() as u64)
+}
+
+/// Decode the trusted node's finality summary across activation. Like the
+/// legacy summary, this checks reported membership and counts, not signatures.
+pub fn decode_tx_finality_summary_at(
+    response: &RpcResponse,
+    ctx: &FinalityCommitteeAtHeight<'_>,
+) -> Result<TxFinalitySummary, RpcResponseValidationError> {
+    let result = public_response_result(response)?;
+    validate_tx_finality_with_committee(result, "postfiat-tx-finality-v1", Some(ctx))?;
+    decode_tx_finality_summary_result(result, Some(ctx))
+}
+
 fn decode_tx_finality_summary_for_kind(
     response: &RpcResponse,
     kind: RpcResponseKind,
 ) -> Result<TxFinalitySummary, RpcResponseValidationError> {
     let result = validated_summary_result(response, kind)?;
-    decode_tx_finality_summary_result(result)
+    decode_tx_finality_summary_result(result, None)
 }
 
 fn decode_tx_finality_summary_result(
     result: &Value,
+    ctx: Option<&FinalityCommitteeAtHeight<'_>>,
 ) -> Result<TxFinalitySummary, RpcResponseValidationError> {
     let receipt = field(result, "receipt")?;
     let block = field(result, "block")?;
@@ -639,7 +788,21 @@ fn decode_tx_finality_summary_result(
         registry_root: string_field(certificate, "registry_root")?.to_string(),
         quorum: nonzero_u64_field(certificate, "quorum")?,
         validator_count: array_field(certificate, "validators")?.len() as u64,
-        vote_count: array_field(certificate, "votes")?.len() as u64,
+        vote_count: match ctx {
+            _ if cfg!(feature = "new-devnet-accounts")
+                && certificate.get("precommit").is_some() =>
+            {
+                checked_profile_precommit_count(block, ctx)?
+            }
+            Some(ctx)
+                if ctx
+                    .activation_height
+                    .is_some_and(|start| ctx.height >= start) =>
+            {
+                checked_compact_block_vote_count(certificate, ctx)?
+            }
+            _ => array_field(certificate, "votes")?.len() as u64,
+        },
         block_count: nonzero_u64_field(result, "block_count")?,
         tip_hash: string_field(result, "tip_hash")?.to_string(),
         tip_state_root: string_field(result, "tip_state_root")?.to_string(),
@@ -739,11 +902,20 @@ pub fn validate_owned_objects_response(
     response: &RpcResponse,
     request: &RpcRequest,
 ) -> Result<(), RpcResponseValidationError> {
+    validate_owned_objects_response_for_profile(response, request, false)
+}
+
+pub fn validate_owned_objects_response_for_profile(
+    response: &RpcResponse,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> Result<(), RpcResponseValidationError> {
     validate_response(response, Some(&request.id), true)?;
-    validate_request(
+    validate_request_for_profile(
         request,
         Some(request.id.as_str()),
         Some(RpcRequestKind::OwnedObjects),
+        root_accounts,
     )
     .map_err(|error| invalid_result("request", error.to_string()))?;
     let result = validated_summary_result(response, RpcResponseKind::OwnedObjects)?;

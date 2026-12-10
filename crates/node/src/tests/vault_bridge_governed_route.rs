@@ -150,6 +150,8 @@ fn deposit_transaction(
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -316,6 +318,89 @@ fn route_profile_may_commit_late_but_never_before_scheduled_activation() {
         late_governance.vault_bridge_route_profiles[0].authorized_height,
         3
     );
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        use postfiat_rpc_sdk::root_accounts::{Domain, GovernanceBackup};
+        use postfiat_types::root_accounts::{ChainHash, GovernanceRoster};
+
+        let governors = [
+            GovernanceBackup::generate().unwrap(),
+            GovernanceBackup::generate().unwrap(),
+        ];
+        let mut genesis = Genesis::new_with_validator_count("guarded-route", 1);
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.account_governance = Some(GovernanceRoster {
+            members: governors
+                .iter()
+                .enumerate()
+                .map(|(i, k)| k.member(format!("member-{i}")))
+                .collect(),
+            threshold: 2,
+        });
+        let domain = Domain {
+            chain_id: genesis.chain_id.clone(),
+            genesis: hex_to_bytes(&genesis_hash(&genesis))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            chain_hash: ChainHash::Sha3_384,
+            protocol_version: genesis.protocol_version,
+        };
+
+        let mut governance = early_governance.clone();
+        let mut ledger = route_ledger(&profile);
+        let mut approved = batch.clone();
+        approved.root_approval = Some(
+            serde_json::from_value(serde_json::json!({
+                "nonce": 1, "inclusion_height": 3
+            }))
+            .unwrap(),
+        );
+        governors[0]
+            .approve(&domain, &mut approved, "member-0", 0)
+            .unwrap();
+        let apply = |g: &mut GovernanceState, l: &mut LedgerState, b: &GovernanceActionBatch| {
+            crate::execution_actions::execute_governance_batch_with_replay(
+                g,
+                Some(l),
+                Some(&genesis),
+                b,
+                3,
+                false,
+                &[],
+                None,
+            )
+        };
+        let refuse = |g: &mut GovernanceState, l: &mut LedgerState, b: &GovernanceActionBatch| {
+            let before = (g.clone(), l.clone());
+            assert!(
+                crate::execution_actions::verify_account_governance(&genesis, g, b, 3).is_err()
+            );
+            let receipts = apply(g, l, b);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].code, "account_governance_refused");
+            assert_eq!(receipts[0].fee_charged, 0);
+            assert_eq!((&*g, &*l), (&before.0, &before.1));
+        };
+        refuse(&mut governance, &mut ledger, &approved);
+        governors[1]
+            .approve(&domain, &mut approved, "member-1", 1)
+            .unwrap();
+        let mut changed = approved.clone();
+        changed.vault_bridge_route_profile_activations[0]
+            .profile
+            .activation_height += 1;
+        refuse(&mut governance, &mut ledger, &changed);
+        crate::execution_actions::verify_account_governance(&genesis, &governance, &approved, 3)
+            .unwrap();
+        let receipts = apply(&mut governance, &mut ledger, &approved);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        assert_eq!(
+            governance.vault_bridge_route_profiles[0].authorized_height,
+            3
+        );
+        refuse(&mut governance, &mut ledger, &approved);
+    }
 }
 
 fn tier4_route(activation_height: u64) -> VaultBridgeRouteProfileV1 {
@@ -2105,6 +2190,8 @@ fn sign_governed_bridge_asset(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -2890,6 +2977,8 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
             settlement_receipt_hash: observation_root.clone(),
             settled_atoms: amount,
             withdrawal_observations: vec![VaultBridgeWithdrawalExecutionAttestation {
+                observer_scheme: None,
+                account_grant: None,
                 attestor: holder,
                 observation_root,
                 signature_hex: bytes_to_hex(&observation_signature),

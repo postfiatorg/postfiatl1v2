@@ -77,6 +77,15 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
     let method = flag_value(flags, "--method").ok_or("missing --method")?;
     let data_dir = PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
 
+    if is_operation_quote(method) || is_direct_admission(method) {
+        let response = admission_rpc_response(id, method, data_dir, flags)?;
+        println!(
+            "{}",
+            to_pretty_json(&response)
+                .map_err(|error| format!("rpc response serialization failed: {error}"))?
+        );
+        return Ok(());
+    }
     match method {
         "status" => {
             let report = status(NodeOptions { data_dir })
@@ -206,6 +215,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 vec![RpcEvent::new("ledger", target, "ledger queried")],
             )
         }
+        #[cfg(debug_assertions)]
         "faucet" => {
             let key = faucet_key(NodeOptions { data_dir })
                 .map_err(|error| format!("rpc faucet failed: {error}"))?;
@@ -294,6 +304,31 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                     "account_tx",
                     report.address.clone(),
                     "account transaction history queried",
+                )],
+            )
+        }
+        "block_attendance" => {
+            let from_height = flag_value(flags, "--from-height")
+                .ok_or("missing --from-height")?
+                .parse::<u64>()
+                .map_err(|_| "--from-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--to-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let report =
+                postfiat_node::block_clock::block_attendance(&data_dir, from_height, to_height)
+                    .map_err(|error| format!("rpc block_attendance failed: {error}"))?;
+            print_rpc_success(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "block_attendance",
+                    from_height.to_string(),
+                    "block attendance queried",
                 )],
             )
         }
@@ -421,94 +456,6 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                     "atomic_swap_fee_quote",
                     report.unsigned_transaction.rfq_hash.clone(),
                     "atomic swap fee quoted for both owners",
-                )],
-            )
-        }
-        "asset_fee_quote" => {
-            let source = flag_value(flags, "--source").ok_or("missing --source")?;
-            let operation_json =
-                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
-            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
-            let report = asset_fee_quote(AssetFeeQuoteOptions {
-                data_dir,
-                source: source.to_string(),
-                operation_json: operation_json.to_string(),
-                sequence,
-            })
-            .map_err(|error| format!("rpc asset_fee_quote failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &report,
-                vec![RpcEvent::new(
-                    "asset_fee_quote",
-                    report.source.clone(),
-                    "asset transaction fee quoted",
-                )],
-            )
-        }
-        "escrow_fee_quote" => {
-            let source = flag_value(flags, "--source").ok_or("missing --source")?;
-            let operation_json =
-                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
-            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
-            let report = escrow_fee_quote(EscrowFeeQuoteOptions {
-                data_dir,
-                source: source.to_string(),
-                operation_json: operation_json.to_string(),
-                sequence,
-            })
-            .map_err(|error| format!("rpc escrow_fee_quote failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &report,
-                vec![RpcEvent::new(
-                    "escrow_fee_quote",
-                    report.source.clone(),
-                    "escrow transaction fee quoted",
-                )],
-            )
-        }
-        "nft_fee_quote" => {
-            let source = flag_value(flags, "--source").ok_or("missing --source")?;
-            let operation_json =
-                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
-            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
-            let report = nft_fee_quote(NftFeeQuoteOptions {
-                data_dir,
-                source: source.to_string(),
-                operation_json: operation_json.to_string(),
-                sequence,
-            })
-            .map_err(|error| format!("rpc nft_fee_quote failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &report,
-                vec![RpcEvent::new(
-                    "nft_fee_quote",
-                    report.source.clone(),
-                    "nft transaction fee quoted",
-                )],
-            )
-        }
-        "offer_fee_quote" => {
-            let source = flag_value(flags, "--source").ok_or("missing --source")?;
-            let operation_json =
-                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
-            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
-            let report = offer_fee_quote(OfferFeeQuoteOptions {
-                data_dir,
-                source: source.to_string(),
-                operation_json: operation_json.to_string(),
-                sequence,
-            })
-            .map_err(|error| format!("rpc offer_fee_quote failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &report,
-                vec![RpcEvent::new(
-                    "offer_fee_quote",
-                    report.source.clone(),
-                    "offer transaction fee quoted",
                 )],
             )
         }
@@ -1905,7 +1852,11 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             )
         }
         "validators" => {
-            let report = rpc_validators_alias(data_dir)?;
+            let report = match parse_optional_u64_flag(flags, "--height")? {
+                Some(height) => postfiat_node::compact_vote_registry_at(&data_dir, height)
+                    .map_err(|e| e.to_string())?,
+                None => rpc_validators_alias(data_dir)?,
+            };
             let target = report
                 .get("validator_count")
                 .and_then(serde_json::Value::as_u64)
@@ -2088,7 +2039,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             require_direct_state_enabled("rpc transfer")?;
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc transfer", &data_dir)?;
             let receipt = transfer(TransferOptions {
                 data_dir,
                 key_file,
@@ -2110,7 +2061,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc batch_transfer", &data_dir)?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir,
                 key_file,
@@ -2132,7 +2083,8 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
         "mempool_submit_transfer" => {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "rpc mempool_submit_transfer", &data_dir)?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir,
                 key_file,
@@ -2147,193 +2099,6 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                     "mempool_submit_transfer",
                     entry.tx_id.clone(),
                     "transparent transfer admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_transfer" => {
-            let has_transfer_file = flag_value(flags, "--transfer-file");
-            let has_signed_transfer_json = flag_value(flags, "--signed-transfer-json");
-            let entry = match (has_transfer_file, has_signed_transfer_json) {
-                (Some(transfer_file), None) => {
-                    submit_signed_transfer_to_mempool(SignedTransferSubmitOptions {
-                        data_dir,
-                        transfer_file: PathBuf::from(transfer_file),
-                    })
-                }
-                (None, Some(signed_transfer_json)) => {
-                    submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
-                        data_dir,
-                        signed_transfer_json: signed_transfer_json.to_string(),
-                    })
-                }
-                (None, None) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "missing --transfer-file or --signed-transfer-json",
-                )),
-                (Some(_), Some(_)) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "use only one of --transfer-file or --signed-transfer-json",
-                )),
-            }
-            .map_err(|error| format!("rpc mempool_submit_signed_transfer failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_transfer",
-                    entry.tx_id.clone(),
-                    "externally signed transparent transfer admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_payment_v2" => {
-            let signed_payment_v2_json = flag_value(flags, "--signed-payment-v2-json")
-                .ok_or("missing --signed-payment-v2-json")?;
-            let entry =
-                submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
-                    data_dir,
-                    signed_payment_v2_json: signed_payment_v2_json.to_string(),
-                })
-                .map_err(|error| format!("rpc mempool_submit_signed_payment_v2 failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_payment_v2",
-                    entry.tx_id.clone(),
-                    "externally signed payment v2 admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_asset_transaction" => {
-            let signed_asset_transaction_json =
-                flag_value(flags, "--signed-asset-transaction-json")
-                    .ok_or("missing --signed-asset-transaction-json")?;
-            let entry = submit_signed_asset_transaction_json_to_mempool(
-                SignedAssetTransactionJsonSubmitOptions {
-                    data_dir,
-                    signed_asset_transaction_json: signed_asset_transaction_json.to_string(),
-                },
-            )
-            .map_err(|error| {
-                format!("rpc mempool_submit_signed_asset_transaction failed: {error}")
-            })?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_asset_transaction",
-                    entry.tx_id.clone(),
-                    "externally signed asset transaction admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_atomic_swap_transaction" => {
-            let signed_atomic_swap_transaction_json =
-                flag_value(flags, "--signed-atomic-swap-transaction-json")
-                    .ok_or("missing --signed-atomic-swap-transaction-json")?;
-            let entry = submit_signed_atomic_swap_transaction_json_to_mempool(
-                SignedAtomicSwapTransactionJsonSubmitOptions {
-                    data_dir,
-                    signed_atomic_swap_transaction_json: signed_atomic_swap_transaction_json
-                        .to_string(),
-                },
-            )
-            .map_err(|error| {
-                format!("rpc mempool_submit_signed_atomic_swap_transaction failed: {error}")
-            })?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_atomic_swap_transaction",
-                    entry.tx_id.clone(),
-                    "externally dual-signed atomic swap admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_fastlane_primary" => {
-            let transaction_json = fastlane_primary_json_flag(flags)?;
-            let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
-                serde_json::from_str(&transaction_json)
-                    .map_err(|error| format!("FastLane primary JSON parse failed: {error}"))?;
-            let entry = admit_fastlane_primary_to_mempool(&data_dir, transaction)
-                .map_err(|error| format!("rpc mempool_submit_fastlane_primary failed: {error}"))?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_fastlane_primary",
-                    entry.tx_id.clone(),
-                    "FastLane canonical bridge transaction admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_escrow_transaction" => {
-            let signed_escrow_transaction_json =
-                flag_value(flags, "--signed-escrow-transaction-json")
-                    .ok_or("missing --signed-escrow-transaction-json")?;
-            let entry = submit_signed_escrow_transaction_json_to_mempool(
-                SignedEscrowTransactionJsonSubmitOptions {
-                    data_dir,
-                    signed_escrow_transaction_json: signed_escrow_transaction_json.to_string(),
-                },
-            )
-            .map_err(|error| {
-                format!("rpc mempool_submit_signed_escrow_transaction failed: {error}")
-            })?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_escrow_transaction",
-                    entry.tx_id.clone(),
-                    "externally signed escrow transaction admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_nft_transaction" => {
-            let signed_nft_transaction_json = flag_value(flags, "--signed-nft-transaction-json")
-                .ok_or("missing --signed-nft-transaction-json")?;
-            let entry = submit_signed_nft_transaction_json_to_mempool(
-                SignedNftTransactionJsonSubmitOptions {
-                    data_dir,
-                    signed_nft_transaction_json: signed_nft_transaction_json.to_string(),
-                },
-            )
-            .map_err(|error| {
-                format!("rpc mempool_submit_signed_nft_transaction failed: {error}")
-            })?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_nft_transaction",
-                    entry.tx_id.clone(),
-                    "externally signed nft transaction admitted to mempool",
-                )],
-            )
-        }
-        "mempool_submit_signed_offer_transaction" => {
-            let signed_offer_transaction_json =
-                flag_value(flags, "--signed-offer-transaction-json")
-                    .ok_or("missing --signed-offer-transaction-json")?;
-            let entry = submit_signed_offer_transaction_json_to_mempool(
-                SignedOfferTransactionJsonSubmitOptions {
-                    data_dir,
-                    signed_offer_transaction_json: signed_offer_transaction_json.to_string(),
-                },
-            )
-            .map_err(|error| {
-                format!("rpc mempool_submit_signed_offer_transaction failed: {error}")
-            })?;
-            print_rpc_success(
-                id,
-                &entry,
-                vec![RpcEvent::new(
-                    "mempool_submit_signed_offer_transaction",
-                    entry.tx_id.clone(),
-                    "externally signed offer transaction admitted to mempool",
                 )],
             )
         }
@@ -3134,6 +2899,13 @@ pub(super) fn rpc_fee_alias(data_dir: PathBuf) -> Result<serde_json::Value, Stri
 }
 
 pub(super) fn rpc_validators_alias(data_dir: PathBuf) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(registry) =
+        postfiat_node::next_profile_vote_registry(&data_dir).map_err(|e| e.to_string())?
+    {
+        return Ok(registry);
+    }
+
     let status_report = status(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -3220,8 +2992,19 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    let request = read_request_file(request_file)
-        .map_err(|error| format!("rpc request read failed: {error}"))?;
+    let request = postfiat_rpc_sdk::read_request_file_for_profiles(request_file, |request| {
+        let dir = request
+            .params
+            .get("data_dir")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| flag_value(flags, "--data-dir"))
+            .unwrap_or(DEFAULT_DATA_DIR);
+        NodeStore::try_new_read_only(dir)
+            .and_then(|store| store.read_genesis())
+            .map(|g| (g.root_account_hash.is_some(), g.validator_profile.is_some()))
+            .unwrap_or_default()
+    })
+    .map_err(|error| format!("rpc request read failed: {error}"))?;
 
     let params = request
         .params
@@ -3249,7 +3032,7 @@ fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), Stri
     run_rpc(&rpc_flags)
 }
 
-fn append_rpc_param_flags(
+pub(super) fn append_rpc_param_flags(
     rpc_flags: &mut Vec<String>,
     key: &str,
     value: &serde_json::Value,
@@ -3566,6 +3349,351 @@ fn rpc_param_value(value: &serde_json::Value) -> Result<String, String> {
     }
 }
 
+pub(super) fn is_operation_quote(method: &str) -> bool {
+    matches!(
+        method,
+        "asset_fee_quote" | "escrow_fee_quote" | "nft_fee_quote" | "offer_fee_quote"
+    )
+}
+pub(super) fn is_direct_admission(method: &str) -> bool {
+    matches!(
+        method,
+        "mempool_submit_signed_transfer"
+            | "mempool_submit_signed_payment_v2"
+            | "mempool_submit_signed_asset_transaction"
+            | "mempool_submit_signed_atomic_swap_transaction"
+            | "mempool_submit_fastlane_primary"
+            | "mempool_submit_signed_escrow_transaction"
+            | "mempool_submit_signed_nft_transaction"
+            | "mempool_submit_signed_offer_transaction"
+    )
+}
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static ADMISSION_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn admission_rpc_response(
+    id: &str,
+    method: &str,
+    data_dir: PathBuf,
+    flags: &[String],
+) -> Result<RpcResponse, String> {
+    #[cfg(test)]
+    ADMISSION_DISPATCHES.with(|n| n.set(n.get() + 1));
+    fn response<T: serde::Serialize>(
+        id: &str,
+        result: &T,
+        events: Vec<RpcEvent>,
+    ) -> Result<RpcResponse, String> {
+        success_response(id, result, events)
+            .map_err(|error| format!("rpc response serialization failed: {error}"))
+    }
+    match method {
+        "asset_fee_quote" => {
+            let source = flag_value(flags, "--source").ok_or("missing --source")?;
+            let operation_json =
+                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
+            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
+            let report = postfiat_node::retry_admission_version(|| {
+                asset_fee_quote(AssetFeeQuoteOptions {
+                    data_dir: data_dir.clone(),
+                    source: source.to_string(),
+                    operation_json: operation_json.to_string(),
+                    sequence,
+                })
+            })
+            .map_err(|error| format!("rpc asset_fee_quote failed: {error}"))?;
+            response(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "asset_fee_quote",
+                    report.source.clone(),
+                    "asset transaction fee quoted",
+                )],
+            )
+        }
+        "escrow_fee_quote" => {
+            let source = flag_value(flags, "--source").ok_or("missing --source")?;
+            let operation_json =
+                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
+            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
+            let report = postfiat_node::retry_admission_version(|| {
+                escrow_fee_quote(EscrowFeeQuoteOptions {
+                    data_dir: data_dir.clone(),
+                    source: source.to_string(),
+                    operation_json: operation_json.to_string(),
+                    sequence,
+                })
+            })
+            .map_err(|error| format!("rpc escrow_fee_quote failed: {error}"))?;
+            response(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "escrow_fee_quote",
+                    report.source.clone(),
+                    "escrow transaction fee quoted",
+                )],
+            )
+        }
+        "nft_fee_quote" => {
+            let source = flag_value(flags, "--source").ok_or("missing --source")?;
+            let operation_json =
+                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
+            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
+            let report = postfiat_node::retry_admission_version(|| {
+                nft_fee_quote(NftFeeQuoteOptions {
+                    data_dir: data_dir.clone(),
+                    source: source.to_string(),
+                    operation_json: operation_json.to_string(),
+                    sequence,
+                })
+            })
+            .map_err(|error| format!("rpc nft_fee_quote failed: {error}"))?;
+            response(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "nft_fee_quote",
+                    report.source.clone(),
+                    "nft transaction fee quoted",
+                )],
+            )
+        }
+        "offer_fee_quote" => {
+            let source = flag_value(flags, "--source").ok_or("missing --source")?;
+            let operation_json =
+                flag_value(flags, "--operation-json").ok_or("missing --operation-json")?;
+            let sequence = parse_optional_u64_flag(flags, "--sequence")?;
+            let report = postfiat_node::retry_admission_version(|| {
+                offer_fee_quote(OfferFeeQuoteOptions {
+                    data_dir: data_dir.clone(),
+                    source: source.to_string(),
+                    operation_json: operation_json.to_string(),
+                    sequence,
+                })
+            })
+            .map_err(|error| format!("rpc offer_fee_quote failed: {error}"))?;
+            response(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "offer_fee_quote",
+                    report.source.clone(),
+                    "offer transaction fee quoted",
+                )],
+            )
+        }
+        "mempool_submit_signed_transfer" => {
+            let has_transfer_file = flag_value(flags, "--transfer-file");
+            let has_signed_transfer_json = flag_value(flags, "--signed-transfer-json");
+            let entry = postfiat_node::retry_admission_version(|| {
+                match (has_transfer_file, has_signed_transfer_json) {
+                    (Some(transfer_file), None) => {
+                        submit_signed_transfer_to_mempool(SignedTransferSubmitOptions {
+                            data_dir: data_dir.clone(),
+                            transfer_file: PathBuf::from(transfer_file),
+                        })
+                    }
+                    (None, Some(signed_transfer_json)) => {
+                        submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+                            data_dir: data_dir.clone(),
+                            signed_transfer_json: signed_transfer_json.to_string(),
+                        })
+                    }
+                    (None, None) => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "missing --transfer-file or --signed-transfer-json",
+                    )),
+                    (Some(_), Some(_)) => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "use only one of --transfer-file or --signed-transfer-json",
+                    )),
+                }
+            })
+            .map_err(|error| format!("rpc mempool_submit_signed_transfer failed: {error}"))?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_transfer",
+                    entry.tx_id.clone(),
+                    "externally signed transparent transfer admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_payment_v2" => {
+            let signed_payment_v2_json = flag_value(flags, "--signed-payment-v2-json")
+                .ok_or("missing --signed-payment-v2-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+                    data_dir: data_dir.clone(),
+                    signed_payment_v2_json: signed_payment_v2_json.to_string(),
+                })
+            })
+            .map_err(|error| format!("rpc mempool_submit_signed_payment_v2 failed: {error}"))?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_payment_v2",
+                    entry.tx_id.clone(),
+                    "externally signed payment v2 admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_asset_transaction" => {
+            let signed_asset_transaction_json =
+                flag_value(flags, "--signed-asset-transaction-json")
+                    .ok_or("missing --signed-asset-transaction-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_asset_transaction_json_to_mempool(
+                    SignedAssetTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(),
+                        signed_asset_transaction_json: signed_asset_transaction_json.to_string(),
+                    },
+                )
+            })
+            .map_err(|error| {
+                format!("rpc mempool_submit_signed_asset_transaction failed: {error}")
+            })?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_asset_transaction",
+                    entry.tx_id.clone(),
+                    "externally signed asset transaction admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_atomic_swap_transaction" => {
+            let signed_atomic_swap_transaction_json =
+                flag_value(flags, "--signed-atomic-swap-transaction-json")
+                    .ok_or("missing --signed-atomic-swap-transaction-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_atomic_swap_transaction_json_to_mempool(
+                    SignedAtomicSwapTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(),
+                        signed_atomic_swap_transaction_json: signed_atomic_swap_transaction_json
+                            .to_string(),
+                    },
+                )
+            })
+            .map_err(|error| {
+                format!("rpc mempool_submit_signed_atomic_swap_transaction failed: {error}")
+            })?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_atomic_swap_transaction",
+                    entry.tx_id.clone(),
+                    "externally dual-signed atomic swap admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_fastlane_primary" => {
+            let transaction_json = fastlane_primary_json_flag(flags)?;
+            let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_str(&transaction_json)
+                    .map_err(|error| format!("FastLane primary JSON parse failed: {error}"))?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                admit_fastlane_primary_to_mempool(&data_dir, transaction.clone())
+            })
+            .map_err(|error| format!("rpc mempool_submit_fastlane_primary failed: {error}"))?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_fastlane_primary",
+                    entry.tx_id.clone(),
+                    "FastLane canonical bridge transaction admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_escrow_transaction" => {
+            let signed_escrow_transaction_json =
+                flag_value(flags, "--signed-escrow-transaction-json")
+                    .ok_or("missing --signed-escrow-transaction-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_escrow_transaction_json_to_mempool(
+                    SignedEscrowTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(),
+                        signed_escrow_transaction_json: signed_escrow_transaction_json.to_string(),
+                    },
+                )
+            })
+            .map_err(|error| {
+                format!("rpc mempool_submit_signed_escrow_transaction failed: {error}")
+            })?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_escrow_transaction",
+                    entry.tx_id.clone(),
+                    "externally signed escrow transaction admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_nft_transaction" => {
+            let signed_nft_transaction_json = flag_value(flags, "--signed-nft-transaction-json")
+                .ok_or("missing --signed-nft-transaction-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_nft_transaction_json_to_mempool(
+                    SignedNftTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(),
+                        signed_nft_transaction_json: signed_nft_transaction_json.to_string(),
+                    },
+                )
+            })
+            .map_err(|error| {
+                format!("rpc mempool_submit_signed_nft_transaction failed: {error}")
+            })?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_nft_transaction",
+                    entry.tx_id.clone(),
+                    "externally signed nft transaction admitted to mempool",
+                )],
+            )
+        }
+        "mempool_submit_signed_offer_transaction" => {
+            let signed_offer_transaction_json =
+                flag_value(flags, "--signed-offer-transaction-json")
+                    .ok_or("missing --signed-offer-transaction-json")?;
+            let entry = postfiat_node::retry_admission_version(|| {
+                submit_signed_offer_transaction_json_to_mempool(
+                    SignedOfferTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(),
+                        signed_offer_transaction_json: signed_offer_transaction_json.to_string(),
+                    },
+                )
+            })
+            .map_err(|error| {
+                format!("rpc mempool_submit_signed_offer_transaction failed: {error}")
+            })?;
+            response(
+                id,
+                &entry,
+                vec![RpcEvent::new(
+                    "mempool_submit_signed_offer_transaction",
+                    entry.tx_id.clone(),
+                    "externally signed offer transaction admitted to mempool",
+                )],
+            )
+        }
+        _ => Err(format!(
+            "unsupported admission or fee quote method {method}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod rpc_cli_tests {
     use super::*;
@@ -3834,8 +3962,17 @@ mod rpc_cli_tests {
             state_root: "b".repeat(96),
             block_height: 1,
             block_tip_hash: "c".repeat(96),
+            block_tip_time_ms: None,
+            compact_vote_activation_height: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         };
         let result = rpc_server_info_response(
             &status_report,

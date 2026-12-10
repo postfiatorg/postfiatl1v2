@@ -53,6 +53,12 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "validator-receipt-make" | "validator-receipt-check" => {
+            let result = postfiat_node::validator_receipt::run_cli(command, flags)
+                .map_err(|reason| format!("{command} refused: {reason}"))?;
+            println!("{result}");
+            Ok(())
+        }
         "operator-onboarding-keygen" => {
             let validator_id =
                 flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
@@ -1092,6 +1098,13 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     registry_file: flag_value(flags, "--registry-file").map(PathBuf::from),
                     valid_from_height: optional_height("--valid-from")?,
                     new_orders_through_height: optional_height("--new-orders-through")?,
+                    verify_batch_file: flag_value(flags, "--verify-batch").map(PathBuf::from),
+                    proposal_slot: optional_height("--proposal-slot")?,
+                    min_window_blocks: optional_height("--min-window-blocks")?,
+                    commitment_version: flag_value(flags, "--commitment-version")
+                        .map(|value| value.parse::<u32>())
+                        .transpose()
+                        .map_err(|_| "--commitment-version must be 1 or 2".to_string())?,
                 })
                 .map_err(|error| format!("fastpay-committee-prepare refused: {error}"))?;
             println!(
@@ -1100,6 +1113,25 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     format!("FastPay committee preparation serialization failed: {error}")
                 })?
             );
+            Ok(())
+        }
+        "fastpay-committee-check" => {
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let health = postfiat_node::fastpay_committee_check(Path::new(data_dir))
+                .map_err(|error| format!("fastpay-committee-check failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&health).map_err(|error| {
+                    format!("FastPay committee health serialization failed: {error}")
+                })?
+            );
+            if health.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK {
+                return Err(format!(
+                    "FastPay committee {}: {}",
+                    health.state,
+                    health.warning.unwrap_or_default()
+                ));
+            }
             Ok(())
         }
         "fastpay-admission-export" => {
@@ -1121,6 +1153,61 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     "quorum": admission.committee.quorum,
                     "valid_from_height": admission.committee.valid_from_height,
                     "new_orders_through_height": admission.committee.new_orders_through_height,
+                })
+            );
+            Ok(())
+        }
+        "fastswap-signer-export" => {
+            // Offline only, with the validator's units stopped: the FastSwap
+            // state the validator signer imports at initialization
+            // (`validator-signer-serve --initialize-state --import-fastswap-state`).
+            let data_dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+            let validator_id =
+                flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
+            let output = flag_value(flags, "--output").ok_or("missing --output")?;
+            let export =
+                crate::fastswap_service::fastswap_signer_export(Path::new(data_dir), validator_id)
+                    .map_err(|error| format!("fastswap-signer-export failed: {error}"))?;
+            let json = serde_json::to_vec_pretty(&export)
+                .map_err(|error| format!("FastSwap export serialization failed: {error}"))?;
+            std::fs::write(output, json)
+                .map_err(|error| format!("write `{output}` failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "validator_id": export.validator_id,
+                    "committee_epoch": export.committee_epoch,
+                    "swaps": export.swaps.len(),
+                    "exits": export.exits.len(),
+                    "checkpoint_floor": export.checkpoint_floor,
+                    "reservations": export.reservations.len(),
+                    "controls": export.controls.len(),
+                    "output": output,
+                })
+            );
+            Ok(())
+        }
+        "consensus-signer-export" => {
+            // Offline, with the validator's units stopped: the consensus
+            // rounds the node recorded signing, which the validator signer
+            // imports (`validator-signer-serve --import-consensus-marks`).
+            let data_dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+            let validator_id =
+                flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
+            let output = flag_value(flags, "--output").ok_or("missing --output")?;
+            let export = postfiat_node::consensus_signer_export(Path::new(data_dir), validator_id)
+                .map_err(|error| format!("consensus-signer-export failed: {error}"))?;
+            let json = serde_json::to_vec_pretty(&export)
+                .map_err(|error| format!("consensus export serialization failed: {error}"))?;
+            std::fs::write(output, json)
+                .map_err(|error| format!("write `{output}` failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "validator_id": export.validator_id,
+                    "committed_height": export.committed_height,
+                    "marks": export.marks,
+                    "output": output,
                 })
             );
             Ok(())
@@ -1912,6 +1999,32 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "block-attendance" => {
+            // Per height and validator, from blocks alone: in the block's
+            // certificate, carried later as a signed late vote, or absent.
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let from_height = flag_value(flags, "--from-height")
+                .ok_or("missing --from-height")?
+                .parse::<u64>()
+                .map_err(|_| "--from-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--to-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let report = postfiat_node::block_clock::block_attendance(
+                Path::new(data_dir),
+                from_height,
+                to_height,
+            )
+            .map_err(|error| format!("block attendance failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("block attendance serialization failed: {error}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "blocks" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let from_height = flag_value(flags, "--from-height")
@@ -1951,6 +2064,24 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             .map_err(|error| format!("pfusdc-egress-witness failed: {error}"))?;
             let json = serde_json::to_string_pretty(&witness)
                 .map_err(|error| format!("pfUSDC egress witness serialization failed: {error}"))?;
+            println!("{json}");
+            Ok(())
+        }
+        "pfusdc-refund-witness" => {
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let prior_checkpoint_block_id =
+                flag_value(flags, "--prior-checkpoint").ok_or("missing --prior-checkpoint")?;
+            let target_block_id =
+                flag_value(flags, "--target-block").ok_or("missing --target-block")?;
+            let witness = pfusdc_refund_witness(PfUsdcCheckpointWitnessOptions {
+                data_dir: PathBuf::from(data_dir),
+                prior_checkpoint_block_id: prior_checkpoint_block_id.to_string(),
+                target_block_id: target_block_id.to_string(),
+            }, flag_value(flags, "--deposit-id").ok_or("missing --deposit-id")?)
+            .map_err(|error| format!("pfusdc-refund-witness failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&witness).map_err(|error| {
+                format!("pfUSDC checkpoint witness serialization failed: {error}")
+            })?;
             println!("{json}");
             Ok(())
         }
@@ -2275,6 +2406,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 work_dir,
                 max_blocks,
                 timeout_ms,
+                transport_source: None,
             };
             let report = if command == "rpc-catch-up-certified-delta" {
                 let expected_height = flag_value(flags, "--expected-height")

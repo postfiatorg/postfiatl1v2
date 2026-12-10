@@ -14,7 +14,7 @@ import {
 import * as evm from '../lib/evm.js';
 import * as utils from '../lib/utils.js';
 import {
-  loadBridgeJobs,
+  bridgeJobCompleted, loadBridgeJobs,
   relayVaultDeposit,
   waitForBridgeJob,
   waitForBridgeReadiness,
@@ -48,22 +48,6 @@ const STATUS_COPY = {
 
 function trimUsdc(value) {
   return String(value || '0').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
-}
-
-function normalizeAmountInput(value) {
-  const cleaned = String(value || '').replace(/[^\d.]/g, '');
-  const [whole, ...rest] = cleaned.split('.');
-  return rest.length ? `${whole}.${rest.join('').slice(0, 6)}` : whole;
-}
-
-function safeAtoms(value) {
-  const text = String(value || '').trim();
-  if (!text || !/^\d*(\.\d{0,6})?$/.test(text) || text === '.') return null;
-  try {
-    return evm.usdcToAtoms(text);
-  } catch (_) {
-    return null;
-  }
 }
 
 function usdcLabel(atoms) {
@@ -167,7 +151,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
   const [manualOpen, setManualOpen] = useState(false);
   const [manualTx, setManualTx] = useState('');
 
-  const amountAtoms = useMemo(() => safeAtoms(amount), [amount]);
+  const amountAtoms = useMemo(() => evm.parseUsdcAtoms(amount), [amount]);
   const vault = route?.vaultAddress || '';
 
   const loadRoute = useCallback(async ({ expectedProfileHash = '' } = {}) => {
@@ -272,7 +256,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
 
   const amountError = useMemo(() => {
     if (!amount) return '';
-    if (amountAtoms === null || amountAtoms <= 0n) return 'Enter an amount greater than zero.';
+    if (amountAtoms === null || amountAtoms <= 0n) return 'Enter a positive USDC amount with up to six decimal places and no grouping separators.';
     if (amountAtoms > usdcBalance) return `Amount exceeds your Ethereum balance (${usdcLabel(usdcBalance)}).`;
     return '';
   }, [amount, amountAtoms, usdcBalance]);
@@ -408,7 +392,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
         setDepositId(request.deposit_id || '');
         setAmount(request.amount_atoms ? evm.atomsToUsdc(BigInt(request.amount_atoms)) : '');
         setRelayStatus(latest.status || 'queued');
-        if (latest.status === 'accepted' && latest.receipt_code === 'ACCEPTED') {
+        if (bridgeJobCompleted(latest)) {
           await applyRelayResult(latest);
           return;
         }
@@ -678,7 +662,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
                       inputMode="decimal"
                       value={amount}
                       onChange={(event) => {
-                        setAmount(normalizeAmountInput(event.target.value));
+                        setAmount(event.target.value);
                         setApprovedAtoms(null);
                         if (!busy) setPhase('connected');
                       }}

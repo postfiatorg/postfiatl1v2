@@ -1,3 +1,5 @@
+pub(super) const LEDGER_ENGINE_STATE_DOMAIN: &str = "postfiat.replicated_state.v3";
+
 pub(super) use super::state_commitment_governance::*;
 use super::*;
 
@@ -10,6 +12,24 @@ pub(super) fn effective_storage_commitment_activation_height(
         .or_else(|| governance.storage_commitment_activation_height())
 }
 
+pub(crate) fn require_validator_ledger_profile(genesis: &Genesis) -> io::Result<()> {
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(feature = "keyed-ledger")]
+        crate::keyed_ledger::install_ledger_reader();
+        #[cfg(not(feature = "keyed-ledger"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis requires a keyed-ledger node",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BLOCK_ROOT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn replicated_state_root(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -18,6 +38,8 @@ pub(super) fn replicated_state_root(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     replicated_state_root_with_nav_completeness(
         genesis,
         governance,
@@ -40,7 +62,52 @@ pub(super) fn replicated_state_root_v2(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    // Standalone history verification has a typed state and no writable engine.
+    #[cfg(feature = "keyed-ledger")]
+    if genesis.ledger_engine_activation_height.is_some() {
+        let wrapped = crate::keyed_ledger::wrapped_ledger_root(genesis, ledger)?;
+        return ordered_history_state_root(
+            genesis,
+            governance,
+            ledger,
+            ordered_history,
+            shielded,
+            bridge,
+            Some(&wrapped),
+        );
+    }
+    ordered_history_state_root(
+        genesis,
+        governance,
+        ledger,
+        ordered_history,
+        shielded,
+        bridge,
+        None,
+    )
+}
+
+/// Shared v2/v3 envelope. A caller selecting v3 supplies the wrapped component
+/// from its authenticated engine or the unsigned preview of locally executed changes.
+pub(crate) fn ordered_history_state_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_history: &postfiat_storage::OrderedHistoryCommitment,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    ledger_engine_root: Option<&[u8; 48]>,
+) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
+    #[cfg(feature = "keyed-ledger")]
+    if ledger_engine_root.is_some() {
+        crate::keyed_ledger::validation::check_issued_caps(ledger, shielded)?;
+    } else {
+        verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
+    }
+    #[cfg(not(feature = "keyed-ledger"))]
     verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
     let genesis_hash_hex = genesis_hash(genesis);
     ordered_history.validate_domain(
@@ -74,17 +141,37 @@ pub(super) fn replicated_state_root_v2(
         genesis.protocol_version,
     );
     append_governance_state(&mut state_bytes, governance);
-    append_ledger_state(
-        &mut state_bytes,
-        ledger,
-        true,
-        true,
-        false,
-        false,
-        commit_fastlane_state,
-        false,
-        false,
-    )?;
+    let domain = match (
+        genesis.ledger_engine_activation_height,
+        genesis.ledger_engine_row_version,
+        ledger_engine_root,
+    ) {
+        (None, None, None) => {
+            append_ledger_state(
+                &mut state_bytes,
+                ledger,
+                true,
+                true,
+                false,
+                false,
+                commit_fastlane_state,
+                false,
+                false,
+            )?;
+            "postfiat.replicated_state.v2"
+        }
+        (Some(1), Some(1), Some(root)) if commit_fastlane_state && ordered_history.count >= 1 => {
+            validate_engine_ledger_commitments(ledger)?;
+            append_canonical_bytes_commitment(&mut state_bytes, "ledger_engine_root", root);
+            LEDGER_ENGINE_STATE_DOMAIN
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ledger engine component does not match the genesis profile",
+            ))
+        }
+    };
     append_canonical_str(
         &mut state_bytes,
         "ordered_history_schema",
@@ -103,7 +190,122 @@ pub(super) fn replicated_state_root_v2(
     pq_payment_fixture::check_state_domain(&genesis_hash_hex, shielded)?;
     append_shielded_state(&mut state_bytes, shielded);
     append_bridge_state(&mut state_bytes, bridge);
-    Ok(hash_hex("postfiat.replicated_state.v2", &state_bytes))
+    Ok(hash_hex(domain, &state_bytes))
+}
+
+/// Fallible encodings in the activated v2 ledger commitment. Keep validation
+/// separate from the v3 hash so it cannot change the envelope preimage.
+fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
+    assert_ledger_state_commitment_inventory_complete(ledger);
+    let scan_beacons = || {
+        let mut beacons = std::collections::BTreeSet::new();
+        ledger
+            .beacon_finality_states
+            .iter()
+            .all(|s| beacons.insert((&s.route_profile_hash, s.route_epoch)))
+    };
+    #[cfg(feature = "keyed-ledger")]
+    let unique_beacons = ledger
+        .beacon_finality_states
+        .indexed_identities_unique()
+        .unwrap_or_else(scan_beacons);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let unique_beacons = scan_beacons();
+    if !unique_beacons {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate beacon anchor key",
+        ));
+    }
+    macro_rules! check_records {
+        ($field:ident, $encoder:ident $(, $arg:expr)*) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, encoding_key!($($arg),*), |record| {
+                    record.$encoder($($arg),*).map(|_| ()).map_err(|error|
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field))))
+                })?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            for record in ledger.$field.iter() {
+                record.$encoder($($arg),*).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field)))
+                })?;
+            }
+        }};
+    }
+    #[cfg(feature = "keyed-ledger")]
+    macro_rules! encoding_key {
+        () => {
+            None
+        };
+        ($version:expr) => {
+            Some($version)
+        };
+    }
+    check_records!(ethereum_arbitrum_finality_states, state_commitment_bytes);
+    check_records!(fast_ingress_campaigns, state_commitment_bytes);
+    check_records!(arc_finality_states, state_commitment_bytes);
+    check_records!(external_lanes, state_commitment_bytes);
+    check_records!(beacon_finality_states, state_commitment_bytes);
+    check_records!(fast_lane_reserves, state_commitment_bytes);
+    check_records!(fast_lane_deposit_receipts, state_commitment_bytes);
+    check_records!(fast_lane_asset_rules, canonical_bytes);
+    check_records!(fast_lane_holder_permits, state_commitment_bytes);
+    check_records!(fastswap_policy_snapshots, state_commitment_bytes);
+    check_records!(fastswap_committees, state_commitment_bytes);
+    check_records!(fast_lane_prepare_fences, state_commitment_bytes);
+    check_records!(fast_lane_checkpoint_anchors, state_commitment_bytes);
+    let version = postfiat_types::FastPayRecoveryCommitmentVersion::for_committees(
+        &ledger.fastpay_recovery_committees,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(policy) = &ledger.fastpay_recovery_policy {
+        policy
+            .state_commitment_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    check_records!(fastpay_recovery_committees, state_commitment_bytes);
+    check_records!(
+        fastpay_recovery_reveals,
+        state_commitment_bytes_for_version,
+        version
+    );
+    check_records!(
+        fastpay_version_fences,
+        state_commitment_bytes_for_version,
+        version
+    );
+    for route in ledger.solana_route.iter() {
+        serde_json::to_writer(io::sink(), route)?;
+    }
+    serde_json::to_writer(io::sink(), &ledger.additional_solana_routes)?;
+    macro_rules! check_serialized_rows {
+        ($field:ident, $check:expr) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, None, $check)?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            ledger.$field.iter().try_for_each($check)?;
+        }};
+    }
+    fn json_row<T: serde::Serialize>(row: &T) -> io::Result<()> {
+        serde_json::to_writer(io::sink(), row).map_err(Into::into)
+    }
+    check_serialized_rows!(yolo_target_registrations, json_row);
+    check_serialized_rows!(yolo_target_receipts, json_row);
+    check_serialized_rows!(pftl_uniswap_source_custody, json_row);
+    check_serialized_rows!(vault_bridge_receipts, |row| {
+        row.solana_deposit_evidence
+            .as_ref()
+            .map_or(Ok(()), json_row)
+    });
+    Ok(())
 }
 
 pub(super) fn legacy_nav_incomplete_replicated_state_root(
@@ -764,6 +966,10 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -800,6 +1006,7 @@ fn validate_issued_supply_custody_inventory(
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -934,7 +1141,17 @@ fn validate_issued_supply_custody_inventory(
                 ),
             ));
         }
-        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET {
+        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET
+            && !(cfg!(feature = "new-devnet-accounts")
+                && ledger.everyday_key_owners.is_some()
+                && known(&object.asset)
+                && object.value != 0
+                && object.version != 0
+                && object
+                    .owner_address
+                    .as_deref()
+                    .is_some_and(postfiat_types::root_accounts::RootAddress::is_canonical))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1120,6 +1337,78 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if let Some(schedule) = &governance.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "governance.fastlane_control_schedule",
+            &serde_json::to_string(schedule).expect("typed lane schedule"),
+        );
+    }
+    if let Some(p) = &governance.account_parameters {
+        append_canonical_u64(bytes, "governance.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "governance.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "governance.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = governance.everyday_retirement_height {
+        append_canonical_u64(bytes, "governance.everyday.retirement", height);
+    }
+    if governance.account_governance_nonce != 0 {
+        append_canonical_u64(
+            bytes,
+            "governance.account.nonce",
+            governance.account_governance_nonce,
+        );
+    }
+    if let Some(roster) = &governance.account_governance_roster {
+        append_canonical_u32(
+            bytes,
+            "governance.account.threshold",
+            u32::from(roster.threshold),
+        );
+        append_canonical_usize(bytes, "governance.account.members", roster.members.len());
+        for member in &roster.members {
+            append_canonical_str(bytes, "governance.account.member", &member.id);
+            append_canonical_str(bytes, "governance.account.key", &member.public_key_hex);
+        }
+    }
+    if let Some(row) = &governance.scheduled_account_roster {
+        append_canonical_u64(bytes, "governance.account.pending.nonce", row.nonce);
+        append_canonical_u64(bytes, "governance.account.pending.height", row.height);
+        append_canonical_u32(
+            bytes,
+            "governance.account.pending.threshold",
+            u32::from(row.roster.threshold),
+        );
+        append_canonical_usize(
+            bytes,
+            "governance.account.pending.members",
+            row.roster.members.len(),
+        );
+        for member in &row.roster.members {
+            append_canonical_str(bytes, "governance.account.pending.member", &member.id);
+            append_canonical_str(
+                bytes,
+                "governance.account.pending.key",
+                &member.public_key_hex,
+            );
+        }
+    }
+    if governance.profile_governance_nonce != 0 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "profile_governance_nonce.v2",
+            &governance.profile_governance_nonce.to_be_bytes(),
+        );
+    }
+    if !governance.validator_changes.is_empty() {
+        let history =
+            serde_json::to_vec(&governance.validator_changes).expect("validator changes serialize");
+        append_canonical_bytes_commitment(bytes, "validator_changes.v2", &history);
+    }
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -1293,6 +1582,36 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(version) = ledger.fastpay_mint_version {
+        append_canonical_u64(bytes, "ledger.fastpay_mint_version", version);
+    }
+    if let Some(schedule) = &ledger.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "ledger.fastlane_control_schedule",
+            &serde_json::to_string(schedule).map_err(invalid_data)?,
+        );
+    }
+    if let Some(p) = &ledger.account_parameters {
+        append_canonical_u64(bytes, "ledger.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "ledger.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "ledger.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = ledger.everyday_retirement_height {
+        append_canonical_u64(bytes, "ledger.everyday.retirement", height);
+    }
+    if let Some(owners) = &ledger.everyday_key_owners {
+        append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
+        for (fingerprint, owner) in owners {
+            append_canonical_str(bytes, "ledger.everyday_key", fingerprint);
+            append_canonical_str(bytes, "ledger.everyday_owner", &owner.owner);
+            append_canonical_u64(bytes, "ledger.everyday_epoch", owner.epoch);
+        }
+    }
     let mut accounts = ledger.accounts.iter().collect::<Vec<_>>();
     accounts.sort_by(|left, right| left.address.cmp(&right.address));
     append_canonical_usize(bytes, "ledger.account_count", accounts.len());
@@ -1672,7 +1991,7 @@ pub(super) fn append_ledger_state(
         )?;
     }
 
-    if let Some(route) = &ledger.solana_route {
+    if let Some(route) = ledger.solana_route.as_ref() {
         append_canonical_bytes_commitment(
             bytes,
             "ledger.solana_route.v1",
@@ -1963,6 +2282,10 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -1999,6 +2322,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves: _,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -2024,25 +2348,58 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        account_window_blocks: _,
+        account_verification_units: _,
+        account_governance: _,
+        root_account_hash: _, // Committed by genesis_hash.
+        validator_profile: _, // Keys and registration witnesses are committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
         validator_count: _,
         native_supply_atoms: _,
         replicated_state_v2_activation_height: _,
         ordered_history_v2_activation_height: _,
+        ledger_engine_activation_height: _,
+        ledger_engine_row_version: _,
         bridge_verification_activation_height: _,
         orchard_aware_bridge_claim_activation_height: _,
         pfusdc_source_series_activation_height: _,
         atomic_swap_activation_height: _,
         consensus_v2_activation_height: _,
+        compact_vote_activation_height: _,
         // Committed through the genesis hash; the live records are ledger state.
         external_lanes: _,
         external_lane_export_root_activation_height: _,
+        // Committed through the genesis hash, and only when set.
+        consensus_v2_timeout_qc_merge_activation_height: _,
+        // Committed through the genesis hash; it changes only which signed
+        // governance actions are accepted, not any state encoding.
+        governance_bft_quorum_v1_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
+        fastpay_recovery_v2_activation_height: _,
+        fastpay_pruning_v1_activation_height: _,
+        escrow_security_v2_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
+        orchard_ingress_binding_v1_activation_height: _,
+        dex_fill_budget_v1_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
+        orchard_deposit_binding_v1_activation_height: _,
+        // Committed through the genesis hash.
+        heartbeat_block_activation_height: _,
+        // Committed through the genesis hash; it changes block headers only.
+        block_clock_activation_height: _,
+        late_vote_window_ms: _,
     } = genesis;
 }
 
 fn assert_governance_state_commitment_inventory_complete(governance: &GovernanceState) {
     let GovernanceState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        scheduled_lane_control: _,
+        account_governance_nonce: _,
+        account_governance_roster: _,
+        scheduled_account_roster: _,
         active_validator_count: _,
         active_validators: _,
         crypto_policy_version: _,
@@ -2051,6 +2408,8 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         orchard_pool_paused: _,
         atomic_swap_paused: _,
         validator_registry_updates: _,
+        validator_changes: _,
+        profile_governance_nonce: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,
@@ -2231,6 +2590,51 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
     // Flags are committed only when nonzero, so every account that never ran
     // `account_set` (all accounts before require-memo activation) encodes
     // byte-for-byte as before and historical state roots are unchanged.
+    if let Some(authority) = &account.root_authority {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.root_public_key_hex"),
+            &authority.root_public_key_hex,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.everyday_scheme"),
+            &authority.everyday_scheme,
+        );
+        append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        if let Some(seq) = authority.root_sequence {
+            append_canonical_u64(bytes, "account.root_sequence", seq);
+        }
+        if let Some(limit) = authority.spending.limit {
+            append_canonical_u64(bytes, "account.spending.limit", limit);
+        }
+        if authority.spending.window != 0 || authority.spending.used != 0 {
+            append_canonical_u64(bytes, "account.spending.window", authority.spending.window);
+            append_canonical_u128(bytes, "account.spending.used", authority.spending.used);
+        }
+        append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
+        for row in &authority.epochs {
+            append_canonical_u64(bytes, "account.epoch", row.epoch);
+            append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
+            append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            append_canonical_bool(bytes, "account.epoch.guard", row.guard);
+            append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
+            append_canonical_bool(
+                bytes,
+                "account.epoch.closed",
+                row.superseded_at_height.is_some(),
+            );
+            if let Some(end) = row.superseded_at_height {
+                append_canonical_u64(bytes, "account.epoch.end", end);
+            }
+        }
+        append_canonical_bool(bytes, &format!("{prefix}.free_edit"), authority.free_edit);
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.protection_fees"),
+            authority.protection_fees,
+        );
+    }
     if account.flags != 0 {
         append_canonical_u32(bytes, &format!("{prefix}.flags"), account.flags);
     }
@@ -2304,7 +2708,26 @@ pub(super) fn append_trustline(bytes: &mut Vec<u8>, prefix: &str, trustline: &Tr
     );
 }
 
+fn append_creation_intent(
+    bytes: &mut Vec<u8>,
+    prefix: &str,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) {
+    if let Some(intent) = intent {
+        append_canonical_u8(
+            bytes,
+            &format!("{prefix}.creation_hash"),
+            match intent.chain_hash {
+                postfiat_types::root_accounts::ChainHash::Sha3_384 => 1,
+                postfiat_types::root_accounts::ChainHash::Sha384 => 2,
+            },
+        );
+        append_canonical_str(bytes, &format!("{prefix}.creation_intent"), &intent.id);
+    }
+}
+
 pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) {
+    append_creation_intent(bytes, prefix, escrow.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.escrow_id"), &escrow.escrow_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &escrow.owner);
     append_canonical_u64(
@@ -2366,6 +2789,7 @@ pub(super) fn append_nft(bytes: &mut Vec<u8>, prefix: &str, nft: &NftDefinition)
 }
 
 pub(super) fn append_offer(bytes: &mut Vec<u8>, prefix: &str, offer: &Offer) {
+    append_creation_intent(bytes, prefix, offer.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.offer_id"), &offer.offer_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &offer.owner);
     append_canonical_u64(
@@ -3475,6 +3899,7 @@ pub(super) fn append_vault_bridge_redemption(
     redemption: &VaultBridgeRedemption,
     legacy_domainless_withdrawal_packet: bool,
 ) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
@@ -4700,11 +5125,15 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
         &format!("{prefix}.owner_pubkey_hex"),
         &object.owner_pubkey_hex,
     );
+    if let Some(address) = &object.owner_address {
+        append_canonical_str(bytes, &format!("{prefix}.owner_address"), address);
+    }
     append_canonical_u64(bytes, &format!("{prefix}.value"), object.value);
     append_canonical_str(bytes, &format!("{prefix}.asset"), &object.asset);
 }
 
 pub(super) fn append_nav_redemption(bytes: &mut Vec<u8>, prefix: &str, redemption: &NavRedemption) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),

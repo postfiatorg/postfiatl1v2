@@ -1,6 +1,14 @@
+mod compact;
+use compact::qc_kind;
+use postfiat_types::{
+    compact_vote::CompactVoteSetKind as Kind, CertificateVotes, ProposalSignature, TimeoutVotes,
+};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_verify_with_context, ML_DSA_65_ALGORITHM};
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{hex_to_bytes, SignatureScheme};
 use postfiat_types::{
     ConsensusV2BlockRef, ConsensusV2Commit, ConsensusV2Domain, ConsensusV2Phase,
     ConsensusV2Proposal, ConsensusV2QcRef, ConsensusV2QuorumCertificate, ConsensusV2Round,
@@ -28,6 +36,7 @@ const CONSENSUS_V2_PFTL_UNISWAP_BLOCK_ID_DOMAIN: &str =
     "postfiat.consensus.block-id.pftl-uniswap-receipt-root.v1";
 const CONSENSUS_V2_EXTERNAL_LANE_EXPORT_BLOCK_ID_DOMAIN: &str =
     "postfiat.consensus.block-id.external-lane-export-root.v1";
+const CONSENSUS_V2_BLOCK_CLOCK_BLOCK_ID_DOMAIN: &str = "postfiat.consensus.block-id.block-clock.v1";
 const CONSENSUS_V2_GENESIS_PARENT_ID_DOMAIN: &str = "postfiat.consensus.genesis-parent-id.v2";
 const CONSENSUS_V2_PROPOSAL_ID_DOMAIN: &str = "postfiat.consensus.proposal-id.v2";
 const CONSENSUS_V2_QC_ID_DOMAIN: &str = "postfiat.consensus.qc-id.v2";
@@ -46,6 +55,10 @@ pub struct ConsensusV2ValidatorSet {
     pub validators: Vec<ConsensusV2Validator>,
     pub quorum: usize,
     pub committee_root: String,
+    #[serde(skip)]
+    pub compact_vote_activation_height: Option<u64>,
+    #[serde(skip)]
+    profile_scheme: Option<SignatureScheme>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,10 +74,44 @@ pub struct ConsensusV2SafetyModelReport {
 
 impl ConsensusV2ValidatorSet {
     pub fn try_new(validators: Vec<ConsensusV2Validator>) -> Result<Self, OrderingError> {
+        Self::from_keys(validators, None)
+    }
+
+    pub fn vote_scheme(&self) -> SignatureScheme {
+        self.profile_scheme.unwrap_or(SignatureScheme::MlDsa65)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    pub fn for_profile(
+        validators: Vec<ConsensusV2Validator>,
+        scheme: SignatureScheme,
+        roster_digest: [u8; 48],
+    ) -> Result<Self, OrderingError> {
+        if !matches!(
+            scheme,
+            SignatureScheme::MlDsa87 | SignatureScheme::SlhDsaSha2_256s
+        ) {
+            return Err(OrderingError::new("unsupported profile vote suite"));
+        }
+        let mut set = Self::from_keys(validators, Some(scheme))?;
+        set.committee_root = postfiat_crypto_provider::bytes_to_hex(&roster_digest);
+        set.compact_vote_activation_height = Some(1);
+        Ok(set)
+    }
+
+    fn from_keys(
+        validators: Vec<ConsensusV2Validator>,
+        profile_scheme: Option<SignatureScheme>,
+    ) -> Result<Self, OrderingError> {
+        let scheme = profile_scheme.unwrap_or(SignatureScheme::MlDsa65);
         let mut by_id = BTreeMap::new();
         for validator in validators {
             validate_text("validator id", &validator.validator_id)?;
-            validate_hex_len("validator public key", &validator.public_key_hex, 1952)?;
+            validate_hex_len(
+                "validator public key",
+                &validator.public_key_hex,
+                scheme.public_key_len(),
+            )?;
             if by_id
                 .insert(validator.validator_id.clone(), validator)
                 .is_some()
@@ -91,6 +138,8 @@ impl ConsensusV2ValidatorSet {
             validators,
             quorum,
             committee_root,
+            compact_vote_activation_height: None,
+            profile_scheme,
         })
     }
 
@@ -151,6 +200,13 @@ impl ConsensusV2QcGraph {
         // committee verification. Re-verifying it for each typed reference is
         // redundant and makes proof guests repeat the same ML-DSA work.
         validate_domain_and_committee(domain, validators)?;
+        if matches!(certificate.votes, CertificateVotes::Compact { .. })
+            != validators.compact_at(certificate.round.height)
+        {
+            return Err(OrderingError::new(
+                "referenced QC format differs from activation height",
+            ));
+        }
         if certificate.domain != *domain {
             return Err(OrderingError::new(
                 "consensus v2 QC reference domain mismatch",
@@ -198,6 +254,7 @@ pub fn consensus_v2_block_ref(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -216,6 +273,7 @@ pub fn consensus_v2_block_ref_with_bridge_exit_root(
         payload_hash.into(),
         state_root.into(),
         Some(bridge_exit_root.into()),
+        None,
         None,
         None,
     )
@@ -238,6 +296,7 @@ pub fn consensus_v2_block_ref_with_commitment_roots(
         state_root.into(),
         bridge_exit_root,
         Some(pftl_uniswap_receipt_root.into()),
+        None,
         None,
     )
 }
@@ -263,6 +322,33 @@ pub fn consensus_v2_block_ref_with_external_lane_export_root(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         Some(external_lane_export_root.into()),
+        None,
+    )
+}
+
+/// A block from the block clock activation height on: it binds the root over
+/// the block time and late votes, and every other root that is present.
+pub fn consensus_v2_block_ref_with_time_and_late_votes_root(
+    domain: &ConsensusV2Domain,
+    height: u64,
+    parent_block_id: impl Into<String>,
+    payload_hash: impl Into<String>,
+    state_root: impl Into<String>,
+    bridge_exit_root: Option<String>,
+    pftl_uniswap_receipt_root: Option<String>,
+    external_lane_export_root: Option<String>,
+    time_and_late_votes_root: impl Into<String>,
+) -> Result<ConsensusV2BlockRef, OrderingError> {
+    consensus_v2_block_ref_internal(
+        domain,
+        height,
+        parent_block_id.into(),
+        payload_hash.into(),
+        state_root.into(),
+        bridge_exit_root,
+        pftl_uniswap_receipt_root,
+        external_lane_export_root,
+        Some(time_and_late_votes_root.into()),
     )
 }
 
@@ -275,6 +361,7 @@ fn consensus_v2_block_ref_internal(
     bridge_exit_root: Option<String>,
     pftl_uniswap_receipt_root: Option<String>,
     external_lane_export_root: Option<String>,
+    time_and_late_votes_root: Option<String>,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
     validate_consensus_v2_domain(domain)?;
     if height == 0 {
@@ -294,7 +381,12 @@ fn consensus_v2_block_ref_internal(
     if let Some(root) = external_lane_export_root.as_deref() {
         validate_hash("external lane export root", root)?;
     }
-    let block_id_domain = if external_lane_export_root.is_some() {
+    if let Some(root) = time_and_late_votes_root.as_deref() {
+        validate_hash("block time and late votes root", root)?;
+    }
+    let block_id_domain = if time_and_late_votes_root.is_some() {
+        CONSENSUS_V2_BLOCK_CLOCK_BLOCK_ID_DOMAIN
+    } else if external_lane_export_root.is_some() {
         CONSENSUS_V2_EXTERNAL_LANE_EXPORT_BLOCK_ID_DOMAIN
     } else if pftl_uniswap_receipt_root.is_some() {
         CONSENSUS_V2_PFTL_UNISWAP_BLOCK_ID_DOMAIN
@@ -318,6 +410,9 @@ fn consensus_v2_block_ref_internal(
         if let Some(root) = external_lane_export_root.as_deref() {
             append_str_field(bytes, "external_lane_export_root", root);
         }
+        if let Some(root) = time_and_late_votes_root.as_deref() {
+            append_str_field(bytes, "time_and_late_votes_root", root);
+        }
     });
     Ok(ConsensusV2BlockRef {
         height,
@@ -328,6 +423,7 @@ fn consensus_v2_block_ref_internal(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         external_lane_export_root,
+        time_and_late_votes_root,
     })
 }
 
@@ -349,6 +445,19 @@ fn recompute_consensus_v2_block_ref(
     domain: &ConsensusV2Domain,
     block: &ConsensusV2BlockRef,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
+    if let Some(root) = block.time_and_late_votes_root.as_deref() {
+        return consensus_v2_block_ref_with_time_and_late_votes_root(
+            domain,
+            block.height,
+            block.parent_block_id.clone(),
+            block.payload_hash.clone(),
+            block.state_root.clone(),
+            block.bridge_exit_root.clone(),
+            block.pftl_uniswap_receipt_root.clone(),
+            block.external_lane_export_root.clone(),
+            root.to_string(),
+        );
+    }
     if let Some(root) = block.external_lane_export_root.as_deref() {
         return consensus_v2_block_ref_with_external_lane_export_root(
             domain,
@@ -403,36 +512,53 @@ pub fn consensus_v2_proposal_signing_bytes(
     proposal: &ConsensusV2Proposal,
 ) -> Result<Vec<u8>, OrderingError> {
     validate_proposal_shape(proposal)?;
-    Ok(canonical_consensus_v2_proposal(proposal, false))
+    let scheme = match &proposal.signature {
+        ProposalSignature::Legacy { signature } => vote_signature_scheme(&signature.algorithm_id)?,
+        ProposalSignature::Compact { signature_set } => match signature_set.votes.as_slice() {
+            [vote] => vote.scheme,
+            _ => return Err(OrderingError::new("expected one proposal signature")),
+        },
+    };
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_proposal(proposal),
+        scheme,
+    ))
 }
 
 pub fn consensus_v2_vote_signing_bytes(vote: &ConsensusV2Vote) -> Result<Vec<u8>, OrderingError> {
     validate_vote_shape(vote)?;
-    Ok(canonical_consensus_v2_vote(vote, false))
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_vote(vote, false),
+        vote_signature_scheme(&vote.signature.algorithm_id)?,
+    ))
 }
 
 pub fn consensus_v2_timeout_vote_signing_bytes(
     vote: &ConsensusV2TimeoutVote,
 ) -> Result<Vec<u8>, OrderingError> {
     validate_timeout_vote_shape(vote)?;
-    Ok(canonical_consensus_v2_timeout_vote(vote, false))
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_timeout_vote(vote, false),
+        vote_signature_scheme(&vote.signature.algorithm_id)?,
+    ))
 }
 
 pub fn consensus_v2_proposal_id(proposal: &ConsensusV2Proposal) -> Result<String, OrderingError> {
+    let message = consensus_v2_proposal_signing_bytes(proposal)?;
     Ok(hash_canonical(CONSENSUS_V2_PROPOSAL_ID_DOMAIN, |bytes| {
-        bytes.extend(
-            consensus_v2_proposal_signing_bytes(proposal)
-                .expect("shape validated before canonical proposal hash"),
-        );
+        bytes.extend(message);
     }))
 }
 
+/// `timeout_qc_merge_activation_height` selects the timeout-certificate rule
+/// for the proposal's height (see `ConsensusV2TimeoutQcRule`).
 pub fn verify_consensus_v2_proposal(
     domain: &ConsensusV2Domain,
     validators: &ConsensusV2ValidatorSet,
     proposal: &ConsensusV2Proposal,
     timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     validate_proposal_shape(proposal)?;
@@ -458,14 +584,51 @@ pub fn verify_consensus_v2_proposal(
     if proposal.proposer != expected_proposer {
         return Err(OrderingError::new("consensus v2 proposal leader mismatch"));
     }
+    let signature = match &proposal.signature {
+        ProposalSignature::Legacy { signature }
+            if !validators.compact_at(proposal.round.height) =>
+        {
+            Cow::Borrowed(signature)
+        }
+        ProposalSignature::Compact { signature_set }
+            if validators.compact_at(proposal.round.height) =>
+        {
+            validators.check_compact(signature_set, Kind::ProposalSignature)?;
+            Cow::Owned(validators.resolve_signature(&signature_set.votes[0]))
+        }
+        _ => {
+            return Err(OrderingError::new(
+                "proposal format differs from activation height",
+            ))
+        }
+    };
     verify_signature(
         validators,
         &proposal.proposer,
-        &proposal.signature,
+        &signature,
         &consensus_v2_proposal_signing_bytes(proposal)?,
         CONSENSUS_V2_PROPOSAL_CONTEXT,
     )?;
 
+    verify_consensus_v2_proposal_evidence(
+        domain,
+        validators,
+        proposal,
+        timeout_certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )
+}
+
+/// Check the exact certificate IDs a proposal will quote before signing them.
+pub fn verify_consensus_v2_proposal_evidence(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    proposal: &ConsensusV2Proposal,
+    timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
+    qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
+) -> Result<(), OrderingError> {
     if proposal.round.view == 0 {
         if timeout_certificate.is_some() || proposal.timeout_certificate_id.is_some() {
             return Err(OrderingError::new(
@@ -483,7 +646,13 @@ pub fn verify_consensus_v2_proposal(
     let timeout_certificate = timeout_certificate.ok_or_else(|| {
         OrderingError::new("consensus v2 nonzero-view proposal requires timeout certificate")
     })?;
-    verify_consensus_v2_timeout_certificate(domain, validators, timeout_certificate, qc_graph)?;
+    verify_consensus_v2_timeout_certificate(
+        domain,
+        validators,
+        timeout_certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     if timeout_certificate.round.height != proposal.round.height
         || timeout_certificate.round.view.checked_add(1) != Some(proposal.round.view)
         || timeout_certificate.phase != ConsensusV2Phase::Precommit
@@ -579,7 +748,13 @@ pub fn certify_consensus_v2_votes(
         block,
         validators: validators.validator_ids(),
         quorum: validators.quorum,
-        votes,
+        votes: if validators.compact_at(round.height) {
+            CertificateVotes::Compact {
+                vote_set: validators.pack(qc_kind(phase), votes.iter().map(|v| &v.signature))?,
+            }
+        } else {
+            votes.into()
+        },
         certificate_id: String::new(),
     };
     certificate.certificate_id = consensus_v2_qc_id(&certificate)?;
@@ -604,9 +779,43 @@ pub fn verify_consensus_v2_qc(
     {
         return Err(OrderingError::new("consensus v2 QC committee mismatch"));
     }
+    let votes: Cow<'_, [ConsensusV2Vote]> = match &certificate.votes {
+        CertificateVotes::Legacy { votes } if !validators.compact_at(certificate.round.height) => {
+            Cow::Borrowed(votes)
+        }
+        CertificateVotes::Compact { vote_set }
+            if validators.compact_at(certificate.round.height) =>
+        {
+            validators.check_compact(vote_set, qc_kind(certificate.phase))?;
+
+            Cow::Owned(
+                vote_set
+                    .votes
+                    .iter()
+                    .map(|vote| {
+                        let signature = validators.resolve_signature(vote);
+                        ConsensusV2Vote {
+                            schema: CONSENSUS_V2_VOTE_SCHEMA.into(),
+                            domain: certificate.domain.clone(),
+                            round: certificate.round,
+                            phase: certificate.phase,
+                            block: certificate.block.clone(),
+                            validator: signature.signer.clone(),
+                            signature,
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        _ => {
+            return Err(OrderingError::new(
+                "certificate format differs from activation height",
+            ))
+        }
+    };
     let mut seen = BTreeSet::new();
     let mut prior = None::<&str>;
-    for vote in &certificate.votes {
+    for vote in votes.iter() {
         verify_consensus_v2_vote(domain, validators, vote)?;
         if vote.round != certificate.round
             || vote.phase != certificate.phase
@@ -651,6 +860,7 @@ pub fn certify_consensus_v2_timeouts(
     phase: ConsensusV2Phase,
     votes: Vec<ConsensusV2TimeoutVote>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2TimeoutCertificate, OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     let mut by_validator = BTreeMap::new();
@@ -677,7 +887,9 @@ pub fn certify_consensus_v2_timeouts(
         .iter()
         .filter_map(|validator| by_validator.remove(&validator.validator_id))
         .collect::<Vec<_>>();
-    let high_qc = highest_timeout_qc(&votes)?;
+    let rule =
+        ConsensusV2TimeoutQcRule::at_height(timeout_qc_merge_activation_height, round.height);
+    let high_qc = highest_timeout_qc(&votes, rule)?;
     let mut certificate = ConsensusV2TimeoutCertificate {
         schema: CONSENSUS_V2_TC_SCHEMA.to_string(),
         domain: domain.clone(),
@@ -686,11 +898,25 @@ pub fn certify_consensus_v2_timeouts(
         high_qc,
         validators: validators.validator_ids(),
         quorum: validators.quorum,
-        votes,
+        votes: if validators.compact_at(round.height) {
+            TimeoutVotes::Compact {
+                vote_set: validators
+                    .pack(Kind::TimeoutCertificate, votes.iter().map(|v| &v.signature))?,
+                vote_high_qcs: votes.into_iter().map(|v| v.high_qc).collect(),
+            }
+        } else {
+            votes.into()
+        },
         certificate_id: String::new(),
     };
     certificate.certificate_id = consensus_v2_tc_id(&certificate)?;
-    verify_consensus_v2_timeout_certificate(domain, validators, &certificate, qc_graph)?;
+    verify_consensus_v2_timeout_certificate(
+        domain,
+        validators,
+        &certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     Ok(certificate)
 }
 
@@ -727,11 +953,14 @@ pub fn verify_consensus_v2_timeout_vote(
     )
 }
 
+/// `timeout_qc_merge_activation_height` selects the high-QC rule for the
+/// certificate's height (see `ConsensusV2TimeoutQcRule`).
 pub fn verify_consensus_v2_timeout_certificate(
     domain: &ConsensusV2Domain,
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     if certificate.schema != CONSENSUS_V2_TC_SCHEMA || certificate.domain != *domain {
@@ -745,9 +974,47 @@ pub fn verify_consensus_v2_timeout_certificate(
     {
         return Err(OrderingError::new("consensus v2 TC committee mismatch"));
     }
+    let votes: Cow<'_, [ConsensusV2TimeoutVote]> = match &certificate.votes {
+        TimeoutVotes::Legacy { votes } if !validators.compact_at(certificate.round.height) => {
+            Cow::Borrowed(votes)
+        }
+        TimeoutVotes::Compact {
+            vote_set,
+            vote_high_qcs,
+        } if validators.compact_at(certificate.round.height) => {
+            validators.check_compact(vote_set, Kind::TimeoutCertificate)?;
+            if vote_high_qcs.len() != vote_set.votes.len() {
+                return Err(OrderingError::new("compact timeout high QC count mismatch"));
+            }
+            Cow::Owned(
+                vote_set
+                    .votes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, vote)| {
+                        let signature = validators.resolve_signature(vote);
+                        ConsensusV2TimeoutVote {
+                            schema: CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA.into(),
+                            domain: certificate.domain.clone(),
+                            round: certificate.round,
+                            phase: certificate.phase,
+                            high_qc: vote_high_qcs[index].clone(),
+                            validator: signature.signer.clone(),
+                            signature,
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        _ => {
+            return Err(OrderingError::new(
+                "certificate format differs from activation height",
+            ))
+        }
+    };
     let mut seen = BTreeSet::new();
     let mut prior = None::<&str>;
-    for vote in &certificate.votes {
+    for vote in votes.iter() {
         verify_consensus_v2_timeout_vote(domain, validators, vote, qc_graph)?;
         if vote.round != certificate.round || vote.phase != certificate.phase {
             return Err(OrderingError::new("consensus v2 TC vote target mismatch"));
@@ -761,7 +1028,11 @@ pub fn verify_consensus_v2_timeout_certificate(
         }
         prior = Some(&vote.validator);
     }
-    let expected_high_qc = highest_timeout_qc(&certificate.votes)?;
+    let rule = ConsensusV2TimeoutQcRule::at_height(
+        timeout_qc_merge_activation_height,
+        certificate.round.height,
+    );
+    let expected_high_qc = highest_timeout_qc(&votes, rule)?;
     if certificate.high_qc != expected_high_qc {
         return Err(OrderingError::new(
             "consensus v2 TC high QC is not the highest verified typed QC",
@@ -853,8 +1124,16 @@ pub fn authorize_consensus_v2_prepare_vote(
     proposal: &ConsensusV2Proposal,
     timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2SafetyState, OrderingError> {
-    verify_consensus_v2_proposal(domain, validators, proposal, timeout_certificate, qc_graph)?;
+    verify_consensus_v2_proposal(
+        domain,
+        validators,
+        proposal,
+        timeout_certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     apply_consensus_v2_prepare_vote_to_safety(state, proposal)
 }
 
@@ -983,6 +1262,7 @@ pub fn verify_consensus_v2_commit(
     validators: &ConsensusV2ValidatorSet,
     commit: &ConsensusV2Commit,
     prior_qcs: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
     if commit.schema != CONSENSUS_V2_COMMIT_SCHEMA {
         return Err(OrderingError::new("unsupported consensus v2 commit schema"));
@@ -1015,6 +1295,7 @@ pub fn verify_consensus_v2_commit(
         &commit.proposal,
         commit.timeout_certificate.as_ref(),
         &commit_qcs,
+        timeout_qc_merge_activation_height,
     )?;
     verify_consensus_v2_qc(domain, validators, &commit.prepare_qc)?;
     verify_consensus_v2_qc(domain, validators, &commit.precommit_qc)?;
@@ -1117,7 +1398,12 @@ fn validate_proposal_shape(proposal: &ConsensusV2Proposal) -> Result<(), Orderin
         ));
     }
     validate_text("consensus v2 proposer", &proposal.proposer)?;
-    validate_signature_shape(&proposal.signature)
+    match &proposal.signature {
+        ProposalSignature::Legacy { signature } => validate_signature_shape(signature),
+        ProposalSignature::Compact { signature_set } => signature_set
+            .validate()
+            .map_err(|e| OrderingError::new(e.to_string())),
+    }
 }
 
 fn validate_vote_shape(vote: &ConsensusV2Vote) -> Result<(), OrderingError> {
@@ -1188,10 +1474,29 @@ fn validate_safety_state(state: &ConsensusV2SafetyState) -> Result<(), OrderingE
     Ok(())
 }
 
+fn vote_signature_scheme(id: &str) -> Result<SignatureScheme, OrderingError> {
+    match SignatureScheme::from_algorithm_id(id) {
+        Some(SignatureScheme::MlDsa65) => Ok(SignatureScheme::MlDsa65),
+        #[cfg(feature = "new-devnet-accounts")]
+        Some(scheme @ (SignatureScheme::MlDsa87 | SignatureScheme::SlhDsaSha2_256s)) => Ok(scheme),
+        _ => Err(OrderingError::new(
+            "consensus v2 signature algorithm mismatch",
+        )),
+    }
+}
+
+fn tagged_vote_message(mut message: Vec<u8>, scheme: SignatureScheme) -> Vec<u8> {
+    if scheme != SignatureScheme::MlDsa65 {
+        message.push(postfiat_types::compact_vote::compact_scheme_tag(scheme));
+    }
+    message
+}
+
 fn validate_signature_shape(
     signature: &postfiat_types::ConsensusV2Signature,
 ) -> Result<(), OrderingError> {
-    if signature.algorithm_id != ML_DSA_65_ALGORITHM {
+    let scheme = vote_signature_scheme(&signature.algorithm_id)?;
+    if signature.public_key_hex.len() != 2 * scheme.public_key_len() {
         return Err(OrderingError::new(
             "consensus v2 signature algorithm mismatch",
         ));
@@ -1200,7 +1505,7 @@ fn validate_signature_shape(
     validate_hex_len(
         "consensus v2 signature public key",
         &signature.public_key_hex,
-        1952,
+        scheme.public_key_len(),
     )?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex)
         .map_err(|_| OrderingError::new("consensus v2 signature is not valid hex"))?;
@@ -1222,16 +1527,27 @@ fn verify_signature(
     let validator = validators
         .get(validator_id)
         .ok_or_else(|| OrderingError::new("consensus v2 signer is not in the committee"))?;
-    if signature.signer != validator_id || signature.public_key_hex != validator.public_key_hex {
+    if signature.algorithm_id != validators.vote_scheme().algorithm_id()
+        || signature.signer != validator_id
+        || signature.public_key_hex != validator.public_key_hex
+    {
         return Err(OrderingError::new(
             "consensus v2 signature identity mismatch",
         ));
     }
-    let public_key = hex_to_bytes(&signature.public_key_hex)
+    let public_key = hex_to_bytes(&validator.public_key_hex)
         .map_err(|_| OrderingError::new("consensus v2 public key decode failed"))?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex)
         .map_err(|_| OrderingError::new("consensus v2 signature decode failed"))?;
-    if !ml_dsa_65_verify_with_context(&public_key, message, &signature_bytes, context) {
+    if postfiat_crypto_provider::signature::verify(
+        validators.vote_scheme(),
+        &public_key,
+        context,
+        message,
+        &signature_bytes,
+    )
+    .is_err()
+    {
         return Err(OrderingError::new(
             "consensus v2 signature verification failed",
         ));
@@ -1243,21 +1559,35 @@ fn consensus_v2_qc_id(certificate: &ConsensusV2QuorumCertificate) -> Result<Stri
     if certificate.votes.is_empty() {
         return Err(OrderingError::new("consensus v2 QC has no votes"));
     }
-    Ok(hash_canonical(CONSENSUS_V2_QC_ID_DOMAIN, |bytes| {
-        append_consensus_v2_domain(bytes, &certificate.domain);
-        append_round(bytes, certificate.round);
-        append_phase(bytes, certificate.phase);
-        append_optional_block(bytes, certificate.block.as_ref());
-        append_usize_field(bytes, "validator_count", certificate.validators.len());
-        for validator in &certificate.validators {
-            append_str_field(bytes, "validator", validator);
+    let mut bytes = Vec::new();
+    append_consensus_v2_domain(&mut bytes, &certificate.domain);
+    append_round(&mut bytes, certificate.round);
+    append_phase(&mut bytes, certificate.phase);
+    append_optional_block(&mut bytes, certificate.block.as_ref());
+    append_usize_field(&mut bytes, "validator_count", certificate.validators.len());
+    for validator in &certificate.validators {
+        append_str_field(&mut bytes, "validator", validator);
+    }
+    append_usize_field(&mut bytes, "quorum", certificate.quorum);
+    let domain = match &certificate.votes {
+        CertificateVotes::Precommit { .. } => {
+            return Err(OrderingError::new("expected signed quorum votes"))
         }
-        append_usize_field(bytes, "quorum", certificate.quorum);
-        append_usize_field(bytes, "vote_count", certificate.votes.len());
-        for vote in &certificate.votes {
-            bytes.extend(canonical_consensus_v2_vote(vote, true));
+        CertificateVotes::Legacy { votes } => {
+            append_usize_field(&mut bytes, "vote_count", votes.len());
+            for vote in votes {
+                bytes.extend(canonical_consensus_v2_vote(vote, true));
+            }
+            CONSENSUS_V2_QC_ID_DOMAIN
         }
-    }))
+        CertificateVotes::Compact { vote_set } => {
+            vote_set
+                .append_id_field(&mut bytes)
+                .map_err(|e| OrderingError::new(e.to_string()))?;
+            "postfiat.consensus.qc-id.compact-vote.v1"
+        }
+    };
+    Ok(postfiat_crypto_provider::hash_hex(domain, &bytes))
 }
 
 fn consensus_v2_tc_id(
@@ -1266,27 +1596,42 @@ fn consensus_v2_tc_id(
     if certificate.votes.is_empty() {
         return Err(OrderingError::new("consensus v2 TC has no votes"));
     }
-    Ok(hash_canonical(CONSENSUS_V2_TC_ID_DOMAIN, |bytes| {
-        append_consensus_v2_domain(bytes, &certificate.domain);
-        append_round(bytes, certificate.round);
-        append_phase(bytes, certificate.phase);
-        append_optional_qc_ref(bytes, certificate.high_qc.as_ref());
-        append_usize_field(bytes, "validator_count", certificate.validators.len());
-        for validator in &certificate.validators {
-            append_str_field(bytes, "validator", validator);
+    let mut bytes = Vec::new();
+    append_consensus_v2_domain(&mut bytes, &certificate.domain);
+    append_round(&mut bytes, certificate.round);
+    append_phase(&mut bytes, certificate.phase);
+    append_optional_qc_ref(&mut bytes, certificate.high_qc.as_ref());
+    append_usize_field(&mut bytes, "validator_count", certificate.validators.len());
+    for validator in &certificate.validators {
+        append_str_field(&mut bytes, "validator", validator);
+    }
+    append_usize_field(&mut bytes, "quorum", certificate.quorum);
+    let domain = match &certificate.votes {
+        TimeoutVotes::Legacy { votes } => {
+            append_usize_field(&mut bytes, "vote_count", votes.len());
+            for vote in votes {
+                bytes.extend(canonical_consensus_v2_timeout_vote(vote, true));
+            }
+            CONSENSUS_V2_TC_ID_DOMAIN
         }
-        append_usize_field(bytes, "quorum", certificate.quorum);
-        append_usize_field(bytes, "vote_count", certificate.votes.len());
-        for vote in &certificate.votes {
-            bytes.extend(canonical_consensus_v2_timeout_vote(vote, true));
+        TimeoutVotes::Compact {
+            vote_set,
+            vote_high_qcs,
+        } => {
+            append_usize_field(&mut bytes, "vote_high_qc_count", vote_high_qcs.len());
+            for reference in vote_high_qcs {
+                append_optional_qc_ref(&mut bytes, reference.as_ref());
+            }
+            vote_set
+                .append_id_field(&mut bytes)
+                .map_err(|e| OrderingError::new(e.to_string()))?;
+            "postfiat.consensus.tc-id.compact-vote.v1"
         }
-    }))
+    };
+    Ok(postfiat_crypto_provider::hash_hex(domain, &bytes))
 }
 
-fn canonical_consensus_v2_proposal(
-    proposal: &ConsensusV2Proposal,
-    include_signature: bool,
-) -> Vec<u8> {
+fn canonical_consensus_v2_proposal(proposal: &ConsensusV2Proposal) -> Vec<u8> {
     let mut bytes = Vec::new();
     append_str_field(&mut bytes, "schema", &proposal.schema);
     append_consensus_v2_domain(&mut bytes, &proposal.domain);
@@ -1299,9 +1644,6 @@ fn canonical_consensus_v2_proposal(
         proposal.timeout_certificate_id.as_deref(),
     );
     append_str_field(&mut bytes, "proposer", &proposal.proposer);
-    if include_signature {
-        append_signature(&mut bytes, &proposal.signature);
-    }
     bytes
 }
 
@@ -1376,6 +1718,9 @@ fn append_block(bytes: &mut Vec<u8>, block: &ConsensusV2BlockRef) {
     if let Some(root) = block.external_lane_export_root.as_deref() {
         append_str_field(bytes, "block.external_lane_export_root", root);
     }
+    if let Some(root) = block.time_and_late_votes_root.as_deref() {
+        append_str_field(bytes, "block.time_and_late_votes_root", root);
+    }
 }
 
 fn append_optional_block(bytes: &mut Vec<u8>, block: Option<&ConsensusV2BlockRef>) {
@@ -1425,7 +1770,59 @@ fn qc_rank(reference: &ConsensusV2QcRef) -> (u64, u64, ConsensusV2Phase) {
     )
 }
 
+/// The rule that picks a timeout certificate's high QC.
+///
+/// Every validator, observer and SP1 guest must apply the same rule to the
+/// same certificate, or they disagree about which proposals are valid. The
+/// rule is therefore chosen by block height against a chain-wide activation
+/// height (genesis field or governance amendment
+/// `consensus_v2_timeout_qc_merge_activation_height`). Below that height the
+/// rule is exactly the one every released binary applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsensusV2TimeoutQcRule {
+    /// The rule released up to commit `cade001b2`, kept byte for byte: one
+    /// pass in vote order; two reported QCs of equal rank that differ in any
+    /// field (the certificate ID included) are refused unless a strictly
+    /// higher QC was met first.
+    Strict,
+    /// From activation: the high QC is the reported QC of highest rank. When
+    /// several reported QCs share that rank and name one block (the same
+    /// block certified by different signer subsets), the one with the
+    /// smallest certificate ID is chosen. Two different blocks at that rank
+    /// are refused. The result does not depend on vote order, and whenever
+    /// `Strict` accepts a vote set this rule returns the same QC.
+    MergeSameBlock,
+}
+
+impl ConsensusV2TimeoutQcRule {
+    /// The rule for a certificate at `height`, given the chain's merge
+    /// activation height (`None` when the chain has not scheduled it).
+    pub fn at_height(merge_activation_height: Option<u64>, height: u64) -> Self {
+        if merge_activation_height.is_some_and(|activation| height >= activation) {
+            Self::MergeSameBlock
+        } else {
+            Self::Strict
+        }
+    }
+}
+
+/// Activation height that applies `MergeSameBlock` from the first block. For
+/// new chains, tests and the SP1 guests (see `crates/pfusdc_proofs`).
+pub const CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS: Option<u64> = Some(1);
+
 fn highest_timeout_qc(
+    votes: &[ConsensusV2TimeoutVote],
+    rule: ConsensusV2TimeoutQcRule,
+) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
+    match rule {
+        ConsensusV2TimeoutQcRule::Strict => highest_timeout_qc_strict(votes),
+        ConsensusV2TimeoutQcRule::MergeSameBlock => highest_timeout_qc_merge_same_block(votes),
+    }
+}
+
+/// `highest_timeout_qc` as released up to commit `cade001b2`. Do not change:
+/// blocks below the merge activation height replay through it.
+fn highest_timeout_qc_strict(
     votes: &[ConsensusV2TimeoutVote],
 ) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
     let mut highest = None::<ConsensusV2QcRef>;
@@ -1439,6 +1836,41 @@ fn highest_timeout_qc(
                 return Err(OrderingError::new(
                     "consensus v2 timeout votes contain conflicting QCs at one numeric rank",
                 ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(highest)
+}
+
+/// Two passes: find the top rank, then pick among the QCs at that rank.
+/// Mirrored by `highestTimeoutQcFixed` in
+/// `formal/lean/consensus-v2/ConsensusV2/StateMachine.lean`.
+fn highest_timeout_qc_merge_same_block(
+    votes: &[ConsensusV2TimeoutVote],
+) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
+    let Some(max_rank) = votes
+        .iter()
+        .filter_map(|vote| vote.high_qc.as_ref().map(qc_rank))
+        .max()
+    else {
+        return Ok(None);
+    };
+    let mut highest = None::<ConsensusV2QcRef>;
+    for reference in votes
+        .iter()
+        .filter_map(|vote| vote.high_qc.as_ref())
+        .filter(|reference| qc_rank(reference) == max_rank)
+    {
+        match highest.as_ref() {
+            None => highest = Some(reference.clone()),
+            Some(current) if reference.block != current.block => {
+                return Err(OrderingError::new(
+                    "consensus v2 timeout votes contain conflicting QCs at one numeric rank",
+                ));
+            }
+            Some(current) if reference.certificate_id < current.certificate_id => {
+                highest = Some(reference.clone());
             }
             Some(_) => {}
         }

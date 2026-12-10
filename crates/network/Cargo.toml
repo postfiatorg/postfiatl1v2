@@ -14,3 +14,6 @@ path = "src/lib.rs"
 postfiat-crypto-provider = { path = "../crypto_provider" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

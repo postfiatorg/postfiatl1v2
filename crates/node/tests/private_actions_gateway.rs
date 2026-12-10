@@ -148,7 +148,7 @@ fn fund(data_dir: &Path, address: &str, label: &str) {
     let batch = data_dir.join(format!("{label}.batch.json"));
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.to_path_buf(),
-        key_file: None,
+        key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
         to: address.to_string(),
         amount: 1_000_000,
         batch_file: batch.clone(),
@@ -171,6 +171,8 @@ fn asset_operation(
     })
     .unwrap_or_else(|error| panic!("quote {label}: {error}"));
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -502,6 +504,11 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
         "activate-pricing-rules",
     );
+    activate(
+        &data_dir,
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        "activate-sound-circuits",
+    );
 
     // An issued asset held by a user who signs her own burn.
     let issuer = dev_key();
@@ -771,7 +778,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 9,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&note_seed),
+        note_seed_hex: Some(bytes_to_hex(&note_seed)),
         encrypted_output_hex: None,
         ingress_file: ingress_file.clone(),
         note_file: harness.root.join("note.json"),
@@ -881,7 +888,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 7,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&tampered_seed),
+        note_seed_hex: Some(bytes_to_hex(&tampered_seed)),
         encrypted_output_hex: None,
         ingress_file: tampered_file.clone(),
         note_file: harness.root.join("tampered-note.json"),
@@ -1033,6 +1040,18 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
                 .to_string();
             secrets.push(("note opening field", hex_forms(&value)));
         }
+        for field in ["nk", "rivk", "spend_auth_signing_key", "rseed"] {
+            let value = opening[field]
+                .as_str()
+                .expect("wallet note secret field")
+                .to_string();
+            secrets.push(("wallet note secret field", hex_forms(&value)));
+        }
+        let diversifier = opening["note"]["diversifier"]
+            .as_str()
+            .expect("diversifier")
+            .to_string();
+        secrets.push(("note diversifier", hex_forms(&diversifier)));
     }
     for dir in &validator_dirs {
         for key in validator_private_keys(dir) {
@@ -1136,7 +1155,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 5,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&restart_seed),
+        note_seed_hex: Some(bytes_to_hex(&restart_seed)),
         encrypted_output_hex: None,
         ingress_file: restart_file.clone(),
         note_file: harness.root.join("restart-note.json"),

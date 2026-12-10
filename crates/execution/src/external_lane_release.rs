@@ -146,7 +146,8 @@ fn lane_committee<'a>(
     ledger
         .fastswap_committees
         .iter()
-        .find(|committee| committee.domain.chain == chain && selector.matches(lane, committee))
+        .find(|committee| committee.domain.chain == chain && selector.matches(lane, committee)
+            && committee.domain.signature_scheme().ok() == Some(genesis.account_signature_scheme(false)))
         .ok_or_else(|| {
             (
                 EXTERNAL_LANE_COMMITTEE_MISSING,
@@ -638,8 +639,12 @@ mod tests {
     pub(super) const RESERVED: u64 = 1_000_000_000;
     pub(super) const LANE_ID: &str = "base-erc20";
 
+    #[cfg(feature = "new-devnet-accounts")]
+    mod registrations {
+        include!("../../types/test_support/validator_registrations.rs");
+    }
     pub(super) fn lane_genesis() -> Genesis {
-        let mut genesis = Genesis::new("postfiat-lane-release");
+        let mut genesis = crate::tests::fixture_genesis("postfiat-lane-release");
         genesis.native_supply_atoms = Some(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
         genesis.external_lanes = Some(vec![GenesisExternalLane {
             id: LANE_ID.to_string(),
@@ -658,8 +663,31 @@ mod tests {
                 exports_enabled: false,
             },
         }]);
-        genesis.validate().expect("lane genesis");
+        register_for_fixture(&mut genesis);
         genesis
+    }
+
+    pub(super) fn register_for_fixture(genesis: &mut Genesis) {
+        #[cfg(feature = "new-devnet-accounts")]
+        if genesis.root_account_hash.is_some() {
+            use std::{
+                collections::HashMap,
+                sync::{LazyLock, Mutex},
+            };
+            static SIGNED: LazyLock<Mutex<HashMap<String, Genesis>>> =
+                LazyLock::new(Default::default);
+            genesis.validator_profile = None;
+            let descriptor = genesis.to_json().unwrap();
+            let mut cached = SIGNED.lock().unwrap();
+            *genesis = cached
+                .entry(descriptor)
+                .or_insert_with(|| {
+                    registrations::register(genesis).expect("lane validator registration");
+                    genesis.clone()
+                })
+                .clone();
+        }
+        genesis.validate().expect("lane genesis");
     }
 
     pub(super) fn lane_ledger(genesis: &Genesis) -> LedgerState {
@@ -668,7 +696,7 @@ mod tests {
             genesis.genesis_faucet_balance_atoms().expect("faucet"),
             None,
         )]);
-        ledger.external_lanes = genesis.genesis_external_lane_states();
+        ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
         ledger
     }
 
@@ -921,6 +949,43 @@ mod tests {
             .policy
             .exports_enabled = true;
         genesis
+    }
+
+    #[test]
+    fn signed_external_lane_export_uses_the_account_profile() {
+        use crate::tests::*;
+        use postfiat_types::AssetTransactionOperation;
+        let g = export_genesis();
+        let mut state = lane_ledger(&g);
+        let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[31; 32]);
+        let address = fixture_address(&key.public_key);
+        state.accounts[0] = fixture_account(
+            &address,
+            state.accounts[0].balance,
+            Some(fixture_public(&key)),
+        );
+        apply_external_lane_release(
+            &g,
+            &mut state,
+            lock(1, ACCOUNT_RESERVE + 1000, &address),
+            10,
+            ExternalLaneReleaseCaps::genesis(),
+        )
+        .unwrap();
+        let operation = AssetTransactionOperation::ExternalLaneExportV1(export_op(&address, 100));
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &g,
+            &state,
+            &key,
+            operation.transaction_kind(),
+            1,
+            operation,
+        );
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_external_lane_release_caps(ExternalLaneReleaseCaps::genesis())
+            .with_external_lane_export_root_activation_height(Some(0));
+        let receipt = execute_asset_transaction_with_compatibility(&g, &mut state, &tx, 11, rules);
+        assert!(receipt.accepted, "{receipt:?}");
     }
 
     fn export_op(sender: &str, amount_atoms: u64) -> ExternalLaneExportOperationV1 {
@@ -1299,7 +1364,8 @@ mod proof_tests {
     use super::tests::{lane_genesis, lane_ledger, LANE_ID};
     use super::*;
     use postfiat_crypto_provider::{
-        ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context_seed, MlDsa65KeyPair,
+        ml_dsa_65_keygen_from_seed,
+        signature::{self, SignatureKeyPair},
     };
     use postfiat_types::{
         EthereumCheckpointCertificateV1, EthereumCheckpointVoteV1, EthereumFinalizedCheckpointV1,
@@ -1314,18 +1380,28 @@ mod proof_tests {
     struct Fixture {
         genesis: Genesis,
         ledger: LedgerState,
-        keys: Vec<MlDsa65KeyPair>,
+        keys: Vec<SignatureKeyPair>,
         committee: FastSwapCommitteeV1,
     }
 
+    fn committee_key(seed: u8) -> SignatureKeyPair {
+        let scheme = if crate::tests::root_fixture_enabled() {
+            postfiat_types::validator_profile::ACTIVE
+        } else {
+            signature::SignatureScheme::MlDsa65
+        };
+        signature::keygen_from_seed(scheme, &[seed; 32]).unwrap()
+    }
     fn fixture_on(chain_id: u64) -> Fixture {
-        let keys: Vec<_> = (0..6_u8)
-            .map(|index| ml_dsa_65_keygen_from_seed(&[0x71 + index; 32]))
-            .collect();
+        let keys: Vec<_> = (0..6_u8).map(|index| committee_key(0x71 + index)).collect();
         let mut committee = FastSwapCommitteeV1 {
             domain: FastSwapCommitteeDomainV1 {
                 chain: genesis_chain_domain(&lane_genesis()).expect("domain"),
-                fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+                fastswap_schema_version: if crate::tests::root_fixture_enabled() {
+                    2
+                } else {
+                    FASTSWAP_SCHEMA_VERSION_V1
+                },
                 committee_epoch: 2,
                 committee_root: postfiat_types::FastSwapCommitteeRootV1::ZERO,
                 validator_count: 6,
@@ -1346,7 +1422,7 @@ mod proof_tests {
         lane.policy.chain_id = chain_id;
         lane.policy.committee_root =
             format!("0x{}", bytes_to_hex(&committee.domain.committee_root.0));
-        genesis.validate().expect("lane genesis");
+        super::tests::register_for_fixture(&mut genesis);
         committee.domain.chain = genesis_chain_domain(&genesis).expect("domain");
         let mut ledger = lane_ledger(&genesis);
         ledger.fastswap_committees.push(committee.clone());
@@ -1474,10 +1550,11 @@ mod proof_tests {
                     validator_id: format!("validator-{index}"),
                     signature: Vec::new(),
                 };
-                vote.signature = ml_dsa_65_sign_with_context_seed(
+                vote.signature = signature::sign_with_seed(
+                    key.scheme,
                     &key.private_key,
-                    &vote.signing_bytes(&checkpoint).expect("vote bytes"),
                     ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                    &vote.signing_bytes(&checkpoint).expect("vote bytes"),
                     &[0xb0 + index as u8; 32],
                 )
                 .expect("vote signature");
@@ -1660,6 +1737,52 @@ mod proof_tests {
         }
     }
 
+    #[test]
+    fn signed_external_lane_release_uses_the_account_profile() {
+        use crate::tests::*;
+        use postfiat_types::AssetTransactionOperation;
+        let mut fx = fixture_on(8453);
+        let key = ml_dsa_65_keygen_from_seed(&[32; 32]);
+        let address = fixture_address(&key.public_key);
+        fx.ledger.accounts[0] = fixture_account(
+            &address,
+            fx.ledger.accounts[0].balance,
+            Some(fixture_public(&key)),
+        );
+        let recipient = fixture_address(&fx.keys[0].public_key);
+        let amount = crate::ACCOUNT_RESERVE + 100;
+        let (root, receipt_proof) = locked_receipt(LOCK, 7, &recipient, amount);
+        let proof = EthereumExternalEventProofV1 {
+            checkpoint_certificate: certify(&fx, checkpoint(&fx, root), 5),
+            receipt_proof,
+            log_index: 0,
+        };
+        let mut release = release_operation(&fx, proof);
+        release.submitter = address;
+        release.recipient = recipient;
+        release.amount_atoms = amount;
+        let op = AssetTransactionOperation::ExternalLaneReleaseV1(release);
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &fx.genesis,
+            &fx.ledger,
+            &key,
+            op.transaction_kind(),
+            1,
+            op,
+        );
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_external_lane_release_caps(ExternalLaneReleaseCaps::genesis())
+            .with_external_lane_committees(ExternalLaneCommittees::genesis());
+        let result = execute_asset_transaction_with_compatibility(
+            &fx.genesis,
+            &mut fx.ledger,
+            &tx,
+            11,
+            rules,
+        );
+        assert!(result.accepted, "{result:?}");
+    }
+
     fn release_operation(
         fx: &Fixture,
         proof: EthereumExternalEventProofV1,
@@ -1689,9 +1812,7 @@ mod proof_tests {
     ) {
         let fx = fixture_on(8453);
         // Epoch 3: the same members with new keys, registered on the ledger.
-        let keys: Vec<_> = (0..6_u8)
-            .map(|index| ml_dsa_65_keygen_from_seed(&[0x61 + index; 32]))
-            .collect();
+        let keys: Vec<_> = (0..6_u8).map(|index| committee_key(0x61 + index)).collect();
         let mut committee = fx.committee.clone();
         committee.domain.committee_epoch = 3;
         for (validator, key) in committee.validators.iter_mut().zip(&keys) {

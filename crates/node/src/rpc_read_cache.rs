@@ -250,6 +250,7 @@ fn rpc_replica_lag(
 /// `Some(error response)` when a replica must not answer a read because it is
 /// behind its source or cannot tell.
 fn rpc_replica_lag_refusal(
+    method: &str,
     request_id: &str,
     context: &RpcServeConnectionContext,
 ) -> Option<RpcResponse> {
@@ -264,7 +265,12 @@ fn rpc_replica_lag_refusal(
             &format!("replica is not serving: {}", refusal.reason),
         ));
     }
-    let local_height = rpc_serve_cached_status(&context.data_dir, &context.health_cache)
+    let read_status = if rpc_serve_method_accepts_proxy_parent_wait(method) || is_mempool_submit_signed_method(method) {
+        postfiat_node::read_admission_status
+    } else {
+        postfiat_node::read_status
+    };
+    let local_height = rpc_serve_cached_status_with(&context.data_dir, &context.health_cache, read_status)
         .ok()
         .map(|(report, _)| report.block_height)?;
     match rpc_replica_lag(
@@ -481,6 +487,7 @@ fn is_in_process_standard_read_method(request: &RpcRequest) -> bool {
         | "account_tx"
         | "account_tx_index_status"
         | "block_vote_records"
+        | "block_attendance"
         | "validators"
         | "manifests"
         | "fee"
@@ -525,7 +532,7 @@ fn rpc_replica_lag_refusal_for(
                 )
             });
     }
-    rpc_replica_lag_refusal(request_id, context)
+    rpc_replica_lag_refusal(method, request_id, context)
 }
 
 /// What a replica may answer from its cache.
@@ -733,6 +740,25 @@ fn execute_in_process_standard_read(
                 )],
             )
         }
+        "block_attendance" => {
+            let from_height = rpc_param_opt_u64(params, "from_height")?
+                .ok_or_else(|| "missing --from-height".to_string())?;
+            let report = postfiat_node::block_clock::block_attendance(
+                &dir,
+                from_height,
+                rpc_param_opt_u64(params, "to_height")?,
+            )
+            .map_err(|error| format!("rpc block_attendance failed: {error}"))?;
+            wrap(
+                serde_json::to_value(&report)
+                    .map_err(|e| format!("rpc block_attendance serialization failed: {e}"))?,
+                vec![RpcEvent::new(
+                    "block_attendance",
+                    from_height.to_string(),
+                    "block attendance queried",
+                )],
+            )
+        }
         "block_vote_records" => {
             let from_height = rpc_param_opt_u64(params, "from_height")?
                 .ok_or_else(|| "missing --from-height".to_string())?;
@@ -771,7 +797,11 @@ fn execute_in_process_standard_read(
             )
         }
         "validators" => {
-            let report = rpc_dispatch::rpc_validators_alias(dir)?;
+            let report = match rpc_param_opt_u64(params, "height")? {
+                Some(height) => postfiat_node::compact_vote_registry_at(&dir, height)
+                    .map_err(|e| e.to_string())?,
+                None => rpc_dispatch::rpc_validators_alias(dir)?,
+            };
             let target = report
                 .get("validator_count")
                 .and_then(serde_json::Value::as_u64)

@@ -31,7 +31,7 @@ use postfiat_network::{
 };
 use postfiat_node::{
     account, account_assets, account_bridge_holds, account_escrows, account_lines, account_nfts,
-    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_node,
+    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_block,
     asset_bridge_holds, fastpay_fee_quote,
     admit_fastlane_primary_to_mempool, aggregate_block_certificate,
     aggregate_block_timeout_certificate, aggregate_prevalidated_verified_block_certificate,
@@ -91,7 +91,7 @@ use postfiat_node::{
     export_market_ops_replay_bundle, export_signed_snapshot,
     export_signed_snapshot_from_finalized_checkpoint, export_snapshot,
     export_snapshot_from_finalized_checkpoint, export_snapshot_publisher_public_key,
-    export_vault_bridge_reserve_replay_bundle, external_lane_info, faucet_key, fx_fix_info, fx_fix_list, fx_fix_quote,
+    export_vault_bridge_reserve_replay_bundle, external_lane_info, fx_fix_info, fx_fix_list, fx_fix_quote,
     fx_fix_reservation_info, asset_orchard_action_status, asset_orchard_pricing_claim,
     asset_orchard_private_egress_binding, AssetOrchardPairReadOptions, private_account_lines,
     private_pool_page, private_pool_snapshot, PrivateAccountLinesOptions, PrivatePoolPageOptions,
@@ -107,7 +107,9 @@ use postfiat_node::{
     history_prune, history_prune_plan, history_prune_recover, history_status,
     import_history_archive_window, import_signed_snapshot,
     import_signed_snapshot_from_finalized_checkpoint, import_snapshot,
-    import_snapshot_from_finalized_checkpoint, init, init_consensus_v2, init_from_genesis_file,
+    import_snapshot_from_finalized_checkpoint, init_chain,
+    init_chain_consensus_v2_with_native_supply_and_activations, init_chain_from_genesis_file,
+    init_chain_with_native_supply,
     issuer_assets, issuer_nfts, live_consensus_v2_context, market_ops_operation_bundle,
     market_ops_status, mempool_state, metrics, navcoin_bridge_claims,
     navcoin_bridge_destination_consume, navcoin_bridge_export_debit, navcoin_bridge_import_return,
@@ -123,12 +125,13 @@ use postfiat_node::{
     orchard_wallet_scan, owned_apply, owned_apply_report, owned_apply_v3, owned_certificate_domain,
     owned_certificate_v3, owned_objects, owned_recovery_capabilities_v3, owned_recovery_status_v3,
     fastpay_wal_export_v1,
-    owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply, owned_unwrap_apply_report,
+    owned_cancel_attest_v3, owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply,
+    owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, pftl_uniswap_receipt_witness,
-    pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
+    pfusdc_refund_witness, pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
     ratify_validator_set,
-    read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_view,
+    read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_proposal,
     configure_storage_backend, rebuild_account_tx_index, rebuild_transactional_storage, receipts,
     reconcile_terminal_mempool_entries, replay_market_ops_bundle,
     replay_vault_bridge_reserve_bundle, run_once, shield_disclose, shield_mint, shield_scan,
@@ -164,7 +167,9 @@ use postfiat_node::{
     verify_validator_registry_lifecycle_replay_bundle, verify_validator_registry_update_file,
     wallet_keygen, wallet_restore, wallet_sign_asset_transaction, wallet_sign_escrow_transaction,
     wallet_sign_offer_transaction, wallet_sign_transfer, wallet_test_vector,
-    write_consensus_v2_block_certificate_file, write_consensus_v2_topology, write_local_topology,
+    write_consensus_v2_block_certificate_file,
+    write_consensus_v2_topology_with_native_supply_and_activations, write_local_topology,
+    write_local_topology_with_native_supply, write_topology_from_genesis_file,
     AccountAssetsOptions, AccountBridgeHoldsOptions, AccountEscrowsOptions, AccountLinesOptions,
     AccountNftsOptions, AccountOffersOptions, AccountTxIndexOptions, AccountTxQueryOptions,
     ApplyAmendmentOptions, ApplyBatchOptions, ApplyBatchTimingReport, AssetBridgeHoldsOptions,
@@ -198,6 +203,7 @@ use postfiat_node::{
     EthereumCheckpointObserveOptions, EthereumCheckpointVoteSignOptions,
     EthereumReceiptProofBuildOptions, ExpectedBatchCommitIdentity,
     FastPayRecoveryGovernanceBootstrapOptions, FastSwapGovernanceBootstrapOptions,
+    GenesisFaucetKeyTarget,
     GovernanceAgentEvidenceLineageAuditOptions, GovernanceAgentGate10_1Options,
     GovernanceAgentGate10_5Options, GovernanceAgentGate14Options, GovernanceAgentGate15Options,
     GovernanceAgentGate3_5Options, GovernanceAgentGate3_6Options, GovernanceAgentGate7_5Options,
@@ -252,7 +258,8 @@ use postfiat_node::{
     StorageActivationTemplateOptions, StorageCancellationRatificationOptions,
     StorageBackendConfigureOptions, StorageCancellationBatchOptions,
     StorageCancellationTemplateOptions, StorageMigrationOptions,
-    SnapshotPublisherKeyExportOptions, TopologyConsensusV2Options, TopologyOptions,
+    SnapshotPublisherKeyExportOptions, TopologyConsensusV2Options, TopologyFromGenesisFileOptions,
+    TopologyOptions,
     TransferFeeQuoteOptions, TransferFeeQuoteReport, TransferOptions, TxFinalityQueryOptions,
     TxFinalityReport, ValidatorKeyFile, ValidatorKeyRecord, ValidatorKeyStageOptions,
     ValidatorKeysOptions, ValidatorRegistry, ValidatorRegistryAuthorizationSignOptions,
@@ -285,10 +292,19 @@ use postfiat_node::{
     DEFAULT_GOVERNANCE_AGENT_MODEL_REQUEST_FILE, MAX_READ_QUERY_LIMIT, VALIDATOR_KEYS_FILE,
     VALIDATOR_REGISTRY_FILE,
 };
+#[cfg(any(debug_assertions, test))]
+use postfiat_node::faucet_key;
+#[cfg(debug_assertions)]
+use postfiat_node::faucet_key_from_file;
+#[cfg(test)]
+use postfiat_node::{
+    init, init_consensus_v2, init_consensus_v2_with_block_clock, write_consensus_v2_topology,
+    write_consensus_v2_topology_with_block_clock,
+};
 use postfiat_ordering_fast::bft_quorum_threshold;
 use postfiat_privacy_orchard::{AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey};
 use postfiat_rpc_sdk::{
-    error_response, read_request_file, success_response, to_pretty_json, RpcEvent, RpcRequest,
+    error_response, success_response, to_pretty_json, RpcEvent, RpcRequest,
     RpcResponse, MAX_RPC_ID_BYTES, MAX_RPC_REQUEST_BYTES,
 };
 use postfiat_storage::NodeStore;
@@ -333,7 +349,63 @@ use postfiat_node::TRANSPORT_AUTH_CONTEXT;
 use postfiat_node::BLOCK_CERTIFICATE_FILE_SCHEMA;
 const MAX_RPC_SERVE_ACTIVE_CONNECTIONS: usize = 64;
 const TRANSPORT_BLOCK_VOTE_LISTEN_MAX_IN_FLIGHT: usize = 16;
+/// Requests one validator transport service answers at once. A slot is taken
+/// once the whole request has arrived and held until its answer is written;
+/// an open connection that waits for or receives its next request holds none
+/// (N13).
 const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
+/// Connections one validator transport service keeps open at once. One more
+/// gets a `connection` rejection line and is closed, instead of waiting in
+/// the listener's queue. Each open connection takes two descriptors (the
+/// stream and the clone kept to stop it) and up to 32 refused sockets linger,
+/// so 2 x 256 + 32 = 544 stays within the default soft limit of 1,024 with
+/// room for the validator's own outgoing streams.
+const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
+/// An open connection with no request for this long is closed, and a request
+/// that moves no byte for this long is cut and its connection closed. Inside a
+/// request, `--timeout-ms` bounds the whole read from its first byte
+/// and the whole answer write from its first write call.
+const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 60_000;
+/// A connection carrying an authenticated validator session waits this long
+/// for its next request: two hours, above the ~30 minutes between one
+/// dialer's uses at the 300 s heartbeat with six rotating proposers.
+const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Sessions have no re-keying: the dialer replaces a session this old with a
+/// fresh ML-KEM exchange before its next request; below the listener's idle
+/// limit, so a live session is retired by its dialer, not cut by its peer.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
+/// TCP keepalive on session connections: a peer host that vanished without
+/// FIN or RST is found dead after idle + interval * retries (~90 s), not the
+/// two-hour session idle limit, so it stops holding a per-address slot.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS: u64 = 60 * 1_000;
+/// Gap between keepalive probes once the idle time has passed.
+#[cfg(feature = "new-devnet-accounts")]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_INTERVAL_MS: u64 = 10 * 1_000;
+/// Unanswered probes before the kernel resets the connection.
+#[cfg(all(
+    feature = "new-devnet-accounts",
+    any(target_os = "linux", target_os = "macos")
+))]
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_RETRIES: u32 = 3;
+/// After a pass stops accepting, a request that moves no byte for this long
+/// (a new connection's first request, or one still arriving) is cut. A
+/// connection that has been answered reads no further request.
+const TRANSPORT_VALIDATOR_PASS_END_STALL_MS: u64 = 2_000;
+/// Maximum wait for write progress in normal service and during drain.
+const TRANSPORT_VALIDATOR_WRITE_PROGRESS_MS: u64 = 1_000;
+/// Absolute write budget and common pass-end socket wait budget.
+const TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS: u64 = 10_000;
+/// How often a connection waiting for its next request checks whether the
+/// service is ending its pass.
+const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;
+/// How long a refused connection stays half-open so its peer can read the
+/// rejection line before the socket closes.
+const TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS: u64 = 1_000;
+/// Refused sockets kept half-open at once; past this the oldest is closed at
+/// once, so a burst of refusals cannot take the descriptors the cap saved.
+const TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS: usize = 32;
 const TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION: u64 = 4_096;
 const TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT: usize = 1_024;
 const TRANSPORT_BATCH_SERVE_MAX_REJECTIONS: usize = 4_096;
@@ -370,6 +442,8 @@ struct AssetOrchardSwapLiveRoundReport {
 }
 
 fn main() {
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::install_ledger_reader();
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|command| command == "upgrade") {
         let code = run_upgrade_command(&args[1..]);
@@ -381,6 +455,7 @@ fn main() {
     let result = run_cli(args.clone());
     // A round's vote record may still wait for late answers (SCT-08 item 4).
     transport_runtime::wait_for_pending_block_vote_records();
+    transport_runtime::wait_for_pending_attendance_broadcasts();
     let close_result =
         postfiat_storage::transactional::release_inactive_shared_transactional_stores()
             .map_err(|error| format!("transactional storage clean shutdown failed: {error}"));
@@ -409,13 +484,69 @@ fn main() {
     }
 }
 
+#[cfg(feature = "engine-growth-fixture")]
+include!("../../../../benchmarks/ledger-engine/growth-session.rs");
+
 fn run_cli(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err("missing command".to_string());
     };
     let flags = &args[1..];
+    #[cfg(feature = "keyed-ledger")]
+    if command == "engine-audit-native-supply" {
+        let dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+        let store = NodeStore::try_new(dir).map_err(|e| e.to_string())?;
+        if store.read_genesis().map_err(|e| e.to_string())?.ledger_engine_activation_height != Some(1) {
+            return Err("requires the ledger engine profile".into());
+        }
+        let ledger = store.read_block_ledger().map_err(|e| e.to_string())?;
+        let shielded = store.read_shielded().map_err(|e| e.to_string())?;
+        let result = postfiat_node::audit_engine_native_supply(&ledger, &shielded).map_err(|e| e.to_string())?;
+        println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-session" { return run_growth_session(flags); }
+    #[cfg(feature = "keyed-ledger")]
+    if matches!(
+        command,
+        "transport-validator-node"
+            | "transport-validator-serve"
+            | "transport-block-vote-listen"
+            | "transport-batch-serve"
+            | "transport-batch-listen"
+            | "transport-listen"
+            | "rpc-serve"
+    ) {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if dir.join("genesis.json").is_file() {
+            postfiat_node::keyed_ledger::recover_before_service(dir).map_err(|e| format!("storage recovery failed: {e}"))?;
+        }
+    }
 
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-replica" || command == "transport-peer-certified-batch-round" {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if command == "engine-benchmark-replica" {
+            let store = NodeStore::new(dir);
+            let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+            if !matches!(genesis.chain_id.as_str(), "ledger-engine-growth-1" | "ledger-engine-growth-1000000" | "ledger-engine-growth-5000000")
+                || genesis.ledger_engine_activation_height != Some(1) || store.read_chain_tip().map_err(|e| e.to_string())?.height != 0 {
+                return Err("requires a disposable height-zero growth fixture".into());
+            }
+            let mut state = store.read_node_state().map_err(|e| e.to_string())?;
+            state.node_id = flag_value(flags, "--node-id").ok_or("missing --node-id")?.to_owned();
+            store.write_node_state(&state).map_err(|e| e.to_string())?;
+            println!("true");
+            return Ok(());
+        }
+        if flag_present(flags, "--measure-warm-engine") {
+            let ledger = NodeStore::new(dir).read_block_ledger().map_err(|e| e.to_string())?;
+            eprintln!("Warmed {} authenticated accounts before starting the round timer", ledger.accounts.len());
+        }
+    }
     match command {
+        "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
         | "init-consensus-v2"
         | "topology"
@@ -447,6 +578,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "rpc-probe"
         | "validator-keys"
         | "validator-signer-serve"
+        | "validator-signer-lower-marks"
         | "validator-key-stage"
         | "validate-local-keys"
         | "run"
@@ -466,7 +598,6 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "block-proposer"
         | "private-action-resolve"
         | "metrics"
-        | "faucet"
         | "owned-apply"
         | "owned-sign"
         | "checkpoint-pending"
@@ -515,6 +646,18 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-fastpay-fee-v1-activation-height"
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-orchard-deposit-binding-v1-activation-height"
+        | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
+        | "ratify-pfusdc-arc-recovery-v1-activation-height"
+        | "ratify-orchard-ingress-binding-v1-activation-height"
+        | "ratify-asset-orchard-sound-circuits-v1-activation-height"
+        | "ratify-governance-bft-quorum-v1-activation-height"
+        | "ratify-fastpay-committee-rules-v1-activation-height"
+        | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"
@@ -526,6 +669,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-replicated-state-v2-activation-height"
         | "ratify-bridge-exit-root-activation-height"
         | "ratify-external-lane-export-root-activation-height"
+        | "ratify-consensus-v2-timeout-qc-merge-activation-height"
         | "ratify-shielded-atomic-batch-activation-height"
         | "ratify-recipient-format-activation-height"
         | "ratify-asset-orchard-pricing-enforcement-activation-height"
@@ -558,9 +702,13 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "validator-registry-update-apply"
         | "validator-registry-lifecycle-replay-verify"
         | "governance-replay-verify" => run_cli_group_03(command, flags),
+        #[cfg(debug_assertions)]
+        "faucet" => run_cli_group_03(command, flags),
         "governance-amendment-replay-verify"
         | "governance-replay-build"
         | "operator-onboarding-keygen"
+        | "validator-receipt-make"
+        | "validator-receipt-check"
         | "operator-manifest-create"
         | "operator-manifest-verify"
         | "operator-attestation-create"
@@ -593,8 +741,11 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "fastpay-recovery-governance-bootstrap"
         | "fastpay-recovery-governance-bootstrap-assemble"
         | "fastpay-committee-prepare"
+        | "fastpay-committee-check"
         | "fastpay-admission-export"
         | "fastswap-store-migrate"
+        | "fastswap-signer-export"
+        | "consensus-signer-export"
         | "fastswap-committee-migrate"
         | "vault-bridge-route-profile-governance"
         | "vault-bridge-route-profile-governance-assemble"
@@ -657,7 +808,9 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "issuer_nfts"
         | "receipts"
         | "blocks"
+        | "block-attendance"
         | "pfusdc-egress-witness"
+        | "pfusdc-refund-witness"
         | "pfusdc-checkpoint-witness"
         | "pftl-uniswap-receipt-witness"
         | "pftl-uniswap-mint-packet-digest"
@@ -776,6 +929,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "bridge-batch-pause"
         | "bridge-batch-resume"
         | "apply-bridge-batch"
+        | "engine-checkpoint-export"
+        | "engine-checkpoint-import"
         | "snapshot-export"
         | "snapshot-export-finalized-checkpoint"
         | "snapshot-import"

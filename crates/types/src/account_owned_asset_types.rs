@@ -10,11 +10,43 @@ pub struct Account {
     pub balance: u64,
     pub sequence: u64,
     pub public_key_hex: Option<String>,
+    /// The appointed everyday key occupies the existing public_key_hex field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_authority: Option<RootAuthority>,
     /// Owner-set account flags. Zero is omitted from JSON and from the
     /// canonical state commitment, so every pre-existing account encodes
     /// byte-for-byte as before.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAuthority {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "root_accounts::SpendingMeter::is_empty")]
+    pub spending: root_accounts::SpendingMeter,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<root_accounts::EverydayEpoch>,
+    #[serde(default)]
+    pub free_edit: bool,
+    #[serde(default)]
+    pub protection_fees: u64,
+    pub root_public_key_hex: String,
+    pub everyday_scheme: String,
+    pub epoch: u64,
+}
+
+impl RootAuthority {
+    pub fn root_sequence(&self) -> u64 {
+        self.root_sequence.unwrap_or(self.epoch)
+    }
+
+    pub fn epoch_at_start(&self, epoch: u64, start: u64) -> Option<&root_accounts::EverydayEpoch> {
+        let index = usize::try_from(epoch.checked_sub(1)?).ok()?;
+        self.epochs.get(index).filter(|row| row.epoch == epoch && row.contains(start))
+    }
 }
 
 /// A FastPay-style owned-value object (UTXO): single owner, single-consumption
@@ -25,7 +57,11 @@ pub struct OwnedObject {
     /// Hex of the 32-byte object id.
     pub id: String,
     pub version: u64,
-    /// Hex of the ML-DSA-65 public key authorized to spend this object.
+    /// Root-derived address of the known owner at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
+    /// Hex of the public key authorized to spend this object.
     pub owner_pubkey_hex: String,
     pub value: u64,
     pub asset: String,
@@ -435,12 +471,17 @@ pub struct SignedOwnedUnwrapOrder {
 }
 
 impl Account {
+    pub fn spending_guard_enabled(&self) -> bool {
+        self.root_authority.as_ref().and_then(|a| a.epochs.last()).is_some_and(|e| e.guard)
+    }
+
     pub fn new(address: impl Into<String>, balance: u64, public_key_hex: Option<String>) -> Self {
         Self {
             address: address.into(),
             balance,
             sequence: 0,
             public_key_hex,
+            root_authority: None,
             flags: 0,
         }
     }
@@ -1950,7 +1991,10 @@ impl VaultBridgeDepositRecord {
                     VAULT_BRIDGE_HEX_HASH_LEN,
                 )?;
             }
-            VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => {
+            VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => {
+                if self.status == VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && self.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 {
+                    return Err("cancelled deposit requires authenticated Arc evidence".into());
+                }
                 if self.finalized_at_height == 0 {
                     return Err(
                         "finalized vault_bridge bridge deposit requires finalized_at_height"
@@ -2800,14 +2844,47 @@ pub fn vault_bridge_withdrawal_execution_observation_root(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeWithdrawalExecutionAttestation {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_scheme: Option<String>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_grant: Option<WithdrawalObserverGrant>,
     pub attestor: String,
     pub observation_root: String,
     pub signature_hex: String,
     pub observation: VaultBridgeWithdrawalExecutionObservation,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalObserverGrant {
+    pub authority: RootBusinessAuthorization,
+    pub expires_at_height: u64,
+}
+
 impl VaultBridgeWithdrawalExecutionAttestation {
+    pub fn grant_bytes(&self, chain: &str, digest: &str, version: u32, settlement: &VaultBridgeRedeemSettleOperation) -> Option<Vec<u8>> {
+        let grant = self.account_grant.as_ref()?;
+        Some(serde_json::to_vec(&("postfiat.vault.withdrawal.observer.v1", chain, digest, version,
+            &settlement.issuer_or_redemption_account, &settlement.asset_id, &settlement.redemption_id, settlement.settled_atoms, &self.attestor, &self.observation_root, grant.authority.epoch,
+            grant.expires_at_height, grant.authority.everyday_approval.is_some())).expect("scalar observer grant"))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(scheme) = &self.observer_scheme {
+            if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::SUCCESSOR.algorithm_id()
+                || self.account_grant.is_some() || !root_accounts::RootAddress::is_canonical(&self.attestor)
+                || self.signature_hex.len() != root_accounts::SUCCESSOR.signature_len() * 2 {
+                return Err("invalid withdrawal observer successor witness".into());
+            }
+        }
+        if let Some(grant) = &self.account_grant {
+            grant.authority.validate(root_accounts::ROOT.algorithm_id(), &self.attestor)?;
+            if grant.expires_at_height == 0 || self.signature_hex.len() != root_accounts::ROOT.signature_len() * 2 {
+                return Err("invalid withdrawal observer grant expiry or root witness".into());
+            }
+        }
         validate_text_field(
             "vault_bridge_withdrawal_attestation.attestor",
             &self.attestor,
@@ -2820,7 +2897,11 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         validate_lower_hex_max(
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            if cfg!(feature = "new-devnet-accounts") && root_accounts::RootAddress::is_canonical(&self.attestor) {
+                if self.account_grant.is_some() || self.observer_scheme.is_some() { root_accounts::ROOT.signature_len() * 2 } else { root_accounts::EVERYDAY.signature_len() * 2 }
+            } else {
+                MAX_TRANSFER_SIGNATURE_HEX_LEN
+            },
         )?;
         self.observation.validate()?;
         let expected_root = vault_bridge_withdrawal_execution_observation_root(&self.observation)?;
@@ -2832,6 +2913,35 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         }
         Ok(())
     }
+}
+
+#[test]
+fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
+    let observation = VaultBridgeWithdrawalExecutionObservation {
+        tx_exists: true, receipt_status: 1, source_chain_id: 1,
+        vault_address: format!("0x{}", "11".repeat(20)),
+        token_address: format!("0x{}", "22".repeat(20)),
+        recipient: format!("0x{}", "33".repeat(20)), amount_atoms: 1,
+        withdrawal_id: "a".repeat(VAULT_BRIDGE_REDEMPTION_ID_HEX_LEN),
+        withdrawal_packet_hash: "b".repeat(VAULT_BRIDGE_HEX_HASH_LEN),
+        block_hash: "c".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        tx_hash: "d".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        log_index: 0, confirmation_depth: 1,
+    };
+    let mut attestation = VaultBridgeWithdrawalExecutionAttestation {
+        observer_scheme: None,
+                account_grant: None,
+        attestor: root_accounts::RootAddress([4; 32]).to_string(),
+        observation_root: vault_bridge_withdrawal_execution_observation_root(&observation).unwrap(),
+        signature_hex: "ab".repeat(root_accounts::EVERYDAY.signature_len()),
+        observation,
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    attestation.validate().unwrap();
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    assert!(attestation.validate().unwrap_err().contains("signature_hex"));
+    attestation.signature_hex.truncate(MAX_TRANSFER_SIGNATURE_HEX_LEN);
+    attestation.validate().unwrap();
 }
 
 pub fn vault_bridge_withdrawal_packet_legacy_domainless_hash(
@@ -3139,6 +3249,9 @@ pub fn pftl_chain_numeric_id(chain_id: &str) -> Result<u64, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeRedemption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub redemption_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -3278,6 +3391,7 @@ impl VaultBridgeRedemption {
         let withdrawal_packet_evm_digest =
             vault_bridge_withdrawal_packet_evm_digest(&withdrawal_packet)?;
         let redemption = Self {
+            creation_intent: None,
             redemption_id,
             owner,
             owner_sequence,
@@ -3447,10 +3561,30 @@ impl VaultBridgeRedemption {
         Ok(())
     }
 
+    pub fn bind_creation_intent(&mut self, intent: root_accounts::AccountIntent) -> Result<(), String> {
+        if self.withdrawal_packet.burn_tx_id != intent.id {
+            return Err("withdrawal packet must reference its creating intent".into());
+        }
+        let id = intent.object_id(b"postfiat.vault-bridge-redemption.v2")?;
+        let mut packet = self.withdrawal_packet.clone();
+        packet.withdrawal_id.clone_from(&id);
+        let packet_hash = vault_bridge_withdrawal_packet_hash(&packet)?;
+        let digest = vault_bridge_withdrawal_packet_evm_digest(&packet)?;
+        self.withdrawal_packet = packet;
+        self.withdrawal_packet_hash = packet_hash;
+        self.withdrawal_packet_evm_digest = digest;
+        self.redemption_id = id;
+        self.creation_intent = Some(intent);
+        Ok(())
+    }
+
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate_in(Some(chain_id))?;
-        let expected =
-            vault_bridge_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?;
+        let expected = match &self.creation_intent {
+            Some(intent) if intent.id == self.withdrawal_packet.burn_tx_id => intent.object_id(b"postfiat.vault-bridge-redemption.v2")?,
+            Some(_) => return Err("vault withdrawal has an inconsistent creating intent".into()),
+            None => vault_bridge_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?,
+        };
         if self.redemption_id != expected {
             return Err(
                 "vault_bridge_redemption.redemption_id does not match chain, owner, asset, and sequence"
@@ -3488,6 +3622,9 @@ impl VaultBridgeRedemption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavRedemption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub redemption_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -3567,6 +3704,7 @@ impl NavRedemption {
         let redemption_claim = nav_amount_claim_ceil(amount, nav_per_unit, unit_scale)
             .map_err(|error| format!("nav_redemption claim invalid: {error}"))?;
         let redemption = Self {
+            creation_intent: None,
             redemption_id,
             owner,
             owner_sequence,
@@ -3640,8 +3778,10 @@ impl NavRedemption {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_id =
-            nav_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?;
+        let expected_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.nav-redemption.v2")?,
+            None => nav_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?,
+        };
         if self.redemption_id != expected_id {
             return Err(
                 "nav_redemption.redemption_id does not match chain, owner, asset, and sequence"

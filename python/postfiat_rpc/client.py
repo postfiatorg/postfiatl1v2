@@ -1252,8 +1252,10 @@ class PostFiatRpcClient:
             raise RpcProtocolError("shield_batch_orchard_deposit result must be an object")
         return result
 
-    def validators(self) -> dict[str, Any]:
-        return self._call("validators")
+    def validators(self, height: int | None = None) -> dict[str, Any]:
+        if height is None:
+            return self._call("validators")
+        return self._call("validators", {"height": height})
 
     def owned_objects(
         self,
@@ -1450,6 +1452,22 @@ class PostFiatRpcClient:
         return self._call(
             "owned_sign_v3",
             {"order_json": order_json, "validator_id": validator_id},
+        )
+
+    def owned_cancel_attest_v3(
+        self,
+        signed_order_json: str,
+        validator_id: str,
+    ) -> dict[str, Any]:
+        """Request a validator's cancel attestation for an expired FastPay v3 order.
+
+        ``signed_order_json`` is a ``FastPaySignedOrderV1`` (``operation`` plus
+        ``signed_order``). The validator locks the order's inputs to its lock id
+        before answering. Required by recovery v2 to cancel a lock.
+        """
+        return self._call(
+            "owned_cancel_attest_v3",
+            {"order_json": signed_order_json, "validator_id": validator_id},
         )
 
     def owned_apply_v3(self, cert_json: str) -> dict[str, Any]:
@@ -1691,6 +1709,25 @@ class PostFiatRpcClient:
             raise RpcProtocolError("block_vote_records result has wrong schema")
         if not isinstance(result.get("records"), list):
             raise RpcProtocolError("block_vote_records result has no records list")
+        return result
+
+    def block_attendance(self, *, from_height: int, to_height: int | None = None) -> dict[str, Any]:
+        """Per height and validator, read from blocks alone.
+
+        Each validator of a block is in its certificate, carried by a later
+        block as a signed late vote, or absent. Heights above
+        `final_through_height` may still gain a late vote.
+        """
+        if from_height < 1:
+            raise ValueError("from_height must be at least 1")
+        params: dict[str, Any] = {"from_height": from_height}
+        if to_height is not None:
+            params["to_height"] = to_height
+        result = self._call("block_attendance", params)
+        if not isinstance(result, dict) or result.get("schema") != "postfiat.block_attendance.v1":
+            raise RpcProtocolError("block_attendance result has wrong schema")
+        if not isinstance(result.get("validators"), list) or not isinstance(result.get("heights"), list):
+            raise RpcProtocolError("block_attendance result has no validators or heights list")
         return result
 
     def account_tx_index_status(self) -> AccountTxIndexStatus:
@@ -2977,7 +3014,7 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3152,7 +3189,9 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            index = offset + escrow_index
+            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3177,7 +3216,10 @@ class PostFiatRpcClient:
                 chain_id = unsigned.get("chain_id")
                 sequence = unsigned.get("sequence")
                 if isinstance(chain_id, str) and isinstance(sender, str) and isinstance(sequence, int):
-                    escrow_id = _escrow_id(chain_id, sender, sequence)
+                    escrow_id = _archive_created_object_id(
+                        transaction, tx_id, sender, b"postfiat.escrow.v2",
+                        _escrow_id(chain_id, sender, sequence),
+                    )
                 condition = operation.get("condition")
                 if isinstance(condition, str) and condition:
                     condition_hash = _escrow_condition_hash(condition)
@@ -3192,8 +3234,6 @@ class PostFiatRpcClient:
                 recipient = operation.get("owner")
             if sender != address and recipient != address:
                 continue
-            index = offset + escrow_index
-            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
             receipt = self._receipt_for_tx_id(tx_id)
             rows.append(
                 AccountTxRow(
@@ -3243,7 +3283,7 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3336,7 +3376,9 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            index = offset + offer_index
+            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3359,12 +3401,13 @@ class PostFiatRpcClient:
                 chain_id = unsigned.get("chain_id")
                 sequence = unsigned.get("sequence")
                 if isinstance(chain_id, str) and isinstance(sender, str) and isinstance(sequence, int):
-                    offer_id = _offer_id(chain_id, sender, sequence)
+                    offer_id = _archive_created_object_id(
+                        transaction, tx_id, sender, b"postfiat.offer.v2",
+                        _offer_id(chain_id, sender, sequence),
+                    )
             elif op_kind == "offer_cancel":
                 sender = operation.get("owner")
                 recipient = operation.get("owner")
-            index = offset + offer_index
-            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
             receipt = self._receipt_for_tx_id(tx_id)
             if sender == address or recipient == address:
                 rows.append(
@@ -3899,6 +3942,37 @@ def _hash_hex_domain(domain: str, payload: bytes) -> str:
     digest.update(b"\x00")
     digest.update(payload)
     return digest.hexdigest()
+
+
+def _archive_operation(unsigned: dict) -> Any:
+    """Read a flattened wire operation or its nested archive representation."""
+    operation = unsigned.get("operation")
+    if isinstance(operation, str) and unsigned.get("root_business") is not None:
+        return unsigned
+    return operation
+
+
+def _archive_created_object_id(
+    transaction: dict, tx_id: str | None, owner: str, domain: bytes, legacy_id: str
+) -> str | None:
+    """Reproduce the node's creation ID from a root intent and its finalized receipt."""
+    unsigned = transaction["unsigned"]
+    if unsigned.get("root_business") is None:
+        return legacy_id
+    public = transaction.get("public_key_hex")
+    if not isinstance(public, str) or len(public) != 128:
+        return legacy_id
+    try:
+        key = bytes.fromhex(public)
+    except ValueError:
+        return legacy_id
+    address_input = b"postfiat.address.v2\0SLH-DSA-SHA2-256s\0" + key
+    for digest in (hashlib.sha3_384, hashlib.sha384):
+        if owner == "pf" + digest(address_input).hexdigest()[:64]:
+            if not isinstance(tx_id, str) or len(tx_id) != 96 or any(c not in "0123456789abcdef" for c in tx_id):
+                return None
+            return digest(b"\x0e" + domain + bytes.fromhex(tx_id)).hexdigest()
+    return legacy_id
 
 
 def _escrow_id(chain_id: str, owner: str, owner_sequence: int) -> str:

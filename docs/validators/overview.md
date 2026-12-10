@@ -54,25 +54,49 @@ sequenceDiagram
 
 ## Releases
 
-Since 21 November 2026 `main` is the only long-lived branch and a release is
-built from a commit on `main` only; a short-lived release branch may set an
-activation height and is merged back
-([Master State](../status/master-state.md),
-[Release Process](../release-process.md)). On 27 November all six validators
-ran `pq-r3`, build `9dcb689e`, a commit of #280's branch and not of `main`;
-`main` holds #280 as the squashed, newer `b121df606`
-([Master State](../status/master-state.md)). Before it they ran `sol-exit-r3`
-(`2356caf1`, a commit on `main`); the earlier `04600868` (`release/sol-exit-r2`) was
-merged into `main` on 25 November (#234; [Network Status](../status/network-status.md)). Releases are rolled one
-validator at a time; see [Safe Validator Rollout](../runbooks/safe-validator-rollout.md).
+**Reviewed 2026-11-30.** All six observed validators run the binary published
+as [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2),
+built from `main` at `9f04bf2a2` (release sequence 3), fleet label
+`train-a-r9`. [Master State](../status/master-state.md) records the
+read and lineage; older release exceptions remain dated history.
+The release notes distinguish the scripted fleet rollout from
+`postfiat-node upgrade`, tested on a read replica and test-chain validators.
+See [Release Process](../release-process.md) and
+[Safe Validator Rollout](../runbooks/safe-validator-rollout.md).
+
+As of the 30 November source review, the release contains #334's larger
+block-log bound, RPC profiles and packaged catch-up/audit units. Its separate
+512 MiB canonical-export bound still refuses the height-2059 full snapshot;
+#350 fixes that from the release after `v0.5.0-devnet2`. The Foundation's
+30 November handoff reports public read servers and a signed full snapshot.
+Pruned seeding is still tracked in #320; neither seeding a reader nor
+publishing a release admits an outside voting validator. See
+[snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
+and [RPC Overview](../rpc/overview.md).
 
 ## Current Tooling
 
 Main includes `postfiat-node validator-signer-serve` and
 `rpc-serve --finality-signer-socket`: the software key stays in a separate
 process, with Unix-socket peer-UID checks and no key-file fallback in socket
-mode, and a durable double-sign guard. Its deployment under two users remains
-open. This does not establish deployment on the recorded fleet. Use the
+mode, and a durable double-sign guard. Since #364,
+`deployment-validator-units-stage` writes the separate-signer units by
+default, with the key outside the node's data directory; `--signer-shape
+key-file` keeps key-file units for local test networks
+([move guide](../runbooks/validator-signer-move.md)). Its deployment under two
+users remains open. This does not establish deployment on the recorded fleet.
+Since #423 and #432, `safe_rollout` installs a staged signer unit, starts it
+before transport and RPC, and checks the roster of a two-user host from the
+signer's own directory ([Safe Validator Rollout](../runbooks/safe-validator-rollout.md)).
+Since #390, chain creation writes no spendable faucet key into a validator
+data directory, and release builds have no `faucet` command or RPC method;
+since #418, `init` needs an explicit faucet target and release transfers an
+explicit key file outside the data directory
+([faucet runbook](../runbooks/faucet-testnet-transactions.md)). Since #374,
+`postfiat-node transport-validator-node` runs the transport service with a
+block loop, so validators propose blocks and change view on their own timers
+([Public Operator Runbook](../runbooks/public-operator-runbook.md)); the
+recorded fleet's release predates it. Use the
 [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process)
 and [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md)
 for the remaining checks.

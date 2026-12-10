@@ -751,14 +751,17 @@ function create(runtime) {
             endpoint = selected.endpoint;
             proxyRoute = selected.route || null;
         }
-        const outbound = runtime.requestWithProxyReadiness(request, proxyRoute);
+        const timeoutMs = (
+            request.method === ATOMIC_FINALITY_METHOD
+            && Number.isFinite(runtime.FINALITY_TCP_TIMEOUT_MS)
+        ) ? runtime.FINALITY_TCP_TIMEOUT_MS : runtime.TCP_TIMEOUT_MS;
         const response = await rpcRequest(
             endpoint.host,
             endpoint.port,
-            outbound,
-            runtime.TCP_TIMEOUT_MS,
+            request,
+            timeoutMs,
         );
-        return { outbound, response, proxyRoute, endpoint };
+        return { outbound: request, response, proxyRoute, endpoint };
     }
 
     async function executeAtomicNavswapQuote(body = {}, rpcRequest = runtime.rpcTcpRequest) {
@@ -819,7 +822,6 @@ function create(runtime) {
     async function executeAtomicNavswapRun(body = {}, rpcRequest = runtime.rpcTcpRequest) {
         let outbound = null;
         let quoteBinding = null;
-        let routeCachePrimed = false;
         try {
             assertAtomicRoute(body);
             assertNoAtomicPrivateMaterial(body);
@@ -876,33 +878,8 @@ function create(runtime) {
             }
             if (response.ok === true) {
                 finalityResponseBinding(response, signed, quoteBinding, id, expectedTxId);
-                if (forwarded.proxyRoute) {
-                    try {
-                        const responseLine = JSON.stringify(response);
-                        if (typeof runtime.clearFastpayFleetStatusCache === 'function') {
-                            runtime.clearFastpayFleetStatusCache();
-                        }
-                        if (typeof runtime.rememberFinalizedReadEndpoint === 'function') {
-                            runtime.rememberFinalizedReadEndpoint(responseLine, {
-                                endpoint: forwarded.endpoint,
-                                route: forwarded.proxyRoute,
-                            });
-                        }
-                        if (typeof runtime.primeNextProposerRouteCacheFromResponse === 'function') {
-                            routeCachePrimed = Boolean(
-                                runtime.primeNextProposerRouteCacheFromResponse(
-                                    responseLine,
-                                    forwarded.proxyRoute,
-                                    { warmReadiness: true },
-                                ),
-                            );
-                        }
-                    } catch (_cacheError) {
-                        routeCachePrimed = false;
-                        if (typeof runtime.invalidateProposerRouteCache === 'function') {
-                            runtime.invalidateProposerRouteCache();
-                        }
-                    }
+                if (typeof runtime.clearFastpayFleetStatusCache === 'function') {
+                    runtime.clearFastpayFleetStatusCache();
                 }
             }
             const state = atomicResponseState(response);
@@ -921,7 +898,6 @@ function create(runtime) {
                 rpc_response: response,
                 quote_binding: quoteBinding,
                 proxy_route: forwarded.proxyRoute,
-                next_proposer_route_cache_primed: routeCachePrimed,
                 proxy_configuration: proxyConfiguration.configuration,
                 proxy_configuration_hash: proxyConfiguration.configuration_hash,
                 custody_boundary: 'dual_wallet_local_signing_only',

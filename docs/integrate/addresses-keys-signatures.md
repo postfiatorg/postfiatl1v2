@@ -46,9 +46,9 @@ address = "pf" + lowercase_hex( SHA3-384( "postfiat.address.v1" || 0x00 || publi
 RPC submission, mempool admission and the wallet SDK reject noncanonical
 recipient fields. Execution enforces the same rule only after governance
 activates `recipient_format_v2_activation_height`; historical execution stays
-unchanged before that height. This source is in the running build
-(`9dcb689e`, `pq-r3`, on 27 November; it was in `2356caf1` and `04600868` before it);
-whether governance has set the height on the devnet is not recorded here.
+unchanged before that height. As checked on 30 November 2026, this source is
+included in `v0.5.0-devnet2` (`9f04bf2a2`), whose binary hash the fleet reports.
+The status/server_info read does not establish that governance activation height.
 
 Use the published parser and checksum rather than lowercasing arbitrary input:
 normalizing before checking the checksum would hide a mistyped mixed-case address.

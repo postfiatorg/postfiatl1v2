@@ -134,8 +134,8 @@ caps.
   `release/sol-exit-r2` (build `04600868`, live from 24 November) and is on
   `main` since #234. From 25 November the validators ran `sol-exit-r3`
   (`2356caf1`), in which a Solana exit payout or refund settles with five of
-  six validators; since the evening of 26 November they run `pq-r3`
-  (`9dcb689e`), whose source descends from `2356caf1`
+  six validators. The 30 November 2026 read found `v0.5.0-devnet2`
+  (`9f04bf2a`) on all six, superseding the 27 November `pq-r3` observation
   ([Network Status](../status/network-status.md)).
 - **When the route is open.** Since 26 November proofs are made only during a
   daily proving session, planned for 17:00 to 19:00 UTC; outside it Solana

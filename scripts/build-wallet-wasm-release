@@ -15,7 +15,7 @@ command -v "$WASM_PACK" >/dev/null 2>&1 || {
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--remap-path-prefix=${HOME}=/build/home"
 
 cd "$REPO_ROOT"
-"$WASM_PACK" build crates/wallet_wasm --target web --out-dir pkg --release
+"$WASM_PACK" build crates/wallet_wasm --target web --out-dir pkg --release "$@"
 
 for destination in wallet-web/src/wasm wallet-extension/wasm; do
   install -m 0644 crates/wallet_wasm/pkg/postfiat_wallet_wasm.js "$destination/"

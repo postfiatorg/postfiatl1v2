@@ -421,9 +421,7 @@ pub(super) fn asset_row(
         precision: asset.map(|asset| asset.precision),
         requires_authorization: asset.map(|asset| asset.requires_authorization),
         proof_profile_id: ledger
-            .nav_assets
-            .iter()
-            .find(|nav| nav.asset_id == asset_id)
+            .nav_asset(&asset_id)
             .map(|nav| nav.proof_profile.clone()),
     }
 }

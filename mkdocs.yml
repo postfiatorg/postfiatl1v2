@@ -8,6 +8,7 @@ site_dir: site
 use_directory_urls: true
 exclude_docs: |
   archive/**
+  deferred-plans/**
   examples/**
   references/**
   handoffs/README.md
@@ -23,7 +24,10 @@ exclude_docs: |
   !specs/wallet-exchange-custody-model.md
   !specs/wallet-mnemonic-design.md
   !specs/fast-validator-reads-20261124.md
+  !specs/network-benchmark-v1.md
+  !specs/validator-set-size-v1.md
   !specs/message-protocol-v1.md
+  !specs/consensus-compact-vote-v1.md
   status/**
   !status/README.md
   !status/network-status.md
@@ -32,6 +36,7 @@ exclude_docs: |
   !status/chain-state-current.md
   !status/testnet-path.md
   !status/release-gate-inventory.md
+  !status/code-quality-baseline.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -39,6 +44,7 @@ exclude_docs: |
   navcoin-sp1-verifier.md
   whip-harness.md
   whitepaper1_update.md
+  whitepaper_legacy.md
   governance/*/**
   governance/*.json
   governance/ai_governance_red_team_plan.md
@@ -46,7 +52,6 @@ exclude_docs: |
   governance/cobalt-canonical-mode.md
   governance/cobalt-controlled-testnet-plan.md
   governance/full-cobalt-shipping-plan.md
-not_in_nav: |
   governance/deterministic-governance-agent-bounded-*.md
   governance/deterministic-governance-agent-gate-*.md
   governance/deterministic-governance-agent-governance-queue-handoff.md
@@ -66,6 +71,12 @@ not_in_nav: |
   governance/validator-evidence-public-url-domain-gate.md
   governance/validator-evidence-qwen-*.md
   governance/validator-evidence-source-authorization.md
+  business/arc-audit-scope-20260902.md
+  business/arc-grant-claim-classification-20260902.md
+  business/pfusdc-arc-grant-proposal-20260828-v3.md
+  business/pfusdc-on-arc-20260902.md
+  evidence/arc-mvp-20260828/**
+  evidence/pq-private-payments-m*/**
 
 theme:
   name: material
@@ -207,15 +218,21 @@ nav:
           - Operator Day Two: runbooks/operator-day-two.md
           - Incident Response: runbooks/incident-response.md
           - Safe Validator Rollout: runbooks/safe-validator-rollout.md
+          - Quorum Delivery Rollout: runbooks/quorum-delivery-rollout.md
           - Signed Deployment Manifest: runbooks/signed-deployment-manifest.md
           - Signed Validator Snapshot Recovery: runbooks/signed-validator-snapshot-recovery.md
           - Public RPC Operator Policy: runbooks/public-rpc-operator-policy.md
           - Two-User Signer Deploy Sheet: runbooks/validator-signer-two-user-deploy-sheet.md
+          - Run a Validator with a Separate Signer: runbooks/validator-signer-move.md
           - Validator Identity Packets: runbooks/validator-identity-packets.md
           - Task Node L1 Validator Binding: runbooks/tasknode-l1-validator-binding.md
           - Faucet Testnet Transactions: runbooks/faucet-testnet-transactions.md
           - Ingress Permit Activation: runbooks/ingress-permit-activation.md
           - External Lane Export Root Activation: runbooks/external-lane-export-root-activation.md
+          - NAVCoin Vault Safety v1 Activation: runbooks/navcoin-vault-safety-v1-activation.md
+          - Governance BFT Quorum v1 Activation: runbooks/governance-bft-quorum-v1-activation.md
+          - Consensus v2 Timeout-QC Merge Activation: runbooks/consensus-v2-timeout-qc-merge.md
+          - FastPay Committee Next Epoch: runbooks/fastpay-committee-next-epoch.md
           - Lane Base Sepolia Dry Run: runbooks/lane-base-sepolia-dry-run.md
           - Prover Credit Alert: runbooks/prover-credit-alert.md
   - Security:
@@ -272,7 +289,10 @@ nav:
       - Plaintext Key File Boundary: specs/plaintext-key-file-boundary.md
       - Wallet Mnemonic Design: specs/wallet-mnemonic-design.md
       - Fast Validator Reads (2026-11-24): specs/fast-validator-reads-20261124.md
+      - Network Benchmark v1: specs/network-benchmark-v1.md
+      - Validator Set Size v1: specs/validator-set-size-v1.md
       - Message Protocol v1 (Contract C1): specs/message-protocol-v1.md
+      - Consensus Compact Vote Format v1: specs/consensus-compact-vote-v1.md
       - Account History Index Runbook: runbooks/account-tx-index.md
       - Evidence:
           - Index: evidence/index.md
@@ -290,6 +310,7 @@ nav:
       - Reviews: review/README.md
       - Postmortems: postmortems/README.md
       - Status Log: status/README.md
+      - Code Quality Baseline: status/code-quality-baseline.md
 
 plugins:
   - search

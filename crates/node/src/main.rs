@@ -19,6 +19,7 @@ include!("finality_view_recovery.rs");
 include!("atomic_swap_rpc_server.rs");
 mod fastswap_service;
 mod rpc_dispatch;
+mod validator_loop;
 use rpc_dispatch::run_rpc;
 include!("main_parts/runtime_helpers.rs");
 include!("main_parts/tests.rs");

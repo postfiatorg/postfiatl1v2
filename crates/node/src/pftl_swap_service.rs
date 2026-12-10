@@ -240,6 +240,59 @@ pub struct SignedPftlSwapIntentV1 {
 }
 
 impl SignedPftlSwapIntentV1 {
+    pub fn verify_at(&self, data_dir: &Path) -> io::Result<()> {
+        let store = NodeStore::new(data_dir);
+        let genesis = store.read_genesis()?;
+        if genesis.root_account_hash.is_none() {
+            return self.verify();
+        }
+        let scheme = postfiat_types::root_accounts::everyday_scheme(&self.algorithm_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsupported swap principal scheme",
+                )
+            })?;
+        if self.schema != PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1
+            || self.algorithm_id != scheme.algorithm_id()
+            || self.intent.chain_id != genesis.chain_id
+            || self.intent.protocol_version != genesis.protocol_version
+            || self.intent.genesis_hash != genesis_hash(&genesis)
+            || !postfiat_types::root_accounts::RootAddress::is_canonical(&self.intent.principal)
+            || self.public_key_hex.len() != 2 * scheme.public_key_len()
+            || self.signature_hex.len() != 2 * scheme.signature_len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid root-profile intent",
+            ));
+        }
+        let ledger = store.read_ledger()?;
+        let public = hex_to_bytes(&self.public_key_hex).map_err(invalid_data)?;
+        let signature = hex_to_bytes(&self.signature_hex).map_err(invalid_data)?;
+        let height = crate::next_block_height_from_chain_tip(&store, &genesis)?;
+        if !ledger.allows_appointment(scheme, height)
+            || ledger
+                .account(&self.intent.principal)
+                .is_some_and(|a| a.spending_guard_enabled())
+            || !postfiat_execution::verify_lane_account(
+                &ledger,
+                &self.intent.principal,
+                &self.algorithm_id,
+                &public,
+                PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
+                &self.intent.signing_bytes()?,
+                &signature,
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid appointed swap principal",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         if self.schema != PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1
             || self.algorithm_id != ML_DSA_65_ALGORITHM
@@ -289,6 +342,64 @@ impl SignedPftlSwapIntentV1 {
             &serde_json::to_vec(self).map_err(invalid_data)?,
         ))
     }
+}
+
+/// Sign with a wallet backup only after the local genesis, owner and epoch agree.
+#[cfg(feature = "new-devnet-accounts")]
+pub fn sign_pftl_swap_intent_with_appointment(
+    data_dir: &Path,
+    backup: &postfiat_rpc_sdk::root_accounts::EverydayBackup,
+    intent: PftlSwapIntentV1,
+) -> io::Result<SignedPftlSwapIntentV1> {
+    use postfiat_types::root_accounts::everyday_lane_context;
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let key = backup
+        .restore()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let public_key_hex = bytes_to_hex(&key.public_key);
+    let ledger = store.read_ledger()?;
+    let account = ledger
+        .account(&intent.principal)
+        .filter(|a| a.public_key_hex.as_ref() == Some(&public_key_hex))
+        .and_then(|a| a.root_authority.as_ref())
+        .filter(|a| a.epoch > 0 && a.everyday_scheme == key.scheme.algorithm_id())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "wallet key is not the appointed PFTL principal",
+            )
+        })?;
+    if !ledger.allows_appointment(
+        key.scheme,
+        crate::next_block_height_from_chain_tip(&store, &genesis)?,
+    ) || ledger
+        .account(&intent.principal)
+        .is_some_and(|a| a.spending_guard_enabled())
+        || genesis.root_account_hash.is_none()
+        || intent.chain_id != genesis.chain_id
+        || intent.genesis_hash != genesis_hash(&genesis)
+        || intent.protocol_version != genesis.protocol_version
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PFTL intent domain differs from local genesis",
+        ));
+    }
+    let signature = postfiat_crypto_provider::signature::sign(
+        key.scheme,
+        &key.private_key,
+        &everyday_lane_context(PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1, account.epoch),
+        &intent.signing_bytes()?,
+    )
+    .map_err(invalid_data)?;
+    Ok(SignedPftlSwapIntentV1 {
+        schema: PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1.into(),
+        intent,
+        algorithm_id: key.scheme.algorithm_id().into(),
+        public_key_hex,
+        signature_hex: bytes_to_hex(&signature),
+    })
 }
 
 pub fn sign_pftl_swap_intent_with_key_file(
@@ -425,9 +536,7 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+        .pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PFTL swap route missing"))?;
     route.validate().map_err(|error| {
         io::Error::new(
@@ -513,13 +622,26 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
             "PFTL swap NAV mark is stale",
         ));
     }
-    let base_settlement_atoms = required_vault_bridge_settlement_atoms(
+    // Inflows round the base value up. A redemption pays out of the vault:
+    // from navcoin_vault_safety_v1 it rounds down, so the quote follows the
+    // governed rule at the height it executes.
+    let vault_safety_activation = governance.navcoin_vault_safety_v1_activation_height();
+    let base_rounding = match options.request.direction {
+        PftlSwapDirection::Issue => postfiat_execution::SettlementRounding::Ceil,
+        PftlSwapDirection::Redeem => postfiat_execution::SettlementRounding::vault_outflow(
+            AssetExecutionCompatibility::strict()
+                .with_navcoin_vault_safety_v1_activation_height(vault_safety_activation),
+            execution_height,
+        ),
+    };
+    let base_settlement_atoms = postfiat_execution::vault_bridge_settlement_atoms(
         nav_amount,
         native_definition.precision,
         nav_asset.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
+        base_rounding,
     )
     .map_err(|(code, message)| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{code}: {message}"))
@@ -576,9 +698,18 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
         .height
         .checked_add(options.quote_ttl_blocks)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "quote expiry overflow"))?;
-    let expiry_height = ttl_expiry
+    let mut expiry_height = ttl_expiry
         .min(policy.expires_at_height)
         .min(nav_fresh_until);
+    // A redemption quoted with ceil must not stay valid into the activation
+    // height, where the same order needs the floor output.
+    if options.request.direction == PftlSwapDirection::Redeem {
+        if let Some(activation) =
+            vault_safety_activation.filter(|height| *height > execution_height)
+        {
+            expiry_height = expiry_height.min(activation - 1);
+        }
+    }
     if expiry_height <= tip.height {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -912,6 +1043,22 @@ pub fn find_pftl_swap_intent_replay(
     signed_intent: &SignedPftlSwapIntentV1,
 ) -> io::Result<Option<PftlSwapJournalEntry>> {
     signed_intent.verify()?;
+    lookup_pftl_swap_intent(path, signed_intent)
+}
+
+pub fn find_pftl_swap_intent_replay_at(
+    path: &Path,
+    data_dir: &Path,
+    signed_intent: &SignedPftlSwapIntentV1,
+) -> io::Result<Option<PftlSwapJournalEntry>> {
+    signed_intent.verify_at(data_dir)?;
+    lookup_pftl_swap_intent(path, signed_intent)
+}
+
+fn lookup_pftl_swap_intent(
+    path: &Path,
+    signed_intent: &SignedPftlSwapIntentV1,
+) -> io::Result<Option<PftlSwapJournalEntry>> {
     let Some(existing) = load_pftl_swap_journal(path)?
         .entries
         .get(&signed_intent.intent.idempotency_key)
@@ -1032,8 +1179,7 @@ pub fn authorize_and_journal_pftl_swap_intent(
     expected_wallet_id: &str,
     execution_height: u64,
 ) -> io::Result<(PftlSwapJournalEntry, bool)> {
-    signed_intent.verify()?;
-    if let Some(existing) = find_pftl_swap_intent_replay(path, signed_intent)? {
+    if let Some(existing) = find_pftl_swap_intent_replay_at(path, data_dir, signed_intent)? {
         return Ok((existing, true));
     }
     signed_intent
@@ -1433,9 +1579,11 @@ fn pftl_swap_lower_hex(value: &str, length: usize) -> bool {
 }
 
 fn pftl_swap_postfiat_address(value: &str) -> bool {
-    value
-        .strip_prefix("pf")
-        .is_some_and(|payload| pftl_swap_lower_hex(payload, 40))
+    (cfg!(feature = "new-devnet-accounts")
+        && postfiat_types::root_accounts::RootAddress::is_canonical(value))
+        || value
+            .strip_prefix("pf")
+            .is_some_and(|payload| pftl_swap_lower_hex(payload, 40))
 }
 
 fn pftl_swap_mul_div_ceil(value: u64, multiplier: u32, denominator: u32) -> io::Result<u64> {

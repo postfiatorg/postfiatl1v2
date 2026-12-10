@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Measure workspace Rust code-quality and lint debt against repository standards.
+
+Implements the STEP 1 baseline inventory: counts per-crate file sizes, wide lines,
+`#[allow]` / `#[expect]`, `include!`, production `unwrap`/`expect`/`panic`,
+`Result<_, String>` signatures, module doc headers (`//!`), crate READMEs,
+workspace lint inheritance, and optional clippy warning totals for stricter lints.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+ALLOW_RE = re.compile(r"#!?\[allow\(")
+EXPECT_ATTR_RE = re.compile(r"#!?\[expect\(")
+INCLUDE_RE = re.compile(r"\binclude!\s*\(")
+UNWRAP_RE = re.compile(r"\.unwrap\s*\(")
+EXPECT_CALL_RE = re.compile(r"\.expect\s*\(")
+PANIC_RE = re.compile(r"\bpanic!\s*\(")
+RESULT_STRING_RE = re.compile(r"Result\s*<[^>\n]+,\s*String\s*>")
+IGNORE_RE = re.compile(r"#\[ignore(?:\s*=|\s*\(|\s*\])")
+SLEEP_RE = re.compile(r"\b(?:thread::sleep|tokio::time::sleep)\s*\(")
+CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
+FN_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*")
+
+
+def is_test_path(rel: Path) -> bool:
+    parts = rel.parts
+    if "tests" in parts or "benches" in parts or "examples" in parts:
+        return True
+    name = rel.name
+    return name.endswith("_tests.rs") or name == "tests.rs" or name.startswith("test_")
+
+
+def split_prod_lines(rel: Path, lines: list[str]) -> list[str]:
+    if is_test_path(rel):
+        return []
+    prod: list[str] = []
+    for idx, line in enumerate(lines):
+        if CFG_TEST_RE.match(line):
+            # Look ahead briefly for `mod tests` or `include!`.
+            window = "\n".join(lines[idx : idx + 4])
+            if re.search(r"\bmod\s+\w*test|\binclude!\s*\(", window):
+                break
+        prod.append(line)
+    return prod
+
+
+def measure_crate(crate_dir: Path) -> dict[str, object]:
+    rs_files = sorted(crate_dir.rglob("*.rs"))
+    cargo_toml = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf-8"))
+    inherits_lints = bool(cargo_toml.get("lints", {}).get("workspace", False))
+    has_readme = (crate_dir / "README.md").is_file()
+
+    files = len(rs_files)
+    total_lines = 0
+    prod_lines = 0
+    files_over_1000 = 0
+    files_over_2000 = 0
+    lines_over_100 = 0
+    lines_over_120 = 0
+    allows = 0
+    expects_attr = 0
+    includes = 0
+    prod_unwrap = 0
+    prod_expect = 0
+    prod_panic = 0
+    result_string = 0
+    ignored_tests = 0
+    sleeps = 0
+    files_with_header = 0
+
+    for rs in rs_files:
+        rel = rs.relative_to(crate_dir)
+        text = rs.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        n = len(lines)
+        total_lines += n
+        if n > 1000:
+            files_over_1000 += 1
+        if n > 2000:
+            files_over_2000 += 1
+        for line in lines:
+            width = len(line)
+            if width > 100:
+                lines_over_100 += 1
+            if width > 120:
+                lines_over_120 += 1
+        if any(l.lstrip().startswith("//!") for l in lines[:25]):
+            files_with_header += 1
+        allows += len(ALLOW_RE.findall(text))
+        expects_attr += len(EXPECT_ATTR_RE.findall(text))
+        includes += len(INCLUDE_RE.findall(text))
+        ignored_tests += len(IGNORE_RE.findall(text))
+        sleeps += len(SLEEP_RE.findall(text))
+
+        p_lines = split_prod_lines(rel, lines)
+        prod_lines += len(p_lines)
+        p_text = "\n".join(p_lines)
+        prod_unwrap += len(UNWRAP_RE.findall(p_text))
+        prod_expect += len(EXPECT_CALL_RE.findall(p_text))
+        prod_panic += len(PANIC_RE.findall(p_text))
+        result_string += len(RESULT_STRING_RE.findall(p_text))
+
+    return {
+        "crate": crate_dir.name,
+        "files": files,
+        "lines": total_lines,
+        "prod_lines": prod_lines,
+        "gt_1000": files_over_1000,
+        "gt_2000": files_over_2000,
+        "col_gt_100": lines_over_100,
+        "col_gt_120": lines_over_120,
+        "allow": allows,
+        "expect_attr": expects_attr,
+        "include": includes,
+        "prod_unwrap": prod_unwrap,
+        "prod_expect": prod_expect,
+        "prod_panic": prod_panic,
+        "result_string": result_string,
+        "ignored_tests": ignored_tests,
+        "sleeps": sleeps,
+        "header_files": files_with_header,
+        "readme": has_readme,
+        "workspace_lints": inherits_lints,
+    }
+
+
+def run_clippy_debt() -> dict[str, int]:
+    cmd = [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--lib",
+        "--bins",
+        "--message-format=json",
+        "--",
+        "-W",
+        "clippy::too_many_lines",
+        "-W",
+        "clippy::unwrap_used",
+        "-W",
+        "clippy::expect_used",
+        "-W",
+        "missing_docs",
+    ]
+    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise SystemExit(f"cargo clippy exited with code {proc.returncode}")
+    counts: Counter[str] = Counter()
+    for line in proc.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message", {})
+        code = (msg.get("code") or {}).get("code")
+        if code in {
+            "clippy::too_many_lines",
+            "clippy::unwrap_used",
+            "clippy::expect_used",
+            "missing_docs",
+        }:
+            counts[code] += 1
+    return dict(sorted(counts.items()))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
+    parser.add_argument(
+        "--with-clippy",
+        action="store_true",
+        help="Also run cargo clippy with pedantic debt lints (too_many_lines, unwrap_used, expect_used, missing_docs).",
+    )
+    args = parser.parse_args()
+
+    ws = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    members = list(ws["workspace"]["members"])
+    rows = [measure_crate(ROOT / m) for m in members]
+    rows.sort(key=lambda r: int(r["lines"]), reverse=True)
+
+    totals = {
+        k: sum(int(r[k]) for r in rows)
+        for k in (
+            "files",
+            "lines",
+            "prod_lines",
+            "gt_1000",
+            "gt_2000",
+            "col_gt_100",
+            "col_gt_120",
+            "allow",
+            "expect_attr",
+            "include",
+            "prod_unwrap",
+            "prod_expect",
+            "prod_panic",
+            "result_string",
+            "ignored_tests",
+            "sleeps",
+            "header_files",
+        )
+    }
+    totals["crates"] = len(rows)
+    totals["readmes"] = sum(1 for r in rows if r["readme"])
+    totals["workspace_lints"] = sum(1 for r in rows if r["workspace_lints"])
+
+    clippy_counts = run_clippy_debt() if args.with_clippy else None
+
+    if args.json:
+        payload: dict[str, object] = {"totals": totals, "crates": rows}
+        if clippy_counts is not None:
+            payload["clippy_debt"] = clippy_counts
+        json.dump(payload, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    print(
+        "| crate | files | lines | >1000 | allow | include! | p.unwrap | p.expect | p.panic | Result<String> | README | ws lints |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
+    for r in rows:
+        print(
+            f"| `{r['crate']}` | {r['files']} | {r['lines']} | {r['gt_1000']} | {r['allow']} "
+            f"| {r['include']} | {r['prod_unwrap']} | {r['prod_expect']} | {r['prod_panic']} "
+            f"| {r['result_string']} | {'yes' if r['readme'] else 'no'} | {'yes' if r['workspace_lints'] else 'no'} |"
+        )
+    print(
+        f"| **Total ({totals['crates']} crates)** | **{totals['files']}** | **{totals['lines']}** "
+        f"| **{totals['gt_1000']}** | **{totals['allow']}** | **{totals['include']}** "
+        f"| **{totals['prod_unwrap']}** | **{totals['prod_expect']}** | **{totals['prod_panic']}** "
+        f"| **{totals['result_string']}** | **{totals['readmes']}/{totals['crates']}** "
+        f"| **{totals['workspace_lints']}/{totals['crates']}** |"
+    )
+    if clippy_counts is not None:
+        print("\nClippy debt (`--lib --bins`):")
+        for lint, count in clippy_counts.items():
+            print(f"- `{lint}`: {count}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
