@@ -975,6 +975,7 @@ fn unsigned_transfer_validation_rejects_malformed_fields() {
         amount: 1,
         fee: 1,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     assert!(transfer.validate().is_ok());
 
@@ -1016,6 +1017,7 @@ fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
         amount: 1,
         fee: 1,
         sequence: 1,
+        orchard_deposit_binding: None,
     };
     let mut transfer = SignedTransfer {
         unsigned,
@@ -1073,6 +1075,7 @@ fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
             amount: 1,
             fee: 30,
             sequence: 1,
+            orchard_deposit_binding: None,
         },
         algorithm_id: "ML-DSA-87".to_string(),
         public_key_hex: "a".repeat(5_184),
@@ -1226,6 +1229,7 @@ fn legacy_transfer_signing_bytes_are_unchanged() {
         amount: 25,
         fee: 3,
         sequence: 7,
+        orchard_deposit_binding: None,
     };
 
     let expected = format!(
@@ -4618,4 +4622,172 @@ fn solana_deposit_public_values_versions_legacy_and_v3_root_magics() {
         SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1011))).is_err()
     );
     assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP9", &[0xcd; 32], None)).is_err());
+}
+
+fn orchard_deposit_binding_test_transfer(binding: Option<String>) -> UnsignedTransfer {
+    UnsignedTransfer {
+        everyday_intent: None,
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "a".repeat(96),
+        protocol_version: 1,
+        address_namespace: ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: "ML-DSA-65".to_string(),
+        from: "pfsender00000000000000000000000000000000".to_string(),
+        to: "pffee000000000000000000000000000000000000".to_string(),
+        amount: 25,
+        fee: 3,
+        sequence: 7,
+        orchard_deposit_binding: binding,
+    }
+}
+
+/// An unbound transfer keeps its historical signing bytes and JSON; a bound one
+/// signs the binding under its own domain tag.
+#[test]
+fn transfer_orchard_deposit_binding_is_signed_and_absent_from_legacy_bytes() {
+    let legacy = orchard_deposit_binding_test_transfer(None);
+    let legacy_json = serde_json::to_string(&legacy).expect("serialize legacy transfer");
+    assert!(!legacy_json.contains("orchard_deposit_binding"));
+    assert!(legacy.signing_bytes().ends_with(b"sequence=7\n"));
+    assert_eq!(
+        serde_json::from_str::<UnsignedTransfer>(&legacy_json).expect("parse legacy transfer"),
+        legacy
+    );
+
+    let bound = orchard_deposit_binding_test_transfer(Some("1f".repeat(48)));
+    bound.validate().expect("bound transfer validates");
+    let mut expected = legacy.signing_bytes();
+    expected.extend_from_slice(ORCHARD_DEPOSIT_BINDING_SIGNING_DOMAIN);
+    expected.extend_from_slice("1f".repeat(48).as_bytes());
+    expected.push(b'\n');
+    assert_eq!(bound.signing_bytes(), expected);
+    let other = orchard_deposit_binding_test_transfer(Some("2e".repeat(48)));
+    assert_ne!(bound.signing_bytes(), other.signing_bytes());
+
+    let bound_json = serde_json::to_string(&bound).expect("serialize bound transfer");
+    assert_eq!(
+        serde_json::from_str::<UnsignedTransfer>(&bound_json).expect("parse bound transfer"),
+        bound
+    );
+    for malformed in ["1f".repeat(47), "1F".repeat(48), "zz".repeat(48)] {
+        assert!(orchard_deposit_binding_test_transfer(Some(malformed))
+            .validate()
+            .is_err());
+    }
+}
+
+/// The signed delivery travels on every build once set, and a plain burn keeps
+/// its historical JSON and signing bytes.
+#[test]
+fn asset_burn_orchard_delivery_roundtrips_and_is_absent_from_legacy_bytes() {
+    let burn = |orchard_delivery: Option<String>| AssetBurnOperation {
+        orchard_delivery,
+        owner: "pfowner000000000000000000000000000000000".to_string(),
+        issuer: "pfissuer00000000000000000000000000000000".to_string(),
+        asset_id: "ab".repeat(ISSUED_ASSET_ID_HEX_LEN / 2),
+        amount: 10,
+    };
+    let plain = burn(None);
+    let plain_json = serde_json::to_string(&plain).expect("serialize plain burn");
+    assert!(!plain_json.contains("orchard_delivery"));
+    assert_eq!(
+        plain.signing_bytes(),
+        format!(
+            "owner=pfowner000000000000000000000000000000000\nissuer=pfissuer00000000000000000000000000000000\nasset_id={}\namount=10\n",
+            "ab".repeat(ISSUED_ASSET_ID_HEX_LEN / 2)
+        )
+        .into_bytes()
+    );
+
+    let bound = burn(Some("3c".repeat(48)));
+    bound.validate().expect("bound burn validates");
+    let bound_json = serde_json::to_string(&bound).expect("serialize bound burn");
+    let parsed: AssetBurnOperation = serde_json::from_str(&bound_json).expect("parse bound burn");
+    assert_eq!(parsed, bound);
+    assert_ne!(bound.signing_bytes(), plain.signing_bytes());
+    assert_ne!(
+        bound.signing_bytes(),
+        burn(Some("4d".repeat(48))).signing_bytes()
+    );
+}
+
+/// Absent from legacy genesis files (bytes and hash unchanged), on from the
+/// first block of a new chain, and governed with the earliest height winning.
+#[test]
+fn orchard_deposit_binding_v1_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    assert_eq!(genesis.orchard_deposit_binding_v1_activation_height, None);
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("orchard_deposit_binding_v1_activation_height"));
+    assert_eq!(
+        Genesis::new_with_validator_count("postfiat-local", 4)
+            .orchard_deposit_binding_v1_activation_height,
+        None
+    );
+    let fresh = Genesis::for_new_chain("postfiat-local", 4);
+    assert_eq!(fresh.orchard_deposit_binding_v1_activation_height, Some(1));
+    fresh.validate().expect("new-chain genesis validates");
+    let reparsed: Genesis =
+        serde_json::from_str(&fresh.to_json().expect("serialize new genesis")).expect("parse");
+    assert_eq!(reparsed.orchard_deposit_binding_v1_activation_height, Some(1));
+
+    let mut zero = genesis.clone();
+    zero.orchard_deposit_binding_v1_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+    let mut set = genesis.clone();
+    set.orchard_deposit_binding_v1_activation_height = Some(100);
+    set.validate().expect("positive genesis height validates");
+
+    let amendment = |value: u32| GovernanceAmendment {
+        amendment_id: format!("amend-{value}"),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: format!("p-{value}"),
+        certificate_id: format!("c-{value}"),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    };
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        None
+    );
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(amendment(200));
+    assert_eq!(governance.orchard_deposit_binding_v1_activation_height(), Some(200));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        Some(200)
+    );
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(amendment(50));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&set, &governance),
+        Some(50)
+    );
+    // One-way: a later or zero amendment cannot move or unset the height.
+    governance.apply(amendment(900));
+    governance.apply(amendment(0));
+    assert_eq!(
+        orchard_deposit_binding_v1_activation_height(&genesis, &governance),
+        Some(50)
+    );
 }

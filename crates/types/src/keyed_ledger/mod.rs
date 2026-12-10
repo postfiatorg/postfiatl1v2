@@ -597,5 +597,6 @@ schema! {
     scalar {
         28 => fastpay_recovery_policy,
         41 => fastswap_activation_height,
+        60 => fastpay_mint_version,
     }
 }

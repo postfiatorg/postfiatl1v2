@@ -1337,7 +1337,7 @@ fn validate_vault_bridge_deposit_status(status: &str) -> Result<(), String> {
     match status {
         VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
         | VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED
-        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => Ok(()),
+        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => Ok(()),
         _ => Err(
             "vault_bridge_deposit.status must be pending, challenged, or finalized".to_string(),
         ),
@@ -3859,6 +3859,9 @@ pub struct LedgerState {
     pub fastpay_recovery_reveals: LedgerVec<FastPayRecoveryRevealV1>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub fastpay_version_fences: LedgerVec<FastPayVersionFenceV1>,
+    /// New objects start above every input version whose replay fence was pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_mint_version: Option<u64>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub fast_lane_reserves: LedgerVec<FastLaneReserveBalanceV1>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]

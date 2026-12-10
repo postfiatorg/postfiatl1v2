@@ -249,6 +249,7 @@ pub fn root_wallet_sign_transfer(
         amount: quote.amount,
         fee: quote.minimum_fee,
         sequence: quote.sequence,
+        orchard_deposit_binding: None,
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned transfer encode: {e}")))?;
@@ -291,6 +292,7 @@ pub fn root_wallet_sign_transfer_fields(
         amount: fields.amount,
         fee: fields.fee,
         sequence: fields.sequence,
+        orchard_deposit_binding: None,
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned transfer encode: {e}")))?;

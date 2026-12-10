@@ -586,6 +586,7 @@ impl LocalChain {
             amount: quote.amount,
             fee: quote.minimum_fee,
             sequence: quote.sequence,
+            orchard_deposit_binding: None,
         };
         let private_key = hex_to_bytes(&self.faucet.private_key_hex).expect("faucet key");
         let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");

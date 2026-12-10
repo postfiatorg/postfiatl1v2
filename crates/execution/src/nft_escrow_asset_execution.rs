@@ -912,12 +912,17 @@ pub struct AssetExecutionCompatibility {
     pub nft_scaling_v1_activation_height: Option<u64>,
     pub asset_gate_v1_activation_height: Option<u64>,
     pub dex_fill_budget_v1_activation_height: Option<u64>,
+    /// Governance `orchard_deposit_binding_v1_activation_height`. `None` keeps
+    /// the historical unbound Orchard deposit and ingress-burn rules for replay.
+    pub orchard_deposit_binding_v1_activation_height: Option<u64>,
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
     /// Governance `vault_bridge_deposit_liveness_v1_activation_height`. `None`
     /// keeps the historical deposit-proposal rules.
     pub vault_bridge_deposit_liveness_v1_activation_height: Option<u64>,
+    pub pfusdc_arc_recovery_v1_activation_height: Option<u64>,
+    pub bridge_exit_root_activation_height: Option<u64>,
     /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
     /// historical ingress v2 and disclosed-egress rules for replay.
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
@@ -1024,8 +1029,11 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1070,8 +1078,11 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1116,8 +1127,11 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1162,8 +1176,11 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1208,8 +1225,11 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1426,6 +1446,15 @@ impl AssetExecutionCompatibility {
         self.vault_bridge_deposit_liveness_v1_activation_height = activation_height;
         self
     }
+    pub const fn with_pfusdc_arc_recovery_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+        bridge_exit_root_height: Option<u64>,
+    ) -> Self {
+        self.pfusdc_arc_recovery_v1_activation_height = activation_height;
+        self.bridge_exit_root_activation_height = bridge_exit_root_height;
+        self
+    }
 
     /// From this height a pfUSDC Arc deposit proof for the pinned Arc block or
     /// an older one is admitted under the pinned validator set, and an
@@ -1434,6 +1463,10 @@ impl AssetExecutionCompatibility {
     /// unchanged.
     pub fn vault_bridge_deposit_liveness_v1_active(&self, block_height: u64) -> bool {
         self.vault_bridge_deposit_liveness_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+    pub fn pfusdc_arc_recovery_v1_active(&self, block_height: u64) -> bool {
+        self.pfusdc_arc_recovery_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 
@@ -1453,6 +1486,32 @@ impl AssetExecutionCompatibility {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    pub const fn with_orchard_deposit_binding_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.orchard_deposit_binding_v1_activation_height = activation_height;
+        self
+    }
+
+    /// Effective `orchard_deposit_binding_v1` height: the earliest of the
+    /// genesis field and the governed height. `None` means never scheduled.
+    pub fn orchard_deposit_binding_v1_activation_height(&self, genesis: &Genesis) -> Option<u64> {
+        [
+            genesis.orchard_deposit_binding_v1_activation_height,
+            self.orchard_deposit_binding_v1_activation_height,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Whether `orchard_deposit_binding_v1` is enforced at `block_height`.
+    pub fn orchard_deposit_binding_v1_active(&self, genesis: &Genesis, block_height: u64) -> bool {
+        self.orchard_deposit_binding_v1_activation_height(genesis)
+            .is_some_and(|activation| activation > 0 && block_height >= activation)
     }
 
     pub const fn with_navcoin_vault_safety_v1_activation_height(
@@ -3816,6 +3875,9 @@ fn apply_asset_operation(
             });
             Ok(())
         }
+        AssetTransactionOperation::ArcHeaderSync(op) => apply_arc_header_sync(ledger, op, block_height, compatibility),
+        AssetTransactionOperation::ArcDepositCancel(op) => apply_arc_deposit_cancel(ledger, op, block_height,
+            compatibility, orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances)),
         AssetTransactionOperation::VaultBridgeDepositPropose(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND {
                 return Err((

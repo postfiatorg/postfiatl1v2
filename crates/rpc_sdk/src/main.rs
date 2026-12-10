@@ -2171,11 +2171,13 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         "transfer" => {
             let certificate: postfiat_types::OwnedTransferCertificateV3 =
                 serde_json::from_slice(&certificate_raw).map_err(|error| error.to_string())?;
-            serde_json::json!({
-                "created_objects": postfiat_execution::owned_transfer_outputs_for_account(
-                    owner_account.as_ref(), &certificate.owner_pubkey_hex, &postfiat_execution::transfer_v3_semantic_order(&certificate.order), Some(&certificate.order.recovery.lock_id),
-                ).map_err(|error| format!("FastPay output derivation failed: {error:?}"))?,
-            })
+            let mut objects = postfiat_execution::owned_transfer_outputs_for_account(
+                owner_account.as_ref(), &certificate.owner_pubkey_hex, &postfiat_execution::transfer_v3_semantic_order(&certificate.order), Some(&certificate.order.recovery.lock_id),
+            ).map_err(|error| format!("FastPay output derivation failed: {error:?}"))?;
+            for object in &mut objects {
+                object.version = capabilities.mint_version.unwrap_or(1);
+            }
+            serde_json::json!({ "created_objects": objects })
         }
         "unwrap" => {
             let certificate: postfiat_types::OwnedUnwrapCertificateV3 =
@@ -3669,6 +3671,7 @@ mod atomic_swap_cli_tests {
             registry_id: "73".repeat(48),
         };
         let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain.clone(),
             committee_epoch: 7,
@@ -3980,6 +3983,7 @@ mod atomic_swap_cli_tests {
             registry_id: "83".repeat(48),
         };
         let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain.clone(),
             committee_epoch: 7,
@@ -4262,6 +4266,7 @@ mod atomic_swap_cli_tests {
         .expect("construct 4-member committee");
         let domain = committee.certificate_domain();
         let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            mint_version: None,
             schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
             domain: domain.clone(),
             committee_epoch: 7,

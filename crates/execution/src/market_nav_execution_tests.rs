@@ -2136,6 +2136,64 @@ fn arc_real_proof_propose_fixture() -> (Genesis, LedgerState, VaultBridgeDeposit
 }
 
 #[test]
+fn pfusdc_arc_header_sync_activation_and_proof_domain_fail_closed() {
+    let (_, mut ledger, propose) = arc_real_proof_propose_fixture();
+    let state = ledger.arc_finality_states[0].clone();
+    let mut public_values = b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1".to_vec();
+    public_values.extend(state.arc_chain_id.to_be_bytes());
+    public_values.extend((state.latest_block_height + 1).to_be_bytes());
+    public_values.extend([7; 96]);
+    let op = postfiat_types::ArcHeaderSyncOperation {
+        submitter: "any-relayer".into(), policy_hash: state.route_profile_hash.clone(), route_epoch: state.route_epoch,
+        proof: propose.source_proof_bytes, public_values,
+    };
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), None);
+    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 9, rules).unwrap_err().0, "arc_recovery_inactive");
+    // A real deposit proof cannot authenticate this distinct statement.
+    assert_eq!(apply_arc_header_sync(&mut ledger, &op, 10, rules).unwrap_err().0, "sp1_proof_invalid");
+    assert_eq!(ledger.arc_finality_states[0], state);
+}
+
+#[test]
+fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
+    let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    asset.max_supply = Some(propose.evidence.amount_atoms - 1);
+    ledger.nav_assets[0].asset_id = asset.asset_id.clone();
+    propose.asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    let cancel = postfiat_types::ArcDepositCancelOperation {
+        submitter: "independent-relayer".into(), asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone()
+    };
+    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 9, rules, &[]).unwrap_err().0, "arc_recovery_inactive");
+    assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_refundable");
+    ledger.arc_finality_states[0].deposit_refunds_enabled = true;
+    let mut fits = ledger.clone();
+    fits.asset_definitions[0].max_supply = None;
+    assert_eq!(apply_arc_deposit_cancel(&mut fits, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_rejected");
+    apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap();
+    ledger.vault_bridge_deposits[0].validate().unwrap();
+    assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
+    assert!(apply_arc_deposit_cancel(&mut ledger, &cancel, 11, rules, &[]).is_err());
+    let claim = VaultBridgeDepositClaimOperation {
+        claimer: propose.evidence.pftl_recipient.clone(), recipient: propose.evidence.pftl_recipient.clone(),
+        asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone(), policy_hash: propose.policy_hash.clone(),
+        amount_atoms: propose.evidence.amount_atoms, route_epoch: 0,
+    };
+    assert_eq!(apply_vault_bridge_deposit_claim_with_orchard(&genesis, &mut ledger, &claim, 11, rules, &[]).unwrap_err().0,
+        "vault_bridge_deposit_not_finalized");
+    propose.expires_at_height = 2000;
+    assert_eq!(apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 1001, rules).unwrap_err().0,
+        "arc_deposit_cancelled");
+    assert!(ledger.vault_bridge_allocations.is_empty());
+}
+
+#[test]
 fn arc_deposit_in_the_pinned_or_an_older_block_is_proposable_from_the_liveness_gate() {
     let (genesis, bootstrap_ledger, operation) = arc_real_proof_propose_fixture();
     let values = postfiat_types::PfUsdcArcIngressPublicValuesV1::from_canonical_bytes(
