@@ -31,6 +31,7 @@ mod fastpay_pruning {
         let mut governance = genesis.initial_governance();
         let unset = fastpay_pruning_v1_activation_height(&genesis, &governance);
         assert_eq!(unset, None);
+        begin_fastpay_pruning_block(&mut ledger, unset, 122, &[]);
         prune_finalized_fastpay_records(&mut ledger, unset, 122, &[]);
         assert_eq!(serde_json::to_vec(&ledger).unwrap(), legacy_bytes);
 
@@ -45,6 +46,7 @@ mod fastpay_pruning {
         let governed = fastpay_pruning_v1_activation_height(&genesis, &governance);
         assert_eq!(crate::genesis_hash(&genesis), legacy_hash);
         assert_eq!(governed, Some(122));
+        begin_fastpay_pruning_block(&mut ledger, governed, 121, &[]);
         prune_finalized_fastpay_records(&mut ledger, governed, 121, &[]);
         assert_eq!(serde_json::to_vec(&ledger).unwrap(), legacy_bytes);
 
@@ -80,9 +82,14 @@ mod fastpay_pruning {
         let mut ledger = net.ledger.clone();
         apply_owned_transfer_certificate_v3(&mut ledger, &cert, context, 101).unwrap();
         let effects = ledger.fastpay_version_fences.clone();
-        prune_finalized_fastpay_records(&mut ledger, Some(1), 102, &effects);
+        let activation = Some(102);
+        assert_eq!(fastpay_object_mint_version(&ledger, OBJECT), Ok(1));
+        begin_fastpay_pruning_block(&mut ledger, activation, 102, &effects);
+        assert_eq!(fastpay_object_mint_version(&ledger, OBJECT), Ok(2));
+        assert_eq!(fastpay_object_mint_version(&ledger, "fresh"), Ok(1));
+        prune_finalized_fastpay_records(&mut ledger, activation, 102, &effects);
         assert_eq!(ledger.fastpay_version_fences, effects);
-        prune_finalized_fastpay_records(&mut ledger, Some(1), 103, &[]);
+        prune_finalized_fastpay_records(&mut ledger, activation, 103, &[]);
         assert!(ledger.fastpay_version_fences.is_empty());
 
         let before = ledger.clone();
@@ -121,6 +128,65 @@ mod fastpay_pruning {
             assert!(message.contains("VersionMismatch"), "{message}");
         }
         assert_eq!(net.owner_of_output(&ledger, &net.bob), 99);
+    }
+
+    #[test]
+    fn legacy_remint_advances_past_a_live_fence_before_pruning() {
+        let net = net(4);
+        let mut ledger = net.ledger.clone();
+        assert!(ledger.everyday_key_owners.is_none());
+        let activation = Some(101);
+        begin_fastpay_pruning_block(&mut ledger, activation, 101, &[]);
+
+        // Alice owns both the original legacy output and independent funding
+        // for a second transfer with the same owner, nonce, index and spec.
+        let remint = net.order(&net.alice.1, 7, 100, 110, 120);
+        let original =
+            crate::owned_transfer_output_objects(&net.alice.1, remint.nonce, &remint.outputs)
+                .pop()
+                .unwrap();
+        let fenced_input = OwnedObjectRef {
+            id: original.id.clone(),
+            version: original.version,
+        };
+        ledger.owned_objects.push(original);
+        let mut spend = net.order(&net.bob, 8, 100, 110, 120);
+        spend.inputs = vec![fenced_input.clone()];
+        spend.outputs[0].value = remint.outputs[0].value - spend.fee;
+        spend.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&spend);
+        let cert_a = net.certificate(&spend, 0..3);
+        let cert_b = net.certificate(&remint, 0..3);
+        let keys = net.committee.validator_public_keys();
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: &keys,
+            expected_domain: &remint.domain,
+            committee_epoch: 7,
+            policy: &policy(),
+            quorum: net.committee.quorum,
+        };
+
+        apply_owned_transfer_certificate_v3(&mut ledger, &cert_a, context, 101).unwrap();
+        assert!(ledger.fastpay_input_fenced(&fenced_input));
+        let outcome =
+            apply_owned_transfer_certificate_v3(&mut ledger, &cert_b, context, 101).unwrap();
+        assert_eq!(outcome.created[0].id, fenced_input.id);
+        assert_eq!(outcome.created[0].version, fenced_input.version + 1);
+        let effects = ledger.fastpay_version_fences.to_vec();
+        prune_finalized_fastpay_records(&mut ledger, activation, 101, &effects);
+        assert!(ledger.fastpay_input_fenced(&fenced_input));
+
+        begin_fastpay_pruning_block(&mut ledger, activation, 102, &[]);
+        assert!(ledger.fastpay_version_fences.is_empty());
+        assert_eq!(
+            ledger.owned_object(&fenced_input.id),
+            Some(&outcome.created[0])
+        );
+        let before = ledger.clone();
+        assert_eq!(
+            apply_owned_transfer_certificate_v3(&mut ledger, &cert_a, context, 102),
+            Err(OwnedTransferError::VersionMismatch)
+        );
+        assert_eq!(ledger, before);
     }
 
     #[test]

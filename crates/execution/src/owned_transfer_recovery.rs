@@ -1084,6 +1084,22 @@ pub fn fastpay_unwrap_certificate_digest_v3(
     ))
 }
 
+/// Enable fence-aware minting before ordered execution, including on the
+/// activation block when carried direct effects defer collection.
+pub fn begin_fastpay_pruning_block(
+    ledger: &mut LedgerState,
+    activation: Option<u64>,
+    height: u64,
+    direct_effects: &[postfiat_types::FastPayVersionFenceV1],
+) {
+    if activation.is_some_and(|start| height >= start) {
+        ledger.fastpay_mint_version.get_or_insert(1);
+        if direct_effects.is_empty() {
+            prune_finalized_fastpay_records(ledger, activation, height, direct_effects);
+        }
+    }
+}
+
 /// Collect at the ordered block boundary, after reconciling speculative state.
 /// The current block's direct effects must remain available to phased execution
 /// and the inverse journal. A later block can retire them.

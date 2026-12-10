@@ -235,9 +235,7 @@ pub(super) fn with_fastpay_block_pruning(
     // With no pending direct settlement, even a full legacy parent can admit
     // ordered recovery in the activation block. Discard all edits on failure.
     let mut staged = ledger.clone();
-    if effects.is_empty() {
-        postfiat_execution::prune_finalized_fastpay_records(&mut staged, activation, height, effects);
-    }
+    postfiat_execution::begin_fastpay_pruning_block(&mut staged, activation, height, effects);
     let receipts = execute(&mut staged)?;
     postfiat_execution::prune_finalized_fastpay_records(&mut staged, activation, height, effects);
     *ledger = staged;
