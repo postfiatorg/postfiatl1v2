@@ -591,8 +591,14 @@ fn build_consensus_v2_genesis_for_init(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
-        .with_native_supply_atoms(native_supply_atoms);
+    // The PQ rehearsal domain is pinned by PQ_REHEARSAL_GENESIS_HASH, so it keeps the
+    // historical constructor; every other new chain gets the new-chain defaults.
+    let base = if options.chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID {
+        Genesis::new_with_validator_count(options.chain_id.clone(), options.validator_count)
+    } else {
+        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
+    };
+    let mut genesis = base.with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;

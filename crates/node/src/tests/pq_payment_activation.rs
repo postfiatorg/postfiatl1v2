@@ -31,6 +31,31 @@ pub(super) fn amendment(genesis: &Genesis, height: u32) -> GovernanceAmendment {
     a
 }
 
+/// Consensus v2 init keeps the pinned rehearsal genesis and gives every other
+/// chain exactly the new-chain genesis.
+#[test]
+fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
+    let rehearsal = rehearsal_genesis(&unique_test_dir("pq-init-rehearsal"));
+    assert_eq!(genesis_hash(&rehearsal), postfiat_types::PQ_REHEARSAL_GENESIS_HASH);
+
+    let dir = unique_test_dir("pq-init-new-chain");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: dir.clone(),
+        chain_id: "postfiat-new-chain-init".into(),
+        node_id: "validator-0".into(),
+        validator_count: 6,
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap();
+    let mut expected = Genesis::for_new_chain("postfiat-new-chain-init", 6)
+        .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
+    expected.consensus_v2_activation_height = Some(1000);
+    let written = NodeStore::new(&dir).read_genesis().unwrap();
+    assert_eq!(serde_json::to_vec(&written).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(written.dex_fill_budget_v1_activation_height, Some(1));
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
