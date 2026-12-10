@@ -1650,7 +1650,7 @@ mod tests {
             "global cap must refuse"
         );
         assert_eq!(limiter.counts(ip(3)), (3, 0));
-        assert!(limiter.state.lock().unwrap().per_ip.get(&ip(3)).is_none());
+        assert!(!limiter.state.lock().unwrap().per_ip.contains_key(&ip(3)));
         drop(c);
         assert!(limiter.try_acquire(ip(3)).is_some());
     }
