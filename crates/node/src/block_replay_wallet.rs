@@ -644,10 +644,15 @@ pub(super) fn verify_archived_payload(
             if genesis.ledger_engine_activation_height.is_some() {
                 verify_governance_action_batch_id(genesis, &batch)?;
                 verify_archived_payload_id(block, &batch.batch_id)?;
-                return verify_archived_payload_receipt_count(
-                    block,
-                    crate::cobalt_handoff::governance_batch_action_count(&batch) as u64,
-                );
+                // A root-key commitment binds the receipt ids, and the keyed commit
+                // and replay compare them with execution; refusals, direct effects
+                // and storage amendments make the count unpredictable from the batch.
+                let count = if genesis.root_account_hash.is_some() {
+                    block.receipt_ids.len()
+                } else {
+                    crate::cobalt_handoff::governance_batch_action_count(&batch)
+                };
+                return verify_archived_payload_receipt_count(block, count as u64);
             }
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
