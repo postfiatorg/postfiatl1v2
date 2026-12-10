@@ -1248,17 +1248,13 @@ pub(super) fn transport_validator_rejection(
     kind: &str,
     error: String,
 ) -> Result<TransportValidatorServeRejection, String> {
-    let state_after = match status(NodeOptions {
+    // The state in a refusal is information for the peer. A refusal is still
+    // sent when it cannot be read fresh: failing here would close the
+    // connection, and with it a validator session, without any answer.
+    let state_after = status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
-    }) {
-        Ok(current) => current,
-        Err(error) if error.to_string().contains("storage_writer_busy") => local_status.clone(),
-        Err(error) => {
-            return Err(format!(
-                "transport validator service rejection status failed: {error}"
-            ))
-        }
-    };
+    })
+    .unwrap_or_else(|_| local_status.clone());
     Ok(TransportValidatorServeRejection {
         schema: "postfiat-transport-validator-serve-rejection-v1".to_string(),
         node_id: local_status.node_id.clone(),
