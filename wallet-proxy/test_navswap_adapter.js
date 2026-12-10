@@ -9,6 +9,8 @@ const path = require('path');
 
 const {
   assertNoShieldedPrivateMaterial,
+  ASSET_ORCHARD_DELIVERY_DOMAIN,
+  ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
   ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
   ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
   ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
@@ -20,6 +22,7 @@ const {
   clearNavswapDevnetFundingUsageForTest,
   clearNavswapIdempotencyForTest,
   clearNavswapRunsForTest,
+  computeAssetOrchardDeliveryDigest,
   executeNavswapAtomicTemplate,
   executeNavswapCapabilities,
   executeNavswapQuote,
@@ -48,8 +51,10 @@ const {
   prepareNavswapWalletAction,
   prepareNavswapWalletActionBatch,
   resolveAssetOrchardSoundCircuitsState,
+  resolveOrchardDepositBindingFromStatus,
   server: navswapHttpServer,
   runShieldedLaggardCatchUp,
+  shieldedNavswapIngressConfig,
   validateShieldedIngressPayload,
   shieldedPrivateEgressDisclosureFields,
   shieldedPrivateEgressDisclosureHash,
@@ -4878,10 +4883,306 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
   }
 }
 
+async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation() {
+  const walletAddress = 'pf' + 'aa'.repeat(20);
+  const issuerAddress = 'pf' + 'bb'.repeat(20);
+  const assetId = 'aa'.repeat(48);
+  const amountAtoms = 250000;
+  const outputCommitment = '11'.repeat(32);
+  const encryptedOutput = '5046414f454e4331' + '22'.repeat(16);
+  const commitmentOpening = {
+    g_d: '33'.repeat(32),
+    pk_d: '44'.repeat(32),
+    rho: '55'.repeat(32),
+    psi: '66'.repeat(32),
+    rcm: '77'.repeat(32),
+  };
+  // Pinned vectors verified in Rust `crates/types/src/tests.rs::asset_orchard_account_delivery_matches_wallet_sha3_384_vectors`.
+  const RUST_VECTOR_WITHOUT_OPENING =
+    'e005cb96cc46a2ce6e0ded08ff9f5d9d865a939cc672d9d64badee012689e5e6fadcc0e3fa867dd53ddc8806070e665f';
+  const RUST_VECTOR_WITH_OPENING =
+    '7d31faa5c249fff59ef79e271fe1cc55dc6df9dbf81ab0a495b46c4f1a0053e9ccf7985291e0c7d781fa8d6aafac5dac';
+
+  assert.strictEqual(
+    computeAssetOrchardDeliveryDigest({
+      assetId,
+      amountAtoms,
+      outputCommitment,
+      encryptedOutput,
+      commitmentOpening: null,
+    }),
+    RUST_VECTOR_WITHOUT_OPENING,
+  );
+  assert.strictEqual(
+    computeAssetOrchardDeliveryDigest({
+      assetId,
+      amountAtoms,
+      outputCommitment,
+      encryptedOutput,
+      // Reversed key order must still canonicalize to Rust struct field order (g_d, pk_d, rho, psi, rcm).
+      commitmentOpening: {
+        rcm: commitmentOpening.rcm,
+        psi: commitmentOpening.psi,
+        rho: commitmentOpening.rho,
+        pk_d: commitmentOpening.pk_d,
+        g_d: commitmentOpening.g_d,
+      },
+    }),
+    RUST_VECTOR_WITH_OPENING,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'postfiat-orchard-delivery-test-'));
+  const nodeBin = path.join(tmpDir, 'postfiat-node');
+  const topologyFile = path.join(tmpDir, 'topology.json');
+  const fakeKeyFile = path.join(tmpDir, 'fake-key.json');
+  fs.writeFileSync(nodeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(topologyFile, '{}\n');
+  fs.writeFileSync(fakeKeyFile, '{}\n');
+  const env = {
+    A652_ASSET_ID: assetId,
+    NAVSWAP_ENABLE_SHIELDED_INGRESS: 'true',
+    NAVSWAP_SHIELDED_INGRESS_DATA_DIR: tmpDir,
+    NAVSWAP_SHIELDED_INGRESS_TOPOLOGY: topologyFile,
+    NAVSWAP_SHIELDED_INGRESS_NODE_BIN: nodeBin,
+    NAVSWAP_SHIELDED_INGRESS_KEY_FILE: fakeKeyFile,
+    NAVSWAP_SHIELDED_INGRESS_MAX_AMOUNT_ATOMS: '1000000000',
+  };
+  const makeRpcStub = (statusResult) => async (_host, _port, request) => {
+    if (request.method === 'asset_info') {
+      return { ok: true, result: { asset: { asset_id: assetId, issuer: issuerAddress, code: 'A651', precision: 6 } } };
+    }
+    if (request.method === 'status') {
+      return { ok: true, result: statusResult };
+    }
+    throw new Error(`unexpected RPC method ${request.method}`);
+  };
+  const baseBody = {
+    wallet_address: walletAddress,
+    asset_id: assetId,
+    amount_atoms: amountAtoms,
+  };
+  const deliveryBody = {
+    ...baseBody,
+    output_commitment: outputCommitment,
+    encrypted_output: encryptedOutput,
+  };
+
+  try {
+    await withEnvAsync(env, async () => {
+      // 1. Scheduled but not yet active at next height (tip=10, next=11 < 500): MUST omit orchard_delivery on burn template.
+      const scheduled = await executeShieldedNavswapIngressPreflight(
+        deliveryBody,
+        makeRpcStub({
+          block_height: 10,
+          orchard_deposit_binding_v1_activation_height: 500,
+          orchard_deposit_binding_v1_active: false,
+        }),
+      );
+      assert.strictEqual(scheduled.ok, true);
+      assert.strictEqual(scheduled.orchard_deposit_binding_v1_activation_height, 500);
+      assert.strictEqual(scheduled.orchard_deposit_binding_v1_active, false);
+      assert.strictEqual(scheduled.orchard_deposit_binding_v1_active_at_next_height, false);
+      assert.strictEqual(scheduled.orchard_delivery_required, false);
+      assert.strictEqual(scheduled.orchard_delivery, null);
+      assert.strictEqual(scheduled.orchard_delivery_domain, ASSET_ORCHARD_DELIVERY_DOMAIN);
+      assert.strictEqual(scheduled.orchard_delivery_hash_algorithm, ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(scheduled.operation, 'orchard_delivery'), false);
+      assert.strictEqual(scheduled.public_disclosure.includes('orchard_delivery'), false);
+
+      // 2. Boundary H - 1 (tip=499, next=500 >= 500) without ingress opening: MUST include exact SHA3-384 orchard_delivery.
+      const atBoundary = await executeShieldedNavswapIngressPreflight(
+        deliveryBody,
+        makeRpcStub({
+          block_height: 499,
+          orchard_deposit_binding_v1_activation_height: 500,
+          orchard_deposit_binding_v1_active: false,
+        }),
+      );
+      assert.strictEqual(atBoundary.ok, true);
+      assert.strictEqual(atBoundary.orchard_deposit_binding_v1_activation_height, 500);
+      assert.strictEqual(atBoundary.orchard_deposit_binding_v1_active, false);
+      assert.strictEqual(atBoundary.orchard_deposit_binding_v1_active_at_next_height, true);
+      assert.strictEqual(atBoundary.orchard_delivery_required, true);
+      assert.strictEqual(atBoundary.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+      assert.strictEqual(atBoundary.operation.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+      assert.deepStrictEqual(
+        Object.keys(atBoundary.operation),
+        ['operation', 'orchard_delivery', 'owner', 'issuer', 'asset_id', 'amount'],
+      );
+      assert.strictEqual(atBoundary.public_disclosure.includes('orchard_delivery'), true);
+
+      // 3. New-chain genesis (tip=0, activation=1, next=1 >= 1) WITH orchard_ingress_binding_v1_activation_height set:
+      //    commits to commitment_opening and matches Rust vector byte-for-byte.
+      const newChainWithOpening = await executeShieldedNavswapIngressPreflight(
+        { ...deliveryBody, commitment_opening: commitmentOpening },
+        makeRpcStub({
+          block_height: 0,
+          orchard_deposit_binding_v1_activation_height: 1,
+          orchard_deposit_binding_v1_active: false,
+          orchard_ingress_binding_v1_activation_height: 1,
+          orchard_ingress_binding_v1_active: false,
+        }),
+      );
+      assert.strictEqual(newChainWithOpening.ok, true);
+      assert.strictEqual(newChainWithOpening.orchard_deposit_binding_v1_activation_height, 1);
+      assert.strictEqual(newChainWithOpening.orchard_deposit_binding_v1_active, false);
+      assert.strictEqual(newChainWithOpening.orchard_deposit_binding_v1_active_at_next_height, true);
+      assert.strictEqual(newChainWithOpening.orchard_delivery, RUST_VECTOR_WITH_OPENING);
+      assert.strictEqual(newChainWithOpening.operation.orchard_delivery, RUST_VECTOR_WITH_OPENING);
+
+      // 4. Preflight without note fields while deposit binding is active: reports required=true and digest=null.
+      const noNoteYet = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub({
+          block_height: 5,
+          orchard_deposit_binding_v1_activation_height: 1,
+          orchard_deposit_binding_v1_active: true,
+        }),
+      );
+      assert.strictEqual(noNoteYet.ok, true);
+      assert.strictEqual(noNoteYet.orchard_delivery_required, true);
+      assert.strictEqual(noNoteYet.orchard_delivery, null);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(noNoteYet.operation, 'orchard_delivery'), false);
+
+      // 5. Fail-closed preflight cases: tampered digest, missing opening when ingress binding is set,
+      //    incomplete delivery fields, invalid/contradictory status, private key leak.
+      const tamperedPreflight = await executeShieldedNavswapIngressPreflight(
+        { ...deliveryBody, orchard_delivery: 'ff'.repeat(48) },
+        makeRpcStub({ block_height: 5, orchard_deposit_binding_v1_activation_height: 1, orchard_deposit_binding_v1_active: true }),
+      );
+      assert.strictEqual(tamperedPreflight.ok, false);
+      assert.strictEqual(tamperedPreflight.code, 'shielded_ingress_delivery_mismatch');
+
+      const missingOpeningPreflight = await executeShieldedNavswapIngressPreflight(
+        deliveryBody,
+        makeRpcStub({
+          block_height: 5,
+          orchard_deposit_binding_v1_activation_height: 1,
+          orchard_deposit_binding_v1_active: true,
+          orchard_ingress_binding_v1_activation_height: 1,
+          orchard_ingress_binding_v1_active: true,
+        }),
+      );
+      assert.strictEqual(missingOpeningPreflight.ok, false);
+      assert.strictEqual(missingOpeningPreflight.code, 'shielded_ingress_commitment_opening_required');
+
+      const earlyExplicitDelivery = await executeShieldedNavswapIngressPreflight(
+        { ...baseBody, orchard_delivery: RUST_VECTOR_WITHOUT_OPENING },
+        makeRpcStub({ block_height: 10, orchard_deposit_binding_v1_activation_height: 500, orchard_deposit_binding_v1_active: false }),
+      );
+      assert.strictEqual(earlyExplicitDelivery.ok, false);
+      assert.strictEqual(earlyExplicitDelivery.code, 'shielded_ingress_delivery_not_active');
+
+      const incompleteInputs = await executeShieldedNavswapIngressPreflight(
+        { ...baseBody, output_commitment: outputCommitment },
+        makeRpcStub({ block_height: 5, orchard_deposit_binding_v1_activation_height: 1, orchard_deposit_binding_v1_active: true }),
+      );
+      assert.strictEqual(incompleteInputs.ok, false);
+      assert.strictEqual(incompleteInputs.code, 'shielded_ingress_delivery_inputs_incomplete');
+
+      for (const badStatus of [
+        { block_height: 5, orchard_deposit_binding_v1_activation_height: 0 },
+        { block_height: 5, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: true },
+        { block_height: 10, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: false },
+        { orchard_deposit_binding_v1_activation_height: 1 }, // missing block_height
+        { block_height: 5, orchard_deposit_binding_v1_active: true }, // active=true without height
+      ]) {
+        const res = await executeShieldedNavswapIngressPreflight(baseBody, makeRpcStub(badStatus));
+        assert.strictEqual(res.ok, false, JSON.stringify(badStatus));
+        assert.strictEqual(res.code, 'shielded_ingress_status_unavailable', JSON.stringify(badStatus));
+      }
+
+      await assert.rejects(
+        () => executeShieldedNavswapIngressPreflight(
+          { ...deliveryBody, commitment_opening: { ...commitmentOpening, nk: '99'.repeat(32) } },
+          makeRpcStub({ block_height: 5, orchard_deposit_binding_v1_activation_height: 1, orchard_deposit_binding_v1_active: true }),
+        ),
+        (err) => err.code === 'shielded_navswap_private_material_rejected',
+      );
+
+      // 6. validateShieldedIngressPayload enforces exact orchard_delivery matching and activation gate.
+      const cfg = shieldedNavswapIngressConfig();
+      const makeIngressBody = (delivery, withOpening = true) => ({
+        wallet_address: walletAddress,
+        ingress_payload: {
+          pool_id: 'asset-orchard-v1',
+          asset_id: assetId,
+          amount: amountAtoms,
+          output_commitment: outputCommitment,
+          encrypted_output: encryptedOutput,
+          ...(withOpening ? { commitment_opening: commitmentOpening } : {}),
+          burn_transaction: {
+            unsigned: {
+              transaction_kind: 'asset_burn',
+              source: walletAddress,
+              operation: 'asset_burn',
+              ...(delivery !== undefined ? { orchard_delivery: delivery } : {}),
+              owner: walletAddress,
+              issuer: issuerAddress,
+              asset_id: assetId,
+              amount: amountAtoms,
+            },
+            algorithm_id: 'ML-DSA-65',
+            public_key_hex: '11'.repeat(64),
+            signature_hex: '22'.repeat(64),
+          },
+        },
+      });
+
+      const okBound = validateShieldedIngressPayload(
+        makeIngressBody(RUST_VECTOR_WITH_OPENING, true),
+        cfg,
+        { depositBindingActiveAtNextHeight: true },
+      );
+      assert.strictEqual(okBound.orchardDelivery, RUST_VECTOR_WITH_OPENING);
+      assert.strictEqual(okBound.expectedOrchardDelivery, RUST_VECTOR_WITH_OPENING);
+
+      // Missing when active -> fail closed.
+      assert.throws(
+        () => validateShieldedIngressPayload(makeIngressBody(undefined, true), cfg, { depositBindingActiveAtNextHeight: true }),
+        (err) => err.code === 'shielded_ingress_burn_delivery_missing',
+      );
+      // Tampered digest -> fail closed even without active flag.
+      assert.throws(
+        () => validateShieldedIngressPayload(makeIngressBody('ef'.repeat(48), true), cfg, { depositBindingActiveAtNextHeight: true }),
+        (err) => err.code === 'shielded_ingress_burn_delivery_mismatch',
+      );
+      // Digest computed without commitment_opening submitted with commitment_opening -> mismatch!
+      assert.throws(
+        () => validateShieldedIngressPayload(makeIngressBody(RUST_VECTOR_WITHOUT_OPENING, true), cfg, { depositBindingActiveAtNextHeight: true }),
+        (err) => err.code === 'shielded_ingress_burn_delivery_mismatch',
+      );
+      // Malformed hex -> fail closed.
+      assert.throws(
+        () => validateShieldedIngressPayload(makeIngressBody('BAD-HEX', true), cfg, { depositBindingActiveAtNextHeight: true }),
+        (err) => err.code === 'shielded_ingress_burn_delivery_invalid',
+      );
+      // Present before activation -> fail closed.
+      assert.throws(
+        () => validateShieldedIngressPayload(makeIngressBody(RUST_VECTOR_WITH_OPENING, true), cfg, { depositBindingActiveAtNextHeight: false }),
+        (err) => err.code === 'shielded_ingress_burn_delivery_not_active',
+      );
+      // Absent before activation -> accepted.
+      const okLegacy = validateShieldedIngressPayload(
+        makeIngressBody(undefined, false),
+        cfg,
+        { depositBindingActiveAtNextHeight: false },
+      );
+      assert.strictEqual(okLegacy.orchardDelivery, null);
+      assert.strictEqual(okLegacy.expectedOrchardDelivery, RUST_VECTOR_WITHOUT_OPENING);
+
+      assert.strictEqual(resolveOrchardDepositBindingFromStatus({ block_height: 0, orchard_deposit_binding_v1_activation_height: 1 }).active_at_next_height, true);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testCapabilitiesGateUniswapHandoff();
   testShieldedNavswapCapabilitiesExposeQuotePreflight();
   await testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed();
+  await testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation();
   await testShieldedNavswapQuoteBindsLiquidityAndExpiry();
   await testShieldedNavswapSwapGateRequiresFreshOpaqueAction();
   await testShieldedNavswapSwapSubmitUsesWarmServiceForBatchOnly();

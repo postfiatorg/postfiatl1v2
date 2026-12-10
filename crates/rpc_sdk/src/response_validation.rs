@@ -32,6 +32,12 @@ fn validate_status_result(result: &Value) -> Result<(), RpcResponseValidationErr
     validate_status_activation_pair(
         result,
         block_height,
+        "orchard_deposit_binding_v1_activation_height",
+        "orchard_deposit_binding_v1_active",
+    )?;
+    validate_status_activation_pair(
+        result,
+        block_height,
         "orchard_ingress_binding_v1_activation_height",
         "orchard_ingress_binding_v1_active",
     )?;

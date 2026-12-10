@@ -1137,6 +1137,14 @@ wss } = runtime;
             && typeof value.encrypted_output === 'string';
     }
 
+    function isAssetOrchardIngressPreflightObject(value) {
+        if (!isPlainObject(value)) return false;
+        return typeof value.output_commitment === 'string'
+            && typeof value.encrypted_output === 'string'
+            && (typeof value.asset_id === 'string' || typeof value.assetId === 'string')
+            && (typeof value.wallet_address === 'string' || typeof value.owner === 'string' || typeof value.source === 'string');
+    }
+
     function findShieldedPrivateMaterialPaths(
         value,
         pathLabel = '$',
@@ -1145,6 +1153,7 @@ wss } = runtime;
         options = {},
     ) {
         const allowIngressCommitmentOpening = options?.allowIngressCommitmentOpening === true;
+        const allowIngressPreflightCommitmentOpening = options?.allowIngressPreflightCommitmentOpening === true;
         const inValidatedIngressOpening = options?.inValidatedIngressOpening === true;
         if (depth > 32) return [`${pathLabel}.inspection_depth_exceeded`];
         if (typeof value === 'string') {
@@ -1182,9 +1191,15 @@ wss } = runtime;
         const isIngressContainerPath = pathLabel === '$.ingress_payload'
             || pathLabel === '$.payload'
             || pathLabel === '$';
-        const canExemptCommitmentOpening = allowIngressCommitmentOpening
+        const canExemptCommitmentOpening = (
+            allowIngressCommitmentOpening
             && isIngressContainerPath
-            && isAssetOrchardIngressPayloadObject(value);
+            && isAssetOrchardIngressPayloadObject(value)
+        ) || (
+            allowIngressPreflightCommitmentOpening
+            && pathLabel === '$'
+            && isAssetOrchardIngressPreflightObject(value)
+        );
         const hits = [];
         for (const [key, child] of Object.entries(value)) {
             const normalized = normalizeShieldedKey(key);

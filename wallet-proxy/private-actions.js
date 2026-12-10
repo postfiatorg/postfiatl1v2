@@ -14,6 +14,7 @@ const path = require('path');
 const { rpcTransportErrorClass } = require('./rpc-transport-errors');
 
 const {
+    ASSET_ORCHARD_DELIVERY_DOMAIN,
     ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
     ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
 } = require('./navswap-shielded');
@@ -51,6 +52,7 @@ const ORCHARD_FINAL_REFUSALS = new Set([
     'asset_orchard_legacy_circuit_replay_only',
     'asset_orchard_private_egress_legacy_circuit_replay_only',
     'asset_orchard_ingress_v2_missing_commitment_opening',
+    'orchard_delivery_mismatch',
 ]);
 const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch', ...ORCHARD_FINAL_REFUSALS]);
 // Not reserved: nothing was written on that node, so the reserved bytes are resent later.
@@ -253,6 +255,35 @@ function orchardPreflight(record, status) {
     if (ingress) {
         if (active && !action.commitment_opening) return 'asset_orchard_ingress_v2_missing_commitment_opening';
         if (activation == null && action.commitment_opening) return 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        const depositActivation = status.orchard_deposit_binding_v1_activation_height;
+        if (depositActivation != null) {
+            if (!Number.isSafeInteger(depositActivation) || depositActivation < 1) return 'private_action_status_invalid';
+            const depositActive = height + 1 >= depositActivation;
+            const burnDelivery = action.burn_transaction?.unsigned?.orchard_delivery;
+            const canonicalOpening = action.commitment_opening
+                ? {
+                    g_d: action.commitment_opening.g_d,
+                    pk_d: action.commitment_opening.pk_d,
+                    rho: action.commitment_opening.rho,
+                    psi: action.commitment_opening.psi,
+                    rcm: action.commitment_opening.rcm,
+                }
+                : null;
+            const expectedDelivery = sha3Hex(
+                ASSET_ORCHARD_DELIVERY_DOMAIN,
+                JSON.stringify([
+                    action.pool_id,
+                    action.asset_id,
+                    action.amount,
+                    action.output_commitment,
+                    action.encrypted_output,
+                    canonicalOpening,
+                ]),
+            );
+            if (burnDelivery != null && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
+            if (depositActive && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
+            if (!depositActive && burnDelivery != null) return 'orchard_delivery_not_active';
+        }
         return null;
     }
     const swap = action.kind === 'shielded_swap_v1';

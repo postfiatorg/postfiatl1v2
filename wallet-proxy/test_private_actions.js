@@ -15,7 +15,7 @@ const FIXTURES = path.join(__dirname, '..', 'crates', 'node', 'tests', 'fixtures
 const vectors = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'vectors.json'), 'utf8'));
 const assets = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'assets.json'), 'utf8')).assets;
 const schema = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'schema.json'), 'utf8'));
-const { batchIdFor, createPrivateActions, intentIdFor, parsePublicAction } = require('./private-actions');
+const { batchIdFor, createPrivateActions, intentIdFor, parsePublicAction, sha3Hex } = require('./private-actions');
 const { RPC_TRANSPORT_ERROR_CLASSES, rpcTransportError } = require('./rpc-transport-errors');
 
 const DOMAIN = vectors.domain;
@@ -67,6 +67,7 @@ function stub(validatorId) {
             ...DOMAIN, block_height: state.tip.height,
             asset_orchard_sound_circuits_v1_activation_height: state.soundHeight ?? 1,
             orchard_ingress_binding_v1_activation_height: state.bindingHeight === undefined ? state.tip.height + 2 : state.bindingHeight,
+            ...(state.depositBindingHeight !== undefined ? { orchard_deposit_binding_v1_activation_height: state.depositBindingHeight } : {}),
         } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
@@ -959,6 +960,56 @@ async function main() {
                 JSON.stringify(malformed),
             );
         }
+
+        // Once status reports orchard_deposit_binding_v1_activation_height active at height + 1,
+        // orchardPreflight rejects missing or tampered orchard_delivery with 409 orchard_delivery_mismatch
+        // and admits an ingress carrying the exact computed SHA3-384 digest.
+        a.state.depositBindingHeight = a.state.tip.height + 1;
+        b.state.depositBindingHeight = b.state.tip.height + 1;
+        const missingDeliveryObj = JSON.parse(JSON.stringify(boundIngressObj));
+        missingDeliveryObj.burn_transaction.unsigned.sequence = 9001;
+        const missingDeliveryResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(missingDeliveryObj)).canonical));
+        assert.strictEqual(missingDeliveryResp.statusCode, 409, JSON.stringify(missingDeliveryResp.body));
+        assert.strictEqual(missingDeliveryResp.body.code, 'orchard_delivery_mismatch');
+
+        const tamperedDeliveryObj = JSON.parse(JSON.stringify(deliveredIngressObj));
+        tamperedDeliveryObj.burn_transaction.unsigned.sequence = 9002;
+        tamperedDeliveryObj.burn_transaction.unsigned.orchard_delivery = '9a'.repeat(48);
+        const tamperedDeliveryResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(tamperedDeliveryObj)).canonical));
+        assert.strictEqual(tamperedDeliveryResp.statusCode, 409, JSON.stringify(tamperedDeliveryResp.body));
+        assert.strictEqual(tamperedDeliveryResp.body.code, 'orchard_delivery_mismatch');
+
+        const exactDeliveryObj = JSON.parse(JSON.stringify(deliveredIngressObj));
+        exactDeliveryObj.burn_transaction.unsigned.sequence = 9003;
+        const exactOpening = {
+            g_d: exactDeliveryObj.commitment_opening.g_d,
+            pk_d: exactDeliveryObj.commitment_opening.pk_d,
+            rho: exactDeliveryObj.commitment_opening.rho,
+            psi: exactDeliveryObj.commitment_opening.psi,
+            rcm: exactDeliveryObj.commitment_opening.rcm,
+        };
+        const expectedExactDigest = sha3Hex(
+            'postfiat.account.orchard.delivery.v1',
+            JSON.stringify([
+                exactDeliveryObj.pool_id,
+                exactDeliveryObj.asset_id,
+                exactDeliveryObj.amount,
+                exactDeliveryObj.output_commitment,
+                exactDeliveryObj.encrypted_output,
+                exactOpening,
+            ]),
+        );
+        exactDeliveryObj.burn_transaction.unsigned.orchard_delivery = expectedExactDigest;
+        const exactCanonical = parsePublicAction(JSON.stringify(exactDeliveryObj)).canonical;
+        const exactSubmit = await post(port, 'submit', withIntent(exactCanonical));
+        assert.strictEqual(exactSubmit.statusCode, 202, JSON.stringify(exactSubmit.body));
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, exactSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, exactCanonical);
+        }
+        a.state.depositBindingHeight = undefined;
+        b.state.depositBindingHeight = undefined;
 
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });
