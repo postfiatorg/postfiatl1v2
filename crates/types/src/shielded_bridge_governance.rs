@@ -66,6 +66,79 @@ pub const GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT: &str =
     "nft_scaling_v1_activation_height";
 pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
     "asset_gate_v1_activation_height";
+pub const GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT: &str =
+    "dex_fill_budget_v1_activation_height";
+/// Orchard deposit binding gate (one-way, earliest committed height wins): from
+/// this height a native Orchard deposit's funding transfer must sign the digest
+/// of its Orchard action, and an AssetOrchard ingress burn must sign
+/// `orchard_delivery` on every genesis profile.
+pub const GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT: &str =
+    "orchard_deposit_binding_v1_activation_height";
+/// NAVCoin vault safety gate (one-way, earliest committed height wins): from
+/// this height primary redemption and NAV redeem settlement round the base
+/// value down, backing capacity rounds the required backing up, the alignment
+/// reserve minimum rounds up, and B23 facility minting refuses a paused route
+/// or one whose live value is disabled. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_vault_safety_v1_activation_height";
+/// Vault-bridge deposit liveness gate (one-way, earliest committed height
+/// wins): from this height a pfUSDC Arc ingress proof for the pinned Arc block
+/// or an older one under the pinned validator set is admitted (so several
+/// deposits of one Arc block, and a late older deposit, can all be proposed),
+/// and an expired, unclaimed deposit record can be proposed again with the
+/// same evidence. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT: &str =
+    "vault_bridge_deposit_liveness_v1_activation_height";
+pub const GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT: &str =
+    "pfusdc_arc_recovery_v1_activation_height";
+/// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
+/// height wins): from this height `asset_orchard_ingress_v2` must carry a valid
+/// `commitment_opening` whose Sinsemilla commitment under the chain's pool
+/// domain opens to the burned asset's tag and exact burned amount, and
+/// disclosed egress (`asset_orchard_egress_v1`) runs the governed egress policy
+/// check. Unset keeps the historical rules for byte-identical archive replay.
+pub const GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT: &str =
+    "orchard_ingress_binding_v1_activation_height";
+/// AssetOrchard sound circuits cutover gate (one-way, earliest committed height
+/// wins): from this height live AssetOrchard swap verification requires
+/// `asset_orchard.swap.pricing_bound.v5` and live private-egress / private-primary
+/// verification requires `asset_orchard.private_egress.v3`, refusing prior
+/// circuit IDs (`v4`/`v3` swap, `v2`/`v1` private egress) as replay-only.
+/// Unset or below this height keeps the prior live `v4`/`v2` rules for
+/// byte-identical replay.
+pub const GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT: &str =
+    "asset_orchard_sound_circuits_v1_activation_height";
+/// Governance BFT quorum v1 (one-way, earliest committed height wins). From
+/// this height every signed governance action needs a declared quorum of at
+/// least the BFT quorum of the current active validators, and at least that
+/// many distinct valid signatures from them: every amendment kind, every
+/// validator registry update, FastSwap and FastPay installs and vault route
+/// activations. Unsigned governance-agent dry-run records are refused. Higher
+/// minimums that a kind already has are kept. Unset keeps the historical
+/// rule, a quorum each action declares for itself, so archived chains replay
+/// unchanged. A genesis may set the same height (`Genesis`).
+pub const GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT: &str =
+    "governance_bft_quorum_v1_activation_height";
+/// FastPay committee rules v1 (earliest unpaused height wins; one-way). From
+/// this height a FastPay committee install needs signatures from at least the
+/// BFT quorum of the active validators, its members must be exactly the active
+/// validators with their registered keys, its quorum must be the BFT quorum for
+/// its size, and it must have at least four members. A lapsed order window can
+/// then be followed by a rotation that starts one block after the installing
+/// block, and owned deposits are refused when no committee admits orders now
+/// or later.
+pub const GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_committee_rules_v1_activation_height";
+/// FastPay recovery v2 gate: the PR #366 reveal/decision rules (reveal
+/// deduplication by order, capacity after deduplication, owner-bound replay,
+/// and validator cancel attestations). Earliest committed amendment wins; a
+/// genesis value (`Genesis::fastpay_recovery_v2_activation_height`) wins over it.
+pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
+    "fastpay_recovery_v2_activation_height";
+pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_pruning_v1_activation_height";
+pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
+    "escrow_security_v2_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -74,6 +147,11 @@ pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
 /// `external_lane_export_v1` is applied, on a chain whose genesis does not set it.
 pub const GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT: &str =
     "external_lane_export_root_activation_height";
+/// Height from which consensus v2 timeout certificates use
+/// `ConsensusV2TimeoutQcRule::MergeSameBlock`, on a chain whose genesis does
+/// not set it. The lowest unpaused amendment wins.
+pub const GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT: &str =
+    "consensus_v2_timeout_qc_merge_activation_height";
 /// Signed amendment value is the earliest candidate height. Zero pauses Shield/Internal
 /// while leaving `Mode::Exit` open (two-tier circuit breaker).
 pub const PQ_REHEARSAL_V1: &str = "pq_payment_rehearsal_v1";
@@ -510,6 +588,23 @@ pub struct AssetOrchardIngressActionPayload {
     pub note: AssetOrchardIngressNote,
 }
 
+/// Minimal commitment opening for `AssetOrchardIngressV2ActionPayload`.
+///
+/// Carries only the five commitment inputs not already public on the ingress
+/// payload (`g_d`, `pk_d`, `rho`, `psi`, `rcm`) so consensus can recompute the
+/// Sinsemilla note commitment against the chain's `pool_domain`,
+/// `AssetTag(asset_id)` and burned `amount`. Omits `diversifier` (unused in
+/// `cmx`) and all spend/nullifier/viewing secrets (`nk`, `rivk`,
+/// `spend_auth_signing_key`, `rseed`), so the note's nullifier stays hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetOrchardIngressCommitmentOpening {
+    pub g_d: String,
+    pub pk_d: String,
+    pub rho: String,
+    pub psi: String,
+    pub rcm: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardIngressV2ActionPayload {
     pub burn_transaction: SignedAssetTransaction,
@@ -518,6 +613,33 @@ pub struct AssetOrchardIngressV2ActionPayload {
     pub amount: u64,
     pub output_commitment: String,
     pub encrypted_output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_opening: Option<AssetOrchardIngressCommitmentOpening>,
+}
+
+/// Archive-only V1 includes the public note opening in its delivery commitment.
+pub fn historical_asset_orchard_delivery(
+    hash: root_accounts::ChainHash, pool: &str, asset: &str, amount: u64, commitment: &str,
+    ciphertext: &str, note: &AssetOrchardIngressNote,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, note))
+        .expect("serializable historical Orchard fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.historical-delivery.v1\0", &fields]))
+}
+
+/// The signed burn commits to every note-delivery field independently of its witnesses.
+pub fn asset_orchard_account_delivery(
+    hash: root_accounts::ChainHash,
+    pool: &str,
+    asset: &str,
+    amount: u64,
+    commitment: &str,
+    ciphertext: &str,
+    opening: Option<&AssetOrchardIngressCommitmentOpening>,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, opening))
+        .expect("serializable Orchard delivery fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &fields]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1056,6 +1178,9 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
+                if state.deposit_refunds_enabled && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
+                    return Err("Arc refunds require a bootstrap-bound route amendment".into());
+                }
                 let expected_route_binding =
                     vault_bridge_route_binding(&profile_hash, self.profile.route_epoch)?;
                 if state.route_profile_hash != profile_hash
@@ -1467,6 +1592,24 @@ impl StorageCommitmentCancellationRecordV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceState {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_retirement_height: Option<u64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_lane_control: Option<root_accounts::ScheduledLaneControl>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_governance_roster: Option<root_accounts::GovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_account_roster: Option<root_accounts::ScheduledGovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub account_governance_nonce: u64,
     pub active_validator_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_validators: Vec<String>,
@@ -1480,6 +1623,12 @@ pub struct GovernanceState {
     pub orchard_pool_paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub atomic_swap_paused: bool,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validator_changes: Vec<crate::validator_profile::ValidatorChange>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub profile_governance_nonce: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1504,6 +1653,12 @@ pub struct GovernanceState {
 impl GovernanceState {
     pub fn new(active_validator_count: u32) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
+            scheduled_lane_control: None,
+            account_governance_roster: None,
+            scheduled_account_roster: None,
+            account_governance_nonce: 0,
             active_validator_count,
             active_validators: Vec::new(),
             crypto_policy_version: default_crypto_policy_version(),
@@ -1511,6 +1666,8 @@ impl GovernanceState {
             authority_mode: default_authority_mode(),
             orchard_pool_paused: false,
             atomic_swap_paused: false,
+            validator_changes: Vec::new(),
+            profile_governance_nonce: 0,
             validator_registry_updates: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
             amendment_activation_records: Vec::new(),
@@ -1872,6 +2029,73 @@ impl GovernanceState {
         self.earliest_amendment_value(GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT)
     }
 
+    /// Execution gate for the vault-bridge deposit liveness rules; one-way.
+    pub fn vault_bridge_deposit_liveness_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+    pub fn pfusdc_arc_recovery_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn dex_fill_budget_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for `orchard_deposit_binding_v1`; one-way.
+    pub fn orchard_deposit_binding_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the NAVCoin vault safety rules; one-way.
+    pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for Asset-Orchard ingress commitment binding and
+    /// disclosed-egress policy checks; one-way.
+    pub fn orchard_ingress_binding_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the sound AssetOrchard v5/v3 circuits; one-way.
+    pub fn asset_orchard_sound_circuits_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
+    /// Governance BFT quorum v1 scheduled by governance; one-way. Use
+    /// `governance_bft_quorum_v1_active`, which also reads the genesis option.
+    pub fn governance_bft_quorum_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Gate for the FastPay committee rules v1; one-way.
+    pub fn fastpay_committee_rules_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn fastpay_committee_rules_v1_active(&self, height: u64) -> bool {
+        self.fastpay_committee_rules_v1_activation_height()
+            .is_some_and(|activation| height >= activation)
+    }
+
+    /// Execution gate for FastPay recovery v2; one-way.
+    pub fn fastpay_recovery_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT)
+    }
+    pub fn fastpay_pruning_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT)
+    }
+
     /// The earliest committed height, as `replicated_state_v2` does: a later
     /// amendment is scheduled strictly after its own block, so once a height
     /// is reached no later amendment can move or unset it.
@@ -1907,6 +2131,21 @@ impl GovernanceState {
             .filter(|amendment| {
                 amendment.kind == GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
                     && !amendment.paused
+            })
+            .map(|amendment| u64::from(amendment.value))
+            .min()
+    }
+
+    /// The lowest unpaused amendment value. A later amendment can bring the
+    /// height forward (never below its own block) but not postpone it, so a
+    /// block accepted under the merge rule stays valid on replay.
+    pub fn consensus_v2_timeout_qc_merge_activation_height(&self) -> Option<u64> {
+        self.amendments
+            .iter()
+            .filter(|amendment| {
+                amendment.kind == GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+                    && !amendment.paused
+                    && amendment.value > 0
             })
             .map(|amendment| u64::from(amendment.value))
             .min()
@@ -2506,9 +2745,18 @@ pub struct ValidatorRegistryUpdateRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceActionBatch {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_approval: Option<root_accounts::GovernanceApproval>,
     pub batch_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amendments: Vec<GovernanceAmendment>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_change: Option<crate::validator_profile::ValidatorChange>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_approval: Option<crate::validator_profile::GovernanceBatchApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2528,11 +2776,20 @@ pub struct GovernanceActionBatch {
 }
 
 impl GovernanceActionBatch {
+    pub fn account_policy_action_count(&self) -> usize {
+        self.root_approval.as_ref().map_or(0, |approval| {
+            usize::from(approval.lane_control.is_some()) + usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some()) + usize::from(approval.successor.is_some())
+        })
+    }
+
     pub fn new(batch_id: impl Into<String>, amendments: Vec<GovernanceAmendment>) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2549,9 +2806,12 @@ impl GovernanceActionBatch {
         validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2569,9 +2829,12 @@ impl GovernanceActionBatch {
         governance_agent_dry_runs: Vec<GovernanceAgentDryRunAmendment>,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs,
             fastswap_bootstraps: Vec::new(),
@@ -2587,9 +2850,12 @@ impl GovernanceActionBatch {
         bootstrap: FastSwapGovernanceBootstrapV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: vec![bootstrap],
@@ -2605,9 +2871,12 @@ impl GovernanceActionBatch {
         activation: VaultBridgeRouteProfileActivationV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2623,9 +2892,12 @@ impl GovernanceActionBatch {
         bootstrap: FastPayRecoveryGovernanceBootstrapV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2641,9 +2913,12 @@ impl GovernanceActionBatch {
         transition: CobaltGovernanceAuthorityTransitionV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: vec![transition],
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2660,9 +2935,12 @@ impl GovernanceActionBatch {
         activation: StorageCommitmentActivationRecordV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2679,9 +2957,12 @@ impl GovernanceActionBatch {
         cancellation: StorageCommitmentCancellationRecordV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -3347,4 +3628,16 @@ mod shielded_bridge_governance_tests {
             }]
         );
     }
+}
+
+/// The consensus v2 timeout-QC merge activation height of a chain: its
+/// genesis value, else the lowest unpaused governed one. Below it every node
+/// and replay applies the released timeout-certificate rule.
+pub fn consensus_v2_timeout_qc_merge_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .consensus_v2_timeout_qc_merge_activation_height
+        .or_else(|| governance.consensus_v2_timeout_qc_merge_activation_height())
 }

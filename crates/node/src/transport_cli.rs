@@ -18,6 +18,22 @@ const TRANSPORT_HEALTH_RESPONSE_SCHEMA: &str = "postfiat-transport-health-respon
 const TRANSPORT_HEALTH_REQUEST_TOPIC: &str = "validator_health_request";
 const TRANSPORT_HEALTH_RESPONSE_TOPIC: &str = "validator_health_response";
 const TRANSPORT_REMOTE_PROPOSAL_CAPABILITY: &str = "block_proposal_request_v1";
+/// Signed late votes, relayed from the validator that ran a block round to
+/// every other validator so that whoever proposes next can carry them.
+const TRANSPORT_LATE_VOTE_RELAY_SCHEMA: &str = "postfiat-transport-late-vote-relay-v1";
+const TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA: &str = "postfiat-transport-late-vote-relay-ack-v1";
+const TRANSPORT_LATE_VOTE_RELAY_TOPIC: &str = "late_vote_relay";
+/// A relay is best effort and off the block path; it never waits long.
+const LATE_VOTE_RELAY_TIMEOUT_MS: u64 = 2_000;
+/// A later view's proposer asks peers for the block clock fields of the block
+/// its timeout certificate fixes.
+const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA: &str =
+    "postfiat-transport-block-clock-fields-request-v1";
+const TRANSPORT_BLOCK_CLOCK_FIELDS_RESPONSE_SCHEMA: &str =
+    "postfiat-transport-block-clock-fields-response-v1";
+const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC: &str = "block_clock_fields_request";
+/// One deadline for asking all peers at once, well inside a view timeout.
+const BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS: u64 = 3_000;
 const MAX_TRANSPORT_FRAME_BYTES: u64 = postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES;
 const MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS: usize = 1_024;
 const PREWARM_SHIELDED_VERIFIER_ENV: &str = "POSTFIAT_PREWARM_SHIELDED_VERIFIER";
@@ -100,7 +116,10 @@ struct TransportValidatorServeReadyReport<'a> {
     bind_address: &'a str,
     vote_dir: String,
     max_connections: usize,
+    /// Requests answered at once; an idle open connection holds none.
     max_in_flight: usize,
+    max_open_connections: usize,
+    idle_close_ms: u64,
     max_requests_per_connection: u64,
     retained_summary_limit: usize,
     timeout_ms: u64,
@@ -307,7 +326,44 @@ struct TransportHealthResponseEnvelope {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportLateVoteRelayEnvelope {
+    schema: String,
+    topology_id: String,
+    frame: FramedMessage,
+    auth: TransportEnvelopeAuth,
+    late_votes: Vec<postfiat_types::LateBlockVote>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportBlockClockFieldsRequestEnvelope {
+    schema: String,
+    topology_id: String,
+    frame: FramedMessage,
+    auth: TransportEnvelopeAuth,
+    block_height: u64,
+    root: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportBlockClockFieldsResponse {
+    schema: String,
+    node_id: String,
+    fields: Option<postfiat_node::block_clock::BlockClockFields>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportLateVoteRelayAck {
+    schema: String,
+    node_id: String,
+    request_message_id: String,
+    received: usize,
+    admitted: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct TransportConsensusV2VoteRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
     phase: postfiat_types::ConsensusV2Phase,
     proposal: postfiat_types::ConsensusV2Proposal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,14 +416,47 @@ struct TransportBlockVoteResponse {
     payload_hash: String,
     block_height: u64,
     view: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     vote_file: String,
-    vote: BlockVoteFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<BlockVoteFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consensus_v2_vote: Option<postfiat_types::ConsensusV2Vote>,
     state: TransportHello,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timings: Option<TransportBlockVoteHandlingTimingReport>,
     verified: bool,
+}
+
+impl TransportBlockVoteResponse {
+    fn voter(&self) -> Option<&str> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.validator.as_str())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(|v| v.validator.as_str())
+            })
+    }
+
+    fn observation_id(&self) -> Option<String> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.vote_id.clone())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(profile_vote_observation_id)
+            })
+    }
+}
+
+fn profile_vote_observation_id(vote: &postfiat_types::ConsensusV2Vote) -> String {
+    postfiat_crypto_provider::hash_hex(
+        "postfiat.profile.vote-observation.v1",
+        vote.signature.signature_hex.as_bytes(),
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -598,6 +687,7 @@ struct TransportValidatorServeSharedState {
     accepted_health_count: u64,
     rejected_count: u64,
     retained_summary_count: usize,
+    retained_summary_bytes: usize,
     summaries_truncated: bool,
     batch_acks: Vec<TransportBatchAck>,
     block_vote_responses: Vec<TransportBlockVoteResponse>,
@@ -614,6 +704,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_batch_count = self.accepted_batch_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.batch_acks,
             value,
@@ -624,6 +715,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_block_vote_count = self.accepted_block_vote_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_vote_responses,
             value,
@@ -635,6 +727,7 @@ impl TransportValidatorServeSharedState {
             self.accepted_block_proposal_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_proposal_responses,
             value,
@@ -645,6 +738,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_health_count = self.accepted_health_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.health_responses,
             value,
@@ -655,6 +749,7 @@ impl TransportValidatorServeSharedState {
         self.rejected_count = self.rejected_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.rejected,
             value,
@@ -662,8 +757,27 @@ impl TransportValidatorServeSharedState {
     }
 }
 
-fn retain_transport_validator_summary<T>(
+const TRANSPORT_SUMMARY_BYTE_LIMIT: usize = 1 << 20;
+
+struct SummaryByteBudget(usize);
+
+impl std::io::Write for SummaryByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn retain_transport_validator_summary<T: serde::Serialize>(
     retained_summary_count: &mut usize,
+    retained_bytes: &mut usize,
     summaries_truncated: &mut bool,
     target: &mut Vec<T>,
     value: T,
@@ -672,16 +786,41 @@ fn retain_transport_validator_summary<T>(
         *summaries_truncated = true;
         return;
     }
+    let mut budget = SummaryByteBudget(TRANSPORT_SUMMARY_BYTE_LIMIT - *retained_bytes);
+    if serde_json::to_writer(&mut budget, &value).is_err() {
+        *summaries_truncated = true;
+        return;
+    }
+    *retained_bytes = TRANSPORT_SUMMARY_BYTE_LIMIT - budget.0;
     target.push(value);
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
 
+fn prewarm_shielded_verifier_cache_for_status(
+    context: &str,
+    status: &StatusReport,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    let include_pre_cutover =
+        postfiat_node::should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(status);
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, include_pre_cutover)
+}
+
+#[cfg(test)]
 fn prewarm_shielded_verifier_cache(
     context: &str,
 ) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, true)
+}
+
+fn prewarm_shielded_verifier_cache_with_pre_cutover(
+    context: &str,
+    include_pre_cutover: bool,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
     let total_start = Instant::now();
-    let requested = std::env::var_os(PREWARM_SHIELDED_VERIFIER_ENV).is_some();
-    eprintln!("INFO {context} shielded verifier prewarm start requested={requested}");
+    let requested = shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false);
+    eprintln!(
+        "INFO {context} shielded verifier prewarm start requested={requested} include_pre_cutover={include_pre_cutover}"
+    );
     let mut report = TransportShieldedVerifierPrewarmReport {
         schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
         requested,
@@ -700,31 +839,19 @@ fn prewarm_shielded_verifier_cache(
         );
         return Ok(report);
     }
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true) {
         let stage_start = Instant::now();
-        let verifying_key = postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached()
-            .map_err(|error| format!("{context} shielded verifier prewarm failed: {error}"))?;
-        verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| format!("{context} shielded verifier release pin failed: {error}"))?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, true, false)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_swap_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_swap_verifier_warm = true;
     }
 
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true) {
         postfiat_privacy_orchard::reset_asset_orchard_private_egress_timings();
         let stage_start = Instant::now();
-        let private_egress_verifying_key =
-            postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached().map_err(
-                |error| format!("{context} private-egress verifier prewarm failed: {error}"),
-            )?;
-        private_egress_verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| {
-                format!("{context} private-egress verifier release pin failed: {error}")
-            })?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, false, true)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_private_egress_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_private_egress_verifier_warm = true;
         report.asset_orchard_private_egress_verifier_breakdown = Some(
@@ -742,14 +869,58 @@ fn prewarm_shielded_verifier_cache(
     Ok(report)
 }
 
-fn shielded_prewarm_component_enabled(env_name: &str) -> bool {
+fn shielded_prewarm_enabled(env_name: &str, default: bool) -> bool {
     std::env::var(env_name)
         .ok()
         .map(|value| {
             let value = value.trim();
-            !(value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("no"))
+            if value.is_empty() {
+                return default;
+            }
+            !(value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no"))
         })
-        .unwrap_or(true)
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+#[test]
+fn explicitly_disabled_verifier_prewarm_skips_both_keys() {
+    // Isolate the process environment from the other transport tests.
+    const CHILD: &str = "POSTFIAT_TEST_PREWARM_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let requested = mode == "components";
+        assert_eq!(shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false), requested);
+        if requested {
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true));
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true));
+        }
+        let report = prewarm_shielded_verifier_cache("disabled test").unwrap();
+        assert_eq!(report.requested, requested);
+        assert!(!report.asset_orchard_swap_verifier_warm);
+        assert!(!report.asset_orchard_private_egress_verifier_warm);
+        return;
+    }
+    for (mode, master, component) in [
+        ("master", "0", "1"),
+        ("master", "false", "1"),
+        ("master", "no", "1"),
+        ("master", "OFF", "1"),
+        ("master", "  ", "1"),
+        ("components", "1", " off "),
+    ] {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("explicitly_disabled_verifier_prewarm_skips_both_keys")
+            .env(CHILD, mode)
+            .env(PREWARM_SHIELDED_VERIFIER_ENV, master)
+            .env(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, component)
+            .env(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, component)
+            .status()
+            .unwrap()
+            .success());
+    }
 }
 
 fn transport_startup_after_prewarm<L, P, B, W>(
@@ -1138,6 +1309,11 @@ fn certified_send_outbox_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CERTIFIED_SEND_OUTBOX_DIR)
 }
 
+fn outbox_frame_limit(path: &Path) -> u64 {
+    path.ancestors().find(|p| p.file_name().is_some_and(|n| n == CERTIFIED_SEND_OUTBOX_DIR))
+        .and_then(Path::parent).map(transport_frame_limit).unwrap_or(MAX_TRANSPORT_FRAME_BYTES)
+}
+
 fn certified_send_completed_dir(data_dir: &Path) -> PathBuf {
     certified_send_outbox_dir(data_dir).join("completed")
 }
@@ -1309,7 +1485,7 @@ fn validate_certified_send_disposable_job_dir(
         let size_limit = if name == "job.json" || name.starts_with(".job.json.") {
             CERTIFIED_SEND_JOB_MAX_BYTES
         } else {
-            MAX_TRANSPORT_FRAME_BYTES
+            outbox_frame_limit(directory)
         };
         if metadata.len() > size_limit {
             return Err(format!(
@@ -1768,14 +1944,15 @@ fn enqueue_durable_certified_send_job(
             certificate_file.display()
         )
     })?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    let limit = transport_frame_limit(data_dir);
+    if batch_bytes.len() as u64 > limit {
         return Err(format!(
-            "certified send batch exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "certified send batch exceeded {limit} bytes"
         ));
     }
-    if certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if certificate_bytes.len() as u64 > limit {
         return Err(format!(
-            "certified send certificate exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "certified send certificate exceeded {limit} bytes"
         ));
     }
     let batch_hash = postfiat_crypto_provider::hash_hex(
@@ -1856,15 +2033,16 @@ fn enqueue_durable_certified_send_job(
         return Err(error);
     }
 
+    let outbox_max_jobs = certified_send_outbox_max_jobs();
     let queued_jobs = std::fs::read_dir(&outbox_dir)
         .map_err(|error| format!("certified send outbox read failed: {error}"))?
         .filter_map(Result::ok)
         .filter(|entry| entry.path().join("job.json").is_file())
-        .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
+        .take(outbox_max_jobs + 1)
         .count();
-    if queued_jobs >= CERTIFIED_SEND_OUTBOX_MAX_JOBS {
+    if queued_jobs >= outbox_max_jobs {
         return Err(format!(
-            "certified send outbox reached bounded capacity {CERTIFIED_SEND_OUTBOX_MAX_JOBS}"
+            "certified send outbox reached bounded capacity {outbox_max_jobs}"
         ));
     }
 
@@ -2094,8 +2272,9 @@ fn read_validated_durable_certified_send_payloads(
         .map_err(|error| format!("certified send durable batch read failed: {error}"))?;
     let certificate_bytes = std::fs::read(&certificate_file)
         .map_err(|error| format!("certified send durable certificate read failed: {error}"))?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
-        || certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
+    let limit = outbox_frame_limit(job_file);
+    if batch_bytes.len() as u64 > limit
+        || certificate_bytes.len() as u64 > limit
     {
         return Err("certified send durable payload exceeded transport bound".to_string());
     }
@@ -2338,11 +2517,11 @@ fn ensure_durable_certified_send_local_block(
         ));
     }
 
+    // One block, not the whole log: a returning peer can be owed many old jobs.
     let blocks = postfiat_storage::NodeStore::new(data_dir)
-        .read_blocks()
+        .read_blocks_window(Some(job.block_height), 1)
         .map_err(|error| format!("certified send source block history read failed: {error}"))?;
     let block = blocks
-        .blocks
         .iter()
         .find(|block| block.header.height == job.block_height)
         .ok_or_else(|| {
@@ -2502,6 +2681,8 @@ fn resume_durable_certified_send_outbox(
 /// `compact_completed_with_index` afterwards — the round runtime does so
 /// after client-visible finality so retention bookkeeping never delays
 /// proposal or finality, and reports it in the same round telemetry.
+/// The round itself now uses `certified_delivery_quorum_gate`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resume_durable_certified_send_outbox_pending_only(
     data_dir: &Path,
     topology_file: &Path,
@@ -2673,7 +2854,7 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             continue;
         }
         attempted = attempted.saturating_add(1);
-        match send_durable_certified_send_job(&job_file, data_dir, topology_file) {
+        match send_durable_certified_send_job_exclusive(&job_file, data_dir, topology_file) {
             Ok(report) => {
                 completed = completed.saturating_add(1);
                 targets.push(DurableCertifiedSendResumeTargetReport {
@@ -2735,7 +2916,7 @@ fn spawn_deferred_certified_batch_send(
     std::thread::Builder::new()
         .name(format!("certified-send-{target_component}"))
         .spawn(move || {
-            let result = send_durable_certified_send_job(
+            let result = send_durable_certified_send_job_exclusive(
                 &job_file_owned,
                 &data_dir,
                 &topology_file,
@@ -3982,12 +4163,18 @@ struct TransportCertifiedBatchLoopReport {
 }
 
 
+mod certified_delivery_quorum;
 mod certified_send_completed_index;
 mod transport_protocol;
 mod transport_runtime;
+#[cfg(feature = "new-devnet-accounts")]
+mod transport_session;
+mod validator_catch_up;
+use certified_delivery_quorum::*;
 use certified_send_completed_index::*;
 use transport_protocol::*;
 use transport_runtime::*;
+use validator_catch_up::*;
 
 #[cfg(test)]
 mod validator_serving_summary_property_tests {
@@ -3997,11 +4184,17 @@ mod validator_serving_summary_property_tests {
     fn validator_serving_summary_property_caps_retention_on_replayed_rejections() {
         for requested in [0, 1, 16, 1_023, 1_024, 1_025, 2_048] {
             let mut count = 0;
+            let mut bytes = 0;
             let mut truncated = false;
             let mut retained = Vec::new();
             for index in 0..requested {
                 retain_transport_validator_summary(
-                    &mut count, &mut truncated, &mut retained, index);
+                    &mut count,
+                    &mut bytes,
+                    &mut truncated,
+                    &mut retained,
+                    index,
+                );
             }
             let expected = requested.min(TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT);
             assert_eq!(count, expected);

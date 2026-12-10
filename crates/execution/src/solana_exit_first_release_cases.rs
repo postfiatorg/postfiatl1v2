@@ -30,7 +30,7 @@ mod first_release_cases {
         .unwrap();
         journal[163..195].copy_from_slice(&hex_to_bytes(VAULT).unwrap());
         journal[195..227].copy_from_slice(&hex_to_bytes(&pins.route_binding).unwrap());
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         credit(&genesis, &mut ledger, &route, &journal).unwrap();
         let nav = &mut ledger.nav_assets[0];
         nav.finalized_epoch = 1;
@@ -75,6 +75,8 @@ mod first_release_cases {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,

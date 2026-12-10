@@ -432,7 +432,7 @@
             asset_id: asset_id.clone(),
             amount: 17,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[23u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[23u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: note_file.clone(),
@@ -462,16 +462,34 @@
         })
         .expect("create AssetOrchard ingress batch");
         let serialized_batch = serde_json::to_string(&batch).expect("serialize ingress batch");
-        for forbidden in ["\"note\"", "\"rho\"", "\"psi\"", "\"rcm\"", "\"value\""] {
+        for forbidden in [
+            "\"note\"",
+            "\"commitment_opening\"",
+            "\"diversifier\"",
+            "\"g_d\"",
+            "\"pk_d\"",
+            "\"rho\"",
+            "\"psi\"",
+            "\"rcm\"",
+            "\"nk\"",
+            "\"rivk\"",
+            "\"spend_auth_signing_key\"",
+            "\"rseed\"",
+            "\"value\"",
+        ] {
             assert!(
                 !serialized_batch.contains(forbidden),
-                "live AssetOrchard ingress leaked private note field {forbidden}: {serialized_batch}"
+                "pre-activation AssetOrchard ingress leaked field {forbidden}: {serialized_batch}"
             );
         }
-        assert!(matches!(
-            batch.actions.first(),
-            Some(ShieldedAction::AssetOrchardIngressV2(_))
-        ));
+        let Some(ShieldedAction::AssetOrchardIngressV2(ingress_payload)) = batch.actions.first()
+        else {
+            panic!("expected AssetOrchardIngressV2 batch action");
+        };
+        assert!(
+            ingress_payload.commitment_opening.is_none(),
+            "builder must omit commitment_opening while orchard_ingress_binding_v1_activation_height is unset"
+        );
 
         let receipts = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
@@ -731,6 +749,14 @@
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
+        // Activate the sound v5/v3 AssetOrchard circuits from height 1 so this live
+        // round-trip exercises the newly proven v5 swap and v3 private-egress circuits.
+        let mut governance = store.read_governance().expect("governance");
+        governance.apply(pricing_enforcement_amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            1,
+        ));
+        store.write_governance(&governance).expect("write governance");
         let faucet_key = read_transfer_key_file(&data_dir, None).expect("faucet key");
         let holder_a_key_file = data_dir.join("asset-holder-a.key.json");
         let holder_a_key = write_test_master_key(&holder_a_key_file, [41u8; 32]);
@@ -1020,7 +1046,7 @@
                 asset_id: asset_a.clone(),
                 amount: 1,
                 fee: 0,
-                note_seed_hex: bytes_to_hex(&[50u8; 32]),
+                note_seed_hex: Some(bytes_to_hex(&[50u8; 32])),
                 encrypted_output_hex: Some(bytes_to_hex(b"plaintext-label")),
                 ingress_file: data_dir.join("custom-ciphertext-ingress.json"),
                 note_file: data_dir.join("custom-ciphertext-note.json"),
@@ -1039,7 +1065,7 @@
             asset_id: asset_a.clone(),
             amount: 17,
             fee: 0,
-            note_seed_hex: ingress_a_note_seed.clone(),
+            note_seed_hex: Some(ingress_a_note_seed.clone()),
             encrypted_output_hex: None,
             ingress_file: ingress_a_file.clone(),
             note_file: note_a_file.clone(),
@@ -1170,7 +1196,7 @@
             asset_id: asset_b.clone(),
             amount: 34,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[52u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[52u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_b_file.clone(),
             note_file: note_b_file.clone(),
@@ -1268,9 +1294,13 @@
         }
         let pricing_domain = orchard_authorizing_domain(&genesis, &parsed_action.pool_id)
             .expect("pricing authorizing domain");
-        let verified_pricing = verify_serialized_asset_orchard_swap_action(
+        let sound_circuits_active = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+            .expect("sound circuits cutover state")
+            .2;
+        let verified_pricing = verify_serialized_asset_orchard_swap_action_with_cutover(
             &parsed_action,
             &pricing_domain,
+            sound_circuits_active,
         )
         .expect("verify pricing-bound action");
         asset_orchard_swap_pricing_plan(&pricing_ledger, &verified_pricing, 1)
@@ -1574,4 +1604,75 @@
         }
 
         fs::remove_dir_all(data_dir).expect("cleanup asset orchard swap from ingress test");
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn guarded_historical_issued_ingress_requires_its_signed_delivery() {
+        use postfiat_rpc_sdk::root_accounts::{approve_business, sign_control, sign_root_unsigned, Domain, EverydayBackup, Operation, RootBackup};
+        use postfiat_types::root_accounts::{ChainHash, EVERYDAY};
+
+        let hash = ChainHash::Sha3_384;
+        let mut genesis = Genesis::new_with_validator_count("postfiat-historical-asset-ingress", 1);
+        genesis.root_account_hash = Some(hash);
+        let digest = genesis_hash(&genesis);
+        let domain = Domain { chain_id: genesis.chain_id.clone(), protocol_version: genesis.protocol_version,
+            genesis: hex_to_bytes(&digest).unwrap().try_into().unwrap(), chain_hash: hash };
+        let root = RootBackup::generate(&domain).unwrap();
+        let day = EverydayBackup::generate().unwrap();
+        let owner = root.address.to_string();
+        let issuer = RootBackup::generate(&domain).unwrap().address.to_string();
+        let mut ledger = LedgerState::new(vec![Account::new(owner.clone(), 100_000, None)]);
+        ledger.everyday_key_owners = Some(Default::default());
+        let mut consent = day.consent(&domain, root.address, 0).unwrap();
+        consent.initial_limit = Some(0);
+        let signed = sign_control(&root, &domain, Operation::Appoint(consent), 1, 0, 2000).unwrap();
+        let receipt = execute_asset_transaction(&genesis, &mut ledger, &serde_json::from_slice(&signed).unwrap(), 1);
+        assert!(receipt.accepted, "{receipt:?}");
+        let definition = AssetDefinition::new(&domain.chain_id, issuer.clone(), "ARCH", 1, 6).unwrap();
+        let asset = definition.asset_id.clone();
+        ledger.asset_definitions.push(definition);
+        let mut line = postfiat_types::TrustLine::new(&owner, &issuer, &asset, 100, postfiat_execution::TRUSTLINE_STATE_EXPANSION_FEE).unwrap();
+        line.balance = 20;
+        ledger.trustlines.push(line);
+
+        let chain = asset_orchard_domain_genesis_hash(&digest).unwrap();
+        let wallet_note = build_asset_orchard_wallet_note(&domain.chain_id, chain, domain.protocol_version, &asset, 20, &bytes_to_hex(&[39; 32])).unwrap();
+        let encrypted_output = bytes_to_hex(&encrypt_asset_orchard_wallet_note(&domain.chain_id, chain, domain.protocol_version, &wallet_note).unwrap().to_bytes().unwrap());
+        let output_commitment = wallet_note.output_commitment.as_hex().to_string();
+        let note = asset_orchard_ingress_note_from_public(&wallet_note.note);
+        let pool = ASSET_ORCHARD_POOL_ID_V1;
+        let delivery = postfiat_types::historical_asset_orchard_delivery(hash, pool, &asset, 20, &output_commitment, &encrypted_output, &note);
+        let burn = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: Some(delivery), owner: owner.clone(), issuer, asset_id: asset.clone(), amount: 20,
+        });
+        let mut tx = crate::storage_commit::quote_asset_for_scheme(&genesis, EVERYDAY, owner.clone(), 2000, 2, burn).unwrap().unsigned;
+        approve_business(&day, &mut tx, 1).unwrap();
+        let burn_transaction = serde_json::from_slice(&sign_root_unsigned(&root, &domain, tx).unwrap()).unwrap();
+        let payload = AssetOrchardIngressActionPayload { burn_transaction, pool_id: pool.into(), asset_id: asset,
+            amount: 20, output_commitment, encrypted_output, note };
+        let apply = |payload, archive| {
+            let batch = build_shielded_action_batch(&genesis, vec![ShieldedAction::AssetOrchardIngressV1(payload)]).unwrap();
+            assert!(reject_live_legacy_cleartext_shielded_actions(&batch).is_err());
+            let mut trial = ledger.clone();
+            let mut pool = ShieldedState::empty();
+            let receipts = execute_shielded_batch(&genesis, &mut trial, &mut pool, &batch, 2, AssetExecutionCompatibility::strict(), false,
+                None, &GovernanceState::new(1), archive);
+            (receipts.into_iter().next().unwrap(), trial, pool)
+        };
+        let (live, trial, pool) = apply(payload.clone(), false);
+        assert_eq!(live.code, "asset_orchard_ingress_v1_privacy_disabled");
+        assert_eq!(trial, ledger);
+        assert_eq!(pool, ShieldedState::empty());
+        let mut changed = payload.clone();
+        changed.encrypted_output.replace_range(..2, if changed.encrypted_output.starts_with("00") { "01" } else { "00" });
+        let (refusal, trial, pool) = apply(changed, true);
+        assert!(!refusal.accepted && refusal.fee_charged == 0, "{refusal:?}");
+        assert_eq!(trial, ledger);
+        assert_eq!(pool, ShieldedState::empty());
+        let (receipt, trial, pool) = apply(payload, true);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(trial.account(&owner).unwrap().balance, ledger.account(&owner).unwrap().balance - 2000);
+        assert_eq!(pool.asset_orchard_balances()[0].live_total, 20);
+        assert_eq!(trial.account(&owner).unwrap().root_authority.as_ref().unwrap().spending.used, 0);
     }

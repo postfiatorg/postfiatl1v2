@@ -1,5 +1,5 @@
 use crate::fastswap_bridge::{verify_fastlane_solvency, FastLaneBridgeError};
-use postfiat_crypto_provider::{hash_bytes, ml_dsa_65_verify_with_context};
+use postfiat_crypto_provider::hash_bytes;
 use postfiat_types::{
     FastAssetIdV1, FastLaneCheckpointCertificateV1, FastLaneCheckpointIdV1, FastLaneCheckpointV1,
     FastLaneReserveBalanceV1, FastLaneStateV1, FastSwapCommitteeV1, FastSwapLocalStatusV1,
@@ -89,7 +89,7 @@ pub fn build_fastlane_checkpoint(
         deposit_preimage.extend_from_slice(&deposit_id.0);
     }
     let mut redeemed_preimage = Vec::new();
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     for claim_id in redeemed {
@@ -173,7 +173,7 @@ pub fn verify_fastlane_checkpoint_certificate(
             .iter()
             .find(|validator| validator.validator_id == vote.validator_id)
             .ok_or(FastLaneCheckpointError::UnknownValidator)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote
                 .signing_bytes()
@@ -191,6 +191,11 @@ pub fn anchor_fastlane_checkpoint(
     ledger: &mut LedgerState,
     certificate: &FastLaneCheckpointCertificateV1,
 ) -> Result<FastLaneCheckpointV1, FastLaneCheckpointError> {
+    audit_ledger_fixture!(
+        ledger,
+        "anchor_fastlane_checkpoint",
+        anchor_fastlane_checkpoint(ledger, certificate)
+    );
     let certificate_domain = &certificate
         .votes
         .first()
@@ -259,7 +264,7 @@ pub fn anchor_fastlane_checkpoint(
     for deposit_id in deposits {
         deposit_preimage.extend_from_slice(&deposit_id.0);
     }
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     let mut redeemed_preimage = Vec::new();
@@ -407,6 +412,7 @@ mod tests {
         state.exit_claims.insert(
             claim_id,
             postfiat_types::FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: claim_id,
                 committee: committee.domain.clone(),
                 owner_pubkey: vec![94; 32],

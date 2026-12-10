@@ -203,7 +203,7 @@ fn modeled_certificate_json_bytes(
         validators,
         quorum,
         registry_root,
-        votes,
+        votes: votes.into(),
     };
     Ok(serde_json::to_vec(&certificate)?.len())
 }
@@ -246,6 +246,8 @@ fn bench_ordering(iterations: usize) -> Result<BenchReport, Box<dyn Error>> {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash_hex.clone(),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     };
     let start = Instant::now();
     for index in 0..iterations {
@@ -438,6 +440,7 @@ fn bridge_witness_signature_seed(message: &[u8]) -> [u8; 32] {
 fn dummy_transfer(genesis: &Genesis, genesis_hash_hex: &str, sequence: u64) -> SignedTransfer {
     SignedTransfer {
         unsigned: UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash_hex.to_string(),
             protocol_version: genesis.protocol_version,
@@ -449,6 +452,7 @@ fn dummy_transfer(genesis: &Genesis, genesis_hash_hex: &str, sequence: u64) -> S
             amount: 1,
             fee: MIN_TRANSFER_FEE,
             sequence,
+            orchard_deposit_binding: None,
         },
         algorithm_id: "bench".to_string(),
         public_key_hex: "00".to_string(),
@@ -468,6 +472,7 @@ fn signed_transfer(
     let mut fee = MIN_TRANSFER_FEE;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -479,6 +484,7 @@ fn signed_transfer(
             amount,
             fee,
             sequence,
+            orchard_deposit_binding: None,
         };
         let signature = ml_dsa_65_sign(private_key, &unsigned.signing_bytes())?;
         let transfer = SignedTransfer {

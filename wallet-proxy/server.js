@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const { execFile, execFileSync, spawn } = require('child_process');
 const { promisify } = require('util');
-const { WebSocketServer } = require('ws');
+const { WebSocket, WebSocketServer } = require('ws');
 const atomicNavswapModule = require('./navswap-atomic');
 const { FastpayCertificateOutbox } = require('./fastpay-certificate-outbox');
 const {
@@ -19,6 +19,7 @@ const {
 } = require('./native-session');
 const { createPrivateActions } = require('./private-actions');
 const { PUBLIC_READ_CACHE_METHODS, createPublicReadCache } = require('./public-read-cache');
+const { parseJsonWithBigInts, stringifyJsonWithBigInts } = require('./json-exact');
 const {
     handleRetiredLegacyRoute,
     legacyShieldedCertificationEnabled,
@@ -36,6 +37,7 @@ function compactFastpayVoteRequest(request) {
         'owned_unwrap_sign',
         'owned_sign_v3',
         'owned_unwrap_sign_v3',
+        'owned_cancel_attest_v3',
     ].includes(request?.method)) return request;
     const orderJson = request?.params?.order_json;
     if (typeof orderJson !== 'string' || orderJson.length === 0) return request;
@@ -64,8 +66,7 @@ const RPC_HOST = process.env.RPC_HOST || '127.0.0.1';
 const RPC_PORT = parseBoundedIntegerEnv('RPC_PORT', 27650, 1, 65_535);
 const LISTEN_PORT = parseBoundedIntegerEnv('LISTEN_PORT', 8080, 0, 65_535);
 const LISTEN_HOST = parseListenHost(process.env.LISTEN_HOST);
-// Client ids are bounded below rpc-serve's 256-byte id limit, so ids the proxy
-// derives from them (timeout votes append `-timeout-v<view>-<validator>`) still fit.
+// Client ids are bounded below rpc-serve's 256-byte id limit.
 const PROXY_MAX_CLIENT_ID_BYTES = 192;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS
     ?? 'http://127.0.0.1:5173,http://localhost:5173')
@@ -93,8 +94,8 @@ const DEFAULT_RPC_FLEET = [
     'validator-4=127.0.0.1:27654',
     'validator-5=127.0.0.1:27655',
 ].join(',');
-const RPC_FLEET = parseRpcFleet(process.env.RPC_FLEET || DEFAULT_RPC_FLEET);
-const ENABLE_PROPOSER_ROUTING = parseBooleanEnv('ENABLE_PROPOSER_ROUTING', true);
+const RPC_FLEET_CONFIGURED = typeof process.env.RPC_FLEET === 'string' && process.env.RPC_FLEET.trim().length > 0;
+const RPC_FLEET = parseRpcFleet(RPC_FLEET_CONFIGURED ? process.env.RPC_FLEET : DEFAULT_RPC_FLEET);
 
 function parseListenHost(value) {
     const host = (value || '127.0.0.1').trim();
@@ -538,10 +539,10 @@ async function serveWalletStatic(req, res, url, staticDir = WALLET_STATIC_DIR) {
 }
 
 // Capability injection: the wallet-facing proxy narrows the upstream WAN RPC
-// surface to proposer-routed finality submits plus controlled-devnet FastPay
-// broadcasts. Keep the exposed rate limits aligned with the upstream validator
-// RPC limit; overstating them makes wallet/tooling latency runs fail with
-// server-side rate-limit errors after clients have already trusted server_info.
+// surface to finality submits plus controlled-devnet FastPay broadcasts. Keep
+// the exposed rate limits aligned with the upstream validator RPC limit;
+// overstating them makes wallet/tooling latency runs fail with server-side
+// rate-limit errors after clients have already trusted server_info.
 const INJECT_RPC_CAPS = parseBooleanEnv('INJECT_RPC_CAPS', true);
 const RPC_CAPS = {
     read_only: false,
@@ -662,6 +663,10 @@ const NAVSWAP_IDEMPOTENCY_STORE_DEFAULT_PATH = path.join(
 
 // S3.1: Limit WS message size to 1 MB (RPC max is 8 MB, but wallet requests are small)
 const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
+const MAX_WS_CONNECTIONS = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS', 256, 65_536);
+const MAX_WS_CONNECTIONS_PER_IP = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS_PER_IP', 32, 4096);
+const TRUST_PROXY = parseBooleanEnv('TRUST_PROXY', false);
+const TRUSTED_PROXY_IPS = parseTrustedProxyIps(TRUST_PROXY, process.env.TRUST_PROXY_IPS);
 const MAX_HTTP_BODY_BYTES = parseBoundedPositiveIntegerEnv(
     'WALLET_PROXY_MAX_HTTP_BODY_BYTES',
     16 * 1024 * 1024,
@@ -682,7 +687,18 @@ const MUTATION_CONCURRENCY = parseBoundedPositiveIntegerEnv(
     16,
     4096,
 );
+// A mutation that finds every slot taken waits for one instead of being
+// refused at once: at most this many wait in all. 0 refuses at once.
+const MUTATION_QUEUE_LIMIT = parseBoundedIntegerEnv('WALLET_PROXY_MUTATION_QUEUE_LIMIT', 64, 0, 4096);
+const MUTATION_QUEUE_WAIT_MS = parseBoundedPositiveIntegerEnv('WALLET_PROXY_MUTATION_QUEUE_WAIT_MS', 10_000, 120_000);
+// One principal waits for at most this many, so it can never fill the queue.
+const MUTATION_QUEUE_LIMIT_PER_PRINCIPAL = Math.min(MUTATION_CONCURRENCY, Math.max(1, Math.floor(MUTATION_QUEUE_LIMIT / 2)));
+const MUTATION_CONCURRENCY_RETRY_AFTER_MS = 100;
+// The refusal a waiter gets when its client connection closed; nothing is sent.
+const MUTATION_CLIENT_GONE_CODE = 'proxy_client_gone';
 const mutationAdmissionByPrincipal = new Map();
+const activeMutationAdmissionsByPrincipal = new Map();
+const mutationAdmissionWaiters = [];
 const nativeSessions = createNativeSessions({
     env: process.env,
     caps: {
@@ -719,11 +735,7 @@ function boundedHttpBodyLimit(routeLimit) {
     return Math.min(requested, MAX_HTTP_BODY_BYTES);
 }
 
-function acquireMutationAdmission(principalId, nowMs = Date.now()) {
-    const principal = String(principalId || '').trim();
-    if (!principal) {
-        return { ok: false, code: 'proxy_auth_required', retry_after_ms: 0 };
-    }
+function mutationRateRefusal(principal, nowMs) {
     let window = mutationAdmissionByPrincipal.get(principal);
     if (!window || nowMs - window.started_at_ms >= MUTATION_RATE_WINDOW_MS) {
         window = { started_at_ms: nowMs, count: 0 };
@@ -736,15 +748,21 @@ function acquireMutationAdmission(principalId, nowMs = Date.now()) {
             retry_after_ms: Math.max(1, MUTATION_RATE_WINDOW_MS - (nowMs - window.started_at_ms)),
         };
     }
-    if (activeMutationAdmissions >= MUTATION_CONCURRENCY) {
-        return {
-            ok: false,
-            code: 'proxy_mutation_concurrency_limited',
-            retry_after_ms: 100,
-        };
-    }
-    window.count += 1;
+    return null;
+}
+
+function mutationConcurrencyRefusal() {
+    return {
+        ok: false,
+        code: 'proxy_mutation_concurrency_limited',
+        retry_after_ms: MUTATION_CONCURRENCY_RETRY_AFTER_MS,
+    };
+}
+
+function grantMutationAdmission(principal) {
+    mutationAdmissionByPrincipal.get(principal).count += 1;
     activeMutationAdmissions += 1;
+    activeMutationAdmissionsByPrincipal.set(principal, (activeMutationAdmissionsByPrincipal.get(principal) || 0) + 1);
     let released = false;
     return {
         ok: true,
@@ -753,36 +771,99 @@ function acquireMutationAdmission(principalId, nowMs = Date.now()) {
             if (released) return;
             released = true;
             activeMutationAdmissions = Math.max(0, activeMutationAdmissions - 1);
+            const held = (activeMutationAdmissionsByPrincipal.get(principal) || 1) - 1;
+            if (held > 0) activeMutationAdmissionsByPrincipal.set(principal, held);
+            else activeMutationAdmissionsByPrincipal.delete(principal);
+            admitWaitingMutations();
         },
     };
 }
 
+// A freed slot goes to the waiting principal that holds the fewest slots,
+// the earliest of them first, so one busy principal cannot starve the others.
+function admitWaitingMutations(nowMs = Date.now()) {
+    while (activeMutationAdmissions < MUTATION_CONCURRENCY && mutationAdmissionWaiters.length > 0) {
+        let chosen = 0;
+        for (let i = 1; i < mutationAdmissionWaiters.length; i += 1) {
+            const held = activeMutationAdmissionsByPrincipal.get(mutationAdmissionWaiters[i].principal) || 0;
+            const chosenHeld = activeMutationAdmissionsByPrincipal.get(mutationAdmissionWaiters[chosen].principal) || 0;
+            if (held < chosenHeld) chosen = i;
+        }
+        const [waiter] = mutationAdmissionWaiters.splice(chosen, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(mutationRateRefusal(waiter.principal, nowMs) || grantMutationAdmission(waiter.principal));
+    }
+}
+
+function acquireMutationAdmission(principalId, nowMs = Date.now()) {
+    const principal = String(principalId || '').trim();
+    if (!principal) {
+        return { ok: false, code: 'proxy_auth_required', retry_after_ms: 0 };
+    }
+    const rateRefusal = mutationRateRefusal(principal, nowMs);
+    if (rateRefusal) return rateRefusal;
+    if (activeMutationAdmissions >= MUTATION_CONCURRENCY) return mutationConcurrencyRefusal();
+    return grantMutationAdmission(principal);
+}
+
+// Like acquireMutationAdmission, but a request refused only for want of a slot
+// waits for one, within MUTATION_QUEUE_LIMIT, MUTATION_QUEUE_LIMIT_PER_PRINCIPAL
+// and MUTATION_QUEUE_WAIT_MS. `owner` is the client connection: when it goes,
+// cancelMutationAdmissionWaiters drops its waiters before any slot or rate
+// count is spent on them.
+function queueMutationAdmission(principalId, owner = null, nowMs = Date.now()) {
+    const admission = acquireMutationAdmission(principalId, nowMs);
+    if (admission.ok || admission.code !== 'proxy_mutation_concurrency_limited') return Promise.resolve(admission);
+    const principal = String(principalId).trim();
+    const waitingForPrincipal = mutationAdmissionWaiters.filter((waiter) => waiter.principal === principal).length;
+    if (mutationAdmissionWaiters.length >= MUTATION_QUEUE_LIMIT || waitingForPrincipal >= MUTATION_QUEUE_LIMIT_PER_PRINCIPAL) {
+        return Promise.resolve(admission);
+    }
+    return new Promise((resolve) => {
+        const waiter = { principal, owner, resolve, timer: null };
+        waiter.timer = setTimeout(() => {
+            const index = mutationAdmissionWaiters.indexOf(waiter);
+            if (index < 0) return;
+            mutationAdmissionWaiters.splice(index, 1);
+            resolve(mutationConcurrencyRefusal());
+        }, MUTATION_QUEUE_WAIT_MS);
+        mutationAdmissionWaiters.push(waiter);
+    });
+}
+
+function cancelMutationAdmissionWaiters(owner) {
+    for (let i = mutationAdmissionWaiters.length - 1; i >= 0; i -= 1) {
+        const waiter = mutationAdmissionWaiters[i];
+        if (waiter.owner !== owner) continue;
+        mutationAdmissionWaiters.splice(i, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ ok: false, code: MUTATION_CLIENT_GONE_CODE, retry_after_ms: 0 });
+    }
+}
+
+function mutationAdmissionWaiterCountForTest() {
+    return mutationAdmissionWaiters.length;
+}
+
 function clearMutationAdmissionForTest() {
+    for (const waiter of mutationAdmissionWaiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(mutationConcurrencyRefusal());
+    }
     mutationAdmissionByPrincipal.clear();
+    activeMutationAdmissionsByPrincipal.clear();
     activeMutationAdmissions = 0;
 }
 // S3.4: TCP connection timeout
 const TCP_TIMEOUT_MS = 30000;
-const PROPOSER_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('PROPOSER_ROUTE_TIMEOUT_MS', 10_000, 600_000);
-const PROPOSER_ROUTE_RETRY_MS = parseBoundedIntegerEnv('PROPOSER_ROUTE_RETRY_MS', 250, 0, 60_000);
-const PROPOSER_ROUTE_CACHE_MS = parseBoundedIntegerEnv('PROPOSER_ROUTE_CACHE_MS', 10_000, 0, 600_000);
-const PROPOSER_READY_RETRY_MS = parseBoundedIntegerEnv('PROPOSER_READY_RETRY_MS', 50, 0, 60_000);
-const ENABLE_FIRST_READY_SEQUENCED_READ = parseBooleanEnv('ENABLE_FIRST_READY_SEQUENCED_READ', true);
-const ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE = parseBooleanEnv('ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE', true);
-const OPTIMISTIC_CACHED_FINALITY_ROUTE = parseBooleanEnv('OPTIMISTIC_CACHED_FINALITY_ROUTE', false);
-const ENABLE_FINALITY_RESPONDER_READ_CACHE = parseBooleanEnv('ENABLE_FINALITY_RESPONDER_READ_CACHE', false);
-const ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE = parseBooleanEnv('ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE', true);
-const PREFERRED_SEQUENCED_READ_VALIDATORS = (process.env.PREFERRED_SEQUENCED_READ_VALIDATORS || 'validator-2,validator-5')
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
-const FIRST_READY_SEQUENCED_READ_PROPOSERS = new Set(
-    (process.env.FIRST_READY_SEQUENCED_READ_PROPOSERS || '')
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean),
-);
+const FINALITY_TCP_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FINALITY_TCP_TIMEOUT_MS', 120_000, 600_000);
 const FASTPAY_FLEET_STATUS_CACHE_MS = parseBoundedIntegerEnv('FASTPAY_FLEET_STATUS_CACHE_MS', 10_000, 0, 600_000);
+const FASTPAY_COMMITTEE_CACHE_MS = parseBoundedIntegerEnv(
+    'FASTPAY_COMMITTEE_CACHE_MS',
+    FASTPAY_FLEET_STATUS_CACHE_MS,
+    0,
+    600_000,
+);
 const FASTPAY_ROUTE_WARMUP_ENABLED = parseBooleanEnv('FASTPAY_ROUTE_WARMUP_ENABLED', true);
 const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     'FASTPAY_ROUTE_REFRESH_MS',
@@ -790,10 +871,20 @@ const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     250,
     600_000,
 );
-const FASTPAY_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FASTPAY_ROUTE_TIMEOUT_MS', PROPOSER_ROUTE_TIMEOUT_MS, 600_000);
-const FASTPAY_ROUTE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_ROUTE_RETRY_MS', PROPOSER_READY_RETRY_MS, 0, 60_000);
+const FASTPAY_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FASTPAY_ROUTE_TIMEOUT_MS', 10_000, 600_000);
+const FASTPAY_ROUTE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_ROUTE_RETRY_MS', 50, 0, 60_000);
 const FASTPAY_REQUIRE_PRIMARY_SUCCESS = parseBooleanEnv('FASTPAY_REQUIRE_PRIMARY_SUCCESS', false);
 const ENABLE_UPSTREAM_KEEPALIVE = parseBooleanEnv('ENABLE_UPSTREAM_KEEPALIVE', true);
+// With keep-alive, the connections finality submits may use side by side per
+// validator (1 keeps one), and the longest a request waits for a connection or
+// for the mempool submit gate before it moves on unwritten.
+const FINALITY_CONNECTIONS_PER_VALIDATOR = parseBoundedPositiveIntegerEnv(
+    'WALLET_PROXY_FINALITY_CONNECTIONS_PER_VALIDATOR',
+    4,
+    16,
+);
+const UPSTREAM_WAIT_MS = parseBoundedPositiveIntegerEnv('WALLET_PROXY_UPSTREAM_WAIT_MS', 10_000, 120_000);
+const UPSTREAM_BUSY_RETRY_AFTER_MS = 1000;
 const FASTPAY_CERTIFICATE_FINALITY_ENABLED = parseBooleanEnv('FASTPAY_CERTIFICATE_FINALITY_ENABLED', true);
 const FASTPAY_CERTIFICATE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_CERTIFICATE_RETRY_MS', 2000, 250, 600_000);
 const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_PATH
@@ -802,6 +893,8 @@ const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICAT
 const WALLET_SUBSCRIPTION_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_INTERVAL_MS', 1500, 3_600_000);
 const WALLET_SUBSCRIPTION_MIN_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_MIN_INTERVAL_MS', 750, 3_600_000);
 const WALLET_SUBSCRIPTION_READ_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_READ_TIMEOUT_MS', 5000, 600_000);
+const MAX_WALLET_SUBSCRIPTIONS_PER_WS = parseBoundedPositiveIntegerEnv('MAX_WALLET_SUBSCRIPTIONS_PER_WS', 4, 256);
+const MAX_WALLET_SUBSCRIPTIONS_GLOBAL = parseBoundedPositiveIntegerEnv('MAX_WALLET_SUBSCRIPTIONS_GLOBAL', 256, 65_536);
 const FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT = 2048;
 const NAVSWAP_IDEMPOTENCY_TTL_MS = parseBoundedIntegerEnv('NAVSWAP_IDEMPOTENCY_TTL_MS', 86_400_000, 1000, 2_592_000_000);
 const NAVSWAP_QUOTE_FRESHNESS_TTL_MS = parseBoundedIntegerEnv('NAVSWAP_QUOTE_FRESHNESS_TTL_MS', 300_000, 1000, 86_400_000);
@@ -831,18 +924,6 @@ const FINALITY_METHODS = new Set([
     atomicNavswapModule.ATOMIC_FINALITY_METHOD,
 ]);
 
-const SEQUENCED_ACCOUNT_METHODS = new Set([
-    'transfer_fee_quote',
-    'asset_fee_quote',
-    'escrow_fee_quote',
-    'nft_fee_quote',
-    'offer_fee_quote',
-    atomicNavswapModule.ATOMIC_QUOTE_METHOD,
-    'account',
-    'account_assets',
-    'account_lines',
-]);
-
 const FASTPAY_BROADCAST_METHODS = new Set([
     'owned_apply',
     'owned_unwrap_apply',
@@ -850,11 +931,8 @@ const FASTPAY_BROADCAST_METHODS = new Set([
     'owned_unwrap_apply_v3',
 ]);
 
-let proposerRouteCache = null;
-let latestFinalizedReadCache = null;
 let fastpayFleetStatusCache = null;
 let fastpayFleetStatusInFlight = null;
-let preferredSequencedReadIndex = 0;
 const navswapRuns = new Map();
 const navswapRunStreams = new Map();
 const navswapDevnetFundingUsage = new Map();
@@ -891,23 +969,20 @@ ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_URL,
 DEFAULT_RPC_FLEET,
-ENABLE_FINALITY_RESPONDER_READ_CACHE,
-ENABLE_FIRST_READY_SEQUENCED_READ,
-ENABLE_PROPOSER_ROUTING,
-ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE,
-ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE,
 ENABLE_UPSTREAM_KEEPALIVE,
 ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
 FASTPAY_CERTIFICATE_FINALITY_ENABLED,
 FASTPAY_CERTIFICATE_RETRY_MS,
+FASTPAY_COMMITTEE_CACHE_MS,
 FASTPAY_FLEET_STATUS_CACHE_MS,
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
 FASTPAY_REQUIRE_PRIMARY_SUCCESS,
 FASTPAY_ROUTE_RETRY_MS,
 FASTPAY_ROUTE_TIMEOUT_MS,
+FINALITY_CONNECTIONS_PER_VALIDATOR,
 FINALITY_METHODS,
-FIRST_READY_SEQUENCED_READ_PROPOSERS,
+FINALITY_TCP_TIMEOUT_MS,
 INJECT_RPC_CAPS,
 LEGACY_A651_ETH_TOKEN,
 LEGACY_A651_UNISWAP_POOL_ID,
@@ -940,18 +1015,12 @@ NAVSWAP_TRANSPARENT_PLANNER_INPUTS_SCHEMA,
 NAVSWAP_WALLET_ACTION_BATCH_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_SCHEMA,
-OPTIMISTIC_CACHED_FINALITY_ROUTE,
 PFUSDC_ASSET_ID,
-PREFERRED_SEQUENCED_READ_VALIDATORS,
-PROPOSER_READY_RETRY_MS,
-PROPOSER_ROUTE_CACHE_MS,
-PROPOSER_ROUTE_RETRY_MS,
-PROPOSER_ROUTE_TIMEOUT_MS,
 RPC_CAPS,
 RPC_FLEET,
+RPC_FLEET_CONFIGURED,
 RPC_HOST,
 RPC_PORT,
-SEQUENCED_ACCOUNT_METHODS,
 SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
 SHIELDED_NAVSWAP_EGRESS_SCHEMA,
 SHIELDED_NAVSWAP_INGRESS_SCHEMA,
@@ -962,6 +1031,7 @@ SHIELDED_NAVSWAP_STATUS_SCHEMA,
 SHIELDED_NAVSWAP_SWAP_SCHEMA,
 SHIELDED_ROUND_TIMEOUT_DEFAULT_MS,
 TCP_TIMEOUT_MS,
+UPSTREAM_WAIT_MS,
 VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION,
 VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY,
 VAULT_BRIDGE_BUCKET_STATUS_ACTIVE,
@@ -981,6 +1051,8 @@ WALLET_SUBSCRIPTION_MIN_INTERVAL_MS,
 WALLET_SUBSCRIPTION_READ_TIMEOUT_MS,
 acquireMutationAdmission,
 boundedHttpBodyLimit,
+cancelMutationAdmissionWaiters,
+queueMutationAdmission,
 crypto,
 execFileAsync,
 fastpayCertificateOutbox,
@@ -992,7 +1064,6 @@ httpMutationAuthentication,
 httpMutationAuthorized,
 httpMutationPrincipal,
 httpRequestRequiresAuth,
-latestFinalizedReadCache,
 navswapDevnetFundingUsage,
 navswapIdempotencyRecords,
 navswapRunStreams,
@@ -1000,9 +1071,7 @@ navswapRuns,
 net,
 os,
 parseRpcFleet,
-path,
-preferredSequencedReadIndex,
-proposerRouteCache };
+path };
 Object.assign(walletProxyRuntime, {
     execFile,
     execFileSync,
@@ -1012,52 +1081,45 @@ Object.assign(walletProxyRuntime, {
 });
 Object.assign(walletProxyRuntime, require('./rpc-routing').create(walletProxyRuntime));
 const { UpstreamRpcConnection,
+FINALITY_UPSTREAM_CHANNEL,
+mempoolSubmitKind,
+stopUpstreamRpc,
 readFastpayFenceStatuses,
 addProxyRouteEvent,
 bftQuorumThreshold,
 broadcastFastpayMutation,
-cachedSelection,
 canonicalReadResult,
 chooseOwnedVoteEndpoint,
-chooseProposerEndpointCached,
-chooseProposerEndpointFromStatuses,
-chooseProposerEndpointWithRetry,
-chooseSequencedAccountReadEndpoint,
+clearFastpayCommitteeCache,
 clearFastpayFleetStatusCache,
+clearUnhealthyEndpoints,
 closeUpstreamRpcConnections,
 collectFastpayFleetStatuses,
 collectFleetStatuses,
 conciseRpcError,
 convergedFleetGroup,
-deterministicProposer,
-endpointStatusMeetsRoute,
-endpointStatusMeetsSequencedReadRoute,
+fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
-firstReadyEndpointForRoute,
 firstStructuredFastpayResult,
-invalidateProposerRouteCache,
+fleetFallbackCommittee,
 isFastpayBroadcastMethod,
+isFastpayCommitteeMember,
 isFinalityMethod,
-isSequencedAccountMethod,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
-preferredSequencedReadEndpoint,
-primeNextProposerRouteCache,
-primeNextProposerRouteCacheFromResponse,
-proposerEndpointForHeight,
+parseFastpayCapabilitiesReport,
+parseFastpayCommitteeReport,
 readFleetRpcMajority,
 readGroupKey,
-rememberFinalizedReadEndpoint,
-requestWithProxyReadiness: requestWithProxyReadinessBase,
+resolveFastpayCommittee,
 resolveRpcTarget,
 responseEnvelope,
+rpcForwardLine,
 rpcTcpRequest,
 rpcTcpRequestLine,
 rpcTcpRequestOneShotLine,
 sendWalletNotification,
-shouldUseFirstReadySequencedRead,
 sleep,
-startCachedSelectionReadinessProbe,
 startFastpayCertificateRecovery,
 startFastpayRouteWarmup,
 startWalletSubscription,
@@ -1065,18 +1127,8 @@ stopWalletSubscription,
 upstreamEndpointKey,
 upstreamRpcConnection,
 upstreamRpcConnections,
-waitForCachedSelectionReady,
 waitForFastpayConvergedGroup,
 walletSnapshotDigest } = walletProxyRuntime;
-const finalityFailureCanAdvanceView = walletProxyRuntime.finalityFailureCanAdvanceView;
-const recoverFinalityAcrossViews = walletProxyRuntime.recoverFinalityAcrossViews;
-function requestWithProxyReadiness(request, route) {
-    if (request?.method === atomicNavswapModule.ATOMIC_FINALITY_METHOD) {
-        return request;
-    }
-    return requestWithProxyReadinessBase(request, route);
-}
-walletProxyRuntime.requestWithProxyReadiness = requestWithProxyReadiness;
 Object.assign(walletProxyRuntime, require('./navswap-config-bridge').create(walletProxyRuntime));
 const { SHIELDED_PRIVATE_KEY_PATTERNS,
 assertNoShieldedPrivateMaterial,
@@ -1243,6 +1295,10 @@ walletProxyRuntime.executeNavswapQuote = executeNavswapQuoteWithAtomic;
 walletProxyRuntime.executeTransparentNavswapRun = executeTransparentNavswapRunWithAtomic;
 Object.assign(walletProxyRuntime, require('./navswap-shielded').create(walletProxyRuntime));
 const { ASSET_ORCHARD_ACTION_CLEAR_KEYS,
+ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
 buildShieldedCertifiedRoundArgs,
 certifiedRoundFailure,
 certifiedRoundHasQuorumCertificate,
@@ -1276,6 +1332,7 @@ navswapValidateIdempotencyKey,
 newNavswapRunId,
 parseShieldedPrivateEgressJson,
 parseShieldedSwapActionJson,
+resolveAssetOrchardSoundCircuitsState,
 runShieldedLaggardCatchUp,
 runShieldedRpcCatchUp,
 shellQuote,
@@ -1388,51 +1445,192 @@ const pqPrivateActions = createPrivateActions({
 const privateActionsAuth = {
     originAllowed,
     authenticate: httpMutationAuthentication,
-    admitMutation: acquireMutationAdmission,
+    admitMutation: queueMutationAdmission,
+    cancelWaiting: cancelMutationAdmissionWaiters,
 };
+function parseHttpRequestUrl(rawUrl) {
+    const target = typeof rawUrl === 'string' && rawUrl.length > 0 ? rawUrl : '/';
+    // Reject protocol-relative paths (`//...`), backslash scheme-relative
+    // paths (`/\...`), non-origin-form targets, and ASCII control characters.
+    if (
+        !target.startsWith('/')
+        || target.startsWith('//')
+        || target.startsWith('/\\')
+        || /[\x00-\x1f\x7f]/.test(target)
+    ) {
+        return null;
+    }
+    try {
+        const parsed = new URL(target, 'http://proxy.invalid');
+        if (parsed.origin !== 'http://proxy.invalid') return null;
+        return parsed;
+    } catch (_) {
+        return null;
+    }
+}
+
+function normalizeIpAddress(value) {
+    let raw = String(value || '').trim().toLowerCase();
+    if (!raw) return '';
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+        raw = raw.slice(1, -1);
+    }
+    return raw.startsWith('::ffff:') ? raw.slice('::ffff:'.length) : raw;
+}
+
+function parseTrustedProxyIps(trustProxy, rawList) {
+    const trusted = new Set();
+    if (trustProxy) {
+        trusted.add('127.0.0.1');
+        trusted.add('::1');
+    }
+    const entries = String(rawList || '')
+        .split(',')
+        .map((part) => normalizeIpAddress(part))
+        .filter(Boolean);
+    for (const entry of entries) {
+        if (net.isIP(entry) === 0) {
+            throw new Error(`TRUST_PROXY_IPS contains invalid IP address: ${entry}`);
+        }
+        trusted.add(entry);
+    }
+    return trusted;
+}
+
+function normalizedRemoteIp(socket) {
+    return normalizeIpAddress(socket?.remoteAddress) || 'unknown';
+}
+
+// Resolve the WebSocket client IP for per-IP connection capping. X-Forwarded-For
+// is ONLY consulted when the direct TCP peer is an explicitly trusted proxy
+// (loopback when TRUST_PROXY=true, or listed in TRUST_PROXY_IPS), taking the
+// rightmost non-trusted valid IP hop so clients cannot spoof left-side hops.
+function resolveWsClientIp(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
+    const peerIp = normalizedRemoteIp(req?.socket);
+    if (!trustedProxyIps || trustedProxyIps.size === 0 || !trustedProxyIps.has(peerIp)) {
+        return peerIp;
+    }
+    const rawHeader = req?.headers?.['x-forwarded-for'];
+    const headerValue = Array.isArray(rawHeader) ? rawHeader.join(',') : String(rawHeader || '');
+    if (!headerValue.trim()) return peerIp;
+    const hops = headerValue
+        .split(',')
+        .map((part) => normalizeIpAddress(part))
+        .filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+        const candidate = hops[i];
+        if (trustedProxyIps.has(candidate)) continue;
+        return net.isIP(candidate) !== 0 ? candidate : peerIp;
+    }
+    return peerIp;
+}
+
+function safeWsSend(ws, payload) {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+        ws.send(payload);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
 const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    if (queryCarriesCredential(url)) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: false, code: 'proxy_token_in_query' }));
-        return;
+    try {
+        const url = parseHttpRequestUrl(req.url);
+        if (!url) {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'proxy_invalid_url', error: 'invalid request URL' }));
+            return;
+        }
+        if (queryCarriesCredential(url)) {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'proxy_token_in_query' }));
+            return;
+        }
+        if (url.pathname === NATIVE_SESSION_OPEN_PATH || url.pathname === NATIVE_SESSION_INFO_PATH) {
+            const result = url.pathname === NATIVE_SESSION_OPEN_PATH ? await nativeSessions.open(req) : nativeSessions.info(req);
+            res.writeHead(result.statusCode, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify(result.body));
+            return;
+        }
+        if (handleLocalSessionRequest(req, res, url)) return;
+        if (await pqPrivateActions.handleHttp(req, res, url, privateActionsAuth)) return;
+        if (await privateActions.handleHttp(req, res, url, privateActionsAuth)) return;
+        if (handleRetiredLegacyRoute(req, res, url)) return;
+        if (await handleNavswapHttp(req, res, url)) return;
+        if (await serveWalletStatic(req, res, url)) return;
+        if (req.method === 'GET' && url.pathname === '/healthz') {
+            sendJson(req, res, 200, { status: 'ok' });
+            return;
+        }
+        sendJson(req, res, 404, { ok: false, error: 'not found' });
+    } catch (_) {
+        if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'proxy_internal_error', error: 'internal proxy error' }));
+        } else if (!res.writableEnded) {
+            res.end();
+        }
     }
-    if (url.pathname === NATIVE_SESSION_OPEN_PATH || url.pathname === NATIVE_SESSION_INFO_PATH) {
-        const result = url.pathname === NATIVE_SESSION_OPEN_PATH ? await nativeSessions.open(req) : nativeSessions.info(req);
-        res.writeHead(result.statusCode, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify(result.body));
-        return;
-    }
-    if (handleLocalSessionRequest(req, res, url)) return;
-    if (await pqPrivateActions.handleHttp(req, res, url, privateActionsAuth)) return;
-    if (await privateActions.handleHttp(req, res, url, privateActionsAuth)) return;
-    if (handleRetiredLegacyRoute(req, res, url)) return;
-    if (await handleNavswapHttp(req, res, url)) return;
-    if (await serveWalletStatic(req, res, url)) return;
-    if (req.method === 'GET' && url.pathname === '/healthz') {
-        sendJson(req, res, 200, { status: 'ok' });
-        return;
-    }
-    sendJson(req, res, 404, { ok: false, error: 'not found' });
 });
 
-// Validate browser origins before completing the WebSocket upgrade. Originless
-// non-browser clients may connect for reads, but mutation dispatch below still
-// requires both an authenticated principal and an allowed browser Origin.
+// Validate browser origins and connection caps before completing the WebSocket
+// upgrade. Originless non-browser clients may connect for reads, but mutation
+// dispatch below still requires both an authenticated principal and an allowed
+// browser Origin.
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+let activeWsConnections = 0;
+const activeWsConnectionsByIp = new Map();
+let activeWalletSubscriptionsGlobal = 0;
+
 server.on('upgrade', (req, socket, head) => {
-    if (!websocketOriginAllowed(req)) {
-        socket.write(
-            'HTTP/1.1 403 Forbidden\r\n'
-            + 'Connection: close\r\n'
-            + 'Content-Length: 0\r\n\r\n',
-        );
+    try {
+        if (!websocketOriginAllowed(req)) {
+            socket.write(
+                'HTTP/1.1 403 Forbidden\r\n'
+                + 'Connection: close\r\n'
+                + 'Content-Length: 0\r\n\r\n',
+            );
+            socket.destroy();
+            return;
+        }
+        if (socket.destroyed) return;
+        const clientIp = resolveWsClientIp(req);
+        const ipConnections = activeWsConnectionsByIp.get(clientIp) || 0;
+        if (activeWsConnections >= MAX_WS_CONNECTIONS || ipConnections >= MAX_WS_CONNECTIONS_PER_IP) {
+            socket.write(
+                'HTTP/1.1 429 Too Many Requests\r\n'
+                + 'Connection: close\r\n'
+                + 'Content-Length: 0\r\n\r\n',
+            );
+            socket.destroy();
+            return;
+        }
+        let slotReleased = false;
+        const releaseWsSlot = () => {
+            if (slotReleased) return;
+            slotReleased = true;
+            activeWsConnections = Math.max(0, activeWsConnections - 1);
+            const current = (activeWsConnectionsByIp.get(clientIp) || 1) - 1;
+            if (current > 0) activeWsConnectionsByIp.set(clientIp, current);
+            else activeWsConnectionsByIp.delete(clientIp);
+        };
+        activeWsConnections += 1;
+        activeWsConnectionsByIp.set(clientIp, ipConnections + 1);
+        socket.once('close', releaseWsSlot);
+        try {
+            wss.handleUpgrade(req, socket, head, (ws) => {
+                ws.once('close', releaseWsSlot);
+                wss.emit('connection', ws, req);
+            });
+        } catch (_) {
+            releaseWsSlot();
+            socket.destroy();
+        }
+    } catch (_) {
         socket.destroy();
-        return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-        wss.emit('connection', ws, req);
-    });
 });
 
 wss.on('connection', (ws, req) => {
@@ -1450,12 +1648,32 @@ wss.on('connection', (ws, req) => {
     // The owned_fence_status budget's source: the socket's peer address. No
     // proxy header is trusted; behind a reverse proxy every client shares
     // the proxy's address and so one source budget.
-    const fenceStatusSource = String(req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+    const fenceStatusSource = normalizedRemoteIp(req.socket);
     const walletSubscriptions = new Map();
 
+    // Each mempool submit of this wallet to a validator starts after its
+    // previous one there has settled, so its own submits keep their order.
+    const mempoolSubmitTails = new Map();
+    async function inWalletSubmitOrder(endpoint, send) {
+        const orderKey = `${endpoint.host}:${endpoint.port}`;
+        const previous = mempoolSubmitTails.get(orderKey);
+        let settled;
+        const tail = new Promise((resolve) => { settled = resolve; });
+        mempoolSubmitTails.set(orderKey, tail);
+        try {
+            if (previous) await previous;
+            return await send();
+        } finally {
+            settled();
+            if (mempoolSubmitTails.get(orderKey) === tail) mempoolSubmitTails.delete(orderKey);
+        }
+    }
+
     ws.on('close', () => {
+        cancelMutationAdmissionWaiters(ws);
         for (const subscription of walletSubscriptions.values()) {
             stopWalletSubscription(subscription);
+            activeWalletSubscriptionsGlobal = Math.max(0, activeWalletSubscriptionsGlobal - 1);
         }
         walletSubscriptions.clear();
     });
@@ -1467,390 +1685,468 @@ wss.on('connection', (ws, req) => {
     });
 
     ws.on('message', async (data) => {
-        const msg = data.toString('utf8');
-
-        // S3.2: Validate JSON before forwarding to TCP
-        let parsed;
+        let parsed = null;
+        let mutationAdmission = null;
         try {
-            parsed = JSON.parse(msg);
-        } catch (e) {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: 'proxy-error',
-                ok: false,
-                result: null,
-                error: { code: 'proxy_invalid_json', message: 'message is not valid JSON' },
-                events: []
-            }));
-            return;
-        }
+            const msg = data.toString('utf8');
 
-        // S3.2e: rpc-serve's RpcRequest.id is a String. Any other id could only be
-        // answered under a placeholder id, which the proxy pairs by string id: refuse it.
-        if (parsed.id !== undefined && parsed.id !== null && typeof parsed.id !== 'string') {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: 'proxy-error',
-                ok: false,
-                result: null,
-                error: {
-                    code: 'proxy_request_id_not_string',
-                    message: `${typeof parsed.method === 'string' ? parsed.method.slice(0, 64) : 'request'} refused: `
-                        + `its id is a ${Array.isArray(parsed.id) ? 'array' : typeof parsed.id}; the node accepts only a string id`
-                },
-                events: []
-            }));
-            return;
-        }
-
-        // S3.2b: the proxy derives ids from a client's id (timeout votes add about
-        // 30 bytes), and rpc-serve refuses ids over 256 bytes: bound them here.
-        if (typeof parsed.id === 'string' && Buffer.byteLength(parsed.id, 'utf8') > PROXY_MAX_CLIENT_ID_BYTES) {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: 'proxy-error',
-                ok: false,
-                result: null,
-                error: {
-                    code: 'proxy_request_id_too_long',
-                    // The id itself is too long to echo; name the refused request instead.
-                    message: `${typeof parsed.method === 'string' ? parsed.method.slice(0, 64) : 'request'} refused: `
-                        + `its id is ${Buffer.byteLength(parsed.id, 'utf8')} bytes; the limit is ${PROXY_MAX_CLIENT_ID_BYTES}`
-                },
-                events: []
-            }));
-            return;
-        }
-
-        // S3.2: Validate required RPC fields
-        if (!parsed.version || !parsed.id || !parsed.method) {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: parsed.id || 'proxy-error',
-                ok: false,
-                result: null,
-                error: { code: 'proxy_invalid_request', message: 'missing required RPC fields' },
-                events: []
-            }));
-            return;
-        }
-
-        if (REMOVED_PUBLIC_RPC_METHODS.has(parsed.method)) {
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                false,
-                null,
-                {
-                    code: 'proxy_method_removed',
-                    message: 'remote wallet custody signing is not available; sign locally in the wallet',
-                },
-                [],
-            )));
-            return;
-        }
-
-        if (rpcRequestRequiresAuth(parsed.method) && !origin) {
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                false,
-                null,
-                {
-                    code: 'proxy_origin_required',
-                    message: 'browser wallet mutations require an allowed Origin',
-                },
-                [],
-            )));
-            return;
-        }
-
-        const requiresAuth = rpcRequestRequiresAuth(parsed.method);
-        const authentication = requiresAuth ? rpcRequestAuthentication(parsed, req) : null;
-        const principalId = authentication?.principal || null;
-        if (requiresAuth && !principalId) {
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                false,
-                null,
-                {
-                    code: authentication?.failure?.code || 'proxy_auth_required',
-                    message: 'authenticated wallet proxy mutation required',
-                },
-                [],
-            )));
-            return;
-        }
-        // The proxy credential is a local dispatch capability and must never be
-        // forwarded to validators, logged in route evidence, or persisted.
-        delete parsed.proxy_auth_token;
-
-        if (parsed.method === 'consensus_v2_timeout_vote') {
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                false,
-                null,
-                {
-                    code: 'proxy_internal_method',
-                    message: 'consensus timeout votes are internal to finality recovery',
-                },
-                [],
-            )));
-            return;
-        }
-
-        const atomicProxyError = atomicRpcProxyError(parsed);
-        if (atomicProxyError) {
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                false,
-                null,
-                atomicProxyError,
-                [],
-            )));
-            return;
-        }
-
-        if (parsed.method === 'wallet_subscribe') {
+            // S3.2: Validate JSON before forwarding to TCP
             try {
-                const subscription = startWalletSubscription(ws, parsed, walletSubscriptions);
-                ws.send(JSON.stringify(responseEnvelope(
+                parsed = parseJsonWithBigInts(msg);
+            } catch (e) {
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: 'proxy-error',
+                    ok: false,
+                    result: null,
+                    error: { code: 'proxy_invalid_json', message: 'message is not valid JSON' },
+                    events: []
+                }));
+                return;
+            }
+
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: 'proxy-error',
+                    ok: false,
+                    result: null,
+                    error: { code: 'proxy_invalid_request', message: 'RPC message must be a JSON object' },
+                    events: []
+                }));
+                return;
+            }
+
+            // S3.2e: rpc-serve's RpcRequest.id is a String. Any other id could only be
+            // answered under a placeholder id, which the proxy pairs by string id: refuse it.
+            if (parsed.id !== undefined && parsed.id !== null && typeof parsed.id !== 'string') {
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: 'proxy-error',
+                    ok: false,
+                    result: null,
+                    error: {
+                        code: 'proxy_request_id_not_string',
+                        message: `${typeof parsed.method === 'string' ? parsed.method.slice(0, 64) : 'request'} refused: `
+                            + `its id is a ${Array.isArray(parsed.id) ? 'array' : typeof parsed.id}; the node accepts only a string id`
+                    },
+                    events: []
+                }));
+                return;
+            }
+
+            // S3.2b: rpc-serve refuses ids over 256 bytes; bound client ids here.
+            if (typeof parsed.id === 'string' && Buffer.byteLength(parsed.id, 'utf8') > PROXY_MAX_CLIENT_ID_BYTES) {
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: 'proxy-error',
+                    ok: false,
+                    result: null,
+                    error: {
+                        code: 'proxy_request_id_too_long',
+                        // The id itself is too long to echo; name the refused request instead.
+                        message: `${typeof parsed.method === 'string' ? parsed.method.slice(0, 64) : 'request'} refused: `
+                            + `its id is ${Buffer.byteLength(parsed.id, 'utf8')} bytes; the limit is ${PROXY_MAX_CLIENT_ID_BYTES}`
+                    },
+                    events: []
+                }));
+                return;
+            }
+
+            // S3.2: Validate required RPC fields
+            if (
+                typeof parsed.version !== 'string' || !parsed.version
+                || typeof parsed.id !== 'string' || !parsed.id
+                || typeof parsed.method !== 'string' || !parsed.method
+            ) {
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: typeof parsed.id === 'string' && parsed.id ? parsed.id : 'proxy-error',
+                    ok: false,
+                    result: null,
+                    error: { code: 'proxy_invalid_request', message: 'missing required RPC fields' },
+                    events: []
+                }));
+                return;
+            }
+
+            if (REMOVED_PUBLIC_RPC_METHODS.has(parsed.method)) {
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
+                    parsed.id,
+                    false,
+                    null,
+                    {
+                        code: 'proxy_method_removed',
+                        message: 'remote wallet custody signing is not available; sign locally in the wallet',
+                    },
+                    [],
+                )));
+                return;
+            }
+
+            if (rpcRequestRequiresAuth(parsed.method) && !origin) {
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
+                    parsed.id,
+                    false,
+                    null,
+                    {
+                        code: 'proxy_origin_required',
+                        message: 'browser wallet mutations require an allowed Origin',
+                    },
+                    [],
+                )));
+                return;
+            }
+
+            const requiresAuth = rpcRequestRequiresAuth(parsed.method);
+            const authentication = requiresAuth ? rpcRequestAuthentication(parsed, req) : null;
+            const principalId = authentication?.principal || null;
+            if (requiresAuth && !principalId) {
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
+                    parsed.id,
+                    false,
+                    null,
+                    {
+                        code: authentication?.failure?.code || 'proxy_auth_required',
+                        message: 'authenticated wallet proxy mutation required',
+                    },
+                    [],
+                )));
+                return;
+            }
+            // The proxy credential is a local dispatch capability and must never be
+            // forwarded to validators, logged in route evidence, or persisted.
+            delete parsed.proxy_auth_token;
+
+            if (parsed.method === 'consensus_v2_timeout_vote') {
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
+                    parsed.id,
+                    false,
+                    null,
+                    {
+                        code: 'proxy_internal_method',
+                        message: 'consensus timeout votes are internal to validators',
+                    },
+                    [],
+                )));
+                return;
+            }
+
+            const atomicProxyError = atomicRpcProxyError(parsed);
+            if (atomicProxyError) {
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
+                    parsed.id,
+                    false,
+                    null,
+                    atomicProxyError,
+                    [],
+                )));
+                return;
+            }
+
+            if (parsed.method === 'wallet_subscribe') {
+                if (ws.readyState !== WebSocket.OPEN) return;
+                if (walletSubscriptions.size >= MAX_WALLET_SUBSCRIPTIONS_PER_WS) {
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        false,
+                        null,
+                        {
+                            code: 'proxy_wallet_subscribe_limit',
+                            message: `wallet subscription limit per connection (${MAX_WALLET_SUBSCRIPTIONS_PER_WS}) exceeded`,
+                        },
+                        [],
+                    )));
+                    return;
+                }
+                if (activeWalletSubscriptionsGlobal >= MAX_WALLET_SUBSCRIPTIONS_GLOBAL) {
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        false,
+                        null,
+                        {
+                            code: 'proxy_wallet_subscribe_limit',
+                            message: `global wallet subscription limit (${MAX_WALLET_SUBSCRIPTIONS_GLOBAL}) exceeded`,
+                        },
+                        [],
+                    )));
+                    return;
+                }
+                try {
+                    const subscription = startWalletSubscription(ws, parsed, walletSubscriptions);
+                    activeWalletSubscriptionsGlobal += 1;
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        true,
+                        {
+                            schema: 'postfiat-wallet-subscription-v1',
+                            subscription_id: subscription.id,
+                            interval_ms: subscription.params.interval_ms,
+                            push_method: 'wallet_update',
+                        },
+                        null,
+                        [{
+                            event_type: 'proxy_wallet_feed',
+                            subject: subscription.id,
+                            message: 'wallet feed subscription started',
+                        }],
+                    )));
+                } catch (error) {
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        false,
+                        null,
+                        {
+                            code: 'proxy_wallet_subscribe_failed',
+                            message: error?.message || 'could not start wallet feed',
+                        },
+                        [],
+                    )));
+                }
+                return;
+            }
+
+            if (parsed.method === 'wallet_unsubscribe') {
+                const subscriptionId = parsed.params?.subscription_id;
+                const subscription = walletSubscriptions.get(subscriptionId);
+                if (subscription) {
+                    stopWalletSubscription(subscription);
+                    walletSubscriptions.delete(subscriptionId);
+                    activeWalletSubscriptionsGlobal = Math.max(0, activeWalletSubscriptionsGlobal - 1);
+                }
+                safeWsSend(ws, JSON.stringify(responseEnvelope(
                     parsed.id,
                     true,
                     {
-                        schema: 'postfiat-wallet-subscription-v1',
-                        subscription_id: subscription.id,
-                        interval_ms: subscription.params.interval_ms,
-                        push_method: 'wallet_update',
+                        subscription_id: subscriptionId || null,
+                        unsubscribed: !!subscription,
                     },
                     null,
-                    [{
-                        event_type: 'proxy_wallet_feed',
-                        subject: subscription.id,
-                        message: 'wallet feed subscription started',
-                    }],
-                )));
-            } catch (error) {
-                ws.send(JSON.stringify(responseEnvelope(
-                    parsed.id,
-                    false,
-                    null,
-                    {
-                        code: 'proxy_wallet_subscribe_failed',
-                        message: error?.message || 'could not start wallet feed',
-                    },
-                    [],
-                )));
-            }
-            return;
-        }
-
-        if (parsed.method === 'wallet_unsubscribe') {
-            const subscriptionId = parsed.params?.subscription_id;
-            const subscription = walletSubscriptions.get(subscriptionId);
-            if (subscription) {
-                stopWalletSubscription(subscription);
-                walletSubscriptions.delete(subscriptionId);
-            }
-            ws.send(JSON.stringify(responseEnvelope(
-                parsed.id,
-                true,
-                {
-                    subscription_id: subscriptionId || null,
-                    unsubscribed: !!subscription,
-                },
-                null,
-                [],
-            )));
-            return;
-        }
-
-        let mutationAdmission = null;
-        if (requiresAuth) {
-            const admission = acquireMutationAdmission(principalId);
-            if (!admission.ok) {
-                ws.send(JSON.stringify(responseEnvelope(
-                    parsed.id,
-                    false,
-                    null,
-                    {
-                        code: admission.code,
-                        message: admission.code === 'proxy_mutation_rate_limited'
-                            ? 'authenticated mutation rate limit exceeded'
-                            : 'authenticated mutation concurrency limit exceeded',
-                        retry_after_ms: admission.retry_after_ms,
-                    },
                     [],
                 )));
                 return;
             }
-            mutationAdmission = admission;
-        }
 
-        // S3.4: Limit concurrent connections. Use the request id so browser
-        // clients resolve the pending RPC immediately instead of waiting for
-        // their own timeout and retrying.
-        if (activeTcpConnections >= MAX_TCP_PER_WS) {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: parsed.id,
-                ok: false,
-                result: null,
-                error: { code: 'proxy_rate_limited', message: 'too many concurrent requests' },
-                events: []
-            }));
-            mutationAdmission?.release();
-            return;
-        }
+            if (requiresAuth) {
+                const admission = await queueMutationAdmission(principalId, ws);
+                if (admission.code === MUTATION_CLIENT_GONE_CODE) return;
+                if (admission.ok && ws.readyState !== WebSocket.OPEN) {
+                    admission.release();
+                    return;
+                }
+                if (!admission.ok) {
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        false,
+                        null,
+                        {
+                            code: admission.code,
+                            message: admission.code === 'proxy_mutation_rate_limited'
+                                ? 'authenticated mutation rate limit exceeded'
+                                : 'authenticated mutation concurrency limit exceeded',
+                            retry_after_ms: admission.retry_after_ms,
+                        },
+                        [],
+                    )));
+                    return;
+                }
+                mutationAdmission = admission;
+            }
 
-        if (parsed.method === 'owned_fence_status') {
-            // Counted like every other upstream request: the permit is taken
-            // before the fan-out and released whatever happens.
+            // S3.4: Limit concurrent connections. Use the request id so browser
+            // clients resolve the pending RPC immediately instead of waiting for
+            // their own timeout and retrying.
+            if (activeTcpConnections >= MAX_TCP_PER_WS) {
+                mutationAdmission?.release();
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: parsed.id,
+                    ok: false,
+                    result: null,
+                    error: { code: 'proxy_rate_limited', message: 'too many concurrent requests' },
+                    events: []
+                }));
+                return;
+            }
+
+            if (parsed.method === 'owned_fence_status') {
+                // Counted like every other upstream request: the permit is taken
+                // before the fan-out and released whatever happens.
+                activeTcpConnections++;
+                try {
+                    safeWsSend(ws, JSON.stringify(await readFastpayFenceStatuses(parsed, undefined, undefined, fenceStatusCaller, fenceStatusSource)));
+                } finally {
+                    activeTcpConnections = Math.max(0, activeTcpConnections - 1);
+                }
+                return;
+            }
+
+            if (isFastpayBroadcastMethod(parsed.method)) {
+                try {
+                    const response = await broadcastFastpayMutation(parsed);
+                    safeWsSend(ws, JSON.stringify(response));
+                } catch (e) {
+                    safeWsSend(ws, JSON.stringify(responseEnvelope(
+                        parsed.id,
+                        false,
+                        null,
+                        {
+                            code: 'proxy_fastpay_broadcast_unavailable',
+                            message: e.message || 'FastPay broadcast unavailable',
+                        },
+                        [],
+                    )));
+                } finally {
+                    mutationAdmission?.release();
+                }
+                return;
+            }
+
+            const isFastpayVote = [
+                'owned_sign',
+                'owned_unwrap_sign',
+                'owned_sign_v3',
+                'owned_unwrap_sign_v3',
+                'owned_cancel_attest_v3',
+            ].includes(parsed.method);
+            let target;
+            try {
+                target = isFastpayVote
+                    ? await chooseOwnedVoteEndpoint(parsed, parsed.method)
+                    : await resolveRpcTarget(parsed.method);
+                if (isFastpayVote) {
+                    console.log(`[fastpay-${parsed.method}] routed to ${target.endpoint.validatorId} (${target.endpoint.host}:${target.endpoint.port})`);
+                }
+            } catch (e) {
+                mutationAdmission?.release();
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: parsed.id,
+                    ok: false,
+                    result: null,
+                    error: {
+                        code: isFastpayVote
+                            ? 'proxy_fastpay_vote_route_unavailable'
+                            : 'proxy_rpc_route_unavailable',
+                        message: e.message || 'could not route request',
+                    },
+                    events: []
+                }));
+                return;
+            }
+
             activeTcpConnections++;
             try {
-                ws.send(JSON.stringify(await readFastpayFenceStatuses(parsed, undefined, undefined, fenceStatusCaller, fenceStatusSource)));
+                const timeoutMs = isFinalityMethod(parsed.method)
+                    ? FINALITY_TCP_TIMEOUT_MS
+                    : TCP_TIMEOUT_MS;
+                const outbound = compactFastpayVoteRequest(parsed);
+                if (PUBLIC_READ_CACHE_METHODS.has(parsed.method)) {
+                    const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => {
+                        const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
+                        return parseJsonWithBigInts(forwarded.line);
+                    }, `${target.endpoint.host}:${target.endpoint.port}`);
+                    safeWsSend(ws, addProxyRouteEvent(stringifyJsonWithBigInts(response), target.route));
+                    return;
+                }
+                let line;
+                if (isFastpayVote) {
+                    line = await rpcTcpRequestLine(
+                        target.endpoint.host,
+                        target.endpoint.port,
+                        outbound,
+                        timeoutMs,
+                        'fastpay-vote',
+                    );
+                    if (outbound !== parsed) {
+                        try {
+                            const compactResponse = JSON.parse(line);
+                            if (
+                                compactResponse?.error?.code === 'rpc_protocol_error'
+                                && String(compactResponse.error.message || '').includes('order_json_gzip_base64')
+                            ) {
+                                line = await rpcTcpRequestLine(
+                                    target.endpoint.host,
+                                    target.endpoint.port,
+                                    parsed,
+                                    timeoutMs,
+                                    'fastpay-vote',
+                                );
+                            }
+                        } catch (_) { /* preserve the original response */ }
+                    }
+                } else if (mempoolSubmitKind(parsed.method) !== null) {
+                    const channel = isFinalityMethod(parsed.method) ? FINALITY_UPSTREAM_CHANNEL : 'default';
+                    const forwarded = await inWalletSubmitOrder(
+                        target.endpoint,
+                        () => rpcForwardLine(outbound, timeoutMs, channel, target.endpoint),
+                    );
+                    line = forwarded.line;
+                } else {
+                    const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
+                    line = forwarded.line;
+                }
+                // Inject RPC capability fields into server_info responses
+                if (INJECT_RPC_CAPS && parsed.method === 'server_info') {
+                    try {
+                        const resp = JSON.parse(line);
+                        if (resp.ok && resp.result) {
+                            if (!resp.result.rpc) resp.result.rpc = {};
+                            Object.assign(resp.result.rpc, RPC_CAPS);
+                            safeWsSend(ws, JSON.stringify(resp));
+                            return;
+                        }
+                    } catch (e) { /* fall through to send raw line */ }
+                }
+                if (isFinalityMethod(parsed.method)) {
+                    try {
+                        if (JSON.parse(line)?.ok === true) {
+                            clearFastpayFleetStatusCache();
+                            clearFastpayCommitteeCache();
+                        }
+                    } catch (_) { /* ignore malformed upstream response */ }
+                }
+                safeWsSend(ws, addProxyRouteEvent(line, target.route));
+            } catch (initialError) {
+                // S3.3: Don't leak internal error details — send generic message
+                safeWsSend(ws, JSON.stringify({
+                    version: 'postfiat-local-rpc-v1',
+                    id: parsed.id,
+                    ok: false,
+                    result: null,
+                    error: initialError?.transportClass === 'rpc_upstream_busy'
+                        ? {
+                            code: 'proxy_upstream_busy',
+                            message: 'validators are busy; nothing was sent',
+                            retry_after_ms: UPSTREAM_BUSY_RETRY_AFTER_MS,
+                        }
+                        : { code: 'proxy_connection_error', message: 'could not connect to RPC server' },
+                    events: []
+                }));
             } finally {
                 activeTcpConnections = Math.max(0, activeTcpConnections - 1);
-            }
-            return;
-        }
-
-        if (isFastpayBroadcastMethod(parsed.method)) {
-            try {
-                const response = await broadcastFastpayMutation(parsed);
-                ws.send(JSON.stringify(response));
-            } catch (e) {
-                ws.send(JSON.stringify(responseEnvelope(
-                    parsed.id,
-                    false,
-                    null,
-                    {
-                        code: 'proxy_fastpay_broadcast_unavailable',
-                        message: e.message || 'FastPay broadcast unavailable',
-                    },
-                    [],
-                )));
-            } finally {
                 mutationAdmission?.release();
             }
-            return;
-        }
-
-        let target;
-        try {
-            target = ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
-                ? await chooseOwnedVoteEndpoint(parsed, parsed.method)
-                : await resolveRpcTarget(parsed.method);
-            if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)) {
-                console.log(`[fastpay-${parsed.method}] routed to ${target.endpoint.validatorId} (${target.endpoint.host}:${target.endpoint.port})`);
-            }
-        } catch (e) {
-            ws.send(JSON.stringify({
+        } catch (_) {
+            mutationAdmission?.release();
+            const errorId = (
+                parsed
+                && typeof parsed === 'object'
+                && !Array.isArray(parsed)
+                && typeof parsed.id === 'string'
+                && parsed.id.length > 0
+                && Buffer.byteLength(parsed.id, 'utf8') <= PROXY_MAX_CLIENT_ID_BYTES
+            )
+                ? parsed.id
+                : 'proxy-error';
+            safeWsSend(ws, JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
-                id: parsed.id,
+                id: errorId,
                 ok: false,
                 result: null,
-                error: {
-                    code: ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
-                        ? 'proxy_fastpay_vote_route_unavailable'
-                        : 'proxy_proposer_route_unavailable',
-                    message: e.message || 'could not route request',
-                },
-                events: []
+                error: { code: 'proxy_internal_error', message: 'internal proxy error' },
+                events: [],
             }));
-            mutationAdmission?.release();
-            return;
-        }
-
-        activeTcpConnections++;
-        try {
-            const originalOutbound = requestWithProxyReadiness(parsed, target.route);
-            const outbound = compactFastpayVoteRequest(originalOutbound);
-            if (PUBLIC_READ_CACHE_METHODS.has(parsed.method)) {
-                const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => JSON.parse(
-                    await rpcTcpRequestLine(target.endpoint.host, target.endpoint.port, outbound, TCP_TIMEOUT_MS, 'default'),
-                ), `${target.endpoint.host}:${target.endpoint.port}`);
-                ws.send(addProxyRouteEvent(JSON.stringify(response), target.route));
-                return;
-            }
-            let line = await rpcTcpRequestLine(
-                target.endpoint.host,
-                target.endpoint.port,
-                outbound,
-                TCP_TIMEOUT_MS,
-                ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
-                    ? 'fastpay-vote'
-                    : 'default',
-            );
-            if (outbound !== originalOutbound) {
-                try {
-                    const compactResponse = JSON.parse(line);
-                    if (
-                        compactResponse?.error?.code === 'rpc_protocol_error'
-                        && String(compactResponse.error.message || '').includes('order_json_gzip_base64')
-                    ) {
-                        line = await rpcTcpRequestLine(
-                            target.endpoint.host,
-                            target.endpoint.port,
-                            originalOutbound,
-                            TCP_TIMEOUT_MS,
-                            'fastpay-vote',
-                        );
-                    }
-                } catch (_) { /* preserve the original response */ }
-            }
-            if (isFinalityMethod(parsed.method) && finalityFailureCanAdvanceView(line)) {
-                const recovered = await recoverFinalityAcrossViews(parsed, target.route, {
-                    initialLine: line,
-                });
-                line = recovered.line;
-                target = { endpoint: recovered.endpoint, route: recovered.route };
-            }
-            // Inject RPC capability fields into server_info responses
-            if (INJECT_RPC_CAPS && parsed.method === 'server_info') {
-                try {
-                    const resp = JSON.parse(line);
-                    if (resp.ok && resp.result) {
-                        if (!resp.result.rpc) resp.result.rpc = {};
-                        Object.assign(resp.result.rpc, RPC_CAPS);
-                        ws.send(JSON.stringify(resp));
-                        return;
-                    }
-                } catch (e) { /* fall through to send raw line */ }
-            }
-            if (isFinalityMethod(parsed.method)) {
-                clearFastpayFleetStatusCache();
-                rememberFinalizedReadEndpoint(line, target);
-                primeNextProposerRouteCacheFromResponse(line, target.route, {
-                    warmReadiness: true,
-                });
-            }
-            ws.send(addProxyRouteEvent(line, target.route));
-        } catch (initialError) {
-            if (isFinalityMethod(parsed.method) && target?.route) {
-                try {
-                    const recovered = await recoverFinalityAcrossViews(parsed, target.route, {
-                        initialError,
-                    });
-                    clearFastpayFleetStatusCache();
-                    rememberFinalizedReadEndpoint(recovered.line, recovered);
-                    primeNextProposerRouteCacheFromResponse(recovered.line, recovered.route, {
-                        warmReadiness: true,
-                    });
-                    ws.send(addProxyRouteEvent(recovered.line, recovered.route));
-                    return;
-                } catch (_) { /* return the stable public connection error below */ }
-            }
-            // S3.3: Don't leak internal error details — send generic message
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                id: parsed.id,
-                ok: false,
-                result: null,
-                error: { code: 'proxy_connection_error', message: 'could not connect to RPC server' },
-                events: []
-            }));
-        } finally {
-            activeTcpConnections = Math.max(0, activeTcpConnections - 1);
-            mutationAdmission?.release();
         }
     });
 });
@@ -1881,7 +2177,7 @@ if (require.main === module) {
         try { walletProxyRuntime.closeNavcoinReturnRelayJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closePnokFixWalletJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeTrustlessBridgeJobs?.(); } catch (_) { /* best effort */ }
-        try { closeUpstreamRpcConnections(); } catch (_) { /* best effort */ }
+        try { stopUpstreamRpc(); } catch (_) { /* best effort */ }
         try {
             for (const client of wss.clients) client.terminate();
             wss.close();
@@ -1927,29 +2223,18 @@ if (require.main === module) {
         } else {
             console.log('NAVSwap idempotency store: disabled');
         }
-        if (ENABLE_PROPOSER_ROUTING) {
-            console.log(`Finality proposer routing: enabled across ${RPC_FLEET.length} validators`);
-            console.log(
-                `First-ready sequenced reads: ${ENABLE_FIRST_READY_SEQUENCED_READ ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Finality responder read cache: ${ENABLE_FINALITY_RESPONDER_READ_CACHE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Sequenced read RPC parent-wait: ${ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Preferred sequenced read validators: ${PREFERRED_SEQUENCED_READ_VALIDATORS.join(',') || 'fleet order'}`,
-            );
-            console.log(
-                `Adaptive first-ready proposers: ${[...FIRST_READY_SEQUENCED_READ_PROPOSERS].join(',') || 'none'}`,
-            );
+        if (RPC_FLEET_CONFIGURED) {
+            console.log(`RPC forwarding: enabled across ${RPC_FLEET.length} validators`);
         } else {
-            console.log('Finality proposer routing: disabled');
+            console.log(`RPC forwarding: single upstream ${RPC_HOST}:${RPC_PORT}`);
         }
+        console.log(`Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE
+            ? `enabled; finality submits use up to ${FINALITY_CONNECTIONS_PER_VALIDATOR} connections per validator, `
+                + `a request waits at most ${UPSTREAM_WAIT_MS}ms for one`
+            : 'disabled'}`);
+        console.log(`Mutation slots: ${MUTATION_CONCURRENCY}; up to ${MUTATION_QUEUE_LIMIT} mutations (HTTP and WebSocket) `
+            + `wait ${MUTATION_QUEUE_WAIT_MS}ms for one`);
+        console.log(`Finality RPC timeout: ${FINALITY_TCP_TIMEOUT_MS}ms`);
         if (ALLOWED_ORIGINS.length > 0) {
             console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')}`);
         } else {
@@ -1960,10 +2245,19 @@ if (require.main === module) {
 
 module.exports = {
     DEFAULT_RPC_FLEET,
+    FINALITY_TCP_TIMEOUT_MS,
     LISTEN_HOST,
+    MAX_WALLET_SUBSCRIPTIONS_GLOBAL,
+    MAX_WALLET_SUBSCRIPTIONS_PER_WS,
+    MAX_WS_CONNECTIONS,
+    MAX_WS_CONNECTIONS_PER_IP,
+    TRUST_PROXY,
+    TRUSTED_PROXY_IPS,
     RPC_FLEET,
+    RPC_FLEET_CONFIGURED,
     RPC_HOST,
     RPC_CAPS,
+    TCP_TIMEOUT_MS,
     WALLET_STATIC_DIR,
     acquireMutationAdmission,
     atomicRpcProxyError,
@@ -1971,24 +2265,26 @@ module.exports = {
     assertVaultBridgeEvidenceMatches,
     bftQuorumThreshold,
     broadcastFastpayMutation,
-    chooseProposerEndpointCached,
-    chooseProposerEndpointFromStatuses,
-    chooseProposerEndpointWithRetry,
     chooseOwnedVoteEndpoint,
-    chooseSequencedAccountReadEndpoint,
+    clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    stopUpstreamRpc,
+    clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,
+    mutationAdmissionWaiterCountForTest,
     compactFastpayVoteRequest,
     collectFastpayFleetStatuses,
-    collectFinalityTimeoutVotes: walletProxyRuntime.collectFinalityTimeoutVotes,
-    deterministicProposer,
-    endpointStatusMeetsRoute,
-    endpointStatusMeetsSequencedReadRoute,
+    convergedFleetGroup,
+    fastpayRequestCommitteeEpoch,
+    fleetFallbackCommittee,
     isFastpayBroadcastMethod,
+    isFastpayCommitteeMember,
     isFinalityMethod,
-    isSequencedAccountMethod,
-    finalityFailureCanAdvanceView,
+    parseFastpayCapabilitiesReport,
+    parseFastpayCommitteeReport,
+    queueMutationAdmission,
+    resolveFastpayCommittee,
     httpRequestRequiresAuth,
     handleLocalSessionRequest,
     isLoopbackRemoteAddress,
@@ -2040,6 +2336,8 @@ module.exports = {
     shieldedNavswapEgressConfig,
     shieldedNavswapIngressConfig,
     shieldedNavswapSwapConfig,
+    assertNoShieldedPrivateMaterial,
+    validateShieldedIngressPayload,
     shieldedCertifiedRoundEnv,
     certifyShieldedBatchViaWarmLoop,
     startShieldedCertifierLoop,
@@ -2047,6 +2345,13 @@ module.exports = {
     shieldedCertifierLoopBatchFile,
     shieldedPrivateEgressDisclosureFields,
     shieldedPrivateEgressDisclosureHash,
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+    ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    resolveAssetOrchardSoundCircuitsState,
+    validateShieldedPrivateEgressFile,
+    validateShieldedSwapAction,
     runShieldedLaggardCatchUp,
     planTransparentNavswapWalletActions,
     prepareNavswapWalletAction,
@@ -2057,17 +2362,15 @@ module.exports = {
     navswapBridgeConfig,
     navswapCapabilities,
     vaultBridgeRelayConfig,
+    parseHttpRequestUrl,
+    parseTrustedProxyIps,
     parseRpcFleet,
     parseProxyApiTokens,
     parseListenHost,
-    primeNextProposerRouteCache,
-    primeNextProposerRouteCacheFromResponse,
-    proposerEndpointForHeight,
-    recoverFinalityAcrossViews,
-    rememberFinalizedReadEndpoint,
-    requestWithProxyReadiness,
+    resolveRpcTarget,
+    resolveWsClientIp,
+    rpcForwardLine,
     rpcTcpRequest,
-    shouldUseFirstReadySequencedRead,
     startFastpayRouteWarmup,
     startFastpayCertificateRecovery,
     verifyAtomicTemplateResult,

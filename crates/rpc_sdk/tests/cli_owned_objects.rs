@@ -248,3 +248,97 @@ fn validate_response_requires_request_file_for_owned_objects() {
     );
     let _ = fs::remove_file(&response);
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn root_accounts_cli_builds_and_binds_requests() {
+    let owner = "ab".repeat(2592);
+    let request = temp_path("root-request.json");
+    let response = temp_path("root-response.json");
+    let run = |args: &[&str], limit: usize| {
+        let legacy = bin().args(args).output().unwrap();
+        assert!(!legacy.status.success());
+        assert!(String::from_utf8_lossy(&legacy.stderr).contains(&limit.to_string()));
+        let root = bin().args(args).arg("--root-accounts").output().unwrap();
+        assert!(
+            root.status.success(),
+            "{}",
+            String::from_utf8_lossy(&root.stderr)
+        );
+    };
+    let path = request.to_str().unwrap();
+    run(
+        &[
+            "request",
+            "--method",
+            "owned_objects",
+            "--owner-public-key-hex",
+            &owner,
+            "--output",
+            path,
+        ],
+        4096,
+    );
+    run(&["validate-request", "--input", path], 4096);
+    fs::write(
+        &response,
+        serde_json::to_vec(&owned_objects_response("local-1", &owner)).unwrap(),
+    )
+    .unwrap();
+    run(
+        &[
+            "validate-response",
+            "--input",
+            response.to_str().unwrap(),
+            "--request-file",
+            path,
+        ],
+        4096,
+    );
+    run(
+        &[
+            "request",
+            "--method",
+            "fastswap_objects",
+            "--owner-pubkey",
+            &owner,
+            "--limit",
+            "10",
+            "--output",
+            path,
+        ],
+        4096,
+    );
+    run(&["validate-request", "--input", path], 4096);
+    for (len, ok) in [(262_144, true), (262_145, false)] {
+        let primary = serde_json::json!({
+            "version": "postfiat-local-rpc-v1",
+            "id": "large",
+            "method": "mempool_submit_fastlane_primary",
+            "params": {"fastlane_primary_json": "x".repeat(len)}
+        });
+        fs::write(&request, serde_json::to_vec(&primary).unwrap()).unwrap();
+        for extra in [&[][..], &["--root-accounts"][..]] {
+            let out = bin()
+                .args(["validate-request", "--input", path])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.success(),
+                ok,
+                "len={len} extra={extra:?} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if !ok {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("262144"),
+                    "len={len} extra={extra:?} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+    fs::remove_file(request).unwrap();
+    fs::remove_file(response).unwrap();
+}

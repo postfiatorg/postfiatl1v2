@@ -8,7 +8,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (main, manual, scheduled, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
+  collection-dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup toolchain install nightly-2026-10-27 --profile minimal
+      - name: collection dependency
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo +nightly-2026-10-27 test --locked --target x86_64-unknown-linux-gnu -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger collection_dependency
+
   release-node:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -17,7 +33,28 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the production node with its release features
-        run: cargo build --locked --release -p postfiat-node --bin postfiat-node
+        run: |
+          cargo build --locked --release -p postfiat-node --bin postfiat-node
+          cp target/release/postfiat-node "$RUNNER_TEMP/postfiat-node-default"
+      - name: Generate a testnet config bundle above ten validators
+        run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
+      - name: Test opt-in new-devnet account formats and offline signer
+        run: cargo test --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --test root_accounts
+      - name: Execute the appointed account transaction inventory
+        run: scripts/test-appointed-account-kinds
+      - name: Request size limits
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_default_rpc -- root_profile_request_size_limits
+          node tools/x402-facilitator/test_request_size_limits.js
+      - name: Replay and restart recovery
+        env:
+          POSTFIAT_TEST_DEFAULT_NODE: ${{ runner.temp }}/postfiat-node-default
+          POSTFIAT_TEST_ROOT_NODE: ${{ github.workspace }}/target/release/postfiat-node
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
+      - name: Admission cost and ordering improvement
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
+      - name: Zero-wait cold start of the keyed profile
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test cold_start_same_dir
 
   check:
     runs-on: ubuntu-latest
@@ -39,8 +76,16 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
+      - name: Check keyed ledger projection and journal
+        run: |
+          cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
+          cargo check --locked -p postfiat-node --features keyed-ledger --all-targets
+      - name: Keyed ledger lock order
+        run: |
+          cargo test --locked -p postfiat-storage --features ledger-engine,admission-work-counts,block-work-counts,test-ledger-faults --lib -- cached_fence_read_and_committing_checkpoint_install_both_finish
+          cargo test --locked -p postfiat-node --features keyed-ledger --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 
   test:
     # The node crate's tests. Those named orchard run in test-node-orchard,
@@ -157,6 +202,57 @@ jobs:
         continue-on-error: true
         run: scripts/ci-test-job-time-warning
 
+  test-node-validator-loop:
+    # Six validators in one process running the validator block loop
+    # (crates/node/src/validator_loop_tests.rs). The tests are ignored in the
+    # parallel run above: their timers assume a round with nothing beside it.
+    # Release build: in a debug build on this runner rounds took up to 147 s
+    # and one height never reached a quorum of votes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Record the job's start time
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force
+          sudo apt-get clean
+          df -h /
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Validator block loop tests, alone on one thread
+        run: |
+          cargo test --release --locked -p postfiat-node --bin postfiat-node \
+            validator_loop::tests -- --include-ignored --test-threads=1 --nocapture
+      - name: Validator set changes on a real-transport network, alone
+        # Remove, admit, suspend and restore, and rotate a key on a running
+        # consensus v2 network, and pull one catch-up window across a key
+        # rotation, a removal and an admission; their rounds have wall-clock
+        # timeouts, so the module's tests run one at a time.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 \
+            validator_set_change_tests::
+      - name: Chain-signed committee rotations in the export guest, alone on a real-transport network
+        # Rotate keys on a running consensus v2 network through the node's own
+        # governance commands, export the checkpoints with the node's exporter,
+        # and check that the V2 export guest accepts what the chain signed. The
+        # rounds have wall-clock timeouts, so the test runs by itself.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 --nocapture \
+            pftl_uniswap_export_rotation_tests::
+      - name: Warn when the job comes close to its time limit
+        if: always()
+        continue-on-error: true
+        run: scripts/ci-test-job-time-warning
+
   test-workspace:
     # Every package except the node crate.
     runs-on: ubuntu-latest
@@ -203,7 +299,7 @@ jobs:
           scripts/check-rust-ci-test-split --listing "$RUNNER_TEMP/test-list.txt"
       - name: cargo test
         run: |
-          cargo test --workspace --exclude postfiat-node --locked --no-fail-fast -- --skip pq_ \
+          cargo test --workspace --exclude postfiat-node --features postfiat-crypto-provider/admission-work-counts,postfiat-storage/admission-work-counts,postfiat-storage/block-work-counts,postfiat-storage/test-ledger-faults --locked --no-fail-fast -- --skip pq_ \
             --skip tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
           cargo test --locked --manifest-path tools/tasknode-validator-binding/Cargo.toml
       - name: Fail-fast timing test of the PQ verifier, optimized and alone
@@ -213,6 +309,14 @@ jobs:
         run: |
           cargo test --release --locked -p postfiat-privacy-binius --lib -- --exact --test-threads=1 \
             tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
+      - name: Canonical export past 512 MiB, optimized
+        # Importing a full signed snapshot of devnet-2 writes and re-verifies a
+        # canonical export larger than 512 MiB. The test moves 540 MiB several
+        # times, so the debug suite ignores it and it runs here in a release build.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-storage --lib \
+            canonical_jsonl_export_of_a_store_past_512_mib_is_written_and_reverified -- --ignored
       - name: Warn when the job comes close to its time limit
         # A warning only: this step never fails the job.
         if: always()
@@ -315,3 +419,25 @@ jobs:
         if: always()
         continue-on-error: true
         run: scripts/ci-test-job-time-warning
+
+  seeded-fuzz-harness:
+    # Runs all seeded invariant and codec targets in postfiat-fuzz.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Free runner disk
+        # Removes preinstalled software this repository never uses.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force
+          sudo apt-get clean
+          df -h /
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Run all seeded postfiat-fuzz targets
+        run: cargo run --release --locked -p postfiat-fuzz -- all --iterations 256

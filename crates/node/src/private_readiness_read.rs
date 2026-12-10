@@ -88,6 +88,8 @@ pub struct PrivateReadinessSignerSocket {
     /// `None` when the signer did not answer.
     pub registry_readable: Option<bool>,
     pub double_sign_protection: Option<bool>,
+    /// The highest consensus height the signer reports having signed at.
+    pub highest_signed_height: Option<u64>,
 }
 
 /// The validator signer of the serving process. `PlaintextKeyFile` is
@@ -123,6 +125,10 @@ impl PrivateValidatorSigner {
 pub struct PrivateReadinessCustody {
     /// Fresh signer description; absent/false never attests durable protection.
     pub signer_double_sign_protection: Option<bool>,
+    /// The highest consensus height the signer reports having signed at;
+    /// far above the chain's tip, its floor has been pushed out of reach.
+    #[serde(default)]
+    pub signer_highest_signed_height: Option<u64>,
     /// With the socket signer: validator key files still present in the
     /// serving data directory (`PRIVATE_READINESS_DATA_DIR_KEY_FILES`). The
     /// serving user could read such a copy and sign outside the signer's guard.
@@ -250,6 +256,8 @@ pub struct PrivateReadinessReport {
     pub private_egress_verifier: PrivateVerifierReadiness,
     pub atomic_shielded_batches: PrivateActivationReadiness,
     pub pricing_enforcement: PrivateActivationReadiness,
+    pub orchard_ingress_binding: PrivateActivationReadiness,
+    pub sound_circuits: PrivateActivationReadiness,
     pub pricing_max_nav_age_blocks: Option<u64>,
     pub governed_routes: Vec<PrivateGovernedRoute>,
     /// The pair the route is matched by.
@@ -482,6 +490,7 @@ fn readiness_custody(
     Ok(PrivateReadinessCustody {
         signer_double_sign_protection: signer_socket
             .and_then(|socket| socket.double_sign_protection),
+        signer_highest_signed_height: signer_socket.and_then(|socket| socket.highest_signed_height),
         data_dir_key_files,
         published_by: if service.is_some() {
             "rpc_serve"
@@ -586,6 +595,16 @@ fn readiness_report(
         governance.asset_orchard_pricing_enforcement_activation_height(),
         next_height,
     );
+    let orchard_ingress_binding = activation(
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        postfiat_types::orchard_ingress_binding_v1_activation_height(&snapshot.genesis, governance),
+        next_height,
+    );
+    let sound_circuits = activation(
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        governance.asset_orchard_sound_circuits_v1_activation_height(),
+        next_height,
+    );
     let mut routes = governed_routes(&snapshot.ledger);
     let (a666_pfusdc_route, a666_pfusdc_route_matches) = a666_pfusdc_route(&routes, &pair);
     routes.truncate(PRIVATE_READINESS_MAX_ROUTES);
@@ -627,6 +646,8 @@ fn readiness_report(
     for (label, state) in [
         ("shielded_atomic_batch", &atomic_shielded_batches),
         ("asset_orchard_pricing_enforcement", &pricing_enforcement),
+        ("orchard_ingress_binding_v1", &orchard_ingress_binding),
+        ("asset_orchard_sound_circuits", &sound_circuits),
     ] {
         match state.effective_height {
             None => reasons.push(format!("{label}_activation_absent")),
@@ -666,6 +687,8 @@ fn readiness_report(
         private_egress_verifier,
         atomic_shielded_batches,
         pricing_enforcement,
+        orchard_ingress_binding,
+        sound_circuits,
         pricing_max_nav_age_blocks: governance.asset_orchard_pricing_max_nav_age_blocks(),
         governed_routes: routes,
         a666_pfusdc_pair: pair,

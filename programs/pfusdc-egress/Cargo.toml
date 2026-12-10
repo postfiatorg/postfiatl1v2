@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[[bin]]
+name = "pfusdc-arc-refund"
+path = "src/arc_refund.rs"
+test = false
+
 [features]
 mldsa-guest-acceleration = ["postfiat-pfusdc-proofs/mldsa-guest-acceleration"]
 mldsa-cycle-tracking = ["postfiat-pfusdc-proofs/mldsa-cycle-tracking"]

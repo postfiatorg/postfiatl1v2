@@ -559,7 +559,8 @@ fn validate_rbc_signature_hex(signature_hex: &str) -> Result<(), String> {
     if signature_hex.is_empty() {
         return Err("Cobalt message signature must be nonempty".to_string());
     }
-    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN {
+    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN && ![postfiat_types::validator_profile::ACTIVE, postfiat_types::validator_profile::EMERGENCY].into_iter().any(|s|
+        signature_hex.len() == 2*s.signature_len() && postfiat_types::validator_profile::signer_scheme(s.algorithm_id()).is_ok()) {
         return Err("Cobalt signature exceeds maximum hex length".to_string());
     }
     if !signature_hex.len().is_multiple_of(2) || !is_lower_hex(signature_hex) {
@@ -1912,6 +1913,17 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
         | postfiat_types::PQ_REHEARSAL_V1
         | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
@@ -1921,6 +1933,7 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT

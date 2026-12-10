@@ -189,7 +189,7 @@ mod market_ops_status {
             validate(&with(
                 fixture(),
                 "/current_mint_cap_atoms",
-                json!(18_446_744_073_709_551_616_f64)
+                json!(2.0_f64.powi(64))
             )),
             Err(RpcResponseValidationError::InvalidResult { field, message, .. })
                 if field == "current_mint_cap_atoms" && message.contains("exceeds u64::MAX")

@@ -48,10 +48,10 @@ fn signed_proposal(
         valid_qc: None,
         timeout_certificate_id: None,
         proposer,
-        signature: empty_signature(&validators.validators[index]),
+        signature: empty_signature(&validators.validators[index]).into(),
     };
     let message = consensus_v2_proposal_signing_bytes(&proposal).expect("proposal bytes");
-    proposal.signature.signature_hex = bytes_to_hex(
+    proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
         &ml_dsa_65_sign_with_context(
             &keys[index].private_key,
             &message,
@@ -172,7 +172,7 @@ fn signed_block_record(
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: Some(ConsensusV2Commit {
                 schema: CONSENSUS_V2_COMMIT_SCHEMA.to_string(),

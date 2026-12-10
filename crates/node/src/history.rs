@@ -699,9 +699,20 @@ pub fn history_prune_plan(options: HistoryOptions) -> io::Result<HistoryPrunePla
     })
     .map(|report| report.verified)
     .unwrap_or(false);
+    // A block may carry late votes for up to LATE_VOTE_MAX_SPAN_BLOCKS blocks
+    // before it, and every node checks them against those blocks: keep them.
+    let late_vote_floor = if postfiat_types::block_clock_active_at(
+        &store.read_genesis()?,
+        status_report.block_height,
+    ) {
+        postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS
+    } else {
+        0
+    };
     let effective_retain_blocks = options
         .retain_recent_blocks
-        .max(options.minimum_replay_window_blocks);
+        .max(options.minimum_replay_window_blocks)
+        .max(late_vote_floor);
     let computed_prune_up_to_height = status_report
         .block_height
         .checked_sub(effective_retain_blocks)
@@ -923,6 +934,8 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
         let expected_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let checkpoint_bytes =
             serde_json::to_vec(&artifacts.pending.checkpoint).map_err(invalid_data)?;
+        // The read summary carries the meta the prune changes.
+        postfiat_storage::transactional::remove_rpc_read_summary(store.data_dir())?;
         let outcome = store.transactional_store()?.prune_retained_history(
             postfiat_storage::PruneRetainedHistory {
                 expected_tip: &expected_tip,
@@ -1385,9 +1398,21 @@ fn validate_history_checkpoint_state(
         &checkpoint.governance,
         "history checkpoint",
     )?;
-    validate_validator_registry_for_count(
+    if genesis.validator_profile.is_some() {
+        let (names, registry) = consensus_artifacts::vote_registry_at(&genesis, &checkpoint.governance, &checkpoint.validator_registry, checkpoint.pruned_up_to_height)?;
+        if registry != checkpoint.validator_registry || names != active_validator_ids(&checkpoint.governance)? {
+            return Err(invalid_data("checkpoint registry differs from its effective profile roster"));
+        }
+        return validate_validator_registry_for_validators(&registry, &names);
+    }
+    let checkpoint_registry = validator_registry_for_committed_block(
         &checkpoint.validator_registry,
-        checkpoint.governance.active_validator_count,
+        &checkpoint.governance,
+        checkpoint.pruned_up_to_height,
+    )?;
+    validate_validator_registry_for_validators(
+        &checkpoint_registry,
+        &active_validator_ids(&checkpoint.governance)?,
     )
 }
 
@@ -1701,7 +1726,7 @@ fn build_history_checkpoint_state_from_sources(
         base_height = 0;
         native_fee_burn_total = 0;
         validator_registry = read_validator_registry_replay_base(store)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         ledger = genesis_ledger_state(&genesis, faucet_account)?;
         ordered_batches = Vec::new();
         shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;
@@ -2475,13 +2500,15 @@ mod history_tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: 0,
                 certificate_id: "certificate-1".to_string(),
                 certificate: BlockCertificate {
                     validators: vec!["validator-0".to_string()],
                     quorum: 1,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: "block-1".to_string(),
@@ -2550,13 +2577,15 @@ mod history_tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: receipt_ids.len() as u64,
                 certificate_id: format!("certificate-{height}"),
                 certificate: BlockCertificate {
                     validators: vec!["validator-0".to_string()],
                     quorum: 1,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: format!("block-{height}"),

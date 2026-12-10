@@ -8,6 +8,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -61,23 +62,25 @@ def recover(capture,key_path):
 
 def preserve_rotation(credentials,baseline):
     expected=json.loads(baseline.read_bytes())['refresh_token_sha256']
+    remote=os.environ.get('PFTL_SCHWAB_REMOTE','heartcenter@100.115.20.115')
+    token_path=os.environ.get('PFTL_SCHWAB_TOKENS','/home/heartcenter/.config/navstrategies/schwab_tokens.json')
     # The script and arguments contain only paths; secret material uses captured stdin.
-    script='''import hashlib,json,os,sys,tempfile
+    script=f'''import hashlib,json,os,sys,tempfile
 from pathlib import Path
-p=Path('/home/pfrpc/.config/navstrategies/schwab_tokens.json')
+p=Path({token_path!r})
 request=json.load(sys.stdin);current=json.loads(p.read_bytes())
 digest=lambda x:hashlib.sha256(x.encode()).hexdigest()
 if digest(current['refresh_token'])==digest(request['refresh_token']):
- print(json.dumps({'rotation_already_current':True,'credential_store_updated':False}))
+ print(json.dumps({{'rotation_already_current':True,'credential_store_updated':False}}))
 else:
  if digest(current['refresh_token'])!=request['expected']:raise RuntimeError('credential store changed concurrently')
  current['refresh_token']=request['refresh_token']
  fd,name=tempfile.mkstemp(prefix='.b23-tee-',dir=p.parent)
  with os.fdopen(fd,'w') as f:json.dump(current,f);f.flush();os.fsync(f.fileno())
  os.replace(name,p)
- print(json.dumps({'rotation_already_current':False,'credential_store_updated':True}))
+ print(json.dumps({{'rotation_already_current':False,'credential_store_updated':True}}))
 '''
-    result=subprocess.run(['ssh','-o','BatchMode=yes','pfrpc@productionrpc','python3 -c '+shlex.quote(script)],
+    result=subprocess.run(['ssh','-o','BatchMode=yes',remote,'python3 -c '+shlex.quote(script)],
         input=canonical_json_bytes({'expected':expected,'refresh_token':credentials['refreshToken']}),
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,check=True)
     return json.loads(result.stdout)

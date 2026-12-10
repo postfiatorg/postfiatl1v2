@@ -1408,9 +1408,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or("0")
                 .parse::<u64>()
                 .map_err(|_| "--fee must be a u64".to_string())?;
-            let note_seed_hex = flag_value(flags, "--note-seed-hex")
-                .ok_or("missing --note-seed-hex")?
-                .to_string();
+            let note_seed_hex = flag_value(flags, "--note-seed-hex").map(str::to_string);
             let encrypted_output_hex =
                 flag_value(flags, "--encrypted-output-hex").map(str::to_string);
             let ingress_file =
@@ -1803,12 +1801,27 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
 
             let prewarm_prover_cache_ms = if prewarm_prover_cache {
                 let prewarm_start = Instant::now();
-                AssetOrchardSwapProvingKey::cached().map_err(|error| {
-                    format!("AssetOrchard swap proving-key prewarm failed: {error}")
-                })?;
-                AssetOrchardSwapVerifyingKey::cached().map_err(|error| {
-                    format!("AssetOrchard swap verifying-key prewarm failed: {error}")
-                })?;
+                let (_, _, sound_circuits_active) =
+                    postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+                        .map_err(|error| {
+                            format!(
+                                "AssetOrchard sound-circuits state read failed for prewarm: {error}"
+                            )
+                        })?;
+                AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active).map_err(
+                    |error| format!("AssetOrchard swap proving-key prewarm failed: {error}"),
+                )?;
+                if sound_circuits_active {
+                    AssetOrchardSwapVerifyingKey::cached().map_err(|error| {
+                        format!("AssetOrchard swap verifying-key prewarm failed: {error}")
+                    })?;
+                } else {
+                    AssetOrchardSwapVerifyingKey::cached_for_pre_cutover().map_err(|error| {
+                        format!(
+                            "AssetOrchard pre-cutover swap verifying-key prewarm failed: {error}"
+                        )
+                    })?;
+                }
                 Some(monotonic_elapsed_ms(prewarm_start))
             } else {
                 None
@@ -3051,14 +3064,28 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 )?),
                 output_dir: PathBuf::from(required("--output-dir")?),
                 signer_shape: match flag_value(flags, "--signer-shape") {
-                    None | Some("key-file") => DeploymentSignerShape::KeyFile,
-                    Some("two-user") => DeploymentSignerShape::TwoUser,
+                    None | Some("two-user") => DeploymentSignerShape::TwoUser,
+                    Some("key-file") => {
+                        eprintln!(
+                            "deployment-validator-units-stage: --signer-shape key-file keeps the validator key in the data directory; use it for local test networks only"
+                        );
+                        DeploymentSignerShape::KeyFile
+                    }
                     Some(other) => {
                         return Err(format!(
                             "--signer-shape must be key-file or two-user, not `{other}`"
                         ))
                     }
                 },
+                key_file_validators: flag_value(flags, "--key-file-validators")
+                    .map(|list| {
+                        list.split(',')
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
             .map_err(|error| format!("deployment-validator-units-stage failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
@@ -3255,6 +3282,22 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 format!("signed snapshot import report serialization failed: {error}")
             })?;
             print!("{json}");
+            Ok(())
+        }
+        #[cfg(feature = "keyed-ledger")]
+        "engine-checkpoint-export" | "engine-checkpoint-import" => {
+            let path = |flag| flag_value(flags, flag).map(Path::new).ok_or_else(|| format!("missing {flag}"));
+            let data = path("--data-dir")?;
+            let snapshot = path("--snapshot-dir")?;
+            let cut = if command == "engine-checkpoint-export" {
+                postfiat_node::keyed_ledger::export_checkpoint(data, snapshot)
+            } else {
+                postfiat_node::keyed_ledger::import_checkpoint(data, snapshot,
+                    flag_value(flags, "--node-id").ok_or("missing --node-id")?, path("--genesis-file")?,
+                    path("--faucet-account-file")?, path("--genesis-registry-file")?,
+                    flag_value(flags, "--expected-state-root").ok_or("missing --expected-state-root")?)
+            }.map_err(|error| format!("{command} failed: {error}"))?;
+            println!("{}", serde_json::to_string(&cut).map_err(|e| e.to_string())?);
             Ok(())
         }
         "snapshot-export" => {
@@ -3657,7 +3700,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     None => Ok(default),
                 }
             };
+            let validator_profile = match flag_value(flags, "--genesis-file") {
+                Some(path) => {
+                    let genesis: postfiat_types::Genesis = serde_json::from_reader(
+                        std::fs::File::open(path).map_err(|e| e.to_string())?
+                    ).map_err(|e| e.to_string())?;
+                    genesis.validate()?;
+                    genesis.validator_profile.is_some()
+                }
+                None => false,
+            };
             let options = RpcHttpEdgeOptions {
+                validator_profile,
                 listen_host: flag_value(flags, "--listen-host").unwrap_or("127.0.0.1").to_string(),
                 listen_port: parse_port("--listen-port", 8650)?,
                 upstream_host: flag_value(flags, "--upstream-host").unwrap_or("127.0.0.1").to_string(),
@@ -3808,7 +3862,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         "observer-uptime-bundle" => {
             // Bundles the observers' attestation files into one feed. Needs no key.
             use postfiat_node::validator_uptime::{
-                bundle_validator_uptime_feed, ObserverAttestationEnvelopeV1, ObserverKeysetV1,
+                bundle_validator_uptime_feed, parse_observer_keyset, ObserverAttestationEnvelopeV1,
+                ObserverKeysetV1,
             };
             let keyset_file = flag_value(flags, "--keyset-file").ok_or("missing --keyset-file")?;
             let output_file = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
@@ -3820,7 +3875,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs() as i64),
             };
-            let keyset: ObserverKeysetV1 = serde_json::from_slice(
+            let keyset: ObserverKeysetV1 = parse_observer_keyset(
                 &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;
@@ -3863,7 +3918,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             // Reads a feed the way a consumer must (spec section 4) and prints
             // the result. Exit 1 when the feed as a whole is refused.
             use postfiat_node::validator_uptime::{
-                verify_validator_uptime_feed, ObserverKeysetV1, ValidatorUptimeFeedV1,
+                parse_observer_keyset, verify_validator_uptime_feed, ObserverKeysetV1,
+                ValidatorUptimeFeedV1,
             };
             let feed_file = flag_value(flags, "--feed-file").ok_or("missing --feed-file")?;
             let keyset_file = flag_value(flags, "--keyset-file").ok_or("missing --keyset-file")?;
@@ -3889,7 +3945,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 &fs::read(feed_file).map_err(|error| format!("read --feed-file failed: {error}"))?,
             )
             .map_err(|error| format!("schema: {error}"))?;
-            let keyset: ObserverKeysetV1 = serde_json::from_slice(
+            let keyset: ObserverKeysetV1 = parse_observer_keyset(
                 &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;

@@ -45,6 +45,36 @@ pub struct GenerationVerificationReport {
     pub verification: LogicalIntegrityReport,
 }
 
+/// The node-local read summary (`postfiat-node`'s `rpc_read_summary.v1`). It
+/// is derived from the store meta; a tool that changes the meta outside a
+/// block commit removes it.
+pub const RPC_READ_SUMMARY_FILE: &str = "rpc_read_summary.v1";
+
+/// Removes `data_dir`'s read summary and flushes the removal; a missing
+/// summary is not an error, but its directory is still flushed: an earlier
+/// attempt may have removed it and then failed to flush, and no attempt
+/// returns before the removal is durable.
+pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
+    let path = data_dir.join(RPC_READ_SUMMARY_FILE);
+    match std::fs::remove_file(&path) {
+        // The directory flush is Unix-only, as for every other removal here.
+        Ok(()) => crate::sync_parent_dir(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => crate::sync_parent_dir(&path),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "ledger-engine")]
+impl TransactionalStore {
+    fn bind_node_directory(&self, data_dir: &Path) -> StorageResult<()> {
+        let root = fs::canonicalize(data_dir).map_err(database_error)?;
+        if self.node_directory.get_or_init(|| root.clone()) != &root {
+            return Err(database_error("checkpoint format node directory differs"));
+        }
+        Ok(())
+    }
+}
+
 /// Run the authenticated logical scan using an existing generation and its node-local
 /// key. Opening for maintenance must never initialize a missing key or redb database.
 pub fn verify_existing_generation(
@@ -82,6 +112,8 @@ pub fn verify_existing_generation(
         .map_or(data_dir, |pointer| &pointer.database_directory);
     let database =
         lease::acquire_transactional_store(directory, node.integrity_key.clone(), false)?;
+    #[cfg(feature = "ledger-engine")]
+    database.bind_node_directory(data_dir)?;
     let before = database.meta()?;
     if let Some(pointer) = &pointer {
         validate_generation_pointer_binding(pointer, &before)?;
@@ -95,6 +127,9 @@ pub fn verify_existing_generation(
             "unexpected transactional chain, genesis or protocol",
         ));
     }
+    // The node's read summary carries the meta this scan changes; readers
+    // fall back to the store until the next commit writes a new one.
+    remove_rpc_read_summary(data_dir)?;
     let verification = database.verify_and_mark_full_integrity()?;
     let metadata = database.meta()?;
     if metadata.last_full_verification_height != Some(verification.finalized_height)
@@ -117,18 +152,61 @@ pub fn verify_existing_generation(
 }
 
 impl NodeStore {
+    #[cfg(feature = "ledger-engine")]
+    pub fn published_transactional_meta(data_dir: &Path) -> io::Result<TransactionalStoreMetaV1> {
+        if let Some(held) = validated_handle(data_dir) {
+            return Ok(held.meta()?);
+        }
+        let reader = Self::try_new_read_only(data_dir)?;
+        let budget = lease::writer_lease_deadline();
+        let deadline = std::time::Instant::now().checked_add(budget);
+        let mut backoff = std::time::Duration::from_millis(5);
+        loop {
+            match reader.transactional_store() {
+                Ok(store) => return Ok(store.meta()?),
+                Err(error) if error.is_database_contention() => {
+                    // A local writer may have finished binding its generation while we opened.
+                    if let Some(held) = validated_handle(data_dir) {
+                        return Ok(held.meta()?);
+                    }
+                    let sleep_for = match deadline {
+                        Some(deadline) => {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                return Err(StorageError::new(
+                                    StorageErrorCode::WriterBusy,
+                                    "publication read deadline exhausted",
+                                )
+                                .into());
+                            }
+                            remaining.min(backoff)
+                        }
+                        None => backoff,
+                    };
+                    std::thread::sleep(sleep_for);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub fn open_transactional_store(&self) -> StorageResult<TransactionalStore> {
         let directory = self
             .transactional_database_directory()
             .map_err(|error| StorageError::new(StorageErrorCode::Database, error.to_string()))?;
-        if self.read_only {
+        let store = if self.read_only {
             TransactionalStore::open_read_only_with_integrity_key(
                 &directory,
                 self.integrity_key.clone(),
             )
         } else {
             TransactionalStore::open_with_integrity_key(&directory, self.integrity_key.clone())
-        }
+        }?;
+        #[cfg(feature = "ledger-engine")]
+        store.bind_node_directory(&self.data_dir)?;
+        Ok(store)
     }
 
     pub fn open_transactional_store_at(
@@ -288,10 +366,21 @@ impl NodeStore {
                 self.integrity_key.clone(),
             )?)
         } else {
+            #[cfg(debug_assertions)]
+            if directory.join(TRANSACTIONAL_DATABASE_FILE).exists()
+                && !super::lease::shared_store_is_open(&directory)
+            {
+                crate::lock_order::assert_lease_before_commit_lock(&self.data_dir);
+            }
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
+        #[cfg(feature = "ledger-engine")]
+        store.bind_node_directory(&self.data_dir)?;
         if let Some(pointer) = pointer.as_ref() {
-            validate_generation_pointer_binding(pointer, &store.meta()?)?;
+            validate_generation_pointer_binding(
+                pointer,
+                store.engine_recovery_snapshot()?.0.meta(),
+            )?;
         }
         if !self.read_only {
             remember_validated_handle(&self.data_dir, &store);
@@ -349,6 +438,26 @@ impl NodeStore {
         (!self.read_only)
             .then(|| validated_handle(&self.data_dir))
             .flatten()
+    }
+
+    /// The store [`Self::transactional_storage_configured`] opens, in any
+    /// backend mode, or `None` when the database file does not exist. Held
+    /// before `.ordered-commit.lock` by callers whose work under the lock
+    /// asks `transactional_storage_configured` in a mode where
+    /// [`Self::transactional_store_lease`] returns `None`.
+    /// `None` for a read-only store, as [`Self::transactional_store_lease`].
+    pub fn configured_transactional_store(&self) -> io::Result<Option<Arc<TransactionalStore>>> {
+        if self.read_only {
+            return Ok(None);
+        }
+        if let Some(store) = self.live_transactional_store() {
+            return Ok(Some(store));
+        }
+        let directory = self.transactional_database_directory()?;
+        if !directory.join(TRANSACTIONAL_DATABASE_FILE).exists() {
+            return Ok(None);
+        }
+        Ok(Some(self.transactional_store()?))
     }
 
     pub fn transactional_storage_configured(&self) -> io::Result<bool> {

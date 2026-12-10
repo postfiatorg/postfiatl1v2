@@ -1,5 +1,37 @@
 use super::execution_actions::execute_fastlane_primary_for_chain_with_compatibility;
+use super::mempool_pending_view::{
+    admission_exec, pending_checkpoint, precheck_refusal, precheck_signer_account,
+    record_admitted_entry, run_entries, PendingExecution, PendingFamily, PendingStage, SignerRole,
+};
 use super::*;
+use std::sync::Arc;
+
+/// Refuses an owned deposit once the ledger has no room for a new FastPay
+/// lock: every way out of the owned lane needs one, so the funds could not
+/// leave. Admission and block building apply this; block execution does not,
+/// so a block that carries such a deposit applies it on every node.
+fn owned_deposit_fence_limit_refusal(
+    ledger: &LedgerState,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> Option<Receipt> {
+    if !matches!(
+        transaction.operation,
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
+    ) || postfiat_execution::ensure_fastpay_new_lock_capacity(ledger).is_ok()
+    {
+        return None;
+    }
+    let tx_id = transaction
+        .tx_id()
+        .map(|id| bytes_to_hex(&id.0))
+        .unwrap_or_else(|_| "owned-deposit-invalid-id".to_string());
+    Some(Receipt::rejected(
+        tx_id,
+        postfiat_execution::fastlane_primary::OWNED_DEPOSIT_FASTPAY_FENCE_LIMIT,
+        "signed account-to-FastPay deposit refused: the FastPay fence limit is reached, \
+         so the funds could not leave the owned lane",
+    ))
+}
 
 pub fn transfer(options: TransferOptions) -> io::Result<Receipt> {
     let store = NodeStore::new(&options.data_dir);
@@ -54,23 +86,25 @@ pub fn submit_transfer_to_mempool(options: TransferOptions) -> io::Result<Mempoo
             format!("sender account `{}` not found", key_file.address),
         )
     })?;
-    let mempool = store.read_mempool()?;
-    enforce_mempool_admission_limits(&mempool, &key_file.address)?;
-    let sequence = next_pending_sender_sequence(&mempool, &key_file.address, sender.sequence)?;
+    let mempool = admission_snapshot(&store)?;
+    mempool.enforce_limits(&key_file.address)?;
+    let sequence = mempool.next_sequence(&key_file.address, sender.sequence)?;
     // Declare the fee of the ledger this transfer executes on, as
     // `transfer_fee_quote` quotes it: after the pending plain transfers.
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let mut fee_ledger = ledger;
-    apply_pending_before_new_transfer(
-        &genesis,
-        &mut fee_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        PendingPrefix::Transfer,
-        "mempool dry-run",
-    )?;
+    let fee_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &[],
+            },
+            PendingStage::Transfers,
+        )
+        .map_err(|e| e.into_error("mempool dry-run"))?;
     let signed = build_signed_transfer_for_key(
         &genesis,
         &fee_ledger,
@@ -120,12 +154,11 @@ pub fn submit_signed_payment_v2_json_to_mempool(
 pub fn submit_signed_asset_transaction_json_to_mempool(
     options: SignedAssetTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAssetTransactionEntry> {
-    if options.signed_asset_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("signed asset transaction JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
+    check_asset_json_size(
+        &options.data_dir,
+        options.signed_asset_transaction_json.len(),
+        "signed asset transaction",
+    )?;
     let signed: SignedAssetTransaction =
         serde_json::from_str(&options.signed_asset_transaction_json).map_err(invalid_data)?;
     admit_signed_asset_transaction_to_mempool(&options.data_dir, signed)
@@ -191,15 +224,42 @@ pub fn recipient_address_error_code(message: &str) -> Option<&'static str> {
 /// that applies immediately on upgrade; block execution applies the same rule
 /// only from the governed recipient-format activation height.
 pub(super) fn ensure_destination_addresses_admissible(
+    genesis: &Genesis,
     fields: &[(&'static str, &str)],
 ) -> io::Result<()> {
-    match destination_address_rejection(fields) {
+    match postfiat_execution::destination_address_rejection_for_genesis(genesis, fields) {
         Some((code, message)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{code}: {message}"),
         )),
         None => Ok(()),
     }
+}
+
+/// Keep the historical format error before storage access. Root recipients require
+/// the genesis profile to distinguish them from invalid historical addresses.
+pub(super) fn admission_genesis_for_destinations(
+    store: &NodeStore,
+    fields: &[(&'static str, &str)],
+) -> io::Result<Genesis> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if fields
+        .iter()
+        .any(|(_, value)| postfiat_types::root_accounts::RootAddress::is_canonical(value))
+    {
+        let genesis = store.read_genesis()?;
+        ensure_destination_addresses_admissible(&genesis, fields)?;
+        return Ok(genesis);
+    }
+    if let Some((code, message)) = postfiat_execution::destination_address_rejection(fields) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{code}: {message}"),
+        ));
+    }
+    let genesis = store.read_genesis()?;
+    ensure_destination_addresses_admissible(&genesis, fields)?;
+    Ok(genesis)
 }
 
 fn admit_signed_transfer_to_mempool(
@@ -209,9 +269,9 @@ fn admit_signed_transfer_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&transfer_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &transfer_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -222,12 +282,12 @@ fn admit_signed_transfer_to_mempool(
         ));
     }
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
+    mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = transfer_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
@@ -242,17 +302,21 @@ fn admit_signed_transfer_to_mempool(
             ),
         ));
     }
-    let mut dry_run_ledger = ledger.clone();
-    apply_pending_before_new_transfer(
-        &genesis,
-        &mut dry_run_ledger,
-        &mempool,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
-        asset_execution_compatibility,
-        PendingPrefix::Transfer,
-        "mempool admission",
-    )?;
-    let dry_run_receipt = execute_transfer_with_compatibility(
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &[],
+    };
+    // The ledger this transfer executes on: the pending view after the pending
+    // plain transfers. Cheap checks run on it first; the executor, which
+    // verifies the signature, runs only for a transfer that passes them.
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::Transfers)
+        .map_err(|stale| stale.into_error("mempool admission"))?;
+    precheck_transfer(&before, &signed).map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::transfer(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -268,99 +332,61 @@ fn admit_signed_transfer_to_mempool(
             ),
         ));
     }
-    apply_pending_payment_v2(
-        &genesis,
-        &mut dry_run_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        "mempool admission",
-    )?;
-    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
-    for pending in &mempool.pending_asset_transactions {
-        let pending_receipt = execute_asset_transaction_with_compatibility_and_orchard(
-            &genesis,
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
+    let after_candidate = if no_pending_after(&mempool, PendingStage::Transfers) {
+        dry_run_ledger
+    } else {
+        // The pending entries of the later families execute after this
+        // transfer in a block, so they must still execute with it in front.
+        let after_candidate = dry_run_ledger.clone();
+        let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+        let later = PendingExecution {
+            orchard_balances: &orchard_balances,
+            ..execution
+        };
+        run_pending_after_candidate::<MempoolPaymentV2Entry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
+        )?;
+        run_ordinary_assets_after_candidate(&mempool, &later, &mut dry_run_ledger)?;
+        apply_pending_atomic_and_fastlane(
+            &genesis,
+            &ledger,
+            &mut dry_run_ledger,
+            &mempool,
             block_height,
             asset_execution_compatibility,
             &orchard_balances,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    apply_pending_atomic_and_fastlane(
-        &genesis,
-        &ledger,
-        &mut dry_run_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &orchard_balances,
-    )?;
-    for pending in &mempool.pending_escrow_transactions {
-        let pending_receipt = execute_escrow_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolEscrowTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_nft_transactions {
-        let pending_receipt = execute_nft_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolNftTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_offer_transactions {
-        let pending_receipt = execute_offer_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolOfferTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
+        )?;
+        after_candidate
+    };
     let entry = MempoolEntry::new(tx_id, signed);
-    store.append_mempool_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| state.pending.push(entry.clone()))?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        after_candidate,
+    );
     Ok(entry)
 }
 
@@ -371,9 +397,9 @@ fn admit_signed_payment_v2_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&payment_v2_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &payment_v2_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -384,12 +410,12 @@ fn admit_signed_payment_v2_to_mempool(
         ));
     }
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
+    mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = payment_v2_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
@@ -404,17 +430,18 @@ fn admit_signed_payment_v2_to_mempool(
             ),
         ));
     }
-    let mut dry_run_ledger = ledger.clone();
-    apply_pending_before_new_transfer(
-        &genesis,
-        &mut dry_run_ledger,
-        &mempool,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
-        asset_execution_compatibility,
-        PendingPrefix::PaymentV2,
-        "mempool admission",
-    )?;
-    let dry_run_receipt = execute_payment_v2_with_compatibility(
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &[],
+    };
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::PaymentV2)
+        .map_err(|stale| stale.into_error("mempool admission"))?;
+    precheck_payment_v2(&before, &signed).map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::payment_v2(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -430,91 +457,54 @@ fn admit_signed_payment_v2_to_mempool(
             ),
         ));
     }
-    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
-    for pending in &mempool.pending_asset_transactions {
-        let pending_receipt = execute_asset_transaction_with_compatibility_and_orchard(
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
+    let after_candidate = if no_pending_after(&mempool, PendingStage::PaymentV2) {
+        dry_run_ledger
+    } else {
+        let after_candidate = dry_run_ledger.clone();
+        let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+        let later = PendingExecution {
+            orchard_balances: &orchard_balances,
+            ..execution
+        };
+        run_ordinary_assets_after_candidate(&mempool, &later, &mut dry_run_ledger)?;
+        apply_pending_atomic_and_fastlane(
             &genesis,
+            &ledger,
             &mut dry_run_ledger,
-            &pending.transaction,
+            &mempool,
             block_height,
             asset_execution_compatibility,
             &orchard_balances,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    apply_pending_atomic_and_fastlane(
-        &genesis,
-        &ledger,
-        &mut dry_run_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &orchard_balances,
-    )?;
-    for pending in &mempool.pending_escrow_transactions {
-        let pending_receipt = execute_escrow_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolEscrowTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_nft_transactions {
-        let pending_receipt = execute_nft_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolNftTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_offer_transactions {
-        let pending_receipt = execute_offer_transaction_with_compatibility(
-            &genesis,
+        )?;
+        run_pending_after_candidate::<MempoolOfferTransactionEntry>(
+            &mempool,
+            &later,
             &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
+        )?;
+        after_candidate
+    };
     let entry = MempoolPaymentV2Entry::new(tx_id, signed);
-    store.append_mempool_payment_v2_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| state.pending_payment_v2.push(entry.clone()))?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        after_candidate,
+    );
     Ok(entry)
 }
 
@@ -533,7 +523,10 @@ fn admit_signed_asset_transaction_to_mempool(
             !asset_execution_compatibility.bridge_verification_rules_active(block_height),
         )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&asset_transaction_destination_addresses(&signed))?;
+    ensure_destination_addresses_admissible(
+        &genesis,
+        &asset_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -566,10 +559,138 @@ fn admit_signed_asset_transaction_to_mempool(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let mempool = store.read_mempool()?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
+    let mempool = admission_snapshot(&store)?;
+    if signed.unsigned.uses_root_authority() {
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "root_profile_inactive",
+            ));
+        }
+        let edit = signed.unsigned.operation.is_key_edit();
+        let mut updated = (*mempool.state).clone();
+        let mut deferred_business = Vec::new();
+        if edit {
+            // Verify edits against the other edits first. Replay later business on the new epoch.
+            (deferred_business, updated.pending_asset_transactions) =
+                std::mem::take(&mut updated.pending_asset_transactions)
+                    .into_iter()
+                    .partition(|e| {
+                        e.transaction.unsigned.uses_root_authority()
+                            && !e.transaction.unsigned.operation.is_key_edit()
+                    });
+        } else {
+            mempool.enforce_limits(&signed.unsigned.source)?;
+        }
+        let (mut overlay, active) = protective_control_view(
+            &genesis,
+            &ledger,
+            &updated.pending_asset_transactions,
+            block_height,
+            asset_execution_compatibility,
+        );
+        updated
+            .pending_asset_transactions
+            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
+        // Pin the first observed turn of edits in a pre-upgrade pending file.
+        for entry in &mut updated.pending_asset_transactions {
+            if entry.transaction.unsigned.operation.is_key_edit()
+                && entry.root_control_due_height.is_none()
+            {
+                entry.root_control_due_height =
+                    root_control_due_height(&entry.transaction.unsigned.source, block_height);
+            }
+        }
+        let controls = updated
+            .pending_asset_transactions
+            .iter()
+            .filter(|e| e.transaction.unsigned.operation.is_key_edit());
+        if edit
+            && controls
+                .clone()
+                .any(|e| e.transaction.unsigned.source == signed.unsigned.source)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "account already has a pending root control",
+            ));
+        }
+        let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
+        if edit && controls.count() >= limit {
+            let Some(index) =
+                root_control_eviction(&updated, &signed.unsigned.source, block_height)
+                    .filter(|_| active.len() == limit)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "root control queue full",
+                ));
+            };
+            updated.pending_asset_transactions.remove(index);
+            overlay = protective_control_view(
+                &genesis,
+                &ledger,
+                &updated.pending_asset_transactions,
+                block_height,
+                asset_execution_compatibility,
+            )
+            .0;
+        }
+        precheck_asset_transaction(
+            &overlay,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+        )
+        .map_err(precheck_refusal)?;
+        let before_root = overlay.clone();
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            &genesis,
+            &mut overlay,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+            &[],
+        );
+        if !receipt.accepted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: {}", receipt.code, receipt.message),
+            ));
+        }
+        crate::block_state_work::enforce_admission_state_growth(&store, &before_root, &overlay)?;
+        let due = root_control_due_height(&signed.unsigned.source, block_height);
+        let mut entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
+        entry.root_control_due_height = due;
+        let execution = PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances,
+        };
+        updated.pending_asset_transactions.push(entry.clone());
+        for pending in deferred_business {
+            if execute_asset_transaction_with_compatibility_and_orchard(
+                &genesis,
+                &mut overlay,
+                &pending.transaction,
+                block_height,
+                asset_execution_compatibility,
+                orchard_balances,
+            )
+            .accepted
+            {
+                updated.pending_asset_transactions.push(pending);
+            }
+        }
+        enforce_mempool_state_limits(&updated)?;
+        retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay.clone());
+        mempool.append_control(&store, updated, &ledger, &execution, overlay)?;
+        return Ok(entry);
+    }
+    mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = asset_transaction_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
@@ -584,17 +705,24 @@ fn admit_signed_asset_transaction_to_mempool(
             ),
         ));
     }
-    let mut dry_run_ledger = ledger.clone();
-    apply_pending_before_new_asset_transaction(
-        &genesis,
-        &mut dry_run_ledger,
-        &mempool,
+    let execution = PendingExecution {
+        genesis: &genesis,
+        block_height,
+        compatibility: asset_execution_compatibility,
+        orchard_balances,
+    };
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::Assets)
+        .map_err(|stale| stale.into_error("mempool admission"))?;
+    precheck_asset_transaction(
+        &before,
+        &signed,
         block_height,
         asset_execution_compatibility,
-        orchard_balances,
-        "mempool admission",
-    )?;
-    let dry_run_receipt = execute_asset_transaction_with_compatibility_and_orchard(
+    )
+    .map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::asset(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -611,6 +739,8 @@ fn admit_signed_asset_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
+    let after_candidate = dry_run_ledger.clone();
     apply_pending_atomic_and_fastlane(
         &genesis,
         &ledger,
@@ -620,60 +750,21 @@ fn admit_signed_asset_transaction_to_mempool(
         asset_execution_compatibility,
         orchard_balances,
     )?;
-    for pending in &mempool.pending_escrow_transactions {
-        let pending_receipt = execute_escrow_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_nft_transactions {
-        let pending_receipt = execute_nft_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_offer_transactions {
-        let pending_receipt = execute_offer_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
+    run_pending_after_candidate::<MempoolEscrowTransactionEntry>(
+        &mempool,
+        &execution,
+        &mut dry_run_ledger,
+    )?;
+    run_pending_after_candidate::<MempoolNftTransactionEntry>(
+        &mempool,
+        &execution,
+        &mut dry_run_ledger,
+    )?;
+    run_pending_after_candidate::<MempoolOfferTransactionEntry>(
+        &mempool,
+        &execution,
+        &mut dry_run_ledger,
+    )?;
     verify_global_issued_asset_supply_caps(&dry_run_ledger, &shielded).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -681,8 +772,32 @@ fn admit_signed_asset_transaction_to_mempool(
         )
     })?;
     let entry = MempoolAssetTransactionEntry::new(tx_id, signed);
-    store.append_mempool_asset_transaction_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_asset_transactions.push(entry.clone())
+    })?;
+    // The stored asset checkpoint ran with the balances the asset executor
+    // could observe before this entry: none when no asset was pending.
+    if !mempool.pending_asset_transactions.is_empty() || orchard_balances.is_empty() {
+        record_admitted_entry(
+            &ledger,
+            &execution,
+            &before,
+            &mempool.state,
+            &updated,
+            &entry,
+            after_candidate,
+        );
+    }
     Ok(entry)
+}
+
+pub(super) fn swap_json_byte_limit(tx: &SignedAtomicSwapTransaction) -> usize {
+    let root_legs = [&tx.unsigned.leg_0, &tx.unsigned.leg_1]
+        .iter()
+        .filter(|leg| leg.root_authority.is_some())
+        .count();
+    MAX_SIGNED_TRANSFER_JSON_BYTES
+        + root_legs * 2 * postfiat_types::root_accounts::ROOT.signature_len()
 }
 
 #[allow(dead_code)] // P4 exposes the already-consensus-gated parsed admission path.
@@ -694,7 +809,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let encoded = serde_json::to_vec(&signed).map_err(invalid_data)?;
-    if encoded.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    if encoded.len() > swap_json_byte_limit(&signed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("signed atomic swap JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
@@ -731,17 +846,17 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
     }
 
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let tx_id = atomic_swap_transaction_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
     for owner in [&signed.unsigned.leg_0.owner, &signed.unsigned.leg_1.owner] {
-        enforce_mempool_admission_limits(&mempool, owner)?;
-        if mempool_pending_count_for_sender(&mempool, owner) != 0 {
+        mempool.enforce_limits(owner)?;
+        if mempool.count(owner) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -751,7 +866,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         }
     }
     for leg in [&signed.unsigned.leg_0, &signed.unsigned.leg_1] {
-        if mempool.has_sender_sequence(&leg.owner, leg.sequence) {
+        if mempool.has_account_sequence(&leg.owner, leg.sequence, leg.root_authority.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -762,19 +877,71 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         }
     }
 
-    let entry = MempoolAtomicSwapEntry::new(tx_id, signed);
-    let mut prospective = mempool;
-    prospective.pending_atomic_swaps.push(entry.clone());
     let shielded = store.read_shielded()?;
-    verify_mempool_state(
+    // Cheap checks on the two owner accounts, on the ledger the swap executes
+    // on: the pending view after the pending atomic swaps. They are the
+    // account checks the executor makes for each leg after its signature, so
+    // a swap refused here is one `verify_mempool_state` refuses below. When
+    // the view holds a stale entry the full verification reports it instead.
+    let execution = PendingExecution {
+        genesis: &genesis,
+        block_height,
+        compatibility,
+        orchard_balances: shielded.asset_orchard_balances(),
+    };
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::AtomicSwaps)
+        .map_err(|stale| stale.into_error_with_code("mempool admission"))?;
+    precheck_atomic_swap_owners(&before, &signed).map_err(|(code, message)| {
+        #[cfg(test)]
+        crate::mempool_pending_view::test_support::count_precheck_refusal();
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("mempool atomic swap entry `{tx_id}` is not executable: {code}: {message}"),
+        )
+    })?;
+    let mut candidate_ledger = (*before).clone();
+    let receipt = admission_exec::atomic_swap(
         &genesis,
-        &ledger,
+        &mut candidate_ledger,
+        &signed,
+        block_height,
+        compatibility,
+    );
+    if !receipt.accepted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "mempool atomic swap entry `{tx_id}` is not executable: {}: {}",
+                receipt.code, receipt.message
+            ),
+        ));
+    }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &candidate_ledger)?;
+    let entry = MempoolAtomicSwapEntry::new(tx_id, signed);
+    let mut prospective = (*mempool.state).clone();
+    prospective.pending_atomic_swaps.push(entry.clone());
+    verify_mempool_with_prefix(
+        &genesis,
+        &candidate_ledger,
         &shielded,
         &prospective,
         block_height,
         compatibility,
+        VerifiedPrefix::ThroughAtomicSwaps,
     )?;
-    store.append_mempool_atomic_swap_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_atomic_swaps.push(entry.clone())
+    })?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        candidate_ledger,
+    );
     Ok(entry)
 }
 
@@ -793,58 +960,57 @@ pub fn admit_fastlane_primary_to_mempool(
     data_dir: &Path,
     transaction: postfiat_types::FastLanePrimaryTransactionV1,
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
-    let encoded = transaction.canonical_bytes().map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("FastLane primary encoding failed: {error:?}"),
-        )
-    })?;
-    if encoded.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("FastLane primary transaction exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // Computing the ID encodes the transaction under the canonical byte limit.
+    let tx_id = bytes_to_hex(
+        &transaction
+            .tx_id()
+            .map_err(|error| {
+                let message = match error {
+                    postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                        format!(
+                            "FastLane primary encoding failed: {error:?} (limit {} bytes)",
+                            postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                        )
+                    }
+                    _ => format!("FastLane primary encoding failed: {error:?}"),
+                };
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            })?
+            .0,
+    );
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
-    let mempool = store.read_mempool()?;
-    if mempool.len() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
+    let mempool = admission_snapshot(&store)?;
+    if mempool.ordinary_count() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "mempool pending limit reached",
         ));
     }
-    let tx_id = bytes_to_hex(
-        &transaction
-            .tx_id()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("FastLane tx id failed: {error:?}"),
-                )
-            })?
-            .0,
-    );
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
     let account_debit = match &transaction.operation {
-        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
-        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
+        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
         _ => None,
     };
-    if let Some((source_address, sequence)) = account_debit {
-        enforce_mempool_admission_limits(&mempool, source_address)?;
-        if mempool.has_sender_sequence(source_address, sequence) {
+    if let Some((source_address, sequence, root)) = account_debit {
+        mempool.enforce_limits(source_address)?;
+        if mempool.has_account_sequence(source_address, sequence, root) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "FastLane primary sender sequence is already pending",
@@ -853,19 +1019,32 @@ pub fn admit_fastlane_primary_to_mempool(
     }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let compatibility = asset_execution_compatibility_from_store(&store)?;
-    let mut prefix = mempool.clone();
-    prefix.pending_escrow_transactions.clear();
-    prefix.pending_nft_transactions.clear();
-    prefix.pending_offer_transactions.clear();
-    let mut dry_run_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger.clone(),
-        &prefix,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
         compatibility,
-        shielded.asset_orchard_balances(),
-    )?;
-    let receipt = execute_fastlane_primary_for_chain_with_compatibility(
+        orchard_balances: shielded.asset_orchard_balances(),
+    };
+    // The pending escrow, NFT and offer entries execute after a FastLane
+    // primary transaction and are not read.
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::FastLane)
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    precheck_fastlane_deposit(&genesis, &before, &transaction).inspect_err(|_| {
+        #[cfg(test)]
+        crate::mempool_pending_view::test_support::count_precheck_refusal();
+    })?;
+    if let Some(refused) = owned_deposit_fence_limit_refusal(&before, &transaction) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "FastLane primary admission rejected `{}`: {}",
+                refused.code, refused.message
+            ),
+        ));
+    }
+    let mut dry_run_ledger = (*before).clone();
+    let receipt = admission_exec::fastlane_primary(
         &genesis,
         &mut dry_run_ledger,
         &transaction,
@@ -881,6 +1060,7 @@ pub fn admit_fastlane_primary_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     verify_global_issued_asset_supply_caps(&dry_run_ledger, &shielded).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -888,7 +1068,18 @@ pub fn admit_fastlane_primary_to_mempool(
         )
     })?;
     let entry = MempoolFastLanePrimaryEntry::new(tx_id, transaction);
-    store.append_mempool_fastlane_primary_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_fastlane_primary.push(entry.clone())
+    })?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
@@ -899,9 +1090,11 @@ fn admit_signed_escrow_transaction_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&escrow_transaction_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis = admission_genesis_for_destinations(
+        &store,
+        &escrow_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -912,18 +1105,22 @@ fn admit_signed_escrow_transaction_to_mempool(
         ));
     }
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
+    mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = escrow_transaction_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -932,91 +1129,50 @@ fn admit_signed_escrow_transaction_to_mempool(
             ),
         ));
     }
-    let mut dry_run_ledger = ledger.clone();
-    for pending in &mempool.pending {
-        let pending_receipt = execute_transfer_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transfer,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_payment_v2 {
-        let pending_receipt = execute_payment_v2_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.payment,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
-    for pending in &mempool.pending_asset_transactions {
-        let pending_receipt = execute_asset_transaction_with_compatibility_and_orchard(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-            &orchard_balances,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    apply_pending_atomic_and_fastlane(
-        &genesis,
-        &ledger,
-        &mut dry_run_ledger,
-        &mempool,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
-        asset_execution_compatibility,
-        &orchard_balances,
-    )?;
-    for pending in &mempool.pending_escrow_transactions {
-        let pending_receipt = execute_escrow_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &orchard_balances,
+    };
+    let strict = mempool.checkpoint(&ledger, &execution, PendingStage::Escrows);
+    let strict_prefix = strict.is_ok();
+    let before = match strict {
+        Ok(before) => before,
+        Err(stale)
+            if mempool.pending_atomic_swaps.is_empty()
+                && mempool.pending_fastlane_primary.is_empty() =>
+        {
+            return Err(stale.into_error("mempool admission"))
         }
-    }
-    let dry_run_receipt = execute_escrow_transaction_with_compatibility(
+        Err(_) => {
+            let after_assets = mempool
+                .checkpoint(&ledger, &execution, PendingStage::Assets)
+                .map_err(|stale| stale.into_error("mempool admission"))?;
+            mempool.tolerant_escrow(after_assets, |after_assets| {
+                let mut prefix_ledger = after_assets.clone();
+                apply_pending_atomic_and_fastlane(
+                    &genesis,
+                    &ledger,
+                    &mut prefix_ledger,
+                    &mempool,
+                    block_height,
+                    asset_execution_compatibility,
+                    &orchard_balances,
+                )?;
+                run_pending_after_candidate::<MempoolEscrowTransactionEntry>(
+                    &mempool,
+                    &execution,
+                    &mut prefix_ledger,
+                )?;
+                Ok(prefix_ledger)
+            })?
+        }
+    };
+    precheck_escrow_transaction(&before, &signed).map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::escrow(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -1032,44 +1188,33 @@ fn admit_signed_escrow_transaction_to_mempool(
             ),
         ));
     }
-    for pending in &mempool.pending_nft_transactions {
-        let pending_receipt = execute_nft_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_offer_transactions {
-        let pending_receipt = execute_offer_transaction_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
+    let after_candidate = dry_run_ledger.clone();
+    run_pending_after_candidate::<MempoolNftTransactionEntry>(
+        &mempool,
+        &execution,
+        &mut dry_run_ledger,
+    )?;
+    run_pending_after_candidate::<MempoolOfferTransactionEntry>(
+        &mempool,
+        &execution,
+        &mut dry_run_ledger,
+    )?;
     let entry = MempoolEscrowTransactionEntry::new(tx_id, signed);
-    store.append_mempool_escrow_transaction_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_escrow_transactions.push(entry.clone())
+    })?;
+    if strict_prefix {
+        record_admitted_entry(
+            &ledger,
+            &execution,
+            &before,
+            &mempool.state,
+            &updated,
+            &entry,
+            after_candidate,
+        );
+    }
     Ok(entry)
 }
 
@@ -1080,9 +1225,11 @@ fn admit_signed_nft_transaction_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&nft_transaction_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis = admission_genesis_for_destinations(
+        &store,
+        &nft_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -1093,18 +1240,22 @@ fn admit_signed_nft_transaction_to_mempool(
         ));
     }
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
+    mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = nft_transaction_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1113,18 +1264,20 @@ fn admit_signed_nft_transaction_to_mempool(
             ),
         ));
     }
-    let mut prefix = mempool.clone();
-    prefix.pending_offer_transactions.clear();
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
-    let mut dry_run_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &prefix,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
-        asset_execution_compatibility,
-        &orchard_balances,
-    )?;
-    let dry_run_receipt = execute_nft_transaction_with_compatibility(
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &orchard_balances,
+    };
+    // The pending offers execute after an NFT transaction and are not read.
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::Nfts)
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    precheck_nft_transaction(&before, &signed).map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::nft(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -1140,8 +1293,20 @@ fn admit_signed_nft_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let entry = MempoolNftTransactionEntry::new(tx_id, signed);
-    store.append_mempool_nft_transaction_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_nft_transactions.push(entry.clone())
+    })?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
@@ -1164,18 +1329,22 @@ fn admit_signed_offer_transaction_to_mempool(
         ));
     }
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
+    mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = offer_transaction_tx_id(&signed);
-    if mempool_has_tx_id(&mempool, &tx_id) {
+    if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1185,15 +1354,19 @@ fn admit_signed_offer_transaction_to_mempool(
         ));
     }
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
-    let mut dry_run_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger.clone(),
-        &mempool,
+    let execution = PendingExecution {
+        genesis: &genesis,
         block_height,
-        asset_execution_compatibility,
-        &orchard_balances,
-    )?;
-    let dry_run_receipt = execute_offer_transaction_with_compatibility(
+        compatibility: asset_execution_compatibility,
+        orchard_balances: &orchard_balances,
+    };
+    let before = mempool
+        .checkpoint(&ledger, &execution, PendingStage::Offers)
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    precheck_offer_transaction(&genesis, &before, &signed, block_height, asset_execution_compatibility)
+        .map_err(precheck_refusal)?;
+    let mut dry_run_ledger = (*before).clone();
+    let dry_run_receipt = admission_exec::offer(
         &genesis,
         &mut dry_run_ledger,
         &signed,
@@ -1209,13 +1382,603 @@ fn admit_signed_offer_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
 
     let entry = MempoolOfferTransactionEntry::new(tx_id, signed);
-    store.append_mempool_offer_transaction_entry(entry.clone())?;
+    let updated = mempool.append(&store, |state| {
+        state.pending_offer_transactions.push(entry.clone())
+    })?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
-fn mempool_has_tx_id(mempool: &MempoolState, tx_id: &str) -> bool {
+fn run_ordinary_assets_after_candidate(
+    mempool: &MempoolState,
+    execution: &PendingExecution<'_>,
+    ledger: &mut LedgerState,
+) -> io::Result<()> {
+    for entry in mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| !e.transaction.unsigned.uses_root_authority())
+    {
+        run_entries(std::slice::from_ref(entry), execution, ledger)
+            .map_err(|stale| stale.into_error("mempool admission"))?;
+    }
+    Ok(())
+}
+
+/// Runs the pending entries of family `E` on the ledger that already holds
+/// the new transaction. They execute after it in a block, so one that no
+/// longer executes refuses the admission.
+fn run_pending_after_candidate<E: PendingFamily>(
+    mempool: &MempoolState,
+    execution: &PendingExecution<'_>,
+    ledger: &mut LedgerState,
+) -> io::Result<()> {
+    run_entries(E::entries(mempool), execution, ledger)
+        .map_err(|stale| stale.into_error("mempool admission"))
+}
+
+/// True when no pending entry executes after the family of `stage`.
+fn no_pending_after(mempool: &MempoolState, stage: PendingStage) -> bool {
+    (stage >= PendingStage::PaymentV2 || mempool.pending_payment_v2.is_empty())
+        && (stage >= PendingStage::Assets || mempool.pending_asset_transactions.is_empty())
+        && (stage >= PendingStage::AtomicSwaps || mempool.pending_atomic_swaps.is_empty())
+        && (stage >= PendingStage::FastLane || mempool.pending_fastlane_primary.is_empty())
+        && (stage >= PendingStage::Escrows || mempool.pending_escrow_transactions.is_empty())
+        && (stage >= PendingStage::Nfts || mempool.pending_nft_transactions.is_empty())
+        && (stage >= PendingStage::Offers || mempool.pending_offer_transactions.is_empty())
+}
+
+// The cheap checks below repeat, on the ledger the new transaction executes
+// on, checks its executor makes on that same ledger, with the executor's code
+// and message. Each one can only refuse a transaction the executor refuses, so
+// they do not change which transactions are admitted. They run first so that a
+// transaction they refuse costs no signature verification.
+
+fn precheck_transfer(
+    ledger: &LedgerState,
+    signed: &SignedTransfer,
+) -> Result<(), (&'static str, String)> {
+    let minimum_fee = postfiat_execution::minimum_transfer_fee_for_ledger(ledger, signed);
+    if signed.unsigned.fee < minimum_fee {
+        return Err((
+            "fee_too_low",
+            format!("minimum transfer fee is {minimum_fee}"),
+        ));
+    }
+    let sender = precheck_signer_account(
+        ledger,
+        &signed.unsigned.from,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        SignerRole::Sender,
+    )?;
+    precheck_amount_plus_fee(sender, signed.unsigned.amount, signed.unsigned.fee)
+}
+
+fn precheck_payment_v2(
+    ledger: &LedgerState,
+    signed: &SignedPaymentV2,
+) -> Result<(), (&'static str, String)> {
+    let minimum_fee = postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, signed);
+    if signed.unsigned.fee < minimum_fee {
+        return Err((
+            "fee_too_low",
+            format!("minimum payment fee is {minimum_fee}"),
+        ));
+    }
+    let sender = precheck_signer_account(
+        ledger,
+        &signed.unsigned.from,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        SignerRole::Sender,
+    )?;
+    precheck_amount_plus_fee(sender, signed.unsigned.amount, signed.unsigned.fee)
+}
+
+fn precheck_amount_plus_fee(
+    sender: &Account,
+    amount: u64,
+    fee: u64,
+) -> Result<(), (&'static str, String)> {
+    let Some(total_debit) = amount.checked_add(fee) else {
+        return Err(("amount_overflow", "amount plus fee overflowed".to_string()));
+    };
+    if sender.balance < total_debit {
+        return Err((
+            "insufficient_funds",
+            "sender balance is too low for amount plus fee".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn precheck_fee_from_source(
+    source: &Account,
+    fee: u64,
+    minimum_fee: u64,
+    kind: &str,
+) -> Result<(), (&'static str, String)> {
+    if fee < minimum_fee {
+        return Err((
+            "fee_too_low",
+            format!("minimum {kind} transaction fee is {minimum_fee}"),
+        ));
+    }
+    if source.balance < fee {
+        return Err((
+            "insufficient_funds",
+            "source balance is too low for fee".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn root_control_due_height(address: &str, height: u64) -> Option<u64> {
+    use postfiat_types::root_accounts::{RootAddress, MAX_PENDING_ROOT_CONTROLS};
+    let buckets = MAX_PENDING_ROOT_CONTROLS as u64;
+    let bucket = u64::from(address.parse::<RootAddress>().ok()?.0[0]) % buckets;
+    Some(height.saturating_add((bucket + buckets - height % buckets) % buckets))
+}
+
+fn control_service_height(entry: &MempoolAssetTransactionEntry, height: u64) -> u64 {
+    entry
+        .root_control_due_height
+        .or_else(|| root_control_due_height(&entry.transaction.unsigned.source, height))
+        .unwrap_or(u64::MAX)
+}
+
+/// Service uses the first eligible bucket turn at or after admission. Keeping
+/// that height preserves the priority of ties carried over into the next block.
+/// A stable sort gives earlier arrivals precedence at the same service height.
+fn order_root_controls(controls: &mut [MempoolAssetTransactionEntry], height: u64) {
+    controls.sort_by_cached_key(|entry| control_service_height(entry, height));
+}
+
+pub(super) fn root_control_eviction(
+    pending: &MempoolState,
+    incoming: &str,
+    height: u64,
+) -> Option<usize> {
+    use postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
+    let arrival = root_control_due_height(incoming, height)?;
+    pending
+        .pending_asset_transactions
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.transaction.unsigned.operation.is_key_edit())
+        .skip(MAX_ROOT_CONTROLS_PER_BATCH)
+        .filter_map(|(index, entry)| {
+            let rank = control_service_height(entry, height);
+            (rank > arrival).then_some((rank, index))
+        })
+        .max()
+        .map(|(_, index)| index)
+}
+
+/// Replays the pending root controls used for admission and quoting.
+pub(super) fn protective_control_view(
+    genesis: &Genesis,
+    base: &LedgerState,
+    asset_entries: &[MempoolAssetTransactionEntry],
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> (LedgerState, std::collections::BTreeSet<String>) {
+    let mut ledger = base.clone();
+    let mut active = std::collections::BTreeSet::new();
+    let mut owners = std::collections::BTreeSet::new();
+    for entry in asset_entries
+        .iter()
+        .filter(|e| e.transaction.unsigned.uses_root_authority())
+    {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
+            continue;
+        }
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            genesis,
+            &mut ledger,
+            &entry.transaction,
+            block_height,
+            compatibility,
+            &[],
+        );
+        if receipt.accepted {
+            if edit {
+                owners.insert(&entry.transaction.unsigned.source);
+            }
+            active.insert(entry.tx_id.clone());
+        }
+    }
+    (ledger, active)
+}
+
+fn retain_executable_ordinary_entries(
+    pending: &mut MempoolState,
+    execution: &PendingExecution<'_>,
+    ledger: &mut LedgerState,
+) {
+    fn keep<E: PendingFamily>(
+        entry: &E,
+        execution: &PendingExecution<'_>,
+        ledger: &mut LedgerState,
+    ) -> bool {
+        entry
+            .run(execution, ledger)
+            .is_none_or(|receipt| receipt.accepted)
+    }
+    pending.pending.retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_payment_v2
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_asset_transactions
+        .retain(|e| e.transaction.unsigned.uses_root_authority() || keep(e, execution, ledger));
+    pending
+        .pending_atomic_swaps
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_fastlane_primary
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_escrow_transactions
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_nft_transactions
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_offer_transactions
+        .retain(|e| keep(e, execution, ledger));
+}
+
+fn precheck_asset_transaction(
+    ledger: &LedgerState,
+    signed: &SignedAssetTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> Result<(), (&'static str, String)> {
+    let source = precheck_signer_account(
+        ledger,
+        &signed.unsigned.source,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        if signed.unsigned.uses_root_authority() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
+    )?;
+    let minimum_fee =
+        postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+            ledger,
+            signed,
+            block_height,
+            compatibility,
+        );
+    if let Some(epoch) = signed.unsigned.root_epoch() {
+        let auth = source.root_authority.as_ref();
+        if epoch != auth.map_or(0, |a| a.epoch) {
+            return Err(("bad_key_epoch", "root appointment mismatch".into()));
+        }
+        if signed.unsigned.operation.can_use_prepaid_edit(source)
+            && auth.is_some_and(|a| a.free_edit)
+            && signed.unsigned.fee == 0
+        {
+            return Ok(());
+        }
+        if signed.unsigned.fee >= minimum_fee {
+            let spendable = signed
+                .unsigned
+                .operation
+                .spendable_fee(source, signed.unsigned.fee);
+            if spendable == 0 {
+                return Ok(());
+            }
+            return precheck_fee_from_source(source, spendable, 0, "asset");
+        }
+    }
+    precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "asset")
+}
+
+fn precheck_escrow_transaction(
+    ledger: &LedgerState,
+    signed: &SignedEscrowTransaction,
+) -> Result<(), (&'static str, String)> {
+    let source = precheck_signer_account(
+        ledger,
+        &signed.unsigned.source,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
+    )?;
+    let minimum_fee = postfiat_execution::minimum_escrow_transaction_fee_for_ledger(ledger, signed);
+    precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "escrow")
+}
+
+fn precheck_nft_transaction(
+    ledger: &LedgerState,
+    signed: &SignedNftTransaction,
+) -> Result<(), (&'static str, String)> {
+    let source = precheck_signer_account(
+        ledger,
+        &signed.unsigned.source,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
+    )?;
+    let minimum_fee = postfiat_execution::minimum_nft_transaction_fee_for_ledger(ledger, signed);
+    precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "nft")
+}
+
+/// The account checks `prepare_atomic_swap_owner` makes for each leg after it
+/// has verified the leg's signature, with its codes and messages.
+fn precheck_atomic_swap_owners(
+    ledger: &LedgerState,
+    signed: &SignedAtomicSwapTransaction,
+) -> Result<(), (&'static str, String)> {
+    for (leg, authorization) in [
+        (&signed.unsigned.leg_0, &signed.authorization_0),
+        (&signed.unsigned.leg_1, &signed.authorization_1),
+    ] {
+        let Some(account) = ledger.account(&leg.owner) else {
+            return Err((
+                "missing_sender",
+                format!("atomic swap owner account `{}` does not exist", leg.owner),
+            ));
+        };
+        let root = leg.root_authority.is_some();
+        let bound = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map(|a| a.root_public_key_hex.as_str())
+        } else {
+            account.public_key_hex.as_deref()
+        };
+        if let Some(stored_public_key) = bound {
+            if stored_public_key != authorization.public_key_hex {
+                return Err((
+                    "sender_key_mismatch",
+                    format!(
+                        "atomic swap owner `{}` public key does not match ledger",
+                        leg.owner
+                    ),
+                ));
+            }
+        }
+        let previous = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map_or(0, |a| a.root_sequence())
+        } else {
+            account.sequence
+        };
+        let Some(expected_sequence) = previous.checked_add(1) else {
+            return Err((
+                "sequence_overflow",
+                format!("atomic swap owner `{}` sequence cannot advance", leg.owner),
+            ));
+        };
+        if leg.sequence != expected_sequence {
+            return Err((
+                "bad_sequence",
+                format!(
+                    "expected sequence {expected_sequence} for `{}`, got {}",
+                    leg.owner, leg.sequence
+                ),
+            ));
+        }
+        let minimum_fee =
+            postfiat_execution::minimum_atomic_swap_leg_fee_for_ledger(ledger, signed, leg);
+        if leg.fee < minimum_fee {
+            return Err((
+                "fee_too_low",
+                format!(
+                    "minimum atomic swap fee for `{}` is {minimum_fee}",
+                    leg.owner
+                ),
+            ));
+        }
+        let balance = account.balance.checked_sub(leg.fee).ok_or_else(|| {
+            (
+                "insufficient_funds",
+                format!(
+                    "atomic swap owner `{}` balance is too low for fee",
+                    leg.owner
+                ),
+            )
+        })?;
+        let reserve = postfiat_execution::required_account_reserve(&leg.owner);
+        if balance < reserve {
+            return Err((
+                "below_account_reserve",
+                format!(
+                    "account `{}` final balance {balance} is below reserve {reserve}",
+                    leg.owner
+                ),
+            ));
+        }
+        // Swap legs spend distinct assets. The other leg cannot fund this debit.
+        let line = ledger
+            .trustline_for_account_asset(&leg.owner, &leg.asset_id)
+            .ok_or_else(|| {
+                (
+                    "missing_asset_balance",
+                    "atomic swap owner has no balance for the issued asset".to_string(),
+                )
+            })?;
+        if line.balance < leg.amount {
+            return Err((
+                "insufficient_issued_balance",
+                "atomic swap amount exceeds the owner's issued-asset balance".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Only Deposit and OwnedDeposit debit a source account in the ordered ledger.
+fn precheck_fastlane_deposit(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<()> {
+    use postfiat_types::FastLanePrimaryOperationV1::{Deposit, OwnedDeposit};
+    let (source, public_key, sequence, native_amount, fee, owned) = match &transaction.operation {
+        Deposit { signed } => {
+            let d = &signed.deposit;
+            let native_amount = if d.asset_id == postfiat_types::FastAssetIdV1::native_pft() {
+                d.amount_atoms
+            } else {
+                let line = ledger
+                    .trustline_for_account_asset(&d.source_address, &bytes_to_hex(&d.asset_id.0));
+                let reason = match line {
+                    None => Some("TrustlineMissing"),
+                    Some(line) if line.balance < d.amount_atoms => Some("InsufficientBalance"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        format!("FastLane primary admission rejected `fastlane_deposit_rejected`: FastLane deposit rejected: {reason}")));
+                }
+                0
+            };
+            (
+                &d.source_address,
+                &d.source_pubkey,
+                d.sequence,
+                native_amount,
+                d.fee_pft,
+                false,
+            )
+        }
+        OwnedDeposit { signed } => {
+            let d = &signed.deposit;
+            let native_amount = if d.asset == postfiat_execution::OWNED_NATIVE_ASSET {
+                d.amount_atoms
+            } else {
+                let funded = ledger
+                    .trustline_for_account_asset(&d.source_address, &d.asset)
+                    .is_some_and(|line| line.balance >= d.amount_atoms);
+                if !funded {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "FastLane primary admission rejected `owned_deposit_rejected`: signed account-to-FastPay deposit rejected: NotConserved",
+                    ));
+                }
+                0
+            };
+            (
+                &d.source_address,
+                &d.source_pubkey,
+                d.sequence,
+                native_amount,
+                d.fee_pft,
+                true,
+            )
+        }
+        _ => return Ok(()),
+    };
+    let refused = |deposit_reason: &str, owned_reason: &str| {
+        let message = if owned {
+            format!("FastLane primary admission rejected `owned_deposit_rejected`: signed account-to-FastPay deposit rejected: {owned_reason}")
+        } else {
+            format!("FastLane primary admission rejected `fastlane_deposit_rejected`: FastLane deposit rejected: {deposit_reason}")
+        };
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    };
+    let account = ledger
+        .account(source)
+        .ok_or_else(|| refused("AccountMissing", "UnknownInput"))?;
+    let root_debit = genesis.root_account_hash.is_some()
+        && matches!(
+            &transaction.operation,
+            Deposit { signed } if signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+        );
+    let previous = if root_debit {
+        account
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
+    } else {
+        account.sequence
+    };
+    if previous.checked_add(1) != Some(sequence) {
+        return Err(refused("InvalidSequence", "InvalidSequence"));
+    }
+    if genesis.root_account_hash.is_none() && address_from_public_key(public_key) != *source {
+        return Err(refused("SourceKeyMismatch", "OwnerAuthFailed"));
+    }
+    if !root_debit
+        && account
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|key| *key != bytes_to_hex(public_key))
+    {
+        return Err(refused("SourceKeyMismatch", "NotOwner"));
+    }
+    let debit = native_amount
+        .checked_add(fee)
+        .ok_or_else(|| refused("AmountOverflow", "Overflow"))?;
+    let remaining = account
+        .balance
+        .checked_sub(debit)
+        .ok_or_else(|| refused("InsufficientBalance", "NotConserved"))?;
+    if owned
+        && genesis.root_account_hash.is_some()
+        && remaining < postfiat_execution::ACCOUNT_RESERVE
+    {
+        return Err(refused("InsufficientBalance", "NotConserved"));
+    }
+    Ok(())
+}
+
+fn precheck_offer_transaction(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    signed: &SignedOfferTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> Result<(), (&'static str, String)> {
+    let source = precheck_signer_account(
+        ledger,
+        &signed.unsigned.source,
+        &signed.public_key_hex,
+        signed.unsigned.sequence,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
+    )?;
+    let minimum_fee = postfiat_execution::offer_fee_estimate_with_compatibility(
+        genesis, ledger, signed, block_height, compatibility,
+    ).minimum_fee;
+    precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "offer")
+}
+
+#[cfg(test)]
+pub(super) fn mempool_has_tx_id(mempool: &MempoolState, tx_id: &str) -> bool {
     mempool.pending.iter().any(|entry| entry.tx_id == tx_id)
         || mempool
             .pending_payment_v2
@@ -1247,6 +2010,7 @@ fn mempool_has_tx_id(mempool: &MempoolState, tx_id: &str) -> bool {
             .any(|entry| entry.tx_id == tx_id)
 }
 
+#[cfg(test)]
 pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &str) -> u64 {
     let count = mempool
         .pending
@@ -1261,7 +2025,10 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
         + mempool
             .pending_asset_transactions
             .iter()
-            .filter(|entry| entry.transaction.unsigned.source == sender)
+            .filter(|entry| {
+                !entry.transaction.unsigned.uses_root_authority()
+                    && entry.transaction.unsigned.source == sender
+            })
             .count()
         + mempool
             .pending_atomic_swaps
@@ -1313,6 +2080,7 @@ pub(super) fn admission_base_ledger(store: &NodeStore) -> io::Result<LedgerState
 /// the block's order: plain transfers first, then `payment_v2` entries, then
 /// the other kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) enum PendingPrefix {
     /// Before a new plain transfer: the pending plain transfers.
     Transfer,
@@ -1324,6 +2092,7 @@ pub(super) enum PendingPrefix {
 /// Runs on `ledger` the pending entries that execute before a new transfer of
 /// `prefix`'s kind. Admission and the transfer quote share it, so the ledger a
 /// quote prices is the one admission dry-runs the transfer on.
+#[cfg(test)]
 pub(super) fn apply_pending_before_new_transfer(
     genesis: &Genesis,
     ledger: &mut LedgerState,
@@ -1333,110 +2102,23 @@ pub(super) fn apply_pending_before_new_transfer(
     prefix: PendingPrefix,
     context: &str,
 ) -> io::Result<()> {
-    for pending in &mempool.pending {
-        let pending_receipt = execute_transfer_with_compatibility(
-            genesis,
-            ledger,
-            &pending.transfer,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{context} blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    if prefix == PendingPrefix::PaymentV2 {
-        apply_pending_payment_v2(
-            genesis,
-            ledger,
-            mempool,
-            block_height,
-            asset_execution_compatibility,
-            context,
-        )?;
-    }
-    Ok(())
-}
-
-/// Runs on `ledger` the pending entries asset admission executes before a
-/// new asset transaction: the pending plain transfers, the pending
-/// `payment_v2` entries, then the pending asset transactions. The later
-/// families (atomic swaps, FastLane primary, escrow, NFT, offers) execute
-/// after the new transaction and are not run. Admission and the export check
-/// of `asset_fee_quote` share it, so the quote checks an export on the ledger
-/// admission executes it on.
-pub(super) fn apply_pending_before_new_asset_transaction(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    mempool: &MempoolState,
-    block_height: u64,
-    asset_execution_compatibility: AssetExecutionCompatibility,
-    orchard_balances: &[AssetOrchardAssetBalance],
-    context: &str,
-) -> io::Result<()> {
-    apply_pending_before_new_transfer(
-        genesis,
+    let stage = match prefix {
+        PendingPrefix::Transfer => PendingStage::Transfers,
+        PendingPrefix::PaymentV2 => PendingStage::PaymentV2,
+    };
+    let checkpoint = pending_checkpoint(
         ledger,
         mempool,
-        block_height,
-        asset_execution_compatibility,
-        PendingPrefix::PaymentV2,
-        context,
-    )?;
-    for pending in &mempool.pending_asset_transactions {
-        let pending_receipt = execute_asset_transaction_with_compatibility_and_orchard(
+        &PendingExecution {
             genesis,
-            ledger,
-            &pending.transaction,
             block_height,
-            asset_execution_compatibility,
-            orchard_balances,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{context} blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn apply_pending_payment_v2(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    mempool: &MempoolState,
-    block_height: u64,
-    asset_execution_compatibility: AssetExecutionCompatibility,
-    context: &str,
-) -> io::Result<()> {
-    for pending in &mempool.pending_payment_v2 {
-        let pending_receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            ledger,
-            &pending.payment,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !pending_receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{context} blocked by stale pending `{}`: {}",
-                    pending.tx_id, pending_receipt.message
-                ),
-            ));
-        }
-    }
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &[],
+        },
+        stage,
+    )
+    .map_err(|stale| stale.into_error(context))?;
+    *ledger = (*checkpoint).clone();
     Ok(())
 }
 
@@ -1455,160 +2137,26 @@ pub(super) fn pending_asset_orchard_balances(
 
 pub(super) fn ledger_after_executable_mempool(
     genesis: &Genesis,
-    mut ledger: LedgerState,
+    ledger: LedgerState,
     mempool: &MempoolState,
     block_height: u64,
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
 ) -> io::Result<LedgerState> {
-    for pending in &mempool.pending {
-        let receipt = execute_transfer_with_compatibility(
+    let checkpoint = pending_checkpoint(
+        &ledger,
+        mempool,
+        &PendingExecution {
             genesis,
-            &mut ledger,
-            &pending.transfer,
             block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_payment_v2 {
-        let receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            &mut ledger,
-            &pending.payment,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_asset_transactions {
-        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
-            genesis,
-            &mut ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
+            compatibility: asset_execution_compatibility,
             orchard_balances,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    if asset_execution_compatibility.atomic_swap_active(block_height) {
-        for pending in &mempool.pending_atomic_swaps {
-            let receipt = execute_atomic_swap_transaction_with_compatibility(
-                genesis,
-                &mut ledger,
-                &pending.transaction,
-                block_height,
-                asset_execution_compatibility,
-            );
-            if !receipt.accepted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                        pending.tx_id, receipt.code, receipt.message
-                    ),
-                ));
-            }
-        }
-    }
-    for pending in &mempool.pending_fastlane_primary {
-        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
-            genesis,
-            &mut ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_escrow_transactions {
-        let receipt = execute_escrow_transaction_with_compatibility(
-            genesis,
-            &mut ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_nft_transactions {
-        let receipt = execute_nft_transaction_with_compatibility(
-            genesis,
-            &mut ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_offer_transactions {
-        let receipt = execute_offer_transaction_with_compatibility(
-            genesis,
-            &mut ledger,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool dry-run blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    Ok(ledger)
+        },
+        PendingStage::Offers,
+    )
+    .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    drop(ledger);
+    Ok(Arc::try_unwrap(checkpoint).unwrap_or_else(|shared| (*shared).clone()))
 }
 
 fn apply_pending_atomic_and_fastlane(
@@ -1625,65 +2173,28 @@ fn apply_pending_atomic_and_fastlane(
     // transaction that is valid without the candidate must still reject a
     // candidate that would invalidate it in canonical family order. Build the
     // no-candidate prefix independently so those two cases are not conflated.
-    let mut without_candidate = base_ledger.clone();
-    for pending in &mempool.pending {
-        let receipt = execute_transfer_with_compatibility(
+    //
+    // The no-candidate prefix is the pending view's ledger after the pending
+    // transfers, `payment_v2` entries and asset transactions.
+    let without_candidate = pending_checkpoint(
+        base_ledger,
+        mempool,
+        &PendingExecution {
             genesis,
-            &mut without_candidate,
-            &pending.transfer,
             block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_payment_v2 {
-        let receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            &mut without_candidate,
-            &pending.payment,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
-    }
-    for pending in &mempool.pending_asset_transactions {
-        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
-            genesis,
-            &mut without_candidate,
-            &pending.transaction,
-            block_height,
-            asset_execution_compatibility,
+            compatibility: asset_execution_compatibility,
             orchard_balances,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mempool admission blocked by stale pending `{}`: {}: {}",
-                    pending.tx_id, receipt.code, receipt.message
-                ),
-            ));
-        }
+        },
+        PendingStage::Assets,
+    )
+    .map_err(|stale| stale.into_error_with_code("mempool admission"))?;
+    if mempool.pending_atomic_swaps.is_empty() && mempool.pending_fastlane_primary.is_empty() {
+        return Ok(());
     }
+    let mut without_candidate = (*without_candidate).clone();
     if asset_execution_compatibility.atomic_swap_active(block_height) {
         for pending in &mempool.pending_atomic_swaps {
-            let existing_receipt = execute_atomic_swap_transaction_with_compatibility(
+            let existing_receipt = admission_exec::atomic_swap(
                 genesis,
                 &mut without_candidate,
                 &pending.transaction,
@@ -1693,7 +2204,7 @@ fn apply_pending_atomic_and_fastlane(
             if !existing_receipt.accepted {
                 continue;
             }
-            let receipt = execute_atomic_swap_transaction_with_compatibility(
+            let receipt = admission_exec::atomic_swap(
                 genesis,
                 ledger,
                 &pending.transaction,
@@ -1712,7 +2223,7 @@ fn apply_pending_atomic_and_fastlane(
         }
     }
     for pending in &mempool.pending_fastlane_primary {
-        let existing_receipt = execute_fastlane_primary_for_chain_with_compatibility(
+        let existing_receipt = admission_exec::fastlane_primary(
             genesis,
             &mut without_candidate,
             &pending.transaction,
@@ -1722,7 +2233,7 @@ fn apply_pending_atomic_and_fastlane(
         if !existing_receipt.accepted {
             continue;
         }
-        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
+        let receipt = admission_exec::fastlane_primary(
             genesis,
             ledger,
             &pending.transaction,
@@ -1738,6 +2249,69 @@ fn apply_pending_atomic_and_fastlane(
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Preserve finality admission's reconciliation of committed, out-of-order
+/// and stale entries. Skip the durable prune when it would make no change.
+pub fn prepare_finality_admission(data_dir: &Path) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let lease = store.transactional_store_lease()?;
+    let pending = admission_snapshot(&store)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let sorted = pending.sorted.get_or_init(|| {
+        let mut copy = (*pending.state).clone();
+        !sort_mempool_families_by_sender_sequence(&mut copy)
+    });
+    let genesis = store.read_genesis()?;
+    let base = admission_base_ledger(&store)?;
+    let execution = PendingExecution {
+        genesis: &genesis,
+        block_height: next_block_height_from_chain_tip(&store, &genesis)?,
+        compatibility: asset_execution_compatibility_from_store(&store)?,
+        orchard_balances: &pending_asset_orchard_balances(&store, &pending)?,
+    };
+    let tx_store = if store.transactional_storage_active()? {
+        lease.as_deref()
+    } else {
+        None
+    };
+    use crate::admission_snapshot::ReceiptVersion;
+    let version = match tx_store {
+        Some(store) => ReceiptVersion::Transactional(Box::new(store.meta()?)),
+        None => ReceiptVersion::Legacy(Box::new(store.admission_receipt_files()?)),
+    };
+    let mut checked = pending
+        .checked_receipts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previously_checked = checked
+        .as_ref()
+        .is_some_and(|old| old.same_version(&version));
+    let mut committed = false;
+    if !previously_checked {
+        let mut legacy = None;
+        for id in &pending.ids {
+            if is_tx_committed(&store, tx_store, &mut legacy, id)? {
+                committed = true;
+                break;
+            }
+        }
+        if !committed {
+            *checked = Some(version);
+        }
+    }
+    drop(checked);
+    if !sorted
+        || committed
+        || pending
+            .checkpoint(&base, &execution, PendingStage::Offers)
+            .is_err()
+    {
+        prune_unexecutable_mempool_entries(data_dir)?;
     }
     Ok(())
 }
@@ -1823,6 +2397,34 @@ pub(super) fn verify_mempool_state(
     block_height: u64,
     asset_execution_compatibility: AssetExecutionCompatibility,
 ) -> io::Result<MempoolVerificationReport> {
+    verify_mempool_with_prefix(
+        genesis,
+        ledger,
+        shielded,
+        mempool,
+        block_height,
+        asset_execution_compatibility,
+        VerifiedPrefix::None,
+    )
+}
+
+#[derive(PartialEq, Eq)]
+enum VerifiedPrefix {
+    None,
+    ThroughAtomicSwaps,
+}
+
+// Admission can supply the exact ledger after the candidate swap. All ID,
+// sequence, total and supply checks and all later families still run here.
+fn verify_mempool_with_prefix(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+    mempool: &MempoolState,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    prefix: VerifiedPrefix,
+) -> io::Result<MempoolVerificationReport> {
     enforce_mempool_state_limits(mempool)?;
     let mut dry_run_ledger = ledger.clone();
     let mut tx_ids = HashSet::<String>::new();
@@ -1831,6 +2433,31 @@ pub(super) fn verify_mempool_state(
     let mut total_amount = 0u64;
     let mut total_fee = 0u64;
 
+    if prefix == VerifiedPrefix::None {
+        for control in mempool
+            .pending_asset_transactions
+            .iter()
+            .filter(|e| e.transaction.unsigned.uses_root_authority())
+        {
+            let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+                genesis,
+                &mut dry_run_ledger,
+                &control.transaction,
+                block_height,
+                asset_execution_compatibility,
+                &[],
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool root control {}: {}",
+                        control.tx_id, receipt.message
+                    ),
+                ));
+            }
+        }
+    }
     for (index, entry) in mempool.pending.iter().enumerate() {
         if entry.tx_id.trim().is_empty() {
             return Err(io::Error::new(
@@ -1864,21 +2491,23 @@ pub(super) fn verify_mempool_state(
                 ),
             ));
         }
-        let receipt = execute_transfer_with_compatibility(
-            genesis,
-            &mut dry_run_ledger,
-            &entry.transfer,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "mempool entry `{}` is not executable: {}: {}",
-                    entry.tx_id, receipt.code, receipt.message
-                ),
-            ));
+        if prefix == VerifiedPrefix::None {
+            let receipt = execute_transfer_with_compatibility(
+                genesis,
+                &mut dry_run_ledger,
+                &entry.transfer,
+                block_height,
+                asset_execution_compatibility,
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool entry `{}` is not executable: {}: {}",
+                        entry.tx_id, receipt.code, receipt.message
+                    ),
+                ));
+            }
         }
         senders.insert(entry.transfer.unsigned.from.clone());
         total_amount = total_amount
@@ -1925,21 +2554,23 @@ pub(super) fn verify_mempool_state(
                 ),
             ));
         }
-        let receipt = execute_payment_v2_with_compatibility(
-            genesis,
-            &mut dry_run_ledger,
-            &entry.payment,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "mempool payment_v2 entry `{}` is not executable: {}: {}",
-                    entry.tx_id, receipt.code, receipt.message
-                ),
-            ));
+        if prefix == VerifiedPrefix::None {
+            let receipt = execute_payment_v2_with_compatibility(
+                genesis,
+                &mut dry_run_ledger,
+                &entry.payment,
+                block_height,
+                asset_execution_compatibility,
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool payment_v2 entry `{}` is not executable: {}: {}",
+                        entry.tx_id, receipt.code, receipt.message
+                    ),
+                ));
+            }
         }
         senders.insert(entry.payment.unsigned.from.clone());
         total_amount = total_amount
@@ -1980,7 +2611,8 @@ pub(super) fn verify_mempool_state(
             entry.transaction.unsigned.source.clone(),
             entry.transaction.unsigned.sequence,
         );
-        if !sender_sequences.insert(sender_sequence.clone()) {
+        let ordinary = !entry.transaction.unsigned.uses_root_authority();
+        if ordinary && !sender_sequences.insert(sender_sequence.clone()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1989,22 +2621,24 @@ pub(super) fn verify_mempool_state(
                 ),
             ));
         }
-        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
-            genesis,
-            &mut dry_run_ledger,
-            &entry.transaction,
-            block_height,
-            asset_execution_compatibility,
-            shielded.asset_orchard_balances(),
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "mempool asset transaction entry `{}` is not executable: {}: {}",
-                    entry.tx_id, receipt.code, receipt.message
-                ),
-            ));
+        if ordinary && prefix == VerifiedPrefix::None {
+            let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+                genesis,
+                &mut dry_run_ledger,
+                &entry.transaction,
+                block_height,
+                asset_execution_compatibility,
+                shielded.asset_orchard_balances(),
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool asset transaction entry `{}` is not executable: {}: {}",
+                        entry.tx_id, receipt.code, receipt.message
+                    ),
+                ));
+            }
         }
         senders.insert(entry.transaction.unsigned.source.clone());
         total_amount = total_amount
@@ -2064,21 +2698,23 @@ pub(super) fn verify_mempool_state(
                 io::Error::new(io::ErrorKind::InvalidData, "mempool fee total overflow")
             })?;
         }
-        let receipt = execute_atomic_swap_transaction_with_compatibility(
-            genesis,
-            &mut dry_run_ledger,
-            &entry.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
-        if !receipt.accepted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "mempool atomic swap entry `{}` is not executable: {}: {}",
-                    entry.tx_id, receipt.code, receipt.message
-                ),
-            ));
+        if prefix == VerifiedPrefix::None {
+            let receipt = execute_atomic_swap_transaction_with_compatibility(
+                genesis,
+                &mut dry_run_ledger,
+                &entry.transaction,
+                block_height,
+                asset_execution_compatibility,
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool atomic swap entry `{}` is not executable: {}: {}",
+                        entry.tx_id, receipt.code, receipt.message
+                    ),
+                ));
+            }
         }
     }
     for (index, entry) in mempool.pending_fastlane_primary.iter().enumerate() {
@@ -2088,21 +2724,21 @@ pub(super) fn verify_mempool_state(
                 format!("mempool FastLane primary entry {index} has empty tx id"),
             ));
         }
-        entry.transaction.canonical_bytes().map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("FastLane primary encoding failed: {error:?}"),
-            )
-        })?;
         let expected_tx_id = bytes_to_hex(
             &entry
                 .transaction
                 .tx_id()
                 .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("FastLane tx id failed: {error:?}"),
-                    )
+                    let message = match error {
+                        postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                            format!(
+                                "FastLane tx id failed: {error:?} (limit {} bytes)",
+                                postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                            )
+                        }
+                        _ => format!("FastLane tx id failed: {error:?}"),
+                    };
+                    io::Error::new(io::ErrorKind::InvalidData, message)
                 })?
                 .0,
         );
@@ -2176,10 +2812,14 @@ pub(super) fn verify_mempool_state(
                     })?;
             }
             postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => {}
-            postfiat_types::FastLanePrimaryOperationV1::Control { .. } => {}
+            postfiat_types::FastLanePrimaryOperationV1::Control { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::IssuerControl { .. } => {}
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
             | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
         }
+        // Block execution, not proposer selection: the fence limit refusal is
+        // an admission rule, and a queued deposit at the limit must not make
+        // unrelated admissions that verify the whole mempool fail.
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             genesis,
             &mut dry_run_ledger,
@@ -2397,6 +3037,7 @@ pub(super) fn verify_mempool_state(
     })
 }
 
+#[cfg(test)]
 pub(super) fn enforce_mempool_admission_limits(
     mempool: &MempoolState,
     sender: &str,
@@ -2412,28 +3053,42 @@ pub(super) fn enforce_mempool_admission_limits(
 /// (`mempool_sender_in_pending_atomic_swap`) or at its pending limit
 /// (`mempool_sender_pending_limit`). The export quote reports it before
 /// signing.
+#[cfg(test)]
 pub(super) fn mempool_admission_limit_refusal(
     mempool: &MempoolState,
     sender: &str,
 ) -> Option<(io::ErrorKind, &'static str, String)> {
-    if mempool.len() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
+    admission_limit_refusal(
+        mempool.ordinary_count(),
+        sender,
+        mempool_pending_count_for_sender(mempool, sender),
+        mempool.pending_atomic_swaps.iter().any(|entry| {
+            entry.transaction.unsigned.leg_0.owner == sender
+                || entry.transaction.unsigned.leg_1.owner == sender
+        }),
+    )
+}
+
+pub(super) fn admission_limit_refusal(
+    count: usize,
+    sender: &str,
+    sender_pending: u64,
+    in_swap: bool,
+) -> Option<(io::ErrorKind, &'static str, String)> {
+    if count >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Some((
             io::ErrorKind::InvalidInput,
             "mempool_full",
             format!("mempool pending limit reached: {MAX_MEMPOOL_PENDING_TRANSACTIONS}"),
         ));
     }
-    if mempool.pending_atomic_swaps.iter().any(|entry| {
-        entry.transaction.unsigned.leg_0.owner == sender
-            || entry.transaction.unsigned.leg_1.owner == sender
-    }) {
+    if in_swap {
         return Some((
             io::ErrorKind::AlreadyExists,
             "mempool_sender_in_pending_atomic_swap",
             format!("sender `{sender}` already participates in a pending atomic swap"),
         ));
     }
-    let sender_pending = mempool_pending_count_for_sender(mempool, sender);
     if sender_pending >= MAX_MEMPOOL_PENDING_PER_SENDER as u64 {
         return Some((
             io::ErrorKind::InvalidInput,
@@ -2447,7 +3102,47 @@ pub(super) fn mempool_admission_limit_refusal(
 }
 
 pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result<()> {
-    if mempool.len() > MAX_MEMPOOL_PENDING_TRANSACTIONS {
+    check_pending_limits(
+        mempool,
+        postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS,
+    )
+}
+
+fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Result<()> {
+    let business = mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| {
+            e.transaction.unsigned.uses_root_authority()
+                && !e.transaction.unsigned.operation.is_key_edit()
+        })
+        .count();
+    if business > postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending root business queue full",
+        ));
+    }
+    let mut control_senders = HashSet::new();
+    for e in mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| e.transaction.unsigned.operation.is_key_edit())
+    {
+        if !control_senders.insert(&e.transaction.unsigned.source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "multiple pending root controls for one account",
+            ));
+        }
+    }
+    if control_senders.len() > control_limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "root control queue full",
+        ));
+    }
+    if mempool.len() - control_senders.len() > MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -2489,6 +3184,9 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
         }
     }
     for entry in &mempool.pending_asset_transactions {
+        if entry.transaction.unsigned.operation.is_key_edit() {
+            continue;
+        }
         let count = by_sender
             .entry(entry.transaction.unsigned.source.clone())
             .and_modify(|count| *count += 1)
@@ -2696,7 +3394,657 @@ fn offer_transaction_amount(transaction: &SignedOfferTransaction) -> u64 {
     }
 }
 
+/// Serialized size of `value` when pretty-printed inside a `TransactionBatch`
+/// array field and then embedded as an escaped JSON string inside a transport
+/// envelope.
+fn escaped_json_entry_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize> {
+    let pretty = serde_json::to_string_pretty(value).map_err(invalid_data)?;
+    let newlines = pretty.bytes().filter(|&b| b == b'\n').count();
+    let escaped_pretty = serde_json::to_string(&pretty).map_err(invalid_data)?;
+    // Each line of `pretty` receives 4 spaces of indentation inside a
+    // pretty-printed `TransactionBatch` array, plus `,\n` (3 escaped bytes).
+    let indent_bytes = newlines.saturating_add(1).saturating_mul(4);
+    Ok(escaped_pretty
+        .len()
+        .saturating_add(indent_bytes)
+        .saturating_add(3))
+}
+
+struct ByteCountWriter(usize);
+
+impl io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact JSON serialized byte size of `value` (matching
+/// `serde_json::to_vec(value)?.len()` without allocating a buffer).
+fn compact_json_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize> {
+    let mut writer = ByteCountWriter(0);
+    serde_json::to_writer(&mut writer, value).map_err(invalid_data)?;
+    Ok(writer.0)
+}
+
+#[derive(Clone, Copy)]
+enum BatchPayloadFamily {
+    Transfer = 0,
+    PaymentV2 = 1,
+    Asset = 2,
+    AtomicSwap = 3,
+    FastLanePrimary = 4,
+    Escrow = 5,
+    Nft = 6,
+    Offer = 7,
+}
+
+/// Tracks the exact compact JSON payload byte length enforced by
+/// `postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES` across all 8 batch payload
+/// tuple variants.
+struct CompactBatchPayloadTracker {
+    domain_header_bytes: usize,
+    entries_bytes: usize,
+    family_counts: [usize; 8],
+}
+
+impl CompactBatchPayloadTracker {
+    fn new(domain: &MempoolBatchDomain) -> io::Result<Self> {
+        let domain_header_bytes = compact_json_bytes(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+        ))?;
+        Ok(Self {
+            domain_header_bytes,
+            entries_bytes: 0,
+            family_counts: [0; 8],
+        })
+    }
+
+    fn tuple_array_count(counts: &[usize; 8]) -> usize {
+        if counts[BatchPayloadFamily::FastLanePrimary as usize] > 0 {
+            8
+        } else if counts[BatchPayloadFamily::AtomicSwap as usize] > 0 {
+            7
+        } else if counts[BatchPayloadFamily::Offer as usize] > 0 {
+            6
+        } else if counts[BatchPayloadFamily::Nft as usize] > 0 {
+            5
+        } else if counts[BatchPayloadFamily::Escrow as usize] > 0 {
+            4
+        } else if counts[BatchPayloadFamily::Asset as usize] > 0 {
+            3
+        } else if counts[BatchPayloadFamily::PaymentV2 as usize] > 0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn projected_bytes(&self, family: BatchPayloadFamily, entry_bytes: usize) -> usize {
+        let idx = family as usize;
+        let mut next_counts = self.family_counts;
+        next_counts[idx] = next_counts[idx].saturating_add(1);
+        let extra_entry_bytes = if self.family_counts[idx] == 0 {
+            entry_bytes
+        } else {
+            entry_bytes.saturating_add(1)
+        };
+        self.domain_header_bytes
+            .saturating_add(Self::tuple_array_count(&next_counts).saturating_mul(3))
+            .saturating_add(self.entries_bytes)
+            .saturating_add(extra_entry_bytes)
+    }
+
+    fn record(&mut self, family: BatchPayloadFamily, entry_bytes: usize) {
+        let idx = family as usize;
+        let extra_entry_bytes = if self.family_counts[idx] == 0 {
+            entry_bytes
+        } else {
+            entry_bytes.saturating_add(1)
+        };
+        self.family_counts[idx] = self.family_counts[idx].saturating_add(1);
+        self.entries_bytes = self.entries_bytes.saturating_add(extra_entry_bytes);
+    }
+}
+
+fn candidate_batch_entry_bytes<T: serde::Serialize>(
+    value: &T,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<(usize, usize)> {
+    let escaped_bytes = if max_batch_bytes.is_some() {
+        escaped_json_entry_bytes(value)?
+    } else {
+        0
+    };
+    let compact_bytes = compact_json_bytes(value)?;
+    Ok((escaped_bytes, compact_bytes))
+}
+
+fn exceeds_batch_byte_caps(
+    selected_count: usize,
+    used_bytes: usize,
+    tx_escaped_bytes: usize,
+    max_batch_bytes: Option<usize>,
+    compact_payload: &CompactBatchPayloadTracker,
+    family: BatchPayloadFamily,
+    tx_compact_bytes: usize,
+) -> bool {
+    if selected_count == 0 {
+        return false;
+    }
+    let exceeds_escaped =
+        max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_escaped_bytes) > limit);
+    let exceeds_compact = compact_payload.projected_bytes(family, tx_compact_bytes)
+        > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES;
+    exceeds_escaped || exceeds_compact
+}
+
+/// Stable-sorts entries belonging to the same sender by ascending sequence
+/// within the indices already occupied by that sender, preserving cross-sender
+/// arrival positions and leaving unkeyed entries in place. Returns `true` if
+/// any entry moved.
+fn sort_same_sender_entries_by_sequence<T, F>(entries: &mut [T], sender_sequence: F) -> bool
+where
+    F: Fn(&T) -> Option<(&str, u64)>,
+{
+    if entries.len() < 2 {
+        return false;
+    }
+    let mut positions_by_sender: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some((sender, _)) = sender_sequence(entry) {
+            positions_by_sender
+                .entry(sender.to_string())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut reordered = false;
+    for positions in positions_by_sender.into_values() {
+        if positions.len() < 2 {
+            continue;
+        }
+        let already_sorted = positions.windows(2).all(|pair| {
+            let left_seq = sender_sequence(&entries[pair[0]]).map(|(_, seq)| seq);
+            let right_seq = sender_sequence(&entries[pair[1]]).map(|(_, seq)| seq);
+            left_seq <= right_seq
+        });
+        if already_sorted {
+            continue;
+        }
+        reordered = true;
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_by_key(|&slot| {
+            let seq = sender_sequence(&entries[positions[slot]]).map_or(0, |(_, seq)| seq);
+            (seq, slot)
+        });
+        let mut visited = vec![false; positions.len()];
+        for start in 0..positions.len() {
+            if visited[start] || order[start] == start {
+                visited[start] = true;
+                continue;
+            }
+            let mut current = start;
+            while !visited[current] {
+                visited[current] = true;
+                let next = order[current];
+                if !visited[next] {
+                    entries.swap(positions[current], positions[next]);
+                }
+                current = next;
+            }
+        }
+    }
+    reordered
+}
+
+fn fastlane_primary_sender_sequence(
+    entry: &postfiat_types::MempoolFastLanePrimaryEntry,
+) -> Option<(&str, u64)> {
+    match &entry.transaction.operation {
+        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
+            signed.deposit.source_address.as_str(),
+            signed.deposit.sequence,
+        )),
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some((
+            signed.deposit.source_address.as_str(),
+            signed.deposit.sequence,
+        )),
+        _ => None,
+    }
+}
+
+fn sort_atomic_swap_entries_by_owner_sequence(
+    entries: &mut Vec<postfiat_types::MempoolAtomicSwapEntry>,
+) -> bool {
+    let n = entries.len();
+    if n < 2 {
+        return false;
+    }
+    let mut by_owner: HashMap<&str, Vec<(usize, u64)>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let leg_0 = &entry.transaction.unsigned.leg_0;
+        let leg_1 = &entry.transaction.unsigned.leg_1;
+        by_owner
+            .entry(leg_0.owner.as_str())
+            .or_default()
+            .push((index, leg_0.sequence));
+        if leg_1.owner != leg_0.owner {
+            by_owner
+                .entry(leg_1.owner.as_str())
+                .or_default()
+                .push((index, leg_1.sequence));
+        }
+    }
+    let mut has_out_of_order = false;
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    for items in by_owner.values() {
+        if items.len() < 2 {
+            continue;
+        }
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let (idx_i, seq_i) = items[i];
+                let (idx_j, seq_j) = items[j];
+                if seq_i < seq_j {
+                    outgoing[idx_i].push(idx_j);
+                    indegree[idx_j] += 1;
+                } else if seq_j < seq_i {
+                    has_out_of_order = true;
+                    outgoing[idx_j].push(idx_i);
+                    indegree[idx_i] += 1;
+                }
+            }
+        }
+    }
+    if !has_out_of_order {
+        return false;
+    }
+    let mut ready = std::collections::BinaryHeap::new();
+    for (index, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(std::cmp::Reverse(index));
+        }
+    }
+    let mut ordered_indices = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    while let Some(std::cmp::Reverse(index)) = ready.pop() {
+        if placed[index] {
+            continue;
+        }
+        placed[index] = true;
+        ordered_indices.push(index);
+        for &next in &outgoing[index] {
+            indegree[next] = indegree[next].saturating_sub(1);
+            if indegree[next] == 0 {
+                ready.push(std::cmp::Reverse(next));
+            }
+        }
+    }
+    for (index, &was_placed) in placed.iter().enumerate() {
+        if !was_placed {
+            ordered_indices.push(index);
+        }
+    }
+    if ordered_indices
+        .iter()
+        .enumerate()
+        .all(|(pos, &idx)| pos == idx)
+    {
+        return false;
+    }
+    let mut slots: Vec<Option<postfiat_types::MempoolAtomicSwapEntry>> =
+        entries.drain(..).map(Some).collect();
+    for index in ordered_indices {
+        if let Some(entry) = slots[index].take() {
+            entries.push(entry);
+        }
+    }
+    true
+}
+
+fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool {
+    let mut reordered = false;
+    reordered |= sort_same_sender_entries_by_sequence(&mut mempool.pending, |entry| {
+        Some((
+            entry.transfer.unsigned.from.as_str(),
+            entry.transfer.unsigned.sequence,
+        ))
+    });
+    reordered |= sort_same_sender_entries_by_sequence(&mut mempool.pending_payment_v2, |entry| {
+        Some((
+            entry.payment.unsigned.from.as_str(),
+            entry.payment.unsigned.sequence,
+        ))
+    });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_asset_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |= sort_atomic_swap_entries_by_owner_sequence(&mut mempool.pending_atomic_swaps);
+    reordered |= sort_same_sender_entries_by_sequence(
+        &mut mempool.pending_fastlane_primary,
+        fastlane_primary_sender_sequence,
+    );
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_escrow_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_nft_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_offer_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered
+}
+
+#[cfg(test)]
+std::thread_local! { pub(super) static RECEIPT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn is_tx_committed(
+    store: &NodeStore,
+    transactional: Option<&postfiat_storage::TransactionalStore>,
+    legacy_ids: &mut Option<HashSet<String>>,
+    tx_id: &str,
+) -> io::Result<bool> {
+    #[cfg(test)]
+    RECEIPT_LOOKUPS.with(|n| n.set(n.get() + 1));
+    if tx_id.is_empty() {
+        return Ok(false);
+    }
+    if let Some(tx_store) = transactional {
+        return Ok(!tx_store.receipts_for_tx_id(tx_id)?.is_empty());
+    }
+    let committed_ids = match legacy_ids {
+        Some(ids) => ids,
+        None => {
+            let receipts = match store.read_receipts() {
+                Ok(receipts) => receipts,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match store.read_chain_tip() {
+                        Ok(tip) if tip.receipt_count == 0 => Vec::new(),
+                        Err(tip_err) if tip_err.kind() == io::ErrorKind::NotFound => Vec::new(),
+                        _ => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            let ids = receipts
+                .into_iter()
+                .map(|receipt| receipt.tx_id)
+                .filter(|id| !id.is_empty())
+                .collect();
+            legacy_ids.insert(ids)
+        }
+    };
+    Ok(committed_ids.contains(tx_id))
+}
+
+/// Drops pending mempool entries that cannot execute on top of the current
+/// ledger (committed, stale-sequence, or conflicting entries) while keeping
+/// subsequent valid entries in canonical order. Runs under the mempool
+/// mutation lock so concurrent admissions are never lost.
+pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> {
+    let store = NodeStore::new(data_dir);
+    if store.read_mempool()?.is_empty() {
+        return Ok(0);
+    }
+    // Always acquire the transactional redb lease before `.mempool.mutation.lock`
+    // to preserve one global lock order across validator-loop and rpc-serve.
+    let transactional_lease = store.transactional_store_lease()?;
+    let _lock = store.lock_mempool_mutation()?;
+    let mut mempool = store.read_mempool()?;
+    if mempool.is_empty() {
+        return Ok(0);
+    }
+    let transactional = if store.transactional_storage_active()? {
+        transactional_lease.as_deref()
+    } else {
+        None
+    };
+    let mut legacy_committed = None;
+    let genesis = store.read_genesis()?;
+    let mut dry_run_ledger = admission_base_ledger(&store)?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+    let before = mempool.len();
+    let reordered = sort_mempool_families_by_sender_sequence(&mut mempool);
+
+    let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
+        .into_iter()
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
+    mempool.pending_asset_transactions = ordinary;
+    let mut kept_controls = Vec::new();
+    let mut owners = std::collections::BTreeSet::new();
+    for entry in controls {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
+            continue;
+        }
+        if !is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)?
+            && execute_asset_transaction_with_compatibility_and_orchard(
+                &genesis,
+                &mut dry_run_ledger,
+                &entry.transaction,
+                block_height,
+                asset_execution_compatibility,
+                &[],
+            )
+            .accepted
+        {
+            if edit {
+                owners.insert(entry.transaction.unsigned.source.clone());
+            }
+            kept_controls.push(entry);
+        }
+    }
+    let mut kept_pending = Vec::with_capacity(mempool.pending.len());
+    for entry in std::mem::take(&mut mempool.pending) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_transfer_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transfer,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_pending.push(entry);
+        }
+    }
+    mempool.pending = kept_pending;
+
+    let mut kept_payment_v2 = Vec::with_capacity(mempool.pending_payment_v2.len());
+    for entry in std::mem::take(&mut mempool.pending_payment_v2) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_payment_v2_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.payment,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_payment_v2.push(entry);
+        }
+    }
+    mempool.pending_payment_v2 = kept_payment_v2;
+
+    let mut kept_asset = Vec::with_capacity(mempool.pending_asset_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_asset_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+            &orchard_balances,
+        );
+        if receipt.accepted {
+            kept_asset.push(entry);
+        }
+    }
+    kept_controls.append(&mut kept_asset);
+    mempool.pending_asset_transactions = kept_controls;
+
+    let mut kept_atomic = Vec::with_capacity(mempool.pending_atomic_swaps.len());
+    for entry in std::mem::take(&mut mempool.pending_atomic_swaps) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        if !asset_execution_compatibility.atomic_swap_active(block_height) {
+            kept_atomic.push(entry);
+            continue;
+        }
+        let receipt = execute_atomic_swap_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_atomic.push(entry);
+        }
+    }
+    mempool.pending_atomic_swaps = kept_atomic;
+
+    let mut kept_fastlane = Vec::with_capacity(mempool.pending_fastlane_primary.len());
+    for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = owned_deposit_fence_limit_refusal(&dry_run_ledger, &entry.transaction)
+            .unwrap_or_else(|| {
+                execute_fastlane_primary_for_chain_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &entry.transaction,
+                    block_height,
+                    asset_execution_compatibility,
+                )
+            });
+        if receipt.accepted {
+            kept_fastlane.push(entry);
+        }
+    }
+    mempool.pending_fastlane_primary = kept_fastlane;
+
+    let mut kept_escrow = Vec::with_capacity(mempool.pending_escrow_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_escrow_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_escrow_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_escrow.push(entry);
+        }
+    }
+    mempool.pending_escrow_transactions = kept_escrow;
+
+    let mut kept_nft = Vec::with_capacity(mempool.pending_nft_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_nft_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_nft_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_nft.push(entry);
+        }
+    }
+    mempool.pending_nft_transactions = kept_nft;
+
+    let mut kept_offer = Vec::with_capacity(mempool.pending_offer_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_offer_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let receipt = execute_offer_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_offer.push(entry);
+        }
+    }
+    mempool.pending_offer_transactions = kept_offer;
+    drop(transactional_lease);
+
+    let removed = before.saturating_sub(mempool.len());
+    if removed > 0 || reordered {
+        store.write_mempool_unlocked(&mempool)?;
+    }
+    Ok(removed)
+}
+
 pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes(options, None)
+}
+
+pub fn create_mempool_batch_with_max_bytes(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, true)
+}
+
+pub fn create_mempool_batch_with_max_bytes_retaining_pending(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, false)
+}
+
+fn create_mempool_batch_with_max_bytes_inner(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+    remove_selected: bool,
+) -> io::Result<TransactionBatch> {
     if options.max_transactions == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2712,20 +4060,46 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             ),
         ));
     }
+    if max_batch_bytes == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--max-block-bytes must be greater than zero",
+        ));
+    }
 
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let ledger = read_fastpay_ledger(&store)?;
     let mut mempool = store.read_mempool()?;
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    enforce_mempool_state_limits(&mempool)?;
+    check_pending_limits(&mempool, usize::MAX)?;
     if mempool.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no pending transactions",
         ));
     }
+    let transactional_lease = store.transactional_store_lease()?;
+    let transactional = if store.transactional_storage_active()? {
+        transactional_lease.as_deref()
+    } else {
+        None
+    };
+    let mut legacy_committed = None;
+    let ledger = read_fastpay_ledger(&store)?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let read_tx_ids = mempool_state_tx_ids(&mempool);
+    let finalized_state =
+        crate::block_state_work::finalized_state_file_bytes(&store, Some(&genesis))?;
+    sort_mempool_families_by_sender_sequence(&mut mempool);
+    let batch_domain = mempool_batch_domain(&genesis);
+    let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
+    let external_work =
+        if genesis.root_account_hash.is_some() && !ledger.fastpay_version_fences.is_empty() {
+            let effects = fastpay_pre_state_effects_for_next_block(&store, &ledger)?;
+            crate::account_block_budget::anchored_work(&effects)?
+        } else {
+            0
+        };
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -2735,6 +4109,7 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     let mut escrow_transactions = Vec::new();
     let mut nft_transactions = Vec::new();
     let mut offer_transactions = Vec::new();
+    let mut selected_tx_ids = BTreeSet::<String>::new();
     let mut remaining = Vec::new();
     let mut remaining_payments_v2 = Vec::new();
     let mut remaining_asset_transactions = Vec::new();
@@ -2743,9 +4118,126 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
+    // Account for empty pretty-printed batch JSON envelope overhead when
+    // tracking escaped byte size.
+    let mut used_bytes: usize = 1024;
+    let mut selected_count: usize = 0;
+    let mut byte_limit_reached = false;
+    let mut deferred_senders = HashSet::<String>::new();
+
+    let (mut controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
+        .into_iter()
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
+    mempool.pending_asset_transactions = ordinary;
+    order_root_controls(&mut controls, block_height);
+    let mut reserved_edits = std::collections::HashSet::new();
+    let mut included_ticket = false;
+    controls.sort_by_key(|entry| {
+        let tx = &entry.transaction.unsigned;
+        !dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account))
+    });
+    for entry in controls {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (size, compact) = candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        let tx = &entry.transaction.unsigned;
+        let qualifies = dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account));
+        let ticket = qualifies && tx.fee == 0;
+        if ticket && included_ticket {
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
+        if selected_count
+            >= options
+                .max_transactions
+                .min(postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH)
+            || exceeds_batch_byte_caps(
+                selected_count,
+                used_bytes,
+                size,
+                max_batch_bytes,
+                &compact_payload,
+                BatchPayloadFamily::Asset,
+                compact,
+            )
+        {
+            deferred_senders.insert(entry.transaction.unsigned.source.clone());
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+            &[],
+        );
+        if receipt.accepted {
+            if qualifies {
+                reserved_edits.insert((
+                    entry.transaction.unsigned.source.clone(),
+                    entry.transaction.unsigned.sequence,
+                ));
+            }
+            included_ticket |= ticket;
+            selected_tx_ids.insert(entry.tx_id);
+            asset_transactions.push(entry.transaction);
+            selected_count += 1;
+            used_bytes = used_bytes.saturating_add(size);
+            compact_payload.record(BatchPayloadFamily::Asset, compact);
+        }
+    }
+
+    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+    let root_controls_deferred = !deferred_senders.is_empty();
+    if root_controls_deferred {
+        // A deferred appointment can supply another account's funds or destination key.
+        // Validate ordinary entries against all controls before selecting this block's subset.
+        let (mut overlay, _) = protective_control_view(
+            &genesis,
+            &dry_run_ledger,
+            &remaining_asset_transactions,
+            block_height,
+            asset_execution_compatibility,
+        );
+        let execution = PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &orchard_balances,
+        };
+        retain_executable_ordinary_entries(&mut mempool, &execution, &mut overlay);
+    }
     let pending = std::mem::take(&mut mempool.pending);
     for entry in pending {
-        if transactions.len() >= options.max_transactions {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transfer.unsigned.from)
+        {
+            remaining.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transfer, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Transfer,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining.push(entry);
             continue;
         }
@@ -2757,12 +4249,39 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             transactions.push(entry.transfer);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Transfer, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining.push(entry);
         }
     }
     let pending_payment_v2 = std::mem::take(&mut mempool.pending_payment_v2);
     for entry in pending_payment_v2 {
-        if transactions.len().saturating_add(payments_v2.len()) >= options.max_transactions {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.payment.unsigned.from)
+        {
+            remaining_payments_v2.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.payment, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::PaymentV2,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_payments_v2.push(entry);
             continue;
         }
@@ -2774,24 +4293,49 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             payments_v2.push(entry.payment);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::PaymentV2, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_payments_v2.push(entry);
         }
     }
-    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
     let pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
     let export_bound = external_lane_export_block_bound();
     let mut exports = 0_usize;
     for entry in pending_asset_transactions {
         let is_export = entry.transaction.unsigned.transaction_kind
             == postfiat_types::EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1;
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
             || (is_export && exports >= export_bound)
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
-            // An export past the block's bound waits for the next block.
+            // An export past the block's bound waits for the next block, along
+            // with any subsequent transaction from the same sender.
+            if is_export && exports >= export_bound {
+                deferred_senders.insert(entry.transaction.unsigned.source.clone());
+            }
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Asset,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_asset_transactions.push(entry);
             continue;
         }
@@ -2804,8 +4348,14 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             &orchard_balances,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             exports += usize::from(is_export);
             asset_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Asset, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_asset_transactions.push(entry);
         }
     }
     let pending_atomic_swaps = std::mem::take(&mut mempool.pending_atomic_swaps);
@@ -2813,13 +4363,31 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         if !asset_execution_compatibility.atomic_swap_active(block_height) {
             continue;
         }
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            >= options.max_transactions
-        {
+        let leg_deferred = deferred_senders.contains(&entry.transaction.unsigned.leg_0.owner)
+            || deferred_senders.contains(&entry.transaction.unsigned.leg_1.owner);
+        if selected_count >= options.max_transactions || byte_limit_reached || leg_deferred {
+            if leg_deferred {
+                deferred_senders.insert(entry.transaction.unsigned.leg_0.owner.clone());
+                deferred_senders.insert(entry.transaction.unsigned.leg_1.owner.clone());
+            }
+            remaining_atomic_swaps.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::AtomicSwap,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_atomic_swaps.push(entry);
             continue;
         }
@@ -2831,44 +4399,85 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             atomic_swap_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::AtomicSwap, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_atomic_swaps.push(entry);
         }
     }
     let pending_fastlane_primary = std::mem::take(&mut mempool.pending_fastlane_primary);
     for entry in pending_fastlane_primary {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            >= options.max_transactions
-        {
+        let sender_deferred = fastlane_primary_sender_sequence(&entry)
+            .is_some_and(|(sender, _)| deferred_senders.contains(sender));
+        if selected_count >= options.max_transactions || byte_limit_reached || sender_deferred {
             remaining_fastlane_primary.push(entry);
             continue;
         }
-        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &entry.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::FastLanePrimary,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
+            remaining_fastlane_primary.push(entry);
+            continue;
+        }
+        let receipt = owned_deposit_fence_limit_refusal(&dry_run_ledger, &entry.transaction)
+            .unwrap_or_else(|| {
+                execute_fastlane_primary_for_chain_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &entry.transaction,
+                    block_height,
+                    asset_execution_compatibility,
+                )
+            });
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             fastlane_primary_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::FastLanePrimary, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_fastlane_primary.push(entry);
         }
     }
     let pending_escrow_transactions = std::mem::take(&mut mempool.pending_escrow_transactions);
     for entry in pending_escrow_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
+            remaining_escrow_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Escrow,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_escrow_transactions.push(entry);
             continue;
         }
@@ -2880,21 +4489,39 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             escrow_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Escrow, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_escrow_transactions.push(entry);
         }
     }
     let pending_nft_transactions = std::mem::take(&mut mempool.pending_nft_transactions);
     for entry in pending_nft_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            .saturating_add(nft_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
+            remaining_nft_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Nft,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_nft_transactions.push(entry);
             continue;
         }
@@ -2906,22 +4533,39 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             nft_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Nft, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_nft_transactions.push(entry);
         }
     }
     let pending_offer_transactions = std::mem::take(&mut mempool.pending_offer_transactions);
     for entry in pending_offer_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            .saturating_add(nft_transactions.len())
-            .saturating_add(offer_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
+            remaining_offer_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Offer,
+            tx_compact_bytes,
+        ) {
+            byte_limit_reached = true;
             remaining_offer_transactions.push(entry);
             continue;
         }
@@ -2933,9 +4577,16 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             offer_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Offer, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_offer_transactions.push(entry);
         }
     }
+    drop(transactional_lease);
 
     if transactions.is_empty()
         && payments_v2.is_empty()
@@ -2954,30 +4605,100 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         mempool.pending_escrow_transactions = remaining_escrow_transactions;
         mempool.pending_nft_transactions = remaining_nft_transactions;
         mempool.pending_offer_transactions = remaining_offer_transactions;
-        store.write_mempool(&mempool)?;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no valid pending transactions",
         ));
     }
 
-    let batch_domain = mempool_batch_domain(&genesis);
-    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
-        &batch_domain,
+    // Checked for every batch, whatever the size of the finalized state: one
+    // batch can take a state from below the growth headroom past the bound,
+    // and `proposal_root` would then refuse it after selection.
+    if let Some(reason) =
+        crate::block_state_work::batch_state_size_refusal(finalized_state, &dry_run_ledger)?
+    {
+        if selected_count >= 2 {
+            // Nothing has been removed from the queue. A smaller prefix may
+            // fit, or hold only transactions that release state.
+            return create_mempool_batch_with_max_bytes_inner(
+                MempoolBatchOptions {
+                    max_transactions: selected_count / 2,
+                    ..options
+                },
+                max_batch_bytes,
+                remove_selected,
+            );
+        }
+        // Drop the one transaction that grows the state, so that the next
+        // proposal reaches what is queued behind it. The caller builds an
+        // empty or heartbeat block for this height.
+        mempool.pending = remaining;
+        mempool.pending_payment_v2 = remaining_payments_v2;
+        mempool.pending_asset_transactions = remaining_asset_transactions;
+        mempool.pending_atomic_swaps = remaining_atomic_swaps;
+        mempool.pending_fastlane_primary = remaining_fastlane_primary;
+        mempool.pending_escrow_transactions = remaining_escrow_transactions;
+        mempool.pending_nft_transactions = remaining_nft_transactions;
+        mempool.pending_offer_transactions = remaining_offer_transactions;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{reason}; dropped a state-growing transaction"),
+        ));
+    }
+
+    let candidate = TransactionBatch {
+        batch_id: "0".repeat(96),
         transactions,
         payments_v2,
         asset_transactions,
         atomic_swap_transactions,
+        fastlane_primary_transactions,
         escrow_transactions,
         nft_transactions,
         offer_transactions,
+        heartbeat_height: None,
+    };
+    if let Err(error) = postfiat_mempool_dag::check_account_budget_with_external_work(
+        &batch_domain,
+        &candidate,
+        |index| {
+            let tx = &candidate.asset_transactions[index].unsigned;
+            reserved_edits.contains(&(tx.source.clone(), tx.sequence))
+        },
+        external_work,
+    ) {
+        if selected_count < 2 {
+            return Err(invalid_data(error));
+        }
+        // Nothing has been removed from the queue. Reconsider a smaller prefix so
+        // an otherwise valid combination exceeding the budget remains available.
+        return create_mempool_batch_with_max_bytes_inner(
+            MempoolBatchOptions {
+                max_transactions: selected_count / 2,
+                ..options
+            },
+            max_batch_bytes,
+            remove_selected,
+        );
+    }
+    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
+        &batch_domain,
+        candidate.transactions,
+        candidate.payments_v2,
+        candidate.asset_transactions,
+        candidate.atomic_swap_transactions,
+        candidate.escrow_transactions,
+        candidate.nft_transactions,
+        candidate.offer_transactions,
     )
     .map_err(invalid_data)?
     .batch;
     let batch = attach_fastlane_primary_transactions(
         &batch_domain,
         base_batch,
-        fastlane_primary_transactions,
+        candidate.fastlane_primary_transactions,
     )
     .map_err(invalid_data)?
     .batch;
@@ -2990,8 +4711,87 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     mempool.pending_escrow_transactions = remaining_escrow_transactions;
     mempool.pending_nft_transactions = remaining_nft_transactions;
     mempool.pending_offer_transactions = remaining_offer_transactions;
-    store.write_mempool(&mempool)?;
+    remove_consumed_mempool_entries(
+        &store,
+        &read_tx_ids,
+        &mempool,
+        (!remove_selected).then_some(&selected_tx_ids),
+    )?;
     Ok(batch)
+}
+
+fn mempool_state_tx_ids(mempool: &MempoolState) -> BTreeSet<String> {
+    mempool
+        .pending
+        .iter()
+        .map(|entry| entry.tx_id.clone())
+        .chain(
+            mempool
+                .pending_payment_v2
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_asset_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_atomic_swaps
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_fastlane_primary
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_escrow_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_nft_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_offer_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .collect()
+}
+
+/// Removes, under the mempool lock, the entries the batch took or found
+/// invalid (read but not left in `remaining` or `retain_extra`). Writing
+/// `remaining` back whole would also drop any entry admitted while the batch
+/// was being built.
+fn remove_consumed_mempool_entries(
+    store: &NodeStore,
+    read_tx_ids: &BTreeSet<String>,
+    remaining: &MempoolState,
+    retain_extra: Option<&BTreeSet<String>>,
+) -> io::Result<()> {
+    let mut kept = mempool_state_tx_ids(remaining);
+    if let Some(extra) = retain_extra {
+        kept.extend(extra.iter().cloned());
+    }
+    let consumed = read_tx_ids
+        .difference(&kept)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !consumed.is_empty() {
+        store.retain_mempool_tx_ids(|tx_id| !consumed.contains(tx_id))?;
+    }
+    Ok(())
 }
 
 pub fn create_signed_asset_transaction_batch(
@@ -3088,6 +4888,78 @@ pub fn check_operator_batch_submission(
     Ok(())
 }
 
+/// A node does not originate a fresh block with an owned deposit its own
+/// ledger has no FastPay fence room for. A reproposal the verified timeout
+/// certificate requires is exempt; votes, execution and replay never check.
+fn decline_fresh_proposal_at_fence_limit(
+    store: &NodeStore,
+    proposal: &BlockProposalFile,
+    batch_file: &Path,
+    timeout_certificate_file: Option<&Path>,
+) -> io::Result<()> {
+    if proposal.batch_kind != BATCH_KIND_TRANSPARENT {
+        return Ok(());
+    }
+    let batch = read_batch_file(batch_file)?;
+    let is_deposit = |tx: &postfiat_types::FastLanePrimaryTransactionV1| {
+        matches!(
+            tx.operation,
+            postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
+        )
+    };
+    if !batch.fastlane_primary_transactions.iter().any(is_deposit) {
+        return Ok(());
+    }
+    if let Some(path) = timeout_certificate_file {
+        let certificate = crate::read_block_timeout_certificate_file(path)?;
+        if let Some(v2) = certificate
+            .consensus_v2_certificate
+            .as_ref()
+            .filter(|v2| v2.high_qc.is_some())
+        {
+            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let mut ledger = read_fastpay_ledger(store)?;
+    crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &store.read_shielded()?,
+        &batch,
+        // Model exactly the effects about to be signed.
+        Some(&proposal.fastpay_pre_state_effects),
+        false,
+    )?;
+    let compatibility =
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    for tx in &batch.fastlane_primary_transactions {
+        if let Some(refused) = owned_deposit_fence_limit_refusal(&ledger, tx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fresh proposal declined `{}`: {}",
+                    refused.code, refused.message
+                ),
+            ));
+        }
+        execute_fastlane_primary_for_chain_with_compatibility(
+            &genesis,
+            &mut ledger,
+            tx,
+            proposal.block_height,
+            compatibility,
+        );
+    }
+    Ok(())
+}
+
 pub fn propose_batch(options: BatchProposalOptions) -> io::Result<BlockProposalFile> {
     Ok(propose_batch_with_timings(options)?.proposal)
 }
@@ -3095,19 +4967,35 @@ pub fn propose_batch(options: BatchProposalOptions) -> io::Result<BlockProposalF
 pub fn propose_batch_with_timings(
     options: BatchProposalOptions,
 ) -> io::Result<BatchProposalWithTimingsReport> {
-    propose_batch_with_optional_required_parent(options, None)
+    propose_batch_with_optional_required_parent(options, None, None)
 }
 
 pub fn propose_batch_with_required_parent_with_timings(
     options: BatchProposalOptions,
     required_parent: &RequiredBlockParent,
 ) -> io::Result<BatchProposalWithTimingsReport> {
-    propose_batch_with_optional_required_parent(options, Some(required_parent))
+    propose_batch_with_optional_required_parent(options, Some(required_parent), None)
+}
+
+/// Rebuilds a requested proposal with the requester's FastPay effects. They
+/// pass the same check as a proposal vote: a locally held effect may differ
+/// only in vote order.
+pub fn propose_batch_with_required_parent_and_effects_with_timings(
+    options: BatchProposalOptions,
+    required_parent: &RequiredBlockParent,
+    fastpay_pre_state_effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<BatchProposalWithTimingsReport> {
+    propose_batch_with_optional_required_parent(
+        options,
+        Some(required_parent),
+        Some(fastpay_pre_state_effects),
+    )
 }
 
 fn propose_batch_with_optional_required_parent(
     options: BatchProposalOptions,
     required_parent: Option<&RequiredBlockParent>,
+    supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BatchProposalWithTimingsReport> {
     let total_start = std::time::Instant::now();
     let mut timings = BatchProposalTimingReport {
@@ -3167,7 +5055,7 @@ fn propose_batch_with_optional_required_parent(
         batch_kind,
         &options.batch_file,
         options.view,
-        None,
+        supplied_fastpay_effects,
     )?;
     timings.ordered_proposal_ms = node_timing_elapsed_ms(stage_start);
     if let Some(required_parent) = required_parent {
@@ -3211,6 +5099,20 @@ fn propose_batch_with_optional_required_parent(
         options.verify_block_log,
     )?;
     timings.timeout_evidence_ms = node_timing_elapsed_ms(stage_start);
+    // The proposer's own choices: the block time and the late votes.
+    crate::block_clock::stamp_block_proposal(
+        &store,
+        &store.read_genesis()?,
+        &mut proposal,
+        options.timeout_certificate_file.as_deref(),
+    )?;
+
+    decline_fresh_proposal_at_fence_limit(
+        &store,
+        &proposal,
+        &options.batch_file,
+        options.timeout_certificate_file.as_deref(),
+    )?;
 
     if let Some(key_file) = options.key_file.as_ref() {
         check_operator_batch_submission(&proposal, &options.batch_file)?;
@@ -3378,6 +5280,39 @@ pub(super) fn build_ordered_batch_proposal_with_timings(
     }
 }
 
+/// The rule for heartbeat batches (`TransactionBatch::heartbeat_height`):
+/// accepted only from the genesis `heartbeat_block_activation_height` on,
+/// with consensus v2 active, and only at the height the batch names. Every
+/// other batch passes unchanged, so no existing block is affected.
+pub(crate) fn require_heartbeat_batch_allowed(
+    genesis: &Genesis,
+    batch: &TransactionBatch,
+    block_height: u64,
+) -> io::Result<()> {
+    let Some(heartbeat_height) = batch.heartbeat_height else {
+        return Ok(());
+    };
+    let active = genesis
+        .heartbeat_block_activation_height
+        .is_some_and(|activation| block_height >= activation)
+        && consensus_v2_active_at(genesis, block_height);
+    if !active {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("heartbeat batch at height {block_height} before heartbeat block activation"),
+        ));
+    }
+    if heartbeat_height != block_height {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "heartbeat batch for height {heartbeat_height} proposed at height {block_height}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn build_transparent_batch_proposal(
     store: &NodeStore,
     batch_file: &Path,
@@ -3400,18 +5335,22 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_pre_state_effects_for_next_block(store, &ledger)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    require_heartbeat_batch_allowed(&genesis, &batch, block_height)?;
     let _ = activate_due_validator_registry_updates_for_commit(
         store,
         &genesis,
@@ -3422,19 +5361,16 @@ fn build_transparent_batch_proposal(
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
     ensure_atomic_swap_batch_allowed(&batch, block_height, compatibility)?;
-    let orchard_balances = shielded
-        .orchard
-        .as_ref()
-        .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
         &batch,
         block_height,
         compatibility,
-        orchard_balances,
-    );
+        &shielded,
+        &fastpay_pre_state_effects,
+    )?;
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch_id, block_height)?;
@@ -3471,12 +5407,15 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_pre_state_effects_for_next_block(store, &ledger)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -3507,15 +5446,19 @@ fn build_governance_batch_proposal(
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
-    let receipts = crate::execution_actions::execute_governance_batch_with_replay(
+    ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
+    ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
+    let receipts = crate::account_direct::governance(
+        &genesis,
+        &mut ledger,
+        &shielded,
         &mut governance,
-        Some(&mut ledger),
-        Some(&genesis),
         &batch,
+        Some(&registry),
+        &fastpay_pre_state_effects,
         block_height,
         false,
-        shielded.asset_orchard_balances(),
-    );
+    )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
@@ -3587,12 +5530,15 @@ fn build_shielded_batch_proposal_with_timings(
     let bridge = store.read_bridge()?;
     timings.read_bridge_ms = node_timing_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_pre_state_effects_for_next_block(store, &ledger)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
@@ -3619,26 +5565,25 @@ fn build_shielded_batch_proposal_with_timings(
     timings.activation_ms = node_timing_elapsed_ms(stage_start);
 
     consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
+    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     pq_pool_state::precheck_batch(shielded.pq_pool_v1.as_ref(), &batch, block_height)
         .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, code))?;
     verify_shielded_action_batch_id(&genesis, &batch)?;
     reset_asset_orchard_private_egress_timings();
     reset_asset_orchard_private_egress_node_timings();
     let stage_start = std::time::Instant::now();
-    let receipts = execute_shielded_batch(
+    let receipts = crate::execution_actions::execute_ordered_shielded_block(
         &genesis,
         &mut ledger,
         &mut shielded,
         &batch,
         block_height,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
-        governance.orchard_pool_paused,
-        governance.shielded_atomic_batch_activation_height(),
         &governance,
         false,
-    );
-    pq_payment_fixture::ensure_valid(&batch, &receipts)?;
-    ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
+        true,
+        &fastpay_pre_state_effects,
+    )?;
     timings.state_exec_ms = node_timing_elapsed_ms(stage_start);
     let private_egress_verifier_breakdown = take_asset_orchard_private_egress_timings();
     let private_egress_state_breakdown = take_asset_orchard_private_egress_node_timings();
@@ -3691,16 +5636,19 @@ fn build_bridge_batch_proposal(
     let mut governance = store.read_governance()?;
     let shielded = store.read_shielded()?;
     let mut bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_pre_state_effects_for_next_block(store, &ledger)?,
-    };
-    let validator_registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
+    let validator_registry =
+        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
@@ -3719,13 +5667,17 @@ fn build_bridge_batch_proposal(
         .as_ref()
         .unwrap_or(&validator_registry);
 
-    let receipts = execute_bridge_batch(
+    let receipts = crate::account_direct::bridge(
         &genesis,
+        &mut ledger,
+        &shielded,
         &mut bridge,
+        &governance,
         &batch,
-        governance.bridge_witness_epoch,
         execution_validator_registry,
-    );
+        &fastpay_pre_state_effects,
+        block_height,
+    )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
@@ -3750,6 +5702,39 @@ fn build_bridge_batch_proposal(
 #[cfg(test)]
 mod burn5_tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_batch_needs_genesis_activation_consensus_v2_and_its_own_height() {
+        let domain = postfiat_mempool_dag::MempoolBatchDomain {
+            chain_id: "postfiat-heartbeat-gate".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            root_accounts: false,
+            account_verification_units: None,
+        };
+        let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
+            .expect("heartbeat")
+            .batch;
+        let plain = postfiat_mempool_dag::build_transaction_batch(&domain, Vec::new())
+            .expect("plain")
+            .batch;
+        let mut genesis = Genesis::new("postfiat-heartbeat-gate");
+        // An existing chain: no activation, so a heartbeat batch is refused
+        // and every other batch passes as before.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_err());
+        assert!(require_heartbeat_batch_allowed(&genesis, &plain, 5).is_ok());
+        genesis.heartbeat_block_activation_height = Some(3);
+        // Consensus v2 must be active too.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_err());
+        genesis.consensus_v2_activation_height = Some(1);
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_ok());
+        // Only at the height it names, and not before activation.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 6).is_err());
+        let early = postfiat_mempool_dag::build_heartbeat_batch(&domain, 2)
+            .expect("heartbeat 2")
+            .batch;
+        assert!(require_heartbeat_batch_allowed(&genesis, &early, 2).is_err());
+    }
 
     #[test]
     fn latest_tx_id_follows_execution_order() {
@@ -3809,6 +5794,8 @@ mod burn5_tests {
         };
         let asset_transaction = |kind: &str, operation| SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "amount-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -3848,6 +5835,8 @@ mod burn5_tests {
     fn offer_entry(sender: &str, sequence: u64) -> MempoolOfferTransactionEntry {
         let transaction = SignedOfferTransaction {
             unsigned: postfiat_types::UnsignedOfferTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -3874,6 +5863,7 @@ mod burn5_tests {
     fn transfer_entry(sender: &str) -> MempoolEntry {
         let transfer = SignedTransfer {
             unsigned: postfiat_types::UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -3885,6 +5875,7 @@ mod burn5_tests {
                 amount: 1,
                 sequence: MAX_MEMPOOL_PENDING_PER_SENDER as u64,
                 fee: 1,
+                orchard_deposit_binding: None,
             },
             algorithm_id: String::new(),
             public_key_hex: String::new(),
@@ -3929,5 +5920,1352 @@ mod burn5_tests {
         assert!(enforce_mempool_state_limits(&mempool).is_ok());
         assert!(enforce_mempool_admission_limits(&mempool, "sender").is_err());
         assert!(enforce_mempool_admission_limits(&mempool, "other").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mempool_batch_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SINK_RECIPIENT: &str = "pf0000000000000000000000000000000000000099";
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_control_service_over_four_rotations() {
+        use postfiat_types::root_accounts::{
+            RootAddress, MAX_PENDING_ROOT_CONTROLS as CAPACITY,
+            MAX_ROOT_CONTROLS_PER_BATCH as SLOTS,
+        };
+        // Unsigned records exercise only local queue selection. The admission
+        // integration test commits signed appointments through the block executor.
+        fn record(bucket: usize, member: usize, height: u64) -> MempoolAssetTransactionEntry {
+            let mut bytes = [0; 32];
+            bytes[0] = bucket as u8;
+            bytes[1] = member as u8;
+            let source = RootAddress(bytes).to_string();
+            let due = root_control_due_height(&source, height);
+            let tx = SignedAssetTransaction {
+                unsigned: postfiat_types::UnsignedAssetTransaction {
+                    everyday_intent: None,
+                    root_business: None,
+                    chain_id: String::new(),
+                    genesis_hash: String::new(),
+                    protocol_version: 1,
+                    address_namespace: String::new(),
+                    transaction_kind: String::new(),
+                    signature_algorithm_id: String::new(),
+                    source: source.clone(),
+                    fee: 0,
+                    sequence: 1,
+                    operation: AssetTransactionOperation::SetFastPayGuard(
+                        postfiat_types::FastPayGuardEdit {
+                            account: source.clone(),
+                            epoch: 1,
+                            enabled: true,
+                            limit: None,
+                        },
+                    ),
+                },
+                algorithm_id: String::new(),
+                public_key_hex: String::new(),
+                signature_hex: String::new(),
+            };
+            let mut entry = MempoolAssetTransactionEntry::new(source, tx);
+            entry.root_control_due_height = due;
+            entry
+        }
+        let mut pool = MempoolState::empty();
+        let start = 128;
+        for bucket in 0..CAPACITY / SLOTS {
+            for member in 0..SLOTS {
+                pool.pending_asset_transactions
+                    .push(record(bucket, member, start));
+            }
+        }
+        let mut last_served = [start - 1; CAPACITY];
+        let mut max_gap = 0;
+        for height in start..start + 256 {
+            let turn = height as usize % CAPACITY;
+            // The fixed accounts refill first. One other account in every bucket
+            // requests service at every height, including the farthest distance.
+            let refills = (0..SLOTS).map(|m| ((turn + 14) % CAPACITY, m));
+            let arrivals = (0..CAPACITY).rev().map(|d| ((turn + d) % CAPACITY, SLOTS));
+            for (bucket, member) in refills.chain(arrivals) {
+                let entry = record(bucket, member, height);
+                if pool
+                    .pending_asset_transactions
+                    .iter()
+                    .any(|e| e.tx_id == entry.tx_id)
+                {
+                    continue;
+                }
+                if pool.pending_asset_transactions.len() == CAPACITY {
+                    let Some(index) = root_control_eviction(&pool, &entry.tx_id, height) else {
+                        continue;
+                    };
+                    assert!(index >= SLOTS);
+                    assert!(
+                        pool.pending_asset_transactions[index].root_control_due_height
+                            > entry.root_control_due_height
+                    );
+                    pool.pending_asset_transactions.remove(index);
+                }
+                pool.pending_asset_transactions.push(entry);
+            }
+            assert_eq!(pool.pending_asset_transactions.len(), CAPACITY);
+            let mut candidates = pool.pending_asset_transactions.clone();
+            order_root_controls(&mut candidates, height);
+            for winner in &candidates[..SLOTS] {
+                let addr = winner.tx_id.parse::<RootAddress>().unwrap();
+                if usize::from(addr.0[1]) == SLOTS {
+                    let last = &mut last_served[usize::from(addr.0[0])];
+                    max_gap = max_gap.max(height - *last);
+                    *last = height;
+                }
+                pool.pending_asset_transactions
+                    .retain(|e| e.tx_id != winner.tx_id);
+            }
+        }
+        // One full rotation plus at most one full queue of already-due ties.
+        let bound = (CAPACITY + CAPACITY.div_ceil(SLOTS)) as u64;
+        assert!(max_gap <= bound);
+        assert!(last_served.iter().all(|last| start + 255 - last <= bound));
+        eprintln!("256 full batches, all 64 challenger buckets served, longest gap {max_gap}");
+    }
+
+    fn fresh_mempool_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let suffix = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-mempool-batch-{label}-{}-{suffix}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    fn init_single_node(label: &str) -> PathBuf {
+        let data_dir = fresh_mempool_test_dir(label);
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-mempool-batch-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        data_dir
+    }
+
+    fn create_funded_key(data_dir: &Path, name: &str, amount: u64) -> DevKeyFile {
+        let key = create_dev_key_file().expect("create key");
+        let key_path = data_dir.join(format!("{name}.key.json"));
+        fs::write(
+            &key_path,
+            serde_json::to_string_pretty(&key).expect("serialize key"),
+        )
+        .expect("write key");
+        set_private_file_permissions(&key_path).expect("key permissions");
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.to_path_buf(),
+            key_file: None,
+            to: key.address.clone(),
+            amount,
+        })
+        .expect("submit funding transfer");
+        let batch_file = data_dir.join(format!("fund-{name}.batch.json"));
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.to_path_buf(),
+            batch_file: batch_file.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch funding transfer");
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.to_path_buf(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply funding batch");
+        assert!(
+            receipts.iter().all(|receipt| receipt.accepted),
+            "funding receipts must all succeed: {receipts:?}"
+        );
+        key
+    }
+
+    fn sign_payment_v2(
+        genesis: &Genesis,
+        ledger: &LedgerState,
+        key: &DevKeyFile,
+        to: &str,
+        amount: u64,
+        sequence: u64,
+        memo_data_hex: &str,
+    ) -> SignedPaymentV2 {
+        let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
+        let memo = postfiat_types::PaymentMemo {
+            memo_type: "74657374".to_string(),
+            memo_format: String::new(),
+            memo_data: memo_data_hex.to_string(),
+        };
+        let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
+        for _ in 0..8 {
+            let unsigned = UnsignedPaymentV2 {
+                everyday_intent: None,
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(genesis),
+                protocol_version: genesis.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: key.address.clone(),
+                to: to.to_string(),
+                amount,
+                fee,
+                sequence,
+                memos: vec![memo.clone()],
+            };
+            let signature =
+                ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign payment_v2");
+            let signed = SignedPaymentV2 {
+                unsigned,
+                algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                public_key_hex: key.public_key_hex.clone(),
+                signature_hex: bytes_to_hex(&signature),
+            };
+            let minimum = postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, &signed);
+            if fee >= minimum {
+                return signed;
+            }
+            fee = minimum;
+        }
+        panic!("payment_v2 minimum fee did not converge");
+    }
+
+    #[test]
+    fn compact_payload_tracker_matches_mempool_dag_serialization_and_sender_sort_preserves_slots() {
+        let domain = MempoolBatchDomain {
+            chain_id: "postfiat-tracker-test".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            root_accounts: false,
+            account_verification_units: None,
+        };
+        let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
+
+        let make_transfer = |from: &str, seq: u64| SignedTransfer {
+            unsigned: UnsignedTransfer {
+                everyday_intent: None,
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: domain.genesis_hash.clone(),
+                protocol_version: domain.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: from.to_string(),
+                to: SINK_RECIPIENT.to_string(),
+                amount: 10,
+                fee: 1,
+                sequence: seq,
+                orchard_deposit_binding: None,
+            },
+            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: "11".repeat(32),
+            signature_hex: "22".repeat(64),
+        };
+
+        let t1 = make_transfer("alice", 1);
+        let t2 = make_transfer("bob", 1);
+        let t1_bytes = compact_json_bytes(&t1).expect("t1 bytes");
+        let projected_one = tracker.projected_bytes(BatchPayloadFamily::Transfer, t1_bytes);
+        let actual_one = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1.clone()][..],
+        ))
+        .expect("payload 1")
+        .len();
+        assert_eq!(projected_one, actual_one);
+        tracker.record(BatchPayloadFamily::Transfer, t1_bytes);
+
+        let t2_bytes = compact_json_bytes(&t2).expect("t2 bytes");
+        let projected_two = tracker.projected_bytes(BatchPayloadFamily::Transfer, t2_bytes);
+        let actual_two = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1.clone(), t2.clone()][..],
+        ))
+        .expect("payload 2")
+        .len();
+        assert_eq!(projected_two, actual_two);
+        tracker.record(BatchPayloadFamily::Transfer, t2_bytes);
+
+        let p1 = SignedPaymentV2 {
+            unsigned: UnsignedPaymentV2 {
+                everyday_intent: None,
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: domain.genesis_hash.clone(),
+                protocol_version: domain.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: "carol".to_string(),
+                to: SINK_RECIPIENT.to_string(),
+                amount: 25,
+                fee: 2,
+                sequence: 1,
+                memos: Vec::new(),
+            },
+            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: "33".repeat(32),
+            signature_hex: "44".repeat(64),
+        };
+        let p1_bytes = compact_json_bytes(&p1).expect("p1 bytes");
+        let projected_mixed = tracker.projected_bytes(BatchPayloadFamily::PaymentV2, p1_bytes);
+        let actual_mixed = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1, t2][..],
+            &[p1][..],
+        ))
+        .expect("mixed payload")
+        .len();
+        assert_eq!(projected_mixed, actual_mixed);
+
+        // Verify in-place per-sender sorting preserves cross-sender slots and
+        // is stable for duplicate sequences.
+        let mut items = vec![
+            ("alice", 3u64, "a3"),
+            ("bob", 2, "b2"),
+            ("alice", 1, "a1-first"),
+            ("carol", 1, "c1"),
+            ("bob", 1, "b1"),
+            ("alice", 1, "a1-second"),
+            ("alice", 2, "a2"),
+        ];
+        assert!(sort_same_sender_entries_by_sequence(&mut items, |item| {
+            Some((item.0, item.1))
+        }));
+        let labels: Vec<&str> = items.iter().map(|item| item.2).collect();
+        assert_eq!(
+            labels,
+            vec!["a1-first", "b1", "a1-second", "c1", "b2", "a2", "a3",]
+        );
+        // Calling a second time reports no movement.
+        assert!(!sort_same_sender_entries_by_sequence(&mut items, |item| {
+            Some((item.0, item.1))
+        }));
+    }
+
+    #[test]
+    fn compact_payload_cap_chunks_mempool_transfers_under_one_mib() {
+        let data_dir = init_single_node("compact-1mib");
+        let store = NodeStore::new(&data_dir);
+        let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key");
+        let second_sender = create_funded_key(&data_dir, "second-sender", 50_000_000);
+        // Pre-create SINK_RECIPIENT so all queued transfers pay standard fees.
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: SINK_RECIPIENT.to_string(),
+            amount: 10_000,
+        })
+        .expect("fund sink");
+        let sink_batch = data_dir.join("fund-sink.batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch sink");
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch,
+            certificate_file: None,
+        })
+        .expect("apply sink");
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+        let mut faucet_seq = dry_run_ledger
+            .account(&faucet.address)
+            .expect("faucet account")
+            .sequence;
+        let mut second_seq = dry_run_ledger
+            .account(&second_sender.address)
+            .expect("second sender account")
+            .sequence;
+
+        // 55 transfers per sender = 110 real signed transfers (~1.21 MiB compact
+        // JSON, strictly above the 1 MiB MAX_BATCH_PAYLOAD_BYTES cap while well
+        // below the 2_000_000 escaped max_block_bytes cap).
+        let per_sender = 55usize;
+        let mut mempool = MempoolState::empty();
+        for _ in 0..per_sender {
+            faucet_seq += 1;
+            let tx_a = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &faucet,
+                SINK_RECIPIENT.to_string(),
+                10,
+                faucet_seq,
+            )
+            .expect("sign faucet transfer");
+            let receipt_a = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx_a,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt_a.accepted, "{receipt_a:?}");
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx_a), tx_a));
+
+            second_seq += 1;
+            let tx_b = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &second_sender,
+                SINK_RECIPIENT.to_string(),
+                10,
+                second_seq,
+            )
+            .expect("sign second transfer");
+            let receipt_b = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx_b,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt_b.accepted, "{receipt_b:?}");
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx_b), tx_b));
+        }
+
+        let total_transfers = per_sender * 2;
+        let domain = mempool_batch_domain(&genesis);
+        let all_transfers: Vec<SignedTransfer> = mempool
+            .pending
+            .iter()
+            .map(|entry| entry.transfer.clone())
+            .collect();
+        let full_compact_len = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &all_transfers,
+        ))
+        .expect("full compact payload")
+        .len();
+        assert!(
+            full_compact_len > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES,
+            "test fixture must exceed 1 MiB compact payload limit (got {full_compact_len} bytes)"
+        );
+
+        let original_ids: Vec<String> = mempool
+            .pending
+            .iter()
+            .map(|entry| entry.tx_id.clone())
+            .collect();
+        store.write_mempool(&mempool).expect("write mempool");
+
+        // Call with DEFAULT_MAX_BLOCK_BYTES (2_000_000): before the fix, the
+        // escaped byte limit did not stop before 1 MiB compact JSON and
+        // `build_mixed_transaction_batch_with_atomic_swaps` crashed.
+        let batch_one_file = data_dir.join("compact-cap-1.batch.json");
+        let batch_one = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_one_file.clone(),
+                max_transactions: MAX_BATCH_TRANSACTIONS,
+            },
+            Some(2_000_000),
+        )
+        .expect("first chunk must succeed under 1 MiB compact payload cap");
+        let batch_one_count = batch_one.transactions.len();
+        assert!(batch_one_count > 0 && batch_one_count < total_transfers);
+
+        let batch_one_compact_len = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &batch_one.transactions,
+        ))
+        .expect("batch one compact payload")
+        .len();
+        assert!(
+            batch_one_compact_len <= postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES,
+            "batch one compact payload {batch_one_compact_len} exceeded {}",
+            postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
+        );
+        postfiat_mempool_dag::reference_for_batch(&domain, &batch_one)
+            .expect("batch one must pass mempool_dag reference check");
+
+        let remaining_after_one = store.read_mempool().expect("remaining mempool");
+        assert_eq!(
+            batch_one_count + remaining_after_one.pending.len(),
+            total_transfers
+        );
+        let remaining_ids: Vec<String> = remaining_after_one
+            .pending
+            .iter()
+            .map(|entry| entry.tx_id.clone())
+            .collect();
+        assert_eq!(
+            remaining_ids,
+            original_ids[batch_one_count..],
+            "deferred entries must stay in original consecutive order"
+        );
+
+        let receipts_one = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_one_file,
+            certificate_file: None,
+        })
+        .expect("apply batch one");
+        assert_eq!(receipts_one.len(), batch_one_count);
+        assert!(receipts_one.iter().all(|receipt| receipt.accepted));
+
+        // Second call cleanly batches the remaining queued transfers.
+        let batch_two_file = data_dir.join("compact-cap-2.batch.json");
+        let batch_two = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_two_file.clone(),
+                max_transactions: MAX_BATCH_TRANSACTIONS,
+            },
+            Some(2_000_000),
+        )
+        .expect("second chunk must batch the remainder");
+        assert_eq!(
+            batch_two.transactions.len(),
+            total_transfers - batch_one_count
+        );
+        assert!(store.read_mempool().expect("mempool after two").is_empty());
+
+        let receipts_two = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_two_file,
+            certificate_file: None,
+        })
+        .expect("apply batch two");
+        assert_eq!(receipts_two.len(), batch_two.transactions.len());
+        assert!(receipts_two.iter().all(|receipt| receipt.accepted));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn same_sender_out_of_order_sequences_batch_in_order_with_cumulative_balance_check() {
+        let data_dir = init_single_node("out-of-order-seq");
+        let store = NodeStore::new(&data_dir);
+        // Fund sink first so transfers do not pay account-creation fees.
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: SINK_RECIPIENT.to_string(),
+            amount: 10_000,
+        })
+        .expect("fund sink");
+        let sink_batch = data_dir.join("fund-sink.batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch sink");
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch,
+            certificate_file: None,
+        })
+        .expect("apply sink");
+
+        let alice = create_funded_key(&data_dir, "alice", 200_000);
+        let bob = create_funded_key(&data_dir, "bob", 200_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        let mut alice_entries = Vec::new();
+        for seq in 1..=3u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &alice,
+                SINK_RECIPIENT.to_string(),
+                1_000,
+                seq,
+            )
+            .expect("sign alice transfer");
+            let receipt = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt.accepted, "{receipt:?}");
+            alice_entries.push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+        // Alice seq 4 asks for 198_000 (< initial 200_000 balance, but exceeding
+        // her remaining balance/reserve after seq 1..=3 execute cumulatively).
+        let alice_overdraft = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            198_000,
+            4,
+        )
+        .expect("sign alice overdraft");
+        let alice_overdraft_entry =
+            MempoolEntry::new(transfer_tx_id(&alice_overdraft), alice_overdraft);
+
+        let mut bob_entries = Vec::new();
+        for seq in 1..=2u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &bob,
+                SINK_RECIPIENT.to_string(),
+                500,
+                seq,
+            )
+            .expect("sign bob transfer");
+            let receipt = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt.accepted, "{receipt:?}");
+            bob_entries.push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+
+        // Deliberately scramble each sender's sequences while interleaving alice and bob:
+        // [alice:3, bob:2, alice:1, bob:1, alice:4(overdraft), alice:2]
+        let mut mempool = MempoolState::empty();
+        mempool.pending.push(alice_entries[2].clone());
+        mempool.pending.push(bob_entries[1].clone());
+        mempool.pending.push(alice_entries[0].clone());
+        mempool.pending.push(bob_entries[0].clone());
+        mempool.pending.push(alice_overdraft_entry);
+        mempool.pending.push(alice_entries[1].clone());
+        store
+            .write_mempool(&mempool)
+            .expect("write scrambled mempool");
+
+        let batch_file = data_dir.join("ordered.batch.json");
+        let batch = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: 16,
+            },
+            Some(2_000_000),
+        )
+        .expect("batch scrambled sequences");
+
+        // All 5 valid transfers execute in one block in slot-preserving ascending
+        // sequence order, and alice:4 is rejected by cumulative balance checks.
+        let ordered_pairs: Vec<(String, u64)> = batch
+            .transactions
+            .iter()
+            .map(|tx| (tx.unsigned.from.clone(), tx.unsigned.sequence))
+            .collect();
+        assert_eq!(
+            ordered_pairs,
+            vec![
+                (alice.address.clone(), 1),
+                (bob.address.clone(), 1),
+                (alice.address.clone(), 2),
+                (bob.address.clone(), 2),
+                (alice.address.clone(), 3),
+            ]
+        );
+        assert!(
+            store
+                .read_mempool()
+                .expect("mempool after batch")
+                .is_empty(),
+            "accepted and overdraft entries should both be removed from mempool"
+        );
+
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply ordered batch");
+        assert_eq!(receipts.len(), 5);
+        assert!(receipts.iter().all(|receipt| receipt.accepted));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn prune_unexecutable_sorts_same_sender_sequences_without_dropping_valid_entries() {
+        let data_dir = init_single_node("prune-sort");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let bob = create_funded_key(&data_dir, "bob", 500_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        let a1 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            1,
+        )
+        .expect("a1");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &a1,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+        let a2 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            2,
+        )
+        .expect("a2");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &a2,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+        let b1 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &bob,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            1,
+        )
+        .expect("b1");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &b1,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+
+        let mut mempool = MempoolState::empty();
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&a2), a2));
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&b1), b1));
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&a1), a1));
+        store
+            .write_mempool(&mempool)
+            .expect("write scrambled mempool");
+
+        let removed = prune_unexecutable_mempool_entries(&data_dir).expect("prune");
+        assert_eq!(removed, 0, "valid out-of-order entries must not be dropped");
+
+        let repaired = store.read_mempool().expect("repaired mempool");
+        let ordered_pairs: Vec<(String, u64)> = repaired
+            .pending
+            .iter()
+            .map(|entry| {
+                (
+                    entry.transfer.unsigned.from.clone(),
+                    entry.transfer.unsigned.sequence,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ordered_pairs,
+            vec![
+                (alice.address.clone(), 1),
+                (bob.address.clone(), 1),
+                (alice.address.clone(), 2),
+            ]
+        );
+        verify_mempool(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("repaired mempool must verify cleanly");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn byte_cap_overflow_preserves_remaining_entries_across_families() {
+        let data_dir = init_single_node("cross-family-cap");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let bob = create_funded_key(&data_dir, "bob", 500_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        // Queue 2 plain transfers for alice (seq 1, 2) and 2 payment_v2 entries for
+        // bob (seq 1, 2) in the same mempool.
+        let mut mempool = MempoolState::empty();
+        for seq in 1..=2u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &alice,
+                SINK_RECIPIENT.to_string(),
+                1_000,
+                seq,
+            )
+            .expect("alice transfer");
+            assert!(
+                execute_transfer_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &tx,
+                    block_height,
+                    compatibility,
+                )
+                .accepted
+            );
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+        for seq in 1..=2u64 {
+            let payment = sign_payment_v2(
+                &genesis,
+                &dry_run_ledger,
+                &bob,
+                SINK_RECIPIENT,
+                1_000,
+                seq,
+                "aabbccdd",
+            );
+            assert!(
+                execute_payment_v2_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &payment,
+                    block_height,
+                    compatibility,
+                )
+                .accepted
+            );
+            mempool.pending_payment_v2.push(MempoolPaymentV2Entry::new(
+                payment_v2_tx_id(&payment),
+                payment,
+            ));
+        }
+        store.write_mempool(&mempool).expect("write mixed mempool");
+
+        // First, overflow inside the `pending` transfer family (cap fits only 1
+        // transfer): verify both the second transfer AND both payment_v2 entries
+        // remain intact in mempool, then restore the full mixed mempool.
+        let t1_bytes = escaped_json_entry_bytes(&mempool.pending[0].transfer).expect("t1 bytes");
+        let cap_for_one = 1024 + t1_bytes;
+        let single_family_overflow_file = data_dir.join("mixed-overflow-transfer.batch.json");
+        let batch_zero = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: single_family_overflow_file,
+                max_transactions: 16,
+            },
+            Some(cap_for_one),
+        )
+        .expect("single transfer cap batch");
+        assert_eq!(batch_zero.transactions.len(), 1);
+        assert!(batch_zero.payments_v2.is_empty());
+        let after_zero = store
+            .read_mempool()
+            .expect("mempool after transfer-family overflow");
+        assert_eq!(
+            after_zero.pending.len(),
+            1,
+            "second transfer must remain queued after byte-cap overflow"
+        );
+        assert_eq!(after_zero.pending[0].transfer.unsigned.sequence, 2);
+        assert_eq!(
+            after_zero.pending_payment_v2.len(),
+            2,
+            "all payment_v2 entries must remain queued when transfer family overflows byte cap"
+        );
+        store
+            .write_mempool(&mempool)
+            .expect("restore mixed mempool");
+
+        // Next, pick a byte cap that fits both transfers + 1 payment_v2,
+        // overflowing on the second payment_v2.
+        let t2_bytes = escaped_json_entry_bytes(&mempool.pending[1].transfer).expect("t2 bytes");
+        let p1_bytes =
+            escaped_json_entry_bytes(&mempool.pending_payment_v2[0].payment).expect("p1 bytes");
+        let cap_for_three = 1024 + t1_bytes + t2_bytes + p1_bytes;
+
+        let batch_one_file = data_dir.join("mixed-1.batch.json");
+        let batch_one = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_one_file.clone(),
+                max_transactions: 16,
+            },
+            Some(cap_for_three),
+        )
+        .expect("mixed batch one");
+        assert_eq!(batch_one.transactions.len(), 2);
+        assert_eq!(batch_one.payments_v2.len(), 1);
+
+        let after_one = store.read_mempool().expect("mempool after batch one");
+        assert!(after_one.pending.is_empty());
+        assert_eq!(
+            after_one.pending_payment_v2.len(),
+            1,
+            "overflowing payment_v2 entry must remain queued"
+        );
+        assert_eq!(after_one.pending_payment_v2[0].payment.unsigned.sequence, 2);
+
+        let receipts_one = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_one_file,
+            certificate_file: None,
+        })
+        .expect("apply mixed batch one");
+        assert_eq!(receipts_one.len(), 3);
+        assert!(receipts_one.iter().all(|receipt| receipt.accepted));
+
+        // Now verify the second payment_v2 batches and applies cleanly.
+        let batch_two_file = data_dir.join("mixed-2.batch.json");
+        let batch_two = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_two_file.clone(),
+                max_transactions: 16,
+            },
+            Some(cap_for_three),
+        )
+        .expect("mixed batch two");
+        assert!(batch_two.transactions.is_empty());
+        assert_eq!(batch_two.payments_v2.len(), 1);
+        assert_eq!(batch_two.payments_v2[0].unsigned.sequence, 2);
+        assert!(store.read_mempool().expect("final mempool").is_empty());
+
+        let receipts_two = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_two_file,
+            certificate_file: None,
+        })
+        .expect("apply mixed batch two");
+        assert_eq!(receipts_two.len(), 1);
+        assert!(receipts_two[0].accepted);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn retaining_mempool_batch_keeps_selected_entries_and_admits_next_sender_sequence() {
+        let data_dir = init_single_node("retain-pending");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let alice_key_file = data_dir.join("alice.key.json");
+
+        let tx1 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(alice_key_file.clone()),
+            to: SINK_RECIPIENT.to_string(),
+            amount: 1_000,
+        })
+        .expect("admit tx1");
+        assert_eq!(tx1.transfer.unsigned.sequence, 1);
+
+        // Inject an unexecutable entry (sequence gap) alongside tx1 to verify
+        // retaining batch selection still prunes invalid entries while keeping
+        // selected in-flight entries.
+        let genesis = store.read_genesis().expect("genesis");
+        let ledger = read_fastpay_ledger(&store).expect("ledger");
+        let invalid_tx = build_signed_transfer_for_key(
+            &genesis,
+            &ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            99,
+        )
+        .expect("build invalid seq 99");
+        let invalid_tx_id = transfer_tx_id(&invalid_tx);
+        let mut seeded = store.read_mempool().expect("mempool");
+        seeded
+            .pending
+            .push(MempoolEntry::new(invalid_tx_id.clone(), invalid_tx));
+        store.write_mempool(&seeded).expect("write seeded mempool");
+
+        let batch_file = data_dir.join("retained.batch.json");
+        let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: 8,
+            },
+            Some(2_000_000),
+        )
+        .expect("create retaining batch");
+        assert_eq!(batch.transactions.len(), 1);
+        assert_eq!(transfer_tx_id(&batch.transactions[0]), tx1.tx_id);
+
+        let after_batch = store.read_mempool().expect("mempool after retaining batch");
+        assert_eq!(
+            after_batch.pending.len(),
+            1,
+            "selected tx1 must stay pending while invalid seq 99 is dropped"
+        );
+        assert_eq!(after_batch.pending[0].tx_id, tx1.tx_id);
+        let base_seq = ledger
+            .account(&alice.address)
+            .expect("alice account")
+            .sequence;
+        assert_eq!(
+            next_pending_sender_sequence(&after_batch, &alice.address, base_seq)
+                .expect("next pending sequence"),
+            2
+        );
+
+        // While tx1 is still in-flight, admitting tx2 uses sequence 2 cleanly.
+        let tx2 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(alice_key_file),
+            to: SINK_RECIPIENT.to_string(),
+            amount: 1_000,
+        })
+        .expect("admit tx2 while tx1 is in-flight");
+        assert_eq!(tx2.transfer.unsigned.sequence, 2);
+
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply batch containing tx1");
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted);
+
+        let pruned = prune_unexecutable_mempool_entries(&data_dir).expect("post-commit prune");
+        assert_eq!(pruned, 1, "post-commit prune must drop committed tx1");
+        let after_prune = store.read_mempool().expect("mempool after prune");
+        assert_eq!(after_prune.pending.len(), 1);
+        assert_eq!(after_prune.pending[0].tx_id, tx2.tx_id);
+        verify_mempool(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("remaining mempool must verify cleanly");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn prune_unexecutable_mempool_entries_purges_committed_idempotent_fastlane_primary() {
+        for (label, transactional) in [
+            ("fastlane-idempotent-legacy", false),
+            ("fastlane-idempotent-redb", true),
+        ] {
+            let data_dir = fresh_mempool_test_dir(label);
+            if transactional {
+                init_consensus_v2(InitConsensusV2Options {
+                    data_dir: data_dir.clone(),
+                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
+                    node_id: "validator-0".to_string(),
+                    validator_count: 4,
+                    activation_height: 100,
+                    storage_activation_height: Some(1),
+                })
+                .expect("init transactional node");
+            } else {
+                init(InitOptions {
+                    data_dir: data_dir.clone(),
+                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
+                    node_id: "validator-0".to_string(),
+                    validator_count: 4,
+                })
+                .expect("init legacy node");
+            }
+
+            let store = NodeStore::new(&data_dir);
+            let genesis = store.read_genesis().expect("genesis");
+            let genesis_digest: [u8; 48] = hex_to_bytes(&genesis_hash(&genesis))
+                .expect("genesis hash bytes")
+                .try_into()
+                .expect("48-byte genesis hash");
+            let keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
+                .expect("validator keys");
+            let mut validators = keys
+                .validators
+                .iter()
+                .map(|record| postfiat_types::FastSwapValidatorV1 {
+                    validator_id: record.node_id.clone(),
+                    public_key: hex_to_bytes(&record.public_key_hex).expect("pubkey"),
+                })
+                .collect::<Vec<_>>();
+            validators.sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
+            let mut committee = postfiat_types::FastSwapCommitteeV1 {
+                domain: postfiat_types::FastSwapCommitteeDomainV1 {
+                    chain: postfiat_types::FastSwapChainDomainV1 {
+                        chain_id: genesis.chain_id.clone(),
+                        genesis_hash: postfiat_types::FastSwapOpaqueHashV1(genesis_digest),
+                        protocol_version: genesis.protocol_version,
+                    },
+                    fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_V1,
+                    committee_epoch: 1,
+                    committee_root: postfiat_types::FastSwapCommitteeRootV1::ZERO,
+                    validator_count: 4,
+                    quorum: 3,
+                },
+                validators,
+            };
+            committee.domain.committee_root = committee.computed_root().expect("committee root");
+
+            if transactional {
+                let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+                    issuer_approvals: Vec::new(),
+                    committee: committee.clone(),
+                    asset_rules: Vec::new(),
+                    policies: Vec::new(),
+                    activation_height: 20,
+                };
+                let payload_file = data_dir.join("fastswap-bootstrap-payload.json");
+                fs::write(
+                    &payload_file,
+                    serde_json::to_vec_pretty(&payload).expect("serialize bootstrap payload"),
+                )
+                .expect("write bootstrap payload");
+                let amendment_file = data_dir.join("fastswap-bootstrap-amendment.json");
+                let gov_batch_file = data_dir.join("fastswap-bootstrap-batch.json");
+                let validator_ids = (0..4)
+                    .map(|index| format!("validator-{index}"))
+                    .collect::<Vec<_>>();
+                create_fastswap_governance_bootstrap(FastSwapGovernanceBootstrapOptions {
+                    data_dir: data_dir.clone(),
+                    validators: validator_ids.clone(),
+                    support: validator_ids,
+                    activation_height: 1,
+                    veto_until_height: 0,
+                    paused: false,
+                    payload_file,
+                    amendment_file,
+                    batch_file: gov_batch_file.clone(),
+                })
+                .expect("create fastswap bootstrap batch");
+                let gov_receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: gov_batch_file,
+                    certificate_file: None,
+                })
+                .expect("apply fastswap bootstrap");
+                assert!(
+                    gov_receipts.iter().all(|receipt| receipt.accepted),
+                    "{label}: bootstrap receipts must succeed: {gov_receipts:?}"
+                );
+                assert!(
+                    store
+                        .transactional_storage_active()
+                        .expect("transactional active check"),
+                    "{label}: redb transactional storage must be active after block 1"
+                );
+            } else {
+                let mut ledger = store.read_ledger().expect("ledger");
+                ledger.fastswap_committees.push(committee.clone());
+                store.write_ledger(&ledger).expect("write committee ledger");
+            }
+
+            let action = postfiat_types::FastLaneControlActionV1::ActivateProtocol {
+                activation_height: 20,
+            };
+            let action_digest = action.digest().expect("action digest");
+            let votes = keys
+                .validators
+                .iter()
+                .take(3)
+                .map(|record| {
+                    let mut vote = postfiat_types::FastLaneControlVoteV1 {
+                        committee: committee.domain.clone(),
+                        action_digest,
+                        validator_id: record.node_id.clone(),
+                        signature: Vec::new(),
+                    };
+                    let private_key = hex_to_bytes(&record.private_key_hex).expect("privkey");
+                    vote.signature = ml_dsa_65_sign_with_context(
+                        &private_key,
+                        &vote.signing_bytes().expect("vote bytes"),
+                        postfiat_types::FASTLANE_CONTROL_CONTEXT_V1,
+                    )
+                    .expect("sign control vote");
+                    vote
+                })
+                .collect();
+            let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+                operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+                    certificate: postfiat_types::FastLaneControlCertificateV1 { action, votes },
+                },
+            };
+
+            let entry =
+                admit_fastlane_primary_to_mempool(&data_dir, tx.clone()).expect("admit control tx");
+            let batch_file = data_dir.join("fastlane-control.batch.json");
+            let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: batch_file.clone(),
+                    max_transactions: 8,
+                },
+                Some(2_000_000),
+            )
+            .expect("create retaining batch for fastlane control");
+            assert_eq!(batch.fastlane_primary_transactions.len(), 1);
+            assert_eq!(
+                store
+                    .read_mempool()
+                    .expect("mempool after retaining batch")
+                    .pending_fastlane_primary
+                    .len(),
+                1,
+                "{label}: retaining batch must leave fastlane entry pending until commit"
+            );
+
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("commit fastlane control batch");
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted, "{label}: {receipts:?}");
+            assert_eq!(receipts[0].tx_id, entry.tx_id);
+
+            // Prove dry-run execution alone still accepts this idempotent op on
+            // the post-commit ledger, so committed-receipt pruning is required.
+            let mut post_commit_ledger = admission_base_ledger(&store).expect("post-commit ledger");
+            let next_height =
+                next_block_height_from_chain_tip(&store, &genesis).expect("next height");
+            let compat = asset_execution_compatibility_from_store(&store).expect("compat");
+            let dry_run = execute_fastlane_primary_for_chain_with_compatibility(
+                &genesis,
+                &mut post_commit_ledger,
+                &tx,
+                next_height,
+                compat,
+            );
+            assert!(
+                dry_run.accepted,
+                "{label}: ActivateProtocol must remain dry-run idempotent after commit"
+            );
+
+            // 1. prune_unexecutable_mempool_entries must purge the committed entry.
+            let removed = prune_unexecutable_mempool_entries(&data_dir).expect("prune committed");
+            assert_eq!(
+                removed, 1,
+                "{label}: committed idempotent FastLane entry must be pruned"
+            );
+            assert!(
+                store
+                    .read_mempool()
+                    .expect("mempool after prune")
+                    .is_empty(),
+                "{label}: mempool must be empty after pruning committed FastLane entry"
+            );
+
+            // 2. If re-inserted into mempool.json, retaining batch selection must
+            // refuse to re-select it and drop it as consumed.
+            let mut stale_mempool = MempoolState::empty();
+            stale_mempool.pending_fastlane_primary.push(entry);
+            store
+                .write_mempool(&stale_mempool)
+                .expect("re-insert committed entry");
+            let retry = create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: data_dir.join("fastlane-retry.batch.json"),
+                    max_transactions: 8,
+                },
+                Some(2_000_000),
+            );
+            assert!(
+                retry
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "{label}: already-committed FastLane entry must not be re-selected: {retry:?}"
+            );
+            assert!(
+                store
+                    .read_mempool()
+                    .expect("mempool after skipped re-selection")
+                    .is_empty(),
+                "{label}: skipped committed entry must be purged from mempool"
+            );
+
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+    }
+
+    #[test]
+    fn is_tx_committed_handles_missing_legacy_receipts_only_when_receipt_count_is_zero() {
+        let data_dir = init_single_node("missing-legacy-receipts");
+        let store = NodeStore::new(&data_dir);
+        let receipts_path = data_dir.join(RECEIPTS_FILE);
+        let _ = fs::remove_file(&receipts_path);
+        assert!(!receipts_path.exists());
+
+        // With chain_tip.receipt_count == 0, missing receipts.json is treated as empty.
+        let mut legacy_ids = None;
+        assert!(
+            !is_tx_committed(&store, None, &mut legacy_ids, "tx-zero-receipts")
+                .expect("zero-receipt store without receipts.json must succeed")
+        );
+
+        // With chain_tip.receipt_count > 0, missing receipts.json must fail closed.
+        let mut tip = store.read_chain_tip().expect("read chain tip");
+        tip.receipt_count = 1;
+        store.write_chain_tip(&tip).expect("write nonzero tip");
+        let mut legacy_ids = None;
+        let error = is_tx_committed(&store, None, &mut legacy_ids, "tx-nonzero-receipts")
+            .expect_err("nonzero-receipt store without receipts.json must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

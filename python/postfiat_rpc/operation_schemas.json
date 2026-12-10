@@ -1,6 +1,7 @@
 {
  "operations": {
   "account_set": "AccountSetOperation",
+  "appoint_everyday_key": "EverydayKeyAppointment",
   "asset_burn": "AssetBurnOperation",
   "asset_clawback": "AssetClawbackOperation",
   "asset_create": "AssetCreateOperation",
@@ -11,6 +12,7 @@
   "escrow_finish": "EscrowFinishOperation",
   "external_lane_export_v1": "ExternalLaneExportOperationV1",
   "external_lane_release_v1": "ExternalLaneReleaseOperationV1",
+  "fund_protection": "FundProtection",
   "fx_fix_pause_v1": "FxFixPauseOperationV1",
   "fx_fix_register_v1": "FxFixRegisterOperationV1",
   "fx_fix_reservation_create_v1": "FxFixReservationCreateOperationV1",
@@ -51,6 +53,10 @@
   "pftl_uniswap_route_init": "PftlUniswapRouteInitOperation",
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
+  "recover_owned_object_v1": "RecoverOwnedObject",
+  "replace_everyday_key": "EverydayKeyAppointment",
+  "root_native_payment": "RootPayment",
+  "set_fastpay_guard": "FastPayGuardEdit",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
   "vault_bridge_bucket_impair": "VaultBridgeBucketImpairOperation",
@@ -76,6 +82,7 @@
    "clear_flags": "int"
   },
   "AssetBurnOperation": {
+   "orchard_delivery": "option",
    "owner": "required",
    "issuer": "required",
    "asset_id": "required",
@@ -88,7 +95,11 @@
    "amount": "required",
    "offer_ids": "vec",
    "escrow_ids": "vec",
-   "include_bridge_hold": "bool"
+   "include_bridge_hold": "bool",
+   "owned_inputs": [
+    "vec",
+    "OwnedObjectRef"
+   ]
   },
   "AssetCreateOperation": {
    "issuer": "required",
@@ -189,6 +200,14 @@
    "handoff_controller_code_hash": "required",
    "wrapped_navcoin_code_hash": "required"
   },
+  "EverydayKeyAppointment": {
+   "everyday_scheme": "option",
+   "initial_limit": "option",
+   "account": "required",
+   "epoch": "required",
+   "consent_signature_base64": "required",
+   "everyday_public_key_base64": "required"
+  },
   "ExternalLaneExportOperationV1": {
    "sender": "required",
    "lane_id": "required",
@@ -208,10 +227,21 @@
     "EthereumExternalEventProofV1"
    ]
   },
+  "FastPayGuardEdit": {
+   "limit": "option",
+   "account": "required",
+   "epoch": "required",
+   "enabled": "required"
+  },
   "FastSwapChainDomainV1": {
    "chain_id": "required",
    "genesis_hash": "required",
    "protocol_version": "required"
+  },
+  "FundProtection": {
+   "funder": "required",
+   "recipient": "required",
+   "amount": "required"
   },
   "FxFixPacketV1": {
    "version": "required",
@@ -546,6 +576,10 @@
    "pruner": "required",
    "offer_ids": "required"
   },
+  "OwnedObjectRef": {
+   "id": "required",
+   "version": "required"
+  },
   "PaymentMemo": {
    "memo_type": "str",
    "memo_format": "str",
@@ -760,6 +794,32 @@
    "route_id": "required",
    "paused": "required"
   },
+  "RecoverOwnedObject": {
+   "rebind_descriptor": "option",
+   "account": "required",
+   "epoch": "required",
+   "input": [
+    "required",
+    "OwnedObjectRef"
+   ],
+   "asset": "required",
+   "amount": "required"
+  },
+  "RootBusinessAuthorization": {
+   "epoch": "required",
+   "everyday_approval": "option"
+  },
+  "RootPayment": {
+   "account": "required",
+   "epoch": "required",
+   "recipient": "required",
+   "amount": "required",
+   "memos": [
+    "vec",
+    "PaymentMemo"
+   ],
+   "everyday_approval": "option"
+  },
   "SolanaProofOperation": {
    "submitter": "required",
    "profile_hash": "required",
@@ -943,6 +1003,11 @@
    ]
   },
   "VaultBridgeWithdrawalExecutionAttestation": {
+   "observer_scheme": "option",
+   "account_grant": [
+    "option",
+    "WithdrawalObserverGrant"
+   ],
    "attestor": "required",
    "observation_root": "required",
    "signature_hex": "required",
@@ -965,6 +1030,13 @@
    "tx_hash": "required",
    "log_index": "required",
    "confirmation_depth": "int"
+  },
+  "WithdrawalObserverGrant": {
+   "authority": [
+    "required",
+    "RootBusinessAuthorization"
+   ],
+   "expires_at_height": "required"
   },
   "YoloTargetPublicValuesV1": {
    "schema": "required",

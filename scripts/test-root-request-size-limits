@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Exercise request size limits on a disposable loopback node."""
+
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def archive_requests(archive):
+    batches, _ = json.JSONDecoder().raw_decode(archive.read_text())
+    assets = []
+    shielded = []
+    for entry in batches["batches"]:
+        raw = entry["payload_json"]
+        if not raw.lstrip().startswith("{"):
+            continue
+        batch = json.loads(raw)
+        if entry["batch_kind"] == "shielded" and not any(
+            "pq" in action.get("kind", "") for action in batch.get("actions", [])
+        ):
+            shielded.append(encode(batch))
+        for tx in batch.get("asset_transactions", []):
+            if tx["unsigned"]["transaction_kind"] == "solana_bridge_proof_v1":
+                assets.append(encode(tx))
+    return max(assets, key=len).decode(), max(shielded, key=len).decode()
+
+
+def run(node, directory, archive):
+    chain = directory / "chain"
+    genesis = directory / "genesis.json"
+    # Public SLH-DSA test key. These size requests do not submit governance actions.
+    governor = {"id": "request-governor", "public_key_hex": (
+        "dda0b1302160c4c0c27396c701f8df45a120a96053a51901734f639897c9fa9e"
+        "9b5d970152a46c72d719495963c8a8025a42e66d1b7f66a6ab34e8ecc1869a52")}
+    genesis.write_bytes(encode({"chain_id": "request-size-test", "protocol_version": 1,
+                                "validator_count": 1, "native_supply_atoms": 1000000000,
+                                "replicated_state_v2_activation_height": 0,
+                                "root_account_hash": "SHA3-384",
+                                "account_governance": {"members": [governor], "threshold": 1}}))
+    subprocess.run([node, "init", "--data-dir", chain, "--genesis-file", genesis,
+                    "--faucet-key-output", directory / "fixture-root"], check=True,
+                   stdout=subprocess.DEVNULL)
+    topology = directory / "topology.json"
+    subprocess.run([node, "topology", "--genesis-file", genesis, "--output", topology],
+                   check=True, stdout=subprocess.DEVNULL)
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    ready = directory / "ready.json"
+    kib = 1024
+    asset, shielded = archive_requests(archive)
+    fixture = Path(__file__).resolve().parents[1] / "crates/node/tests/fixtures/fastswap-committee-migration/7.2-activate-committee.fastlane-primary.json"
+    activate = encode(json.loads(fixture.read_text())).decode()
+    cases = [
+        ("mempool_submit_fastlane_primary", "fastlane_primary_json", 256 * kib, activate, "InvalidControlCertificate"),
+        ("mempool_submit_signed_asset_transaction", "signed_asset_transaction_json", 128 * kib, asset, "chain domain does not match local node"),
+        ("shield_batch_finality", "batch_json", 8 * 1024 * kib, shielded, "shielded batch id mismatch"),
+    ]
+    with subprocess.Popen([node, "rpc-serve", "--unsafe-devnet-json-storage", "--data-dir", chain,
+                           "--spool-dir", directory / "spool", "--ready-file", ready,
+                           "--allow-mempool-submit", "--allow-mempool-submit-finality",
+                           "--finality-topology", topology,
+                           "--port", str(port), "--max-requests", str(len(cases)),
+                           "--bind-host", "127.0.0.1", "--timeout-ms", "15000"],
+                          stdout=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("loopback RPC did not start")
+                time.sleep(0.05)
+            failed = []
+            for method, field, limit, value, expected in cases:
+                params = {field: ""}
+                request = {"version": "postfiat-local-rpc-v1", "id": "size",
+                           "method": method, "params": params}
+                params[field] = value
+                size = min(limit, len(value) + 8 * 1024 * kib - len(encode(request)))
+                assert len(value) <= size
+                params[field] = value.ljust(size)
+                body = encode(request) + b"\n"
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                        client.sendall(body)
+                        response = json.loads(client.makefile("rb").readline())
+                    code = (response.get("error") or {}).get("code")
+                    message = (response.get("error") or {}).get("message", "")
+                    print(method, len(value), len(body) - 1, code, message[:320], flush=True)
+                    if response["id"] != "size" or expected not in message:
+                        failed.append(method)
+                except (ConnectionError, ValueError, OSError) as error:
+                    failed.append(method)
+                    print(method, len(body), type(error).__name__, flush=True)
+            if failed:
+                raise AssertionError(f"request size limits: {', '.join(failed)}")
+            if server.wait(timeout=20):
+                raise RuntimeError("loopback RPC exited unsuccessfully")
+        finally:
+            if server.poll() is None:
+                server.terminate()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as scratch:
+        run(str(Path(sys.argv[1]).resolve()), Path(scratch), Path(sys.argv[2]))

@@ -10,7 +10,7 @@ authorization inventory is
 
 | Method | Purpose |
 | --- | --- |
-| `status` | Node status, height, health, and service posture. |
+| `status` | Node status, height, health, and service posture. After FastPay is bootstrapped, `fastpay_committee` compares the FastPay committee with the validator set (`state`: `ok`, `drift`, `stalled` or `inactive`; `spare_signers`; `warning`). See [FastPay recovery](../runbooks/fastpay-committee-recovery.md#operational-limit). |
 | `server_info` | Server metadata and runtime information. |
 | `metrics` | Public node metrics. |
 | `ledger` | Current ledger state summary. |
@@ -33,6 +33,7 @@ authorization inventory is
 | `account` | Account state. |
 | `account_tx` | Bounded account transaction history: transparent rows with native and issued payment memo contents, plus shielded-withdrawal credits. |
 | `account_tx_index_status` | Account-history index readiness. |
+| `block_attendance` | Per height and validator, read from blocks alone (`from_height`, optional `to_height`, up to 2,000 heights): in the block's certificate, carried by a later block as a signed late vote, or absent, with a per-validator summary. Heights above `final_through_height` may still gain a late vote. |
 | `block_vote_records` | The proposer's vote records this node holds for a window of heights (`from_height`, `limit` up to 64): who answered the vote request for each block it proposed, including votes that arrived after the quorum closed. An observation, never read by consensus. |
 
 `rpc-serve` answers `server_info` in-process, from three sources:
@@ -50,11 +51,12 @@ The fields and values are the same as before, with four exceptions:
   same refresh as the status;
 - a failed status read returns `rpc_status_failed`.
 
-Main answers it in-process since `9f76e2e5e`, and every release since
-`main-r64-20261121` carries it, including `04600868`, `2356caf1` (`sol-exit-r3`) and `9dcb689e` (`pq-r3`, running on 27 November). Before
-that, the child-process path took 6.6–14.1 s on the devnet validators
-(2026-11-09). Other reads still start a child process per request; on 23
-November they took 7 to 10 s each on the devnet validators
+As checked on 30 November 2026, the observed `v0.5.0-devnet2` source
+(`9f04bf2a2`) includes the in-process answer introduced by `9f76e2e5e`.
+Before that change, the child-process path took 6.6–14.1 s on the devnet validators
+(2026-11-09). Some reads still use isolated workers; RPC profiles and the
+FastPay resident path have separate behavior. The 23 November observation
+recorded 7 to 10 s reads on the devnet validators
 ([24 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-24.md)).
 The Python client allows 30 s (`SERVER_INFO_TIMEOUT_SECONDS`). The local
 `rpc --method server_info` command still computes the full metrics.
@@ -170,6 +172,17 @@ three fields.
 | `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
 | `consensus_v2_timeout_vote`, `shield_batch_finality` | Share the finality gate and its rate limit (`is_mempool_submit_signed_transfer_finality_method` in `crates/node/src/rpc_cli.rs`). |
 
+On a node whose data directory runs a validator block loop
+(`transport-validator-node`, on `main` since #374; its heartbeat file is
+younger than 60 s), the finality submits above admit the transaction and
+wait, by default up to 120 s
+(`POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS`), until the loop finalizes it,
+then answer in the same shape. `consensus_v2_timeout_vote`,
+`shield_batch_finality` and requests carrying proxy timeout votes or a nonzero
+view are refused with `rpc_validator_loop_active`
+(`rpc_submit_via_validator_loop` in `crates/node/src/validator_loop.rs`).
+Without a loop the methods run their own round as before.
+
 Signed submit methods reject a destination address that is not a canonical
 `pf` + 40 lowercase hex address before admission. The error `code` is
 `invalid_recipient_address`, `invalid_recipient_checksum` or
@@ -238,9 +251,10 @@ Both behaviours are governed; see
 | `fastpay_recovery_committee` | Read the committed FastPay recovery committee (validator ids, ML-DSA-65 public keys, `registry_root`, `valid_from_height`..`new_orders_through_height`) and the recovery policy, with `chain_id`, `genesis_hash` and the `height` read. No params returns the committee admitting new orders (`active: true`); `epoch` returns that epoch, and an epoch the ledger lacks is refused with `fastpay_recovery_committee_unknown_epoch`. Public keys only. |
 | `owned_certificate` | Retrieve a persisted complete certificate by digest or lock ID for permissionless recovery. |
 | `owned_recovery_status` | Read ordered recovery state for a lock ID. |
-| `owned_fence_status` | This validator's ML-DSA-65-signed `FastPayFenceStatusV2` for `lock_id` (the only param), signed under `postfiat-l1-v2/fastpay-fence-status/v2` from certified blocks only: `decision` (`{"confirmed": ...}` or `"cancelled"`), `operation`, `fence_digest` (the apply acknowledgement's `terminal_state_digest`) and `anchored_at_or_before_height` (the lowest certified height at which this validator can show the effect anchored or the cancellation run: the block's height, or its history checkpoint's after a prune), or all four `null` for "not terminal at `observed_height`". Speculative and mempool state never count. Refused with `fastpay_fence_status_signer_unavailable` when rpc-serve signs through `--finality-signer-socket`, and `fastpay_fence_status_not_a_signer` when the node holds no key of the committee. One status proves nothing: the gateway returns every validator's answer, and a client accepts a quorum of distinct members of a committee whose registry root it pinned, with the same decision, operation and fence digest. |
+| `owned_fence_status` | This validator's ML-DSA-65-signed `FastPayFenceStatusV2` for `lock_id` (the only param), signed under `postfiat-l1-v2/fastpay-fence-status/v2` from certified blocks only: `decision` (`{"confirmed": ...}` or `"cancelled"`), `operation`, `fence_digest` (the apply acknowledgement's `terminal_state_digest`) and `anchored_at_or_before_height` (the lowest certified height at which this validator can show the effect anchored or the cancellation run: the block's height, or its history checkpoint's after a prune), or all four `null` for "not terminal at `observed_height`". Speculative and mempool state never count. With `--finality-signer-socket` the signer process signs it after checking it against its own FastPay record; `fastpay_fence_status_signer_unavailable` when that signer refuses or does not answer, and `fastpay_fence_status_not_a_signer` when the node holds no key of the committee. One status proves nothing: the gateway returns every validator's answer, and a client accepts a quorum of distinct members of a committee whose registry root it pinned, with the same decision, operation and fence digest. |
 | `owned_sign_v3` | Persist-before-sign validator vote for a v3 owner-authorized transfer envelope with a derived lock and recovery window. |
 | `owned_apply_v3` | Apply a v3 transfer certificate and return authenticated durable acknowledgements. The wallet requires a cryptographic quorum of acknowledgements before reporting product finality. |
+| `owned_cancel_attest_v3` | This validator's signed cancel attestation (`FastPayCancelAttestationV1`) for an expired v3 order (params `validator_id` and `order_json` or `order_json_gzip_base64`). Before it signs, the validator locks the order's inputs to its lock id in the same table as its votes; it refuses an input already locked to another order, and it waits until exactly one committee can still certify those inputs. From `fastpay_recovery_v2_activation_height` (#366), a cancellation needs a quorum of these from that committee whenever one exists. |
 | `owned_unwrap_sign_v3` | Persist-before-sign validator vote for a v3 signed amount-based unwrap. |
 | `owned_unwrap_apply_v3` | Apply a v3 unwrap certificate with the same quorum-acknowledgement rule. Multiple inputs and one change object are supported up to the protocol cap. |
 | `owned_sign`, `owned_apply` | Versioned legacy signed/certified transfer compatibility below the governed v3 activation boundary. |
@@ -285,7 +299,7 @@ to read the next page. The last page has `next_cursor: null`. A call without
 - `inventory_revision`: `{finalized_height, fastpay_sequence, incarnation}`, read under the same lock as the page, after the read finishes an interrupted ordered commit (as `status` does). `finalized_height` equals `height`; `fastpay_sequence` is the number of FastPay version fences in the view (finalized plus pending effects); `incarnation` is 32 lowercase hex digits naming the data directory's history: random when the directory is created, replaced on every snapshot import (`snapshot-import`), kept across restarts, stored beside the node state and never replicated or exported. Compare two answers as (`finalized_height`, `fastpay_sequence`) only when both carry the same `node_id` and `incarnation`: at one height the sequence only grows with each applied effect; a pending minority effect is dropped only when a new height finalizes. A restore other than a snapshot import (copying an older data directory) keeps the copied incarnation: delete `inventory-incarnation` in the restored directory so the node starts a new one.
 - `inventory_revision_unavailable`: present instead of `inventory_revision` when the server can change objects without advancing it. `rpc-serve` sends `legacy_owned_applies_enabled` while its owned lane admits the legacy (non-v3) `owned_apply` and `owned_unwrap_apply`, which change objects without a FastPay fence; that is the default lane, so today only `--disable-owned-lane` servers send the revision. The local `owned-objects` command and `rpc --method owned_objects` report the data directory's revision when given `--include-inventory-revision`.
 - `node_id`: the answering node's id (`status.node_id`). A snapshot import keeps the snapshot's id unless `--node-id` names another; restore a validator under its own id. Older nodes send none of these fields; the Rust validator and the Python client (`owned_objects_revision`) accept them as optional (an `incarnation` must be 32 lowercase hex digits; a reason never comes beside a revision), and `owned_objects_all` returns the last page's revision (its pages are bound by `view_digest`, not by one revision). The gateway's fleet feed (`wallet_subscribe`) sends `include_inventory_revision: true` and leaves `node_id`, `inventory_revision` and `inventory_revision_unavailable` out of its grouping key, since they differ per validator and per server configuration; validators still agree on everything else (objects, paging fields, `view_digest`). The agreed `owned` answer carries none of them; `sources.owned.fleet_revisions` lists each agreeing validator's `{endpoint_validator_id, node_id, inventory_revision}`: `endpoint_validator_id` is the gateway's configured id for the endpoint it asked, `node_id` is the node's own claim and is not authenticated. A node sending no pair or a malformed one (an unclean id, a revision that is not two exact unsigned integers, a `finalized_height` other than the page `height`, a malformed `incarnation`) has no entry; a well-formed `incarnation` passes on inside `inventory_revision`. A change in this list alone sends a `wallet_update`. The web wallet does not order answers by them yet.
-- `storage_writer_busy`: like `status`, this read takes the transactional store lease and finishes an interrupted ordered commit, so while another process holds the writer the node retries for up to 20 s (`POSTFIAT_STORAGE_WRITER_LEASE_DEADLINE_MS`) and then answers `storage_writer_busy`. The gateway does not retry it (nor for `status`); the fleet feed's majority does not need the busy validator.
+- `storage_writer_busy`: this read takes the transactional store lease and finishes an interrupted ordered commit, so while another process holds the writer the node retries for up to 20 s (`POSTFIAT_STORAGE_WRITER_LEASE_DEADLINE_MS`) and then answers `storage_writer_busy`. `status` and `server_info` read the store the same way, and `fastpay_recovery_committee` reads it under the ordered-commit lock without finishing a commit, only when the commit's read summary does not name the current tip (`rpc_read_summary.v1`, [state and storage](../architecture/state-and-storage.md)). The gateway does not retry it (nor for `status`); the fleet feed's majority does not need the busy validator.
 
 The node keeps no snapshot per client: a cursor names a position in the order
 and the view it was issued from, so validators hold no per-client state. When

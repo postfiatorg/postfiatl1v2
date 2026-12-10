@@ -141,18 +141,18 @@ Then open `http://127.0.0.1:8088/`. The site is configured in
 
 | Path | Contents |
 | --- | --- |
-| [crates/](crates/) | Rust workspace: types, crypto provider, execution, ordering, consensus and Cobalt, storage, network, privacy/Orchard, node, RPC SDK, bridge and proof crates |
+| [crates/](crates/README.md) | 32 Rust workspace crates (protocol types, PQ crypto provider, deterministic execution, ordering, Cobalt governance, keyed state engine, transactional storage, network, Orchard & Binius privacy, node, RPC SDK, WASM wallet, bridge/proof crates, and verification harnesses), plus three Forge Solidity contract directories |
 | [python/](python/) | Python RPC client and wallet helpers (`postfiat_rpc`), operational safety tools (`postfiat_ops`), tests |
-| [scripts/](scripts/) | Build checks, local node and devnet, release, evidence and docs scripts |
+| [scripts/](scripts/) | Build checks, lint debt inventory (`scripts/lint-debt-report`), local node and devnet, release, evidence and docs scripts |
 | [tools/](tools/) | Standalone tools and kits: the open NAV reserve-proof kit, provers, signer and validator-binding helpers, and the read-only NAV proof watchdog ([tools/nav-proof-watch](tools/nav-proof-watch/README.md)) |
-| [docs/](docs/) | Documentation source for the MkDocs site |
+| [docs/](docs/) | Documentation source for the MkDocs site (curated reference in [mkdocs.yml](mkdocs.yml); dated records under `docs/archive/`, `docs/handoffs/`, `docs/status/`, `docs/review/`) |
 | [wallet-web/](wallet-web/), [wallet-extension/](wallet-extension/), [wallet-proxy/](wallet-proxy/) | Browser wallet, Chrome extension wallet, wallet RPC proxy |
 | [programs/](programs/) | SP1 guest programs for bridge ingress, egress and receipt proofs |
-| [third_party/](third_party/) | Vendored `fips204` (ML-DSA) and `halo2_proofs` sources |
+| [third_party/](third_party/) | Vendored `fips204` (ML-DSA), `fips205` (SLH-DSA), `imbl-sized-chunks`, and `halo2_proofs` sources |
 | [systemd/](systemd/) | Example service units |
 | [deployments/](deployments/), [benchmarks/](benchmarks/) | Internal engineering records: per-release deployment records and benchmark or campaign packets |
 
-More detail: [Repo Map](docs/start/repo-map.md).
+More detail: [Repo Map](docs/start/repo-map.md), [Workspace Crates](crates/README.md), and [Code Quality Baseline](docs/status/code-quality-baseline.md).
 
 ## Security, contributing and license
 

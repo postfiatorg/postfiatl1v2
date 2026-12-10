@@ -2,6 +2,7 @@
 set -euo pipefail
 
 DATA_DIR="${DATA_DIR:-.postfiat/node0}"
+FAUCET_KEY_FILE="${FAUCET_KEY_FILE:-${DATA_DIR%/}.faucet_key.json}"
 TO="${TO:-pfrecipient000000000000000000000000000000}"
 AMOUNT="${AMOUNT:-100}"
 
@@ -20,6 +21,7 @@ batch_file="$batch_dir/transfer-$(date +%s%N).json"
 
 cargo run -p postfiat-node --bin postfiat-node -- batch-transfer \
   --data-dir "$DATA_DIR" \
+  --key-file "$FAUCET_KEY_FILE" \
   --to "$TO" \
   --amount "$AMOUNT" \
   --batch-file "$batch_file" >/dev/null

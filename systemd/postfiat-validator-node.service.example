@@ -1,0 +1,55 @@
+[Unit]
+Description=PostFiat validator: transport service plus block loop (makes blocks, skips a dead proposer)
+After=network-online.target postfiat-validator-0-signer.service
+Requires=postfiat-validator-0-signer.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Replaces postfiat-validator-transport.service on a validator that drives the
+# chain itself. Use the separate signer and transactional storage described
+# in docs/runbooks/public-rpc-operator-policy.md. Do not run both on one data directory. rpc-serve keeps running
+# beside it: while this loop's heartbeat file is fresh, its finality submits
+# admit the transaction and wait for the loop instead of running a round.
+
+[Service]
+Type=simple
+User=postfiat
+Group=postfiat
+SupplementaryGroups=postfiat-signer-clients
+ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-node --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl --heartbeat-ms 300000 --view-timeout-ms 30000 --max-view-timeout-ms 300000
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/postfiat/validator-0 /var/log/postfiat
+UMask=0077
+LimitNOFILE=65536
+LimitCORE=0
+# Threads: up to 256 open transport connections, 4 to 6 per peer at a leader
+# turn (prepare, precommit, late prepare, late-vote relay, clock-field fetch,
+# deliveries kept up to 90 s, the loop's per-peer queue), and about 64 others:
+# 256 + 6 x 24 + 64 = 464 at 25 validators, 256 + 6 x 99 + 64 = 914 at 100.
+# A connection the system refuses a thread gets a `connection` rejection and
+# the service runs on. Known limit: the late-vote relay then fails its
+# attendance thread (that vote is not relayed), and the all-votes prepare and
+# precommit requests, the own vote, the vote record, the deliveries and the
+# loop's per-peer queue stop the process; so the limit keeps a wide margin.
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

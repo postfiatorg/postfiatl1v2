@@ -39,6 +39,7 @@ fn fastpay_non_signer_view_zero_proposer_anchors_held_effect() {
     .expect("committee");
     let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
         policy: postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 2,
             max_validity_blocks: 4,
@@ -202,6 +203,7 @@ fn fastpay_non_signer_view_zero_proposer_anchors_held_effect() {
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: committee.committee_epoch,
             lock_id: "00".repeat(48),

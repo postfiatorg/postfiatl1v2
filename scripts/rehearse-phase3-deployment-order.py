@@ -697,8 +697,10 @@ def main(argv=None):
         excerpt = genesis_pins_excerpt(genesis, sha256_file(genesis_path))
         (out / GENESIS_EXCERPT).write_text(json.dumps(excerpt, indent=2) + '\n')
         node_dir = out / 'pftl-node'
+        faucet_key_output = out / 'faucet_key.json'
         init_report = json.loads(command('node-init', [node_bin, 'init', '--genesis-file', genesis_path,
-                                                       '--data-dir', node_dir, '--node-id', 'validator-0']))
+                                                       '--data-dir', node_dir, '--node-id', 'validator-0',
+                                                       '--faucet-key-output', faucet_key_output]))
         # The node stores its genesis as JSON followed by a MAC line.
         node_genesis, _ = json.JSONDecoder().raw_decode((node_dir / 'genesis.json').read_text())
         pinned = lane_policy(node_genesis)

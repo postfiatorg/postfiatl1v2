@@ -1053,6 +1053,17 @@ fn v2_state_migrates_without_relabeling_legacy_decisions() {
     limits.remove("max_history_range_entries");
     let mut legacy: CobaltShadowStateV2 =
         serde_json::from_value(value).expect("deserialize v2 state");
+    let mut profile_state = legacy.clone();
+    for scheme in [
+        postfiat_types::validator_profile::ACTIVE,
+        postfiat_types::validator_profile::EMERGENCY,
+    ] {
+        profile_state.signer_algorithm = scheme.algorithm_id().into();
+        assert!(validate_v2_state(&service.private, &profile_state)
+            .unwrap_err()
+            .to_string()
+            .contains("v2 migration requires ML-DSA-65"));
+    }
     let legacy_decision = CobaltShadowProtocolDecisionV1 {
         round: 40,
         transcript_hash: "10".repeat(48),
@@ -1395,4 +1406,67 @@ fn signed_protocol_transcript_rejects_tamper_and_wrong_root() {
     assert!(fleet[0].commit_protocol_transcript(&valid_old).is_err());
     assert_eq!(fleet[0].status().protocol_decision_count, 1);
     fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_shadow_binds_messages_and_state_to_its_registered_suite() {
+    let dir = std::env::temp_dir().join(format!(
+        "postfiat-profile-cobalt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let scheme = postfiat_types::validator_profile::ACTIVE;
+    let identity = CobaltShadowIdentity {
+        node_id: "validator-0".into(),
+        chain_id: "profile-cobalt".into(),
+        genesis_hash: "55".repeat(48),
+        protocol_version: 1,
+    };
+    let service = CobaltShadowService::initialize_with_scheme(
+        &dir,
+        identity,
+        CobaltShadowLimits::default(),
+        scheme,
+    )
+    .unwrap();
+    assert_eq!(service.status().signer_algorithm, scheme.algorithm_id());
+    let committee = service.signature_committee().unwrap();
+    let message = b"committee record";
+    let signed = service
+        .sign_bytes(message, STATE_SIGNATURE_CONTEXT)
+        .unwrap();
+    postfiat_consensus_cobalt::verify_cobalt_message_signature(
+        &committee,
+        STATE_SIGNATURE_CONTEXT,
+        "validator-0",
+        message,
+        &signed,
+    )
+    .unwrap();
+    let legacy = postfiat_crypto_provider::ml_dsa_65_keygen().unwrap();
+    let wrong = bytes_to_hex(
+        &ml_dsa_65_sign_with_context(&legacy.private_key, message, STATE_SIGNATURE_CONTEXT)
+            .unwrap(),
+    );
+    assert!(postfiat_consensus_cobalt::verify_cobalt_message_signature(
+        &committee,
+        STATE_SIGNATURE_CONTEXT,
+        "validator-0",
+        message,
+        &wrong
+    )
+    .is_err());
+    drop(service);
+    assert_eq!(
+        CobaltShadowService::open(&dir)
+            .unwrap()
+            .status()
+            .signer_algorithm,
+        scheme.algorithm_id()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

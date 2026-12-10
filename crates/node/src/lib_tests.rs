@@ -9,6 +9,9 @@ mod tests {
     include!("tests/private_pool_read_tests.rs");
     include!("tests/private_readiness_read_tests.rs");
     include!("tests/asset_orchard_egress_policy_tests.rs");
+    include!("tests/asset_orchard_ingress_binding_tests.rs");
+    include!("tests/orchard_deposit_binding_tests.rs");
+    mod asset_orchard_sound_circuits_cutover_tests;
     include!("tests/private_pool_receipt_market_tests.rs");
     include!("tests/yolo_target_receipt_tests.rs");
     include!("tests/nav_reserve_proof_status_tests.rs");
@@ -23,14 +26,27 @@ mod tests {
     mod consensus_history;
     mod atomic_swap_consensus;
     mod fastpay_payment_safety;
+    mod fastpay_vote_order;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod fastpay_account_epoch;
+    #[cfg(feature = "keyed-ledger")]
+    mod fastpay_compact_fences;
+    mod block_ledger_work;
+    mod owned_lock_wal_format;
     mod fastpay_recovery_committee_read_tests;
     mod owned_objects_cursor_tests;
     mod owned_objects_inventory_revision_tests;
     mod fastpay_non_signer_anchor;
     mod signer_committee_rotation_dry_run;
+    mod governance_amendment_replay_tests;
+    mod governance_bft_quorum;
+    mod live_committee_derivation;
+    mod fastpay_committee_any_size;
+    mod fastpay_committee_rules_v1;
     mod fastpay_commitment_versions;
     mod orchard_transfer_escrow;
     mod replicated_state_activation;
+    mod rpc_read_summary_commit_tests;
     mod rejected_fee_require_memo;
     mod lifecycle_checkpoint_tests;
     mod private_primary_replay_gate_tests;
@@ -39,9 +55,12 @@ mod tests {
     mod pq_pool_state;
     mod pq_payment_accounting;
     mod pq_payment_activation;
+    mod mempool_admission_pending_view;
     mod transfer_fee_quote_pending_recipient;
     mod signer_two_user_units;
     mod genesis_external_lane_tests;
+    mod genesis_native_supply_100b_tests;
+    mod init_faucet_key_target_tests;
     mod external_lane_amendment_tests;
     mod validator_registry_continuation_tests;
     mod solana_exit;

@@ -947,7 +947,9 @@ fn init_then_run_once() {
         .expect("latest block for certificate tamper")
         .header
         .certificate
-        .votes[0]
+        .votes
+        .legacy_mut()
+        .unwrap()[0]
         .vote_id = "tampered-block-vote".to_string();
     store
         .write_blocks(&blocks_with_certificate_tamper)
@@ -3114,6 +3116,7 @@ fn deployment_validator_unit_stage_is_canonical_and_non_overwriting() {
         private_egress_circuit_metadata_file: private_egress_metadata,
         output_dir: output_dir.clone(),
         signer_shape: DeploymentSignerShape::KeyFile,
+        key_file_validators: Vec::new(),
     };
     let report =
         stage_deployment_validator_units(options.clone()).expect("stage canonical validator units");
@@ -3230,12 +3233,15 @@ fn deployment_validator_unit_stage_is_canonical_and_non_overwriting() {
                 "AmbientCapabilities=",
                 "LimitNOFILE=65536",
                 "LimitCORE=0",
-                "TasksMax=1024",
                 "UMask=0077",
             ] {
                 assert!(unit.contains(directive), "missing {directive}");
             }
         }
+        // The transport service runs up to 256 connection threads and 4 to 6
+        // outgoing request threads per peer: 914 at 100 validators.
+        assert!(rpc_unit.contains("TasksMax=1024"));
+        assert!(transport_unit.contains("TasksMax=4096"));
         assert!(transport_environment.contains("POSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1"));
         assert!(transport_environment
             .contains("POSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1"));

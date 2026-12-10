@@ -1,6 +1,10 @@
+# Signs every vote through postfiat-validator-0-signer.service
+# (systemd/postfiat-validator-signer.service.example); the key is not in the
+# data directory. See docs/runbooks/validator-signer-move.md.
 [Unit]
 Description=PostFiat validator transport
-After=network-online.target
+After=network-online.target postfiat-validator-0-signer.service
+Requires=postfiat-validator-0-signer.service
 Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -9,7 +13,8 @@ StartLimitBurst=5
 Type=simple
 User=postfiat
 Group=postfiat
-ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-serve --unsafe-devnet-json-storage --unsafe-devnet-file-signer --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --key-file /var/lib/postfiat/validator-0/validator-keys.json --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --max-connections 10000 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl
+SupplementaryGroups=postfiat-signer-clients
+ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-serve --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --max-connections 10000 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl
 RuntimeDirectory=postfiat-validator-transport
 RuntimeDirectoryMode=0700
 Restart=on-failure
@@ -34,7 +39,16 @@ ReadWritePaths=/var/lib/postfiat/validator-0 /var/log/postfiat /run/postfiat-val
 UMask=0077
 LimitNOFILE=65536
 LimitCORE=0
-TasksMax=1024
+# Threads: up to 256 open transport connections, 4 to 6 per peer at a leader
+# turn (prepare, precommit, late prepare, late-vote relay, clock-field fetch,
+# deliveries kept up to 90 s, the loop's per-peer queue), and about 64 others:
+# 256 + 6 x 24 + 64 = 464 at 25 validators, 256 + 6 x 99 + 64 = 914 at 100.
+# A connection the system refuses a thread gets a `connection` rejection and
+# the service runs on. Known limit: the late-vote relay then fails its
+# attendance thread (that vote is not relayed), and the all-votes prepare and
+# precommit requests, the own vote, the vote record, the deliveries and the
+# loop's per-peer queue stop the process; so the limit keeps a wide margin.
+TasksMax=4096
 
 [Install]
 WantedBy=multi-user.target

@@ -36,18 +36,20 @@ comparisons, see the
 ## Running a node
 
 An exchange would normally run its own node and never trust a third-party RPC
-for crediting. Today that path is limited:
+for crediting. **Access update, 2026-11-30:**
 
-- **No public network to join.** There is no published public genesis, chain ID
-  or peer set. The controlled devnet accepts no outside validators
+- The controlled devnet `postfiat-wan-devnet-2` remains closed to outside
+  voting validators; public reads do not grant voting admission
   ([Public Operator Runbook](../runbooks/public-operator-runbook.md), section 3).
-- **No public RPC endpoint** for `postfiat-wan-devnet-2` is published in this
-  repository. Validator RPC binds to loopback and is exposed only through an
-  operator-managed authenticated TLS edge
-  ([Public RPC Operator Policy](../runbooks/public-rpc-operator-policy.md)).
-- **Independent archive or indexer onboarding is an open decision**, and
-  validators keep partial history by policy
-  ([History Retention](../runbooks/validator-history-retention.md)).
+- Two Foundation-run [public read servers](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+  are reported deployed, serving HTTPS reads and raw TCP follower traffic.
+  These endpoints do not accept transaction submissions.
+- A non-voting reader can seed from the public signed full snapshot using
+  the release after `v0.5.0-devnet2` or later. The v0.5.0 release still refuses
+  the height-2059 snapshot at its 512 MiB canonical-export bound. Follow
+  [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md),
+  including the publisher trust pin. Pruned snapshot seeding remains open
+  in #320; this is not production exchange-onboarding qualification.
 
 What you can do today:
 
@@ -98,7 +100,7 @@ release service binds it to loopback. The following defaults apply when
 | --- | --- | --- | --- | --- |
 | Reads | RPC TCP | Enabled | Public queries | Read node or chain data |
 | FastSwap and FastLane<br>`fastlane_asset_control_apply`, `fastlane_asset_control_catch_up`, `fastlane_asset_control_prepare`, `fastlane_exit`, `fastswap_apply`, `fastswap_cancel_apply`, `fastswap_catch_up`, `fastswap_commit`, `fastswap_commit_round`, `fastswap_new_round_vote`, `fastswap_precommit`, `fastswap_prepare` | RPC TCP | Enabled | Signed intents, policy authorization or quorum certificates. A new-round vote uses existing prepared swap state and local round checks, without a caller signature. | Prepare, vote, catch up or apply protocol transitions |
-| Owned payments and unwraps<br>`owned_apply`, `owned_apply_v3`, `owned_sign`, `owned_sign_v3`, `owned_unwrap_apply`, `owned_unwrap_apply_v3`, `owned_unwrap_sign`, `owned_unwrap_sign_v3` | RPC TCP | Enabled (`--allow-owned-lane` / `--disable-owned-lane`) | Signed owner intents or certified operations | Sign or apply owned-lane transitions |
+| Owned payments and unwraps<br>`owned_apply`, `owned_apply_v3`, `owned_cancel_attest_v3`, `owned_sign`, `owned_sign_v3`, `owned_unwrap_apply`, `owned_unwrap_apply_v3`, `owned_unwrap_sign`, `owned_unwrap_sign_v3` | RPC TCP | Enabled (`--allow-owned-lane` / `--disable-owned-lane`) | Signed owner intents or certified operations | Sign or apply owned-lane transitions |
 | Mempool submission | RPC TCP | Disabled (`--allow-mempool-submit`) | Signed transaction or protocol payload | Submit to the mempool |
 | Finality submission and voting | RPC TCP | Disabled (`--allow-mempool-submit-finality`) | Signed transaction, batch or consensus evidence as required by the method | Coordinate certification, voting or finality |
 | Orchard batch creation | RPC TCP | Disabled (`--allow-orchard-batch-create`) | Method-specific proof and parameter checks | Construct private batches |
@@ -228,7 +230,8 @@ deposit addresses. Then:
 `payment_v2` and `issued_payment_v2` can carry up to four memos (512 bytes total).
 The source implementation returns signed memo contents through `tx` and
 `account_tx`, alongside their hash, count and byte length. This source is in
-the running build (`9dcb689e`, `pq-r3`, on 27 November; earlier in `04600868`). Rows written before it need an account history
+`v0.5.0-devnet2` (`9f04bf2a2`), the release observed on 30 November 2026.
+Rows written before the memo implementation need an account history
 index rebuild to carry v2 memos; whether the devnet's indexes were rebuilt is
 not recorded here.
 
@@ -295,9 +298,33 @@ rule does not bound, so `create_offer` and `place_offer` require
 `max_fee_atoms`. `python -m postfiat_rpc.pftl_transfer send` takes `--max-fee-atoms`.
 
 If you call the signer yourself (`postfiat-rpc-sdk wallet-sign-*` or the Rust
-SDK), compare the quote with your request before you sign: only
-`wallet-sign-quote` (plain transfers) is given the request; the asset,
-escrow, NFT and offer signers sign the quote's operation, fee and sequence.
+SDK), compare the quote with your request before you sign. Two signers are
+given the request:
+
+- `wallet-sign-quote` (plain transfers) always takes it.
+- `wallet-sign-offer-transaction` requires it: `--quote-request`, the
+  `offer_fee_quote` request file the caller sent. Without it nothing is
+  signed. It signs only a quote with the same id, `source`, requested
+  `sequence` and operation, compared field by field with the first rule
+  above: a request for `expiration_height` 0 matches the node's quote for an
+  offer with no expiry, which leaves the key out, and a quote that leaves out
+  an expiry the request asked for is refused. A field the signer's own offer
+  types do not have is refused as well, even when the quote carries it: the
+  signature would leave it out, so nothing is signed. The request may carry
+  the proxy parent pins (`proxy_required_current_height` and the other
+  `proxy_required_*` keys).
+
+The same rule holds wherever the offer quote signer is reached. In the Rust
+SDK pass the request to `wallet_sign_offer_transaction_for_request`;
+`wallet_sign_offer_transaction_from_quote` signs nothing. In the browser,
+`wallet_sign_offer_transaction` takes the request as its third argument. A
+caller that already holds the terms it reviewed signs them with
+`wallet_sign_offer_transaction_from_fields` in the Rust SDK, or with
+`wallet_sign_offer_transaction_fields` in the browser. Both take no quote.
+
+The asset, escrow and NFT signers sign the quote's operation, fee and
+sequence. The Python check and the SDK's offer check run the same vectors,
+[`offer-operation-difference-vectors-v1.json`](../fixtures/wallets/offer-operation-difference-vectors-v1.json).
 
 Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 `crates/node/src/mempool_proposals.rs`, `crates/node/src/lifecycle_queries.rs`):
@@ -319,6 +346,13 @@ Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 - **No expiry.** A signed v1 transfer stays valid until its sequence is used.
   To cancel a signed but unexecuted withdrawal, use up that sequence with
   another transaction.
+- **Batch building (on `main` since #428).** A proposer orders each sender's
+  pending transactions by sequence before it builds a block, so a sender's
+  transactions that reached the mempool out of order still go into one block
+  instead of failing with `bad_sequence`; admission still accepts only a
+  sender's next sequence. A block's batch stays within 1 MiB
+  of compact JSON (`MAX_BATCH_PAYLOAD_BYTES`); what does not fit waits for the
+  next block. The devnet's `v0.5.0-devnet2` predates this.
 
 ## Fees
 
@@ -378,11 +412,14 @@ before real customer funds are involved.
    key custody, specialist review and launch authority
    ([Security](../security/index.md),
    [Release Gate Inventory](../status/release-gate-inventory.md)).
-3. **No self-service node or public RPC.** No public genesis, peer set or
-   endpoint; independent archive and indexer onboarding is undecided.
-4. **No published release artifacts.** No signed download, checksum, SBOM or
-   second-builder reproduction exists for outsiders to verify (release gate
-   rows 6 and 7).
+3. **Read access is not voting admission (updated 2026-11-30).** Public read
+   servers and a signed full snapshot are reported available. Importing the
+   height-2059 snapshot needs the release after `v0.5.0-devnet2` (#350);
+   outside voting-validator admission and production onboarding remain separate.
+4. **Release artifacts are not full release qualification (updated 2026-11-30).**
+   `v0.5.0-devnet2` publishes signed downloads, checksums and an SBOM
+   ([Release Process](../release-process.md)); their publication does not
+   establish independent second-builder reproduction or close every release gate.
 5. **Address-safety activation remains pending.** The running build includes
    recipient validation at admission and an optional checksum; the execution
    rule waits for a governed activation height, which this guide does not

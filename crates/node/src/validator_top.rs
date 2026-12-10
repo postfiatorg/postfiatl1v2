@@ -9,9 +9,9 @@ use postfiat_rpc_sdk::{RpcRequest, RpcResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::release_upgrade::{
-    directory_data_size_bytes, fetch_https_bounded, filesystem_free_bytes,
-    verify_release_manifest_v3, ReleaseKeysetV1, ReleaseManifestV3, MAX_RELEASE_MANIFEST_BYTES,
-    UPGRADE_HEADROOM_BYTES,
+    directory_data_size_bytes, fetch_https_bounded, filesystem_free_bytes, revision_matches,
+    verify_release_manifest_v3, ReleaseKeysetV1, ReleaseManifestV3, ReleaseManifestVerification,
+    MAX_RELEASE_MANIFEST_BYTES, UPGRADE_HEADROOM_BYTES,
 };
 use crate::unix_now;
 use crate::validator_uptime::{
@@ -137,6 +137,61 @@ pub struct ValidatorTopSnapshotV1 {
     pub disk_latency: TopDiskLatencyPanel,
     pub reward_eligibility: TopRewardEligibilityPanel,
     pub warnings: Vec<TopWarning>,
+}
+
+/// The `status` report's FastPay committee health as a `top` warning, with the
+/// report's own severity. A health block that cannot be read is critical too.
+pub fn fastpay_committee_top_warning(status: &serde_json::Value) -> Option<TopWarning> {
+    let value = status.get("fastpay_committee")?;
+    let Ok(health) =
+        serde_json::from_value::<postfiat_types::FastPayCommitteeHealthV1>(value.clone())
+    else {
+        return Some(TopWarning {
+            code: "FASTPAY_COMMITTEE_ERROR".to_string(),
+            severity: "critical".to_string(),
+            message: "status carries a FastPay committee report this build cannot read".to_string(),
+        });
+    };
+    if health.severity == postfiat_types::FASTPAY_COMMITTEE_SEVERITY_OK {
+        return None;
+    }
+    Some(TopWarning {
+        code: format!("FASTPAY_COMMITTEE_{}", health.state.to_ascii_uppercase()),
+        severity: if health.severity == postfiat_types::FASTPAY_COMMITTEE_SEVERITY_CRITICAL {
+            "critical"
+        } else {
+            "warn"
+        }
+        .to_string(),
+        message: health
+            .warning
+            .unwrap_or_else(|| format!("FastPay committee state {}", health.state)),
+    })
+}
+
+/// A node whose `status` has no `fastpay_committee` report while it does
+/// have a FastPay committee runs a release that predates the health check:
+/// nothing would warn about drift or expiry, so say so.
+pub fn fastpay_committee_unchecked_warning(
+    status: &serde_json::Value,
+    committee: Option<&serde_json::Value>,
+) -> Option<TopWarning> {
+    if status.get("fastpay_committee").is_some() {
+        return None;
+    }
+    let epoch = committee?
+        .get("committee")
+        .and_then(|committee| committee.get("committee_epoch"))
+        .and_then(serde_json::Value::as_u64)?;
+    Some(TopWarning {
+        code: "FASTPAY_COMMITTEE_UNCHECKED".to_string(),
+        severity: "warn".to_string(),
+        message: format!(
+            "This node's release does not report FastPay committee health (committee epoch \
+             {epoch} is installed). Check it with `postfiat-node fastpay-committee-check` from a \
+             current release."
+        ),
+    })
 }
 
 pub fn validate_top_options(options: &ValidatorTopOptions) -> Result<(), String> {
@@ -468,6 +523,19 @@ pub fn collect_top_snapshot(
         });
     }
 
+    // The node's clock against the chain's (decision D4): a validator whose
+    // clock is 10 s behind refuses every block and is scored absent.
+    if let Some(message) = status_val
+        .get("clock_warning")
+        .and_then(serde_json::Value::as_str)
+    {
+        warnings.push(TopWarning {
+            code: "CLOCK_BEHIND_CHAIN".to_string(),
+            severity: "warn".to_string(),
+            message: message.to_string(),
+        });
+    }
+
     // Panel 5: Read-only disk & memory inspection (never opens redb).
     let (data_dir_bytes, fs_free_bytes, upgrade_headroom_ok) = if let Some(dir) = &options.data_dir
     {
@@ -512,6 +580,23 @@ pub fn collect_top_snapshot(
     // Panel 2, 3, 6 & 7: Optional 2-of-3 signed uptime feed check (fail-soft).
     let (reward_eligibility, height_lag, latest_day_bps, mean_30d_bps, last_voted_height) =
         check_uptime_feed_fail_soft(options, &node_id, finalized_height, now_unix, &mut warnings);
+
+    warnings.extend(fastpay_committee_top_warning(&status_val));
+    if status_val.get("fastpay_committee").is_none() {
+        // A release without the health field: ask whether a committee exists.
+        let committee = query_rpc_timed(
+            &options.rpc_host,
+            options.rpc_port,
+            "fastpay_recovery_committee",
+            options.rpc_timeout_ms,
+        )
+        .ok()
+        .map(|(value, _)| value);
+        warnings.extend(fastpay_committee_unchecked_warning(
+            &status_val,
+            committee.as_ref(),
+        ));
+    }
 
     if height_lag.is_some_and(|lag| lag > 5) {
         warnings.push(TopWarning {
@@ -655,10 +740,22 @@ fn check_release_manifest_fail_soft(
         }
     };
 
+    upgrade_alert_for_verified_release(installed_git_rev, verified, finalized_height, warnings)
+}
+
+/// Panel 1 upgrade state for a release manifest that already passed
+/// verification. The node reports a short revision and the manifest carries
+/// the full one, so they are compared with `revision_matches`, as `upgrade` does.
+fn upgrade_alert_for_verified_release(
+    installed_git_rev: Option<&str>,
+    verified: ReleaseManifestVerification,
+    finalized_height: u64,
+    warnings: &mut Vec<TopWarning>,
+) -> (String, Option<String>, Option<u64>, Option<u64>) {
     let blocks_until = verified
         .activation_height
         .map(|h| h.saturating_sub(finalized_height));
-    if installed_git_rev.is_some_and(|rev| rev == verified.git_revision) {
+    if revision_matches(installed_git_rev, &verified.git_revision) {
         return (
             "UP TO DATE".to_string(),
             Some(verified.release_id),
@@ -1521,5 +1618,121 @@ mod tests {
         assert!(rendered.contains("POST FIAT NODE TOP"));
         assert!(rendered.contains("validator-0"));
         assert!(rendered.contains("FEED_UNAVAILABLE"));
+    }
+
+    const MANIFEST_REV: &str = "099ba56700d35b31853dd5478f7bf8319f2a5e46";
+
+    fn verified_release(
+        rollout_mode: &str,
+        activation_height: Option<u64>,
+        advance_warning_blocks: Option<u64>,
+    ) -> ReleaseManifestVerification {
+        ReleaseManifestVerification {
+            release_id: "v0.0.1-b108".to_string(),
+            release_sequence: 1,
+            git_revision: MANIFEST_REV.to_string(),
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "00".repeat(32),
+            rollout_mode: rollout_mode.to_string(),
+            activation_height,
+            advance_warning_blocks,
+            halt_if_missed: false,
+            threshold: 2,
+            total_signers: 3,
+            verified_signers: vec![
+                "release-lead-1".to_string(),
+                "security-custodian-3".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn top_short_installed_revision_matches_full_manifest_revision() {
+        let mut warnings = Vec::new();
+        let (alert, release_id, _, _) = upgrade_alert_for_verified_release(
+            Some(&MANIFEST_REV[..8]),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert_eq!(release_id.as_deref(), Some("v0.0.1-b108"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_full_installed_revision_matches_manifest_revision() {
+        let mut warnings = Vec::new();
+        let (alert, _, _, _) = upgrade_alert_for_verified_release(
+            Some(MANIFEST_REV),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_different_short_revision_still_reports_rolling_upgrade() {
+        let mut warnings = Vec::new();
+        let (alert, release_id, _, _) = upgrade_alert_for_verified_release(
+            Some("11111111"),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "ROLLING UPGRADE AVAILABLE");
+        assert_eq!(release_id.as_deref(), Some("v0.0.1-b108"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_short_revision_on_activation_release_is_up_to_date_without_imminent_warning() {
+        let mut warnings = Vec::new();
+        let (alert, _, activation_height, blocks_until) = upgrade_alert_for_verified_release(
+            Some(&MANIFEST_REV[..8]),
+            verified_release("activation_height", Some(1_000), Some(100)),
+            950,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert_eq!(activation_height, Some(1_000));
+        assert_eq!(blocks_until, Some(50));
+        assert!(warnings.iter().all(|w| w.code != "ACTIVATION_IMMINENT"));
+    }
+
+    #[test]
+    fn top_mismatched_revision_on_activation_release_keeps_imminent_warning() {
+        let mut warnings = Vec::new();
+        let (alert, _, activation_height, blocks_until) = upgrade_alert_for_verified_release(
+            Some("11111111"),
+            verified_release("activation_height", Some(1_000), Some(100)),
+            950,
+            &mut warnings,
+        );
+        assert_eq!(alert, "ACTIVATION HEIGHT 1000 IN 50 BLOCKS");
+        assert_eq!(activation_height, Some(1_000));
+        assert_eq!(blocks_until, Some(50));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "ACTIVATION_IMMINENT");
+        assert_eq!(warnings[0].severity, "critical");
+    }
+
+    #[test]
+    fn top_missing_or_too_short_revision_is_not_up_to_date() {
+        for installed in [None, Some(&MANIFEST_REV[..7])] {
+            let mut warnings = Vec::new();
+            let (alert, _, _, _) = upgrade_alert_for_verified_release(
+                installed,
+                verified_release("rolling", None, None),
+                100,
+                &mut warnings,
+            );
+            assert_eq!(
+                alert, "ROLLING UPGRADE AVAILABLE",
+                "installed={installed:?}"
+            );
+        }
     }
 }

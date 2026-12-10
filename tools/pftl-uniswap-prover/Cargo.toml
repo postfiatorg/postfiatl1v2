@@ -22,3 +22,6 @@ sp1-sdk = { version = "=6.3.1", features = ["network"] }
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 
 [workspace]
+
+[patch.crates-io]
+imbl-sized-chunks = { path = "../../third_party/imbl-sized-chunks" }

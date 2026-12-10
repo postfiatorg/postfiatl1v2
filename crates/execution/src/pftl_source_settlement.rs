@@ -9,7 +9,7 @@ fn pftl_source_asset_check(
         || asset.asset_id == route.settlement_asset_id || asset.precision != 6 {
         return Err(("pftl_source_family_mismatch", "settlement must be an exact source series of the route family".to_string()));
     }
-    let bucket = ledger.vault_bridge_bucket_states.iter().find(|b| b.bucket_id == asset.source_bucket_id)
+    let bucket = ledger.vault_bridge_bucket(&asset.source_bucket_id)
         .ok_or_else(|| ("pftl_source_bucket_missing", "settlement source bucket is missing".to_string()))?;
     if bucket.asset_id != route.settlement_asset_id || bucket.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
         || bucket.impairment_factor_bps != 10_000 || bucket.counted_value_atoms < bucket.outstanding_vault_bridge_atoms {

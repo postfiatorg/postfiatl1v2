@@ -107,10 +107,10 @@ Required closure:
 ### 4.1 Live and replay circuit identifiers
 
 - proof system: `postfiat.privacy.asset-orchard-halo2.v1`;
-- live swap circuit: `asset_orchard.swap.pricing_bound.v4`;
-- replay swap circuit: `asset_orchard.swap.pricing_bound.v3`;
-- live private egress: `asset_orchard.private_egress.v2`;
-- replay private egress: `asset_orchard.private_egress.v1`;
+- live swap circuit: `asset_orchard.swap.pricing_bound.v5`;
+- replay swap circuits: `asset_orchard.swap.pricing_bound.v4`, `asset_orchard.swap.pricing_bound.v3`;
+- live private egress: `asset_orchard.private_egress.v3`;
+- replay private egress: `asset_orchard.private_egress.v2`, `asset_orchard.private_egress.v1`;
 - active circuit size: `k=15`;
 - Merkle depth: `orchard::NOTE_COMMITMENT_TREE_DEPTH`;
 - Poseidon width/rate: 3/2.

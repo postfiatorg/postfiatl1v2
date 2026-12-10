@@ -35,6 +35,16 @@ pub const UPTIME_CREDIT_SOURCES: [&str; 3] = [
     "prepare_certificate",
     "proposer_vote_record",
 ];
+/// Chains with the block clock only (decision D3): votes counted from the
+/// chain alone, the block's certificates and the late votes later blocks
+/// carry. Each day also states how many votes were on time.
+pub const UPTIME_METRIC_VERSION_V2: &str = "accepted-votes-observer-brackets-v2";
+pub const UPTIME_CREDIT_SOURCES_V2: [&str; 4] = [
+    "precommit_certificate",
+    "prepare_certificate",
+    "block_certificate",
+    "late_vote_on_chain",
+];
 pub const UPTIME_TIME_BASIS: &str = "observer_brackets";
 pub const UPTIME_MAX_OBSERVATION_GAP_SECONDS: u64 = 900;
 pub const UPTIME_EVALUATION_HORIZON_DAYS: u32 = 30;
@@ -176,6 +186,11 @@ pub struct DayObservationV1 {
     pub committed_blocks: u64,
     pub signed_blocks: u64,
     pub participation_bps: Option<u32>,
+    /// Metric v2 only: blocks whose own certificate holds the validator's
+    /// vote. At most `signed_blocks`; published beside it (decision D2) with
+    /// no threshold of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_time_blocks: Option<u64>,
 }
 
 /// One observer's signed statement about one validator. Every field is inside
@@ -394,9 +409,9 @@ fn digits(raw: &str) -> Option<i64> {
         .flatten()
 }
 
-/// `YYYY-MM-DD` to days since 1970-01-01.
+/// `YYYY-MM-DD`, year 1970 to 9999, to days since 1970-01-01.
 pub fn parse_utc_date(raw: &str) -> Result<i64, String> {
-    let bad = || format!("`{raw}` is not a UTC date of the form YYYY-MM-DD");
+    let bad = || format!("`{raw}` is not a UTC date of the form YYYY-MM-DD from 1970 to 9999");
     let parts: Vec<&str> = raw.split('-').collect();
     if raw.len() != 10 || parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 {
         return Err(bad());
@@ -406,6 +421,9 @@ pub fn parse_utc_date(raw: &str) -> Result<i64, String> {
         digits(parts[1]).ok_or_else(bad)?,
         digits(parts[2]).ok_or_else(bad)?,
     );
+    if year < 1970 {
+        return Err(bad());
+    }
     days_from_civil(year, month as u32, day as u32).map_err(|_| bad())
 }
 
@@ -414,9 +432,11 @@ pub fn format_utc_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds. No fraction, no offset.
+/// `YYYY-MM-DDTHH:MM:SSZ`, year 1970 to 9999, to Unix seconds. No fraction, no offset.
 pub fn parse_utc_timestamp(raw: &str) -> Result<i64, String> {
-    let bad = || format!("`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ");
+    let bad = || {
+        format!("`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ from 1970 to 9999")
+    };
     if raw.len() != 20 || !raw.ends_with('Z') || raw.as_bytes()[10] != b'T' {
         return Err(bad());
     }
@@ -656,6 +676,12 @@ pub fn check_claim(
         if day.signed_blocks > day.committed_blocks {
             return Err(format!("{label}: signed_blocks exceeds committed_blocks"));
         }
+        if day
+            .on_time_blocks
+            .is_some_and(|on_time| on_time > day.signed_blocks)
+        {
+            return Err(format!("{label}: on_time_blocks exceeds signed_blocks"));
+        }
         match (day.from_height, day.to_height) {
             (None, None) => {
                 if day.committed_blocks != 0 {
@@ -760,13 +786,12 @@ fn check_policy_and_window(
     {
         return Err("schema: quorum_policy differs from the fixed policy".to_string());
     }
-    if window_spec.metric_version != UPTIME_METRIC_VERSION {
-        return Err(format!(
-            "schema: unknown metric_version `{}`",
-            window_spec.metric_version
-        ));
-    }
-    if window_spec.credit_sources != UPTIME_CREDIT_SOURCES
+    let credit_sources: &[&str] = match window_spec.metric_version.as_str() {
+        UPTIME_METRIC_VERSION => &UPTIME_CREDIT_SOURCES,
+        UPTIME_METRIC_VERSION_V2 => &UPTIME_CREDIT_SOURCES_V2,
+        other => return Err(format!("schema: unknown metric_version `{other}`")),
+    };
+    if window_spec.credit_sources != credit_sources
         || window_spec.time_basis != UPTIME_TIME_BASIS
         || window_spec.max_observation_gap_seconds != UPTIME_MAX_OBSERVATION_GAP_SECONDS
         || window_spec.evaluation_horizon_days != UPTIME_EVALUATION_HORIZON_DAYS
@@ -783,6 +808,16 @@ fn check_policy_and_window(
         return Err("the window is 30 whole UTC days".to_string());
     }
     Ok((start, end))
+}
+
+/// Read a pinned keyset file: exactly the declared fields with their types,
+/// then the fixed 2-of-3 shape. Anything else is refused.
+pub fn parse_observer_keyset(raw: &[u8]) -> Result<ObserverKeysetV1, String> {
+    let keyset: ObserverKeysetV1 = serde_json::from_slice(raw).map_err(|error| {
+        format!("observer keyset is not a postfiat.observer_keyset.v1 file: {error}")
+    })?;
+    validate_observer_keyset(&keyset)?;
+    Ok(keyset)
 }
 
 pub fn validate_observer_keyset(keyset: &ObserverKeysetV1) -> Result<(), String> {
@@ -814,6 +849,13 @@ pub fn validate_observer_keyset(keyset: &ObserverKeysetV1) -> Result<(), String>
                 entry.observer_id
             ));
         }
+        if !is_lowercase_hex_len(&entry.public_key_hex, ML_DSA_65_PUBLIC_KEY_BYTES * 2) {
+            return Err(format!(
+                "observer `{}` invalid ML-DSA-65 public key: not {} lowercase hex digits",
+                entry.observer_id,
+                ML_DSA_65_PUBLIC_KEY_BYTES * 2
+            ));
+        }
         let public_key = hex_to_bytes(&entry.public_key_hex).map_err(|error| {
             format!(
                 "observer `{}` bad public key hex: {error}",
@@ -830,7 +872,29 @@ pub fn validate_observer_keyset(keyset: &ObserverKeysetV1) -> Result<(), String>
     Ok(())
 }
 
-/// Why one observer's attestation must not count, or its `observed_at` in Unix seconds.
+/// Why one observer's attestation must not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttestationDrop {
+    /// The attestation is wrong in itself: the key, the signature, the day or
+    /// a claim. No reader at any time would count it.
+    Invalid(String),
+    /// The attestation is sound but does not count at this reader's clock or
+    /// against what this reader already accepted: in the future, stale, or
+    /// older than the last one accepted from that observer.
+    Timing(String),
+}
+
+impl AttestationDrop {
+    fn reason(self) -> String {
+        match self {
+            Self::Invalid(reason) | Self::Timing(reason) => reason,
+        }
+    }
+}
+
+/// Why one observer's attestation must not count, or its `observed_at` in Unix
+/// seconds. Every check that does not depend on the reader's clock or memory
+/// runs first; the timing checks run last, so a `Timing` drop is otherwise sound.
 #[allow(clippy::too_many_arguments)]
 fn check_attestation(
     context: (&UptimeChainV1, &UptimeQuorumPolicyV1, &UptimeWindowSpecV1),
@@ -839,6 +903,50 @@ fn check_attestation(
     window: (i64, i64),
     now_unix: i64,
     last_accepted: &BTreeMap<String, String>,
+) -> Result<i64, AttestationDrop> {
+    let observed_at = check_attestation_itself(context, attestation, keyset, window)
+        .map_err(AttestationDrop::Invalid)?;
+    // An unreadable memory entry is no reason to let the attestation count,
+    // nor to let the served array name it: a plain drop, before any timing check.
+    if let Some(previous) = last_accepted.get(&attestation.observer_id) {
+        parse_utc_timestamp(previous).map_err(|_| {
+            AttestationDrop::Invalid(
+                "the last time accepted from this observer is not a UTC timestamp".to_string(),
+            )
+        })?;
+    }
+    check_attestation_timing(attestation, observed_at, now_unix, last_accepted)
+        .map_err(AttestationDrop::Timing)?;
+    Ok(observed_at)
+}
+
+/// The checks of an attestation that need the reader's clock and memory.
+fn check_attestation_timing(
+    attestation: &ObserverAttestationV1,
+    observed_at: i64,
+    now_unix: i64,
+    last_accepted: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if observed_at - now_unix > UPTIME_MAX_FUTURE_SKEW_SECONDS as i64 {
+        return Err("observed_at is in the future".to_string());
+    }
+    if now_unix - observed_at > UPTIME_STALE_AFTER_SECONDS as i64 {
+        return Err("stale".to_string());
+    }
+    if let Some(previous) = last_accepted.get(&attestation.observer_id) {
+        if observed_at < parse_utc_timestamp(previous)? {
+            return Err("older than the last attestation accepted from this observer".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The checks of an attestation that do not depend on when it is read.
+fn check_attestation_itself(
+    context: (&UptimeChainV1, &UptimeQuorumPolicyV1, &UptimeWindowSpecV1),
+    attestation: &ObserverAttestationV1,
+    keyset: &ObserverKeysetV1,
+    window: (i64, i64),
 ) -> Result<i64, String> {
     let pinned = keyset
         .observers
@@ -875,17 +983,6 @@ fn check_attestation(
     }
 
     let observed_at = parse_utc_timestamp(&attestation.observed_at)?;
-    if observed_at - now_unix > UPTIME_MAX_FUTURE_SKEW_SECONDS as i64 {
-        return Err("observed_at is in the future".to_string());
-    }
-    if now_unix - observed_at > UPTIME_STALE_AFTER_SECONDS as i64 {
-        return Err("stale".to_string());
-    }
-    if let Some(previous) = last_accepted.get(&attestation.observer_id) {
-        if observed_at < parse_utc_timestamp(previous)? {
-            return Err("older than the last attestation accepted from this observer".to_string());
-        }
-    }
     let (window_start_day, window_end_day) = window;
     let window_end = window_end_day * SECONDS_PER_DAY;
     if observed_at < window_end || observed_at >= window_end + SECONDS_PER_DAY {
@@ -909,16 +1006,63 @@ fn check_attestation(
             return Err("two validators share one key".to_string());
         }
         check_claim(claim, window_start_day, window_end_day)?;
+        check_on_time_days(context.2, claim)?;
     }
     Ok(observed_at)
+}
+
+/// Two `first_active_date` values count as equal when they match exactly or
+/// when both parse to valid UTC dates on or before `window_start_day` (both
+/// are past the ramp-in and span the same window days).
+fn same_first_active_date(
+    left: Option<&String>,
+    right: Option<&String>,
+    window_start_day: i64,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    matches!(
+        (parse_utc_date(left), parse_utc_date(right)),
+        (Ok(left_day), Ok(right_day))
+            if left_day <= window_start_day && right_day <= window_start_day
+    )
+}
+
+/// `on_time_blocks` is on every day under metric v2 and on none under v1.
+fn check_on_time_days(
+    window_spec: &UptimeWindowSpecV1,
+    claim: &ValidatorClaimV1,
+) -> Result<(), String> {
+    let v2 = window_spec.metric_version == UPTIME_METRIC_VERSION_V2;
+    if claim
+        .days
+        .iter()
+        .any(|day| day.on_time_blocks.is_some() != v2)
+    {
+        return Err(format!(
+            "{}: on_time_blocks is on every day under metric v2 and on none under v1",
+            claim.validator_id
+        ));
+    }
+    Ok(())
 }
 
 /// Rows from the verified attestations, and the validators without a quorum.
 /// Each row is one observer's signed claim, copied whole: with three agreeing
 /// observers the one with the middle score, with two the lower score; ties go
-/// to the lower observer id; an unknown score counts as the lowest.
+/// to the lower observer id; an unknown score counts as the lowest. A group
+/// smaller than `threshold` (the pinned keyset's threshold) is no agreement,
+/// and a group of two is one only if both also agree on `first_active_date`
+/// (any two dates on or before `window_start_day` count as equal) and share
+/// `recovery_floor_date`.
 pub fn reconcile_validator_rows(
     attestations: &[&ObserverAttestationV1],
+    threshold: usize,
+    window_start_day: i64,
 ) -> (Vec<ValidatorRowV1>, Vec<String>) {
     let mut by_validator: BTreeMap<&str, Vec<(&str, &ValidatorClaimV1)>> = BTreeMap::new();
     for attestation in attestations {
@@ -950,11 +1094,27 @@ pub fn reconcile_validator_rows(
         let Some(mut group) = groups
             .into_iter()
             .max_by_key(Vec::len)
-            .filter(|g| g.len() >= UPTIME_QUORUM_THRESHOLD)
+            .filter(|g| g.len() >= threshold)
         else {
             no_quorum.push(validator_id.to_string());
             continue;
         };
+        // With fewer than three, one claim is copied whole, so the dates it
+        // carries must be agreed as well: otherwise one observer would set them.
+        // Two `first_active_date` values on or before `window_start_day` count
+        // as equal because both are past the ramp-in and cover the same window.
+        if group.len() < UPTIME_OBSERVER_COUNT
+            && group.iter().any(|(_, claim)| {
+                !same_first_active_date(
+                    claim.first_active_date.as_ref(),
+                    group[0].1.first_active_date.as_ref(),
+                    window_start_day,
+                ) || claim.recovery_floor_date != group[0].1.recovery_floor_date
+            })
+        {
+            no_quorum.push(validator_id.to_string());
+            continue;
+        }
         group.sort_by_key(|(observer_id, claim)| {
             (
                 claim.mean_daily_participation_bps.map_or(-1, i64::from),
@@ -1010,7 +1170,11 @@ pub fn verify_validator_uptime_feed(
         }
     }
 
-    let mut verified = Vec::new();
+    let threshold = keyset.threshold;
+    // `verified` count. `timed_out` are sound but dropped for their time only
+    // (stale, in the future, or older than one already accepted): they never
+    // count, but the served array may still name them (see below).
+    let (mut verified, mut timed_out) = (Vec::new(), Vec::new());
     let mut report = UptimeFeedVerificationReport {
         verified_observers: Vec::new(),
         rejected_observers: BTreeMap::new(),
@@ -1046,25 +1210,56 @@ pub fn verify_validator_uptime_feed(
                     .highest_finalized_height
                     .max(Some(attestation.finalized_height));
             }
-            Err(reason) => {
+            Err(drop) => {
+                if matches!(drop, AttestationDrop::Timing(_)) {
+                    timed_out.push(attestation);
+                }
                 report
                     .rejected_observers
-                    .insert(attestation.observer_id.clone(), reason);
+                    .insert(attestation.observer_id.clone(), drop.reason());
             }
         }
     }
     report.verified_observers = verified.iter().map(|a| a.observer_id.clone()).collect();
     report.verified_observers.sort();
-    report.indeterminate = verified.len() < UPTIME_QUORUM_THRESHOLD;
+    report.indeterminate = verified.len() < threshold;
     report.allow_new_bindings = !report.indeterminate;
     report.allow_credit_grants = !report.indeterminate;
     if report.indeterminate {
         return Ok(report);
     }
-    let (rows, no_quorum) = reconcile_validator_rows(&verified);
-    let rebuilt = canonical_json_bytes(&to_value(&rows)?)?;
+    // The rows the consumer acts on come from the counted attestations only,
+    // so an attestation dropped for its time never helps a quorum.
+    let (rows, no_quorum) = reconcile_validator_rows(&verified, threshold, window.0);
+    // The served array is checked, never used. A bundle made while an observer
+    // was still fresh names that observer in its rows; once it goes stale, the
+    // served array is still accepted if it is what the counted attestations
+    // together with some of the timed-out ones give.
     let served = canonical_json_bytes(&serde_json::Value::Array(feed.validators.clone()))?;
-    if rebuilt != served {
+    let mut matches = false;
+    for subset in 0..(1u32 << timed_out.len()) {
+        let with: Vec<&ObserverAttestationV1> = feed
+            .observer_attestations
+            .iter()
+            .filter(|a| {
+                verified.iter().any(|v| std::ptr::eq(*v, *a))
+                    || timed_out
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| subset & (1 << i) != 0 && std::ptr::eq(*t, *a))
+            })
+            .collect();
+        let candidate = if subset == 0 {
+            rows.clone()
+        } else {
+            reconcile_validator_rows(&with, threshold, window.0).0
+        };
+        if canonical_json_bytes(&to_value(&candidate)?)? == served {
+            matches = true;
+            break;
+        }
+    }
+    if !matches {
         return Err("the validators array is not what the verified signed claims give".to_string());
     }
     report.validators = rows;
@@ -1118,7 +1313,8 @@ pub fn bundle_validator_uptime_feed(
                 window,
                 now_unix,
                 &BTreeMap::new(),
-            )?;
+            )
+            .map_err(AttestationDrop::reason)?;
             Ok(window.1)
         })();
         match checked {
@@ -1136,9 +1332,10 @@ pub fn bundle_validator_uptime_feed(
             }
         }
     }
-    let Some((_, newest)) = by_window.into_iter().next_back() else {
+    let Some((window_end_day, newest)) = by_window.into_iter().next_back() else {
         return Err(format!("no attestation counts: {rejected:?}"));
     };
+    let window_start_day = window_end_day - i64::from(UPTIME_EVALUATION_HORIZON_DAYS);
     let first = newest.values().next().ok_or("no attestation counts")?;
     let kept: Vec<&ObserverAttestationEnvelopeV1> = newest
         .values()
@@ -1150,8 +1347,8 @@ pub fn bundle_validator_uptime_feed(
         .collect();
     let attestations: Vec<&ObserverAttestationV1> =
         kept.iter().map(|envelope| &envelope.attestation).collect();
-    let rows = if attestations.len() >= UPTIME_QUORUM_THRESHOLD {
-        reconcile_validator_rows(&attestations).0
+    let rows = if attestations.len() >= keyset.threshold {
+        reconcile_validator_rows(&attestations, keyset.threshold, window_start_day).0
     } else {
         Vec::new()
     };
@@ -1189,6 +1386,7 @@ pub fn sign_observer_attestation(
     for facts in &unsigned.validator_facts {
         let claim = derive_claim(facts, window_end_day)?;
         check_claim(&claim, window_start_day, window_end_day)?;
+        check_on_time_days(&unsigned.window_spec, &claim)?;
         validator_claims.push(claim);
     }
     validator_claims.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
@@ -1264,7 +1462,9 @@ mod tests {
             .iter()
             .filter(|a| a.observer_id != skip)
             .collect();
-        let (rows, _) = reconcile_validator_rows(&kept);
+        let window_start_day =
+            parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
+        let (rows, _) = reconcile_validator_rows(&kept, UPTIME_QUORUM_THRESHOLD, window_start_day);
         rows.iter()
             .map(|row| serde_json::to_value(row).expect("row"))
             .collect()
@@ -1273,6 +1473,37 @@ mod tests {
     /// The fixture is signed by the Python reference with another ML-DSA-65
     /// implementation. Verifying it here is the cross-language check: same
     /// canonical bytes, same context string, same accept.
+    /// Metric v2 (chains with the block clock): the Python-signed v2 fixture
+    /// verifies here too, every day states its on-time votes, and a v1 credit
+    /// list under the v2 name is refused.
+    #[test]
+    fn the_python_signed_metric_v2_fixture_verifies() {
+        let (_, keyset, now) = fixture();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/schemas");
+        let feed: ValidatorUptimeFeedV1 = serde_json::from_slice(
+            &fs::read(dir.join("postfiat-validator-uptime-v1.metric-v2.fixture.json"))
+                .expect("v2 fixture"),
+        )
+        .expect("the v2 fixture is a feed");
+        assert_eq!(feed.window_spec.metric_version, UPTIME_METRIC_VERSION_V2);
+        let report = verify(&feed, &keyset, now).expect("the v2 fixture verifies");
+        assert_eq!(report.verified_observers.len(), 3);
+        assert!(report.rejected_observers.is_empty());
+        assert!(report
+            .validators
+            .iter()
+            .flat_map(|row| row.claim.days.iter())
+            .all(|day| day
+                .on_time_blocks
+                .is_some_and(|on_time| on_time <= day.signed_blocks)));
+        let mut mixed = feed.clone();
+        mixed.window_spec.credit_sources = UPTIME_CREDIT_SOURCES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(verify(&mixed, &keyset, now).is_err());
+    }
+
     #[test]
     fn the_python_signed_fixture_verifies_and_reads_the_same() {
         let (feed, keyset, now) = fixture();
@@ -1315,6 +1546,219 @@ mod tests {
         // Rebuilding the rows here gives the served array byte for byte.
         let rebuilt = rows_from(&feed, "nobody");
         assert_eq!(rebuilt, feed.validators);
+    }
+
+    /// The freshness vectors, shared with the Python reference reader
+    /// (scripts/test-validator-uptime-schema.py builds them and reads them the
+    /// same way): two fresh observers that agree are enough; a stale observer
+    /// is ignored, never counted, and never a reason to refuse the bundle.
+    #[test]
+    fn the_shared_freshness_vectors_read_the_same_here() {
+        let (feed, keyset, _) = fixture();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/schemas");
+        let vectors: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join("postfiat-validator-uptime-v1.freshness-vectors.json"))
+                .expect("vectors"),
+        )
+        .expect("the vectors are JSON");
+        let pool = &vectors["attestations"];
+        let attestation = |name: &serde_json::Value| -> ObserverAttestationV1 {
+            let entry = &pool[name.as_str().expect("name")];
+            let base = feed
+                .observer_attestations
+                .iter()
+                .find(|a| a.observer_id == entry["base"].as_str().expect("base"))
+                .expect("base observer");
+            let mut out = base.clone();
+            out.observed_at = entry["observed_at"].as_str().expect("at").to_string();
+            for replace in entry["replace_claims"].as_array().expect("claims") {
+                let claim: ValidatorClaimV1 =
+                    serde_json::from_value(replace.clone()).expect("a claim");
+                let slot = out
+                    .validator_claims
+                    .iter_mut()
+                    .find(|c| c.validator_id == claim.validator_id)
+                    .expect("the replaced validator");
+                *slot = claim;
+            }
+            out.claim_digest_sha256 = entry["claim_digest_sha256"]
+                .as_str()
+                .expect("digest")
+                .to_string();
+            out.signature_hex = entry["signature_hex"].as_str().expect("sig").to_string();
+            out
+        };
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_array()
+                .expect("list")
+                .iter()
+                .map(|v| v.as_str().expect("string").to_string())
+                .collect()
+        };
+        let list = vectors["vectors"].as_array().expect("vectors");
+        assert_eq!(list.len(), 42);
+        for vector in list {
+            let name = vector["name"].as_str().expect("name");
+            let expect = &vector["expect"];
+            // The vector's pinned keyset: the fixture keyset as JSON, changed,
+            // then read the way a consumer reads its keyset file.
+            let mut pinned = serde_json::to_value(&keyset).expect("keyset");
+            if let Some(threshold) = vector.get("keyset_threshold") {
+                pinned["threshold"] = threshold.clone();
+            }
+            fn step<'a>(
+                value: &'a mut serde_json::Value,
+                key: &serde_json::Value,
+            ) -> &'a mut serde_json::Value {
+                match key {
+                    serde_json::Value::String(k) => &mut value[k.as_str()],
+                    other => &mut value[other.as_u64().expect("index") as usize],
+                }
+            }
+            for change in vector
+                .get("keyset_changes")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let path = change["path"].as_array().expect("path");
+                let (last, parents) = path.split_last().expect("a path");
+                let mut target = &mut pinned;
+                for key in parents {
+                    target = step(target, key);
+                }
+                if change.get("remove").is_some() {
+                    target
+                        .as_object_mut()
+                        .expect("object")
+                        .remove(last.as_str().expect("key"));
+                } else if change.get("uppercase").is_some() {
+                    let slot = step(target, last);
+                    *slot = serde_json::Value::String(slot.as_str().expect("text").to_uppercase());
+                } else {
+                    *step(target, last) = change["set"].clone();
+                }
+            }
+            let keyset = parse_observer_keyset(&serde_json::to_vec(&pinned).expect("bytes"));
+            let mut bundle = feed.clone();
+            if let Some(generated_at) = vector.get("generated_at") {
+                bundle.generated_at = generated_at.as_str().expect("generated_at").to_string();
+            }
+            bundle.observer_attestations = vector["attestations"]
+                .as_array()
+                .expect("carried")
+                .iter()
+                .map(&attestation)
+                .collect();
+            let served_from: Vec<ObserverAttestationV1> = vector["served_from"]
+                .as_array()
+                .expect("served_from")
+                .iter()
+                .map(&attestation)
+                .collect();
+            let refs: Vec<&ObserverAttestationV1> = served_from.iter().collect();
+            let window_start_day =
+                parse_utc_midnight(&bundle.window_spec.window_start).expect("window_start");
+            bundle.validators =
+                reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day)
+                    .0
+                    .iter()
+                    .map(|row| serde_json::to_value(row).expect("row"))
+                    .collect();
+            // The served bytes are pinned: both readers rebuild the same array.
+            let served = canonical_json_bytes(&serde_json::Value::Array(bundle.validators.clone()))
+                .expect("served");
+            assert_eq!(
+                sha256_hex(&served),
+                vector["served_sha256"].as_str().expect("served_sha256"),
+                "{name}"
+            );
+            let now = parse_utc_timestamp(vector["now"].as_str().expect("now")).expect("now");
+            let last_accepted: BTreeMap<String, String> =
+                serde_json::from_value(vector["last_accepted"].clone()).expect("last_accepted");
+            let result = keyset.and_then(|keyset| {
+                verify_validator_uptime_feed(&bundle, &keyset, now, &last_accepted)
+            });
+            if expect["outcome"] == "refused" {
+                let error = result.expect_err(name);
+                let reason = expect["reason"].as_str().expect("reason");
+                assert!(error.contains(reason), "{name}: {error}");
+                println!("vector ok: {name}: refused: {error}");
+                continue;
+            }
+            let report = result.unwrap_or_else(|error| panic!("{name}: refused: {error}"));
+            let outcome = if report.indeterminate {
+                "indeterminate"
+            } else {
+                "accepted"
+            };
+            assert_eq!(outcome, expect["outcome"], "{name}");
+            assert_eq!(
+                report.verified_observers,
+                strings(&expect["verified_observers"]),
+                "{name}"
+            );
+            let rejected: BTreeMap<String, String> =
+                serde_json::from_value(expect["rejected_observers"].clone()).expect("rejected");
+            assert_eq!(report.rejected_observers, rejected, "{name}");
+            assert_eq!(
+                report.validators_without_quorum,
+                strings(&expect["validators_without_quorum"]),
+                "{name}"
+            );
+            let agreement: BTreeMap<String, Vec<String>> =
+                serde_json::from_value(expect["agreement"].clone()).expect("agreement");
+            let got: BTreeMap<String, Vec<String>> = report
+                .validators
+                .iter()
+                .map(|row| {
+                    (
+                        row.claim.validator_id.clone(),
+                        row.agreeing_observer_ids.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, agreement, "{name}");
+            // The rows acted on are pinned too: the same source, the same bytes.
+            let sources: BTreeMap<String, String> =
+                serde_json::from_value(expect["sources"].clone()).expect("sources");
+            let got: BTreeMap<String, String> = report
+                .validators
+                .iter()
+                .map(|row| {
+                    (
+                        row.claim.validator_id.clone(),
+                        row.source_observer_id.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, sources, "{name}");
+            let rows =
+                canonical_json_bytes(&to_value(&report.validators).expect("rows")).expect("rows");
+            assert_eq!(
+                sha256_hex(&rows),
+                expect["rows_sha256"].as_str().expect("rows_sha256"),
+                "{name}"
+            );
+            if report.indeterminate {
+                assert!(!report.allow_new_bindings && !report.allow_credit_grants);
+                assert!(!report.revoke_existing_access && report.validators.is_empty());
+            } else {
+                // Nothing the consumer acts on comes from a dropped observer.
+                for row in &report.validators {
+                    assert!(
+                        report.verified_observers.contains(&row.source_observer_id),
+                        "{name}"
+                    );
+                }
+            }
+            println!(
+                "vector ok: {name}: {outcome} verified={} rows={}",
+                report.verified_observers.len(),
+                report.validators.len()
+            );
+        }
     }
 
     #[test]
@@ -1608,8 +2052,11 @@ mod tests {
             sign_observer_attestation(&keys[2], &unsigned(facts.clone())).expect("sign c"),
         ];
         let all = attestations.clone();
+        let window_start_day =
+            parse_utc_midnight(&template.window_spec.window_start).expect("window_start");
         let refs: Vec<&ObserverAttestationV1> = attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs);
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
         assert!(no_quorum.is_empty());
         let mut feed = ValidatorUptimeFeedV1 {
             schema: VALIDATOR_UPTIME_FEED_SCHEMA.to_string(),
@@ -1635,7 +2082,8 @@ mod tests {
         // With only A and B, validator-3 has no quorum; the other five are unaffected.
         feed.observer_attestations.truncate(2);
         let refs: Vec<&ObserverAttestationV1> = feed.observer_attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs);
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
         assert_eq!(no_quorum, ["validator-3"]);
         feed.validators = rows
             .iter()
@@ -1739,18 +2187,134 @@ mod tests {
         assert_eq!(thin.access_state_reason, "insufficient_observed_days");
 
         // Same state, another credit: that observer is not in the agreement.
+        let start = parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
         let mut attestations = feed.observer_attestations.clone();
         attestations[0].validator_claims[0] = thin;
         let refs: Vec<&ObserverAttestationV1> = attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs);
+        let (rows, no_quorum) = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, start);
         assert!(no_quorum.is_empty());
         assert!(rows[0].claim.reward_eligible);
         assert!(!rows[0]
             .agreeing_observer_ids
             .contains(&attestations[0].observer_id));
         // With that observer and one other alone, nobody acts on either claim.
-        let (_, no_quorum) = reconcile_validator_rows(&refs[..2]);
+        let (_, no_quorum) = reconcile_validator_rows(&refs[..2], UPTIME_QUORUM_THRESHOLD, start);
         assert_eq!(no_quorum, std::slice::from_ref(&healthy.validator_id));
+    }
+
+    #[test]
+    fn first_active_date_agreement_respects_window_start() {
+        let (feed, _, _) = fixture();
+        let window_start_day =
+            parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
+        let window_end_day = parse_utc_midnight(&feed.window_spec.window_end).expect("window_end");
+        let s = |raw: &str| raw.to_string();
+
+        // Direct checks on `same_first_active_date`.
+        assert!(same_first_active_date(None, None, window_start_day));
+        assert!(!same_first_active_date(
+            None,
+            Some(&s("2026-09-01")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("2026-09-01")),
+            None,
+            window_start_day
+        ));
+        // Both <= window_start_day ("2026-10-28") count as equal.
+        assert!(same_first_active_date(
+            Some(&s("2026-09-01")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-08-15")),
+            Some(&s("2026-09-01")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-10-28")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        // Boundary: window_start_day vs window_start_day + 1 do not agree.
+        assert!(!same_first_active_date(
+            Some(&s("2026-10-28")),
+            Some(&s("2026-10-29")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("2026-10-29")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        // Both > window_start_day require exact equality.
+        assert!(!same_first_active_date(
+            Some(&s("2026-11-23")),
+            Some(&s("2026-11-24")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-11-23")),
+            Some(&s("2026-11-23")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("not-a-date")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+
+        let redate = |claim: &ValidatorClaimV1, first_active: &str| -> ValidatorClaimV1 {
+            let mut facts = facts_of(claim);
+            facts.first_active_date = Some(first_active.to_string());
+            facts.days.retain(|day| day.date.as_str() >= first_active);
+            let derived = derive_claim(&facts, window_end_day).expect("derive");
+            check_claim(&derived, window_start_day, window_end_day).expect("valid redated claim");
+            derived
+        };
+
+        // 1. Both <= window_start_day: validator-0 ("2026-09-01" vs "2026-10-28") agrees.
+        let mut both_before = feed.observer_attestations[..2].to_vec();
+        both_before[0].validator_claims[0] =
+            redate(&both_before[0].validator_claims[0], "2026-09-01");
+        let refs: Vec<&ObserverAttestationV1> = both_before.iter().collect();
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert!(no_quorum.is_empty());
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].claim.validator_id, "validator-0");
+        assert_eq!(rows[0].agreeing_observer_ids.len(), 2);
+
+        // 2. Boundary (== window_start_day vs window_start_day + 1): validator-4 has no quorum.
+        let mut boundary = feed.observer_attestations[..2].to_vec();
+        boundary[0].validator_claims[4] = redate(&boundary[0].validator_claims[4], "2026-10-29");
+        let refs: Vec<&ObserverAttestationV1> = boundary.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-4"]);
+
+        // 3. Both > window_start_day: validator-1 ("2026-11-24" vs "2026-11-23") has no quorum.
+        let mut both_after = feed.observer_attestations[..2].to_vec();
+        both_after[0].validator_claims[1] =
+            redate(&both_after[0].validator_claims[1], "2026-11-24");
+        let refs: Vec<&ObserverAttestationV1> = both_after.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-1"]);
+
+        // 4. recovery_floor_date still requires exact equality in a group of two.
+        let mut floor_diff = feed.observer_attestations[..2].to_vec();
+        let mut floor_facts = facts_of(&floor_diff[0].validator_claims[2]);
+        floor_facts.recovery_floor_date = Some("2026-11-25".to_string());
+        let floor_claim = derive_claim(&floor_facts, window_end_day).expect("derive floor");
+        check_claim(&floor_claim, window_start_day, window_end_day).expect("valid floor claim");
+        floor_diff[0].validator_claims[2] = floor_claim;
+        let refs: Vec<&ObserverAttestationV1> = floor_diff.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-2"]);
     }
 
     #[test]

@@ -21,3 +21,6 @@ pft-binius-shielded = {path = "../../tools/pft-binius-shielded-pq/rust-prover", 
 rand_chacha = "0.3"
 serde_json.workspace = true
 sha2.workspace = true
+
+[lints]
+workspace = true

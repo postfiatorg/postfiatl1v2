@@ -12,16 +12,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postfiat_crypto_provider::{bytes_to_hex, hash_hex};
 use postfiat_execution::genesis_hash;
 use postfiat_node::{
-    build_atomic_shielded_action_batch, create_asset_orchard_private_egress,
+    assemble_shielded_atomic_batch_for_height, create_asset_orchard_private_egress,
     create_asset_orchard_private_primary_issue, create_asset_orchard_private_primary_issue_batch,
     create_asset_orchard_private_primary_redeem, create_asset_orchard_private_primary_redeem_batch,
     create_asset_orchard_swap_action, create_shielded_swap_action_batch,
-    AssetOrchardPrivateEgressCreateOptions, AssetOrchardPrivatePrimaryIssueBatchOptions,
-    AssetOrchardPrivatePrimaryIssueCreateOptions, AssetOrchardPrivatePrimaryRedeemBatchOptions,
-    AssetOrchardPrivatePrimaryRedeemCreateOptions, AssetOrchardSwapCreateOptions,
-    ShieldedSwapActionBatchOptions,
+    sound_circuits_v1_state_for_next_block_in_data_dir, AssetOrchardPrivateEgressCreateOptions,
+    AssetOrchardPrivatePrimaryIssueBatchOptions, AssetOrchardPrivatePrimaryIssueCreateOptions,
+    AssetOrchardPrivatePrimaryRedeemBatchOptions, AssetOrchardPrivatePrimaryRedeemCreateOptions,
+    AssetOrchardSwapCreateOptions, ShieldedSwapActionBatchOptions,
 };
 use postfiat_privacy_orchard::{
+    active_asset_orchard_private_egress_circuit_id, active_asset_orchard_swap_circuit_id,
     asset_orchard_domain_genesis_hash, build_asset_orchard_wallet_note,
     encrypt_asset_orchard_wallet_note, reset_asset_orchard_private_egress_timings,
     take_asset_orchard_private_egress_timings, AssetOrchardPricingClaim,
@@ -94,7 +95,60 @@ struct PrewarmState {
     ingress_notes: PrewarmCircuitState,
 }
 
-static PROVER_WARM_STATE: OnceLock<Mutex<PrewarmState>> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProverGeneration {
+    PreCutover,
+    SoundV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CutoverPhase {
+    Unset,
+    Scheduled,
+    Active,
+}
+
+impl CutoverPhase {
+    fn from_chain_state(effective_height: Option<u64>, active_at_next_height: bool) -> Self {
+        if active_at_next_height {
+            Self::Active
+        } else if effective_height.is_some() {
+            Self::Scheduled
+        } else {
+            Self::Unset
+        }
+    }
+
+    fn served_generation(self) -> ProverGeneration {
+        match self {
+            Self::Unset | Self::Scheduled => ProverGeneration::PreCutover,
+            Self::Active => ProverGeneration::SoundV1,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReconcileActions {
+    evict_pre_cutover: bool,
+    spawn_pre_cutover_warm: bool,
+    spawn_sound_v1_warm: bool,
+    write_marker_if_terminal: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProverWarmCoordinator {
+    enabled: bool,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+    phase: CutoverPhase,
+    pre_cutover_eviction_latched: bool,
+    pre_cutover_warm_started: bool,
+    sound_v1_warm_started: bool,
+    pre_cutover: PrewarmState,
+    sound_v1: PrewarmState,
+}
+
+static PROVER_WARM_STATE: OnceLock<Mutex<ProverWarmCoordinator>> = OnceLock::new();
 
 #[derive(Debug)]
 struct IngressNoteRequest {
@@ -450,46 +504,201 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
     let private_egress_enabled =
         prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_PRIVATE_EGRESS");
     let started_at_unix_ms = unix_ms()?;
-    let state = PrewarmState::new_with_circuits(
+    let coordinator = ProverWarmCoordinator::new(
         enabled,
         swap_enabled,
         private_egress_enabled,
         started_at_unix_ms,
         config.prewarm_ready_file.clone(),
     );
-    let _ = PROVER_WARM_STATE.set(Mutex::new(state));
+    let _ = PROVER_WARM_STATE.set(Mutex::new(coordinator));
     if !enabled {
+        if let Ok((effective_height, _, sound_circuits_active)) =
+            sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
+        {
+            reconcile_prover_cutover_keys(effective_height, sound_circuits_active);
+        }
         write_prewarm_marker_if_terminal();
         return Ok(());
     }
 
-    if swap_enabled {
-        thread::Builder::new()
-            .name("asset-orchard-prewarm-swap".to_string())
-            .spawn(|| {
-                let start = Instant::now();
-                let result = prewarm_swap_keys().map_err(|error| error.to_string());
-                finish_prewarm_circuit("swap", start, result);
-            })?;
-    }
+    let (effective_height, _, sound_circuits_active) =
+        match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
+            Ok(state) => state,
+            Err(error) => {
+                let message =
+                    format!("sound-circuits governance/tip state unreadable for prewarm: {error}");
+                let completed_at_unix_ms = unix_ms().ok();
+                if let Some(lock) = PROVER_WARM_STATE.get() {
+                    if let Ok(mut coordinator) = lock.lock() {
+                        coordinator.record_startup_read_error(0.0, completed_at_unix_ms, message);
+                    }
+                }
+                write_prewarm_marker_if_terminal();
+                return Ok(());
+            }
+        };
 
-    if private_egress_enabled {
-        thread::Builder::new()
-            .name("asset-orchard-prewarm-private-egress".to_string())
-            .spawn(|| {
-                let start = Instant::now();
-                let result = prewarm_private_egress_keys().map_err(|error| error.to_string());
-                finish_prewarm_circuit("private_egress", start, result);
-            })?;
-    }
+    reconcile_prover_cutover_keys(effective_height, sound_circuits_active);
+
+    // Optional background helper: proactively watches governance + finalized tip so
+    // v5/v3 warming begins as soon as H is scheduled and v4/v2 eviction runs promptly
+    // at tip H - 1 even when idle. Nothing depends on this thread staying alive: every
+    // readiness and proving request runs the exact same reconciliation path directly.
+    let watch_data_dir = config.data_dir.clone();
+    thread::Builder::new()
+        .name("asset-orchard-cutover-watch".to_string())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            if let Ok((eff, _, active)) =
+                sound_circuits_v1_state_for_next_block_in_data_dir(&watch_data_dir)
+            {
+                reconcile_prover_cutover_keys(eff, active);
+                if active
+                    && AssetOrchardSwapProvingKey::is_pre_cutover_retired()
+                    && AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired()
+                    && sound_v1_prewarm_terminal_or_disabled()
+                {
+                    break;
+                }
+            }
+        })?;
+
     write_prewarm_marker_if_terminal();
 
     Ok(())
 }
 
-fn prewarm_swap_keys() -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key = AssetOrchardSwapProvingKey::cached()?;
+fn sound_v1_prewarm_terminal_or_disabled() -> bool {
+    PROVER_WARM_STATE
+        .get()
+        .and_then(|lock| {
+            lock.lock()
+                .ok()
+                .map(|coordinator| coordinator.sound_v1_terminal_or_disabled())
+        })
+        .unwrap_or(true)
+}
+
+fn spawn_generation_prewarm_threads(
+    generation: ProverGeneration,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+) {
+    let (swap_thread_name, egress_thread_name) = match generation {
+        ProverGeneration::PreCutover => (
+            "asset-orchard-prewarm-swap",
+            "asset-orchard-prewarm-private-egress",
+        ),
+        ProverGeneration::SoundV1 => (
+            "asset-orchard-prewarm-swap-v5",
+            "asset-orchard-prewarm-egress-v3",
+        ),
+    };
+    if swap_enabled {
+        let _ = thread::Builder::new()
+            .name(swap_thread_name.to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = prewarm_swap_keys(generation).map_err(|error| error.to_string());
+                finish_prewarm_circuit(generation, "swap", start, result);
+            });
+    }
+    if private_egress_enabled {
+        let _ = thread::Builder::new()
+            .name(egress_thread_name.to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let result =
+                    prewarm_private_egress_keys(generation).map_err(|error| error.to_string());
+                finish_prewarm_circuit(generation, "private_egress", start, result);
+            });
+    }
+}
+
+fn execute_reconcile_actions(
+    actions: ReconcileActions,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+) {
+    if actions.evict_pre_cutover {
+        AssetOrchardSwapProvingKey::evict_pre_cutover();
+        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+    }
+    if actions.spawn_pre_cutover_warm {
+        spawn_generation_prewarm_threads(
+            ProverGeneration::PreCutover,
+            swap_enabled,
+            private_egress_enabled,
+        );
+    }
+    if actions.spawn_sound_v1_warm {
+        spawn_generation_prewarm_threads(
+            ProverGeneration::SoundV1,
+            swap_enabled,
+            private_egress_enabled,
+        );
+    }
+    if actions.write_marker_if_terminal {
+        write_prewarm_marker_if_terminal();
+    }
+}
+
+/// Coordinates proving-key lifecycle across the sound-circuits cutover:
+/// - `Unset`: serves and warms only pre-cutover `v4`/`v2`.
+/// - `Scheduled`: continues serving `v4`/`v2` (with `v4`/`v2` `prover_warm` metadata)
+///   while warming `v5`/`v3` in independent slots without disturbing `v4`/`v2`.
+/// - `Active`: one-way latch that retires and evicts `v4`/`v2` once, switches
+///   `prover_warm` metadata to `v5`/`v3`, and ensures `v5`/`v3` warming has started
+///   when prewarm is enabled.
+fn reconcile_prover_cutover_keys(effective_height: Option<u64>, active_at_next_height: bool) {
+    let phase = CutoverPhase::from_chain_state(effective_height, active_at_next_height);
+    if let Some(lock) = PROVER_WARM_STATE.get() {
+        let now_unix_ms = unix_ms().ok();
+        let outcome = lock.lock().ok().map(|mut coordinator| {
+            let actions = coordinator.reconcile(phase, now_unix_ms);
+            (
+                actions,
+                coordinator.swap_enabled,
+                coordinator.private_egress_enabled,
+            )
+        });
+        if let Some((actions, swap_enabled, private_egress_enabled)) = outcome {
+            execute_reconcile_actions(actions, swap_enabled, private_egress_enabled);
+        }
+        return;
+    }
+    if phase == CutoverPhase::Active {
+        AssetOrchardSwapProvingKey::evict_pre_cutover();
+        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+    }
+}
+
+fn reconcile_prover_cutover_keys_from_data_dir(data_dir: &Path) -> io::Result<()> {
+    reconcile_prover_cutover_keys_from_data_dir_with_hook(data_dir, reconcile_prover_cutover_keys)
+}
+
+fn reconcile_prover_cutover_keys_from_data_dir_with_hook(
+    data_dir: &Path,
+    mut reconcile: impl FnMut(Option<u64>, bool),
+) -> io::Result<()> {
+    let (effective_height, _, active_at_next_height) =
+        sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)?;
+    reconcile(effective_height, active_at_next_height);
+    Ok(())
+}
+
+fn prewarm_swap_keys(
+    generation: ProverGeneration,
+) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
+    let proving_key = match generation {
+        ProverGeneration::PreCutover => AssetOrchardSwapProvingKey::cached_for_pre_cutover()?,
+        ProverGeneration::SoundV1 => AssetOrchardSwapProvingKey::cached_arc()?,
+    };
     let _verifying_key = AssetOrchardSwapVerifyingKey::cached()?;
+    if generation == ProverGeneration::PreCutover {
+        let _pre_cutover_vk = AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()?;
+    }
     let metadata = proving_key.metadata();
     Ok((
         metadata.k,
@@ -498,9 +707,19 @@ fn prewarm_swap_keys() -> Result<(u32, String, String), Box<dyn std::error::Erro
     ))
 }
 
-fn prewarm_private_egress_keys() -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key = AssetOrchardPrivateEgressProvingKey::cached()?;
+fn prewarm_private_egress_keys(
+    generation: ProverGeneration,
+) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
+    let proving_key = match generation {
+        ProverGeneration::PreCutover => {
+            AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover()?
+        }
+        ProverGeneration::SoundV1 => AssetOrchardPrivateEgressProvingKey::cached_arc()?,
+    };
     let _verifying_key = AssetOrchardPrivateEgressVerifyingKey::cached()?;
+    if generation == ProverGeneration::PreCutover {
+        let _pre_cutover_vk = AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()?;
+    }
     let metadata = proving_key.metadata();
     Ok((
         metadata.k,
@@ -510,57 +729,63 @@ fn prewarm_private_egress_keys() -> Result<(u32, String, String), Box<dyn std::e
 }
 
 fn finish_prewarm_circuit(
+    generation: ProverGeneration,
     circuit: &'static str,
     start: Instant,
     result: Result<(u32, String, String), String>,
 ) {
     let completed_at_unix_ms = unix_ms().ok();
-    if let Some(lock) = PROVER_WARM_STATE.get() {
-        if let Ok(mut state) = lock.lock() {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let target = state.circuit_mut(circuit);
-            target.completed_at_unix_ms = completed_at_unix_ms;
-            target.elapsed_ms = Some(elapsed_ms);
-            match result {
-                Ok((k, params_hash, vk_hash)) => {
-                    target.status = "ready";
-                    target.k = Some(k);
-                    target.params_hash = Some(params_hash);
-                    target.vk_hash = Some(vk_hash);
-                    target.error = None;
-                }
-                Err(error) => {
-                    target.status = "error";
-                    target.error = Some(error);
-                }
-            }
-            state.recompute_status(completed_at_unix_ms);
-        }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let outcome = PROVER_WARM_STATE.get().and_then(|lock| {
+        lock.lock().ok().map(|mut coordinator| {
+            let actions = coordinator.record_circuit_result(
+                generation,
+                circuit,
+                elapsed_ms,
+                completed_at_unix_ms,
+                result,
+            );
+            (
+                actions,
+                coordinator.swap_enabled,
+                coordinator.private_egress_enabled,
+            )
+        })
+    });
+    if let Some((actions, swap_enabled, private_egress_enabled)) = outcome {
+        execute_reconcile_actions(actions, swap_enabled, private_egress_enabled);
     }
-    write_prewarm_marker_if_terminal();
+}
+
+#[cfg(test)]
+fn write_prewarm_marker_for_state(state: &PrewarmState) {
+    if state.is_terminal() {
+        let _ = atomic_write_private_json(&state.marker_file, &state.to_json());
+    }
 }
 
 fn write_prewarm_marker_if_terminal() {
     let Some(lock) = PROVER_WARM_STATE.get() else {
         return;
     };
-    let (terminal, marker_file, snapshot) = match lock.lock() {
-        Ok(state) => (
-            state.is_terminal(),
-            state.marker_file.clone(),
-            state.to_json(),
-        ),
+    let snapshot = match lock.lock() {
+        Ok(coordinator) => {
+            let served = coordinator.served_state();
+            served
+                .is_terminal()
+                .then(|| (served.marker_file.clone(), served.to_json()))
+        }
         Err(_) => return,
     };
-    if terminal {
-        let _ = atomic_write_private_json(&marker_file, &snapshot);
+    if let Some((marker_file, payload)) = snapshot {
+        let _ = atomic_write_private_json(&marker_file, &payload);
     }
 }
 
 fn prover_warm_snapshot(config: &Config) -> Value {
     if let Some(lock) = PROVER_WARM_STATE.get() {
-        if let Ok(state) = lock.lock() {
-            return state.to_json();
+        if let Ok(coordinator) = lock.lock() {
+            return coordinator.served_state().to_json();
         }
     }
     json!({
@@ -659,6 +884,195 @@ impl PrewarmCircuitState {
             "error": self.error,
             "note": self.note,
         })
+    }
+}
+
+impl ProverWarmCoordinator {
+    fn new(
+        enabled: bool,
+        swap_enabled: bool,
+        private_egress_enabled: bool,
+        started_at_unix_ms: u128,
+        marker_file: PathBuf,
+    ) -> Self {
+        Self {
+            enabled,
+            swap_enabled,
+            private_egress_enabled,
+            phase: CutoverPhase::Unset,
+            pre_cutover_eviction_latched: false,
+            pre_cutover_warm_started: false,
+            sound_v1_warm_started: false,
+            pre_cutover: PrewarmState::new_with_circuits(
+                enabled,
+                swap_enabled,
+                private_egress_enabled,
+                started_at_unix_ms,
+                marker_file.clone(),
+            ),
+            sound_v1: PrewarmState::new_with_circuits(
+                enabled,
+                swap_enabled,
+                private_egress_enabled,
+                started_at_unix_ms,
+                marker_file,
+            ),
+        }
+    }
+
+    fn served_generation(&self) -> ProverGeneration {
+        self.phase.served_generation()
+    }
+
+    fn served_state(&self) -> &PrewarmState {
+        match self.served_generation() {
+            ProverGeneration::PreCutover => &self.pre_cutover,
+            ProverGeneration::SoundV1 => &self.sound_v1,
+        }
+    }
+
+    fn sound_v1_terminal_or_disabled(&self) -> bool {
+        !self.enabled || self.sound_v1.is_terminal()
+    }
+
+    fn has_enabled_circuits(&self) -> bool {
+        self.enabled && (self.swap_enabled || self.private_egress_enabled)
+    }
+
+    fn stamp_warm_start(&mut self, generation: ProverGeneration, now_unix_ms: Option<u128>) {
+        let Some(now) = now_unix_ms else {
+            return;
+        };
+        let state = match generation {
+            ProverGeneration::PreCutover => &mut self.pre_cutover,
+            ProverGeneration::SoundV1 => &mut self.sound_v1,
+        };
+        state.started_at_unix_ms = now;
+        if self.swap_enabled {
+            state.swap.started_at_unix_ms = Some(now);
+        }
+        if self.private_egress_enabled {
+            state.private_egress.started_at_unix_ms = Some(now);
+        }
+    }
+
+    fn reconcile(&mut self, observed: CutoverPhase, now_unix_ms: Option<u128>) -> ReconcileActions {
+        let mut actions = ReconcileActions::default();
+        let prev_generation = self.served_generation();
+        if observed > self.phase {
+            self.phase = observed;
+        }
+        let has_enabled = self.has_enabled_circuits();
+        match self.phase {
+            CutoverPhase::Unset => {
+                if has_enabled && !self.pre_cutover_warm_started {
+                    self.pre_cutover_warm_started = true;
+                    actions.spawn_pre_cutover_warm = true;
+                }
+            }
+            CutoverPhase::Scheduled => {
+                if has_enabled && !self.pre_cutover_warm_started {
+                    self.pre_cutover_warm_started = true;
+                    actions.spawn_pre_cutover_warm = true;
+                }
+                if has_enabled && !self.sound_v1_warm_started && self.pre_cutover.status == "ready"
+                {
+                    self.sound_v1_warm_started = true;
+                    self.stamp_warm_start(ProverGeneration::SoundV1, now_unix_ms);
+                    actions.spawn_sound_v1_warm = true;
+                }
+            }
+            CutoverPhase::Active => {
+                if !self.pre_cutover_eviction_latched {
+                    self.pre_cutover_eviction_latched = true;
+                    actions.evict_pre_cutover = true;
+                }
+                if has_enabled && !self.sound_v1_warm_started {
+                    self.sound_v1_warm_started = true;
+                    self.stamp_warm_start(ProverGeneration::SoundV1, now_unix_ms);
+                    actions.spawn_sound_v1_warm = true;
+                }
+                if prev_generation != ProverGeneration::SoundV1 && self.sound_v1.is_terminal() {
+                    actions.write_marker_if_terminal = true;
+                }
+            }
+        }
+        actions
+    }
+
+    fn record_circuit_result(
+        &mut self,
+        generation: ProverGeneration,
+        circuit: &'static str,
+        elapsed_ms: f64,
+        completed_at_unix_ms: Option<u128>,
+        result: Result<(u32, String, String), String>,
+    ) -> ReconcileActions {
+        let state = match generation {
+            ProverGeneration::PreCutover => &mut self.pre_cutover,
+            ProverGeneration::SoundV1 => &mut self.sound_v1,
+        };
+        let target = state.circuit_mut(circuit);
+        target.completed_at_unix_ms = completed_at_unix_ms;
+        target.elapsed_ms = Some(elapsed_ms);
+        match result {
+            Ok((k, params_hash, vk_hash)) => {
+                target.status = "ready";
+                target.k = Some(k);
+                target.params_hash = Some(params_hash);
+                target.vk_hash = Some(vk_hash);
+                target.error = None;
+            }
+            Err(error) => {
+                target.status = "error";
+                target.error = Some(error);
+            }
+        }
+        state.recompute_status(completed_at_unix_ms);
+
+        let mut actions = ReconcileActions::default();
+        if generation == ProverGeneration::PreCutover
+            && self.phase == CutoverPhase::Scheduled
+            && self.has_enabled_circuits()
+            && !self.sound_v1_warm_started
+            && self.pre_cutover.status == "ready"
+        {
+            self.sound_v1_warm_started = true;
+            self.stamp_warm_start(ProverGeneration::SoundV1, completed_at_unix_ms);
+            actions.spawn_sound_v1_warm = true;
+        }
+        if generation == self.served_generation() && self.served_state().is_terminal() {
+            actions.write_marker_if_terminal = true;
+        }
+        actions
+    }
+
+    fn record_startup_read_error(
+        &mut self,
+        elapsed_ms: f64,
+        completed_at_unix_ms: Option<u128>,
+        message: String,
+    ) {
+        for generation in [ProverGeneration::PreCutover, ProverGeneration::SoundV1] {
+            if self.swap_enabled {
+                let _ = self.record_circuit_result(
+                    generation,
+                    "swap",
+                    elapsed_ms,
+                    completed_at_unix_ms,
+                    Err(message.clone()),
+                );
+            }
+            if self.private_egress_enabled {
+                let _ = self.record_circuit_result(
+                    generation,
+                    "private_egress",
+                    elapsed_ms,
+                    completed_at_unix_ms,
+                    Err(message.clone()),
+                );
+            }
+        }
     }
 }
 
@@ -1134,11 +1548,22 @@ fn cached_or_prepare_private_primary_work_dir(
     operation: &str,
     request_id: &str,
 ) -> io::Result<(PathBuf, Option<Value>)> {
+    let (activation_height, _, active) =
+        sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)?;
+    reconcile_prover_cutover_keys(activation_height, active);
     let work_dir = private_primary_work_dir(config, operation, request_id);
     let response_file = work_dir.join("response.json");
     if response_file.exists() {
         let response = serde_json::from_slice(&fs::read(response_file)?).map_err(invalid_json)?;
-        return Ok((work_dir, Some(response)));
+        if postfiat_node::private_primary_response_matches_generation(&response, operation, active)
+        {
+            return Ok((work_dir, Some(response)));
+        }
+        // Keep previously issued note paths usable. Publish the replacement
+        // response at the stable request path only after both proofs complete.
+        let attempt = work_dir.join(format!("reprove-{}", bytes_to_hex(&random_bytes::<16>()?)));
+        prepare_private_dir(&attempt)?;
+        return Ok((attempt, None));
     }
     if work_dir.exists() {
         return Err(io::Error::new(
@@ -1216,7 +1641,10 @@ fn build_and_store_private_primary_issue_action(
         },
         "readiness": local_readiness(config),
     });
-    atomic_write_private_json(&work_dir.join("response.json"), &response)?;
+    atomic_write_private_json(
+        &private_primary_work_dir(config, "issue", &request.request_id).join("response.json"),
+        &response,
+    )?;
     Ok(response)
 }
 
@@ -1286,26 +1714,81 @@ fn build_and_store_private_primary_redeem_action(
         },
         "readiness": local_readiness(config),
     });
-    atomic_write_private_json(&work_dir.join("response.json"), &response)?;
+    atomic_write_private_json(
+        &private_primary_work_dir(config, "redeem", &request.request_id).join("response.json"),
+        &response,
+    )?;
     Ok(response)
+}
+
+fn check_vault_recipient_fresh(vault_dir: &Path, new_g_d: &str, new_pk_d: &str) -> io::Result<()> {
+    let entries = fs::read_dir(vault_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let entry_path = entry.path();
+        if entry_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let is_note_file = entry_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| {
+                stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        if !is_note_file {
+            continue;
+        }
+        let bytes = fs::read(&entry_path)?;
+        let existing: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt local vault note file `{}`: {error}",
+                    entry_path.display()
+                ),
+            )
+        })?;
+        let existing_note = existing.get("wallet_note").and_then(|w| w.get("note"));
+        let existing_g_d = existing_note
+            .and_then(|n| n.get("g_d"))
+            .and_then(Value::as_str);
+        let existing_pk_d = existing_note
+            .and_then(|n| n.get("pk_d"))
+            .and_then(Value::as_str);
+        if existing_g_d == Some(new_g_d) && existing_pk_d == Some(new_pk_d) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "asset_orchard_ingress_reused_note_seed: generated note collides with an existing local vault recipient (g_d, pk_d); retry with a fresh note seed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn build_and_store_note(
     config: &Config,
     request: &IngressNoteRequest,
 ) -> io::Result<(Value, String, VaultRecordPublic)> {
+    let seed_hex = bytes_to_hex(&random_seed()?);
+    build_and_store_note_with_seed(config, request, &seed_hex)
+}
+
+fn build_and_store_note_with_seed(
+    config: &Config,
+    request: &IngressNoteRequest,
+    seed_hex: &str,
+) -> io::Result<(Value, String, VaultRecordPublic)> {
     let genesis = NodeStore::new(&config.data_dir).read_genesis()?;
     let genesis_hash_hex = genesis_hash(&genesis);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash_hex)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    let seed_hex = bytes_to_hex(&random_seed()?);
     let wallet_note = build_asset_orchard_wallet_note(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
         &request.asset_id,
         request.amount_atoms,
-        &seed_hex,
+        seed_hex,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let encrypted_output = bytes_to_hex(
@@ -1332,6 +1815,11 @@ fn build_and_store_note(
         })?
         .to_string();
     let record_id = output_commitment.clone();
+    check_vault_recipient_fresh(
+        &config.vault_dir,
+        wallet_note.note.g_d.as_hex(),
+        wallet_note.note.pk_d.as_hex(),
+    )?;
     let record = json!({
         "schema": NOTE_VAULT_SCHEMA,
         "created_at_unix_ms": unix_ms()?,
@@ -1387,6 +1875,19 @@ fn swap_circuit_order(request: &SwapActionRequest) -> io::Result<SwapCircuitOrde
     }
 }
 
+#[derive(Debug)]
+struct StaleSwapCircuit {
+    swap_id: String,
+}
+
+impl std::fmt::Display for StaleSwapCircuit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cached swap uses a stale circuit. Reconcile inclusion before finalizing. If confirmed absent, finalize with accepted: false and use a new request_id.")
+    }
+}
+
+impl std::error::Error for StaleSwapCircuit {}
+
 fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> io::Result<Value> {
     let request_fingerprint = swap_action_request_fingerprint(request)?;
     let durable_work_dir = request.request_id.as_deref().map(|request_id| {
@@ -1407,6 +1908,22 @@ fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> 
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "swap request_id is already bound to different immutable request fields",
+                ));
+            }
+            let (height, _, active) =
+                sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)?;
+            reconcile_prover_cutover_keys(height, active);
+            let action: Value =
+                serde_json::from_str(response["action_json"].as_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "cached swap has no action_json")
+                })?)
+                .map_err(invalid_json)?;
+            if action["circuit_id"].as_str() != Some(active_asset_orchard_swap_circuit_id(active)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    StaleSwapCircuit {
+                        swap_id: hex_field(&response, "swap_id", 96)?,
+                    },
                 ));
             }
             return Ok(response);
@@ -1477,6 +1994,7 @@ fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> 
         ),
     };
 
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let report = match create_asset_orchard_swap_action(AssetOrchardSwapCreateOptions {
         data_dir: config.data_dir.clone(),
@@ -1947,7 +2465,12 @@ fn build_atomic_batch(config: &Config, request: &AtomicBatchRequest) -> io::Resu
         }
         actions.push(batch.actions[0].clone());
     }
-    let batch = build_atomic_shielded_action_batch(&genesis, actions)?;
+    let batch = assemble_shielded_atomic_batch_for_height(
+        &genesis,
+        &governance,
+        execution_height,
+        actions,
+    )?;
     Ok(json!({
         "ok": true,
         "schema": "postfiat-asset-orchard-local-atomic-batch-v1",
@@ -2070,6 +2593,7 @@ fn build_and_store_private_egress_action(
     };
     let egress_file = work_dir.join("private-egress.json");
 
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let report = match create_asset_orchard_private_egress(AssetOrchardPrivateEgressCreateOptions {
         data_dir: config.data_dir.clone(),
@@ -2842,24 +3366,71 @@ fn list_public_notes(config: &Config) -> io::Result<Value> {
 }
 
 fn local_readiness(config: &Config) -> Value {
-    let mirror = match NodeStore::new(&config.data_dir).read_chain_tip() {
-        Ok(tip) => json!({
-            "height": tip.height,
-            "state_root": tip.state_root,
-        }),
-        Err(error) => json!({
-            "height": null,
-            "state_root": null,
-            "error": error.kind().to_string(),
-        }),
+    local_readiness_with_hooks(config, reconcile_prover_cutover_keys, || {
+        prover_warm_snapshot(config)
+    })
+}
+
+fn local_readiness_with_hooks(
+    config: &Config,
+    mut reconcile: impl FnMut(Option<u64>, bool),
+    mut prover_warm_fn: impl FnMut() -> Value,
+) -> Value {
+    let (mirror, sound_circuits_state) = {
+        let store = NodeStore::new(&config.data_dir);
+        let _store_lease = store.transactional_store_lease().ok().flatten();
+        let mirror = match store.read_chain_tip() {
+            Ok(tip) => json!({
+                "height": tip.height,
+                "state_root": tip.state_root,
+            }),
+            Err(error) => json!({
+                "height": null,
+                "state_root": null,
+                "error": error.kind().to_string(),
+            }),
+        };
+        let sound_circuits_state =
+            sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir);
+        (mirror, sound_circuits_state)
     };
     let mirror_ready = mirror.get("height").and_then(Value::as_u64).is_some()
         && mirror.get("state_root").and_then(Value::as_str).is_some();
-    let prover_warm = prover_warm_snapshot(config);
+    let (sound_circuits_ready, sound_circuits) = match sound_circuits_state {
+        Ok((effective_height, next_height, active_at_next_height)) => {
+            reconcile(effective_height, active_at_next_height);
+            (
+                true,
+                json!({
+                    "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    "effective_height": effective_height,
+                    "next_height": next_height,
+                    "active_at_next_height": active_at_next_height,
+                    "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
+                    "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+                    "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+                }),
+            )
+        }
+        Err(error) => (
+            false,
+            json!({
+                "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                "effective_height": null,
+                "next_height": null,
+                "active_at_next_height": null,
+                "swap_circuit_id": null,
+                "private_egress_circuit_id": null,
+                "private_primary_circuit_id": null,
+                "error": error.kind().to_string(),
+            }),
+        ),
+    };
+    let prover_warm = prover_warm_fn();
     let prover_ready = prover_warm.get("ready").and_then(Value::as_bool) == Some(true)
         || prover_warm.get("enabled").and_then(Value::as_bool) == Some(false);
     let prover_active = PROVER_ACTIVE.load(Ordering::Acquire);
-    let ready = mirror_ready && prover_ready;
+    let ready = mirror_ready && sound_circuits_ready && prover_ready;
     json!({
         "ok": ready,
         "ready": ready,
@@ -2870,6 +3441,7 @@ fn local_readiness(config: &Config) -> Value {
         "mirror": mirror,
         "pool_id": "asset-orchard-v1",
         "circuit_id": "asset-orchard-swap-v1",
+        "sound_circuits": sound_circuits,
         "k": 15,
         "vault_schema": NOTE_VAULT_SCHEMA,
         "capabilities": {
@@ -3120,6 +3692,12 @@ fn invalid_json(error: serde_json::Error) -> io::Error {
 }
 
 fn error_response(error: &io::Error) -> Value {
+    if let Some(stale) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<StaleSwapCircuit>())
+    {
+        return json!({"ok": false, "error": "stale_swap_circuit", "swap_id": stale.swap_id, "message": stale.to_string()});
+    }
     let code = match error.kind() {
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_request",
         io::ErrorKind::NotFound => "not_found",
@@ -3346,24 +3924,160 @@ mod tests {
             .contains("request_id must match"));
     }
 
+    fn schedule_test_sound_circuits(store: &NodeStore, height: u32) {
+        schedule_test_amendment(
+            store,
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            height,
+        );
+    }
+
+    fn schedule_test_amendment(store: &NodeStore, kind: &str, height: u32) {
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: format!("{kind}-{height}"),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "local-service-test".to_string(),
+            proposal_id: format!("{kind}-{height}"),
+            certificate_id: format!("{kind}-{height}"),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: kind.to_string(),
+            value: height,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store
+            .write_governance(&governance)
+            .expect("write governance");
+    }
+
+    #[test]
+    fn atomic_service_rejects_a_stale_swap_at_the_switch() {
+        let root = asset_orchard_local_service_test_dir("atomic-switch");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "atomic-test".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&config.data_dir);
+        schedule_test_amendment(
+            &store,
+            postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            1,
+        );
+        let genesis = store.read_genesis().unwrap();
+        let actions = vec![postfiat_types::ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+            swap_json: json!({"schema": "postfiat-asset-orchard-swap-action-v1", "circuit_id": active_asset_orchard_swap_circuit_id(false)}).to_string(),
+        })];
+        let id = postfiat_crypto_provider::hash_hex(
+            "postfiat.shielded_action_batch.v1",
+            &serde_json::to_vec(&(
+                &genesis.chain_id,
+                postfiat_execution::genesis_hash(&genesis),
+                genesis.protocol_version,
+                "shielded",
+                &actions,
+            ))
+            .unwrap(),
+        );
+        let request = AtomicBatchRequest {
+            batches: vec![ShieldedActionBatch::new(id, actions)],
+        };
+        assert_eq!(build_atomic_batch(&config, &request).unwrap()["ok"], true);
+        schedule_test_sound_circuits(&store, 1);
+        assert!(build_atomic_batch(&config, &request)
+            .unwrap_err()
+            .to_string()
+            .contains("requires active circuit"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn private_primary_cached_response_is_idempotent() {
-        let root = asset_orchard_local_service_test_dir("primary_idempotent");
-        let config = asset_orchard_local_service_test_config(&root);
-        let work_dir = private_primary_work_dir(&config, "issue", "cached-issue");
-        prepare_private_dir(&work_dir).unwrap();
-        let expected = json!({
-            "ok": true,
-            "schema": "postfiat-asset-orchard-local-private-primary-issue-action-v1",
-            "request_id": "cached-issue",
-        });
-        atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+        for operation in ["issue", "redeem"] {
+            let root = asset_orchard_local_service_test_dir("primary_idempotent");
+            let config = asset_orchard_local_service_test_config(&root);
+            postfiat_node::init(postfiat_node::InitOptions {
+                data_dir: config.data_dir.clone(),
+                chain_id: "cache-test".into(),
+                node_id: "validator-0".into(),
+                validator_count: 1,
+            })
+            .unwrap();
+            let store = NodeStore::new(&config.data_dir);
+            schedule_test_sound_circuits(&store, 2);
+            let circuit = active_asset_orchard_private_egress_circuit_id(false);
+            let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
+            let mut batch_action = payload.clone();
+            batch_action["kind"] = json!(format!("asset_orchard_private_primary_{operation}_v1"));
+            let work_dir = private_primary_work_dir(&config, operation, "cached-primary");
+            prepare_private_dir(&work_dir).unwrap();
+            let expected = json!({
+                "ok": true,
+                "schema": format!("postfiat-asset-orchard-local-private-primary-{operation}-action-v1"),
+                "request_id": "cached-primary", "action": {"payload": payload},
+                "batch": {"actions": [batch_action]},
+            });
+            atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
 
-        let (_, cached) =
-            cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue").unwrap();
-        assert_eq!(cached, Some(expected));
+            let (_, cached) =
+                cached_or_prepare_private_primary_work_dir(&config, operation, "cached-primary")
+                    .unwrap();
+            assert_eq!(cached.as_ref(), Some(&expected));
+            fs::write(work_dir.join("output-note.json"), "old note").unwrap();
+            for field in [
+                "/action/payload/circuit_id",
+                "/batch/actions/0/circuit_id",
+                "/action/payload/output_validity_action_json",
+                "/batch/actions/0/output_validity_action_json",
+            ] {
+                let mut stale = expected.clone();
+                let wrong = active_asset_orchard_private_egress_circuit_id(true);
+                *stale.pointer_mut(field).unwrap() = if field.ends_with("json") {
+                    json!(json!({"circuit_id": wrong}).to_string())
+                } else {
+                    json!(wrong)
+                };
+                atomic_write_private_json(&work_dir.join("response.json"), &stale).unwrap();
+                let (new_dir, cached) = cached_or_prepare_private_primary_work_dir(
+                    &config,
+                    operation,
+                    "cached-primary",
+                )
+                .unwrap();
+                assert!(cached.is_none(), "{field}");
+                assert_ne!(new_dir, work_dir);
+                assert!(new_dir.is_dir());
+                assert_eq!(
+                    fs::read(work_dir.join("output-note.json")).unwrap(),
+                    b"old note"
+                );
+            }
 
-        fs::remove_dir_all(root).expect("cleanup private-primary idempotency test");
+            // Retry the same durable v2 response with next block exactly H.
+            atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+            let mut tip = store.read_chain_tip().unwrap();
+            tip.height = 1;
+            store.write_chain_tip(&tip).unwrap();
+            let (_, cached) =
+                cached_or_prepare_private_primary_work_dir(&config, operation, "cached-primary")
+                    .unwrap();
+            assert!(cached.is_none());
+
+            fs::remove_dir_all(root).expect("cleanup private-primary idempotency test");
+        }
     }
 
     #[test]
@@ -3578,6 +4292,83 @@ mod tests {
             .is_file());
 
         fs::remove_dir_all(root).expect("cleanup ingress ciphertext test");
+    }
+
+    #[test]
+    fn asset_orchard_local_service_refuses_duplicate_vault_recipient_and_fails_closed_on_corrupt_note(
+    ) {
+        let root = asset_orchard_local_service_test_dir("ingress_recipient_collision");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("initialize local ingress service state");
+        // Non-note metadata files in vault_dir (such as prewarm-ready.json) must not block fresh notes.
+        fs::write(
+            config.vault_dir.join("prewarm-ready.json"),
+            r#"{"ready":true}"#,
+        )
+        .expect("write prewarm metadata");
+        let fixed_seed = bytes_to_hex(&[0x42u8; 32]);
+        let first_request = IngressNoteRequest {
+            wallet_address: "pfwallet".to_string(),
+            asset_id: "ab".repeat(48),
+            amount_atoms: 7,
+        };
+        let (_first_note, _first_ct, first_record) =
+            build_and_store_note_with_seed(&config, &first_request, &fixed_seed)
+                .expect("first note with seed succeeds");
+        assert!(config
+            .vault_dir
+            .join(format!("{}.json", first_record.id))
+            .is_file());
+
+        // Reusing the same seed with a different asset and amount produces a different cmx,
+        // but collides on (g_d, pk_d) and must be refused without storing a second vault file.
+        let second_request = IngressNoteRequest {
+            wallet_address: "pfwallet".to_string(),
+            asset_id: "cd".repeat(48),
+            amount_atoms: 99,
+        };
+        let collision_err = build_and_store_note_with_seed(&config, &second_request, &fixed_seed)
+            .expect_err("duplicate (g_d, pk_d) in vault must be refused");
+        assert_eq!(collision_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            collision_err
+                .to_string()
+                .contains("asset_orchard_ingress_reused_note_seed"),
+            "{collision_err}"
+        );
+        let stored_note_count = fs::read_dir(&config.vault_dir)
+            .expect("read vault dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.len() == 64)
+            })
+            .count();
+        assert_eq!(stored_note_count, 1);
+
+        // Corrupt 64-hex vault note file fails closed instead of silently skipping.
+        let corrupt_path = config.vault_dir.join(format!("{}.json", "ee".repeat(32)));
+        fs::write(&corrupt_path, b"{not-valid-json").expect("write corrupt vault note");
+        let corrupt_err = build_and_store_note(&config, &second_request)
+            .expect_err("corrupt vault note must fail closed");
+        assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("corrupt local vault note file"),
+            "{corrupt_err}"
+        );
+
+        fs::remove_dir_all(root).expect("cleanup collision test");
     }
 
     #[test]
@@ -3882,6 +4673,13 @@ mod tests {
     fn asset_orchard_local_service_swap_retry_recovers_cached_response_before_note_selection() {
         let root = asset_orchard_local_service_test_dir("swap_cached_response");
         let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "swap-cache".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
         let mut body = asset_orchard_local_service_swap_body(None, None);
         body["request_id"] = Value::String("pnok-fix-recovery-01".to_string());
         let request = parse_swap_action_request(&body).unwrap();
@@ -3895,11 +4693,26 @@ mod tests {
             "request_id": "pnok-fix-recovery-01",
             "request_fingerprint": fingerprint,
             "swap_id": "a".repeat(96),
+            "action_json": json!({"circuit_id": active_asset_orchard_swap_circuit_id(false)}).to_string(),
         });
         atomic_write_private_json(&work_dir.join("response.json"), &cached).unwrap();
 
         let recovered = build_and_store_swap_action(&config, &request).unwrap();
         assert_eq!(recovered, cached);
+        schedule_test_sound_circuits(&NodeStore::new(&config.data_dir), 1);
+        let error = build_and_store_swap_action(&config, &request).unwrap_err();
+        let refusal = error_response(&error);
+        assert_eq!(refusal["error"], "stale_swap_circuit");
+        assert_eq!(refusal["swap_id"], cached["swap_id"]);
+        assert!(refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed absent"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(work_dir.join("response.json")).unwrap())
+                .unwrap(),
+            cached
+        );
 
         body["amount_atoms"] = Value::from(43_u64);
         let changed = parse_swap_action_request(&body).unwrap();
@@ -4324,5 +5137,657 @@ mod tests {
 
         assert_eq!(note_record_id(&wallet).unwrap(), "1".repeat(64));
         assert_eq!(note_record_id(&pool).unwrap(), "2".repeat(64));
+    }
+
+    #[test]
+    fn local_readiness_reports_sound_circuits_before_at_and_after_cutover() {
+        let root = asset_orchard_local_service_test_dir("sound_circuits_readiness");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local-service-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        let store = NodeStore::new(&config.data_dir);
+
+        // Unset activation height -> pre-cutover circuits.
+        let unset = local_readiness(&config);
+        assert_eq!(unset["sound_circuits"]["effective_height"], Value::Null);
+        assert_eq!(unset["sound_circuits"]["next_height"], json!(1));
+        assert_eq!(
+            unset["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            unset["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            unset["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+        assert_eq!(
+            unset["sound_circuits"]["private_primary_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+
+        schedule_test_sound_circuits(&store, 5);
+
+        // Before height H=5 (tip height 3 => next_height 4 < 5) -> pre-cutover circuits.
+        let mut tip = store.read_chain_tip().expect("read tip");
+        assert_eq!(tip.height, 0);
+        tip.height = 3;
+        store.write_chain_tip(&tip).expect("write tip height 3");
+        let before = local_readiness(&config);
+        assert_eq!(before["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(before["sound_circuits"]["next_height"], json!(4));
+        assert_eq!(
+            before["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            before["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            before["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+
+        // At height H=5 (tip height 4 => next_height 5 >= 5) -> sound v1 circuits.
+        tip.height = 4;
+        store.write_chain_tip(&tip).expect("write tip height 4");
+        let at_height = local_readiness(&config);
+        assert_eq!(at_height["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(at_height["sound_circuits"]["next_height"], json!(5));
+        assert_eq!(
+            at_height["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["private_primary_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
+
+        // After height H=5 (tip height 6 => next_height 7 >= 5) -> sound v1 circuits.
+        tip.height = 6;
+        store.write_chain_tip(&tip).expect("write tip height 6");
+        let after = local_readiness(&config);
+        assert_eq!(after["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(after["sound_circuits"]["next_height"], json!(7));
+        assert_eq!(
+            after["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            after["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            after["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
+
+        // Corrupt governance.json while chain_tip.json remains readable: local_readiness
+        // must fail closed (`ready: false`, `ok: false`, null active/circuit fields, typed error).
+        fs::write(config.data_dir.join("governance.json"), b"{corrupt-json").unwrap();
+        let corrupt = local_readiness(&config);
+        assert_eq!(corrupt["ok"], json!(false));
+        assert_eq!(corrupt["ready"], json!(false));
+        assert_eq!(corrupt["sound_circuits"]["effective_height"], Value::Null);
+        assert_eq!(corrupt["sound_circuits"]["next_height"], Value::Null);
+        assert_eq!(
+            corrupt["sound_circuits"]["active_at_next_height"],
+            Value::Null
+        );
+        assert_eq!(corrupt["sound_circuits"]["swap_circuit_id"], Value::Null);
+        assert_eq!(
+            corrupt["sound_circuits"]["private_egress_circuit_id"],
+            Value::Null
+        );
+        assert_eq!(
+            corrupt["sound_circuits"]["private_primary_circuit_id"],
+            Value::Null
+        );
+        assert!(
+            corrupt["sound_circuits"]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{corrupt:?}"
+        );
+        assert!(
+            reconcile_prover_cutover_keys_from_data_dir(&config.data_dir).is_err(),
+            "corrupt governance must fail closed on proving reconciliation"
+        );
+    }
+
+    #[test]
+    fn prover_lifecycle_warms_new_while_old_serves_without_disturbing_old() {
+        let marker = PathBuf::from("/tmp/postfiat-lifecycle-warm-new-while-old-serves.json");
+
+        // Case 1: Live rollout Unset -> Scheduled after v4/v2 are warm.
+        let mut coordinator = ProverWarmCoordinator::new(true, true, true, 100, marker.clone());
+        let unset_actions = coordinator.reconcile(CutoverPhase::Unset, Some(100));
+        assert_eq!(
+            unset_actions,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: true,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: false,
+            }
+        );
+        assert_eq!(
+            coordinator.served_generation(),
+            ProverGeneration::PreCutover
+        );
+        assert_eq!(coordinator.served_state().to_json()["ready"], json!(false));
+
+        let swap_v4 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            4100.0,
+            Some(200),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        assert!(!swap_v4.spawn_sound_v1_warm);
+        assert!(!swap_v4.write_marker_if_terminal);
+
+        let egress_v2 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            4200.0,
+            Some(210),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        assert!(!egress_v2.spawn_sound_v1_warm);
+        assert!(egress_v2.write_marker_if_terminal);
+        let warm_unset = coordinator.served_state().to_json();
+        assert_eq!(warm_unset["ready"], json!(true));
+        assert_eq!(
+            warm_unset["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert_eq!(
+            warm_unset["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v2")
+        );
+
+        // Governance schedules future height H (still not active at next block):
+        // warms v5/v3 in background WITHOUT evicting or disturbing v4/v2.
+        let scheduled_actions = coordinator.reconcile(CutoverPhase::Scheduled, Some(300));
+        assert_eq!(
+            scheduled_actions,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: false,
+            }
+        );
+        assert_eq!(
+            coordinator.served_generation(),
+            ProverGeneration::PreCutover
+        );
+
+        // Even after v5/v3 finish warming in the background while still Scheduled,
+        // prover_warm metadata still describes the served v4/v2 generation and does
+        // not overwrite the marker file early.
+        let swap_v5 = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            4300.0,
+            Some(400),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let egress_v3 = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            4400.0,
+            Some(410),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+        assert!(!swap_v5.evict_pre_cutover && !swap_v5.write_marker_if_terminal);
+        assert!(!egress_v3.evict_pre_cutover && !egress_v3.write_marker_if_terminal);
+        let warm_scheduled = coordinator.served_state().to_json();
+        assert_eq!(warm_scheduled["ready"], json!(true));
+        assert_eq!(
+            warm_scheduled["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert_eq!(
+            warm_scheduled["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v2")
+        );
+
+        // Repeated polls while Scheduled are no-ops.
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Scheduled, Some(450)),
+            ReconcileActions::default()
+        );
+
+        // Case 2: Booting while already Scheduled warms v4/v2 first (avoiding a 4-key
+        // startup stampede) and triggers v5/v3 background warm as soon as v4/v2 are ready.
+        let mut boot_scheduled = ProverWarmCoordinator::new(true, true, true, 500, marker);
+        assert_eq!(
+            boot_scheduled.reconcile(CutoverPhase::Scheduled, Some(500)),
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: true,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: false,
+            }
+        );
+        // Watcher wake-up while v4/v2 are still building does not spawn v5/v3 prematurely.
+        assert_eq!(
+            boot_scheduled.reconcile(CutoverPhase::Scheduled, Some(550)),
+            ReconcileActions::default()
+        );
+        let _ = boot_scheduled.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            1000.0,
+            Some(600),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let after_v2 = boot_scheduled.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            1000.0,
+            Some(610),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        assert_eq!(
+            after_v2,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: true,
+            }
+        );
+    }
+
+    #[test]
+    fn prover_lifecycle_activation_evicts_once_is_one_way_and_matches_served_metadata() {
+        let marker = PathBuf::from("/tmp/postfiat-lifecycle-activation.json");
+
+        // Subcase A: v5/v3 finished warming before activation -> instant switch to v5/v3 ready.
+        let mut coordinator = ProverWarmCoordinator::new(true, true, true, 100, marker.clone());
+        let _ = coordinator.reconcile(CutoverPhase::Unset, Some(100));
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            100.0,
+            Some(110),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            100.0,
+            Some(120),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        let _ = coordinator.reconcile(CutoverPhase::Scheduled, Some(130));
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            100.0,
+            Some(140),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            100.0,
+            Some(150),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+
+        let activate = coordinator.reconcile(CutoverPhase::Active, Some(200));
+        assert_eq!(
+            activate,
+            ReconcileActions {
+                evict_pre_cutover: true,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: true,
+            }
+        );
+        assert_eq!(coordinator.served_generation(), ProverGeneration::SoundV1);
+        let active_warm = coordinator.served_state().to_json();
+        assert_eq!(active_warm["ready"], json!(true));
+        assert_eq!(
+            active_warm["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            active_warm["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+
+        // Subsequent reconciles (including any stale non-active observation) never re-evict
+        // and never revert the one-way latch or metadata.
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Active, Some(210)),
+            ReconcileActions::default()
+        );
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Scheduled, Some(220)),
+            ReconcileActions::default()
+        );
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Unset, Some(230)),
+            ReconcileActions::default()
+        );
+        assert_eq!(coordinator.served_generation(), ProverGeneration::SoundV1);
+
+        // A late pre-cutover warm completion after activation cannot clobber v5/v3 metadata.
+        let late_v4 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            999.0,
+            Some(240),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        assert_eq!(late_v4, ReconcileActions::default());
+        assert_eq!(
+            coordinator.served_state().to_json()["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+
+        // Subcase B: Activation arrives before v5/v3 finished warming -> prover_warm
+        // immediately reflects SoundV1 ("warming", not stale v4/v2 ready metadata).
+        let mut early_activate = ProverWarmCoordinator::new(true, true, true, 300, marker);
+        let _ = early_activate.reconcile(CutoverPhase::Unset, Some(300));
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            50.0,
+            Some(310),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            50.0,
+            Some(320),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        let act_actions = early_activate.reconcile(CutoverPhase::Active, Some(330));
+        assert_eq!(
+            act_actions,
+            ReconcileActions {
+                evict_pre_cutover: true,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: false,
+            }
+        );
+        let warming_v5 = early_activate.served_state().to_json();
+        assert_eq!(warming_v5["ready"], json!(false));
+        assert_eq!(warming_v5["status"], json!("warming"));
+        assert_eq!(warming_v5["circuits"]["swap"]["vk_hash"], Value::Null);
+        assert_eq!(
+            warming_v5["circuits"]["private_egress"]["vk_hash"],
+            Value::Null
+        );
+        assert!(!early_activate.sound_v1_terminal_or_disabled());
+
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            50.0,
+            Some(340),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let done = early_activate.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            50.0,
+            Some(350),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+        assert!(done.write_marker_if_terminal);
+        assert!(early_activate.sound_v1_terminal_or_disabled());
+        let ready_v5 = early_activate.served_state().to_json();
+        assert_eq!(ready_v5["ready"], json!(true));
+        assert_eq!(ready_v5["circuits"]["swap"]["vk_hash"], json!("vk-swap-v5"));
+        assert_eq!(
+            ready_v5["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+    }
+
+    #[test]
+    fn prover_lifecycle_watcher_dead_request_path_reaches_active_eviction_and_metadata() {
+        let root = asset_orchard_local_service_test_dir("watcher_dead_request_path");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local-watcher-dead-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        let store = NodeStore::new(&config.data_dir);
+
+        // No watcher thread is ever spawned in this test: every state transition is
+        // driven solely by the request path (`local_readiness_with_hooks` and
+        // `reconcile_prover_cutover_keys_from_data_dir_with_hook`).
+        let coordinator = Mutex::new(ProverWarmCoordinator::new(
+            true,
+            true,
+            true,
+            1000,
+            config.prewarm_ready_file.clone(),
+        ));
+        let old_slot_cached = Mutex::new(false);
+        let old_slot_retired = Mutex::new(false);
+        let evict_count = Mutex::new(0usize);
+        let sound_v1_spawn_count = Mutex::new(0usize);
+
+        let drive_reconcile = |eff: Option<u64>, active: bool| {
+            let phase = CutoverPhase::from_chain_state(eff, active);
+            let actions = coordinator.lock().unwrap().reconcile(phase, Some(2000));
+            if actions.evict_pre_cutover {
+                let mut retired = old_slot_retired.lock().unwrap();
+                let mut cached = old_slot_cached.lock().unwrap();
+                if !*retired {
+                    *retired = true;
+                    if *cached {
+                        *cached = false;
+                        *evict_count.lock().unwrap() += 1;
+                    }
+                }
+            }
+            if actions.spawn_pre_cutover_warm {
+                *old_slot_cached.lock().unwrap() = true;
+                let mut guard = coordinator.lock().unwrap();
+                let _ = guard.record_circuit_result(
+                    ProverGeneration::PreCutover,
+                    "swap",
+                    10.0,
+                    Some(2010),
+                    Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+                );
+                let after = guard.record_circuit_result(
+                    ProverGeneration::PreCutover,
+                    "private_egress",
+                    10.0,
+                    Some(2020),
+                    Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+                );
+                if after.write_marker_if_terminal {
+                    write_prewarm_marker_for_state(guard.served_state());
+                }
+            }
+            if actions.spawn_sound_v1_warm {
+                *sound_v1_spawn_count.lock().unwrap() += 1;
+                let mut guard = coordinator.lock().unwrap();
+                let _ = guard.record_circuit_result(
+                    ProverGeneration::SoundV1,
+                    "swap",
+                    12.0,
+                    Some(2030),
+                    Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+                );
+                let after = guard.record_circuit_result(
+                    ProverGeneration::SoundV1,
+                    "private_egress",
+                    12.0,
+                    Some(2040),
+                    Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+                );
+                if after.write_marker_if_terminal {
+                    write_prewarm_marker_for_state(guard.served_state());
+                }
+            }
+            if actions.write_marker_if_terminal {
+                let guard = coordinator.lock().unwrap();
+                write_prewarm_marker_for_state(guard.served_state());
+            }
+        };
+
+        // 1. Unset: request path warms v4/v2 only.
+        let r_unset = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_unset["ready"], json!(true));
+        assert_eq!(
+            r_unset["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            r_unset["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert!(*old_slot_cached.lock().unwrap());
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 0);
+        assert_eq!(*evict_count.lock().unwrap(), 0);
+
+        // 2. Schedule H = 5 at tip 3 (next_height = 4 < 5): request path warms v5/v3
+        // in background without evicting v4/v2; prover_warm and marker stay on v4/v2.
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: "sound-circuits-5".to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "watcher-dead-test".to_string(),
+            proposal_id: "sound-circuits-5".to_string(),
+            certificate_id: "sound-circuits-5".to_string(),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: 5,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store.write_governance(&governance).expect("write gov");
+        let mut tip = store.read_chain_tip().expect("read tip");
+        tip.height = 3;
+        store.write_chain_tip(&tip).expect("write tip 3");
+
+        reconcile_prover_cutover_keys_from_data_dir_with_hook(&config.data_dir, &drive_reconcile)
+            .expect("scheduled request-path reconcile");
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 1);
+        assert!(*old_slot_cached.lock().unwrap());
+        assert!(!*old_slot_retired.lock().unwrap());
+        assert_eq!(*evict_count.lock().unwrap(), 0);
+        let r_scheduled = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_scheduled["ready"], json!(true));
+        assert_eq!(
+            r_scheduled["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            r_scheduled["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        let marker_before: Value =
+            serde_json::from_slice(&fs::read(&config.prewarm_ready_file).unwrap()).unwrap();
+        assert_eq!(
+            marker_before["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+
+        // 3. Advance tip to 4 (next_height = 5 == H): with NO watcher running, the
+        // proving request path itself retires & evicts v4/v2 once and switches
+        // prover_warm + marker file to v5/v3.
+        tip.height = 4;
+        store.write_chain_tip(&tip).expect("write tip 4");
+        reconcile_prover_cutover_keys_from_data_dir_with_hook(&config.data_dir, &drive_reconcile)
+            .expect("active request-path reconcile");
+        assert_eq!(*evict_count.lock().unwrap(), 1);
+        assert!(!*old_slot_cached.lock().unwrap());
+        assert!(*old_slot_retired.lock().unwrap());
+
+        let r_active = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_active["ready"], json!(true));
+        assert_eq!(
+            r_active["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            r_active["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            r_active["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            r_active["prover_warm"]["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+        assert_eq!(*evict_count.lock().unwrap(), 1);
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 1);
+        let marker_after: Value =
+            serde_json::from_slice(&fs::read(&config.prewarm_ready_file).unwrap()).unwrap();
+        assert_eq!(
+            marker_after["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            marker_after["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+
+        // 4. Corrupt governance fails closed on the request path without panicking or mutating.
+        fs::write(config.data_dir.join("governance.json"), b"{corrupt").unwrap();
+        assert!(reconcile_prover_cutover_keys_from_data_dir_with_hook(
+            &config.data_dir,
+            &drive_reconcile
+        )
+        .is_err());
+        let r_corrupt = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_corrupt["ready"], json!(false));
+        assert_eq!(r_corrupt["ok"], json!(false));
+        assert_eq!(*evict_count.lock().unwrap(), 1);
     }
 }

@@ -16,7 +16,7 @@ import hmac
 import json
 import os
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -45,6 +45,8 @@ DEFAULT_MAX_SEALED_SCAN_WRAPS = 16
 # Normative post-quantum cryptographic byte sizes
 ML_DSA_65_PUBKEY_BYTES = 1952
 ML_DSA_65_SIGNATURE_BYTES = 3309
+ML_DSA_87_PUBKEY_BYTES = 2592
+ML_DSA_87_SIGNATURE_BYTES = 4627
 XWING_PUBKEY_BYTES = 1216  # 1184B ML-KEM-768 ek || 32B X25519 pk
 XWING_CIPHERTEXT_BYTES = 1120  # 1088B ML-KEM-768 ct || 32B X25519 epk
 AEAD_KEY_BYTES = 32
@@ -186,6 +188,7 @@ class CipherSuite(IntEnum):
 class SignatureAlgorithm(IntEnum):
     UNSPECIFIED = 0
     ML_DSA_65 = 1
+    ML_DSA_87 = 2
 
 
 class BodyEncoding(IntEnum):
@@ -329,6 +332,24 @@ def sha256(data: bytes) -> bytes:
 
 def sha3_384(data: bytes) -> bytes:
     return hashlib.sha3_384(data).digest()
+
+
+def _immutable_bytes(value: Any, name: str) -> bytes:
+    """Copy a buffer, not an integer/iterable accepted by the bytes constructor."""
+    if type(value) is bytes:
+        return value
+    try:
+        with memoryview(value) as view:
+            return view.tobytes()
+    except (TypeError, ValueError) as exc:
+        raise MessageProtocolError(f"{name} must be a bytes-like buffer") from exc
+
+
+def _snapshot_bytes(obj: Any) -> None:
+    """Give each schema-declared bytes field immutable ownership before validation."""
+    for f in fields(obj):
+        if f.type in (bytes, "bytes"):
+            object.__setattr__(obj, f.name, _immutable_bytes(getattr(obj, f.name), f.name))
 
 
 def _check_chain_hashes(message: str, **hashes: bytes) -> None:
@@ -493,10 +514,11 @@ def compute_key_binding_preimage(
     key_id: bytes,
     created_at_unix_ms: int,
     key_epoch: int,
+    sender_key_epoch: int = 0,
 ) -> bytes:
     chain_b = chain_id.encode("utf-8")
     acct_b = account.encode("utf-8")
-    return (
+    preimage = (
         DOMAIN_MESSAGE_KEY_BIND
         + b"\x00"
         + struct.pack(">I", len(chain_b))
@@ -507,6 +529,9 @@ def compute_key_binding_preimage(
         + key_id
         + struct.pack(">QI", created_at_unix_ms, key_epoch)
     )
+    if sender_key_epoch > 0:
+        preimage += struct.pack(">Q", sender_key_epoch)
+    return preimage
 
 
 def xchacha20_poly1305_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
@@ -588,6 +613,9 @@ class IpfsCidRef:
     byte_length: int = 0
     multibase_cid: str = ""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def encode(self) -> bytes:
         if self.cid_bin and self.multibase_cid:
             expected = cid_bin_to_multibase(self.cid_bin)
@@ -633,6 +661,9 @@ class Pointer:
     flags: int = 0
     inline_payload: bytes = b""
     schema_name: str = ""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def validate(self) -> None:
         validate_pointer_v5_flags(self.flags)
@@ -800,6 +831,9 @@ class RecipientWrap:
     wrap_nonce: bytes = b""
     wrapped_cek: bytes = b""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def encode(self) -> bytes:
         return b"".join(
             [
@@ -848,6 +882,10 @@ class XWingEncryptionHeader:
     kdf_info: str = DOMAIN_XWING_WRAP_INFO.decode("ascii")
     recipients: tuple[RecipientWrap, ...] = ()
     cek_commitment: bytes = b""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+        object.__setattr__(self, "recipients", tuple(self.recipients))
 
     def encode(self) -> bytes:
         parts = [
@@ -920,6 +958,10 @@ class MessageKeyBinding:
     signature_algorithm: SignatureAlgorithm = SignatureAlgorithm.ML_DSA_65
     account_pubkey: bytes = b""
     signature: bytes = b""
+    sender_key_epoch: int = 0
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def signing_preimage(self) -> bytes:
         return compute_key_binding_preimage(
@@ -929,6 +971,7 @@ class MessageKeyBinding:
             key_id=self.key_id,
             created_at_unix_ms=self.created_at_unix_ms,
             key_epoch=self.key_epoch,
+            sender_key_epoch=self.sender_key_epoch,
         )
 
     def encode(self) -> bytes:
@@ -943,6 +986,7 @@ class MessageKeyBinding:
                 pb_varint(7, int(self.signature_algorithm)),
                 pb_bytes(8, self.account_pubkey),
                 pb_bytes(9, self.signature),
+                pb_varint(10, self.sender_key_epoch),
             ]
         )
 
@@ -958,6 +1002,7 @@ class MessageKeyBinding:
             "signature_algorithm": SignatureAlgorithm.UNSPECIFIED,
             "account_pubkey": b"",
             "signature": b"",
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -987,6 +1032,9 @@ class MessageKeyBinding:
             elif fn == 9:
                 _expect_wt(fn, wt, 2)
                 vals["signature"] = val
+            elif fn == 10:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
             else:
                 raise MessageProtocolError(f"unknown MessageKeyBinding field {fn}")
         return cls(**vals)
@@ -1007,6 +1055,10 @@ class FastPayPaymentRef:
     finalized_height: int = 0
 
     def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+        self._check_hashes()
+
+    def _check_hashes(self) -> None:
         _check_chain_hashes(
             "FastPayPaymentRef",
             order_hash=self.order_hash,
@@ -1027,6 +1079,7 @@ class FastPayPaymentRef:
         raise MessageProtocolError(f"unsupported PaymentLane for dedup key: {self.lane!r}")
 
     def encode(self) -> bytes:
+        self._check_hashes()
         return b"".join(
             [
                 pb_varint(1, int(self.lane)),
@@ -1109,6 +1162,9 @@ class X402PaymentRequired:
     expires_at_unix_ms: int = 0
     resource_uri: str = ""
     facilitator_url: str = ""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1200,9 +1256,14 @@ class X402PaymentSignature:
     certificate_payload: bytes = b""
 
     def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+        self._check_hashes()
+
+    def _check_hashes(self) -> None:
         _check_chain_hashes("X402PaymentSignature", order_hash=self.order_hash, tx_hash=self.tx_hash)
 
     def encode(self) -> bytes:
+        self._check_hashes()
         return b"".join(
             [
                 pb_varint(1, self.x402_version),
@@ -1339,6 +1400,7 @@ class MessageHeader:
     reply_to_cid: IpfsCidRef | None = None
     payment_ref: FastPayPaymentRef | None = None
     x402_receipt: X402PaymentResponse | None = None
+    sender_key_epoch: int = 0
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1359,6 +1421,7 @@ class MessageHeader:
                 pb_bytes(14, self.reply_to_cid.encode() if self.reply_to_cid else b""),
                 pb_bytes(15, self.payment_ref.encode() if self.payment_ref else b""),
                 pb_bytes(16, self.x402_receipt.encode() if self.x402_receipt else b""),
+                pb_varint(17, self.sender_key_epoch),
             ]
         )
 
@@ -1381,6 +1444,7 @@ class MessageHeader:
             "reply_to_cid": None,
             "payment_ref": None,
             "x402_receipt": None,
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -1433,6 +1497,9 @@ class MessageHeader:
                 vals["x402_receipt"] = X402PaymentResponse.decode(
                     val, enforce_canonical_order=enforce_canonical_order, _inside_signed_header=True
                 )
+            elif fn == 17:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
         return cls(**vals)
 
 
@@ -1445,6 +1512,9 @@ class Envelope:
     signature_algorithm: SignatureAlgorithm = SignatureAlgorithm.ML_DSA_65
     sender_pubkey: bytes = b""
     signature: bytes = b""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def signing_preimage(self) -> bytes:
         """Exact raw-byte preimage (zero re-serialization rule)."""
@@ -1521,6 +1591,9 @@ class ManifestChunk:
     cid: IpfsCidRef = field(default_factory=IpfsCidRef)
     aead_nonce: bytes = b""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def encode(self) -> bytes:
         return b"".join(
             [
@@ -1558,6 +1631,9 @@ class Manifest:
     inner_body_encoding: BodyEncoding = BodyEncoding.RAW_BYTES
     cipher_suite: CipherSuite = CipherSuite.XWING_XCHACHA20_POLY1305
     chunks: tuple[ManifestChunk, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chunks", tuple(self.chunks))
 
     def validate(self) -> None:
         if self.total_plaintext_bytes > MAX_MANIFEST_PLAINTEXT_BYTES:
@@ -1643,6 +1719,9 @@ class TextMessage:
     text: str = ""
     format: str = ""
     attachments: tuple[IpfsCidRef, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "attachments", tuple(self.attachments))
 
     def encode(self) -> bytes:
         parts = [pb_string(1, self.text), pb_string(2, self.format)]
@@ -1792,6 +1871,9 @@ class RecipientSpec:
     xwing_public_key: bytes
     account: str = ""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
 
 @dataclass(frozen=True)
 class SealedEnvelopeResult:
@@ -1802,6 +1884,9 @@ class SealedEnvelopeResult:
     pointer: Pointer
     memo: dict[str, str]
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
 
 @dataclass(frozen=True)
 class OpenedEnvelopeResult:
@@ -1810,6 +1895,9 @@ class OpenedEnvelopeResult:
     encryption_header: XWingEncryptionHeader | None
     plaintext_body: bytes
     cid_ref: IpfsCidRef
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
 
 def create_message_key_binding(
@@ -1823,6 +1911,8 @@ def create_message_key_binding(
     sign_fn: Callable[[bytes], bytes],
 ) -> MessageKeyBinding:
     """Create and sign a MessageKeyBinding (epoch 0 = Day-0 seed bootstrap; epoch >= 1 = rotatable forward-secret key)."""
+    xwing_public_key = _immutable_bytes(xwing_public_key, "xwing_public_key")
+    account_pubkey = _immutable_bytes(account_pubkey, "account_pubkey")
     if len(xwing_public_key) != XWING_PUBKEY_BYTES:
         raise MessageProtocolError(f"xwing_public_key must be {XWING_PUBKEY_BYTES} bytes")
     if account != derive_account_address(account_pubkey):
@@ -1836,7 +1926,7 @@ def create_message_key_binding(
         created_at_unix_ms=created_at_unix_ms,
         key_epoch=key_epoch,
     )
-    signature = sign_fn(preimage)
+    signature = _immutable_bytes(sign_fn(preimage), "signature")
     return MessageKeyBinding(
         chain_id=chain_id,
         account=account,
@@ -1945,6 +2035,12 @@ def seal_envelope(
     the ML-DSA-65 signature bytes. For ``PRIVATE`` and ``SEALED`` visibility,
     ``xwing_encap_fn(xwing_public_key)`` must return ``(xwing_ciphertext, shared_secret_32b)``.
     """
+    # One owned snapshot must survive validation, external callbacks and framing.
+    body_plaintext = _immutable_bytes(body_plaintext, "body_plaintext")
+    sender_pubkey = _immutable_bytes(sender_pubkey, "sender_pubkey")
+    cek = _immutable_bytes(cek, "cek") if cek is not None else None
+    aead_nonce = _immutable_bytes(aead_nonce, "aead_nonce") if aead_nonce is not None else None
+    recipients = tuple(recipients)
     if header.protocol_version != 1:
         raise MessageProtocolError("MessageHeader.protocol_version must be 1")
     if header.visibility not in (Visibility.PUBLIC, Visibility.PRIVATE, Visibility.SEALED):
@@ -1983,6 +2079,9 @@ def seal_envelope(
                 raise MessageProtocolError("duplicate recipient_key_id in envelope")
             seen_static_ids.add(static_key_id)
             xwing_ct, shared_secret = xwing_encap_fn(recipient.xwing_public_key)
+            # A later callback may reuse or mutate an earlier callback's buffers.
+            xwing_ct = _immutable_bytes(xwing_ct, "xwing_ciphertext")
+            shared_secret = _immutable_bytes(shared_secret, "shared_secret")
             wire_tag = (
                 compute_sealed_recipient_tag(shared_secret, aad_context)
                 if (header.visibility == Visibility.SEALED and blind_sealed_recipients)
@@ -1990,6 +2089,7 @@ def seal_envelope(
             )
             kek = derive_xwing_wrap_kek(shared_secret, aad_context, wire_tag)
             w_nonce = wrap_nonce_fn() if wrap_nonce_fn is not None else os.urandom(AEAD_NONCE_BYTES)
+            w_nonce = _immutable_bytes(w_nonce, "wrap_nonce")
             wrapped_cek = xchacha20_poly1305_encrypt(kek, w_nonce, content_key, aad_context)
             recip_account = "" if header.visibility == Visibility.SEALED else recipient.account
             wraps_with_id.append(
@@ -2018,7 +2118,7 @@ def seal_envelope(
         vis_flag = int(PointerFlag.SEALED if header.visibility == Visibility.SEALED else PointerFlag.PRIVATE)
 
     preimage = envelope_signing_preimage(1, header_bytes, encryption_header_bytes, body_bytes)
-    signature = sign_fn(preimage)
+    signature = _immutable_bytes(sign_fn(preimage), "signature")
     envelope = Envelope(
         version=1,
         header_bytes=header_bytes,
@@ -2214,6 +2314,10 @@ def split_manifest_chunks(
     nonce_fn: Callable[[int], bytes] | None = None,
 ) -> tuple[Manifest, list[bytes]]:
     """Split payloads (up to 16 MiB) into chunk-index-bound blocks + canonical Manifest."""
+    # One owned snapshot must survive validation, nonce callbacks and the returned blocks.
+    payload = _immutable_bytes(payload, "payload")
+    header_bytes = _immutable_bytes(header_bytes, "header_bytes")
+    cek = _immutable_bytes(cek, "cek") if cek is not None else None
     if len(payload) > MAX_MANIFEST_PLAINTEXT_BYTES:
         raise MessageProtocolError(f"payload size {len(payload)} exceeds 16 MiB Manifest limit")
     encrypted = cipher_suite == CipherSuite.XWING_XCHACHA20_POLY1305
@@ -2231,6 +2335,7 @@ def split_manifest_chunks(
         if encrypted:
             assert cek is not None
             nonce = nonce_fn(idx) if nonce_fn is not None else os.urandom(AEAD_NONCE_BYTES)
+            nonce = _immutable_bytes(nonce, "aead_nonce")
             aad = compute_aad_context(chain_id, header_bytes, idx)
             block = xchacha20_poly1305_encrypt(cek, nonce, piece, aad)
         else:

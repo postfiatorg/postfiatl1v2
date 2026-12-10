@@ -251,6 +251,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
     };
     let faucet_quote = memo_quote(&faucet.address);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -338,6 +339,7 @@ fn fee_quotes_start_from_the_ledger_admission_uses() {
     let mut order = postfiat_types::OwnedUnwrapOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),

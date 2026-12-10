@@ -121,6 +121,39 @@ fn flag_present(args: &[String], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
+fn parse_transfer_key_file(
+    flags: &[String],
+    command: &str,
+    data_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(not(debug_assertions))]
+    {
+        if !flag_present(flags, "--key-file") {
+            return Err(format!(
+                "missing --key-file: `{command}` requires an explicit --key-file outside --data-dir in release builds"
+            ));
+        }
+        let path = flag_value(flags, "--key-file")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "missing value for --key-file".to_string())?;
+        let key_path = PathBuf::from(path);
+        postfiat_node::validate_transfer_key_file_outside_data_dir(data_dir, &key_path)
+            .map_err(|error| format!("{command} failed: {error}"))?;
+        Ok(Some(key_path))
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = (command, data_dir);
+        if !flag_present(flags, "--key-file") {
+            return Ok(None);
+        }
+        let path = flag_value(flags, "--key-file")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "missing value for --key-file".to_string())?;
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
 fn require_unsafe_devnet_file_signer(flags: &[String], service: &str) -> Result<(), String> {
     if flag_present(flags, "--unsafe-devnet-file-signer") {
         return Ok(());
@@ -597,14 +630,33 @@ fn print_rpc_error(id: &str, code: &str, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+const FAUCET_USAGE_LINE: &str = "  postfiat-node faucet [--data-dir PATH | --key-file PATH]\n";
+#[cfg(not(debug_assertions))]
+const FAUCET_USAGE_LINE: &str = "";
+
+#[cfg(debug_assertions)]
+const TRANSFER_USAGE_LINES: &str = "\
+  postfiat-node transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT\n\
+  postfiat-node batch-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT --batch-file PATH\n\
+  postfiat-node mempool-submit-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT\n";
+#[cfg(not(debug_assertions))]
+const TRANSFER_USAGE_LINES: &str = "\
+  postfiat-node transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT\n\
+  postfiat-node batch-transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT --batch-file PATH\n\
+  postfiat-node mempool-submit-transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT\n";
+
 fn print_usage() {
+    let faucet_usage = FAUCET_USAGE_LINE;
+    let transfer_usage = TRANSFER_USAGE_LINES;
     eprintln!(
         r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N]
-  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N
-  postfiat-node topology [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
-  postfiat-node topology-consensus-v2 [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] (--faucet-key-output PATH | --faucet-account-file PATH)
+  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] (--faucet-key-output PATH | --faucet-account-file PATH)
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] (--faucet-key-output PATH | --faucet-account-file PATH)
+  postfiat-node topology [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology --genesis-file PATH [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] [--output PATH]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
   postfiat-node validator-key-stage [--data-dir PATH] --source-key-file PATH --validator-id NODE_ID [--source-validator-id NODE_ID] [--replace]
   postfiat-node validate-local-keys [--data-dir PATH] [--validators N] [--local-only]
@@ -631,6 +683,8 @@ fn print_usage() {
   postfiat-node transport-batch-send [--data-dir PATH] --topology PATH --to NODE_ID [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --certificate-file PATH [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
   postfiat-node transport-block-vote-listen [--unsafe-devnet-file-signer] [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH --key-file PATH --vote-dir PATH [--bind-host HOST] [--max-requests N] [--timeout-ms MS] [--allow-unsigned-proposal]
   postfiat-node transport-validator-serve [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH (--unsafe-devnet-file-signer --key-file PATH | --finality-signer-socket PATH) --vote-dir PATH [--bind-host HOST] [--max-connections N] [--timeout-ms MS] [--event-log PATH] [--allow-unsigned-proposal]
+  postfiat-node transport-validator-node [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH (--unsafe-devnet-file-signer --key-file PATH | --finality-signer-socket PATH) --vote-dir PATH [--bind-host HOST] [--max-connections N] [--timeout-ms MS] [--event-log PATH] [--heartbeat-ms MS (default 300000)] [--view-timeout-ms MS (default 30000; doubles per view)] [--max-view-timeout-ms MS (default 300000)] [--poll-ms MS] [--max-block-transactions N (default 1024)] [--max-block-bytes BYTES (default 2000000)] [--round-timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS] [--no-quorum-early-full-propagation]
+      (transport-validator-serve plus the validator block loop: shares submitted transactions with every validator, proposes a block with many transactions on its turn, an empty heartbeat block after --heartbeat-ms idle, and signs and gathers timeout votes to skip a dead proposer; no outside coordinator)
   postfiat-node transport-block-vote-request [--data-dir PATH] --topology PATH --to NODE_ID [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --proposal-file PATH [--timeout-certificate-file PATH] --vote-file PATH --height N [--timeout-ms MS]
   postfiat-node transport-certified-batch-round [--data-dir PATH] --topology PATH [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --validator-key-dir PATH --artifact-dir PATH [--height N] [--view N] [--timeout-certificate-file PATH] [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
   postfiat-node transport-peer-certified-batch-round [--data-dir PATH] --topology PATH [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --key-file PATH [--proposal-key-file PATH] [--require-local-proposer] [--allow-unsigned-proposal] [--allow-peer-failures] [--quorum-early-full-propagation] [--local-apply-before-certified-send] [--defer-certified-sends] --artifact-dir PATH [--height N] [--view N] [--timeout-certificate-file PATH] [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
@@ -646,8 +700,12 @@ fn print_usage() {
   Plaintext transport listeners must bind only to loopback or a private overlay address; public and wildcard binds are rejected.
   Resident transport readiness markers: set POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE or POSTFIAT_TRANSPORT_BLOCK_VOTE_READY_FILE to write a JSON ready file after prewarm and bind, before accepting client traffic.
   postfiat-node rpc-probe --port PORT [--host HOST] [--timeout-ms MS]
-  postfiat-node validator-signer-serve --key-file PATH [--proposal-key-file PATH] --state-dir PATH [--initialize-state [--min-height N]] [--chain-id ID --genesis-hash HASH] --socket PATH [--socket-group NAME|GID] --allow-peer-uid UID [--allow-peer-uid UID ...] [--deadline-ms MS]
-  postfiat-node rpc-serve --unsafe-devnet-json-storage [--data-dir PATH] [--spool-dir PATH] [--ready-file PATH] --port PORT [--bind-host HOST] [--max-requests N] [--timeout-ms MS] [--child-timeout-ms MS] [--event-log PATH] [--allow-mempool-submit] [--allow-mempool-submit-finality] [--finality-topology PATH] [--finality-key-file PATH [--finality-proposal-key-file PATH] | --finality-signer-socket PATH] [--finality-artifact-root PATH] [--finality-timeout-ms MS] [--finality-send-retries N] [--finality-retry-backoff-ms MS] [--finality-vote-phase-deadline-ms MS] [--finality-quorum-early-full-propagation] [--max-mempool-submit-per-peer N] [--max-mempool-submit-total N] [--allow-orchard-batch-create] [--max-orchard-batch-create-per-peer N] [--max-orchard-batch-create-total N] [--max-orchard-batch-create-concurrent N] [--max-child-dispatch-concurrent N] [--max-child-dispatch-per-peer N] [--allow-owned-lane | --disable-owned-lane] [--keep-alive]
+  postfiat-node validator-signer-serve --key-file PATH [--proposal-key-file PATH] [--link-key-file PATH] --state-dir PATH [--initialize-state] [--min-height N] [--import-consensus-marks FILE] [--import-owned-locks DIR] [--import-fastswap-state FILE] [--chain-id ID --genesis-hash HASH] --socket PATH [--socket-group NAME|GID] --allow-peer-uid UID [--allow-peer-uid UID ...] [--deadline-ms MS]
+  postfiat-node validator-signer-lower-marks --state-dir PATH --committed-height N --to-height N --reason TEXT [--consensus-export PATH --key-file PATH [--proposal-key-file PATH]]
+  postfiat-node rpc-serve [--unsafe-devnet-json-storage] [--data-dir PATH] [--spool-dir PATH] [--ready-file PATH] --port PORT [--bind-host HOST] [--max-requests N] [--timeout-ms MS] [--child-timeout-ms MS] [--event-log PATH] [--allow-mempool-submit] [--allow-mempool-submit-finality] [--finality-topology PATH] [--finality-key-file PATH [--finality-proposal-key-file PATH] | --finality-signer-socket PATH] [--finality-artifact-root PATH] [--finality-timeout-ms MS] [--finality-send-retries N] [--finality-retry-backoff-ms MS] [--finality-vote-phase-deadline-ms MS] [--finality-quorum-early-full-propagation] [--max-mempool-submit-per-peer N] [--max-mempool-submit-total N] [--allow-orchard-batch-create] [--max-orchard-batch-create-per-peer N] [--max-orchard-batch-create-total N] [--max-orchard-batch-create-concurrent N] [--max-child-dispatch-concurrent N] [--max-child-dispatch-per-peer N] [--allow-owned-lane | --disable-owned-lane] [--keep-alive]
+  postfiat-node validator-receipt-make --body-file PATH --print-signing-message
+  postfiat-node validator-receipt-make --body-file PATH --new-key-file PATH --validator-id NODE_ID --old-signature-file PATH --out PATH
+  postfiat-node validator-receipt-check --receipt-file PATH --expected-chain-id CHAIN_ID --expected-old-public-key MASTER_KEY --expected-genesis-round-id ROUND_ID [--deadline-close-time N]
   postfiat-node tasknode-bind --validator-id NODE_ID (--signer-socket PATH | --key-file PATH) < CHALLENGE
       (signs the one-time Task Node challenge read from stdin and prints the proof; opens no network connection)
   postfiat-node rpc-catch-up [--data-dir PATH] --source-host HOST --source-rpc-port PORT [--work-dir PATH] [--max-blocks N] [--timeout-ms MS] [--follow] [--source-tip-file PATH]
@@ -687,23 +745,19 @@ fn print_usage() {
   postfiat-node vault-bridge-withdrawal-relay-bundle [--data-dir PATH] --asset-id ASSET_ID --redemption-id ID --bundle DIR [--overwrite] [--pftl-finalized-height HEIGHT] [--evm-chain-id CHAIN_ID --verifier-address ADDRESS] [--signatures-file SIGNATURES_JSON]
   postfiat-node vault-bridge-export-reserve-packet [--data-dir PATH] --asset-id ASSET_ID --epoch N --bundle DIR [--overwrite]
   postfiat-node vault-bridge-replay-reserve-packet --bundle DIR
-  postfiat-node faucet [--data-dir PATH]
-  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
+{faucet_usage}  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
   postfiat-node wallet-restore --backup-file PATH --key-file PATH [--overwrite]
-  postfiat-node wallet-sign-transfer --key-file PATH --quote-file QUOTE_JSON
-  postfiat-node wallet-sign-transfer --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
-  postfiat-node wallet-sign-asset-transaction --key-file PATH --quote-file ASSET_QUOTE_JSON
-  postfiat-node wallet-sign-asset-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
-  postfiat-node wallet-sign-escrow-transaction --key-file PATH --quote-file ESCROW_QUOTE_JSON
-  postfiat-node wallet-sign-escrow-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
-  postfiat-node wallet-sign-offer-transaction --key-file PATH --quote-file OFFER_QUOTE_JSON
-  postfiat-node wallet-sign-offer-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-transfer --key-file PATH [--account ROOT --key-epoch N] --quote-file QUOTE_JSON
+  postfiat-node wallet-sign-transfer --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
+  postfiat-node wallet-sign-asset-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file ASSET_QUOTE_JSON
+  postfiat-node wallet-sign-asset-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-escrow-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file ESCROW_QUOTE_JSON
+  postfiat-node wallet-sign-escrow-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-offer-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file OFFER_QUOTE_JSON
+  postfiat-node wallet-sign-offer-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
   postfiat-node wallet-test-vector [--chain-id ID] [--validators N] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --to ADDRESS --amount AMOUNT [--sequence N] [--signature-seed-hex HEX | --signature-seed-hex-file PATH]
   postfiat-node orchard-test-vector [--chain-id ID] [--validators N] [--spending-key-seed-hex HEX] [--value N] [--fee N] [--build-seed-hex HEX] [--proof-seed-hex HEX] [--signature-seed-hex HEX] [--external-binding-hash HEX | --no-external-binding]
-  postfiat-node transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT
-  postfiat-node batch-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT --batch-file PATH
-  postfiat-node mempool-submit-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT
-  postfiat-node mempool-submit-signed-transfer [--data-dir PATH] --transfer-file PATH
+{transfer_usage}  postfiat-node mempool-submit-signed-transfer [--data-dir PATH] --transfer-file PATH
   postfiat-node mempool-submit-signed-payment-v2 [--data-dir PATH] --signed-payment-v2-json JSON
   postfiat-node mempool-submit-signed-asset-transaction [--data-dir PATH] --signed-asset-transaction-json JSON
   postfiat-node mempool-submit-signed-escrow-transaction [--data-dir PATH] --signed-escrow-transaction-json JSON
@@ -761,17 +815,31 @@ fn print_usage() {
   postfiat-node ratify-fastpay-fee-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-nft-scaling-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-asset-gate-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-dex-fill-budget-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-orchard-deposit-binding-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-vault-bridge-deposit-liveness-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-pfusdc-arc-recovery-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-orchard-ingress-binding-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-asset-orchard-sound-circuits-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-committee-rules-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-recovery-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-pruning-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-escrow-security-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
       (execution gates for the rejected-transaction fee, require-memo and recipient-format rules; the original kinds are stored but no longer gate execution)
   postfiat-node ratify-vault-bridge-route-authority-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-replicated-state-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-bridge-exit-root-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-external-lane-export-root-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-consensus-v2-timeout-qc-merge-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node governance-authorization-sign [--data-dir PATH] --amendment-file PATH --validator NODE_ID --validator-key-file PATH --proposal-slot H --expires-at-height H --authorization-file PATH
   postfiat-node governance-amendment-assemble [--data-dir PATH] --amendment-file PATH --authorization-files CSV --proposal-slot H --output PATH
   postfiat-node ethereum-checkpoint-observe [--data-dir PATH] --route-id ID --ethereum-rpc http://HOST:PORT[/PATH] [--block-number N] --checkpoint-file PATH
   postfiat-node ethereum-receipt-proof-build [--data-dir PATH] --route-id ID --ethereum-rpc http://HOST:PORT[/PATH] --transaction-hash 0xHASH --proof-file PATH
   postfiat-node external-lane-export-proof-input [--data-dir PATH] --lane-id ID (--export-nonce N | --tx-id 96_HEX) --prior-checkpoint 96_HEX --output-dir PATH
   postfiat-node pfusdc-egress-witness [--data-dir PATH] --withdrawal-id 96_HEX [--prior-checkpoint 96_HEX]
+  postfiat-node pfusdc-refund-witness [--data-dir PATH] --prior-checkpoint 96_HEX --target-block 96_HEX --deposit-id 64_HEX
   postfiat-node pfusdc-checkpoint-witness [--data-dir PATH] --prior-checkpoint 96_HEX --target-block 96_HEX
   postfiat-node pftl-uniswap-receipt-witness [--data-dir PATH] --packet-hash 96_HEX --prior-checkpoint 96_HEX
   postfiat-node pftl-uniswap-mint-packet-digest --packet-file PATH
@@ -791,7 +859,9 @@ fn print_usage() {
       (the export packet, in_committed_block: its receipt is linked from a block in this node's committed log, and base_payout: what the payout on Base needs; --audit replays the block log and prints block_log_verified; the export nonce is the lane's, not the sender's: --sender refuses a packet of another sender)
   postfiat-node fastswap-control-prepare [--data-dir PATH] --kind activate-committee --epoch N --committee-root HEX --control-file PATH
   postfiat-node fastswap-control-prepare [--data-dir PATH] --kind stop-prepare --policy-epoch N --control-file PATH
-  postfiat-node fastswap-control-vote-sign [--data-dir PATH] --control-file PATH --validator NODE_ID --validator-key-file PATH --vote-file PATH
+  postfiat-node fastswap-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
+  postfiat-node consensus-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
+  postfiat-node fastswap-control-vote-sign [--data-dir PATH] --control-file PATH --validator NODE_ID (--validator-key-file PATH | --signer-socket PATH) --vote-file PATH
   postfiat-node fastswap-control-assemble [--data-dir PATH] --control-file PATH --vote-files CSV --certificate-file PATH
   postfiat-node validator-registry-root [--data-dir PATH] [--registry-file PATH] --validators CSV
   postfiat-node validator-registry-update [--data-dir PATH] --validators CSV [--support CSV] --activation-height N --previous-registry-root HASH --new-registry-root HASH [--previous-validators CSV] [--new-validators CSV] --operation admit|remove|suspend|reactivate|rotate_key --subject-node-id NODE_ID [--previous-record-file PATH] [--new-record-file PATH] --update-file PATH
@@ -835,7 +905,8 @@ fn print_usage() {
   postfiat-node fastswap-governance-bootstrap-assemble [--data-dir PATH] --payload-file PATH --signed-amendment-file PATH --proposal-slot H --batch-file PATH
   postfiat-node fastpay-recovery-governance-bootstrap [--data-dir PATH] --validators CSV [--support CSV] [--veto-until-height H] --payload-file PATH --amendment-file PATH --batch-file PATH
   postfiat-node fastpay-recovery-governance-bootstrap-assemble [--data-dir PATH] --payload-file PATH --signed-amendment-file PATH --proposal-slot H --batch-file PATH
-  postfiat-node fastpay-committee-prepare [--data-dir PATH] [--registry-file PATH] [--valid-from H] [--new-orders-through H]
+  postfiat-node fastpay-committee-prepare [--data-dir PATH] [--registry-file PATH] [--valid-from H] [--new-orders-through H] [--min-window-blocks N] [--commitment-version 1|2] [--verify-batch PATH [--proposal-slot H]]
+  postfiat-node fastpay-committee-check [--data-dir PATH]
   postfiat-node fastpay-admission-export [--data-dir PATH] --out FILE
   postfiat-node fastswap-store-migrate --data-dir PATH [--dry-run] [--backup-dir PATH]
   postfiat-node fastswap-committee-migrate --data-dir PATH --committee-file PATH --anchor-file PATH [--backup-dir PATH] [--validator-id ID] [--dry-run]
@@ -881,6 +952,7 @@ fn print_usage() {
   postfiat-node rpc --method account_nfts [--data-dir PATH] --account ADDRESS [--include-burned] [--limit N]
   postfiat-node rpc --method issuer_nfts [--data-dir PATH] --issuer ADDRESS [--collection-id ID] [--include-burned] [--limit N]
   postfiat-node blocks [--data-dir PATH] [--from-height HEIGHT] [--limit N]
+  postfiat-node block-attendance [--data-dir PATH] --from-height HEIGHT [--to-height HEIGHT]
   postfiat-node block-vote [--data-dir PATH] [--key-file PATH] [--validator ID] [--height N] [--proposal-file PATH --batch-file PATH] [--timeout-certificate-file PATH] --vote-file PATH [--skip-block-log-verify]
   postfiat-node block-vote-equivocation [--data-dir PATH] --first-proposal-file PATH --second-proposal-file PATH --first-vote-file PATH --second-vote-file PATH --evidence-file PATH
   postfiat-node block-vote-equivocation-verify [--data-dir PATH] --first-proposal-file PATH --second-proposal-file PATH --first-vote-file PATH --second-vote-file PATH --evidence-file PATH
@@ -907,7 +979,7 @@ fn print_usage() {
   postfiat-node orchard-pool-report [--data-dir PATH]
   postfiat-node orchard-output-create [--data-dir PATH] (--recipient-view-key-file PATH | --recipient-key-file PATH | --recipient-address-raw-hex HEX) --action-file PATH [--value N] [--memo-hex HEX] [--fee N] [--overwrite]
   postfiat-node orchard-deposit-create [--data-dir PATH] [--key-file PATH] (--recipient-view-key-file PATH | --recipient-key-file PATH | --recipient-address-raw-hex HEX) --deposit-file PATH --amount N [--fee N] [--memo-hex HEX] [--policy-id ID] [--disclosure-hash HEX] [--overwrite]
-  postfiat-node asset-orchard-ingress-create [--data-dir PATH] --key-file PATH --asset-id ASSET --amount N --note-seed-hex HEX --ingress-file PATH --note-file PATH [--fee N] [--overwrite]
+  postfiat-node asset-orchard-ingress-create [--data-dir PATH] --key-file PATH --asset-id ASSET --amount N [--note-seed-hex HEX] --ingress-file PATH --note-file PATH [--fee N] [--overwrite]
   postfiat-node pftl-swap-quote [--data-dir PATH] --route-id ID --direction issue|redeem --amount-atoms N [--output-mode private|transparent] [--ttl-blocks N] [--maximum-fee-atoms N]
   postfiat-node asset-orchard-egress-create [--data-dir PATH] --note-file PATH --to ACCOUNT --egress-file PATH [--amount N] [--overwrite]
   postfiat-node asset-orchard-private-egress-create [--data-dir PATH] --note-file PATH --to ACCOUNT --policy-id ID --disclosure-hash HASH --egress-file PATH [--asset-id ASSET] [--amount N] [--fee 0] [--pending-output-commitments HEX[,HEX]] [--overwrite]
@@ -956,6 +1028,8 @@ fn print_usage() {
   postfiat-node bridge-batch-pause [--data-dir PATH] [--domain-id ID] --batch-file PATH
   postfiat-node bridge-batch-resume [--data-dir PATH] [--domain-id ID] --batch-file PATH
   postfiat-node apply-bridge-batch [--data-dir PATH] --batch-file PATH [--certificate-file PATH]
+  postfiat-node engine-checkpoint-export --data-dir PATH --snapshot-dir PATH
+  postfiat-node engine-checkpoint-import --data-dir PATH --snapshot-dir PATH --node-id ID --genesis-file PATH --faucet-account-file PATH --genesis-registry-file PATH --expected-state-root HEX
   postfiat-node snapshot-export [--data-dir PATH] --snapshot-dir PATH
   postfiat-node snapshot-export-finalized-checkpoint [--data-dir PATH] --snapshot-dir PATH
   postfiat-node snapshot-import [--data-dir PATH] --snapshot-dir PATH [--node-id ID]
@@ -978,7 +1052,7 @@ fn print_usage() {
   postfiat-node storage-integrity-migrate-legacy [--data-dir PATH] --offline-confirmed
   postfiat-node deployment-publisher-key-create --publisher-key-file PATH
   postfiat-node deployment-publisher-key-export --publisher-key-file PATH --public-key-file PATH
-  postfiat-node deployment-validator-units-stage --release-id ID --topology-file PATH --binary-file PATH --swap-circuit-metadata-file PATH --private-egress-circuit-metadata-file PATH --output-dir PATH [--signer-shape key-file|two-user]
+  postfiat-node deployment-validator-units-stage --release-id ID --topology-file PATH --binary-file PATH --swap-circuit-metadata-file PATH --private-egress-circuit-metadata-file PATH --output-dir PATH [--signer-shape two-user|key-file] [--key-file-validators ID,...]
   postfiat-node deployment-manifest-create --deployment-id ID --valid-from-unix N --valid-until-unix N --chain-id ID --genesis-hash HASH --git-revision REV --binary-file PATH --build-profile PROFILE --build-features CSV --protocol-version N --rpc-schema SCHEMA --service-unit-file PATH --environment-file PATH --validator-bindings-file PATH --topology-file PATH --swap-circuit-metadata-file PATH --private-egress-circuit-metadata-file PATH --publisher-key-file PATH --manifest-file PATH
   postfiat-node deployment-manifest-verify --manifest-file PATH --trusted-publisher-key-file PATH [--now-unix N] [--validator-id ID --validator-bindings-file PATH] [--runtime-binary-file PATH --runtime-topology-file PATH --runtime-swap-circuit-metadata-file PATH --runtime-private-egress-circuit-metadata-file PATH]
   postfiat-node rpc --method METHOD [--id ID] [--data-dir PATH] [method flags]
