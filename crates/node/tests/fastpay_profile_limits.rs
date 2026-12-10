@@ -557,7 +557,14 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
             cancel.submitted_at_height - 1,
         );
         postfiat_node::admit_fastlane_primary_to_mempool(&cancel_dir, cancel_tx.clone()).unwrap();
-        let frame = |payload| {
+        // The server decodes with the rules of the next block height of its
+        // chain (`handle_framed_stream`); the legacy rules refuse the vote
+        // frames (quorum 17 > 7), so the compact limit is pinned.
+        let rules = genesis.fastpay_profile_rules_at(
+            NodeStore::new(&cancel_dir).read_chain_tip().unwrap().height + 1,
+        );
+        assert_eq!(rules, FastPayProfileRules::COMPACT);
+        let frame = |payload, legacy_error: Option<&str>| {
             let req = FastPayRpcV2Request {
                 request_id: 1,
                 validator_id: members[0].0.clone(),
@@ -565,17 +572,29 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
             };
             let bytes = encode_fastpay_rpc_v2_request_frame(&req).unwrap();
             assert_eq!(
-                decode_fastpay_rpc_v2_frame_for_scheme(&bytes, EVERYDAY).unwrap(),
+                decode_fastpay_rpc_v2_frame_with_rules(&bytes, EVERYDAY, rules).unwrap(),
                 req
+            );
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_for_scheme(&bytes, EVERYDAY),
+                legacy_error.map_or(Ok(req), |e| Err(FastPayRpcV2DecodeError::Malformed(
+                    e.into()
+                )))
             );
             bytes.len()
         };
-        let order_frame = frame(FastPayRpcV2MethodPayload::OwnedSignV3(signed));
-        let fast_frame = frame(FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
-            lock_id: cert.order.recovery.lock_id.clone(),
-            votes: cert.votes.clone(),
-        });
-        let cert_frame = frame(FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert));
+        let order_frame = frame(FastPayRpcV2MethodPayload::OwnedSignV3(signed), None);
+        let fast_frame = frame(
+            FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                lock_id: cert.order.recovery.lock_id.clone(),
+                votes: cert.votes.clone(),
+            },
+            Some("too many votes in apply_fast_req"),
+        );
+        let cert_frame = frame(
+            FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert),
+            Some("too many votes in apply_full_req"),
+        );
         println!(
             "N={N} q={quorum} responses={N} inputs={K} outputs=8 memos=4 memo_bytes=512 \
              reveal_filing={reveal_bytes} cancel_filing={cancel_bytes} \
@@ -598,7 +617,10 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
 fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
     const N: usize = FASTPAY_COMPACT_COMMITTEE_CAP;
     const K: usize = FASTPAY_COMPACT_INPUT_CAP;
-    let genesis = Genesis::new_with_validator_count("c".repeat(128), N as u32);
+    let mut genesis = Genesis::new_with_validator_count("c".repeat(128), N as u32);
+    // A root-key chain with the compact rules from height 1.
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = Some(1);
     let mut members = make_committee_members(N);
     for (i, (id, _)) in members.iter_mut().enumerate() {
         *id = format!("{}{i:02}", "v".repeat(253));
@@ -715,9 +737,22 @@ fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
             payload,
         };
         let bytes = encode_fastpay_rpc_v2_request_frame(&req).unwrap();
+        // The server's rules at the filings' height 9; the legacy decode
+        // refuses the 255-byte requester id (bound 128).
         assert_eq!(
-            decode_fastpay_rpc_v2_frame_for_scheme(&bytes, EVERYDAY).unwrap(),
+            decode_fastpay_rpc_v2_frame_with_rules(
+                &bytes,
+                EVERYDAY,
+                genesis.fastpay_profile_rules_at(9)
+            )
+            .unwrap(),
             req
+        );
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&bytes, EVERYDAY),
+            Err(FastPayRpcV2DecodeError::Malformed(
+                "invalid validator_id".into()
+            ))
         );
         bytes.len()
     };
