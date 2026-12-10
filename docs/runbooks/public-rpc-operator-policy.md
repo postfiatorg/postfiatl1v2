@@ -87,9 +87,14 @@ primary group), and answers only peers whose kernel-reported uid is in
 request is read. On Linux a connect to a Unix socket needs write permission
 on the socket file, so the serving user reaches it through the group; the uid
 allow-list is the real gate. Each request is one length-prefixed JSON
-frame (at most 1 MiB: the largest message signed is a proposal, about 100 KB
-at the batch cap and at most 6.2 KB on devnet-2 so far, sent as hex) with a deadline
-(`--deadline-ms`, default 5000). It signs under the contexts rpc-serve
+frame. Its body is at most 134,414,336 bytes: the largest messages signed are
+a block proposal and its certificate vote, bounded by the largest block record
+(64 MiB on the root-key profile) plus 64 KiB, sent as hex, plus a 64 KiB
+margin. At most 4 requests over 1 MiB are read at once; another is answered
+`validator_signer_busy`. A response is at most 64 KiB. Each request has a
+deadline (`--deadline-ms`, default 15000; rpc-serve's own deadline is
+`POSTFIAT_VALIDATOR_SIGNER_DEADLINE_MS`, default 15000, at most 120000).
+It signs under the contexts rpc-serve
 signs with as the validator: block certificate, block timeout and
 consensus-v2 votes and the transport envelopes that carry them with the vote
 key, FastPay and owned-lane votes, apply acknowledgements and fence statuses
@@ -298,10 +303,10 @@ Typed codes:
 | Code | Meaning |
 |---|---|
 | `validator_signer_unreachable` | The signer does not accept the connection, or writing the request fails. |
-| `validator_signer_timeout` | The request passed its deadline (`--deadline-ms` on the signer, 5 s on rpc-serve). |
+| `validator_signer_timeout` | The request passed its deadline (`--deadline-ms` on the signer, `POSTFIAT_VALIDATOR_SIGNER_DEADLINE_MS` on rpc-serve; both 15 s by default). |
 | `validator_signer_peer_refused` | The peer's uid is not in `--allow-peer-uid`; the request was not read. |
-| `validator_signer_busy` | The signer already serves 32 connections. |
-| `validator_signer_request_too_large` | The request frame exceeds 1 MiB. |
+| `validator_signer_busy` | The signer already serves 32 connections, or 4 requests over 1 MiB. |
+| `validator_signer_request_too_large` | The request body exceeds 134,414,336 bytes; rpc-serve refuses it before sending. |
 | `validator_signer_protocol` | A malformed frame, schema, method or field. |
 | `validator_signer_context_refused` | The signer does not sign under that context. |
 | `validator_signer_key_missing` | The signer holds no key for that validator. |
