@@ -1585,6 +1585,40 @@ fn is_active_certified_send_staging_dir(path: &Path) -> bool {
     active.contains(path)
 }
 
+fn remove_orphan_certified_send_staging_dir_if_present(
+    directory: &Path,
+    expected_job_id: &str,
+) -> Result<bool, String> {
+    if !require_certified_send_directory(directory, "disposable job directory")? {
+        return Ok(false);
+    }
+    let parent = directory.parent().ok_or_else(|| {
+        format!(
+            "certified send disposable job directory `{}` has no parent",
+            directory.display()
+        )
+    })?;
+    let parent = parent.to_path_buf();
+    if let Err(error) = validate_certified_send_disposable_job_dir(directory, expected_job_id) {
+        if !require_certified_send_directory(directory, "disposable job directory")? {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "certified send disposable job directory remove `{}` failed: {error}",
+                directory.display()
+            ));
+        }
+    }
+    sync_certified_send_directory(&parent, "disposable job parent")?;
+    Ok(true)
+}
+
 pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Result<usize, String> {
     let outbox_dir = certified_send_outbox_dir(data_dir);
     if !require_certified_send_directory(&outbox_dir, "outbox directory")? {
@@ -1642,8 +1676,9 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
         if is_active_certified_send_staging_dir(directory) {
             continue;
         }
-        remove_certified_send_disposable_job_dir(directory, job_id)?;
-        removed = removed.saturating_add(1);
+        if remove_orphan_certified_send_staging_dir_if_present(directory, job_id)? {
+            removed = removed.saturating_add(1);
+        }
     }
     Ok(removed)
 }
