@@ -1713,7 +1713,8 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     assert!(replay.verified);
     assert_eq!(replay.block_count, 6);
     let final_ledger = store.read_ledger().expect("final recovery ledger");
-    assert_eq!(final_ledger.fastpay_version_fences.len(), 3);
+    // fastpay_pruning_v1 (height 1 on a new chain) reclaims the two fences whose inputs advanced.
+    assert_eq!(final_ledger.fastpay_version_fences.len(), 1);
     assert!(final_ledger
         .owned_objects
         .iter()
