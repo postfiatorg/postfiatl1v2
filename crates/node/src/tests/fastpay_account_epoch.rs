@@ -116,11 +116,14 @@ fn keyed_commit_accepts_a_storage_cancellation_with_a_direct_effect() {
     on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::StorageCancellation));
 }
 
-/// A certified block whose receipt ids differ from execution (one id changed,
-/// or one dropped with the header count adjusted) is refused by the keyed
-/// commit; a stored block with changed receipt ids is refused by `verify_blocks`.
+/// Tampered governance receipt ids (one changed, or one dropped with the header
+/// count adjusted) are refused before the keyed commit executes the block: a
+/// certified tampered proposal by the re-proposal check, and the same edit to the
+/// stored block by `verify_blocks`' receipt store lookup (changed id) or its
+/// consensus v2 commit binding (dropped id). Neither reaches the keyed
+/// execution comparison, which only a forged QC could.
 #[test]
-fn keyed_commit_refuses_governance_receipts_that_differ_from_execution() {
+fn tampered_governance_receipts_are_refused_before_the_keyed_commit() {
     for anchor in [Anchor::PolicyChangedReceipt, Anchor::PolicyDroppedReceipt] {
         on_large_stack(move || exercise_epoch_mode(true, false, Some(1), anchor));
     }
@@ -592,8 +595,13 @@ fn exercise_epoch_mode(
                     batch_file: batch_file.clone(),
                     certificate_file: Some(bad_cert.clone()),
                 })
-                .unwrap_err();
-                eprintln!("tampered block refused on {}: {error}", dir.display());
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("consensus v2 proposal does not match ordered block proposal"),
+                    "{}: {error}",
+                    dir.display()
+                );
                 let tip_after = NodeStore::new(dir).read_chain_tip().unwrap().block_hash;
                 assert_eq!(tip_after, tip_before);
                 crate::keyed_ledger::forget_test_parent(dir).unwrap();
@@ -668,8 +676,13 @@ fn exercise_epoch_mode(
                 data_dir: first.clone(),
             });
             DAMAGE_READ_BLOCKS.with(|damage| damage.borrow_mut().take());
-            let error = error.unwrap_err();
-            eprintln!("damaged block refused by verify_blocks: {error}");
+            let error = error.unwrap_err().to_string();
+            let refusal = if anchor == Anchor::PolicyChangedReceipt {
+                "references missing receipt"
+            } else {
+                "consensus v2 commit does not match replayed block"
+            };
+            assert!(error.contains(refusal), "{error}");
             verify_blocks(NodeOptions {
                 data_dir: first.clone(),
             })

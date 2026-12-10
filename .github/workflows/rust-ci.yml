@@ -59,8 +59,8 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_accepts_a_refused_governance_batch
       - name: Keyed commit accepts a storage cancellation with a direct FastPay effect
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_accepts_a_storage_cancellation_with_a_direct_effect
-      - name: Keyed commit and verify_blocks refuse governance receipts that differ from execution
-        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- keyed_commit_refuses_governance_receipts_that_differ_from_execution
+      - name: Tampered governance receipts are refused before the keyed commit
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- tampered_governance_receipts_are_refused_before_the_keyed_commit
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
       - name: Zero-wait cold start of the keyed profile
