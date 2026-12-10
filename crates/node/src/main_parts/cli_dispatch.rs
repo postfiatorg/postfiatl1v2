@@ -658,6 +658,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-fastpay-pruning-v1-activation-height"
         | "ratify-escrow-security-v2-activation-height"
+        | "ratify-solana-epoch-history-bounds-v1-activation-height"
+        | "ratify-navcoin-valuation-scale-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"

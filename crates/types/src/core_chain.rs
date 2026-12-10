@@ -426,6 +426,17 @@ pub struct Genesis {
     /// When absent, governance can schedule activation on the existing chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escrow_security_v2_activation_height: Option<u64>,
+    /// From this height, `SolanaRouteState::epoch_history` prunes non-anchor
+    /// entries older than `MAX_EPOCH_LAG` and rejects stale-epoch deposits and
+    /// historical handoffs. Absent on legacy genesis files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solana_epoch_history_bounds_v1_activation_height: Option<u64>,
+    /// From this height, NAVCoin valuation-unit scaling uses fixed `10^6` for
+    /// `usdc`/`micro_usd` (independent of `settlement_asset.precision`) and
+    /// rejects unknown/overflowing valuation units instead of falling back 1:1.
+    /// Absent on legacy genesis files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navcoin_valuation_scale_v1_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -533,6 +544,26 @@ pub fn escrow_security_v2_activation_height(
         .or_else(|| governance.escrow_security_v2_activation_height())
 }
 
+/// Genesis takes precedence over the earliest committed Solana epoch-history bounds schedule.
+pub fn solana_epoch_history_bounds_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .solana_epoch_history_bounds_v1_activation_height
+        .or_else(|| governance.solana_epoch_history_bounds_v1_activation_height())
+}
+
+/// Genesis takes precedence over the earliest committed NAVCoin valuation-scale schedule.
+pub fn navcoin_valuation_scale_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .navcoin_valuation_scale_v1_activation_height
+        .or_else(|| governance.navcoin_valuation_scale_v1_activation_height())
+}
+
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
 pub fn orchard_ingress_binding_v1_activation_height(
@@ -583,6 +614,8 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
@@ -607,6 +640,8 @@ impl Genesis {
             orchard_deposit_binding_v1_activation_height: Some(1),
             fastpay_pruning_v1_activation_height: Some(1),
             escrow_security_v2_activation_height: Some(1),
+            solana_epoch_history_bounds_v1_activation_height: Some(1),
+            navcoin_valuation_scale_v1_activation_height: Some(1),
             ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
@@ -632,6 +667,8 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,

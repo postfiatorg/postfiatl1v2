@@ -632,10 +632,14 @@ fn escrow_security_v2_genesis_preserves_legacy_bytes_and_enables_new_chains() {
     let legacy = "{\n  \"chain_id\": \"postfiat-wan-devnet\",\n  \"protocol_version\": 1,\n  \"validator_count\": 6\n}\n";
     let parsed = Genesis::from_json(legacy).unwrap();
     assert_eq!(parsed.escrow_security_v2_activation_height, None);
+    assert_eq!(parsed.solana_epoch_history_bounds_v1_activation_height, None);
+    assert_eq!(parsed.navcoin_valuation_scale_v1_activation_height, None);
     assert_eq!(parsed.to_json().unwrap(), legacy);
 
     let fresh = Genesis::for_new_chain("postfiat-local", 4);
     assert_eq!(fresh.escrow_security_v2_activation_height, Some(1));
+    assert_eq!(fresh.solana_epoch_history_bounds_v1_activation_height, Some(1));
+    assert_eq!(fresh.navcoin_valuation_scale_v1_activation_height, Some(1));
     assert_eq!(Genesis::from_json(&fresh.to_json().unwrap()).unwrap(), fresh);
 }
 
@@ -4394,6 +4398,8 @@ fn train_a_activation_heights_are_one_way() {
         GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
     ] {
         let read = |governance: &GovernanceState| match kind {
             GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => {
@@ -4413,6 +4419,12 @@ fn train_a_activation_heights_are_one_way() {
             }
             GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => {
                 governance.escrow_security_v2_activation_height()
+            }
+            GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT => {
+                governance.solana_epoch_history_bounds_v1_activation_height()
+            }
+            GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT => {
+                governance.navcoin_valuation_scale_v1_activation_height()
             }
             _ => governance.asset_gate_v1_activation_height(),
         };
@@ -4622,6 +4634,157 @@ fn solana_deposit_public_values_versions_legacy_and_v3_root_magics() {
         SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1011))).is_err()
     );
     assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP9", &[0xcd; 32], None)).is_err());
+
+    // header[56] fast_finality flag preservation: 1 -> true, 0 -> false, 2 -> Err.
+    assert!(v1.fast_finality);
+    assert!(v3.fast_finality);
+    let mut slow_bytes = build(b"PFSOLDP3", &[0xab; 32], None);
+    slow_bytes[56] = 0;
+    let slow = SolanaDepositPublicValues::decode(&slow_bytes).unwrap();
+    assert!(!slow.fast_finality);
+    assert!(slow.root_recipient_format);
+    let mut bad_flag = build(b"PFSOLDP3", &[0xab; 32], None);
+    bad_flag[56] = 2;
+    assert!(SolanaDepositPublicValues::decode(&bad_flag).is_err());
+}
+
+#[test]
+fn solana_route_state_epoch_history_bounds_pruning_and_legacy_replay() {
+    let anchor = SolanaLightClient {
+        epoch: 10,
+        validator_set_hash: format!("{:064x}", 10u64),
+        total_stake: "600".to_string(),
+        known_key_table_hash: "05".repeat(32),
+        handoff: None,
+    };
+    let family = AssetDefinition::new("postfiat-local", "test-issuer", "pfUSDC", 1, 6).unwrap();
+    let profile = VaultBridgeRouteProfileV1 {
+        schema: VAULT_BRIDGE_ROUTE_PROFILE_SCHEMA_V1.into(),
+        route_id: SOLANA_USDC_ROUTE.into(),
+        asset_id: family.asset_id.clone(),
+        source_chain_id: 0,
+        vault_address: "07".repeat(32),
+        token_address: "08".repeat(32),
+        vault_runtime_code_hash: String::new(),
+        token_runtime_code_hash: String::new(),
+        route_epoch: 1,
+        verifier_kind: SOLANA_DEPOSIT_PROOF.into(),
+        verifier_program_vkey: format!("0x{}", "01".repeat(32)),
+        verifier_policy_hash: String::new(),
+        verifier_proof_encoding: NAV_SP1_PROOF_ENCODING_GROTH16.into(),
+        evidence_tier: VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN.into(),
+        min_attestations: 0,
+        minimum_confirmations: 0,
+        min_challenge_bond: 0,
+        max_proof_bytes: 4096,
+        max_public_values_bytes: 16384,
+        max_snapshot_age_blocks: 100,
+        challenge_window_blocks: 1,
+        max_epoch_gap_blocks: 100,
+        settle_deadline_blocks: 10,
+        activation_height: 1,
+        expires_at_height: 1000,
+        solana: Some(SolanaRoutePins {
+            genesis_hash: "01".repeat(32),
+            route_binding: "03".repeat(32),
+            shred_version: 50093,
+            handoff_program_vkey: format!("0x{}", "02".repeat(32)),
+            slots_per_epoch: 100,
+            epoch_warmup: false,
+            recorder_program: "06".repeat(32),
+            anchor_slot: 1010,
+            anchor: anchor.clone(),
+        }),
+    };
+    let make_handoff_journal = |prev_epoch: u64, next_epoch: u64| -> Vec<u8> {
+        let mut out = b"PFSOLHP2".to_vec();
+        out.extend([6u8; 32]); // recorder_program
+        out.extend((next_epoch * 100 + 10).to_le_bytes()); // slot
+        out.extend(50093u16.to_le_bytes()); // shred_version
+        out.extend(100u64.to_le_bytes()); // slots_per_epoch
+        out.push(0u8); // warmup
+        out.extend(next_epoch.to_le_bytes()); // epoch
+        out.extend(decode_lower_hex_exact("prev", &format!("{:064x}", prev_epoch), 32).unwrap());
+        out.extend(decode_lower_hex_exact("next", &format!("{:064x}", next_epoch), 32).unwrap());
+        out.extend(600u64.to_le_bytes()); // total_stake
+        out.extend(500u64.to_le_bytes()); // listed_stake
+        out.extend([5u8; 32]); // known_key_table_hash
+        assert_eq!(out.len(), 179);
+        out
+    };
+
+    // Pre-activation (enforce_epoch_lag_bounds = false): retains all historical epochs.
+    let mut legacy_route = SolanaRouteState {
+        profile: profile.clone(),
+        client: anchor.clone(),
+        epoch_history: std::collections::BTreeMap::from([(anchor.epoch, anchor.clone())]),
+    };
+    let total_steps = MAX_EPOCH_LAG + 5;
+    for step in 0..total_steps {
+        let prev = anchor.epoch + step;
+        let next = prev + 1;
+        legacy_route
+            .apply_verified_handoff_with_bounds(&make_handoff_journal(prev, next), false)
+            .unwrap();
+    }
+    assert_eq!(legacy_route.client.epoch, anchor.epoch + total_steps);
+    assert_eq!(legacy_route.epoch_history.len(), total_steps as usize);
+    assert!(legacy_route.epoch_history.contains_key(&(anchor.epoch + 1)));
+
+    // Post-activation (enforce_epoch_lag_bounds = true): prunes non-anchor entries
+    // older than client.epoch - MAX_EPOCH_LAG while keeping anchor so validate_asset_state passes.
+    let mut bounded_route = SolanaRouteState {
+        profile,
+        client: anchor.clone(),
+        epoch_history: std::collections::BTreeMap::from([(anchor.epoch, anchor.clone())]),
+    };
+    for step in 0..total_steps {
+        let prev = anchor.epoch + step;
+        let next = prev + 1;
+        bounded_route
+            .apply_verified_handoff_with_bounds(&make_handoff_journal(prev, next), true)
+            .unwrap();
+    }
+    let tip_epoch = anchor.epoch + total_steps; // 10 + 21 = 31
+    assert_eq!(bounded_route.client.epoch, tip_epoch);
+    let min_retained = tip_epoch - MAX_EPOCH_LAG; // 15
+    assert_eq!(
+        bounded_route.epoch_history.len(),
+        MAX_EPOCH_LAG as usize + 1,
+        "retained window (MAX_EPOCH_LAG entries) + governed anchor"
+    );
+    assert_eq!(
+        bounded_route.epoch_history.get(&anchor.epoch),
+        Some(&anchor),
+        "governed anchor retained for validate_asset_state invariant"
+    );
+    for pruned_epoch in (anchor.epoch + 1)..min_retained {
+        assert!(
+            !bounded_route.epoch_history.contains_key(&pruned_epoch),
+            "epoch {pruned_epoch} should have been pruned"
+        );
+    }
+    for kept_epoch in min_retained..tip_epoch {
+        assert!(
+            bounded_route.epoch_history.contains_key(&kept_epoch),
+            "epoch {kept_epoch} within MAX_EPOCH_LAG should be retained"
+        );
+    }
+
+    // Stale historical handoff (trying to backfill epoch 11 from retained anchor 10) is rejected.
+    let stale_err = bounded_route
+        .apply_verified_handoff_with_bounds(&make_handoff_journal(anchor.epoch, anchor.epoch + 1), true)
+        .unwrap_err();
+    assert!(
+        stale_err.contains("MAX_EPOCH_LAG"),
+        "expected MAX_EPOCH_LAG rejection, got: {stale_err}"
+    );
+
+    // LedgerState::validate_asset_state still succeeds with pruned epoch_history.
+    let mut ledger = LedgerState::new(Vec::new());
+    ledger.asset_definitions.push(family);
+    ledger.solana_route = ledger_option(Some(bounded_route));
+    ledger.validate_asset_state("postfiat-local").unwrap();
 }
 
 fn orchard_deposit_binding_test_transfer(binding: Option<String>) -> UnsignedTransfer {

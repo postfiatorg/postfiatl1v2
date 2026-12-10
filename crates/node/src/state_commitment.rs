@@ -2379,6 +2379,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         fastpay_recovery_v2_activation_height: _,
         fastpay_pruning_v1_activation_height: _,
         escrow_security_v2_activation_height: _,
+        solana_epoch_history_bounds_v1_activation_height: _,
+        navcoin_valuation_scale_v1_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
         dex_fill_budget_v1_activation_height: _,

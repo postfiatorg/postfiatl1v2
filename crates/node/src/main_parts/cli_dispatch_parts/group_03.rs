@@ -2302,6 +2302,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-fastpay-pruning-v1-activation-height"
         | "ratify-escrow-security-v2-activation-height"
+        | "ratify-solana-epoch-history-bounds-v1-activation-height"
+        | "ratify-navcoin-valuation-scale-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-bridge-activation-height"
@@ -2408,6 +2410,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-escrow-security-v2-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
                     "--escrow-security-v2-activation-height",
+                ),
+                "ratify-solana-epoch-history-bounds-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+                    "--solana-epoch-history-bounds-v1-activation-height",
+                ),
+                "ratify-navcoin-valuation-scale-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+                    "--navcoin-valuation-scale-v1-activation-height",
                 ),
                 "ratify-orchard-aware-bridge-claim-activation-height" => (
                     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
