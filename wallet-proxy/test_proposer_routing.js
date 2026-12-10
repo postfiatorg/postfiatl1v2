@@ -1298,24 +1298,31 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     const dupLedgerTarget = await routing.resolveRpcTarget('ledger');
     await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'dup-replica-ledger', method: 'ledger', params: {} }, 1000, 'default', dupLedgerTarget.endpoint);
 
-    // 11. After tip TTL expires (10_000 + 5_001 > 15_000), submits fall back to round-robin.
-    now += 5_001;
-    const staleTargets = [];
-    for (let i = 0; i < 4; i += 1) {
-      staleTargets.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
-    }
-    assert.strictEqual(new Set(staleTargets).size, 4, 'stale tip height must fall back to round-robin');
+    // 11. Duplicate replica response at TTL + 1 must latch expiry even BEFORE any submit resolves,
+    //     so a subsequent backward clock rollback cannot revive the expired tip.
+    now += 5_001; // 10_000 + 5_001 = 15_001 > 15_000 (no submit resolved yet!)
+    nextResponseById.set('post-exp-latch-dup', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'post-exp-latch-dup',
+      ok: true,
+      result: { ledger_index: 102 },
+      error: null,
+      events: [],
+    });
+    const latchTarget = await routing.resolveRpcTarget('ledger');
+    assert.strictEqual(latchTarget.endpoint.validatorId, 'replica-0');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'post-exp-latch-dup', method: 'ledger', params: {} }, 1000, 'default', latchTarget.endpoint);
 
-    // 11b. Backward clock rollback after expiry must NOT revive the expired tip.
-    now -= 10_000;
+    // Roll clock back to TTL - 1 with no intervening submit: expired latch must stay set.
+    now -= 5_000;
     const rollbackTargets = [];
     for (let i = 0; i < 4; i += 1) {
       rollbackTargets.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
     }
-    assert.strictEqual(new Set(rollbackTargets).size, 4, 'backward clock jump must not revive an expired tip');
-    now += 10_000;
+    assert.strictEqual(new Set(rollbackTargets).size, 4, 'duplicate replica after expiry + clock rollback must stay round-robin');
+    now += 5_000;
 
-    // 11c. After expiry, a lagging replica (101) or repeating replica (102) must NOT re-arm proposer preference.
+    // 11b. After expiry, a lagging replica (101) or repeating replica (102) must NOT re-arm proposer preference.
     for (const [id, ledgerIndex] of [['post-exp-lag', 101], ['post-exp-repeat', 102]]) {
       nextResponseById.set(id, {
         version: 'postfiat-local-rpc-v1',
@@ -1351,10 +1358,31 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
       'validator-0',
     );
 
-    // 13. When every validator is cooling down, stale preferredEndpoint must drop preference and rotate.
+    // 13a. When every validator is cooling down, four consecutive resolve-and-forward submits must hit
+    //      all four distinct validators (no double round-robin advance).
     for (const entry of fleet) {
       routing.markEndpointUnhealthy(entry, now);
     }
+    const resolveAndForwardCooling = [];
+    for (let i = 0; i < 4; i += 1) {
+      const target = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+      const res = await routing.rpcForwardLine(
+        { version: 'postfiat-local-rpc-v1', id: `all-cool-raf-${i}`, method: 'mempool_submit_signed_transfer_finality', params: {} },
+        1000,
+        routing.FINALITY_UPSTREAM_CHANNEL,
+        target.endpoint,
+      );
+      resolveAndForwardCooling.push(res.endpoint.validatorId);
+      for (const entry of fleet) routing.markEndpointUnhealthy(entry, now);
+    }
+    assert.strictEqual(
+      new Set(resolveAndForwardCooling).size,
+      4,
+      'all-cooling resolve-and-forward must visit all four validators without skipping',
+    );
+
+    // 13b. When every validator is cooling down and callers pass a fixed stale preferredEndpoint,
+    //      the stale preference is dropped and submits rotate across all four validators.
     const allCoolingAttempts = [];
     for (let i = 0; i < 4; i += 1) {
       const res = await routing.rpcForwardLine(
@@ -1364,7 +1392,6 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
         fleet[1], // validator-0 (marked unhealthy)
       );
       allCoolingAttempts.push(res.endpoint.validatorId);
-      // Mark all unhealthy again so each iteration hits the all-cooling-down path.
       for (const entry of fleet) routing.markEndpointUnhealthy(entry, now);
     }
     assert.strictEqual(

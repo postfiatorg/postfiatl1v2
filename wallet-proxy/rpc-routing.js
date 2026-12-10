@@ -1451,6 +1451,7 @@ wss } = runtime;
         : () => Number(process.hrtime.bigint() / 1_000_000n);
     const unhealthyEndpoints = new Map();
     let forwardRoundRobinIndex = 0;
+    let lastRoundRobinEndpointKey = null;
     let latestObservedTip = null;
 
     function isProposerPreferredSubmitMethod(method) {
@@ -1557,6 +1558,7 @@ wss } = runtime;
 
     function recordObservedTipHeight(height, now = tipClockMs(), fromReplica = false) {
         if (typeof height !== 'bigint' || height < 0n) return;
+        const fresh = isObservedTipFresh(now);
         if (fromReplica) {
             // Preserve the high-water mark across TTL expiry: a lagging or
             // repeating replica must strictly advance the known tip height
@@ -1566,11 +1568,7 @@ wss } = runtime;
             }
             return;
         }
-        if (!isObservedTipFresh(now)) {
-            latestObservedTip = { height, observedAtMs: now, expired: false };
-            return;
-        }
-        if (height >= latestObservedTip.height) {
+        if (!fresh || height >= latestObservedTip.height) {
             latestObservedTip = { height, observedAtMs: now, expired: false };
         }
     }
@@ -1637,6 +1635,7 @@ wss } = runtime;
     function clearUnhealthyEndpoints() {
         unhealthyEndpoints.clear();
         forwardRoundRobinIndex = 0;
+        lastRoundRobinEndpointKey = null;
         replicaRoundRobinIndex = 0;
         latestObservedTip = null;
     }
@@ -1753,8 +1752,18 @@ wss } = runtime;
         const rest = rotated.slice(1);
         const restHealthy = rest.filter((entry) => isEndpointHealthy(entry, now));
         if (!isEndpointHealthy(rotated[0], now)) {
-            return restHealthy.length > 0 ? restHealthy : orderedForwardCandidates(fleet, now);
+            if (restHealthy.length > 0) {
+                lastRoundRobinEndpointKey = null;
+                return restHealthy;
+            }
+            if (lastRoundRobinEndpointKey === preferredKey) {
+                lastRoundRobinEndpointKey = null;
+                return rotated;
+            }
+            lastRoundRobinEndpointKey = null;
+            return orderedForwardCandidates(fleet, now);
         }
+        lastRoundRobinEndpointKey = null;
         return restHealthy.length > 0
             ? [rotated[0], ...restHealthy]
             : [rotated[0]];
@@ -1945,6 +1954,7 @@ wss } = runtime;
         if (isProposerPreferredSubmitMethod(method)) {
             const preferredProposer = preferredNextProposerEndpoint(RPC_FLEET);
             if (preferredProposer) {
+                lastRoundRobinEndpointKey = null;
                 return {
                     endpoint: preferredProposer,
                     route: null,
@@ -1952,6 +1962,7 @@ wss } = runtime;
             }
         }
         const candidates = orderedForwardCandidates(RPC_FLEET);
+        lastRoundRobinEndpointKey = endpointAddressKey(candidates[0]);
         return {
             endpoint: candidates[0],
             route: null,
