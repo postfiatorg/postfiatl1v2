@@ -3,7 +3,7 @@
 const assert = require('assert');
 const net = require('net');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { create, parseReadReplicas } = require('./rpc-routing');
 
 function startMockRpcServer(handler) {
@@ -121,6 +121,25 @@ async function testReadRoutingAndWriteIsolation() {
       `rpcForwardLine must preserve exact raw integer token, got ${r1.line}`,
     );
     assert.strictEqual(JSON.parse(r1.line).result.served_by, 'replica-1');
+
+    // DEX read methods (account_offers, offer_info) are in REPLICA_READ_METHODS and route to replicas.
+    assert.strictEqual(routing.REPLICA_READ_METHODS.has('account_offers'), true);
+    assert.strictEqual(routing.REPLICA_READ_METHODS.has('offer_info'), true);
+    for (const dexMethod of ['account_offers', 'offer_info']) {
+      const target = await routing.resolveRpcTarget(dexMethod);
+      assert.ok(
+        target.endpoint.validatorId.startsWith('replica-'),
+        `${dexMethod} must route to a read replica, got ${target.endpoint.validatorId}`,
+      );
+      const forwarded = await routing.rpcForwardLine(
+        { id: `dex-${dexMethod}`, method: dexMethod, params: {} },
+        2000,
+        'default',
+        target.endpoint,
+      );
+      assert.ok(forwarded.endpoint.validatorId.startsWith('replica-'));
+      assert.strictEqual(JSON.parse(forwarded.line).ok, true);
+    }
 
     assert.strictEqual(validator0.requests.length, 0);
     assert.strictEqual(validator1.requests.length, 0);
@@ -518,11 +537,113 @@ function testParseAndFailClosedValidation() {
   assert.match(startup.stderr || '', /invalid RPC_READ_REPLICAS entry/);
 }
 
+async function testUnauthenticatedPublicDexReadsRouteToReplicasOverWebSocket() {
+  const replica = await startMockRpcServer((req) => ({
+    version: 'postfiat-local-rpc-v1',
+    id: req.id,
+    ok: true,
+    result: { served_by: 'replica-0', method: req.method, offers: [] },
+    error: null,
+    events: [],
+  }));
+  const validator = await startMockRpcServer((req) => ({
+    version: 'postfiat-local-rpc-v1',
+    id: req.id,
+    ok: true,
+    result: { served_by: 'validator-0', method: req.method },
+    error: null,
+    events: [],
+  }));
+
+  try {
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { server, closeUpstreamRpcConnections } = require('./server');
+      function callWs(port, payload) {
+        return new Promise((resolve, reject) => {
+          const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+          ws.on('open', () => ws.send(JSON.stringify(payload)));
+          ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+          ws.on('error', reject);
+        });
+      }
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const accountOffers = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'pub-account-offers',
+            method: 'account_offers',
+            params: { account: 'pf1111111111111111111111111111111111111111' },
+          });
+          assert.strictEqual(accountOffers.ok, true);
+          assert.strictEqual(accountOffers.result.served_by, 'replica-0');
+          assert.strictEqual(accountOffers.result.method, 'account_offers');
+
+          const offerInfo = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'pub-offer-info',
+            method: 'offer_info',
+            params: { offer_id: 'offer-123' },
+          });
+          assert.strictEqual(offerInfo.ok, true);
+          assert.strictEqual(offerInfo.result.served_by, 'replica-0');
+          assert.strictEqual(offerInfo.result.method, 'offer_info');
+
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.LISTEN_HOST;
+    delete cleanEnv.WALLET_PROXY_API_TOKENS_JSON;
+    delete cleanEnv.WALLET_PROXY_API_TOKENS_FILE;
+    const child = await new Promise((resolve, reject) => {
+      const proc = spawn(process.execPath, ['-e', script], {
+        cwd: __dirname,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...cleanEnv,
+          RPC_FLEET: `validator-0=127.0.0.1:${validator.port}`,
+          RPC_READ_REPLICAS: `replica-0=127.0.0.1:${replica.port}`,
+          WALLET_PROXY_API_TOKEN: 'dex-public-read-replica-test-token-32-bytes-min',
+          ALLOWED_ORIGINS: 'http://localhost:5173',
+          NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
+          NAVSWAP_RUN_STORE_PATH: 'off',
+          FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
+        },
+      });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        reject(new Error(`proxy subprocess timed out\nstdout: ${stdout}\nstderr: ${stderr}`));
+      }, 15_000);
+      proc.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+      proc.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      proc.on('error', (error) => { clearTimeout(timer); reject(error); });
+      proc.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    });
+    assert.strictEqual(child.status, 0, child.stderr || child.stdout);
+    assert.deepStrictEqual(replica.requests.map((r) => r.method), ['account_offers', 'offer_info']);
+    assert.strictEqual(validator.requests.length, 0, 'validators must not receive replica-served DEX reads');
+  } finally {
+    await Promise.all([replica.close(), validator.close()]);
+  }
+}
+
 async function main() {
   testParseAndFailClosedValidation();
   await testReadRoutingAndWriteIsolation();
   await testReplicaFailoverOnDeclineAndDisconnect();
   await testSingleUpstreamModeFailoverAndUnsetReplicas();
+  await testUnauthenticatedPublicDexReadsRouteToReplicasOverWebSocket();
   console.log('PASS test_read_replica_routing');
 }
 

@@ -1045,6 +1045,529 @@ async function testCooldownSkipsUnhealthyEndpointAndSingleShotWorksInBothModes()
   }
 }
 
+async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
+  const { EventEmitter } = require('events');
+  const { create: createRpcRouting } = require('./rpc-routing');
+
+  let now = 50_000;
+  const downPorts = new Set();
+  const socketsByPort = new Map();
+  const writesByPort = new Map();
+  const nextResponseById = new Map();
+
+  function takePortDown(port) {
+    downPorts.add(port);
+    for (const socket of socketsByPort.get(port) || []) {
+      if (!socket.destroyed) {
+        socket.destroyed = true;
+        socket.readyState = 'closed';
+        socket.emit('close');
+      }
+    }
+    socketsByPort.delete(port);
+  }
+
+  const fakeNet = {
+    connect(port) {
+      const socket = new EventEmitter();
+      socket.destroyed = false;
+      socket.readyState = 'opening';
+      socket.setKeepAlive = () => {};
+      socket.destroy = () => { socket.destroyed = true; socket.readyState = 'closed'; };
+      socket.end = () => { socket.readyState = 'closed'; };
+      socket.write = (payload) => {
+        const parsed = JSON.parse(payload);
+        const list = writesByPort.get(port) || [];
+        list.push(parsed);
+        writesByPort.set(port, list);
+        const custom = nextResponseById.get(parsed.id);
+        const reply = custom !== undefined
+          ? custom
+          : {
+            version: 'postfiat-local-rpc-v1',
+            id: parsed.id,
+            ok: true,
+            result: { port },
+            error: null,
+            events: [],
+          };
+        setImmediate(() => {
+          socket.emit('data', Buffer.from(JSON.stringify(reply) + '\n'));
+        });
+      };
+      setImmediate(() => {
+        if (downPorts.has(port)) {
+          const err = new Error('connect ECONNREFUSED');
+          err.code = 'ECONNREFUSED';
+          socket.emit('error', err);
+          return;
+        }
+        socket.readyState = 'open';
+        const openList = socketsByPort.get(port) || [];
+        openList.push(socket);
+        socketsByPort.set(port, openList);
+        socket.emit('connect');
+      });
+      return socket;
+    },
+  };
+
+  // Deliberately pass fleet out of order to prove lexicographical leader_for_view alignment.
+  const fleet = [
+    { validatorId: 'validator-2', host: '127.0.0.1', port: 28652 },
+    { validatorId: 'validator-0', host: '127.0.0.1', port: 28650 },
+    { validatorId: 'validator-3', host: '127.0.0.1', port: 28653 },
+    { validatorId: 'validator-1', host: '127.0.0.1', port: 28651 },
+  ];
+  const routing = createRpcRouting({
+    ENABLE_UPSTREAM_KEEPALIVE: true,
+    ENDPOINT_UNHEALTHY_COOLDOWN_MS: 5_000,
+    PROPOSER_TIP_TTL_MS: 15_000,
+    RPC_FLEET: fleet,
+    RPC_FLEET_CONFIGURED: true,
+    RPC_HOST: '127.0.0.1',
+    RPC_PORT: 28650,
+    RPC_READ_REPLICAS: 'replica-0=127.0.0.1:28750',
+    TCP_TIMEOUT_MS: 1_000,
+    net: fakeNet,
+    upstreamClockMs: () => now,
+  });
+
+  try {
+    // 1. Cold start (unknown height): submits fall back to round-robin across healthy validators.
+    const coldTargets = [];
+    for (let i = 0; i < 4; i += 1) {
+      coldTargets.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(coldTargets).size, 4, 'unknown tip height must round-robin across fleet');
+
+    // 2. Historical blocks(from_height) must NOT seed tip height.
+    nextResponseById.set('hist-blocks', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'hist-blocks',
+      ok: true,
+      result: [{ header: { height: 2 } }],
+      error: null,
+      events: [],
+    });
+    const histTarget = await routing.resolveRpcTarget('blocks');
+    await routing.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'hist-blocks', method: 'blocks', params: { from_height: 1, limit: 1 } },
+      1000,
+      'default',
+      histTarget.endpoint,
+    );
+    const afterHist = [];
+    for (let i = 0; i < 4; i += 1) {
+      afterHist.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(afterHist).size, 4, 'historical blocks(from_height) must not pin submits');
+
+    // 3. Observe tip height h=100 via status -> next proposer for height 101 is (101 % 4) = validator-1.
+    nextResponseById.set('st-100', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'st-100',
+      ok: true,
+      result: { block_height: 100 },
+      error: null,
+      events: [],
+    });
+    const stTarget = await routing.resolveRpcTarget('status');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'st-100', method: 'status', params: {} }, 1000, 'default', stTarget.endpoint);
+
+    for (const submitMethod of [
+      'mempool_submit_signed_transfer_finality',
+      'mempool_submit_signed_transfer',
+      'mempool_submit_signed_offer_transaction_finality',
+      'mempool_submit_signed_payment_v2_finality',
+    ]) {
+      const target = await routing.resolveRpcTarget(submitMethod);
+      assert.strictEqual(target.endpoint.validatorId, 'validator-1', `${submitMethod} at h=100 must prefer validator-1`);
+      assert.strictEqual(target.route, null);
+    }
+    // Direct rpcForwardLine without preferredEndpoint also prefers validator-1.
+    nextResponseById.set('fin-101', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'fin-101',
+      ok: true,
+      result: { finality: { block: { header: { height: 101, state_root: 'r101' } } } },
+      error: null,
+      events: [],
+    });
+    const fin101 = await routing.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'fin-101', method: 'mempool_submit_signed_transfer_finality', params: {} },
+      1000,
+      'default',
+      null,
+    );
+    assert.strictEqual(fin101.endpoint.validatorId, 'validator-1');
+
+    // 4. Finality response at height 101 immediately advances next proposer to (102 % 4) = validator-2!
+    const nextAfterFin = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+    assert.strictEqual(nextAfterFin.endpoint.validatorId, 'validator-2');
+
+    // 5. Lagging lower height response (e.g. replica ledger at 100) within TTL must NOT regress tip height 101.
+    nextResponseById.set('lag-ledger', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'lag-ledger',
+      ok: true,
+      result: { ledger_index: 100 },
+      error: null,
+      events: [],
+    });
+    const ledgerTarget = await routing.resolveRpcTarget('ledger');
+    assert.strictEqual(ledgerTarget.endpoint.validatorId, 'replica-0');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'lag-ledger', method: 'ledger', params: {} }, 1000, 'default', ledgerTarget.endpoint);
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-2',
+      'lagging replica must not regress observed tip height',
+    );
+
+    // 6. Failover when predicted proposer (validator-2, port 28652) refuses connect:
+    //    marks validator-2 unhealthy and immediately fails over to the next healthy fleet candidate.
+    takePortDown(28652);
+    const tFail = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+    assert.strictEqual(tFail.endpoint.validatorId, 'validator-2');
+    const rFail = await routing.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'fin-failover', method: 'mempool_submit_signed_transfer_finality', params: {} },
+      1000,
+      routing.FINALITY_UPSTREAM_CHANNEL,
+      tFail.endpoint,
+    );
+    assert.notStrictEqual(rFail.endpoint.validatorId, 'validator-2', 'must fail over away from down proposer');
+    assert.strictEqual(rFail.endpoint.validatorId, 'validator-0', 'must fail over to next healthy fleet entry');
+
+    // While validator-2 is in unhealthy cooldown, submits must skip validator-2 completely (never pin unhealthy).
+    for (let i = 0; i < 4; i += 1) {
+      const target = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+      assert.notStrictEqual(target.endpoint.validatorId, 'validator-2', 'unhealthy proposer must be skipped during cooldown');
+    }
+
+    // Even if a stale preferredEndpoint pointing at unhealthy validator-2 is passed to rpcForwardLine, it skips it.
+    const skippedStalePreferred = await routing.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'fin-skip-unhealthy', method: 'mempool_submit_signed_transfer_finality', params: {} },
+      1000,
+      'default',
+      fleet[0], // validator-2
+    );
+    assert.notStrictEqual(skippedStalePreferred.endpoint.validatorId, 'validator-2');
+
+    // 7. After cooldown expires (still within 15s tip TTL) and validator-2 recovers, proposer routing resumes.
+    downPorts.delete(28652);
+    now += 5_001;
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-2',
+      'recovered proposer must resume priority while tip height is fresh',
+    );
+
+    // 8. Non-submit reads (status) continue to round-robin rather than pinning to proposer.
+    const statusTargets = [];
+    for (let i = 0; i < 4; i += 1) {
+      statusTargets.push((await routing.resolveRpcTarget('status')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(statusTargets).size, 4, 'non-submit reads must keep round-robin');
+
+    // 9. Advance via tip blocks (without from_height) -> height 102 -> next proposer is (103 % 4) = validator-3.
+    nextResponseById.set('tip-blocks', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'tip-blocks',
+      ok: true,
+      result: [{ header: { height: 101 } }, { header: { height: 102 } }],
+      error: null,
+      events: [],
+    });
+    const blkTarget = await routing.resolveRpcTarget('blocks');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'tip-blocks', method: 'blocks', params: { limit: 2 } }, 1000, 'default', blkTarget.endpoint);
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-3',
+    );
+
+    // 10. Replica returning duplicate height 102 does NOT extend TTL past original observation.
+    now += 10_000;
+    nextResponseById.set('dup-replica-ledger', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'dup-replica-ledger',
+      ok: true,
+      result: { ledger_index: 102 },
+      error: null,
+      events: [],
+    });
+    const dupLedgerTarget = await routing.resolveRpcTarget('ledger');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'dup-replica-ledger', method: 'ledger', params: {} }, 1000, 'default', dupLedgerTarget.endpoint);
+
+    // 11. Duplicate replica response at TTL + 1 must latch expiry even BEFORE any submit resolves,
+    //     so a subsequent backward clock rollback cannot revive the expired tip.
+    now += 5_001; // 10_000 + 5_001 = 15_001 > 15_000 (no submit resolved yet!)
+    nextResponseById.set('post-exp-latch-dup', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'post-exp-latch-dup',
+      ok: true,
+      result: { ledger_index: 102 },
+      error: null,
+      events: [],
+    });
+    const latchTarget = await routing.resolveRpcTarget('ledger');
+    assert.strictEqual(latchTarget.endpoint.validatorId, 'replica-0');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'post-exp-latch-dup', method: 'ledger', params: {} }, 1000, 'default', latchTarget.endpoint);
+
+    // Roll clock back to TTL - 1 with no intervening submit: expired latch must stay set.
+    now -= 5_000;
+    const rollbackTargets = [];
+    for (let i = 0; i < 4; i += 1) {
+      rollbackTargets.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(rollbackTargets).size, 4, 'duplicate replica after expiry + clock rollback must stay round-robin');
+    now += 5_000;
+
+    // 11b. After expiry, a lagging replica (101) or repeating replica (102) must NOT re-arm proposer preference.
+    for (const [id, ledgerIndex] of [['post-exp-lag', 101], ['post-exp-repeat', 102]]) {
+      nextResponseById.set(id, {
+        version: 'postfiat-local-rpc-v1',
+        id,
+        ok: true,
+        result: { ledger_index: ledgerIndex },
+        error: null,
+        events: [],
+      });
+      const t = await routing.resolveRpcTarget('ledger');
+      assert.strictEqual(t.endpoint.validatorId, 'replica-0');
+      await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id, method: 'ledger', params: {} }, 1000, 'default', t.endpoint);
+      const targetsAfterReplica = [];
+      for (let i = 0; i < 4; i += 1) {
+        targetsAfterReplica.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+      }
+      assert.strictEqual(new Set(targetsAfterReplica).size, 4, `replica ${id} must not re-arm expired proposer preference`);
+    }
+
+    // 12. Observe tip strictly advancing via account (height 103 > 102) -> next proposer (104 % 4) = validator-0.
+    nextResponseById.set('acc-103', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'acc-103',
+      ok: true,
+      result: { address: 'pf1', balance: 100, block_height: 103 },
+      error: null,
+      events: [],
+    });
+    const accTarget = await routing.resolveRpcTarget('account');
+    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'acc-103', method: 'account', params: { address: 'pf1' } }, 1000, 'default', accTarget.endpoint);
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-0',
+    );
+
+    // 13a. When every validator is cooling down, four consecutive resolve-and-forward submits must hit
+    //      all four distinct validators (no double round-robin advance).
+    for (const entry of fleet) {
+      routing.markEndpointUnhealthy(entry, now);
+    }
+    const resolveAndForwardCooling = [];
+    for (let i = 0; i < 4; i += 1) {
+      const target = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+      const res = await routing.rpcForwardLine(
+        { version: 'postfiat-local-rpc-v1', id: `all-cool-raf-${i}`, method: 'mempool_submit_signed_transfer_finality', params: {} },
+        1000,
+        routing.FINALITY_UPSTREAM_CHANNEL,
+        target.endpoint,
+      );
+      resolveAndForwardCooling.push(res.endpoint.validatorId);
+      for (const entry of fleet) routing.markEndpointUnhealthy(entry, now);
+    }
+    assert.strictEqual(
+      new Set(resolveAndForwardCooling).size,
+      4,
+      'all-cooling resolve-and-forward must visit all four validators without skipping',
+    );
+
+    // 13b. When every validator is cooling down and callers pass a fixed stale preferredEndpoint,
+    //      the stale preference is dropped and submits rotate across all four validators.
+    const allCoolingAttempts = [];
+    for (let i = 0; i < 4; i += 1) {
+      const res = await routing.rpcForwardLine(
+        { version: 'postfiat-local-rpc-v1', id: `all-cool-${i}`, method: 'mempool_submit_signed_transfer_finality', params: {} },
+        1000,
+        routing.FINALITY_UPSTREAM_CHANNEL,
+        fleet[1], // validator-0 (marked unhealthy)
+      );
+      allCoolingAttempts.push(res.endpoint.validatorId);
+      for (const entry of fleet) routing.markEndpointUnhealthy(entry, now);
+    }
+    assert.strictEqual(
+      new Set(allCoolingAttempts).size,
+      4,
+      'all-unhealthy fallback must rotate instead of hammering the stale preferred endpoint',
+    );
+  } finally {
+    routing.closeUpstreamRpcConnections();
+  }
+
+  // 14. UTF-8 byte-order leader selection matches Rust BTreeSet<String> (U+E000 before U+10000).
+  const unicodeFleet = [
+    { validatorId: '\u{10000}', host: '127.0.0.1', port: 28801 }, // UTF-8: F0 90 80 80 (UTF-16: D800 DC00)
+    { validatorId: '\uE000', host: '127.0.0.1', port: 28802 },    // UTF-8: EE 80 80    (UTF-16: E000)
+  ];
+  const unicodeRouting = createRpcRouting({
+    ENABLE_UPSTREAM_KEEPALIVE: false,
+    PROPOSER_TIP_TTL_MS: 15_000,
+    RPC_FLEET: unicodeFleet,
+    RPC_FLEET_CONFIGURED: true,
+    RPC_HOST: '127.0.0.1',
+    RPC_PORT: 28801,
+    TCP_TIMEOUT_MS: 1_000,
+    net: fakeNet,
+    upstreamClockMs: () => now,
+  });
+  try {
+    nextResponseById.set('unicode-st', {
+      version: 'postfiat-local-rpc-v1',
+      id: 'unicode-st',
+      ok: true,
+      result: { block_height: 1 },
+      error: null,
+      events: [],
+    });
+    const st = await unicodeRouting.resolveRpcTarget('status');
+    await unicodeRouting.rpcForwardLine(
+      { version: 'postfiat-local-rpc-v1', id: 'unicode-st', method: 'status', params: {} },
+      1000,
+      'default',
+      st.endpoint,
+    );
+    // nextHeight = 2 -> 2 % 2 = 0 -> UTF-8 smallest is U+E000 (0xEE < 0xF0), whereas UTF-16 would pick U+10000.
+    const nextProposer = await unicodeRouting.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+    assert.strictEqual(nextProposer.endpoint.validatorId, '\uE000', 'leader ordering must use UTF-8 byte order');
+  } finally {
+    unicodeRouting.closeUpstreamRpcConnections();
+  }
+}
+
+async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
+  const makeValidator = (id) => startMockValidator((request, socket) => {
+    if (request.method === 'status') {
+      socket.write(JSON.stringify({
+        version: 'postfiat-local-rpc-v1',
+        id: request.id,
+        ok: true,
+        result: { node_id: id, block_height: 100 },
+        error: null,
+        events: [],
+      }) + '\n');
+      return;
+    }
+    if (request.method === 'mempool_submit_signed_transfer_finality') {
+      const nextHeight = request.id === 'ws-fin-1' ? 101 : 102;
+      socket.write(JSON.stringify({
+        version: 'postfiat-local-rpc-v1',
+        id: request.id,
+        ok: true,
+        result: {
+          served_by: id,
+          finality: { block: { header: { height: nextHeight, state_root: `r${nextHeight}` } } },
+        },
+        error: null,
+        events: [],
+      }) + '\n');
+      return;
+    }
+    socket.write(JSON.stringify({
+      version: 'postfiat-local-rpc-v1',
+      id: request.id,
+      ok: true,
+      result: { served_by: id },
+      error: null,
+      events: [],
+    }) + '\n');
+  });
+
+  const v0 = await makeValidator('validator-0');
+  const v1 = await makeValidator('validator-1');
+  const v2 = await makeValidator('validator-2');
+
+  try {
+    const fleet = [
+      `validator-0=127.0.0.1:${v0.port}`,
+      `validator-1=127.0.0.1:${v1.port}`,
+      `validator-2=127.0.0.1:${v2.port}`,
+    ].join(',');
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { server, closeUpstreamRpcConnections } = require('./server');
+      const TOKEN = process.env.WALLET_PROXY_API_TOKEN;
+      function callWs(port, payload) {
+        return new Promise((resolve, reject) => {
+          const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+          ws.on('open', () => ws.send(JSON.stringify(payload)));
+          ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+          ws.on('error', reject);
+        });
+      }
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const st = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'ws-status',
+            method: 'status',
+            params: {},
+          });
+          assert.strictEqual(st.ok, true);
+          assert.strictEqual(st.result.block_height, 100);
+
+          // h=100 -> nextHeight=101 -> 101 % 3 = 2 -> validator-2
+          const fin1 = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'ws-fin-1',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"seq":1}' },
+            proxy_auth_token: TOKEN,
+          });
+          assert.strictEqual(fin1.ok, true);
+          assert.strictEqual(fin1.result.served_by, 'validator-2');
+          assert.strictEqual(fin1.proxy_route, undefined);
+
+          // fin1 returned height 101 -> nextHeight=102 -> 102 % 3 = 0 -> validator-0
+          const fin2 = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'ws-fin-2',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"seq":2}' },
+            proxy_auth_token: TOKEN,
+          });
+          assert.strictEqual(fin2.ok, true);
+          assert.strictEqual(fin2.result.served_by, 'validator-0');
+          assert.strictEqual(fin2.proxy_route, undefined);
+
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const result = await runProxySubprocessScript({ RPC_FLEET: fleet }, script);
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    const totalStatusCalls = [v0, v1, v2].reduce(
+      (sum, v) => sum + v.requests.filter((r) => r.method === 'status').length,
+      0,
+    );
+    assert.strictEqual(totalStatusCalls, 1, 'proxy must never issue extra status probes for finality submits');
+    assert.strictEqual(v2.requests.filter((r) => r.id === 'ws-fin-1').length, 1);
+    assert.strictEqual(v0.requests.filter((r) => r.id === 'ws-fin-2').length, 1);
+    for (const req of [...v0.requests, ...v1.requests, ...v2.requests]) {
+      if (req.method === 'mempool_submit_signed_transfer_finality') {
+        assert.deepStrictEqual(Object.keys(req.params), ['signed_transfer_json']);
+      }
+    }
+  } finally {
+    await Promise.all([v0.close(), v1.close(), v2.close()]);
+  }
+}
+
 async function main() {
   testProposerChoiceAndRoundSkippingAreRemoved();
   testFinalityMethodFilter();
@@ -1059,6 +1582,8 @@ async function main() {
   await testFinalityNeverRetriesAfterBytesWrittenToConnectedSocket();
   await testFinalityTcpTimeoutMsIsUsedForFinalityMethods();
   await testCooldownSkipsUnhealthyEndpointAndSingleShotWorksInBothModes();
+  await testProposerAwareSubmitRoutingFailoverAndStaleFallback();
+  await testWebSocketProposerAwareFinalityRoutingEndToEnd();
   testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled();
   testBooleanEnvFlagsAreValidatedAtStartup();
   testWalletFeedAndTcpCapEnvAreValidatedAtStartup();
