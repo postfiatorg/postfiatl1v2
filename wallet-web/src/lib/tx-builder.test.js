@@ -1449,24 +1449,29 @@ for (const [compactWasm, activation] of [[true, 1], [true, null], [true, 20], [f
     };
     const epochs = [];
     const wasm = {
-      wallet_build_fastpay_recovery_filing(roster, json) {
+      // The builder takes the chain's height and activation height and
+      // returns the compact form from it; an old-form WASM ignores them.
+      wallet_build_fastpay_recovery_filing(roster, json, chainJson) {
         epochs.push(JSON.parse(roster).committee_epoch);
+        const chain = JSON.parse(chainJson);
+        assert.deepEqual(chain, { block_height: height, fastpay_compact_recovery_activation_height: activation });
         const tx = JSON.parse(json);
         const op = tx.operation;
         const responses = op.request ? op.request.cancel_attestations : op.certificate.certificate.votes;
         assert.equal(responses.length, 7);
         responses.length = 5;
+        if (compactWasm && compactFilingsActive(chain)) op.kind = op.kind.replace('fast_pay_', 'fast_pay_compact_');
         return JSON.stringify(tx);
       },
       wallet_transaction_id(_kind, json) { assert.equal(json, submitted); return 'filing'; },
     };
-    if (compactWasm) wasm.wallet_compact_fastpay_recovery_filing = json => JSON.stringify({ compacted: JSON.parse(json) });
+    if (compactWasm) wasm.wallet_compact_fastpay_recovery_filing = () => assert.fail('a built filing is not compacted again');
     // Before the activation height (or without one) the tag 6/7 form is filed.
     const filed = () => {
       const compact = activation != null && height + 1 >= activation;
       const parsed = JSON.parse(submitted);
-      assert.equal('compacted' in parsed, compact);
-      return compact ? parsed.compacted : parsed;
+      assert.equal(parsed.operation.kind.startsWith('fast_pay_compact_'), compact);
+      return parsed;
     };
     const builder = new TxBuilder(rpc, async () => wasm);
     builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
