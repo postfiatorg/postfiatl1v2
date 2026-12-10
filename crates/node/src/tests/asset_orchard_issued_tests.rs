@@ -739,12 +739,12 @@
     #[test]
     fn wan_devnet_invalid_asset_orchard_swap_proof_is_rejected_and_valid_swap_still_applies() {
         let data_dir = unique_test_dir("postfiat-wan-devnet-invalid-asset-orchard-swap-proof");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-wan-devnet".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
+        // The historical ingress v1 replay below needs a burn that signs no Orchard delivery.
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".to_string(),
+            legacy_deposit_genesis("postfiat-wan-devnet"),
+        )
         .expect("init node");
 
         let store = NodeStore::new(&data_dir);
