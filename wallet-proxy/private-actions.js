@@ -255,10 +255,19 @@ function orchardPreflight(record, status) {
     if (ingress) {
         if (active && !action.commitment_opening) return 'asset_orchard_ingress_v2_missing_commitment_opening';
         if (activation == null && action.commitment_opening) return 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        const rootDeliveryHash = status.orchard_delivery_hash;
+        if (rootDeliveryHash != null && rootDeliveryHash !== 'SHA3-384' && rootDeliveryHash !== 'SHA-384') {
+            return 'private_action_status_invalid';
+        }
         const depositActivation = status.orchard_deposit_binding_v1_activation_height;
-        if (depositActivation != null) {
-            if (!Number.isSafeInteger(depositActivation) || depositActivation < 1) return 'private_action_status_invalid';
-            const depositActive = height + 1 >= depositActivation;
+        if (depositActivation != null && (!Number.isSafeInteger(depositActivation) || depositActivation < 1)) {
+            return 'private_action_status_invalid';
+        }
+        // When the node reports either root-account delivery hash or a deposit-binding
+        // activation height, enforce the exact delivery digest locally. When both are
+        // omitted (rolling upgrade against older PR #660 nodes), defer to the node.
+        if (rootDeliveryHash != null || depositActivation != null) {
+            const depositActive = rootDeliveryHash != null || height + 1 >= depositActivation;
             const burnDelivery = action.burn_transaction?.unsigned?.orchard_delivery;
             const canonicalOpening = action.commitment_opening
                 ? {
@@ -269,17 +278,19 @@ function orchardPreflight(record, status) {
                     rcm: action.commitment_opening.rcm,
                 }
                 : null;
-            const expectedDelivery = sha3Hex(
-                ASSET_ORCHARD_DELIVERY_DOMAIN,
-                JSON.stringify([
+            const nodeHash = rootDeliveryHash === 'SHA-384' ? 'sha384' : 'sha3-384';
+            const expectedDelivery = crypto.createHash(nodeHash)
+                .update(Buffer.from(ASSET_ORCHARD_DELIVERY_DOMAIN, 'utf8'))
+                .update(Buffer.from([0]))
+                .update(Buffer.from(JSON.stringify([
                     action.pool_id,
                     action.asset_id,
                     action.amount,
                     action.output_commitment,
                     action.encrypted_output,
                     canonicalOpening,
-                ]),
-            );
+                ]), 'utf8'))
+                .digest('hex');
             if (burnDelivery != null && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
             if (depositActive && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
             if (!depositActive && burnDelivery != null) return 'orchard_delivery_not_active';

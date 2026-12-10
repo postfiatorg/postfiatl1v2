@@ -5526,6 +5526,18 @@
         let resp = success_response("status-zero-deposit", &zero_deposit, vec![]).unwrap();
         assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
+        for valid_hash in ["SHA3-384", "SHA-384"] {
+            let mut root_status = base_status.clone();
+            root_status["orchard_delivery_hash"] = json!(valid_hash);
+            let resp = success_response("status-root-hash", &root_status, vec![]).unwrap();
+            validate_response_kind(&resp, RpcResponseKind::Status)
+                .expect("status with valid orchard_delivery_hash passes");
+        }
+        let mut bad_hash = base_status.clone();
+        bad_hash["orchard_delivery_hash"] = json!("SHA-256");
+        let resp = success_response("status-bad-root-hash", &bad_hash, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
         let mut bad_height = base_status.clone();
         bad_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(0);
         let bad_height_resp =

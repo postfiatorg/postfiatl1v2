@@ -1071,6 +1071,12 @@ pub struct StatusReport {
     /// is bootstrapped. A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_committee: Option<FastPayCommitteeHealthV1>,
+    /// Delivery hash algorithm on root-account chains (`SHA3-384` or `SHA-384`),
+    /// where `orchard_delivery` is required on every AssetOrchard ingress burn
+    /// regardless of `orchard_deposit_binding_v1_activation_height`. Omitted on
+    /// non-root chains. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_delivery_hash: Option<crate::root_accounts::ChainHash>,
     /// Effective `orchard_deposit_binding_v1_activation_height` (earliest of
     /// genesis and governance). Absent while unset; builders sign
     /// `orchard_delivery` on AssetOrchard ingress burns once the next block

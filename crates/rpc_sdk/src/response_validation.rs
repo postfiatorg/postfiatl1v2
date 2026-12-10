@@ -29,6 +29,19 @@ fn validate_status_result(result: &Value) -> Result<(), RpcResponseValidationErr
         "block_tip_hash",
     )?;
     u64_field(result, "mempool_pending")?;
+    if let Some(delivery_hash) = result.get("orchard_delivery_hash") {
+        if !delivery_hash.is_null() {
+            let value = delivery_hash
+                .as_str()
+                .ok_or_else(|| invalid_result("orchard_delivery_hash", "expected string"))?;
+            if !matches!(value, "SHA3-384" | "SHA-384") {
+                return Err(invalid_result(
+                    "orchard_delivery_hash",
+                    "expected SHA3-384 or SHA-384",
+                ));
+            }
+        }
+    }
     validate_status_activation_pair(
         result,
         block_height,

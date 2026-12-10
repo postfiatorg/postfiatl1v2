@@ -5030,7 +5030,8 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       assert.strictEqual(newChainWithOpening.orchard_delivery, RUST_VECTOR_WITH_OPENING);
       assert.strictEqual(newChainWithOpening.operation.orchard_delivery, RUST_VECTOR_WITH_OPENING);
 
-      // 4. Preflight without note fields while deposit binding is active: reports required=true and digest=null.
+      // 4. Preflight without note fields while deposit binding is active: withholds signable operation
+      //    so callers cannot accidentally quote/sign an unbound burn, and exposes burn_parameters.
       const noNoteYet = await executeShieldedNavswapIngressPreflight(
         baseBody,
         makeRpcStub({
@@ -5040,11 +5041,60 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
         }),
       );
       assert.strictEqual(noNoteYet.ok, true);
+      assert.strictEqual(noNoteYet.status, 'delivery_binding_required');
       assert.strictEqual(noNoteYet.orchard_delivery_required, true);
       assert.strictEqual(noNoteYet.orchard_delivery, null);
-      assert.strictEqual(Object.prototype.hasOwnProperty.call(noNoteYet.operation, 'orchard_delivery'), false);
+      assert.strictEqual(noNoteYet.operation, null);
+      assert.deepStrictEqual(noNoteYet.burn_parameters, {
+        owner: walletAddress,
+        issuer: issuerAddress,
+        asset_id: assetId,
+        amount: amountAtoms,
+      });
 
-      // 5. Fail-closed preflight cases: tampered digest, missing opening when ingress binding is set,
+      // 4b. Root-account chain (orchard_delivery_hash set, even without deposit binding height):
+      //     requires orchard_delivery at every height using the reported hash algorithm.
+      const rootChainSha3 = await executeShieldedNavswapIngressPreflight(
+        deliveryBody,
+        makeRpcStub({
+          block_height: 0,
+          orchard_delivery_hash: 'SHA3-384',
+        }),
+      );
+      assert.strictEqual(rootChainSha3.ok, true);
+      assert.strictEqual(rootChainSha3.status, 'ready');
+      assert.strictEqual(rootChainSha3.orchard_delivery_hash, 'SHA3-384');
+      assert.strictEqual(rootChainSha3.orchard_delivery_hash_algorithm, 'SHA3-384');
+      assert.strictEqual(rootChainSha3.orchard_delivery_required, true);
+      assert.strictEqual(rootChainSha3.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+      assert.strictEqual(rootChainSha3.operation.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+
+      const rootChainSha2 = await executeShieldedNavswapIngressPreflight(
+        deliveryBody,
+        makeRpcStub({
+          block_height: 0,
+          orchard_delivery_hash: 'SHA-384',
+        }),
+      );
+      assert.strictEqual(rootChainSha2.ok, true);
+      assert.strictEqual(rootChainSha2.orchard_delivery_hash, 'SHA-384');
+      assert.strictEqual(rootChainSha2.orchard_delivery_hash_algorithm, 'SHA-384');
+      assert.strictEqual(rootChainSha2.orchard_delivery.length, 96);
+      assert.notStrictEqual(rootChainSha2.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+      assert.strictEqual(
+        rootChainSha2.orchard_delivery,
+        computeAssetOrchardDeliveryDigest({
+          assetId,
+          amountAtoms,
+          outputCommitment,
+          encryptedOutput,
+          commitmentOpening: null,
+          hashAlgorithm: 'SHA-384',
+        }),
+      );
+
+      // 5. Fail-closed preflight cases: tampered digest, standalone explicit digest without note fields,
+      //    explicit digest accompanying note fields before activation, missing opening when ingress binding is set,
       //    incomplete delivery fields, invalid/contradictory status, private key leak.
       const tamperedPreflight = await executeShieldedNavswapIngressPreflight(
         { ...deliveryBody, orchard_delivery: 'ff'.repeat(48) },
@@ -5052,6 +5102,20 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       );
       assert.strictEqual(tamperedPreflight.ok, false);
       assert.strictEqual(tamperedPreflight.code, 'shielded_ingress_delivery_mismatch');
+
+      const unverifiedExplicitPreflight = await executeShieldedNavswapIngressPreflight(
+        { ...baseBody, orchard_delivery: RUST_VECTOR_WITHOUT_OPENING },
+        makeRpcStub({ block_height: 5, orchard_deposit_binding_v1_activation_height: 1, orchard_deposit_binding_v1_active: true }),
+      );
+      assert.strictEqual(unverifiedExplicitPreflight.ok, false);
+      assert.strictEqual(unverifiedExplicitPreflight.code, 'shielded_ingress_delivery_inputs_incomplete');
+
+      const earlyExplicitWithNoteFields = await executeShieldedNavswapIngressPreflight(
+        { ...deliveryBody, orchard_delivery: RUST_VECTOR_WITHOUT_OPENING },
+        makeRpcStub({ block_height: 10, orchard_deposit_binding_v1_activation_height: 500, orchard_deposit_binding_v1_active: false }),
+      );
+      assert.strictEqual(earlyExplicitWithNoteFields.ok, false);
+      assert.strictEqual(earlyExplicitWithNoteFields.code, 'shielded_ingress_delivery_not_active');
 
       const missingOpeningPreflight = await executeShieldedNavswapIngressPreflight(
         deliveryBody,

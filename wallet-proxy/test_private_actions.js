@@ -4,6 +4,7 @@
 // validators implementing private_action_submit / private_action_receipt.
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -68,6 +69,7 @@ function stub(validatorId) {
             asset_orchard_sound_circuits_v1_activation_height: state.soundHeight ?? 1,
             orchard_ingress_binding_v1_activation_height: state.bindingHeight === undefined ? state.tip.height + 2 : state.bindingHeight,
             ...(state.depositBindingHeight !== undefined ? { orchard_deposit_binding_v1_activation_height: state.depositBindingHeight } : {}),
+            ...(state.deliveryHash !== undefined ? { orchard_delivery_hash: state.deliveryHash } : {}),
         } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
@@ -1010,6 +1012,36 @@ async function main() {
         }
         a.state.depositBindingHeight = undefined;
         b.state.depositBindingHeight = undefined;
+
+        // Root-account chain reporting orchard_delivery_hash='SHA-384' requires SHA-384 digest
+        // even when orchard_deposit_binding_v1_activation_height is unset, and rejects SHA3-384 digest.
+        a.state.deliveryHash = 'SHA-384';
+        b.state.deliveryHash = 'SHA-384';
+        const wrongHashObj = JSON.parse(JSON.stringify(exactDeliveryObj));
+        wrongHashObj.burn_transaction.unsigned.sequence = 9004;
+        const wrongHashResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(wrongHashObj)).canonical));
+        assert.strictEqual(wrongHashResp.statusCode, 409, JSON.stringify(wrongHashResp.body));
+        assert.strictEqual(wrongHashResp.body.code, 'orchard_delivery_mismatch');
+
+        const sha2DeliveryObj = JSON.parse(JSON.stringify(exactDeliveryObj));
+        sha2DeliveryObj.burn_transaction.unsigned.sequence = 9005;
+        sha2DeliveryObj.burn_transaction.unsigned.orchard_delivery = crypto.createHash('sha384')
+            .update(Buffer.from('postfiat.account.orchard.delivery.v1', 'utf8'))
+            .update(Buffer.from([0]))
+            .update(Buffer.from(JSON.stringify([
+                sha2DeliveryObj.pool_id,
+                sha2DeliveryObj.asset_id,
+                sha2DeliveryObj.amount,
+                sha2DeliveryObj.output_commitment,
+                sha2DeliveryObj.encrypted_output,
+                exactOpening,
+            ]), 'utf8'))
+            .digest('hex');
+        const sha2Canonical = parsePublicAction(JSON.stringify(sha2DeliveryObj)).canonical;
+        const sha2Submit = await post(port, 'submit', withIntent(sha2Canonical));
+        assert.strictEqual(sha2Submit.statusCode, 202, JSON.stringify(sha2Submit.body));
+        a.state.deliveryHash = undefined;
+        b.state.deliveryHash = undefined;
 
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });

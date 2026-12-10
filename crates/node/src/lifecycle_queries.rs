@@ -1880,6 +1880,7 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
         mempool_pending,
         storage: Some(storage),
         fastpay_committee,
+        orchard_delivery_hash: genesis.root_account_hash,
         orchard_deposit_binding_v1_activation_height:
             governance_orchard_deposit_binding_activation_height,
         orchard_deposit_binding_v1_active: governance_orchard_deposit_binding_activation_height

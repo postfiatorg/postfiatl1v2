@@ -243,6 +243,7 @@ fn status_report_to_json_uses_strict_json_escaping() {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_delivery_hash: None,
             orchard_deposit_binding_v1_activation_height: None,
             orchard_deposit_binding_v1_active: None,
             orchard_ingress_binding_v1_activation_height: None,
@@ -255,6 +256,7 @@ fn status_report_to_json_uses_strict_json_escaping() {
 
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
+    assert!(parsed.get("orchard_delivery_hash").is_none());
     assert!(parsed.get("orchard_deposit_binding_v1_activation_height").is_none());
     assert!(parsed.get("orchard_deposit_binding_v1_active").is_none());
     assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());

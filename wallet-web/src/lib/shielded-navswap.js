@@ -1003,6 +1003,50 @@ export function assetOrchardIngressRecipientKey(source) {
 
 const HEX_96_LOWER_RE = /^[0-9a-f]{96}$/;
 
+function parsePositiveSafeAtomInteger(raw, label) {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+      throw new Error(`${label} must be a positive safe integer atom amount`);
+    }
+    return raw;
+  }
+  if (typeof raw === 'bigint') {
+    if (raw <= 0n || raw > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`${label} must be a positive safe integer atom amount`);
+    }
+    return Number(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^[1-9][0-9]*$/.test(trimmed)) {
+      throw new Error(`${label} must be a positive safe integer atom amount`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || String(parsed) !== trimmed) {
+      throw new Error(`${label} must be a positive safe integer atom amount`);
+    }
+    return parsed;
+  }
+  throw new Error(`${label} must be a positive safe integer atom amount`);
+}
+
+function projectAssetOrchardCommitmentOpening(source) {
+  if (source === null || source === undefined) return null;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    throw new Error('Asset-Orchard ingress commitment opening must be an object');
+  }
+  const fields = ['g_d', 'pk_d', 'rho', 'psi', 'rcm'];
+  const parsed = {};
+  for (const field of fields) {
+    const fieldValue = source[field];
+    if (typeof fieldValue !== 'string' || !HEX_64_LOWER_RE.test(fieldValue)) {
+      throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
+    }
+    parsed[field] = fieldValue;
+  }
+  return parsed;
+}
+
 function canonicalizeAssetOrchardCommitmentOpening(opening) {
   if (opening === null || opening === undefined) return null;
   if (!opening || typeof opening !== 'object' || Array.isArray(opening)) {
@@ -1013,15 +1057,7 @@ function canonicalizeAssetOrchardCommitmentOpening(opening) {
   if (keys.length !== fields.length || fields.some((field) => !Object.prototype.hasOwnProperty.call(opening, field))) {
     throw new Error('Asset-Orchard ingress commitment opening must provide exact g_d, pk_d, rho, psi, and rcm fields');
   }
-  const parsed = {};
-  for (const field of fields) {
-    const fieldValue = opening[field];
-    if (typeof fieldValue !== 'string' || !HEX_64_LOWER_RE.test(fieldValue)) {
-      throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
-    }
-    parsed[field] = fieldValue;
-  }
-  return parsed;
+  return projectAssetOrchardCommitmentOpening(opening);
 }
 
 export function computeAssetOrchardDeliveryDigest({
@@ -1039,10 +1075,7 @@ export function computeAssetOrchardDeliveryDigest({
   if (!HEX_96_LOWER_RE.test(normalizedAssetId)) {
     throw new Error('Asset-Orchard delivery asset_id must be 96 lowercase hex characters');
   }
-  const amount = Number.parseInt(String(amountAtoms), 10);
-  if (!Number.isSafeInteger(amount) || amount <= 0 || String(amount) !== String(amountAtoms).trim()) {
-    throw new Error('Asset-Orchard delivery amount must be a positive safe integer atom amount');
-  }
+  const amount = parsePositiveSafeAtomInteger(amountAtoms, 'Asset-Orchard delivery amount');
   if (typeof outputCommitment !== 'string' || !HEX_64_LOWER_RE.test(outputCommitment)) {
     throw new Error('Asset-Orchard delivery output_commitment must be 64 lowercase hex characters');
   }
@@ -1078,6 +1111,8 @@ export function orchardDepositBindingStateFromStatus(source) {
       nextHeight: null,
       active: null,
       activeAtNextHeight: false,
+      deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+      rootAccountChain: false,
     };
   }
   if (!isPlainObject(source)) {
@@ -1090,10 +1125,20 @@ export function orchardDepositBindingStateFromStatus(source) {
   if (root.ok === false) {
     throw new Error('orchard_deposit_binding_v1 status source reported ok=false');
   }
+  const rawDeliveryHash = root.orchard_delivery_hash !== undefined
+    ? root.orchard_delivery_hash
+    : root.orchard_delivery_hash_algorithm;
+  if (rawDeliveryHash !== undefined && rawDeliveryHash !== null) {
+    if (rawDeliveryHash === 'SHA-384') {
+      throw new Error('Unsupported orchard_delivery hash algorithm SHA-384 in browser wallet');
+    }
+    if (rawDeliveryHash !== ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM) {
+      throw new Error(`Invalid orchard_delivery_hash value: ${rawDeliveryHash}`);
+    }
+  }
+  const rootAccountChain = root.orchard_delivery_hash === ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM;
+
   const nested = isPlainObject(root.orchard_deposit_binding) ? root.orchard_deposit_binding : null;
-  const hasHeightField = root.orchard_deposit_binding_v1_activation_height !== undefined
-    || nested?.effective_height !== undefined
-    || root.ingress?.orchard_deposit_binding_v1_activation_height !== undefined;
   const rawHeight = root.orchard_deposit_binding_v1_activation_height !== undefined
     ? root.orchard_deposit_binding_v1_activation_height
     : nested?.effective_height !== undefined
@@ -1144,16 +1189,21 @@ export function orchardDepositBindingStateFromStatus(source) {
     if (rawActive === true) {
       throw new Error('orchard_deposit_binding_v1_active cannot be true when activation height is unset');
     }
-    if (rawActiveAtNext === true) {
+    if (!rootAccountChain && rawActiveAtNext === true) {
       throw new Error('orchard_deposit_binding_v1_active_at_next_height cannot be true when activation height is unset');
     }
+    if (rootAccountChain && rawActiveAtNext === false) {
+      throw new Error('orchard_deposit_binding_v1_active_at_next_height cannot be false when orchard_delivery_hash is set');
+    }
     return {
-      specified: hasHeightField || rawActiveAtNext !== undefined,
+      specified: true,
       activationHeight: null,
       blockHeight,
       nextHeight,
       active: null,
-      activeAtNextHeight: false,
+      activeAtNextHeight: rootAccountChain,
+      deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+      rootAccountChain,
     };
   }
 
@@ -1164,14 +1214,23 @@ export function orchardDepositBindingStateFromStatus(source) {
   }
   let activeAtNextHeight;
   if (nextHeight !== null) {
-    activeAtNextHeight = nextHeight >= activationHeight;
+    activeAtNextHeight = rootAccountChain || nextHeight >= activationHeight;
     if (rawActiveAtNext !== undefined && rawActiveAtNext !== null && rawActiveAtNext !== activeAtNextHeight) {
       throw new Error('orchard_deposit_binding_v1_active_at_next_height disagrees with next_height and activation height');
     }
   } else if (typeof rawActiveAtNext === 'boolean') {
+    if (rootAccountChain && !rawActiveAtNext) {
+      throw new Error('orchard_deposit_binding_v1_active_at_next_height cannot be false when orchard_delivery_hash is set');
+    }
     activeAtNextHeight = rawActiveAtNext;
+  } else if (rootAccountChain) {
+    activeAtNextHeight = true;
   } else {
     throw new Error('orchard_deposit_binding_v1 requires block_height or active_at_next_height once activation height is set');
+  }
+
+  if (rawActive === true && !activeAtNextHeight) {
+    throw new Error('orchard_deposit_binding_v1_active_at_next_height cannot be false when orchard_deposit_binding_v1_active is true');
   }
 
   return {
@@ -1181,6 +1240,8 @@ export function orchardDepositBindingStateFromStatus(source) {
     nextHeight,
     active: blockHeight !== null ? blockHeight >= activationHeight : (rawActive ?? null),
     activeAtNextHeight,
+    deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+    rootAccountChain,
   };
 }
 
@@ -1242,6 +1303,8 @@ function resolveMergedOrchardDepositBinding({
       nextHeight: states.find((s) => s.nextHeight !== null)?.nextHeight ?? null,
       active: null,
       activeAtNextHeight: false,
+      deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+      rootAccountChain: false,
     };
   }
   const heights = new Set(specifiedStates.map((s) => s.activationHeight));
@@ -1281,16 +1344,17 @@ export function buildAssetOrchardIngressBurnOperation({
   blockHeight = undefined,
 } = {}) {
   const preflightOp = isPlainObject(preflight?.operation) ? preflight.operation : null;
+  const preflightParams = isPlainObject(preflight?.burn_parameters) ? preflight.burn_parameters : null;
   if (preflight !== null && preflight !== undefined) {
     if (!isPlainObject(preflight) || preflight.ok === false) {
       throw new Error('Shielded ingress preflight must be a successful response');
     }
   }
-  const resolvedOwner = owner ?? preflightOp?.owner ?? preflight?.wallet_address;
-  const resolvedIssuer = issuer ?? preflightOp?.issuer;
-  const resolvedAssetId = String(assetId ?? preflightOp?.asset_id ?? '').trim().toLowerCase();
-  const resolvedAmountRaw = amountAtoms ?? preflightOp?.amount ?? preflight?.amount_atoms;
-  const resolvedAmount = Number.parseInt(String(resolvedAmountRaw), 10);
+  const resolvedOwner = owner ?? preflightOp?.owner ?? preflightParams?.owner ?? preflight?.wallet_address;
+  const resolvedIssuer = issuer ?? preflightOp?.issuer ?? preflightParams?.issuer;
+  const resolvedAssetId = String(assetId ?? preflightOp?.asset_id ?? preflightParams?.asset_id ?? '').trim().toLowerCase();
+  const resolvedAmountRaw = amountAtoms ?? preflightOp?.amount ?? preflightParams?.amount ?? preflight?.amount_atoms;
+  const resolvedAmount = parsePositiveSafeAtomInteger(resolvedAmountRaw, 'Asset-Orchard ingress burn amount');
 
   if (typeof resolvedOwner !== 'string' || !resolvedOwner.trim()) {
     throw new Error('Asset-Orchard ingress burn owner is required');
@@ -1301,23 +1365,20 @@ export function buildAssetOrchardIngressBurnOperation({
   if (!HEX_96_LOWER_RE.test(resolvedAssetId)) {
     throw new Error('Asset-Orchard ingress burn asset_id must be 96 lowercase hex characters');
   }
-  if (!Number.isSafeInteger(resolvedAmount) || resolvedAmount <= 0) {
-    throw new Error('Asset-Orchard ingress burn amount must be a positive safe integer');
-  }
-  if (preflightOp) {
-    if (preflightOp.operation && preflightOp.operation !== 'asset_burn') {
+  for (const template of [preflightOp, preflightParams].filter(Boolean)) {
+    if (template.operation && template.operation !== 'asset_burn') {
       throw new Error('Preflight burn template operation must be asset_burn');
     }
-    if (preflightOp.owner && preflightOp.owner !== resolvedOwner) {
+    if (template.owner && template.owner !== resolvedOwner) {
       throw new Error('Preflight burn template owner does not match requested owner');
     }
-    if (preflightOp.issuer && preflightOp.issuer !== resolvedIssuer) {
+    if (template.issuer && template.issuer !== resolvedIssuer) {
       throw new Error('Preflight burn template issuer does not match requested issuer');
     }
-    if (preflightOp.asset_id && String(preflightOp.asset_id).toLowerCase() !== resolvedAssetId) {
+    if (template.asset_id && String(template.asset_id).toLowerCase() !== resolvedAssetId) {
       throw new Error('Preflight burn template asset_id does not match requested asset_id');
     }
-    if (preflightOp.amount !== undefined && Number(preflightOp.amount) !== resolvedAmount) {
+    if (template.amount !== undefined && parsePositiveSafeAtomInteger(template.amount, 'Preflight burn template amount') !== resolvedAmount) {
       throw new Error('Preflight burn template amount does not match requested amount');
     }
   }
@@ -1371,30 +1432,30 @@ export function buildAssetOrchardIngressBurnOperation({
     };
   }
 
-  let expectedDelivery = null;
-  if (walletNote !== null || encryptedOutput !== null) {
-    const outputCommitment = String(walletNote?.output_commitment || '');
-    const openingSource = ingressActivationHeight !== null
-      ? (commitmentOpening || walletNote?.commitment_opening || walletNote?.note)
-      : null;
-    if (ingressActivationHeight !== null && !openingSource) {
+  // Always compute orchard_delivery locally from the wallet's intended note
+  // before signing; never blindly sign an unverified preflight digest.
+  if (!walletNote || typeof walletNote !== 'object' || typeof encryptedOutput !== 'string' || !encryptedOutput.length) {
+    throw new Error('Asset-Orchard ingress burn requires walletNote and encryptedOutput to compute orchard_delivery before signing');
+  }
+  const outputCommitment = String(walletNote.output_commitment || '');
+  let projectedOpening = null;
+  if (ingressActivationHeight !== null) {
+    const openingSource = commitmentOpening || walletNote.commitment_opening || walletNote.note;
+    if (!openingSource || typeof openingSource !== 'object' || Array.isArray(openingSource)) {
       throw new Error('Asset-Orchard ingress commitment opening is required once orchard_ingress_binding_v1_activation_height is set');
     }
-    expectedDelivery = computeAssetOrchardDeliveryDigest({
-      poolId: ASSET_ORCHARD_POOL_ID,
-      assetId: resolvedAssetId,
-      amountAtoms: resolvedAmount,
-      outputCommitment,
-      encryptedOutput,
-      commitmentOpening: openingSource,
-    });
-    if (preflightDelivery !== null && preflightDelivery !== expectedDelivery) {
-      throw new Error('Preflight orchard_delivery does not match the locally computed delivery digest');
-    }
-  } else if (preflightDelivery !== null) {
-    expectedDelivery = preflightDelivery;
-  } else {
-    throw new Error('Asset-Orchard ingress burn requires orchard_delivery once orchard_deposit_binding_v1 is active');
+    projectedOpening = projectAssetOrchardCommitmentOpening(openingSource);
+  }
+  const expectedDelivery = computeAssetOrchardDeliveryDigest({
+    poolId: ASSET_ORCHARD_POOL_ID,
+    assetId: resolvedAssetId,
+    amountAtoms: resolvedAmount,
+    outputCommitment,
+    encryptedOutput,
+    commitmentOpening: projectedOpening,
+  });
+  if (preflightDelivery !== null && preflightDelivery !== expectedDelivery) {
+    throw new Error('Preflight orchard_delivery does not match the locally computed delivery digest');
   }
 
   return {
@@ -1441,10 +1502,7 @@ export function buildAssetOrchardIngressPayload({
   if (!/^[0-9a-f]{64}$/.test(outputCommitment)) {
     throw new Error('Asset-Orchard wallet note output commitment is invalid');
   }
-  const amount = Number.parseInt(String(amountAtoms), 10);
-  if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new Error('Asset-Orchard ingress amount must be a positive safe integer atom amount');
-  }
+  const amount = parsePositiveSafeAtomInteger(amountAtoms, 'Asset-Orchard ingress amount');
   if (typeof encryptedOutput !== 'string' || encryptedOutput.length === 0) {
     throw new Error('Asset-Orchard ingress encrypted output is required from the local prover');
   }
@@ -1504,14 +1562,7 @@ export function buildAssetOrchardIngressPayload({
     if (!openingSource || typeof openingSource !== 'object' || Array.isArray(openingSource)) {
       throw new Error('Asset-Orchard ingress commitment opening is required once orchard_ingress_binding_v1_activation_height is set');
     }
-    parsedOpening = {};
-    for (const field of ['g_d', 'pk_d', 'rho', 'psi', 'rcm']) {
-      const fieldValue = openingSource[field];
-      if (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue)) {
-        throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
-      }
-      parsedOpening[field] = fieldValue;
-    }
+    parsedOpening = projectAssetOrchardCommitmentOpening(openingSource);
   }
 
   const normalizedAssetId = String(assetId || '').toLowerCase();
