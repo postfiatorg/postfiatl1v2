@@ -74,7 +74,31 @@ fn replay_and_restart_recovery() {
     fs::write(dir.join("restart-verified"), b"ok").unwrap();
 }
 
+/// One transparent block anchors one direct FastPay unwrap with fee 0, then
+/// with fee 1, on a root-key chain whose commits run through the keyed ledger engine.
+#[test]
+fn keyed_commit_burns_a_direct_fastpay_fee_once() {
+    for fee in [0, 1] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee)));
+    }
+}
+
+/// Runs `body` on a thread with a 1 GiB stack: the keyed commit nests deeper
+/// than the default test thread holds in a debug build.
+fn on_large_stack(body: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(body).unwrap();
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
+    exercise_epoch_mode(transactional, deposit_only, None);
+}
+
+/// `keyed_fee` runs the keyed ledger engine from height 1 and stops after one
+/// block anchoring a direct FastPay unwrap with that fee.
+fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Option<u64>) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
     let first = root_dir.join("validator-0");
@@ -82,6 +106,11 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
     genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    if keyed_fee.is_some() {
+        genesis.ledger_engine_activation_height = Some(1);
+        genesis.ledger_engine_row_version = Some(1);
+        genesis.replicated_state_v2_activation_height = Some(0);
+    }
     let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
     genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
         threshold: 1,
@@ -228,16 +257,18 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
-    let mut second_deposit = deposit_tx.clone();
-    let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
-    extra.deposit.sequence += 1;
-    extra.deposit.nonce = [43; 32];
-    extra.signature = signature::sign(EVERYDAY, &key.private_key,
-        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1), &extra.deposit.signing_bytes().unwrap()).unwrap();
-    let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx);
+    let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx.clone());
     assert!(receipt.accepted, "{receipt:?}");
-    let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
-    assert!(receipt.accepted, "{receipt:?}");
+    if keyed_fee.is_none() {
+        let mut second_deposit = deposit_tx;
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
+        extra.deposit.sequence += 1;
+        extra.deposit.nonce = [43; 32];
+        extra.signature = signature::sign(EVERYDAY, &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1), &extra.deposit.signing_bytes().unwrap()).unwrap();
+        let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
     let store = NodeStore::new(&first);
     let tip = store.read_chain_tip().unwrap().height;
     let input = store.read_ledger().unwrap().owned_objects[0].clone();
@@ -260,7 +291,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         to_address: recipient.clone(),
         asset: "PFT".into(),
         amount: 98,
-        fee: 1,
+        fee: keyed_fee.unwrap_or(1),
         nonce: 1,
         memos: vec![],
     };
@@ -321,6 +352,44 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         votes,
     };
     let cert_json = serde_json::to_string(&cert).unwrap();
+    if let Some(fee) = keyed_fee {
+        let fresh = root_dir.join("keyed-fresh");
+        copy_fastpay_node_dir(&first, &fresh);
+        let parent = NodeStore::new(&fresh);
+        let before =
+            native_pft_live_total(&parent.read_ledger().unwrap(), &parent.read_shielded().unwrap())
+                .unwrap();
+        owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
+        let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
+            .unwrap()
+            .batch;
+        let batch_file = first.join("keyed-fee.batch.json");
+        atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let block_cert = certify(&first, &batch_file, BATCH_KIND_TRANSPARENT);
+        let mut results = Vec::new();
+        for dir in [&first, &fresh] {
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(block_cert.clone()),
+            })
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            assert_eq!(receipts.len(), 1, "{receipts:?}");
+            assert!(receipts[0].accepted, "{receipts:?}");
+            assert_eq!(receipts[0].tx_id, postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
+            assert_eq!(receipts[0].fee_burned, fee);
+            let store = NodeStore::new(dir);
+            let ledger = store.read_ledger().unwrap();
+            assert_eq!(native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap(), before - u128::from(fee));
+            assert_eq!(verify_blocks(NodeOptions { data_dir: dir.clone() }).unwrap().block_count, (tip + 1) as usize);
+            verify_state(NodeOptions { data_dir: dir.clone() }).unwrap();
+            results.push((receipts, ledger.clone(), crate::keyed_ledger::full_root(&ledger).unwrap()));
+            crate::keyed_ledger::forget_test_parent(dir).unwrap();
+        }
+        assert_eq!(results[0], results[1]);
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     let rotate = String::from_utf8(
         sign_control(
             &root,
