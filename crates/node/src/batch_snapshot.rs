@@ -115,9 +115,13 @@ pub(super) fn bridge_exit_root_for_block(
     }
 
     let leaves = bridge_exit_leaves_for_block(governance, ledger, receipts, block_height)?;
-    if !governance.pfusdc_arc_recovery_v1_activation_height().is_some_and(|h| h > 0 && block_height >= h) {
+    if !governance
+        .pfusdc_arc_recovery_v1_activation_height()
+        .is_some_and(|h| h > 0 && block_height >= h)
+    {
         return postfiat_types::bridge_exit_merkle_root_v1(&leaves)
-            .map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
     }
     let rejections = bridge_rejection_leaves_for_block(ledger, block_height);
     bridge_settlement_commitments(&leaves, &rejections)
@@ -220,22 +224,41 @@ pub(crate) fn external_lane_export_packets_for_block(
 
 /// Withdrawal order is historical. Append cancellations in canonical deposit order
 /// so archive reconstruction is independent of ledger iteration order.
-pub(super) fn bridge_rejection_leaves_for_block(ledger: &LedgerState, height: u64)
-    -> Vec<postfiat_types::BridgeDepositRejectionLeafV1> {
-    let mut leaves = ledger.vault_bridge_deposits.iter()
-        .filter(|r| r.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && r.finalized_at_height == height)
+pub(super) fn bridge_rejection_leaves_for_block(
+    ledger: &LedgerState,
+    height: u64,
+) -> Vec<postfiat_types::BridgeDepositRejectionLeafV1> {
+    let mut leaves = ledger
+        .vault_bridge_deposits
+        .iter()
+        .filter(|r| {
+            r.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
+                && r.finalized_at_height == height
+        })
         .map(|r| postfiat_types::BridgeDepositRejectionLeafV1 {
-            policy_hash: r.policy_hash.clone(), route_binding: r.evidence.route_binding.clone(),
+            policy_hash: r.policy_hash.clone(),
+            route_binding: r.evidence.route_binding.clone(),
             deposit_id: r.evidence.deposit_id.clone(),
-        }).collect::<Vec<_>>();
-    leaves.sort_by(|a,b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
+        })
+        .collect::<Vec<_>>();
+    leaves
+        .sort_by(|a, b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
     leaves
 }
 
-pub(super) fn bridge_settlement_commitments(exits: &[BridgeExitLeafV1], rejections: &[postfiat_types::BridgeDepositRejectionLeafV1])
-    -> Result<Vec<String>, String> {
-    exits.iter().map(BridgeExitLeafV1::commitment)
-        .chain(rejections.iter().map(postfiat_types::BridgeDepositRejectionLeafV1::commitment)).collect()
+pub(super) fn bridge_settlement_commitments(
+    exits: &[BridgeExitLeafV1],
+    rejections: &[postfiat_types::BridgeDepositRejectionLeafV1],
+) -> Result<Vec<String>, String> {
+    exits
+        .iter()
+        .map(BridgeExitLeafV1::commitment)
+        .chain(
+            rejections
+                .iter()
+                .map(postfiat_types::BridgeDepositRejectionLeafV1::commitment),
+        )
+        .collect()
 }
 
 pub(super) fn bridge_exit_leaves_for_block(
@@ -2331,7 +2354,9 @@ pub(super) fn read_file_bytes_with_verified_stamp(
         }
         let mut bytes = Vec::new();
         let read_result = match max_bytes {
-            Some(limit) => (&mut file).take(limit.saturating_add(1)).read_to_end(&mut bytes),
+            Some(limit) => (&mut file)
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes),
             None => file.read_to_end(&mut bytes),
         };
         read_result.map_err(|error| {
@@ -2369,7 +2394,10 @@ pub(super) fn read_file_bytes_with_verified_stamp(
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{label} `{}` changed concurrently during read", path.display()),
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
             ));
         }
     }
@@ -2433,7 +2461,10 @@ pub(super) fn sha256_file_hex_with_verified_stamp(
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{label} `{}` changed concurrently during read", path.display()),
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
             ));
         }
     }
@@ -2549,12 +2580,12 @@ pub(super) fn read_deployment_validator_bindings_file(
     read_deployment_validator_bindings_file_with_stamps(path).map(|(bindings, _)| bindings)
 }
 
+/// Each file read for a bindings document, with the stat stamp it was verified against.
+pub(super) type DeploymentFileStamps = Vec<(PathBuf, Option<DeploymentFileStatStamp>)>;
+
 pub(super) fn read_deployment_validator_bindings_file_with_stamps(
     path: &Path,
-) -> io::Result<(
-    Vec<DeploymentValidatorBinding>,
-    Vec<(PathBuf, Option<DeploymentFileStatStamp>)>,
-)> {
+) -> io::Result<(Vec<DeploymentValidatorBinding>, DeploymentFileStamps)> {
     let (raw_bytes, bindings_stamp) = read_file_bytes_with_verified_stamp(
         path,
         "deployment validator bindings",

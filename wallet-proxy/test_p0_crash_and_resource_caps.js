@@ -350,7 +350,7 @@ async function testWsTrustedProxyIpResolution() {
     const loopbackTrusted = parseTrustedProxyIps(true, '');
     assert.strictEqual(
         resolveWsClientIp(
-            { socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.10' } },
+            { socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': '198.51.100.7, 203.0.113.10' } },
             loopbackTrusted,
         ),
         '203.0.113.10',
@@ -405,7 +405,7 @@ async function testWsTrustedProxyIpResolution() {
         await assert.rejects(
             openWs(trustedFixture.url, {
                 localAddress: '127.0.0.1',
-                headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.10' },
+                headers: { 'x-forwarded-for': '198.51.100.7, 203.0.113.10' },
             }),
             (err) => err.statusCode === 429,
             'Client A exceeding per-IP cap behind trusted proxy must get 429 even with spoofed left hop',

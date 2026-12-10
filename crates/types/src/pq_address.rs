@@ -34,11 +34,7 @@ pub fn network_frame(chain: &str, genesis: &[u8; 48]) -> Result<Vec<u8>, &'stati
     Ok(frame)
 }
 
-pub fn encode(
-    network: &[u8],
-    owner: &[u8; 48],
-    kem: &[u8; 1568],
-) -> Result<String, &'static str> {
+pub fn encode(network: &[u8], owner: &[u8; 48], kem: &[u8; 1568]) -> Result<String, &'static str> {
     validate_ml_kem_1024_ek(kem)?;
     let mut raw = vec![1];
     raw.extend(Sha384::digest(network));
