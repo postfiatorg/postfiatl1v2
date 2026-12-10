@@ -8,8 +8,15 @@ $$r \ge \max(r_P,r_C,r_T).$$
 
 An absent mark contributes no lower bound. The existing phase-specific rules
 still prohibit duplicate votes and timeouts, and the lock rules govern which
-block may receive a prepare. Same-round prepare, timeout, and precommit
-progression remains possible as their certificates arrive.
+block may receive a prepare. Since PR `#666` (`ca25d7d93`,
+`require_consensus_v2_monotone_round` in
+`crates/ordering_fast/src/consensus_v2.rs:1450` and
+`crates/node/src/validator_signer_guard.rs`), same-round phase ordering is
+strictly `prepare(r) -> precommit(r) -> timeout(r)` (atomic view abort): once a
+validator signs a timeout at round $r$, any fresh prepare or precommit vote at
+round $r$ is refused, including after restart or snapshot restore (exact
+idempotent retries of previously authorized messages remain permitted by
+`validator_signer_guard`).
 
 The implementation is
 `require_consensus_v2_monotone_round` in

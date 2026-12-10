@@ -87,15 +87,6 @@ kind = "deployment record"
 path = "deployments/wallet-bridge-mainnet-20260730"
 
 [[research]]
-title = "JSON-RPC 2.0 Specification"
-url = "https://www.jsonrpc.org/specification"
-authors = "JSON-RPC Working Group"
-year = 2013
-kind = "spec"
-venue = "jsonrpc.org"
-note = "Normative RPC framing protocol implemented by wallet-proxy for browser and native wallet clients."
-
-[[research]]
 title = "RFC 6455: The WebSocket Protocol"
 url = "https://datatracker.ietf.org/doc/html/rfc6455"
 authors = "Ian Fette, Alexey Melnikov"

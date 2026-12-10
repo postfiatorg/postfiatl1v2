@@ -31,13 +31,13 @@ bad = 600
 max_age_seconds = 3600
 
 [[research]]
-title = "SLSA: Supply-chain Levels for Software Artifacts (v1.0)"
-url = "https://slsa.dev/spec/v1.0/"
+title = "SLSA: Supply-chain Levels for Software Artifacts (v1.2)"
+url = "https://slsa.dev/spec/v1.2/"
 authors = "OpenSSF / SLSA Community"
-year = 2023
+year = 2025
 kind = "standard"
 venue = "OpenSSF"
-note = "Supply-chain provenance and hermetic build verification standard for reproducible validator binaries and TEE enclave images."
+note = "Current live supply-chain provenance and build-integrity specification referenced for validator binary and TEE enclave artifact provenance."
 
 [[research]]
 title = "Reproducible Builds: Verifiable Paths from Source to Binary"
