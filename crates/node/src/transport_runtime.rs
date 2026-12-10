@@ -2212,6 +2212,11 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
         || error.contains("Broken pipe")
 }
 
+/// Test hook: the listener for this data directory answers each opened
+/// session request with a sealed echo and keeps the connection open.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+static SESSION_ECHO: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 #[cfg(test)]
 static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
@@ -2361,6 +2366,10 @@ fn handle_transport_validator_connection(
     let frame_limit = transport_frame_limit(&data_dir);
     #[cfg(feature = "new-devnet-accounts")]
     let mut session: Option<transport_session::Session> = None;
+    // Set once a request on the session opens with the session key. A
+    // connection that sent a hello but no request keeps the plain limit.
+    #[cfg(feature = "new-devnet-accounts")]
+    let mut session_confirmed = false;
     let mut handled_request_count = 0u64;
     loop {
         if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
@@ -2376,7 +2385,7 @@ fn handle_transport_validator_connection(
             break;
         }
         #[cfg(feature = "new-devnet-accounts")]
-        let session_open = session.is_some();
+        let session_open = session_confirmed;
         #[cfg(not(feature = "new-devnet-accounts"))]
         let session_open = false;
         let ready = wait_for_transport_validator_request(
@@ -2473,11 +2482,19 @@ fn handle_transport_validator_connection(
         #[cfg(feature = "new-devnet-accounts")]
         let line = if let Some(channel) = session.as_mut() {
             let opened = channel.open(&line, frame_limit)?;
+            session_confirmed = true;
             if !matches!(
                 transport_envelope_schema(&opened)?.as_str(),
                 TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
             ) {
                 return Err("unexpected validator vote session request".into());
+            }
+            #[cfg(test)]
+            if SESSION_ECHO.lock().unwrap().contains(&data_dir) {
+                let answer = channel.seal(format!("echo {opened}").as_bytes(), frame_limit)?;
+                write_transport_frame(&mut &stream, &answer)?;
+                handled_request_count = handled_request_count.saturating_add(1);
+                continue;
             }
             opened
         } else {
