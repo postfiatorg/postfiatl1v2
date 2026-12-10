@@ -368,7 +368,9 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 60_000;
 /// A connection carrying an authenticated validator session waits this long
 /// for its next request: two hours, above the ~30 minutes between one
-/// dialer's uses at the 300 s heartbeat with six rotating proposers.
+/// dialer's uses at the 300 s heartbeat with six rotating proposers. The
+/// limit starts at the first sealed request after the hello; a connection
+/// that sent a hello but no request keeps `TRANSPORT_VALIDATOR_IDLE_CLOSE_MS`.
 const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
 /// Sessions have no re-keying: the dialer replaces a session this old with a
 /// fresh ML-KEM exchange before its next request; below the listener's idle

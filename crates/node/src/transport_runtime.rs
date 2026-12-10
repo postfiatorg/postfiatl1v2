@@ -1741,8 +1741,10 @@ struct TransportValidatorRequestSlots {
 /// connection still gets to send its first request unless it has sent nothing
 /// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
 /// returns the error the read would have returned, so the caller closes it.
-/// A connection with an established validator session waits
-/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds.
+/// A validator session connection waits
+/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds,
+/// from its first sealed request after the hello on; a connection that sent a
+/// hello but no request keeps the plain limit.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
@@ -2366,7 +2368,7 @@ fn handle_transport_validator_connection(
     let frame_limit = transport_frame_limit(&data_dir);
     #[cfg(feature = "new-devnet-accounts")]
     let mut session: Option<transport_session::Session> = None;
-    // Set once a request on the session opens with the session key. A
+    // Set once a request of an allowed kind opens with the session key. A
     // connection that sent a hello but no request keeps the plain limit.
     #[cfg(feature = "new-devnet-accounts")]
     let mut session_confirmed = false;
@@ -2482,13 +2484,13 @@ fn handle_transport_validator_connection(
         #[cfg(feature = "new-devnet-accounts")]
         let line = if let Some(channel) = session.as_mut() {
             let opened = channel.open(&line, frame_limit)?;
-            session_confirmed = true;
             if !matches!(
                 transport_envelope_schema(&opened)?.as_str(),
                 TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
             ) {
                 return Err("unexpected validator vote session request".into());
             }
+            session_confirmed = true;
             #[cfg(test)]
             if SESSION_ECHO.lock().unwrap().contains(&data_dir) {
                 let answer = channel.seal(format!("echo {opened}").as_bytes(), frame_limit)?;
@@ -5243,6 +5245,7 @@ fn validator_session_event_sinks() -> &'static Mutex<SessionEventSinks> {
 }
 
 /// One line per validator session set-up, on both sides, to count set-ups.
+/// The line marks the handshake (hello and reply), not the first request.
 #[cfg(feature = "new-devnet-accounts")]
 fn write_validator_session_event(
     file: &mut std::fs::File,

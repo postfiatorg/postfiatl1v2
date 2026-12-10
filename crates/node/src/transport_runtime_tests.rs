@@ -3323,21 +3323,56 @@ mod validator_session_serve_tests {
         open_channel(fleet).0
     }
 
+    /// The hello is signed before the connect, as only the exchange runs
+    /// while the listener's plain limit counts.
     fn open_channel(fleet: &Fleet) -> (TcpStream, transport_session::Session) {
-        let mut stream = TcpStream::connect(&fleet.address).unwrap();
+        let mut opened = None;
         let channel = transport_session::initiate(
             &fleet.dialer,
             &fleet.topology,
             "validator-0",
             "validator-1",
             |hello| {
-                transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
+                let stream = opened.insert(TcpStream::connect(&fleet.address).unwrap());
+                transport_vote_exchange_on_stream(stream, hello, 10_000, None, 96 * 1024)
                     .map(|v| v.0)
                     .map_err(TransportVoteExchangeError::into_message)
             },
         )
         .unwrap();
-        (stream, channel)
+        (opened.unwrap(), channel)
+    }
+
+    /// Polls `done` every 50 ms until it holds or `deadline` has passed.
+    fn wait_until(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// Lists the fleet's listener in `SESSION_ECHO` until dropped.
+    struct SessionEcho(PathBuf);
+
+    impl SessionEcho {
+        fn new(fleet: &Fleet) -> Self {
+            let dir = fleet.dialer.with_file_name("validator-1");
+            SESSION_ECHO.lock().unwrap().insert(dir.clone());
+            Self(dir)
+        }
+    }
+
+    impl Drop for SessionEcho {
+        fn drop(&mut self) {
+            SESSION_ECHO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
     }
 
     /// Sends one sealed request on the session; the listener, with the test
@@ -3361,68 +3396,78 @@ mod validator_session_serve_tests {
     }
 
     /// The production handler derives `session_open` itself: a session
-    /// connection with one sealed request outlives its plain idle limit (3 s
-    /// here), while a connection that only connected is closed at it.
+    /// connection with one sealed request outlives its plain idle limit (5 s
+    /// here), while a connection that only connected is closed at it. The
+    /// session is checked only after the plain connection has closed and the
+    /// plain limit has passed since the session's request.
     #[test]
     fn the_production_handler_keeps_a_session_past_the_idle_limit() {
+        const IDLE_MS: u64 = 5_000;
         let kept = Arc::new(Mutex::new(Vec::new()));
-        let fleet = fleet_served(
-            "serve-idle",
-            3_000,
-            false,
-            Some(Arc::clone(&kept)),
-        );
-        SESSION_ECHO
-            .lock()
-            .unwrap()
-            .insert(fleet.dialer.with_file_name("validator-1"));
+        let fleet = fleet_served("serve-idle", IDLE_MS, false, Some(Arc::clone(&kept)));
+        let _echo = SessionEcho::new(&fleet);
         let (mut session, mut channel) = open_channel(&fleet);
         assert!(sealed_echo(&mut session, &mut channel).starts_with("echo "));
+        let answered = Instant::now();
         let plain = TcpStream::connect(&fleet.address).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        let accepted = || fleet.hellos.load(Ordering::SeqCst) == 2;
+        assert!(
+            wait_until(Duration::from_secs(30), accepted),
+            "plain connection not accepted"
+        );
         // Only the handlers hold the server ends from here on.
         kept.lock().unwrap().clear();
-        thread::sleep(Duration::from_millis(4_200));
+        let plain_closed = || pooled_transport_stream_closed(&plain);
         assert!(
-            pooled_transport_stream_closed(&plain),
+            wait_until(Duration::from_secs(60), plain_closed),
             "plain connection kept"
         );
+        let past_limit = Duration::from_millis(IDLE_MS + 1_500);
+        thread::sleep(past_limit.saturating_sub(answered.elapsed()));
         assert!(!pooled_transport_stream_closed(&session), "session closed");
         assert!(sealed_echo(&mut session, &mut channel).starts_with("echo "));
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
     }
 
     /// A connection that sent a hello but no request keeps the plain limit
-    /// (3 s here): the production handler closes it at that limit.
+    /// (5 s here): the production handler keeps it open after the reply and
+    /// closes it at that limit.
     #[test]
     fn validator_session_hello_without_a_request_closes_at_the_idle_limit() {
+        const IDLE_MS: u64 = 5_000;
         let kept = Arc::new(Mutex::new(Vec::new()));
-        let fleet = fleet_served("serve-hello-only", 3_000, false, Some(Arc::clone(&kept)));
+        let fleet = fleet_served("serve-hello-only", IDLE_MS, false, Some(Arc::clone(&kept)));
         let hello_only = open_session(&fleet);
-        thread::sleep(Duration::from_millis(300));
+        let replied = Instant::now();
         // Only the handler holds the server end from here on.
         kept.lock().unwrap().clear();
-        thread::sleep(Duration::from_millis(4_200));
+        thread::sleep(Duration::from_millis(IDLE_MS / 2).saturating_sub(replied.elapsed()));
         assert!(
-            pooled_transport_stream_closed(&hello_only),
+            !pooled_transport_stream_closed(&hello_only),
+            "hello-only connection closed before the idle limit"
+        );
+        let closed = || pooled_transport_stream_closed(&hello_only);
+        assert!(
+            wait_until(Duration::from_secs(60), closed),
             "hello-only connection kept past the idle limit"
         );
-        assert_eq!(fleet.live.load(Ordering::SeqCst), 0);
+        let none_live = || fleet.live.load(Ordering::SeqCst) == 0;
+        assert!(wait_until(Duration::from_secs(10), none_live));
     }
 
-    /// The per-address limit for an address outside the topology (4) as a
-    /// cap on running production handlers: connections that sent a hello but
-    /// no request fill it, and after the plain limit (8 s here, so that the
-    /// hellos, opened at once, all finish inside it) they no longer hold it,
-    /// so a new connection from the same address gets its session.
+    /// The cap is a fixture stand-in for the per-address limit of an address
+    /// outside the topology (4), not the production accept loop: the handlers
+    /// of connections that sent a hello but no request end at the plain limit
+    /// (15 s here), so a cap of 4 running handlers frees and a new connection
+    /// from the same address gets its session.
     #[test]
-    fn validator_session_hello_only_connections_free_the_address_limit() {
+    fn validator_session_hello_only_handlers_end_at_the_idle_limit_and_free_a_cap_of_4() {
         let limit = transport_address_limits(0, 2).address_connections;
         assert_eq!(limit, 4);
         let kept = Arc::new(Mutex::new(Vec::new()));
         let fleet = fleet_capped(
             "serve-hello-cap",
-            8_000,
+            15_000,
             false,
             Some(Arc::clone(&kept)),
             None,
@@ -3436,17 +3481,16 @@ mod validator_session_serve_tests {
         });
         assert_eq!(fleet.live.load(Ordering::SeqCst), limit);
         let over = TcpStream::connect(&fleet.address).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        let over_closed = || pooled_transport_stream_closed(&over);
         assert!(
-            pooled_transport_stream_closed(&over),
-            "connection over the limit served"
+            wait_until(Duration::from_secs(10), over_closed),
+            "connection over the cap served"
         );
         kept.lock().unwrap().clear();
-        thread::sleep(Duration::from_millis(9_200));
-        assert_eq!(
-            fleet.live.load(Ordering::SeqCst),
-            0,
-            "hello-only connections hold the limit past the idle limit"
+        let none_live = || fleet.live.load(Ordering::SeqCst) == 0;
+        assert!(
+            wait_until(Duration::from_secs(90), none_live),
+            "hello-only connections hold the cap past the idle limit"
         );
         assert!(hello_only.iter().all(pooled_transport_stream_closed));
         let _next = open_session(&fleet);
