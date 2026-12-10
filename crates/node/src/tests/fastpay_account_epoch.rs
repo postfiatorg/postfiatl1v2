@@ -121,7 +121,7 @@ fn keyed_commit_accepts_a_storage_cancellation_with_a_direct_effect() {
 /// certified tampered proposal by the re-proposal check, and the same edit to the
 /// stored block by `verify_blocks`' receipt store lookup (changed id) or its
 /// consensus v2 commit binding (dropped id). Neither reaches the keyed
-/// execution comparison, which only a forged QC could.
+/// execution comparison.
 #[test]
 fn tampered_governance_receipts_are_refused_before_the_keyed_commit() {
     for anchor in [Anchor::PolicyChangedReceipt, Anchor::PolicyDroppedReceipt] {
