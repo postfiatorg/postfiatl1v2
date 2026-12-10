@@ -75,7 +75,122 @@ pub fn offer_transaction_tx_id(transaction: &SignedOfferTransaction) -> String {
     )
 }
 
-pub fn genesis_hash(genesis: &Genesis) -> String {
+/// Hash a genesis by serializing it. Every call pays the full JSON encoding
+/// and SHA3-384 of the whole document (about 800 KB on the live network).
+pub fn genesis_hash_uncached(genesis: &Genesis) -> String {
+    GENESIS_HASH_SERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    THREAD_GENESIS_HASH_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
     let json = genesis.to_json().expect("genesis JSON serialization failed");
     hash_hex("postfiat.genesis.v1", json.as_bytes())
+}
+
+static GENESIS_HASH_SERIALIZATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide count of full genesis serializations. Telemetry only.
+pub fn genesis_hash_serialization_count() -> u64 {
+    GENESIS_HASH_SERIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Full genesis serializations performed by the calling thread. Unlike the
+/// process-wide count, no other thread can change this value.
+pub fn genesis_hash_thread_serialization_count() -> u64 {
+    THREAD_GENESIS_HASH_SERIALIZATIONS.with(std::cell::Cell::get)
+}
+
+const GENESIS_HASH_MEMO_ENTRIES: usize = 8;
+
+type GenesisHashEntry = std::sync::Arc<(Genesis, String)>;
+type GenesisHashMemo = Vec<GenesisHashEntry>;
+
+static GENESIS_HASH_MEMO: std::sync::RwLock<GenesisHashMemo> = std::sync::RwLock::new(Vec::new());
+
+thread_local! {
+    static THREAD_GENESIS_HASH_SERIALIZATIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    // The genesis this thread hashed last. Other threads can evict an entry
+    // from the shared memo but never this one, so a thread that keeps hashing
+    // one genesis serializes it once however busy the rest of the process is.
+    static THREAD_GENESIS_HASH: std::cell::RefCell<Option<GenesisHashEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The genesis hash, memoized on the complete value of the genesis.
+///
+/// A hit requires full structural equality with a genesis this process has
+/// already hashed, so a mutated genesis can never observe a stale hash: equal
+/// values serialize to equal JSON, and any differing field misses and is
+/// serialized again. A block applies this dozens of times with one unchanged
+/// genesis; comparing is far cheaper than encoding and hashing the document.
+pub fn genesis_hash(genesis: &Genesis) -> String {
+    let local = THREAD_GENESIS_HASH.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|entry| entry.0 == *genesis)
+            .map(|entry| entry.1.clone())
+    });
+    if let Some(hash) = local {
+        return hash;
+    }
+    let shared = GENESIS_HASH_MEMO
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|entry| entry.0 == *genesis)
+        .cloned();
+    let entry = shared.unwrap_or_else(|| {
+        let entry = std::sync::Arc::new((genesis.clone(), genesis_hash_uncached(genesis)));
+        let mut memo = GENESIS_HASH_MEMO
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !memo.iter().any(|known| known.0 == *genesis) {
+            if memo.len() >= GENESIS_HASH_MEMO_ENTRIES {
+                memo.remove(0);
+            }
+            memo.push(entry.clone());
+        }
+        entry
+    });
+    let hash = entry.1.clone();
+    THREAD_GENESIS_HASH.with(|last| *last.borrow_mut() = Some(entry));
+    hash
+}
+
+#[cfg(test)]
+mod genesis_hash_memo_tests {
+    use super::*;
+
+    #[test]
+    fn memoized_genesis_hash_follows_every_mutation() {
+        let mut genesis = Genesis::new("genesis-hash-memo");
+        let first = genesis_hash(&genesis);
+        assert_eq!(first, genesis_hash_uncached(&genesis));
+        assert_eq!(first, genesis_hash(&genesis));
+
+        // Mutating the same binding in place must never return the old hash.
+        genesis.protocol_version += 1;
+        let second = genesis_hash(&genesis);
+        assert_ne!(first, second);
+        assert_eq!(second, genesis_hash_uncached(&genesis));
+
+        genesis.chain_id.push('x');
+        let third = genesis_hash(&genesis);
+        assert_ne!(second, third);
+        assert_eq!(third, genesis_hash_uncached(&genesis));
+
+        genesis.native_supply_atoms = Some(genesis.native_supply_atoms.unwrap_or(7) + 1);
+        assert_eq!(genesis_hash(&genesis), genesis_hash_uncached(&genesis));
+
+        // Restoring an earlier value returns that value's hash, not the latest.
+        let original = Genesis::new("genesis-hash-memo");
+        assert_eq!(genesis_hash(&original), first);
+
+        // Eviction keeps answers exact for values that left the table.
+        for index in 0..(GENESIS_HASH_MEMO_ENTRIES * 3) {
+            let other = Genesis::new(format!("genesis-hash-memo-{index}"));
+            assert_eq!(genesis_hash(&other), genesis_hash_uncached(&other));
+        }
+        assert_eq!(genesis_hash(&original), first);
+        assert_eq!(genesis_hash(&genesis), genesis_hash_uncached(&genesis));
+    }
 }

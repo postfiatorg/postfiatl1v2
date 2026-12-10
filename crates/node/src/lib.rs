@@ -186,7 +186,7 @@ use postfiat_storage::{
 #[cfg(test)]
 use postfiat_types::ShieldMintAction;
 use postfiat_types::{
-    bridge_exit_merkle_root_v1, issued_asset_id, market_ops_asset_id, market_ops_evidence_root,
+    issued_asset_id, market_ops_asset_id, market_ops_evidence_root,
     market_ops_reserve_packet_hash, market_ops_supply_packet_hash, nav_proof_profile_id,
     pftl_uniswap_consensus_receipt_merkle_proof, pfusdc_source_series_id,
     vault_bridge_counted_value_for_asset, vault_bridge_deposit_evidence_root,

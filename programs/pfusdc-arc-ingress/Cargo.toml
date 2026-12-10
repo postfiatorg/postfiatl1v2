@@ -13,6 +13,11 @@ name = "pfusdc-arc-ingress-program"
 path = "src/main.rs"
 test = false
 
+[[bin]]
+name = "pfusdc-arc-header-sync"
+path = "src/header_sync.rs"
+test = false
+
 [dependencies]
 alloy-consensus = "=1.8.3"
 alloy-eips = "=1.8.3"

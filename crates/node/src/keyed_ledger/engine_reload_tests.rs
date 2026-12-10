@@ -70,6 +70,50 @@ fn another_writer_invalidates_parked_handles() -> io::Result<()> {
 }
 
 #[test]
+fn read_only_sibling_leaves_parked_writer_resumable() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut first = Engine::create(&dir, config()?, std::iter::empty(), transition, None)?;
+    first.submit(1, [1; 48], &[1])?;
+    first.park_writer()?;
+
+    // A sibling opens, reads and parks without writing. The first handle
+    // keeps its verified state and takes the lease back.
+    let mut reader = Engine::open_wait(&dir, config()?, transition, None)?;
+    assert_eq!(reader.view()?.height(), 1);
+    reader.park_writer()?;
+    assert!(first.resume_writer()?);
+    assert_eq!(first.verify_durable_tip()?.0, 1);
+    first.park_writer()?;
+    // Neither handle has written, so the reader may resume as well.
+    assert!(reader.resume_writer()?);
+    reader.park_writer()?;
+    assert!(first.resume_writer()?);
+
+    // Once the first handle writes, the reader's parked state is stale.
+    first.submit(2, [2; 48], &[2])?;
+    first.park_writer()?;
+    assert!(!reader.resume_writer()?);
+    drop(reader);
+
+    // A sibling that exits after reading leaves its `PARKED` file behind.
+    let mut exited = Engine::open_wait(&dir, config()?, transition, None)?;
+    exited.park_writer()?;
+    drop(exited);
+    assert!(first.resume_writer()?);
+    assert_eq!(first.verify_durable_tip()?.0, 2);
+    first.park_writer()?;
+
+    // A sibling that advances the store still forces a full open.
+    let mut writer = Engine::open_wait(&dir, config()?, transition, None)?;
+    writer.submit(3, [3; 48], &[3])?;
+    writer.park_writer()?;
+    assert!(!first.resume_writer()?);
+    assert!(first.view().is_err());
+    Ok(())
+}
+
+#[test]
 fn restore_tip_after_uncertain_append_and_checkpoint() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("engine");

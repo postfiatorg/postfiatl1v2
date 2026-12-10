@@ -224,6 +224,8 @@ pub struct Engine {
     parked: bool,
     // A held inode prevents reuse while a parked process can still reference it.
     writer_generation: Option<File>,
+    // Length of every live WAL segment when this handle last parked.
+    parked_wal: Option<Vec<(u64, i64, i64)>>,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -515,6 +517,7 @@ impl Engine {
             _lock: lock,
             parked: false,
             writer_generation: None,
+            parked_wal: None,
             session: Arc::new(()),
             base: view.snapshot(),
             commitment: pack.commitment,
@@ -838,11 +841,24 @@ impl Engine {
             for worker in self.reclaim.drain(..) {
                 worker.join().map_err(|_| bad("index retirement failed"))?;
             }
+            use std::os::unix::fs::MetadataExt;
             if self.writer_generation.is_none() {
                 self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
             }
+            self.parked_wal = Some(
+                self.segments
+                    .iter()
+                    .map(|segment| {
+                        let meta = segment.file.metadata()?;
+                        Ok((meta.len(), meta.mtime(), meta.mtime_nsec()))
+                    })
+                    .collect::<Result<_>>()?,
+            );
             Ok(())
         })();
+        if result.is_err() {
+            self.parked_wal = None;
+        }
         // Even a stopped writer must release the lease so recovery can open it.
         self.stopped |= result.is_err();
         self._lock.unlock()?;
@@ -851,6 +867,12 @@ impl Engine {
     }
 
     /// Return false with the lease released if the cached state needs a reopen.
+    ///
+    /// Another handle that opens the store removes `PARKED`. If that handle
+    /// wrote nothing, so the installed generation, every live WAL segment and
+    /// the tip record are exactly what this handle parked, this handle claims
+    /// the lease again and keeps its verified state. Any difference on disk
+    /// still stops this handle and requires a full open.
     pub fn resume_writer(&mut self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         if !self.parked {
@@ -872,13 +894,58 @@ impl Engine {
                 Err(e) => Err(e),
             }
         })();
-        if matches!(generation_matches, Ok(true)) {
+        let resumed = match generation_matches {
+            // Any failed check means the store may have changed: reopen.
+            Ok(false) => Ok(self.reclaim_unchanged().unwrap_or(false)),
+            other => other,
+        };
+        if matches!(resumed, Ok(true)) {
             self.parked = false;
         } else {
             self._lock.unlock()?;
-            self.stopped = matches!(generation_matches, Ok(false));
+            self.stopped = matches!(resumed, Ok(false));
         }
-        generation_matches
+        resumed
+    }
+
+    /// With the writer lock held, take the lease back from a handle that left
+    /// the durable state untouched. Removing its `PARKED` invalidates it, as open does.
+    fn reclaim_unchanged(&mut self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parked) = &self.parked_wal else {
+            return Ok(false);
+        };
+        self.check_durable_tip()?;
+        let mut live = 0;
+        for entry in fs::read_dir(self.dir.join("wal"))? {
+            let name = entry?.file_name();
+            let Some(h) = name.to_str().and_then(|n| u64::from_str_radix(n, 16).ok()) else {
+                return Ok(false);
+            };
+            live += usize::from(h > self.installed_height);
+        }
+        if live != self.segments.len() || parked.len() != self.segments.len() {
+            return Ok(false);
+        }
+        for (segment, (len, mtime, mtime_nsec)) in self.segments.iter().zip(parked) {
+            let held = segment.file.metadata()?;
+            let named = fs::symlink_metadata(segment_path(&self.dir, segment.start))?;
+            if !named.is_file()
+                || (named.dev(), named.ino()) != (held.dev(), held.ino())
+                || named.len() != *len
+                || (named.mtime(), named.mtime_nsec()) != (*mtime, *mtime_nsec)
+            {
+                return Ok(false);
+            }
+        }
+        match fs::remove_file(self.dir.join("PARKED")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        // The next park publishes a fresh generation for this handle.
+        self.writer_generation = None;
+        Ok(true)
     }
 
     fn active_segment(&self) -> Result<&Segment> {
@@ -913,6 +980,10 @@ impl Engine {
     /// individually authenticated when read. This is not an archive scrub.
     pub fn verify_durable_tip(&self) -> Result<(u64, Hash, Hash)> {
         self.ready()?;
+        self.check_durable_tip()?;
+        Ok((self.view.height, self.view.id, self.view.wrapped()))
+    }
+    fn check_durable_tip(&self) -> Result<()> {
         if pack::pointer(&self.dir, "GENESIS")? != self.genesis
             || pack::pointer(&self.dir, "CURRENT")? != self.installed
         {
@@ -941,7 +1012,7 @@ impl Engine {
                 .ok_or_else(|| bad("missing durable tip location"))?
                 .verify(&self.dir)?;
         }
-        Ok((self.view.height, self.view.id, self.view.wrapped()))
+        Ok(())
     }
     /// Compute an unsigned candidate's wrapped root by staging only its changed
     /// paths. No WAL, witness, published view or retry evidence is modified.
