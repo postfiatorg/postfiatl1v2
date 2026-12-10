@@ -3570,6 +3570,23 @@ mod validator_session_refusal_tests {
         );
     }
 
+    #[test]
+    fn a_busy_store_refusal_keeps_the_session_for_the_next_request() {
+        let fleet = production("refusal-busy-store");
+        let receiver = fleet.dialer.parent().unwrap().join("validator-1");
+        send(&fleet, &refused_request()).unwrap();
+        REQUEST_ERRORS.lock().unwrap().insert(
+            receiver,
+            "storage_writer_busy: engine restart recovery is pending",
+        );
+        let busy = send(&fleet, &refused_request()).unwrap();
+        assert!(busy.contains("storage_writer_busy"), "{busy}");
+        thread::sleep(Duration::from_millis(300));
+        let after = send(&fleet, &refused_request()).unwrap();
+        assert!(after.contains("block_vote_request"), "{after}");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+    }
+
     /// Opens a session by hand and returns its stream and channel.
     fn open(fleet: &Fleet) -> (TcpStream, transport_session::Session) {
         let mut stream = TcpStream::connect(&fleet.address).unwrap();

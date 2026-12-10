@@ -2498,7 +2498,7 @@ fn handle_transport_validator_connection(
         ) {
             Ok(state) => state,
             Err(error) => {
-                record_cached_transport_refusal(
+                let written = record_cached_transport_refusal(
                     Some(&mut stream),
                     #[cfg(feature = "new-devnet-accounts")]
                     session.as_mut(),
@@ -2509,6 +2509,11 @@ fn handle_transport_validator_connection(
                     "connection",
                     error,
                 )?;
+                // A session request refused before its handler (a busy store)
+                // keeps the session once its sealed refusal went out in full.
+                if session_open && written && stream.set_nonblocking(false).is_ok() {
+                    continue;
+                }
                 break;
             }
         };
