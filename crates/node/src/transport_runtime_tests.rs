@@ -3534,20 +3534,32 @@ mod validator_session_mldsa_tests {
 
     /// A v2 hello from validator-0 with a valid signature by `key`, presented as `key`.
     fn hello_signed_with(fleet: &Fleet, key: &SignatureKeyPair) -> String {
+        forged_hello(fleet, "validator-1", "validator-0", key, key)
+    }
+
+    /// A v2 hello from validator-0 to `to` naming `signer` and presenting
+    /// `presented`'s public key, signed by `secret`.
+    fn forged_hello(
+        fleet: &Fleet,
+        to: &str,
+        signer: &str,
+        presented: &SignatureKeyPair,
+        secret: &SignatureKeyPair,
+    ) -> String {
         transport_session::hello_signed_by(
             &fleet.topology,
             "validator-0",
-            "validator-1",
+            to,
             Version::V2,
             |frame| TransportEnvelopeAuth {
                 schema: TRANSPORT_AUTH_SCHEMA.into(),
-                signer: "validator-0".into(),
-                algorithm_id: key.scheme.algorithm_id().into(),
-                public_key_hex: bytes_to_hex(&key.public_key),
+                signer: signer.into(),
+                algorithm_id: presented.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&presented.public_key),
                 signature_hex: bytes_to_hex(
                     &postfiat_crypto_provider::signature::sign(
-                        key.scheme,
-                        &key.private_key,
+                        secret.scheme,
+                        &secret.private_key,
                         TRANSPORT_AUTH_CONTEXT,
                         &transport_auth_message(&fleet.topology, frame).unwrap(),
                     )
@@ -3555,6 +3567,118 @@ mod validator_session_mldsa_tests {
                 ),
             },
         )
+    }
+
+    fn pinned_key(key: &SignatureKeyPair) -> String {
+        format!(
+            "{}:{}",
+            key.scheme.algorithm_id(),
+            bytes_to_hex(&key.public_key)
+        )
+    }
+
+    /// File mode: both validators keep their vote key only in a `--key-file`
+    /// outside the data directory, registered as the validator entry points do.
+    #[test]
+    fn a_v2_session_signs_with_the_configured_key_file() {
+        let fleet = fleet_with("mldsa-key-file", 10_000, false, HelloMode::V2Only);
+        let mut guards = Vec::new();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            let outside = dir.with_extension("vote-keys.json");
+            fs::rename(dir.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+            guards.push(prepare_transport_validator_serve_process(dir, None, &outside).unwrap());
+        }
+        dial_as(HelloMode::V2);
+        assert_eq!(send(&fleet, "keyed").unwrap(), "echo keyed");
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    /// The dialer's governance rotates the listener's vote key while the hello
+    /// is on the wire: the session pins the key the reply was verified under.
+    #[test]
+    fn a_session_pins_the_identity_its_handshake_verified() {
+        let fleet = fleet_with("mldsa-pin", 10_000, false, HelloMode::V2);
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        let session = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V2,
+            |hello| {
+                for dir in [&fleet.dialer, &fleet.listener] {
+                    commit_change(
+                        dir,
+                        Change::Rotate {
+                            validator_id: "validator-1".into(),
+                            new_vote_key: bytes_to_hex(&next.public_key),
+                        },
+                    );
+                }
+                write_key(&fleet.listener.join(VALIDATOR_KEYS_FILE), 1, &next);
+                Ok(transport_session::reply_as(
+                    Version::V2,
+                    &fleet.listener,
+                    &fleet.topology,
+                    "validator-1",
+                    hello,
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(session.pinned(), pinned_key(&next));
+        session.check_peer(&fleet.dialer, &fleet.topology).unwrap();
+        // The listener pins the key it verified the hello under.
+        let (_, accepted) = transport_session::accept(
+            &fleet.listener,
+            &fleet.topology,
+            "validator-1",
+            &hello(&fleet, HelloMode::V2),
+            HelloMode::V2,
+        )
+        .unwrap();
+        assert_eq!(accepted.pinned(), pinned_key(&fleet.keys[0].0));
+    }
+
+    #[test]
+    fn a_forged_v2_hello_is_refused() {
+        let fleet = fleet_with("mldsa-forged", 10_000, false, HelloMode::V2);
+        let (vote, other) = (&fleet.keys[0].0, &fleet.keys[1].0);
+        accept(
+            &fleet,
+            &forged_hello(&fleet, "validator-1", "validator-0", vote, vote),
+            HelloMode::V2,
+        )
+        .unwrap();
+        refused(
+            accept(
+                &fleet,
+                &forged_hello(&fleet, "validator-1", "validator-1", vote, vote),
+                HelloMode::V2,
+            ),
+            "invalid validator session authentication",
+        );
+        refused(
+            accept(
+                &fleet,
+                &forged_hello(&fleet, "validator-1", "validator-0", vote, other),
+                HelloMode::V2,
+            ),
+            "validator session signature mismatch",
+        );
+        for to in ["validator-0", "validator-2"] {
+            refused(
+                accept(
+                    &fleet,
+                    &forged_hello(&fleet, to, "validator-0", vote, vote),
+                    HelloMode::V2,
+                ),
+                "validator session signature mismatch",
+            );
+        }
     }
 
     fn refused(result: Result<(), String>, reason: &str) {

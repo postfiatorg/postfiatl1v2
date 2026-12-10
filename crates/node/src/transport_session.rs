@@ -49,7 +49,7 @@ impl Version {
         match self {
             Self::V1 => super::transport_protocol::current_session_link(dir, topology, peer),
             Self::V2 => super::transport_protocol::profile_session_key(dir, topology, peer)
-                .map(|(scheme, key)| format!("{}:{key}", scheme.algorithm_id())),
+                .map(pinned_vote_key),
         }
     }
     fn sign(
@@ -64,20 +64,29 @@ impl Version {
             Self::V2 => super::transport_protocol::sign_session_auth(dir, topology, from, frame),
         }
     }
-    fn verify(
+    /// Checks a hello or reply and returns the identity it checked, which the
+    /// session pins: one lookup per handshake.
+    pub(super) fn verify(
         self,
         auth: &TransportEnvelopeAuth,
         dir: &Path,
         topology: &NetworkTopology,
         frame: &FramedMessage,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         match self {
-            Self::V1 => validate_transport_envelope_auth(Some(auth), dir, topology, frame),
+            Self::V1 => {
+                super::transport_protocol::validate_session_link_auth(auth, dir, topology, frame)
+            }
             Self::V2 => {
                 super::transport_protocol::validate_session_auth(auth, dir, topology, frame)
+                    .map(pinned_vote_key)
             }
         }
     }
+}
+
+fn pinned_vote_key((scheme, key): (postfiat_crypto_provider::SignatureScheme, String)) -> String {
+    format!("{}:{key}", scheme.algorithm_id())
 }
 
 pub(super) fn is_hello(schema: &str) -> bool {
@@ -253,6 +262,11 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn pinned(&self) -> &str {
+        &self.link
+    }
+
     pub(super) fn check_peer(&self, dir: &Path, topology: &NetworkTopology) -> Result<(), String> {
         if self.version.identity(dir, topology, &self.peer)? != self.link {
             return Err("peer link changed since session establishment".into());
@@ -324,8 +338,7 @@ pub(super) fn accept(
         "",
         &hello.material,
     )?;
-    let link = version.identity(dir, topology, &hello.from)?;
-    version.verify(&hello.auth, dir, topology, &frame)?;
+    let link = version.verify(&hello.auth, dir, topology, &frame)?;
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
@@ -364,7 +377,6 @@ pub(super) fn initiate(
     exchange: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<Session, String> {
     let version = mode.sends();
-    let link = version.identity(dir, topology, peer)?;
     let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(|e| e.to_string())?;
     let public = private
         .encapsulation_key()
@@ -393,7 +405,7 @@ pub(super) fn initiate(
         &parent,
         &reply.material,
     )?;
-    version.verify(&reply.auth, dir, topology, &frame)?;
+    let link = version.verify(&reply.auth, dir, topology, &frame)?;
     let ciphertext = STANDARD
         .decode(&reply.material)
         .map_err(|e| e.to_string())?;

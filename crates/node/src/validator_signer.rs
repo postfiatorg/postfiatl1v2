@@ -1520,9 +1520,15 @@ fn data_dir_signers() -> &'static Mutex<BTreeMap<PathBuf, Arc<SocketSigner>>> {
     SIGNERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn registry_lock(
-    registry: &'static Mutex<BTreeMap<PathBuf, Arc<SocketSigner>>>,
-) -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Arc<SocketSigner>>> {
+/// The `--key-file` a file-mode validator over each data directory signs with.
+fn data_dir_key_files() -> &'static Mutex<BTreeMap<PathBuf, PathBuf>> {
+    static KEY_FILES: OnceLock<Mutex<BTreeMap<PathBuf, PathBuf>>> = OnceLock::new();
+    KEY_FILES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn registry_lock<T>(
+    registry: &'static Mutex<BTreeMap<PathBuf, T>>,
+) -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, T>> {
     registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1591,6 +1597,37 @@ pub fn registered_validator_signer_for_data_dir(data_dir: &Path) -> Option<Arc<S
 pub fn registered_socket_signer(socket: &Path) -> Option<Arc<SocketSigner>> {
     registry_lock(socket_signers())
         .get(&canonical(socket))
+        .cloned()
+}
+
+/// Keeps a validator's configured key file registered for its data directory
+/// while the validator runs.
+#[derive(Debug)]
+pub struct ValidatorKeyFileRegistration {
+    data_dir: PathBuf,
+}
+
+impl Drop for ValidatorKeyFileRegistration {
+    fn drop(&mut self) {
+        registry_lock(data_dir_key_files()).remove(&self.data_dir);
+    }
+}
+
+/// Records that the validator over `data_dir` signs with `key_file`, so code
+/// given only the data directory (the session hello) signs with that key.
+pub fn register_validator_key_file_for_data_dir(
+    data_dir: &Path,
+    key_file: &Path,
+) -> ValidatorKeyFileRegistration {
+    let data_dir = canonical(data_dir);
+    registry_lock(data_dir_key_files()).insert(data_dir.clone(), canonical(key_file));
+    ValidatorKeyFileRegistration { data_dir }
+}
+
+/// The key file registered for `data_dir`, if any.
+pub fn registered_validator_key_file_for_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    registry_lock(data_dir_key_files())
+        .get(&canonical(data_dir))
         .cloned()
 }
 

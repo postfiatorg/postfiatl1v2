@@ -210,7 +210,9 @@ pub(super) fn sign_session_auth(
             .sign(signer, TRANSPORT_AUTH_CONTEXT, &message)
             .map_err(|e| e.to_string())?
     } else {
-        let path = data_dir.join(VALIDATOR_KEYS_FILE);
+        // The `--key-file` the votes sign with, as registered at start.
+        let path = postfiat_node::registered_validator_key_file_for_data_dir(data_dir)
+            .unwrap_or_else(|| data_dir.join(VALIDATOR_KEYS_FILE));
         postfiat_node::refuse_key_file_in_socket_mode(&path).map_err(|e| e.to_string())?;
         validate_transport_private_file_permissions(&path, "validator key file")?;
         let keys: ValidatorKeyFile = read_transport_json_file(&path, "validator key file")?;
@@ -231,14 +233,15 @@ pub(super) fn sign_session_auth(
     })
 }
 
-/// Checks a session hello or reply against the sender's vote key at the next block.
+/// Checks a session hello or reply against the sender's vote key at the next
+/// block and returns the scheme and key it checked.
 #[cfg(feature = "new-devnet-accounts")]
 pub(super) fn validate_session_auth(
     auth: &TransportEnvelopeAuth,
     data_dir: &Path,
     topology: &NetworkTopology,
     frame: &FramedMessage,
-) -> Result<(), String> {
+) -> Result<(postfiat_crypto_provider::SignatureScheme, String), String> {
     if auth.schema != TRANSPORT_AUTH_SCHEMA || auth.signer != frame.from {
         return Err("invalid validator session authentication".into());
     }
@@ -259,7 +262,50 @@ pub(super) fn validate_session_auth(
         &transport_auth_message(topology, frame)?,
         &signature,
     )
-    .map_err(|_| "validator session signature mismatch".into())
+    .map_err(|_| "validator session signature mismatch".to_string())?;
+    Ok((scheme, expected))
+}
+
+/// Checks a v1 session hello or reply against the sender's registered link
+/// key, as `validate_transport_envelope_auth`, and returns the key it checked.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn validate_session_link_auth(
+    auth: &TransportEnvelopeAuth,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+) -> Result<String, String> {
+    let expected = current_session_link(data_dir, topology, &frame.from)?;
+    check_auth_header(auth, frame)?;
+    verify_link_auth(auth, &expected, topology, frame)?;
+    Ok(expected)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn verify_link_auth(
+    auth: &TransportEnvelopeAuth,
+    expected: &str,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+) -> Result<(), String> {
+    let scheme = postfiat_types::validator_profile::EMERGENCY;
+    if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
+        return Err("transport link identity mismatch".into());
+    }
+    let public = decode_transport_hex("link identity", expected, Some(scheme.public_key_len()))?;
+    let signature = decode_transport_hex(
+        "link signature",
+        &auth.signature_hex,
+        Some(scheme.signature_len()),
+    )?;
+    postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public,
+        postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT,
+        &transport_auth_message(topology, frame)?,
+        &signature,
+    )
+    .map_err(|_| "transport link signature mismatch".into())
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -447,17 +493,7 @@ pub(super) fn validate_transport_envelope_auth(
     validate_transport_auth_for_reader(auth, data_dir, topology, frame, false, None)
 }
 
-pub(super) fn validate_transport_auth_for_reader(
-    auth: Option<&TransportEnvelopeAuth>,
-    data_dir: &Path,
-    topology: &NetworkTopology,
-    frame: &FramedMessage,
-    history_read: bool,
-    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
-) -> Result<(), String> {
-    #[cfg(not(feature = "new-devnet-accounts"))]
-    let _ = (admission, history_read);
-    let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
+fn check_auth_header(auth: &TransportEnvelopeAuth, frame: &FramedMessage) -> Result<(), String> {
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
             "transport auth schema `{}` is not supported",
@@ -471,6 +507,21 @@ pub(super) fn validate_transport_auth_for_reader(
             transport_text(&frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
+    Ok(())
+}
+
+pub(super) fn validate_transport_auth_for_reader(
+    auth: Option<&TransportEnvelopeAuth>,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+    history_read: bool,
+    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = (admission, history_read);
+    let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
+    check_auth_header(auth, frame)?;
     #[cfg(feature = "new-devnet-accounts")]
     if let ProfileLinkKey::Registered(expected) = profile_link_key(
         data_dir,
@@ -485,25 +536,7 @@ pub(super) fn validate_transport_auth_for_reader(
             LinkLookup::Current
         },
     )? {
-        let scheme = postfiat_types::validator_profile::EMERGENCY;
-        if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
-            return Err("transport link identity mismatch".into());
-        }
-        let public =
-            decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
-        let signature = decode_transport_hex(
-            "link signature",
-            &auth.signature_hex,
-            Some(scheme.signature_len()),
-        )?;
-        return postfiat_crypto_provider::signature::verify(
-            scheme,
-            &public,
-            postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT,
-            &transport_auth_message(topology, frame)?,
-            &signature,
-        )
-        .map_err(|_| "transport link signature mismatch".into());
+        return verify_link_auth(auth, &expected, topology, frame);
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(

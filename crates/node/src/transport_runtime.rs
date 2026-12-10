@@ -1140,16 +1140,19 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
 
 pub(super) struct TransportValidatorServeProcessGuards {
     _signer_registration: Option<postfiat_node::SocketSignerRegistration>,
+    _key_file_registration: Option<postfiat_node::ValidatorKeyFileRegistration>,
     #[cfg(target_os = "linux")]
     _receipt_reader: Option<postfiat_node::validator_receipt_reader::Service>,
 }
 
 /// Resets the shutdown flag, installs signal handlers, registers the separate
-/// finality signer socket (when used), and starts the Linux receipt reader
-/// once for the lifetime of a validator process.
+/// finality signer socket (when used) or else the `--key-file` for the data
+/// directory, and starts the Linux receipt reader once for the lifetime of a
+/// validator process.
 pub(super) fn prepare_transport_validator_serve_process(
     data_dir: &Path,
     signer_socket: Option<&Path>,
+    key_file: &Path,
 ) -> Result<TransportValidatorServeProcessGuards, String> {
     TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     install_transport_validator_signal_handlers()?;
@@ -1179,6 +1182,11 @@ pub(super) fn prepare_transport_validator_serve_process(
         }
         None => None,
     };
+    // File mode: the session hello is given only the data directory; it signs
+    // with the same `--key-file` as the votes.
+    let key_file_registration = signer_socket
+        .is_none()
+        .then(|| postfiat_node::register_validator_key_file_for_data_dir(data_dir, key_file));
     #[cfg(target_os = "linux")]
     let receipt_reader = match postfiat_node::validator_receipt_reader::Service::start(data_dir) {
         Ok(service) => Some(service),
@@ -1189,6 +1197,7 @@ pub(super) fn prepare_transport_validator_serve_process(
     };
     Ok(TransportValidatorServeProcessGuards {
         _signer_registration: signer_registration,
+        _key_file_registration: key_file_registration,
         #[cfg(target_os = "linux")]
         _receipt_reader: receipt_reader,
     })
@@ -1208,7 +1217,8 @@ pub(super) fn transport_validator_serve(
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
     announce_validator_session_hello(event_log.as_deref())?;
-    let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
+    let _guards =
+        prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref(), &key_file)?;
     transport_validator_serve_inner(
         data_dir,
         topology_file,
@@ -1227,8 +1237,9 @@ pub(super) fn transport_validator_serve(
     )
 }
 
-/// Reads `POSTFIAT_VALIDATOR_SESSION_HELLO` once at start: a bad value stops
-/// the node; the value in force goes to stderr and the event log.
+/// Checks `POSTFIAT_VALIDATOR_SESSION_HELLO` at start, so a bad value stops
+/// the node, and writes the value in force to stderr and the event log. Each
+/// handshake reads the setting again.
 pub(super) fn announce_validator_session_hello(event_log: Option<&Path>) -> Result<(), String> {
     #[cfg(feature = "new-devnet-accounts")]
     {
