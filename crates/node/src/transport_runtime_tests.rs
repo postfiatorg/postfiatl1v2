@@ -3035,6 +3035,28 @@ mod validator_session_fixture {
         cut_second_request: bool,
         production: Option<Arc<Mutex<Vec<TcpStream>>>>,
     ) -> Fleet {
+        fleet_served_keeping(label, idle_close_ms, cut_second_request, production, true)
+    }
+
+    /// The production handler without a kept clone of each server stream
+    /// (`keep` false), so a handler that closes its connection closes it.
+    pub(super) fn fleet_production(label: &str, idle_close_ms: u64) -> Fleet {
+        fleet_served_keeping(
+            label,
+            idle_close_ms,
+            false,
+            Some(Arc::new(Mutex::new(Vec::new()))),
+            false,
+        )
+    }
+
+    fn fleet_served_keeping(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
+        keep: bool,
+    ) -> Fleet {
         let root = std::env::temp_dir().join(format!(
             "postfiat-session-{label}-{}-{}",
             std::process::id(),
@@ -3100,7 +3122,9 @@ mod validator_session_fixture {
                 let (dir, topology, hellos) = served.clone();
                 if let Some(kept) = &production {
                     let stream = stream.unwrap();
-                    kept.lock().unwrap().push(stream.try_clone().unwrap());
+                    if keep {
+                        kept.lock().unwrap().push(stream.try_clone().unwrap());
+                    }
                     hellos.fetch_add(1, Ordering::SeqCst);
                     thread::spawn(move || serve_production(stream, &dir, &topology, idle_close_ms));
                     continue;
@@ -3213,7 +3237,7 @@ mod validator_session_fixture {
             "mempool_pending": 0,
         }))
         .unwrap();
-        let _ = handle_transport_validator_connection(
+        let served = handle_transport_validator_connection(
             stream,
             dir.to_path_buf(),
             dir.join(VALIDATOR_KEYS_FILE),
@@ -3228,6 +3252,9 @@ mod validator_session_fixture {
             true,
             &slots,
         );
+        if let Err(error) = served {
+            eprintln!("session fixture: connection closed: {error}");
+        }
     }
 
     pub(super) fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
@@ -3495,7 +3522,7 @@ mod link_key_cache_tests {
 /// a record that fails the session's own checks still closes it.
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
 mod validator_session_refusal_tests {
-    use super::validator_session_fixture::{fleet_served, Fleet};
+    use super::validator_session_fixture::{fleet_production, Fleet};
     use super::*;
 
     fn refused_request() -> String {
@@ -3520,20 +3547,27 @@ mod validator_session_refusal_tests {
     }
 
     fn production(label: &str) -> Fleet {
-        fleet_served(label, 120_000, false, Some(Arc::new(Mutex::new(Vec::new()))))
+        fleet_production(label, 120_000)
     }
 
     #[test]
     fn a_refused_request_keeps_the_session_for_the_next_request() {
         let fleet = production("refusal-keeps-session");
         let first = send(&fleet, &refused_request()).unwrap();
-        assert!(first.contains("postfiat-transport-validator-serve-rejection-v1"), "{first}");
+        assert!(
+            first.contains("postfiat-transport-validator-serve-rejection-v1"),
+            "{first}"
+        );
         assert!(first.contains("block_vote_request"), "{first}");
         // Give a closing server time to close, so the pool sees it.
         thread::sleep(Duration::from_millis(300));
         let second = send(&fleet, &refused_request()).unwrap();
         assert!(second.contains("block_vote_request"), "{second}");
-        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+        assert_eq!(
+            fleet.hellos.load(Ordering::SeqCst),
+            1,
+            "session was reopened"
+        );
     }
 
     /// Opens a session by hand and returns its stream and channel.
@@ -3577,7 +3611,10 @@ mod validator_session_refusal_tests {
         let last = sealed.pop().unwrap();
         sealed.push(if last == 'A' { 'B' } else { 'A' });
         writeln!(stream, "{sealed}").unwrap();
-        assert!(closed_after(&stream), "session kept after a corrupted record");
+        assert!(
+            closed_after(&stream),
+            "session kept after a corrupted record"
+        );
     }
 }
 
@@ -3585,11 +3622,11 @@ mod validator_session_refusal_tests {
 /// session's peer as sender, refused exactly as a one-shot relay is.
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
 mod attendance_relay_session_tests {
-    use super::validator_session_fixture::{fleet_served, Fleet};
+    use super::validator_session_fixture::{fleet_production, Fleet};
     use super::*;
 
     fn production(label: &str) -> Fleet {
-        fleet_served(label, 120_000, false, Some(Arc::new(Mutex::new(Vec::new()))))
+        fleet_production(label, 120_000)
     }
 
     fn dialer_status(fleet: &Fleet) -> StatusReport {
@@ -3619,13 +3656,15 @@ mod attendance_relay_session_tests {
             algorithm_id: postfiat_types::validator_profile::ACTIVE
                 .algorithm_id()
                 .into(),
-            signature_hex: "00".repeat(
-                postfiat_types::validator_profile::ACTIVE.signature_len(),
-            ),
+            signature_hex: "00".repeat(postfiat_types::validator_profile::ACTIVE.signature_len()),
         }
     }
 
-    fn relay(fleet: &Fleet, votes: &[postfiat_types::LateBlockVote], mode: AttendanceRelayMode) -> String {
+    fn relay(
+        fleet: &Fleet,
+        votes: &[postfiat_types::LateBlockVote],
+        mode: AttendanceRelayMode,
+    ) -> String {
         transport_late_vote_relay_exchange(
             &fleet.dialer,
             &fleet.topology,
@@ -3668,7 +3707,11 @@ mod attendance_relay_session_tests {
         ] {
             let one_shot = relay(&fleet, &votes, AttendanceRelayMode::OneShot);
             let session = relay(&fleet, &votes, AttendanceRelayMode::Session);
-            assert_eq!(outcome(&session), outcome(&one_shot), "{session} / {one_shot}");
+            assert_eq!(
+                outcome(&session),
+                outcome(&one_shot),
+                "{session} / {one_shot}"
+            );
         }
         assert!(pooled(&fleet), "the session relay used the session pool");
     }
@@ -3676,7 +3719,11 @@ mod attendance_relay_session_tests {
     #[test]
     fn the_one_shot_setting_sends_no_session_request() {
         let fleet = production("relay-one-shot");
-        let line = relay(&fleet, &[vote("validator-0", 1)], AttendanceRelayMode::OneShot);
+        let line = relay(
+            &fleet,
+            &[vote("validator-0", 1)],
+            AttendanceRelayMode::OneShot,
+        );
         assert!(!line.is_empty());
         assert!(!pooled(&fleet), "one-shot relay opened a session");
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "one connection");
