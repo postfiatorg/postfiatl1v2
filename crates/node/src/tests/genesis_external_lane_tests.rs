@@ -1535,6 +1535,19 @@ pub(super) mod release_path {
         kind: &str,
         key_file: &Path,
     ) -> PathBuf {
+        signed_batch_certificate_with(data_dir, batch_file, label, kind, key_file, |_| {})
+    }
+
+    /// `signed_batch_certificate`, with `tamper` applied to the proposal before
+    /// the consensus V2 votes sign it (profile chains only).
+    pub(in crate::tests) fn signed_batch_certificate_with(
+        data_dir: &Path,
+        batch_file: &Path,
+        label: &str,
+        kind: &str,
+        key_file: &Path,
+        tamper: impl FnOnce(&mut crate::BlockProposalFile),
+    ) -> PathBuf {
         let data_dir = data_dir.to_path_buf();
         let key_file = key_file.to_path_buf();
         let height = NodeStore::new(&data_dir).read_chain_tip().expect("tip").height + 1;
@@ -1546,7 +1559,7 @@ pub(super) mod release_path {
         .expect("proposer")
         .proposer;
         let proposal_file = data_dir.join(format!("{label}.proposal.json"));
-        let proposal = propose_batch(BatchProposalOptions {
+        let mut proposal = propose_batch(BatchProposalOptions {
             data_dir: data_dir.clone(),
             verify_block_log: false,
             batch_kind: Some(kind.into()),
@@ -1594,6 +1607,7 @@ pub(super) mod release_path {
         })
         .expect("block certificate")
         });
+        tamper(&mut proposal);
         let consensus_proposal =
             create_consensus_v2_proposal_for_block(&data_dir, &proposal, None, &key_file)
                 .expect("consensus v2 proposal");

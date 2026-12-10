@@ -79,26 +79,109 @@ fn replay_and_restart_recovery() {
 #[test]
 fn keyed_commit_burns_a_direct_fastpay_fee_once() {
     for fee in [0, 1] {
-        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee)));
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee), Anchor::Transparent));
+    }
+}
+
+/// The same direct unwrap, anchored by a certified governance block with one
+/// account-policy action, on the same root-key keyed chain, with fee 0 and fee 1.
+#[test]
+fn keyed_commit_accepts_a_governance_block_with_a_direct_effect() {
+    for fee in [0, 1] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee), Anchor::Policy));
+    }
+}
+
+/// The same chain anchors a two-action account policy that execution refuses
+/// as a whole (its lane control names no current FastSwap committee), so the
+/// block holds the direct receipt and one refused receipt.
+#[test]
+fn keyed_commit_accepts_a_refused_governance_batch_with_a_direct_effect() {
+    for fee in [0, 1] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(fee), Anchor::RefusedPolicy));
+    }
+}
+
+/// The refused two-action policy without a direct effect: one refused receipt.
+#[test]
+fn keyed_commit_accepts_a_refused_governance_batch_alone() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RefusedPolicyAlone));
+}
+
+/// A council-approved storage cancellation whose target activation does not
+/// exist: execution emits one rejected receipt for the record and its
+/// authorization amendment, under the amendment id, beside the direct receipt.
+#[test]
+fn keyed_commit_accepts_a_storage_cancellation_with_a_direct_effect() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::StorageCancellation));
+}
+
+/// Tampered governance receipt ids (one changed, or one dropped with the header
+/// count adjusted) are refused before the keyed commit executes the block: a
+/// certified tampered proposal by the re-proposal check, and the same edit to the
+/// stored block by `verify_blocks`' receipt store lookup (changed id) or its
+/// consensus v2 commit binding (dropped id). Neither reaches the keyed
+/// execution comparison.
+#[test]
+fn tampered_governance_receipts_are_refused_before_the_keyed_commit() {
+    for anchor in [Anchor::PolicyChangedReceipt, Anchor::PolicyDroppedReceipt] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(1), anchor));
+    }
+}
+
+/// The block that anchors the keyed fixture's direct unwrap.
+#[derive(Clone, Copy, PartialEq)]
+enum Anchor {
+    /// An empty transparent batch.
+    Transparent,
+    /// A governance batch scheduling a future everyday-key retirement.
+    Policy,
+    /// A governance batch with two counted actions, refused at execution.
+    RefusedPolicy,
+    /// The refused batch without the direct unwrap.
+    RefusedPolicyAlone,
+    /// A storage commitment cancellation with its authorization amendment.
+    StorageCancellation,
+    /// `Policy`, first certified with its last receipt id changed.
+    PolicyChangedReceipt,
+    /// `Policy`, first certified with its last receipt id dropped.
+    PolicyDroppedReceipt,
+}
+
+impl Anchor {
+    /// Whether the anchor is the accepted one-action retirement policy.
+    fn retires(self) -> bool {
+        matches!(
+            self,
+            Self::Policy | Self::PolicyChangedReceipt | Self::PolicyDroppedReceipt
+        )
     }
 }
 
 /// Runs `body` on a thread with a 1 GiB stack: the keyed commit nests deeper
 /// than the default test thread holds in a debug build.
 fn on_large_stack(body: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(body).unwrap();
+    let thread = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(body)
+        .unwrap();
     if let Err(panic) = thread.join() {
         std::panic::resume_unwind(panic);
     }
 }
 
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
-    exercise_epoch_mode(transactional, deposit_only, None);
+    exercise_epoch_mode(transactional, deposit_only, None, Anchor::Transparent);
 }
 
 /// `keyed_fee` runs the keyed ledger engine from height 1 and stops after one
-/// block anchoring a direct FastPay unwrap with that fee.
-fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Option<u64>) {
+/// block, chosen by `anchor`, anchoring a direct FastPay unwrap with that fee.
+fn exercise_epoch_mode(
+    transactional: bool,
+    deposit_only: bool,
+    keyed_fee: Option<u64>,
+    anchor: Anchor,
+) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
     let first = root_dir.join("validator-0");
@@ -356,37 +439,255 @@ fn exercise_epoch_mode(transactional: bool, deposit_only: bool, keyed_fee: Optio
         let fresh = root_dir.join("keyed-fresh");
         copy_fastpay_node_dir(&first, &fresh);
         let parent = NodeStore::new(&fresh);
-        let before =
-            native_pft_live_total(&parent.read_ledger().unwrap(), &parent.read_shielded().unwrap())
-                .unwrap();
-        owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
-        let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![])
+        let before = native_pft_live_total(
+            &parent.read_ledger().unwrap(),
+            &parent.read_shielded().unwrap(),
+        )
+        .unwrap();
+        let direct = anchor != Anchor::RefusedPolicyAlone;
+        if direct {
+            owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
+        }
+        let batch_file = first.join("keyed-fee.batch.json");
+        // The governance receipt: its id, whether it is accepted, and its code if not.
+        let governance = if anchor == Anchor::Transparent {
+            let batch = postfiat_mempool_dag::build_transaction_batch(
+                &mempool_batch_domain(&genesis),
+                vec![],
+            )
             .unwrap()
             .batch;
-        let batch_file = first.join("keyed-fee.batch.json");
-        atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
-        let block_cert = certify(&first, &batch_file, BATCH_KIND_TRANSPARENT);
+            atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            None
+        } else if anchor == Anchor::StorageCancellation {
+            let height = tip + 1;
+            let mut record = StorageCommitmentCancellationRecordV1 {
+                schema: STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1.to_owned(),
+                cancellation_id: String::new(),
+                activation_id: "ab".repeat(48),
+                authorization_amendment_id: "0".repeat(96),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                cancellation_height: height,
+                reason: "no such activation".into(),
+            };
+            record.cancellation_id = record.expected_cancellation_id().unwrap();
+            let amendment = ratify_governance(RatifyGovernanceOptions {
+                data_dir: first.clone(),
+                validators: validators.clone(),
+                support: validators.clone(),
+                kind: record.authorization_kind(),
+                value: u32::try_from(height).unwrap(),
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+                amendment_file: first.join("storage-cancellation.amendment.json"),
+            })
+            .unwrap();
+            record.authorization_amendment_id = amendment.amendment_id.clone();
+            let id = amendment.amendment_id.clone();
+            let mut batch =
+                build_storage_commitment_cancellation_batch(&genesis, amendment, record).unwrap();
+            let nonce = parent.read_governance().unwrap().profile_governance_nonce + 1;
+            let mut approval = validator_profile::GovernanceBatchApproval {
+                nonce,
+                inclusion_height: height,
+                signatures: vec![],
+            };
+            let message = approval
+                .signing_message(&genesis, &genesis_hash(&genesis), &batch, "council-0")
+                .unwrap();
+            let signed = signature::sign(
+                council.scheme,
+                &council.private_key,
+                validator_profile::GOVERNANCE_CONTEXT,
+                &message,
+            )
+            .unwrap();
+            approval.signatures.push(validator_profile::Approval {
+                position: 0,
+                signature: bytes_to_hex(&signed),
+            });
+            batch.profile_approval = Some(approval);
+            atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            Some((id, false, "storage_commitment_cancellation_rejected"))
+        } else {
+            let actions = if anchor.retires() {
+                serde_json::json!({"retire_everyday_at": tip + 11})
+            } else {
+                // No FastSwap committee is current on this chain, so the lane
+                // control, and with it the roster change, is refused at execution.
+                let committee = FastSwapCommitteeDomainV1 {
+                    chain: FastSwapChainDomainV1 {
+                        chain_id: genesis.chain_id.clone(),
+                        genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+                        protocol_version: domain.protocol_version,
+                    },
+                    fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
+                    committee_epoch: 1,
+                    committee_root: FastSwapCommitteeRootV1::ZERO,
+                    validator_count: 6,
+                    quorum: 5,
+                };
+                serde_json::json!({
+                    "lane_control": postfiat_types::root_accounts::LaneControlChange::Schedule {
+                        committee,
+                        action_digest: FastSwapOpaqueHashV1(domain.genesis),
+                        effective_height: tip + 5,
+                    },
+                    "next_roster": {
+                        "threshold": 1,
+                        "members": [governor.member("account-governor".into())],
+                    },
+                    "roster_effective_height": tip + 20,
+                })
+            };
+            let mut approval = serde_json::json!({"nonce": 1, "inclusion_height": tip + 1});
+            approval
+                .as_object_mut()
+                .unwrap()
+                .extend(actions.as_object().unwrap().clone());
+            let approval: postfiat_types::root_accounts::GovernanceApproval =
+                serde_json::from_value(approval).unwrap();
+            let id = postfiat_types::root_accounts::account_policy_batch_id(
+                domain.chain_hash,
+                &domain.genesis,
+                &approval,
+            )
+            .unwrap();
+            let mut policy = GovernanceActionBatch::new(id.clone(), Vec::new());
+            policy.root_approval = Some(approval);
+            let expected_actions = if anchor.retires() { 1 } else { 2 };
+            assert_eq!(policy.account_policy_action_count(), expected_actions);
+            governor
+                .approve(&domain, &mut policy, "account-governor", 0)
+                .unwrap();
+            atomic_write(&batch_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+            Some((id, anchor.retires(), "account_governance_refused"))
+        };
+        let kind = match governance {
+            Some(_) => BATCH_KIND_GOVERNANCE,
+            None => BATCH_KIND_TRANSPARENT,
+        };
+        if matches!(
+            anchor,
+            Anchor::PolicyChangedReceipt | Anchor::PolicyDroppedReceipt
+        ) {
+            // Certify the tampered block on a copy, so `first` signs only once.
+            let tampered = root_dir.join("keyed-tampered");
+            copy_fastpay_node_dir(&first, &tampered);
+            use super::genesis_external_lane_tests::release_path::signed_batch_certificate_with;
+            let keys = tampered.join(VALIDATOR_KEYS_FILE);
+            let bad_cert =
+                signed_batch_certificate_with(&tampered, &batch_file, "bad", kind, &keys, |p| {
+                    if anchor == Anchor::PolicyChangedReceipt {
+                        *p.receipt_ids.last_mut().unwrap() = "cd".repeat(48);
+                    } else {
+                        p.receipt_ids.pop();
+                        p.receipt_count -= 1;
+                    }
+                });
+            for dir in [&tampered, &fresh] {
+                let tip_before = NodeStore::new(dir).read_chain_tip().unwrap().block_hash;
+                let error = apply_governance_batch(ApplyBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: batch_file.clone(),
+                    certificate_file: Some(bad_cert.clone()),
+                })
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("consensus v2 proposal does not match ordered block proposal"),
+                    "{}: {error}",
+                    dir.display()
+                );
+                let tip_after = NodeStore::new(dir).read_chain_tip().unwrap().block_hash;
+                assert_eq!(tip_after, tip_before);
+                crate::keyed_ledger::forget_test_parent(dir).unwrap();
+            }
+        }
+        let block_cert = certify(&first, &batch_file, kind);
+        let burned = if direct { fee } else { 0 };
         let mut results = Vec::new();
         for dir in [&first, &fresh] {
-            let receipts = apply_batch(ApplyBatchOptions {
+            let options = ApplyBatchOptions {
                 data_dir: dir.clone(),
                 batch_file: batch_file.clone(),
                 certificate_file: Some(block_cert.clone()),
-            })
+            };
+            let receipts = match governance {
+                Some(_) => apply_governance_batch(options),
+                None => apply_batch(options),
+            }
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            assert_eq!(receipts.len(), 1, "{receipts:?}");
-            assert!(receipts[0].accepted, "{receipts:?}");
-            assert_eq!(receipts[0].tx_id, postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
-            assert_eq!(receipts[0].fee_burned, fee);
+            let expected = usize::from(direct) + usize::from(governance.is_some());
+            assert_eq!(receipts.len(), expected, "{receipts:?}");
+            if direct {
+                let order_digest = postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order);
+                assert!(receipts[0].accepted, "{receipts:?}");
+                assert_eq!(receipts[0].tx_id, order_digest);
+                assert_eq!(receipts[0].fee_burned, fee);
+            }
+            if let Some((id, accepted, code)) = &governance {
+                let receipt = receipts.last().unwrap();
+                assert_eq!(&receipt.tx_id, id, "{receipts:?}");
+                assert_eq!(receipt.fee_burned, 0);
+                assert_eq!(receipt.accepted, *accepted, "{receipts:?}");
+                if !receipt.accepted {
+                    assert_eq!(receipt.code, *code, "{receipts:?}");
+                }
+            }
             let store = NodeStore::new(dir);
             let ledger = store.read_ledger().unwrap();
-            assert_eq!(native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap(), before - u128::from(fee));
-            assert_eq!(verify_blocks(NodeOptions { data_dir: dir.clone() }).unwrap().block_count, (tip + 1) as usize);
-            verify_state(NodeOptions { data_dir: dir.clone() }).unwrap();
-            results.push((receipts, ledger.clone(), crate::keyed_ledger::full_root(&ledger).unwrap()));
+            let after = native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap();
+            assert_eq!(after, before - u128::from(burned));
+            let verified = verify_blocks(NodeOptions {
+                data_dir: dir.clone(),
+            })
+            .unwrap();
+            assert_eq!(verified.block_count, (tip + 1) as usize);
+            verify_state(NodeOptions {
+                data_dir: dir.clone(),
+            })
+            .unwrap();
+            let root = crate::keyed_ledger::full_root(&ledger).unwrap();
+            results.push((receipts, ledger.clone(), root));
             crate::keyed_ledger::forget_test_parent(dir).unwrap();
         }
         assert_eq!(results[0], results[1]);
+        if matches!(
+            anchor,
+            Anchor::PolicyChangedReceipt | Anchor::PolicyDroppedReceipt
+        ) {
+            use crate::block_replay_wallet::DAMAGE_READ_BLOCKS;
+            DAMAGE_READ_BLOCKS.with(|damage| {
+                *damage.borrow_mut() = Some(Box::new(move |blocks: &mut BlockLog| {
+                    let block = blocks.blocks.last_mut().unwrap();
+                    if anchor == Anchor::PolicyChangedReceipt {
+                        *block.receipt_ids.last_mut().unwrap() = "cd".repeat(48);
+                    } else {
+                        block.receipt_ids.pop();
+                        block.header.receipt_count -= 1;
+                    }
+                }));
+            });
+            let error = verify_blocks(NodeOptions {
+                data_dir: first.clone(),
+            });
+            DAMAGE_READ_BLOCKS.with(|damage| damage.borrow_mut().take());
+            let error = error.unwrap_err().to_string();
+            let refusal = if anchor == Anchor::PolicyChangedReceipt {
+                "references missing receipt"
+            } else {
+                "consensus v2 commit does not match replayed block"
+            };
+            assert!(error.contains(refusal), "{error}");
+            verify_blocks(NodeOptions {
+                data_dir: first.clone(),
+            })
+            .unwrap();
+        }
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }

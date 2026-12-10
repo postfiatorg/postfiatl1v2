@@ -68,6 +68,16 @@ pub(super) fn verify_blocks_read_only(store: &NodeStore) -> io::Result<BlockVeri
     verify_blocks_from_store(store, RegistryReplayPolicy::Historical)
 }
 
+#[cfg(test)]
+pub(crate) type DamageReadBlocks = Box<dyn Fn(&mut BlockLog)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test damage the blocks `verify_blocks` reads, on this thread.
+    pub(crate) static DAMAGE_READ_BLOCKS: std::cell::RefCell<Option<DamageReadBlocks>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn verify_blocks_from_store(
     store: &NodeStore,
     policy: RegistryReplayPolicy<'_>,
@@ -75,6 +85,14 @@ pub(super) fn verify_blocks_from_store(
     postfiat_storage::pq_pool::audit(store.data_dir(), &store.read_shielded()?, None)?;
     let genesis = store.read_genesis()?;
     let blocks = store.read_blocks()?;
+    #[cfg(test)]
+    let blocks = DAMAGE_READ_BLOCKS.with(|damage| {
+        let mut blocks = blocks;
+        if let Some(damage) = damage.borrow().as_ref() {
+            damage(&mut blocks);
+        }
+        blocks
+    });
     let ordered_batches = store.read_ordered_batches()?;
     let archive = store.read_batch_archive()?;
     let receipts = store.read_receipts()?;
@@ -644,10 +662,15 @@ pub(super) fn verify_archived_payload(
             if genesis.ledger_engine_activation_height.is_some() {
                 verify_governance_action_batch_id(genesis, &batch)?;
                 verify_archived_payload_id(block, &batch.batch_id)?;
-                return verify_archived_payload_receipt_count(
-                    block,
-                    crate::cobalt_handoff::governance_batch_action_count(&batch) as u64,
-                );
+                // A root-key commitment binds the receipt ids, and the keyed commit
+                // and replay compare them with execution; refusals, direct effects
+                // and storage amendments make the count unpredictable from the batch.
+                let count = if genesis.root_account_hash.is_some() {
+                    block.receipt_ids.len()
+                } else {
+                    crate::cobalt_handoff::governance_batch_action_count(&batch)
+                };
+                return verify_archived_payload_receipt_count(block, count as u64);
             }
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
