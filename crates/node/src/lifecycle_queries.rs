@@ -589,6 +589,23 @@ fn consensus_v2_init_base_genesis(chain_id: String, validator_count: u32) -> Gen
     }
 }
 
+/// The rehearsal chain id names one genesis. Consensus v2 settings that give it
+/// another genesis are refused before anything is written.
+fn require_pinned_rehearsal_genesis(genesis: &Genesis) -> io::Result<()> {
+    if genesis.chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID
+        && genesis_hash(genesis) != postfiat_types::PQ_REHEARSAL_GENESIS_HASH
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pq_fixture_wrong_genesis: these consensus v2 settings do not give {} its pinned genesis",
+                genesis.chain_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn build_consensus_v2_genesis_for_init(
     options: &InitConsensusV2Options,
     native_supply_atoms: u64,
@@ -611,6 +628,7 @@ fn build_consensus_v2_genesis_for_init(
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    require_pinned_rehearsal_genesis(&genesis)?;
     Ok(genesis)
 }
 
@@ -1533,6 +1551,7 @@ pub fn write_consensus_v2_topology_with_native_supply_and_activations(
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    require_pinned_rehearsal_genesis(&genesis)?;
     write_topology_for_genesis(
         genesis,
         options.validators,

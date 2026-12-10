@@ -75,6 +75,42 @@ fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
     }
 }
 
+/// The rehearsal chain id with settings other than the pinned ones (four validators
+/// instead of six) is refused by consensus v2 init and topology before either writes.
+#[test]
+fn pq_rehearsal_chain_id_with_other_settings_is_refused_before_writing() {
+    let root = unique_test_dir("pq-rehearsal-other-settings");
+    let data_dir = root.join("node");
+    let error = init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: pq_payment_fixture::CHAIN_ID.into(),
+        node_id: "validator-0".into(),
+        validator_count: 4,
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(!data_dir.exists());
+
+    let output_file = root.join("rehearsal.topology.json");
+    let error = write_consensus_v2_topology(TopologyConsensusV2Options {
+        chain_id: pq_payment_fixture::CHAIN_ID.into(),
+        validators: 4,
+        base_port: 1,
+        rpc_base_port: None,
+        hosts: None,
+        output_file: output_file.clone(),
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(!output_file.exists());
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
