@@ -579,6 +579,33 @@ fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
+/// The PQ rehearsal domain is pinned by `PQ_REHEARSAL_GENESIS_HASH`, so it keeps the
+/// historical constructor; every other new chain gets the new-chain defaults.
+fn consensus_v2_init_base_genesis(chain_id: String, validator_count: u32) -> Genesis {
+    if chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID {
+        Genesis::new_with_validator_count(chain_id, validator_count)
+    } else {
+        Genesis::for_new_chain(chain_id, validator_count)
+    }
+}
+
+/// The rehearsal chain id names one genesis. Consensus v2 settings that give it
+/// another genesis are refused before anything is written.
+fn require_pinned_rehearsal_genesis(genesis: &Genesis) -> io::Result<()> {
+    if genesis.chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID
+        && genesis_hash(genesis) != postfiat_types::PQ_REHEARSAL_GENESIS_HASH
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pq_fixture_wrong_genesis: these consensus v2 settings do not give {} its pinned genesis",
+                genesis.chain_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn build_consensus_v2_genesis_for_init(
     options: &InitConsensusV2Options,
     native_supply_atoms: u64,
@@ -592,7 +619,7 @@ fn build_consensus_v2_genesis_for_init(
         ));
     }
     let mut genesis =
-        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
+        consensus_v2_init_base_genesis(options.chain_id.clone(), options.validator_count)
             .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
@@ -601,6 +628,7 @@ fn build_consensus_v2_genesis_for_init(
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    require_pinned_rehearsal_genesis(&genesis)?;
     Ok(genesis)
 }
 
@@ -1514,7 +1542,7 @@ pub fn write_consensus_v2_topology_with_native_supply_and_activations(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::for_new_chain(options.chain_id, options.validators)
+    let mut genesis = consensus_v2_init_base_genesis(options.chain_id, options.validators)
         .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
@@ -1523,6 +1551,7 @@ pub fn write_consensus_v2_topology_with_native_supply_and_activations(
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    require_pinned_rehearsal_genesis(&genesis)?;
     write_topology_for_genesis(
         genesis,
         options.validators,
@@ -2028,7 +2057,10 @@ fn deployment_identity_cache() -> &'static std::sync::Mutex<Vec<CachedDeployment
     DEPLOYMENT_IDENTITY_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn read_tracked_deployment_stamp(path: &Path, allow_missing: bool) -> Option<DeploymentTrackedStamp> {
+fn read_tracked_deployment_stamp(
+    path: &Path,
+    allow_missing: bool,
+) -> Option<DeploymentTrackedStamp> {
     #[cfg(not(unix))]
     {
         let _ = (path, allow_missing);
@@ -2185,10 +2217,12 @@ fn deployment_runtime_identity_from_config_with_clock(
     };
 
     if cfg!(unix) {
-        let candidate = deployment_identity_cache()
-            .lock()
-            .ok()
-            .and_then(|cache| cache.iter().find(|entry| entry.config == config_key).cloned());
+        let candidate = deployment_identity_cache().lock().ok().and_then(|cache| {
+            cache
+                .iter()
+                .find(|entry| entry.config == config_key)
+                .cloned()
+        });
         if let Some(entry) = candidate {
             let files_unchanged = entry.tracked_files.iter().all(|tracked| {
                 read_tracked_deployment_stamp(&tracked.path, tracked.allow_missing)
@@ -2276,7 +2310,9 @@ fn deployment_runtime_identity_from_config_with_clock(
         if !final_in_window {
             identity.manifest_verified = false;
             was_in_validity_window = false;
-        } else if !was_in_validity_window && verified_record_file.as_ref().is_some_and(|p| !p.is_empty()) {
+        } else if !was_in_validity_window
+            && verified_record_file.as_ref().is_some_and(|p| !p.is_empty())
+        {
             // Window opened between the verified-record check and final check;
             // skip caching so the next call evaluates cleanly inside the window.
             if let Ok(mut cache) = deployment_identity_cache().lock() {
@@ -2520,54 +2556,53 @@ fn compute_deployment_runtime_identity(
     };
     // Sample the clock at the verification decision point (after potentially
     // slow artifact hashing) so expiry during hashing is always caught.
-    let (manifest_verified, was_in_validity_window) = match verified_record_file
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => {
-            let record_path = PathBuf::from(path);
-            let checked = check_deployment_manifest_verified_record(
-                &record_path,
-                &manifest_sha256,
-                &manifest,
-                now_clock,
-            );
-            match checked.outcome {
-                VerifiedRecordCheck::Verified => {
-                    push_tracked_stamp(
-                        &mut tracked_files,
-                        &mut cacheable,
-                        &mut snapshot_conflict,
-                        record_path,
-                        true,
-                        checked.stamp,
-                    );
-                    (true, checked.was_in_validity_window)
-                }
-                VerifiedRecordCheck::Unverified => {
-                    push_tracked_stamp(
-                        &mut tracked_files,
-                        &mut cacheable,
-                        &mut snapshot_conflict,
-                        record_path,
-                        true,
-                        checked.stamp,
-                    );
-                    (false, checked.was_in_validity_window)
-                }
-                VerifiedRecordCheck::ReadErrorUncacheable => {
-                    cacheable = false;
-                    (false, checked.was_in_validity_window)
+    let (manifest_verified, was_in_validity_window) =
+        match verified_record_file.filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let record_path = PathBuf::from(path);
+                let checked = check_deployment_manifest_verified_record(
+                    &record_path,
+                    &manifest_sha256,
+                    &manifest,
+                    now_clock,
+                );
+                match checked.outcome {
+                    VerifiedRecordCheck::Verified => {
+                        push_tracked_stamp(
+                            &mut tracked_files,
+                            &mut cacheable,
+                            &mut snapshot_conflict,
+                            record_path,
+                            true,
+                            checked.stamp,
+                        );
+                        (true, checked.was_in_validity_window)
+                    }
+                    VerifiedRecordCheck::Unverified => {
+                        push_tracked_stamp(
+                            &mut tracked_files,
+                            &mut cacheable,
+                            &mut snapshot_conflict,
+                            record_path,
+                            true,
+                            checked.stamp,
+                        );
+                        (false, checked.was_in_validity_window)
+                    }
+                    VerifiedRecordCheck::ReadErrorUncacheable => {
+                        cacheable = false;
+                        (false, checked.was_in_validity_window)
+                    }
                 }
             }
-        }
-        None => {
-            let now_unix = now_clock();
-            (
-                false,
-                (manifest.valid_from_unix..=manifest.valid_until_unix).contains(&now_unix),
-            )
-        }
-    };
+            None => {
+                let now_unix = now_clock();
+                (
+                    false,
+                    (manifest.valid_from_unix..=manifest.valid_until_unix).contains(&now_unix),
+                )
+            }
+        };
     Ok((
         DeploymentRuntimeIdentity {
             manifest_sha256: Some(manifest_sha256),

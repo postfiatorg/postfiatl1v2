@@ -173,6 +173,15 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
     } else {
         ordered_batches.clear();
     }
+    // The block boundary of fastpay_pruning_v1 (height 1 on a new chain) is part of the post-state.
+    let mut ledger = ledger.clone();
+    postfiat_execution::begin_fastpay_pruning_block(
+        &mut ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        block_height,
+        &[],
+    );
+    let ledger = &ledger;
     let validator_keys = read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))
         .expect("read activation validator keys");
     let certificate_validators =
@@ -537,6 +546,12 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
     );
     assert_eq!(amendment_receipts.len(), 1);
     assert!(amendment_receipts[0].accepted, "{amendment_receipts:?}");
+    postfiat_execution::begin_fastpay_pruning_block(
+        &mut ledger,
+        postfiat_types::fastpay_pruning_v1_activation_height(&genesis, &governance),
+        1,
+        &[],
+    );
     let amendment_journal = activation_test_journal(
         &store,
         &genesis,

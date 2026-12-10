@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use postfiat_crypto_provider::{bytes_to_hex, hash_hex};
+#[cfg(test)]
+use postfiat_ordering_fast::consensus_v2_commit_from_precommit_qc;
 use postfiat_ordering_fast::{
     certify_consensus_v2_votes, consensus_v2_block_ref,
     consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_block_ref_with_commitment_roots,
@@ -15,8 +17,6 @@ use postfiat_ordering_fast::{
     verify_consensus_v2_timeout_vote, verify_consensus_v2_vote, ConsensusV2ValidatorSet,
     CONSENSUS_V2_PROPOSAL_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, CONSENSUS_V2_VOTE_CONTEXT,
 };
-#[cfg(test)]
-use postfiat_ordering_fast::consensus_v2_commit_from_precommit_qc;
 use postfiat_types::{
     ConsensusV2Commit, ConsensusV2Domain, ConsensusV2Phase, ConsensusV2Proposal,
     ConsensusV2QuorumCertificate, ConsensusV2Round, ConsensusV2Signature,
@@ -47,7 +47,11 @@ pub fn verified_consensus_v2_commit_cache_hits() -> u64 {
 
 fn verified_consensus_v2_commit_cache() -> &'static Mutex<VecDeque<String>> {
     static CACHE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY)))
+    CACHE.get_or_init(|| {
+        Mutex::new(VecDeque::with_capacity(
+            VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY,
+        ))
+    })
 }
 
 fn verified_view0_commit_cache_key(
@@ -638,14 +642,9 @@ pub fn verify_consensus_v2_commit_for_block(
     )?;
     // `verify_consensus_v2_commit` already verifies `commit.prepare_qc`,
     // `commit.precommit_qc`, and calls `consensus_v2_commit_from_precommit_qc`.
-    let committed = verify_consensus_v2_commit(
-        &domain,
-        &validators,
-        commit,
-        &graph,
-        merge_activation,
-    )
-    .map_err(ordering_error)?;
+    let committed =
+        verify_consensus_v2_commit(&domain, &validators, commit, &graph, merge_activation)
+            .map_err(ordering_error)?;
     if committed != commit.proposal.block {
         return Err(invalid_data(
             "consensus v2 commit block does not match signed proposal",

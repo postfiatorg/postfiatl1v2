@@ -3020,6 +3020,8 @@ mod validator_session_fixture {
         pub(super) hellos: Arc<AtomicUsize>,
         pub(super) refusals: Arc<Mutex<Vec<String>>>,
         pub(super) keys: Vec<registrations::ValidatorKeys>,
+        /// Production handlers still running.
+        pub(super) live: Arc<AtomicUsize>,
     }
 
     /// `idle_close_ms` stands for `TRANSPORT_VALIDATOR_IDLE_CLOSE_MS`; with
@@ -3060,6 +3062,52 @@ mod validator_session_fixture {
         listener_mode: transport_session::HelloMode,
         production: Option<Arc<Mutex<Vec<TcpStream>>>>,
     ) -> Fleet {
+        fleet_logged(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            production,
+            None,
+        )
+    }
+
+    /// As `fleet_served`, with the production listener writing its events to
+    /// `events` (for example a file opened read-only, so every write fails).
+    pub(super) fn fleet_logged(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
+        events: Option<std::fs::File>,
+    ) -> Fleet {
+        fleet_capped(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            production,
+            events,
+            None,
+        )
+    }
+
+    /// As `fleet_logged`; with `cap`, a connection that arrives while `cap`
+    /// production handlers run is dropped unserved, as the service refuses a
+    /// connection over its per-address limit.
+    pub(super) fn fleet_capped(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
+        events: Option<std::fs::File>,
+        cap: Option<usize>,
+    ) -> Fleet {
+        let events = Arc::new(Mutex::new(events));
+        let live = Arc::new(AtomicUsize::new(0));
+        let live_served = Arc::clone(&live);
         let root = std::env::temp_dir().join(format!(
             "postfiat-session-{label}-{}-{}",
             std::process::id(),
@@ -3110,9 +3158,18 @@ mod validator_session_fixture {
                 let (dir, topology, hellos, refusals) = served.clone();
                 if let Some(kept) = &production {
                     let stream = stream.unwrap();
+                    if cap.is_some_and(|cap| live_served.load(Ordering::SeqCst) >= cap) {
+                        continue;
+                    }
                     kept.lock().unwrap().push(stream.try_clone().unwrap());
                     hellos.fetch_add(1, Ordering::SeqCst);
-                    thread::spawn(move || serve_production(stream, &dir, &topology, idle_close_ms));
+                    let events = Arc::clone(&events);
+                    let live = Arc::clone(&live_served);
+                    live.fetch_add(1, Ordering::SeqCst);
+                    thread::spawn(move || {
+                        serve_production(stream, &dir, &topology, idle_close_ms, events);
+                        live.fetch_sub(1, Ordering::SeqCst);
+                    });
                     continue;
                 }
                 let cut = cut_second_request && index == 0;
@@ -3136,6 +3193,7 @@ mod validator_session_fixture {
             hellos,
             refusals,
             keys: members,
+            live,
         }
     }
 
@@ -3263,7 +3321,13 @@ mod validator_session_fixture {
         }
     }
 
-    fn serve_production(stream: TcpStream, dir: &Path, topology: &NetworkTopology, idle: u64) {
+    fn serve_production(
+        stream: TcpStream,
+        dir: &Path,
+        topology: &NetworkTopology,
+        idle: u64,
+        events: Arc<Mutex<Option<std::fs::File>>>,
+    ) {
         let permits = || Arc::new((Mutex::new(1), Condvar::new()));
         let slots = TransportValidatorRequestSlots {
             frame_slots: permits(),
@@ -3299,7 +3363,7 @@ mod validator_session_fixture {
             dir.join(VALIDATOR_KEYS_FILE),
             dir.join("transport-votes"),
             topology.clone(),
-            Arc::new(Mutex::new(None)),
+            events,
             Arc::new(Mutex::new(TransportValidatorServeSharedState {
                 identity_status: Some(identity),
                 ..Default::default()
@@ -3340,7 +3404,8 @@ mod validator_session_fixture {
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
 mod validator_session_serve_tests {
     use super::validator_session_fixture::{
-        commit_change, fleet, fleet_served, fleet_with, send, write_key, Fleet,
+        commit_change, fleet, fleet_capped, fleet_logged, fleet_served, fleet_with, send,
+        write_key, Fleet,
     };
     use super::*;
     use postfiat_types::validator_profile::Change;
@@ -3348,48 +3413,195 @@ mod validator_session_serve_tests {
 
     /// Opens a session to the fleet's listener the way the dialer pool does.
     fn open_session(fleet: &Fleet) -> TcpStream {
-        let mut stream = TcpStream::connect(&fleet.address).unwrap();
-        transport_session::initiate(
+        open_channel(fleet).0
+    }
+
+    /// The hello is signed before the connect, as only the exchange runs
+    /// while the listener's plain limit counts.
+    fn open_channel(fleet: &Fleet) -> (TcpStream, transport_session::Session) {
+        let mut opened = None;
+        let channel = transport_session::initiate(
             &fleet.dialer,
             &fleet.topology,
             "validator-0",
             "validator-1",
             HelloMode::V1,
             |hello| {
-                transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
+                let stream = opened.insert(TcpStream::connect(&fleet.address).unwrap());
+                transport_vote_exchange_on_stream(stream, hello, 10_000, None, 96 * 1024)
                     .map(|v| v.0)
                     .map_err(TransportVoteExchangeError::into_message)
             },
         )
         .unwrap();
-        stream
+        (opened.unwrap(), channel)
+    }
+
+    /// Polls `done` every 50 ms until it holds or `deadline` has passed.
+    fn wait_until(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// Lists the fleet's listener in `SESSION_ECHO` until dropped.
+    struct SessionEcho(PathBuf);
+
+    impl SessionEcho {
+        fn new(fleet: &Fleet) -> Self {
+            let dir = fleet.dialer.with_file_name("validator-1");
+            SESSION_ECHO.lock().unwrap().insert(dir.clone());
+            Self(dir)
+        }
+    }
+
+    impl Drop for SessionEcho {
+        fn drop(&mut self) {
+            SESSION_ECHO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    /// Sends one sealed request on the session; the listener, with the test
+    /// hook `SESSION_ECHO`, answers it with a sealed echo.
+    fn sealed_echo(stream: &mut TcpStream, channel: &mut transport_session::Session) -> String {
+        let request = serde_json::json!({
+            "schema": "postfiat-transport-block-vote-request-v1",
+        })
+        .to_string();
+        let sealed = channel.seal(request.as_bytes(), 1 << 20).unwrap();
+        let (reply, _, _) = transport_vote_exchange_on_stream(
+            stream,
+            &sealed,
+            10_000,
+            None,
+            transport_session::wire_limit(1 << 20),
+        )
+        .map_err(TransportVoteExchangeError::into_message)
+        .expect("session request answered");
+        channel.open(&reply, 1 << 20).unwrap()
     }
 
     /// The production handler derives `session_open` itself: a session
-    /// connection outlives its plain idle limit (3 s here), while a
-    /// connection that only connected is closed at it.
+    /// connection with one sealed request outlives its plain idle limit (5 s
+    /// here), while a connection that only connected is closed at it. The
+    /// session is checked only after the plain connection has closed and the
+    /// plain limit has passed since the session's request.
     #[test]
     fn the_production_handler_keeps_a_session_past_the_idle_limit() {
+        const IDLE_MS: u64 = 5_000;
         let kept = Arc::new(Mutex::new(Vec::new()));
         let fleet = fleet_served(
             "serve-idle",
-            3_000,
+            IDLE_MS,
             false,
             HelloMode::V1,
             Some(Arc::clone(&kept)),
         );
-        let session = open_session(&fleet);
+        let _echo = SessionEcho::new(&fleet);
+        let (mut session, mut channel) = open_channel(&fleet);
+        assert!(sealed_echo(&mut session, &mut channel).starts_with("echo "));
+        let answered = Instant::now();
         let plain = TcpStream::connect(&fleet.address).unwrap();
-        thread::sleep(Duration::from_millis(300));
+        let accepted = || fleet.hellos.load(Ordering::SeqCst) == 2;
+        assert!(
+            wait_until(Duration::from_secs(30), accepted),
+            "plain connection not accepted"
+        );
         // Only the handlers hold the server ends from here on.
         kept.lock().unwrap().clear();
-        thread::sleep(Duration::from_millis(4_200));
+        let plain_closed = || pooled_transport_stream_closed(&plain);
         assert!(
-            pooled_transport_stream_closed(&plain),
+            wait_until(Duration::from_secs(60), plain_closed),
             "plain connection kept"
         );
+        let past_limit = Duration::from_millis(IDLE_MS + 1_500);
+        thread::sleep(past_limit.saturating_sub(answered.elapsed()));
         assert!(!pooled_transport_stream_closed(&session), "session closed");
+        assert!(sealed_echo(&mut session, &mut channel).starts_with("echo "));
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+    }
+
+    /// A connection that sent a hello but no request keeps the plain limit
+    /// (5 s here): the production handler keeps it open after the reply and
+    /// closes it at that limit.
+    #[test]
+    fn validator_session_hello_without_a_request_closes_at_the_idle_limit() {
+        const IDLE_MS: u64 = 5_000;
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let fleet = fleet_served(
+            "serve-hello-only",
+            IDLE_MS,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+        );
+        let hello_only = open_session(&fleet);
+        let replied = Instant::now();
+        // Only the handler holds the server end from here on.
+        kept.lock().unwrap().clear();
+        thread::sleep(Duration::from_millis(IDLE_MS / 2).saturating_sub(replied.elapsed()));
+        assert!(
+            !pooled_transport_stream_closed(&hello_only),
+            "hello-only connection closed before the idle limit"
+        );
+        let closed = || pooled_transport_stream_closed(&hello_only);
+        assert!(
+            wait_until(Duration::from_secs(60), closed),
+            "hello-only connection kept past the idle limit"
+        );
+        let none_live = || fleet.live.load(Ordering::SeqCst) == 0;
+        assert!(wait_until(Duration::from_secs(10), none_live));
+    }
+
+    /// The cap is a fixture stand-in for the per-address limit of an address
+    /// outside the topology (4), not the production accept loop: the handlers
+    /// of connections that sent a hello but no request end at the plain limit
+    /// (15 s here), so a cap of 4 running handlers frees and a new connection
+    /// from the same address gets its session.
+    #[test]
+    fn validator_session_hello_only_handlers_end_at_the_idle_limit_and_free_a_cap_of_4() {
+        let limit = transport_address_limits(0, 2).address_connections;
+        assert_eq!(limit, 4);
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let fleet = fleet_capped(
+            "serve-hello-cap",
+            15_000,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+            None,
+            Some(limit),
+        );
+        let hello_only: Vec<_> = thread::scope(|scope| {
+            let opening: Vec<_> = (0..limit)
+                .map(|_| scope.spawn(|| open_session(&fleet)))
+                .collect();
+            opening.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(fleet.live.load(Ordering::SeqCst), limit);
+        let over = TcpStream::connect(&fleet.address).unwrap();
+        let over_closed = || pooled_transport_stream_closed(&over);
+        assert!(
+            wait_until(Duration::from_secs(10), over_closed),
+            "connection over the cap served"
+        );
+        kept.lock().unwrap().clear();
+        let none_live = || fleet.live.load(Ordering::SeqCst) == 0;
+        assert!(
+            wait_until(Duration::from_secs(90), none_live),
+            "hello-only connections hold the cap past the idle limit"
+        );
+        assert!(hello_only.iter().all(pooled_transport_stream_closed));
+        let _next = open_session(&fleet);
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), limit + 1);
     }
 
     /// Both ends of a session connection probe a silent peer: the production
@@ -3441,6 +3653,123 @@ mod validator_session_serve_tests {
         assert_eq!(send(&fleet, "after").unwrap(), "echo after");
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
         assert!(fleet.refusals.lock().unwrap().is_empty());
+    }
+
+    /// A file the service cannot write to: every event write fails.
+    fn unwritable_event_log(label: &str) -> std::fs::File {
+        let path = std::env::temp_dir().join(format!(
+            "postfiat-session-log-{label}-{}.jsonl",
+            std::process::id()
+        ));
+        fs::write(&path, b"").unwrap();
+        std::fs::File::open(path).unwrap()
+    }
+
+    /// The production listener answers the hello and then cannot write its
+    /// event log: the session stays open and the next request on that
+    /// connection is answered, sealed, without a second hello. The request is
+    /// refused (the test hook `REQUEST_ERRORS`), as the fleet's directories
+    /// hold no chain to vote on; a refusal ends the connection by design.
+    #[test]
+    fn validator_session_listener_keeps_the_session_when_its_event_log_fails() {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let fleet = fleet_logged(
+            "serve-log-fails",
+            10_000,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+            Some(unwritable_event_log("serve")),
+        );
+        let mut stream = TcpStream::connect(&fleet.address).unwrap();
+        let mut channel = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V1,
+            |hello| {
+                transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        // Only the handler holds the server end from here on.
+        kept.lock().unwrap().clear();
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !pooled_transport_stream_closed(&stream),
+            "listener closed the session after the hello"
+        );
+        REQUEST_ERRORS
+            .lock()
+            .unwrap()
+            .insert(fleet.dialer.with_file_name("validator-1"), "refused in test");
+        let request = serde_json::json!({
+            "schema": "postfiat-transport-block-vote-request-v1",
+        })
+        .to_string();
+        let sealed = channel.seal(request.as_bytes(), 1 << 20).unwrap();
+        let (reply, _, _) = transport_vote_exchange_on_stream(
+            &mut stream,
+            &sealed,
+            10_000,
+            None,
+            transport_session::wire_limit(1 << 20),
+        )
+        .map_err(TransportVoteExchangeError::into_message)
+        .expect("session request answered");
+        let reply = channel.open(&reply, 1 << 20).unwrap();
+        assert!(reply.contains("refused in test"), "{reply}");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    /// The dialer's session event sink cannot be written: the request on the
+    /// new session still succeeds.
+    #[test]
+    fn validator_session_dialer_request_succeeds_when_its_event_log_fails() {
+        let fleet = fleet("dial-log-fails", 10_000, false);
+        validator_session_event_sinks().lock().unwrap().insert(
+            fleet.dialer.clone(),
+            Arc::new(Mutex::new(Some(unwritable_event_log("dial")))),
+        );
+        assert_eq!(send(&fleet, "round").unwrap(), "echo round");
+        assert_eq!(send(&fleet, "again").unwrap(), "echo again");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    /// The hello is request 1 of a session; it carries requests up to
+    /// `TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION` and the next one goes
+    /// on a new session. The counter of the pooled link is set near the limit
+    /// instead of sending 4,096 requests.
+    #[test]
+    fn validator_session_request_limit_opens_a_new_session() {
+        let fleet = fleet("session-limit", 10_000, false);
+        let requests = |set: Option<u64>| {
+            let mut pool = validator_session_pool().lock().unwrap();
+            let (_, link) = pool
+                .iter_mut()
+                .find(|(id, _)| id.0 == fleet.dialer)
+                .expect("pooled session");
+            if let Some(set) = set {
+                link.requests = set;
+            }
+            link.requests
+        };
+        assert_eq!(send(&fleet, "first").unwrap(), "echo first");
+        assert_eq!(requests(None), 2, "hello and one request");
+        requests(Some(TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION - 1));
+        assert_eq!(send(&fleet, "last").unwrap(), "echo last");
+        assert_eq!(
+            requests(None),
+            TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
+        );
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+        assert_eq!(send(&fleet, "next").unwrap(), "echo next");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+        assert_eq!(requests(None), 2, "new session: hello and one request");
     }
 }
 

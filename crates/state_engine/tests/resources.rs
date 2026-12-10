@@ -340,14 +340,22 @@ fn memory_budget_charges_overlay_entries_retained_for_a_checkpoint() {
     let entry = db.memory_usage().overlay;
     assert!(entry > 160, "an entry costs its map slot and its leaf");
     db.apply(&[1, 0]).unwrap();
-    assert_eq!(db.memory_usage().overlay, entry, "the tombstone replaces it");
+    assert_eq!(
+        db.memory_usage().overlay,
+        entry,
+        "the tombstone replaces it"
+    );
     for key in 2..=20u8 {
         db.apply(&[key, 1]).unwrap();
         db.apply(&[key, 0]).unwrap();
         assert_eq!(db.memory_usage().overlay, entry * usize::from(key));
     }
     let usage = db.memory_usage();
-    assert_eq!(db.view().unwrap().rows(), rows, "the live row count is flat");
+    assert_eq!(
+        db.view().unwrap().rows(),
+        rows,
+        "the live row count is flat"
+    );
     assert_eq!(usage.index, index);
     assert_eq!(usage.overlay, 20 * entry);
     assert_eq!(usage.total(), index + 20 * entry);

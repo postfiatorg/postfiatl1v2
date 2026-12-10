@@ -1108,10 +1108,6 @@ fn pq_network_inner(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, &'static 
     postfiat_types::pq_address::network_frame(chain, &genesis)
 }
 
-fn pq_network(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, JsError> {
-    pq_network_inner(chain, genesis_hex).map_err(JsError::new)
-}
-
 fn pq_encode_address_inner(
     chain: &str,
     genesis_hex: &str,

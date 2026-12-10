@@ -1937,7 +1937,11 @@ where
 {
     let effects = orchard_authorizing_sighash_with_external_binding(domain, fee, None, bundle)?;
     let mut payload = Vec::new();
-    append_str_field(&mut payload, "schema", ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN);
+    append_str_field(
+        &mut payload,
+        "schema",
+        ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN,
+    );
     append_bytes_field(&mut payload, "bundle_effects", &effects);
     Ok(bytes_to_hex(&hash_bytes(
         ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN,
@@ -2293,8 +2297,11 @@ where
         })?;
     // The bundle's effects are final here, so the caller can sign over them
     // before the bundle itself is authorized against the caller's binding.
-    let external_binding_hash =
-        external_binding(&orchard_deposit_funding_binding(domain, fee, &unsigned_bundle)?)?;
+    let external_binding_hash = external_binding(&orchard_deposit_funding_binding(
+        domain,
+        fee,
+        &unsigned_bundle,
+    )?)?;
     let external_binding_hash = external_binding_hash.as_deref();
     let sighash = orchard_authorizing_sighash_with_external_binding(
         domain,

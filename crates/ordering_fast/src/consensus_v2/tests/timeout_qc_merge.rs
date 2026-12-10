@@ -603,7 +603,10 @@ fn timeout_then_same_view_precommit_blocked_and_commits_view1(activation: Option
     for state in states.iter().take(2) {
         let err = authorize_consensus_v2_precommit_vote(state, &domain, &validators, &qc_a0)
             .expect_err("precommit after a same-view timeout must be blocked");
-        assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+        assert!(
+            err.to_string().contains("durable cross-phase round"),
+            "{err}"
+        );
         assert!(state.locked_qc.is_none());
     }
 

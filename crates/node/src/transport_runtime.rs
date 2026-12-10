@@ -1793,8 +1793,10 @@ struct TransportValidatorRequestSlots {
 /// connection still gets to send its first request unless it has sent nothing
 /// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
 /// returns the error the read would have returned, so the caller closes it.
-/// A connection with an established validator session waits
-/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds.
+/// A validator session connection waits
+/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds,
+/// from its first sealed request after the hello on; a connection that sent a
+/// hello but no request keeps the plain limit.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
@@ -2264,6 +2266,11 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
         || error.contains("Broken pipe")
 }
 
+/// Test hook: the listener for this data directory answers each opened
+/// session request with a sealed echo and keeps the connection open.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+static SESSION_ECHO: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 #[cfg(test)]
 static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
@@ -2413,6 +2420,10 @@ fn handle_transport_validator_connection(
     let frame_limit = transport_frame_limit(&data_dir);
     #[cfg(feature = "new-devnet-accounts")]
     let mut session: Option<transport_session::Session> = None;
+    // Set once a request of an allowed kind opens with the session key. A
+    // connection that sent a hello but no request keeps the plain limit.
+    #[cfg(feature = "new-devnet-accounts")]
+    let mut session_confirmed = false;
     let mut handled_request_count = 0u64;
     loop {
         if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
@@ -2428,7 +2439,7 @@ fn handle_transport_validator_connection(
             break;
         }
         #[cfg(feature = "new-devnet-accounts")]
-        let session_open = session.is_some();
+        let session_open = session_confirmed;
         #[cfg(not(feature = "new-devnet-accounts"))]
         let session_open = false;
         let ready = wait_for_transport_validator_request(
@@ -2531,6 +2542,14 @@ fn handle_transport_validator_connection(
             ) {
                 return Err("unexpected validator vote session request".into());
             }
+            session_confirmed = true;
+            #[cfg(test)]
+            if SESSION_ECHO.lock().unwrap().contains(&data_dir) {
+                let answer = channel.seal(format!("echo {opened}").as_bytes(), frame_limit)?;
+                write_transport_frame(&mut &stream, &answer)?;
+                handled_request_count = handled_request_count.saturating_add(1);
+                continue;
+            }
             opened
         } else {
             line
@@ -2579,23 +2598,38 @@ fn handle_transport_validator_connection(
             )?;
             drop(store_lease);
             write_json_line(&mut { socket }, &reply)?;
-            let mut events = event_writer
-                .lock()
-                .map_err(|_| "transport validator service event log lock poisoned".to_string())?;
-            write_transport_validator_event(
-                &mut events,
-                &local_status,
-                &topology,
-                connection_index,
-                &kind,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            if let Some(file) = events.as_mut() {
-                write_validator_session_event(file, &local_status.node_id, &channel.peer, false)?;
+            // The peer holds the session from the reply on: a log that cannot
+            // be written must not close it, as on the dialing side.
+            let written = match event_writer.lock() {
+                Ok(mut events) => write_transport_validator_event(
+                    &mut events,
+                    &local_status,
+                    &topology,
+                    connection_index,
+                    &kind,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .and_then(|()| {
+                    events.as_mut().map_or(Ok(()), |file| {
+                        write_validator_session_event(
+                            file,
+                            &local_status.node_id,
+                            &channel.peer,
+                            false,
+                        )
+                    })
+                }),
+                Err(_) => Err("transport validator service event log lock poisoned".into()),
+            };
+            if let Err(error) = written {
+                eprintln!(
+                    "WARN validator session event from {} not written: {error}",
+                    channel.peer
+                );
             }
             set_validator_session_keepalive(&stream)?;
             session = Some(channel);
@@ -5268,6 +5302,7 @@ fn validator_session_event_sinks() -> &'static Mutex<SessionEventSinks> {
 }
 
 /// One line per validator session set-up, on both sides, to count set-ups.
+/// The line marks the handshake (hello and reply), not the first request.
 #[cfg(feature = "new-devnet-accounts")]
 fn write_validator_session_event(
     file: &mut std::fs::File,

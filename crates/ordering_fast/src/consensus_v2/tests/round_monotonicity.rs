@@ -160,7 +160,10 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         None,
     )
     .expect_err("precommit(r) -> prepare(r) must be rejected");
-    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+    assert!(
+        err.to_string().contains("durable cross-phase round"),
+        "{err}"
+    );
 
     let timed_out_after_precommit = authorize_consensus_v2_timeout_vote(
         &precommitted,
@@ -186,7 +189,10 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         &prepare_qc,
     )
     .expect_err("timeout(r) -> precommit(r) must be rejected by atomic view abort");
-    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+    assert!(
+        err.to_string().contains("durable cross-phase round"),
+        "{err}"
+    );
 
     let timed_out_only =
         authorize_consensus_v2_timeout_vote(&initial, &domain, &validators, round, None, &graph)
@@ -201,15 +207,17 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         None,
     )
     .expect_err("timeout(r) -> prepare(r) must be rejected by atomic view abort");
-    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
-    let err = authorize_consensus_v2_precommit_vote(
-        &timed_out_only,
-        &domain,
-        &validators,
-        &prepare_qc,
-    )
-    .expect_err("timeout(r) -> precommit(r) must be rejected without prior prepare");
-    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+    assert!(
+        err.to_string().contains("durable cross-phase round"),
+        "{err}"
+    );
+    let err =
+        authorize_consensus_v2_precommit_vote(&timed_out_only, &domain, &validators, &prepare_qc)
+            .expect_err("timeout(r) -> precommit(r) must be rejected without prior prepare");
+    assert!(
+        err.to_string().contains("durable cross-phase round"),
+        "{err}"
+    );
 
     let precommit_qc = certify_consensus_v2_votes(
         &domain,
@@ -299,9 +307,13 @@ fn timeout_then_same_view_precommit_is_blocked_atomic_view_abort() {
     assert!(timed_out.locked_qc.is_none());
 
     // Delayed prepare_qc for r0 arrives after timeout(r0, None): MUST be blocked.
-    let err = authorize_consensus_v2_precommit_vote(&timed_out, &domain, &validators, &prepare_qc_a)
-        .expect_err("timeout(r, None) -> precommit(r, prepare_qc) must be blocked");
-    assert!(err.to_string().contains("durable cross-phase round"), "{err}");
+    let err =
+        authorize_consensus_v2_precommit_vote(&timed_out, &domain, &validators, &prepare_qc_a)
+            .expect_err("timeout(r, None) -> precommit(r, prepare_qc) must be blocked");
+    assert!(
+        err.to_string().contains("durable cross-phase round"),
+        "{err}"
+    );
 
     // Because atomic view abort prevented a post-timeout lock at r0, the validator
     // remains unlocked and can immediately prepare and precommit a fresh block B at r1.

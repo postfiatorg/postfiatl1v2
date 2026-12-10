@@ -132,11 +132,11 @@ pub use verify::{
     orchard_action_from_authorized_bundle_with_external_binding, orchard_anchor_from_commitments,
     orchard_authorizing_sighash, orchard_authorizing_sighash_with_external_binding,
     orchard_build_output_action, orchard_build_output_action_test_vector,
-    orchard_build_output_action_with_external_binding, orchard_build_output_action_with_funding_binding,
-    orchard_deposit_funding_binding, orchard_deposit_funding_binding_for_action,
-    ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN, orchard_build_spend_action,
+    orchard_build_output_action_with_external_binding,
+    orchard_build_output_action_with_funding_binding, orchard_build_spend_action,
     orchard_build_withdraw_action, orchard_bundle_from_action,
     orchard_default_address_from_full_viewing_key, orchard_default_address_from_spending_key,
+    orchard_deposit_funding_binding, orchard_deposit_funding_binding_for_action,
     orchard_empty_anchor, orchard_frontier_snapshot_append_commitments,
     orchard_frontier_snapshot_from_commitments, orchard_full_viewing_key_from_spending_key,
     orchard_merkle_witness_from_commitments, orchard_scan_encrypted_outputs_with_full_viewing_key,
@@ -158,7 +158,8 @@ pub use verify::{
     VerifiedAssetOrchardPricingClaim, VerifiedAssetOrchardPrivateEgress,
     VerifiedAssetOrchardPrivatePrimaryIssue, VerifiedAssetOrchardSwap, VerifiedOrchardBundle,
     VerifiedShieldedSwap, DEFAULT_MAX_ORCHARD_ACTIONS, ORCHARD_AUTHORIZING_SIGHASH_DOMAIN,
-    ORCHARD_MEMO_BYTES, ORCHARD_RAW_ADDRESS_BYTES, POSTFIAT_ORCHARD_COIN_TYPE,
+    ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN, ORCHARD_MEMO_BYTES, ORCHARD_RAW_ADDRESS_BYTES,
+    POSTFIAT_ORCHARD_COIN_TYPE,
 };
 
 pub const CRATE_PURPOSE: &str = "Orchard/Halo2 shielded pool adapter boundary";
