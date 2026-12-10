@@ -47,8 +47,12 @@ median to 3.6 s, with a tail of its own (p90 15.9 s).
 - **Six machines** (DigitalOcean `s-4vcpu-8gb`, 4 vCPU, 8 GB): two in New York (nyc1),
   two in London (lon1), two in Singapore (sgp1). Amsterdam (ams3), used on 8 and
   9 December, lost 4-12 % of packets this morning (also between its own two machines;
-  a new Amsterdam machine lost 15-25 %), so London took its place. Round trip New
-  York-London 66-69 ms, London-Singapore and New York-Singapore 150-250 ms.
+  a new Amsterdam machine lost 15-25 %), so London took its place; these loss and
+  round-trip figures are as read during the run with ping. Round trip New
+  York-London 66-69 ms, London-Singapore and New York-Singapore 150-250 ms. A first
+  run of fbbf809df on the Amsterdam layout (16.7 min) was set aside because of the
+  packet loss at that site: 42 blocks, 4 view changes, 4 stalls of 91-92 s, round
+  median 4,378 ms.
 - **25 machines**, one validator each: 10 DigitalOcean `s-4vcpu-8gb` (4 vCPU; New York
   4, London 3, Singapore 3) and 15 Hetzner (Ashburn 5 and Hillsboro 1 `cpx21`, 3
   shared vCPU, 4 GB; Nuremberg 5 and Singapore 4 `ccx13`, 2 dedicated vCPU, 8 GB).
@@ -83,7 +87,7 @@ median to 3.6 s, with a tail of its own (p90 15.9 s).
 | outbox resume | 74.0 | 39.8 | 71 |
 | time between blocks, median / p90 | 10,214 / 14,972 | 8,834.5 / 17,909 | 12,091 / 13,176 |
 | first block after start | 18.7 s | 17.8 s | 20.2 s |
-| link set-ups (captures) | 43 | 78 | 30 |
+| link set-ups that got an answer (started) | 43 (43) | 78 (79) | 30 (30) |
 | accepted hellos per responder | 5/5/5/13/10/5 | 5/5/5/21/26/16 | 5 each |
 
 Part medians in ms. The certificate time contains the precommit votes
@@ -96,11 +100,10 @@ were opened again.
 
 - `main` (9e06a5f97) with the relay change and its repairs and #630's head merged in
   (4b5411a4e), both settings on. Same cities, size and settings; four of the six
-  machines were new (four of the earlier machines were deleted by an operator error
-  just before the run), so this run is not on exactly the same machines as the two
-  above.
+  machines were replaced before that run, so this run is not on exactly the same
+  machines as the two above.
 - 136 blocks in 20.2 min; all six agree at height 136; no view change, no stall;
-  31 link set-ups. Round median 2,877 ms (p10 2,217, p90 3,335, max 11,738); prepare
+  31 link set-ups that got an answer (32 started). Round median 2,877 ms (p10 2,217, p90 3,335, max 11,738); prepare
   vote requests 1,085; certificate 1,260 (precommit 1,088); proposal 147; local apply
   175. Time between blocks median 8.8 s, p90 9.8 s; spread of validators entering a
   height at most 3.2 s (15.3 s on `main`).
@@ -127,7 +130,8 @@ were opened again.
   (`transport_runtime.rs:2672`), and a new session costs two link-key signatures.
 - Shape: about every 60 s a burst of 10-20 s with five threads at about 40 % each
   (2.2 of 4 cores); between bursts under one core, one second of 20-90 % per round.
-  Eight bursts in five minutes, after the blocks of the two Singapore proposers.
+  Eight groups of five signing threads in five windows in five minutes, after the
+  blocks of the two Singapore proposers.
   Rounds validator-0 proposed during a burst: 4.3-4.8 s; outside: about 2.7 s.
 - Hashing published store files again (`publication::verify_file`): 6.2 %.
 - Disk syncs: fsync and fdatasync together about 100-200 ms of waiting per minute.
@@ -145,7 +149,7 @@ were opened again.
   after the start; 5 stalls (after heights 1, 12, 18, 19, 20: 90, 103, 418, 161,
   83 s); 8 view changes on every validator; `proposal_failed` "insufficient consensus
   v2 votes" on six proposers.
-- Links: 618 set-ups in the captures, 456 complete; accepted hellos per responder
+- Links: 618 set-ups that got an answer (712 started), 456 complete; accepted hellos per responder
   16-50 (24 is one per peer).
 - CPU: on validator-1 (New York, 4 vCPU) at 10:32 UTC about 3 of 4 cores busy, 94.6 %
   of it SHA-2 and SLH-DSA. Load averages read once (1, 5, 15 minutes):
@@ -159,7 +163,7 @@ were opened again.
 ### 25 validators, second run: the attendance relay over the open session (first version)
 
 - Same machines, settings and length; the build of the first 25 run with three
-  further commits merged in (the parsed link key kept in memory; a session kept
+  further commits merged in (binary 412c2c2aa; the parsed link key kept in memory; a session kept
   open after a refused request; the attendance relay sent over the open session,
   setting `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session` on all 25). This was the
   first version; four repairs came after the run (a refusal that could close the
@@ -168,8 +172,8 @@ were opened again.
 - 69 blocks in 20.6 min; all 25 agree at height 52; one validator 16 blocks behind
   at the stop (182 accepted hellos). Round median 3,588 ms (p10 2,858, p90 15,903);
   prepare vote requests 1,296 ms; certificate 1,424 (precommit 1,234). Time between
-  blocks median 11.1 s, p90 22.3 s; 4 stalls of 74-91 s; 959 link set-ups in the
-  captures.
+  blocks median 11.1 s, p90 22.3 s; 4 stalls of 74-91 s; 959 link set-ups that
+  got an answer in the captures (1,277 started).
 - Relay failures on the senders: 180 "returned empty frame" (157 of them from the
   lagging validator), 52 "connection reset" (50 of them relays to it), 59 refusals
   ("store busy" while the receiver saved the same block). A relay that is received
@@ -177,24 +181,24 @@ were opened again.
   measured; the failures concentrate on one validator.
 - CPU on validator-1 (New York) at 6.8 min: about 1.2 of 4 cores busy (60 s,
   6,890 samples at 99 Hz), still 90 % SHA-2 and SLH-DSA, now from the link set-ups.
-  Load (1-minute average every 30 s) on the New York machines: bursts to 12-16 about
-  every 3 minutes, 0.5-3 between.
+  Load (1-minute average every 30 s) on the New York machines: bursts to 12-16 every
+  3-6 minutes, 0.5-3 between.
 - Compared with the first 25 run: 3.6 s against 16.0 s at the median. Most of the
   first run's round was the relay signatures.
 
 ### 25 validators, third run: the session hello signed with the ML-DSA-87 vote key
 
 - Same machines, settings and length; the build of the first 25 run with #630's head
-  (c72678440, the hello signed with the validator's ML-DSA-87 vote key; tested, not
+  (c72678440, binary b77283a08; the hello signed with the validator's ML-DSA-87 vote key; tested, not
   yet read by a second reader) merged in without any hand edit, and
   `POSTFIAT_VALIDATOR_SESSION_HELLO=v2` on all 25; none of the relay commits.
 - 72 blocks in 20.7 min; all 25 agree at height 71 (24 reached 72 before the stop);
-  one view change per validator. First block 12.7 s after the start (first run:
+  one view change on 24 of the 25 validators, none on the other. First block 12.7 s after the start (first run:
   90.4 s).
 - Round median 3,636 ms (p10 2,724, p90 21,296, max 37,638); prepare vote requests
   1,533 ms; certificate 1,506 (precommit 1,276); proposal 198; local apply 138.
   Time between blocks median 10.7 s, p90 34.8 s; 9 stalls of 32-79 s. 2,589 link
-  set-ups in the captures (sessions still close after any refused request; each
+  set-ups that got an answer in the captures (2,755 started; sessions still close after any refused request; each
   set-up is now cheap).
 - CPU on validator-1 (New York) at 9.5 min: about 1.1 of 4 cores busy (6,741
   samples), 92 % SHA-2 and SLH-DSA, now only from the attendance relay signatures.
@@ -207,7 +211,8 @@ were opened again.
 ### 25 validators, fourth run: the repaired relay change and the ML-DSA-87 hello together
 
 - Same machines, settings and length; the build of the first 25 run with #630's
-  head (c72678440) and the relay change with its repairs merged in (seven commits:
+  head (c72678440) and the relay change with its repairs merged in (binary 2843a5f92;
+  seven commits:
   the parsed link key in memory, sessions kept through refusals, the relay over the
   open session, and four repairs); `POSTFIAT_VALIDATOR_SESSION_HELLO=v2` and
   `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session` on all 25.
@@ -216,9 +221,10 @@ were opened again.
 - Round median 3,115 ms (p10 2,210, p90 4,757, max 12,611); prepare vote requests
   944 ms; certificate 1,171 (precommit 958); proposal 241; local apply 144. Time
   between blocks median 10.1 s, p90 12.3 s, max 20.1 s.
-- Links: 614 set-ups in the captures, all complete (about one per direction per
-  pair; none opened again).
-- Load (1-minute average every 30 s): at most 1.3-2.9 on the five recorded machines
+- Links: 614 set-ups that got an answer (622 started), all complete. 600 of them are
+  the first set-up of each of the 600 directed pairs; 14 are repeats on 11 pairs,
+  eight of them at about minute 18 (17.7-18.3 minutes).
+- Load (1-minute average every 30 s): at most 1.3-2.2 on the five recorded machines
   (first run: 16 and rising; hello only: up to 81).
 - CPU on validator-1 (New York) at 9.5 min: about 0.5 of 4 cores busy (60 s, 2,824
   samples at 99 Hz). No SLH-DSA function and no SHA-512 appears in the sample (both
@@ -226,14 +232,14 @@ were opened again.
   SHA-256 compression, whose callers this flat sample did not record. The same code
   on six machines, profiled with call stacks (below), shows that SHA-256 time coming
   from the store's re-hashing of its published files, not from SLH-DSA.
-- Relay refusals reported by the senders: 108 "store busy" (the receiver was saving
-  the same block).
+- Relay refusals reported by the senders: 114 "store busy" (108, plus 6 "admit
+  failed"; the receiver was saving the same block).
 
 | 25 validators, 20 min each | blocks | round median | round p90 | between blocks, median / p90 | view changes |
 |---|---|---|---|---|---|
 | 289e1e1b1 | 20 | 16.0 s | 31.4 s | 22.8 s / 108.6 s | 8 |
 | + relay change, first version | 69 | 3.6 s | 15.9 s | 11.1 s / 22.3 s | 4-5 |
-| + ML-DSA-87 hello only | 72 | 3.6 s | 21.3 s | 10.7 s / 34.8 s | 1 |
+| + ML-DSA-87 hello only | 72 | 3.6 s | 21.3 s | 10.7 s / 34.8 s | 1 (24 of 25) |
 | + repaired relay change and the hello | 117 | 3.1 s | 4.8 s | 10.1 s / 12.3 s | 0 |
 
 ## The way from 2.75 s toward 1.5 s
@@ -299,7 +305,7 @@ and `mpstat -P ALL 1`; the 60 s samples with `perf record -F 99 -p <node pid>`.
 - The profile's call stacks were cut above the SLH-DSA library by the unwinder; the
   caller comes from the code, not from the profile.
 - The share of the round that is local work against waiting was not split by timers
-  inside the voting steps; the round's own timers leave about 0.3 s unattributed.
+  inside the voting steps; the round's own timers leave about 0.24 s unattributed.
 - The first 25-validator run has no load curve and no full profile.
 
 ## Seen in the logs
