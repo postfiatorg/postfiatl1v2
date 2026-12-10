@@ -2,6 +2,9 @@ pub const SOLANA_USDC_ROUTE: &str = "solana-mainnet-usdc-v1";
 pub const SOLANA_DEPOSIT_PROOF: &str = "sp1-solana-alpenglow-finality-v1";
 pub const SOLANA_HANDOFF_PROOF: &str = "sp1-solana-alpenglow-handoff-v1";
 pub const SOLANA_ACTIVATION_HEIGHT: &str = "solana_bridge_activation_height";
+/// Maximum Solana epoch lag accepted for historical handoffs and deposit
+/// certificates once `solana_epoch_history_bounds_v1` is active.
+pub const MAX_EPOCH_LAG: u64 = 16;
 
 pub fn solana_source_series_id(chain_id: &str, asset: &str, bucket: &str) -> String {
     hash_hex_domain("postfiat.pfusdc.solana.source_series.v1",
@@ -192,6 +195,7 @@ pub const SOLANA_DEPOSIT_JOURNAL_V3_ANCESTRY: &[u8; 8] = b"PFSOLDP4";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolanaDepositPublicValues {
     pub root_recipient_format: bool,
+    pub fast_finality: bool,
     pub certificate_slot: u64,
     pub validator_set_hash: String,
     pub total_stake: u128,
@@ -213,6 +217,7 @@ impl SolanaDepositPublicValues {
         if header[56] > 1 {
             return Err("invalid Solana deposit domain or finality flag".into());
         }
+        let fast_finality = header[56] == 1;
         let slot = u64::from_le_bytes(header[57..65].try_into().unwrap());
         let (root_recipient_format, ancestry) = match &header[..8] {
             b"PFSOLDP1" => (false, false),
@@ -292,6 +297,7 @@ impl SolanaDepositPublicValues {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             root_recipient_format,
+            fast_finality,
             certificate_slot,
             validator_set_hash: bytes_to_lower_hex(&header[8..40]),
             total_stake: u128::from_le_bytes(header[40..56].try_into().unwrap()),
@@ -378,13 +384,42 @@ impl SolanaRouteState {
         if self.client.epoch == epoch { Some(&self.client) } else { self.epoch_history.get(&epoch) }
     }
 
+    /// Prune `epoch_history` entries strictly older than
+    /// `self.client.epoch.saturating_sub(MAX_EPOCH_LAG)`, while retaining the
+    /// governed route anchor so `validate_asset_state` keeps its anchor
+    /// invariant whenever `epoch_history` is non-empty. Stale deposits
+    /// targeting the retained anchor epoch are rejected in execution.
+    pub fn prune_epoch_history(&mut self) {
+        if self.epoch_history.is_empty() {
+            return;
+        }
+        let anchor_epoch = self.profile.solana.as_ref().map(|pins| pins.anchor.epoch);
+        let min_retained_epoch = self.client.epoch.saturating_sub(MAX_EPOCH_LAG);
+        self.epoch_history
+            .retain(|&epoch, _| epoch >= min_retained_epoch || anchor_epoch == Some(epoch));
+    }
+
     /// Called only after the governed handoff program proof verifies. Rebuild a
     /// missing historical set forward from a previously authenticated predecessor.
     /// Historical handoffs cannot move the live client. A refinement must also
     /// agree with an already authenticated successor.
     pub fn apply_verified_handoff(&mut self, journal: &[u8]) -> Result<(), String> {
+        self.apply_verified_handoff_with_bounds(journal, false)
+    }
+
+    /// Apply a verified handoff proof, optionally enforcing `MAX_EPOCH_LAG`
+    /// bounds and deterministic `epoch_history` pruning once
+    /// `solana_epoch_history_bounds_v1` is active.
+    pub fn apply_verified_handoff_with_bounds(
+        &mut self,
+        journal: &[u8],
+        enforce_epoch_lag_bounds: bool,
+    ) -> Result<(), String> {
         let epoch = u64::from_le_bytes(journal.get(59..67).ok_or("truncated Solana handoff")?.try_into().unwrap());
         if epoch < self.client.epoch {
+            if enforce_epoch_lag_bounds && epoch < self.client.epoch.saturating_sub(MAX_EPOCH_LAG) {
+                return Err("historical Solana handoff epoch exceeds MAX_EPOCH_LAG".into());
+            }
             let prior = self.epoch_history.get(&epoch)
                 .or_else(|| epoch.checked_sub(1).and_then(|e| self.epoch_history.get(&e)))
                 .ok_or("missing authenticated historical predecessor")?;
@@ -395,12 +430,18 @@ impl SolanaRouteState {
                 return Err("historical handoff differs from the authenticated successor".into());
             }
             self.epoch_history.insert(epoch, next);
+            if enforce_epoch_lag_bounds {
+                self.prune_epoch_history();
+            }
         } else {
             let next = self.handoff_successor(journal)?;
             if !self.epoch_history.is_empty() && next.epoch > self.client.epoch {
                 self.epoch_history.insert(self.client.epoch, self.client.clone());
             }
             self.client = next;
+            if enforce_epoch_lag_bounds {
+                self.prune_epoch_history();
+            }
         }
         Ok(())
     }

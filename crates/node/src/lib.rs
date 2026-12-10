@@ -64,7 +64,7 @@ use postfiat_crypto_provider::{
 };
 use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
 use postfiat_execution::{
-    apply_asset_orchard_private_primary_issue_route_transition,
+    apply_asset_orchard_private_primary_issue_route_transition_with_compatibility,
     apply_asset_orchard_private_primary_redeem_route_transition,
     asset_transaction_destination_addresses, asset_transaction_state_expansion_fee,
     asset_transaction_state_expansion_fee_with_compatibility, asset_transaction_tx_id,
@@ -92,7 +92,8 @@ use postfiat_execution::{
     nft_transaction_state_expansion_fee, nft_transaction_tx_id, nft_transaction_weight_bytes,
     nft_transfer_issuer_fee_terms, offer_transaction_tx_id, offer_transaction_weight_bytes,
     payment_v2_destination_addresses, payment_v2_state_expansion_fee, payment_v2_tx_id,
-    payment_v2_weight_bytes, pftl_uniswap_route_state_hash, required_vault_bridge_settlement_atoms,
+    payment_v2_weight_bytes, pftl_uniswap_route_state_hash,
+    required_vault_bridge_settlement_atoms_with_mode,
     simulate_vault_bridge_deposit_claim, transfer_destination_addresses,
     transfer_state_expansion_fee, transfer_tx_id, transfer_weight_bytes,
     validate_atomic_swap_market_binding, AssetExecutionCompatibility, ACCOUNT_RESERVE,
@@ -101,7 +102,8 @@ use postfiat_execution::{
 };
 #[cfg(test)]
 use postfiat_execution::{
-    destination_address_rejection, execute_asset_transaction_with_compatibility,
+    apply_asset_orchard_private_primary_issue_route_transition, destination_address_rejection,
+    execute_asset_transaction_with_compatibility,
 };
 #[cfg(test)]
 use postfiat_execution::{execute_asset_transaction, TRUSTLINE_STATE_EXPANSION_FEE};

@@ -938,6 +938,11 @@ pub struct AssetExecutionCompatibility {
     pub fastpay_recovery_v2_activation_height: Option<u64>,
     /// Escrow v2 enforces hash conditions at creation and expiry at finish.
     pub escrow_security_v2_activation_height: Option<u64>,
+    /// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement.
+    pub solana_epoch_history_bounds_v1_activation_height: Option<u64>,
+    /// NAVCoin strict valuation-unit scaling (`usdc`/`micro_usd` fixed at `10^6`,
+    /// rejecting unknown/overflowing valuation units instead of 1:1 fallback).
+    pub navcoin_valuation_scale_v1_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -1039,6 +1044,8 @@ impl AssetExecutionCompatibility {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
         }
     }
 
@@ -1088,6 +1095,8 @@ impl AssetExecutionCompatibility {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
         }
     }
 
@@ -1137,6 +1146,8 @@ impl AssetExecutionCompatibility {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
         }
     }
 
@@ -1186,6 +1197,8 @@ impl AssetExecutionCompatibility {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
         }
     }
 
@@ -1235,6 +1248,8 @@ impl AssetExecutionCompatibility {
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
+            solana_epoch_history_bounds_v1_activation_height: None,
+            navcoin_valuation_scale_v1_activation_height: None,
         }
     }
 
@@ -1599,6 +1614,49 @@ impl AssetExecutionCompatibility {
     ) -> Self {
         self.escrow_security_v2_activation_height = activation_height;
         self
+    }
+
+    pub const fn with_solana_epoch_history_bounds_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.solana_epoch_history_bounds_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn solana_epoch_history_bounds_v1_active(
+        &self,
+        genesis: &Genesis,
+        block_height: u64,
+    ) -> bool {
+        genesis
+            .solana_epoch_history_bounds_v1_activation_height
+            .or(self.solana_epoch_history_bounds_v1_activation_height)
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_navcoin_valuation_scale_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.navcoin_valuation_scale_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn navcoin_valuation_scale_v1_active(&self, block_height: u64) -> bool {
+        self.navcoin_valuation_scale_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub fn navcoin_valuation_scale_v1_active_for_genesis(
+        &self,
+        genesis: &Genesis,
+        block_height: u64,
+    ) -> bool {
+        genesis
+            .navcoin_valuation_scale_v1_activation_height
+            .or(self.navcoin_valuation_scale_v1_activation_height)
+            .is_some_and(|a| a > 0 && block_height >= a)
     }
 }
 
@@ -2535,7 +2593,13 @@ fn apply_asset_operation(
                     }
                 }
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-                    let overlay = nav_subscription_reserve_overlay(ledger, &nav_asset)?;
+                    let strict_valuation_scale = compatibility
+                        .navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height);
+                    let overlay = nav_subscription_reserve_overlay_with_mode(
+                        ledger,
+                        &nav_asset,
+                        strict_valuation_scale,
+                    )?;
                     let verified_net_assets_for_sp1 = if let Some(overlay) = overlay.as_ref() {
                         operation
                             .verified_net_assets
@@ -2583,7 +2647,13 @@ fn apply_asset_operation(
                     }
                 }
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
-                    let overlay = nav_subscription_reserve_overlay(ledger, &nav_asset)?;
+                    let strict_valuation_scale = compatibility
+                        .navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height);
+                    let overlay = nav_subscription_reserve_overlay_with_mode(
+                        ledger,
+                        &nav_asset,
+                        strict_valuation_scale,
+                    )?;
                     let proof_verified_net_assets = if let Some(overlay) = overlay.as_ref() {
                         operation
                             .verified_net_assets
@@ -3523,7 +3593,14 @@ fn apply_asset_operation(
                 )?
             };
             if operation.has_vault_bridge_settlement() {
-                apply_nav_mint_vault_bridge_settlement(ledger, &nav_asset, operation, block_height)?;
+                apply_nav_mint_vault_bridge_settlement(
+                    genesis,
+                    ledger,
+                    &nav_asset,
+                    operation,
+                    block_height,
+                    compatibility,
+                )?;
             }
             apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
             b23_facility_credit_minted_inventory(ledger, operation, block_height, compatibility)?;
@@ -4134,7 +4211,13 @@ fn apply_asset_operation(
                     "pftl_uniswap_order_reserve transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_order_reserve(ledger, operation, block_height)
+            apply_pftl_uniswap_order_reserve(
+                genesis,
+                ledger,
+                operation,
+                block_height,
+                compatibility,
+            )
         }
         AssetTransactionOperation::PftlUniswapOrderRelease(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4167,7 +4250,13 @@ fn apply_asset_operation(
                     genesis, ledger, route,
                 )?;
             }
-            apply_pftl_uniswap_primary_subscribe_v2(ledger, operation, block_height, compatibility)
+            apply_pftl_uniswap_primary_subscribe_v2(
+                genesis,
+                ledger,
+                operation,
+                block_height,
+                compatibility,
+            )
         }
         AssetTransactionOperation::PftlUniswapRedemptionFund(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4189,7 +4278,13 @@ fn apply_asset_operation(
                     "pftl_uniswap_primary_redeem transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_primary_redeem(ledger, operation, block_height, compatibility)
+            apply_pftl_uniswap_primary_redeem(
+                genesis,
+                ledger,
+                operation,
+                block_height,
+                compatibility,
+            )
         }
         AssetTransactionOperation::PftlUniswapRouteEpochAdvance(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4236,7 +4331,7 @@ fn apply_asset_operation(
                 ledger,
                 operation,
                 block_height,
-                compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,
+                compatibility,
             )
         }
         AssetTransactionOperation::PftlUniswapDestinationConsume(operation) => {

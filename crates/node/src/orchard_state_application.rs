@@ -2190,10 +2190,11 @@ fn apply_asset_orchard_private_primary_action_to_state(
             compatibility,
         )
     } else {
-        apply_asset_orchard_private_primary_issue_route_transition(
+        apply_asset_orchard_private_primary_issue_route_transition_with_compatibility(
             &mut trial_ledger,
             payload,
             block_height,
+            compatibility,
         )
     };
     if let Err((code, message)) = transition {

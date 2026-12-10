@@ -955,6 +955,12 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_escrow_security_v2_activation_height(
             postfiat_types::escrow_security_v2_activation_height(genesis, governance),
         )
+        .with_solana_epoch_history_bounds_v1_activation_height(
+            postfiat_types::solana_epoch_history_bounds_v1_activation_height(genesis, governance),
+        )
+        .with_navcoin_valuation_scale_v1_activation_height(
+            postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -1020,6 +1026,12 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_escrow_security_v2_activation_height(
             postfiat_types::escrow_security_v2_activation_height(genesis, governance),
+        )
+        .with_solana_epoch_history_bounds_v1_activation_height(
+            postfiat_types::solana_epoch_history_bounds_v1_activation_height(genesis, governance),
+        )
+        .with_navcoin_valuation_scale_v1_activation_height(
+            postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
 }
 
@@ -3170,11 +3182,17 @@ fn execute_governance_actions(
                     if predecessor.is_some() {
                         epoch_history.insert(pins.anchor.epoch, pins.anchor.clone());
                     }
-                    let route = postfiat_types::SolanaRouteState {
+                    let mut route = postfiat_types::SolanaRouteState {
                         profile: activation.profile.clone(),
                         client,
                         epoch_history,
                     };
+                    let bounds_activation = genesis
+                        .and_then(|g| g.solana_epoch_history_bounds_v1_activation_height)
+                        .or_else(|| governance.solana_epoch_history_bounds_v1_activation_height());
+                    if bounds_activation.is_some_and(|a| a > 0 && block_height >= a) {
+                        route.prune_epoch_history();
+                    }
                     if ledger.solana_route.is_none() {
                         ledger.solana_route = postfiat_types::ledger_option(Some(route));
                     } else {
@@ -3761,6 +3779,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_escrow_security_v2_activation_height",
             "escrow-security-v2",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+            "invalid_solana_epoch_history_bounds_v1_activation_height",
+            "solana-epoch-history-bounds-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+            "invalid_navcoin_valuation_scale_v1_activation_height",
+            "navcoin-valuation-scale-v1",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -4107,6 +4135,16 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => governance
             .escrow_security_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .solana_epoch_history_bounds_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT => governance
+            .navcoin_valuation_scale_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance

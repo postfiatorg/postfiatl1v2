@@ -139,6 +139,13 @@ pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_pruning_v1_activation_height";
 pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
     "escrow_security_v2_activation_height";
+/// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement gate.
+pub const GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT: &str =
+    "solana_epoch_history_bounds_v1_activation_height";
+/// NAVCoin strict valuation-unit scaling gate: fixed `10^6` for `usdc`/`micro_usd`
+/// and explicit rejection of unknown/overflowing valuation units.
+pub const GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_valuation_scale_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -2094,6 +2101,18 @@ impl GovernanceState {
 
     pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT)
+    }
+
+    pub fn solana_epoch_history_bounds_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn navcoin_valuation_scale_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
+        )
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

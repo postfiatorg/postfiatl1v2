@@ -162,18 +162,46 @@ fn valuation_unit_scale(valuation_unit: &str, asset_precision: u8) -> Option<u12
     }
 }
 
-fn vault_bridge_atoms_to_nav_value(
+/// Strict valuation-unit scale active from `navcoin_valuation_scale_v1`:
+/// - `usd_1e<N>` -> `10^N` (rejects empty/non-digit/overflowing exponents)
+/// - `usdc` | `micro_usd` -> fixed `10^6` (`1_000_000`), independent of
+///   `settlement_asset.precision`
+/// - Any unknown unit -> explicit error (no silent 1:1 fallback).
+pub fn valuation_unit_scale_strict(valuation_unit: &str) -> Result<u128, String> {
+    let unit = valuation_unit.trim().to_ascii_lowercase();
+    if let Some(scale) = unit.strip_prefix("usd_1e") {
+        if scale.is_empty() || !scale.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid valuation unit `{valuation_unit}`: expected non-negative integer exponent after `usd_1e`"
+            ));
+        }
+        let exponent = scale.parse::<u32>().map_err(|_| {
+            format!("invalid valuation unit `{valuation_unit}`: exponent out of range")
+        })?;
+        return 10_u128.checked_pow(exponent).ok_or_else(|| {
+            format!("invalid valuation unit `{valuation_unit}`: scale 10^{exponent} overflows u128")
+        });
+    }
+    match unit.as_str() {
+        "usdc" | "micro_usd" => Ok(1_000_000),
+        _ => Err(format!("unsupported valuation unit `{valuation_unit}`")),
+    }
+}
+
+fn vault_bridge_atoms_to_nav_value_with_mode(
     amount_atoms: u64,
     nav_valuation_unit: &str,
     settlement_valuation_unit: &str,
     settlement_asset_precision: u8,
+    strict_valuation_scale: bool,
 ) -> Result<u64, (&'static str, String)> {
     let amount_atoms = u128::from(amount_atoms);
-    let value = match (
-        valuation_unit_scale(nav_valuation_unit, settlement_asset_precision),
-        valuation_unit_scale(settlement_valuation_unit, settlement_asset_precision),
-    ) {
-        (Some(nav_scale), Some(settlement_scale)) if nav_scale != settlement_scale => {
+    let value = if strict_valuation_scale {
+        let nav_scale = valuation_unit_scale_strict(nav_valuation_unit)
+            .map_err(|detail| ("invalid_nav_valuation_unit", detail))?;
+        let settlement_scale = valuation_unit_scale_strict(settlement_valuation_unit)
+            .map_err(|detail| ("invalid_nav_valuation_unit", detail))?;
+        if nav_scale != settlement_scale {
             amount_atoms.checked_mul(nav_scale).ok_or_else(|| {
                 (
                     "nav_subscription_overlay_overflow",
@@ -181,8 +209,25 @@ fn vault_bridge_atoms_to_nav_value(
                         .to_string(),
                 )
             })? / settlement_scale
+        } else {
+            amount_atoms
         }
-        _ => amount_atoms,
+    } else {
+        match (
+            valuation_unit_scale(nav_valuation_unit, settlement_asset_precision),
+            valuation_unit_scale(settlement_valuation_unit, settlement_asset_precision),
+        ) {
+            (Some(nav_scale), Some(settlement_scale)) if nav_scale != settlement_scale => {
+                amount_atoms.checked_mul(nav_scale).ok_or_else(|| {
+                    (
+                        "nav_subscription_overlay_overflow",
+                        "nav subscription overlay valuation-scale conversion would overflow"
+                            .to_string(),
+                    )
+                })? / settlement_scale
+            }
+            _ => amount_atoms,
+        }
     };
     u64::try_from(value).map_err(|_| {
         (
@@ -233,7 +278,27 @@ pub fn required_vault_bridge_settlement_atoms(
     settlement_valuation_unit: &str,
     settlement_asset_precision: u8,
 ) -> Result<u64, (&'static str, String)> {
-    vault_bridge_settlement_atoms(
+    required_vault_bridge_settlement_atoms_with_mode(
+        amount_atoms,
+        nav_asset_precision,
+        nav_per_unit,
+        nav_valuation_unit,
+        settlement_valuation_unit,
+        settlement_asset_precision,
+        false,
+    )
+}
+
+pub fn required_vault_bridge_settlement_atoms_with_mode(
+    amount_atoms: u64,
+    nav_asset_precision: u8,
+    nav_per_unit: u64,
+    nav_valuation_unit: &str,
+    settlement_valuation_unit: &str,
+    settlement_asset_precision: u8,
+    strict_valuation_scale: bool,
+) -> Result<u64, (&'static str, String)> {
+    vault_bridge_settlement_atoms_with_mode(
         amount_atoms,
         nav_asset_precision,
         nav_per_unit,
@@ -241,6 +306,7 @@ pub fn required_vault_bridge_settlement_atoms(
         settlement_valuation_unit,
         settlement_asset_precision,
         SettlementRounding::Ceil,
+        strict_valuation_scale,
     )
 }
 
@@ -254,6 +320,32 @@ pub fn vault_bridge_settlement_atoms(
     settlement_valuation_unit: &str,
     settlement_asset_precision: u8,
     rounding: SettlementRounding,
+) -> Result<u64, (&'static str, String)> {
+    vault_bridge_settlement_atoms_with_mode(
+        amount_atoms,
+        nav_asset_precision,
+        nav_per_unit,
+        nav_valuation_unit,
+        settlement_valuation_unit,
+        settlement_asset_precision,
+        rounding,
+        false,
+    )
+}
+
+/// NAV value of `amount_atoms`, in settlement-asset atoms, with the given
+/// rounding and optional `navcoin_valuation_scale_v1` strict valuation-unit
+/// scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn vault_bridge_settlement_atoms_with_mode(
+    amount_atoms: u64,
+    nav_asset_precision: u8,
+    nav_per_unit: u64,
+    nav_valuation_unit: &str,
+    settlement_valuation_unit: &str,
+    settlement_asset_precision: u8,
+    rounding: SettlementRounding,
+    strict_valuation_scale: bool,
 ) -> Result<u64, (&'static str, String)> {
     let nav_asset_scale = 10_u128
         .checked_pow(nav_asset_precision.into())
@@ -271,11 +363,12 @@ pub fn vault_bridge_settlement_atoms(
                 "nav mint amount times nav_per_unit would overflow".to_string(),
             )
         })?;
-    let (numerator, denominator) = match (
-        valuation_unit_scale(nav_valuation_unit, settlement_asset_precision),
-        valuation_unit_scale(settlement_valuation_unit, settlement_asset_precision),
-    ) {
-        (Some(nav_scale), Some(settlement_scale)) if nav_scale != settlement_scale => {
+    let (numerator, denominator) = if strict_valuation_scale {
+        let nav_scale = valuation_unit_scale_strict(nav_valuation_unit)
+            .map_err(|detail| ("invalid_nav_valuation_unit", detail))?;
+        let settlement_scale = valuation_unit_scale_strict(settlement_valuation_unit)
+            .map_err(|detail| ("invalid_nav_valuation_unit", detail))?;
+        if nav_scale != settlement_scale {
             let numerator = raw.checked_mul(settlement_scale).ok_or_else(|| {
                 (
                     "nav_settlement_overflow",
@@ -289,8 +382,31 @@ pub fn vault_bridge_settlement_atoms(
                 )
             })?;
             (numerator, denominator)
+        } else {
+            (raw, nav_asset_scale)
         }
-        _ => (raw, nav_asset_scale),
+    } else {
+        match (
+            valuation_unit_scale(nav_valuation_unit, settlement_asset_precision),
+            valuation_unit_scale(settlement_valuation_unit, settlement_asset_precision),
+        ) {
+            (Some(nav_scale), Some(settlement_scale)) if nav_scale != settlement_scale => {
+                let numerator = raw.checked_mul(settlement_scale).ok_or_else(|| {
+                    (
+                        "nav_settlement_overflow",
+                        "nav settlement valuation-scale conversion would overflow".to_string(),
+                    )
+                })?;
+                let denominator = nav_scale.checked_mul(nav_asset_scale).ok_or_else(|| {
+                    (
+                        "nav_settlement_overflow",
+                        "nav settlement denominator scale would overflow".to_string(),
+                    )
+                })?;
+                (numerator, denominator)
+            }
+            _ => (raw, nav_asset_scale),
+        }
     };
     let value = match rounding {
         SettlementRounding::Ceil => {
@@ -353,6 +469,14 @@ struct NavPrimaryMarketReserveOverlayRow {
 fn nav_subscription_reserve_overlay(
     ledger: &LedgerState,
     nav_asset: &NavTrackedAsset,
+) -> Result<Option<NavSubscriptionReserveOverlay>, (&'static str, String)> {
+    nav_subscription_reserve_overlay_with_mode(ledger, nav_asset, false)
+}
+
+fn nav_subscription_reserve_overlay_with_mode(
+    ledger: &LedgerState,
+    nav_asset: &NavTrackedAsset,
+    strict_valuation_scale: bool,
 ) -> Result<Option<NavSubscriptionReserveOverlay>, (&'static str, String)> {
     let mut rows = Vec::new();
     for allocation in ledger.vault_bridge_allocations.iter().filter(|allocation| {
@@ -422,11 +546,12 @@ fn nav_subscription_reserve_overlay(
                     .to_string(),
             ));
         }
-        let value_nav_units = vault_bridge_atoms_to_nav_value(
+        let value_nav_units = vault_bridge_atoms_to_nav_value_with_mode(
             remaining_atoms,
             &nav_asset.valuation_unit,
             &settlement_nav_asset.valuation_unit,
             settlement_asset.precision,
+            strict_valuation_scale,
         )?;
         rows.push(NavSubscriptionReserveOverlayRow {
             allocation_id: allocation.allocation_id.clone(),
@@ -499,11 +624,12 @@ fn nav_subscription_reserve_overlay(
                     "primary-market settlement reserve sum overflowed".to_string(),
                 )
             })?;
-        let value_nav_units = vault_bridge_atoms_to_nav_value(
+        let value_nav_units = vault_bridge_atoms_to_nav_value_with_mode(
             proof_backed_reserve_atoms,
             &nav_asset.valuation_unit,
             &settlement_nav_asset.valuation_unit,
             settlement_asset.precision,
+            strict_valuation_scale,
         )?;
         primary_market_rows.push(NavPrimaryMarketReserveOverlayRow {
             route_id: route.route_id.clone(),
@@ -608,6 +734,22 @@ pub fn nav_subscription_reserve_overlay_for_asset(
         .map_err(|(code, detail)| format!("{code}: {detail}"))
 }
 
+pub fn nav_subscription_reserve_overlay_for_asset_with_compatibility(
+    ledger: &LedgerState,
+    asset_id: &str,
+    genesis: &Genesis,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> Result<Option<NavSubscriptionReserveOverlay>, String> {
+    let nav_asset = ledger
+        .nav_asset(asset_id)
+        .ok_or_else(|| "missing NAV asset for subscription reserve overlay".to_string())?;
+    let strict_valuation_scale =
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height);
+    nav_subscription_reserve_overlay_with_mode(ledger, nav_asset, strict_valuation_scale)
+        .map_err(|(code, detail)| format!("{code}: {detail}"))
+}
+
 /// Combine a verified reserve proof with the exact finalized subscription
 /// overlay using the same domain and encoding as validator verification.
 pub fn derive_nav_reserve_subscription_composite_source_root_v1(
@@ -662,7 +804,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
     // The payout must equal the claim exactly. From navcoin_vault_safety_v1
     // the claim rounds down, so a split redemption cannot be paid a
     // rounded-up atom per part.
-    let required_settlement_atoms = vault_bridge_settlement_atoms(
+    let required_settlement_atoms = vault_bridge_settlement_atoms_with_mode(
         redemption.amount,
         nav_asset_definition.precision,
         redemption.nav_per_unit,
@@ -670,6 +812,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         &settlement_nav_asset.valuation_unit,
         settlement_family_asset.precision,
         SettlementRounding::vault_outflow(compatibility, block_height),
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
     )?;
     if operation.settlement_amount_atoms != required_settlement_atoms {
         return Err((
@@ -1108,10 +1251,12 @@ fn nav_sp1_subscription_source_root(
 }
 
 fn apply_nav_mint_vault_bridge_settlement(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     nav_asset: &NavTrackedAsset,
     operation: &NavMintAtNavOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let settlement_nav_asset = ledger
         .nav_asset(&operation.settlement_asset_id)
@@ -1141,13 +1286,14 @@ fn apply_nav_mint_vault_bridge_settlement(
                 "nav mint asset definition is missing".to_string(),
             )
         })?;
-    let required_settlement_atoms = required_vault_bridge_settlement_atoms(
+    let required_settlement_atoms = required_vault_bridge_settlement_atoms_with_mode(
         operation.amount,
         nav_asset_definition.precision,
         nav_asset.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_asset.precision,
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
     )?;
     if operation.settlement_amount_atoms != required_settlement_atoms {
         return Err((
@@ -4588,7 +4734,7 @@ fn apply_pftl_uniswap_route_init(
 }
 
 fn apply_pftl_uniswap_primary_subscribe(
-    _genesis: &Genesis,
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimarySubscribeOperation,
     block_height: u64,
@@ -4615,8 +4761,12 @@ fn apply_pftl_uniswap_primary_subscribe(
                 .to_string(),
         ));
     }
-    let derived_price =
-        pftl_uniswap_price_settlement_atoms_per_nav_atom(ledger, &route, &native_nav_asset)?;
+    let derived_price = pftl_uniswap_price_settlement_atoms_per_nav_atom(
+        ledger,
+        &route,
+        &native_nav_asset,
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
+    )?;
     if operation.nav_price_settlement_atoms_per_nav_atom != derived_price {
         return Err((
             "pftl_uniswap_price_mismatch",
@@ -5019,6 +5169,7 @@ fn pftl_uniswap_v2_base_value(
     route: &PftlUniswapConsensusRouteState,
     nav_asset: &NavTrackedAsset,
     nav_amount_atoms: u64,
+    strict_valuation_scale: bool,
 ) -> Result<u64, (&'static str, String)> {
     pftl_uniswap_v2_base_value_rounded(
         ledger,
@@ -5026,6 +5177,7 @@ fn pftl_uniswap_v2_base_value(
         nav_asset,
         nav_amount_atoms,
         SettlementRounding::Ceil,
+        strict_valuation_scale,
     )
 }
 
@@ -5035,6 +5187,7 @@ fn pftl_uniswap_v2_base_value_rounded(
     nav_asset: &NavTrackedAsset,
     nav_amount_atoms: u64,
     rounding: SettlementRounding,
+    strict_valuation_scale: bool,
 ) -> Result<u64, (&'static str, String)> {
     let native_definition = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -5060,7 +5213,7 @@ fn pftl_uniswap_v2_base_value_rounded(
                 "PFTL-Uniswap settlement asset must be NAV-registered".to_string(),
             )
         })?;
-    vault_bridge_settlement_atoms(
+    vault_bridge_settlement_atoms_with_mode(
         nav_amount_atoms,
         native_definition.precision,
         nav_asset.nav_per_unit,
@@ -5068,13 +5221,16 @@ fn pftl_uniswap_v2_base_value_rounded(
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
         rounding,
+        strict_valuation_scale,
     )
 }
 
 fn apply_pftl_uniswap_order_reserve(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapOrderReserveOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let mut next_route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -5087,6 +5243,7 @@ fn apply_pftl_uniswap_order_reserve(
         &next_route,
         &pricing_nav_asset,
         operation.mint_amount_atoms,
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
     )?;
     let issue_multiplier_bps = next_route
         .v2
@@ -5340,6 +5497,7 @@ fn apply_pftl_uniswap_order_release(
 }
 
 fn apply_pftl_uniswap_primary_subscribe_v2(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimarySubscribeV2Operation,
     block_height: u64,
@@ -5394,8 +5552,13 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, reservation.mint_amount_atoms)?;
+    let base_value = pftl_uniswap_v2_base_value(
+        ledger,
+        &route,
+        &nav_asset,
+        reservation.mint_amount_atoms,
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
+    )?;
     let settlement_due = checked_mul_div_ceil(
         base_value,
         policy.issue_multiplier_bps,
@@ -5572,6 +5735,20 @@ pub fn apply_asset_orchard_private_primary_issue_route_transition(
     operation: &AssetOrchardPrivatePrimaryIssueActionPayload,
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
+    apply_asset_orchard_private_primary_issue_route_transition_with_compatibility(
+        ledger,
+        operation,
+        block_height,
+        AssetExecutionCompatibility::strict(),
+    )
+}
+
+pub fn apply_asset_orchard_private_primary_issue_route_transition_with_compatibility(
+    ledger: &mut LedgerState,
+    operation: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
@@ -5641,8 +5818,13 @@ pub fn apply_asset_orchard_private_primary_issue_route_transition(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.mint_amount_atoms)?;
+    let base_value = pftl_uniswap_v2_base_value(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.mint_amount_atoms,
+        compatibility.navcoin_valuation_scale_v1_active(block_height),
+    )?;
     let settlement_due = checked_mul_div_ceil(
         base_value,
         policy.issue_multiplier_bps,
@@ -5838,6 +6020,7 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
         &nav_asset,
         operation.mint_amount_atoms,
         SettlementRounding::vault_outflow(compatibility, block_height),
+        compatibility.navcoin_valuation_scale_v1_active(block_height),
     )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
@@ -5989,6 +6172,7 @@ fn apply_pftl_uniswap_redemption_fund(
 }
 
 fn apply_pftl_uniswap_primary_redeem(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimaryRedeemOperation,
     block_height: u64,
@@ -6057,6 +6241,7 @@ fn apply_pftl_uniswap_primary_redeem(
         &nav_asset,
         operation.nav_amount_atoms,
         SettlementRounding::vault_outflow(compatibility, block_height),
+        compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
     )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
@@ -6491,15 +6676,18 @@ fn apply_pftl_uniswap_route_bridge_policy_update(
 }
 
 fn apply_pftl_uniswap_export_debit(
-    _genesis: &Genesis,
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapExportDebitOperation,
     block_height: u64,
-    allow_disabled_live_value_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
-    ensure_pftl_uniswap_route_live(&route, allow_disabled_live_value_replay)?;
+    ensure_pftl_uniswap_route_live(
+        &route,
+        compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,
+    )?;
     let mut effective_reservation_id = operation.reservation_id.clone();
     if let Some(v2) = &route.v2 {
         if let Some(reservation_id) = operation.reservation_id.as_ref() {
@@ -6581,8 +6769,13 @@ fn apply_pftl_uniswap_export_debit(
     }
     if let Some(v2) = &route.v2 {
         let nav_asset = pftl_uniswap_pricing_nav_asset(ledger, &route, block_height)?;
-        let base_value =
-            pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.amount_atoms)?;
+        let base_value = pftl_uniswap_v2_base_value(
+            ledger,
+            &route,
+            &nav_asset,
+            operation.amount_atoms,
+            compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height),
+        )?;
         let settlement_value = checked_mul_div_ceil(
             base_value,
             v2.primary_market_policy.issue_multiplier_bps,
@@ -7437,6 +7630,7 @@ fn pftl_uniswap_price_settlement_atoms_per_nav_atom(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     native_nav_asset: &NavTrackedAsset,
+    strict_valuation_scale: bool,
 ) -> Result<u64, (&'static str, String)> {
     let native_asset = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -7469,13 +7663,14 @@ fn pftl_uniswap_price_settlement_atoms_per_nav_atom(
                     .to_string(),
             )
         })?;
-    let price = required_vault_bridge_settlement_atoms(
+    let price = required_vault_bridge_settlement_atoms_with_mode(
         1,
         native_asset.precision,
         native_nav_asset.nav_per_unit,
         &native_nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_asset.precision,
+        strict_valuation_scale,
     )?;
     if price == 0 {
         return Err((
