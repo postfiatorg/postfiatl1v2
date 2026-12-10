@@ -657,6 +657,26 @@ fn ml_dsa_87_sign_inner(
     Ok(signature.to_vec())
 }
 
+/// An SLH-DSA-SHA2-256s private key imported once. Importing recomputes the
+/// top XMSS tree, so a signer that signs repeatedly keeps this value instead
+/// of the serialized key. Signing is the same as [`sign`] with the same bytes.
+#[cfg(feature = "slh-sha2")]
+pub struct SlhDsaSha2_256sSigningKey(sha2_256s::PrivateKey);
+
+#[cfg(feature = "slh-sha2")]
+impl SlhDsaSha2_256sSigningKey {
+    pub fn from_bytes(private_key: &[u8]) -> Result<Self, SignatureError> {
+        let scheme = SignatureScheme::SlhDsaSha2_256s;
+        check_private_key_len(scheme, private_key)?;
+        slh::import::<sha2_256s::PrivateKey>(scheme, private_key).map(Self)
+    }
+
+    pub fn sign(&self, context: &[u8], message: &[u8]) -> Result<Vec<u8>, SignatureError> {
+        check_context(context)?;
+        slh::sign_imported(SignatureScheme::SlhDsaSha2_256s, &self.0, context, message)
+    }
+}
+
 fn sign_inner(
     scheme: SignatureScheme,
     private_key: &[u8],

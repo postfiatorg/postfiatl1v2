@@ -59,6 +59,14 @@ where
             reason: "seeded signing is ML-DSA only",
         });
     }
+    let key = import::<K>(scheme, private_key)?;
+    sign_imported(scheme, &key, context, message)
+}
+
+pub(super) fn import<K>(scheme: SignatureScheme, private_key: &[u8]) -> Result<K, SignatureError>
+where
+    K: SerDes<ByteArray = PrivateBytes>,
+{
     let bytes = Zeroizing::new(private_key.try_into().map_err(|_| {
         SignatureError::InvalidPrivateKeyLength {
             scheme,
@@ -66,8 +74,18 @@ where
             actual: private_key.len(),
         }
     })?);
-    let key = K::try_from_bytes(*bytes)
-        .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
+    K::try_from_bytes(*bytes).map_err(|reason| SignatureError::MalformedKey { scheme, reason })
+}
+
+pub(super) fn sign_imported<K>(
+    scheme: SignatureScheme,
+    key: &K,
+    context: &[u8],
+    message: &[u8],
+) -> Result<Vec<u8>, SignatureError>
+where
+    K: Signer<Signature = SigBytes>,
+{
     key.try_sign(message, context, true)
         .map(|sig| sig.to_vec())
         .map_err(|reason| SignatureError::SigningFailed { scheme, reason })

@@ -3384,3 +3384,109 @@ mod validator_session_keep_open_tests {
         };
     }
 }
+
+/// The link key file is parsed once per file identity; every use still runs
+/// the permission and registration checks.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod link_key_cache_tests {
+    use super::validator_session_fixture::fleet;
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn reads(path: &Path) -> usize {
+        transport_protocol::LINK_KEY_FILE_READS
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Writes `keys` to a new file and renames it over `path` (a new inode).
+    fn replace(path: &Path, keys: &ValidatorKeyFile) {
+        let fresh = path.with_extension("fresh");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&fresh)
+            .unwrap();
+        serde_json::to_writer(file, keys).unwrap();
+        fs::rename(&fresh, path).unwrap();
+    }
+
+    fn frame(topology: &NetworkTopology) -> FramedMessage {
+        frame_message(
+            &network_domain_from_topology(topology),
+            "validator-0",
+            Some("validator-1".to_string()),
+            TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+            b"{}",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_second_use_does_not_read_the_link_key_file_again() {
+        let fleet = fleet("link-cache-hit", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        let first = transport_protocol::cached_link_signing_key(&path, "validator-0").unwrap();
+        let second = transport_protocol::cached_link_signing_key(&path, "validator-0").unwrap();
+        assert_eq!(reads(&path), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_replaced_link_key_file_is_read_again() {
+        let fleet = fleet("link-cache-replaced", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::cached_link_signing_key(&path, "validator-0").unwrap();
+        let keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        replace(&path, &keys);
+        transport_protocol::cached_link_signing_key(&path, "validator-0").unwrap();
+        assert_eq!(reads(&path), 2);
+    }
+
+    #[test]
+    fn a_link_key_that_no_longer_matches_the_registration_is_refused() {
+        let fleet = fleet("link-cache-unregistered", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        // Warm the cache with the registered key, then swap in another one.
+        transport_protocol::cached_link_signing_key(&path, "validator-0").unwrap();
+        let other = postfiat_crypto_provider::signature::keygen(
+            postfiat_types::validator_profile::EMERGENCY,
+        )
+        .unwrap();
+        replace(
+            &path,
+            &ValidatorKeyFile {
+                validators: vec![ValidatorKeyRecord {
+                    node_id: "validator-0".into(),
+                    algorithm_id: other.scheme.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&other.public_key),
+                    private_key_hex: bytes_to_hex(&other.private_key),
+                }],
+            },
+        );
+        let error = sign_transport_envelope_auth(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            &frame(&fleet.topology),
+        )
+        .unwrap_err();
+        assert_eq!(error, "link key differs from genesis registration");
+        // A file that loses its private mode is refused before any cache use.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = sign_transport_envelope_auth(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            &frame(&fleet.topology),
+        )
+        .unwrap_err();
+        assert!(error.contains("expected 600"), "{error}");
+    }
+}
