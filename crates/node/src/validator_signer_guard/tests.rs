@@ -1479,6 +1479,29 @@ pub(super) mod fastpay_rule {
         assert!(error.to_string().contains("domain_mismatch"), "{error}");
     }
 
+    /// A stored mark at the last height: no lookup without an activation
+    /// height, and an error, not an overflow, with one.
+    #[test]
+    fn fastpay_rules_with_a_mark_at_the_last_height() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        guard.consensus.lock().unwrap().families.insert(
+            "family".into(),
+            Mark {
+                height: u64::MAX,
+                view: 0,
+                message: String::new(),
+            },
+        );
+        assert_eq!(
+            guard.fastpay_rules().unwrap(),
+            postfiat_types::FastPayProfileRules::LEGACY
+        );
+        guard.fastpay_activation = Some(10);
+        let error = guard.fastpay_rules().unwrap_err();
+        assert!(error.to_string().contains("last height"), "{error}");
+    }
+
     #[test]
     fn fastpay_refuses_emergency_signing_key() {
         let d = Directory::new();

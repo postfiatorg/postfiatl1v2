@@ -590,7 +590,7 @@ impl SignerGuard {
         }
         let key = key_tag(public)?;
         let double_sign = |detail: String| refusal("validator_signer_double_sign", detail);
-        let rules = self.fastpay_rules();
+        let rules = self.fastpay_rules()?;
         let mut ledger = self.lanes()?;
         let mut new = Vec::new();
         let cancelled = |ledger: &FastPayLedger, lock_id: &str| {
