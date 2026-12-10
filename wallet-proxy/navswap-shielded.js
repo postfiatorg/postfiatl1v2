@@ -1665,6 +1665,7 @@ wss } = runtime;
             orchard_deposit_binding_v1_activation_height: depositBinding.activation_height,
             orchard_deposit_binding_v1_active: depositBinding.active,
             orchard_deposit_binding_v1_active_at_next_height: depositBinding.active_at_next_height,
+            ...(depositBinding.block_height !== null ? { block_height: depositBinding.block_height } : {}),
             orchard_delivery_hash: depositBinding.root_account_chain ? depositBinding.hash_algorithm : null,
             orchard_delivery_required: depositBinding.active_at_next_height,
             orchard_delivery: orchardDelivery,

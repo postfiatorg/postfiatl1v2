@@ -1624,6 +1624,43 @@ test('Asset-Orchard ingress orchard_delivery binds preflight -> real WASM signin
     /does not match the locally computed delivery digest/,
   );
 
+  // Wallet MUST NOT produce a signable unbound burn when no binding status source was provided.
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      owner: wallet.address,
+      issuer: issuer.address,
+      assetId,
+      amountAtoms,
+    }),
+    /requires chainStatus, preflight, privateReadiness, or orchardDepositBindingActivationHeight/,
+  );
+
+  // Explicit blockHeight at activation boundary (499 -> next 500 >= 500) rejects a stale
+  // preflight active_at_next_height=false instead of silently returning an unbound burn.
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      preflight: {
+        ok: true,
+        wallet_address: wallet.address,
+        amount_atoms: String(amountAtoms),
+        orchard_deposit_binding_v1_activation_height: 500,
+        orchard_deposit_binding_v1_active: false,
+        orchard_deposit_binding_v1_active_at_next_height: false,
+        operation: {
+          operation: 'asset_burn',
+          owner: wallet.address,
+          issuer: issuer.address,
+          asset_id: assetId,
+          amount: amountAtoms,
+        },
+      },
+      walletNote,
+      encryptedOutput,
+      blockHeight: 499,
+    }),
+    /disagrees with explicit blockHeight/,
+  );
+
   // Wallet MUST NOT blindly copy an unverified preflight.orchard_delivery without walletNote + encryptedOutput.
   assert.throws(
     () => buildAssetOrchardIngressBurnOperation({

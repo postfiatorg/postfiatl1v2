@@ -1315,7 +1315,25 @@ function resolveMergedOrchardDepositBinding({
   if (activeFlags.size > 1) {
     throw new Error('Conflicting orchard_deposit_binding_v1 active_at_next_height values supplied');
   }
-  return specifiedStates[0];
+  const merged = specifiedStates[0];
+  if (blockHeight !== undefined && blockHeight !== null) {
+    if (merged.blockHeight !== null && merged.blockHeight !== blockHeight) {
+      throw new Error('Conflicting block_height values supplied for orchard_deposit_binding_v1');
+    }
+    if (merged.activationHeight !== null) {
+      const expectedAtBlock = merged.rootAccountChain || blockHeight + 1 >= merged.activationHeight;
+      if (merged.activeAtNextHeight !== expectedAtBlock) {
+        throw new Error('Stale orchard_deposit_binding_v1 active_at_next_height disagrees with explicit blockHeight');
+      }
+      return {
+        ...merged,
+        blockHeight,
+        nextHeight: blockHeight + 1,
+        active: blockHeight >= merged.activationHeight,
+      };
+    }
+  }
+  return merged;
 }
 
 function extractAssetBurnOperation(signedBurnTransaction) {
@@ -1405,6 +1423,11 @@ export function buildAssetOrchardIngressBurnOperation({
     orchardDepositBindingActivationHeight,
     blockHeight,
   });
+  if (!depositBinding.specified) {
+    throw new Error(
+      'Asset-Orchard ingress burn builder requires chainStatus, preflight, privateReadiness, or orchardDepositBindingActivationHeight (pass explicit null when unset)',
+    );
+  }
 
   const preflightTopDelivery = preflight?.orchard_delivery ?? null;
   const preflightOpDelivery = preflightOp?.orchard_delivery ?? null;
