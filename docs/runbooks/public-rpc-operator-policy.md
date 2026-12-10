@@ -98,7 +98,9 @@ client refuses it with `validator_signer_request_too_large`, which names the
 limit. At most 4 requests over 1 MiB are read at once and at most 4 more wait
 for a free slot; another is answered `validator_signer_busy` at once, and a
 waiter is answered busy when its deadline passes first. Of the 32 connection
-places, at least 32 − 4 − 4 = 24 stay free for small requests. The client
+places, at most eight are occupied by admitted large bodies and their
+registered waiters, leaving capacity for 24 other connections; a place is
+taken on accept, before the request's length is known. The client
 accepts a response of at most 64 KiB. Each request has a
 deadline (`--deadline-ms`, default 15000; rpc-serve's own deadline is
 `POSTFIAT_VALIDATOR_SIGNER_DEADLINE_MS`, default 15000, at most 120000).
