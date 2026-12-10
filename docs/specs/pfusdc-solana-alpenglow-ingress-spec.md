@@ -1,6 +1,6 @@
 # PFUSDC from Solana: an Alpenglow-finality deposit route
 
-- **Status:** proposal, nothing built. Written 2026-11-17 for review by Domagoj Ravlić.
+- **Status:** Historical proposal written 2026-11-17 for review by Domagoj Ravlić, preserved below; the Solana Alpenglow ingress route, epoch-schedule mapping, descendant ancestry, epoch handoff proofs, and `MAX_EPOCH_LAG` / `fast_finality` hardening are now shipped on `public/main` (`ca25d7d93`, see Section 11).
 - **Goal:** credit a USDC deposit as PFUSDC in about 5 minutes with one wallet confirmation,
   against about 26 minutes and two confirmations on the Ethereum route today, with no new
   trusted signer.
@@ -367,3 +367,51 @@ Our side, in this repository:
 | `docs/vault-bridge-deposit-evidence-spec.md` | Deposit evidence format and admission |
 | `crates/execution/src/nav_vault_asset_execution.rs` | Deposit admission and the `sp1-ethereum-finality-v1` rule |
 | `crates/types/src/pfusdc_tier4_types.rs` | Public values and the beacon anchor type |
+
+## 11. Shipped Implementation on `public/main` (`ca25d7d93`)
+
+The Solana Alpenglow ingress route and light-client state transitions are
+implemented and verified on `public/main`:
+
+- **Epoch-schedule mapping (`slot_epoch`):** `SolanaRoutePins::slot_epoch`
+  (`crates/types/src/solana_bridge.rs:117-132`) maps slots to epochs using
+  `solana_epoch_schedule::EpochSchedule::custom(self.slots_per_epoch, self.slots_per_epoch, self.epoch_warmup)`,
+  validating `anchor_slot` against `anchor.epoch` (`:145`), handoff slots
+  against handoff epochs (`:477`), and deposit `certificate_slot` epochs in
+  execution (`crates/execution/src/solana_bridge.rs:144`).
+- **Descendant ancestry verification (`ancestry.rs`):**
+  `programs/pfusdc-sol-mainnet-ingress/src/ancestry.rs` verifies parent-chain
+  commitments from a certified descendant tip back to the deposit block
+  (`MAX_LINKS = 256`, `MAX_FEC_SETS = 1024`). On PFTL,
+  `SolanaDepositPublicValues::decode` (`crates/types/src/solana_bridge.rs:190-308`)
+  decodes journals `PFSOLDP1`–`PFSOLDP4` (`PFSOLDP2` and `PFSOLDP4` carry the
+  trailing 8-byte descendant `certificate_slot > slot`).
+- **Validator-set epoch handoffs (`handoff.rs`):**
+  `programs/pfusdc-sol-ingress/src/handoff.rs` and
+  `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs` verify epoch
+  validator-set transitions bound to `RecorderContext` (`recorder_program`,
+  `slot`, `shred_version`, `slots_per_epoch`, `warmup`, `epoch`,
+  `trusted_set_hash`). On PFTL, execution first verifies the SP1 Groth16 proof
+  (`crates/execution/src/solana_bridge.rs:71-95`), then
+  `SolanaRouteState::apply_verified_handoff_with_bounds` and `successor_from`
+  (`crates/types/src/solana_bridge.rs:413-518`) validate the journal and update
+  the client and `epoch_history` (`PFSOLHP2` 179 bytes carrying `listed_stake`;
+  legacy `PFSOLHP1` 171 bytes is accepted only when `client.handoff.is_none()`
+  and `pins.handoff_program_vkey != SOLANA_RELEASE_HANDOFF_VKEY`, `:456-464`).
+- **Bounded `epoch_history` (`MAX_EPOCH_LAG = 16`) and `fast_finality` decoding (PR `#664`):**
+  - `MAX_EPOCH_LAG = 16` (`crates/types/src/solana_bridge.rs:7`), gated behind
+    `solana_epoch_history_bounds_v1_activation_height` (governance parameter at
+    `crates/types/src/shielded_bridge_governance.rs:144` and genesis override at
+    `crates/types/src/core_chain.rs:433,548-555`, enforced in execution at
+    `crates/execution/src/solana_bridge.rs:90,148-154`). Once active,
+    `SolanaRouteState::prune_epoch_history` (`crates/types/src/solana_bridge.rs:392-400`,
+    called after each successful handoff at `:432-445` rather than immediately
+    on activation) prunes `epoch_history` entries strictly older than
+    `client.epoch.saturating_sub(MAX_EPOCH_LAG)` while retaining the governed
+    anchor epoch for state-validation invariants, and both historical handoffs
+    (`:420-422`) and deposit certificates (`crates/execution/src/solana_bridge.rs:148-154`)
+    older than `MAX_EPOCH_LAG` are rejected.
+  - Unconditionally (not behind the lag-bounds gate),
+    `SolanaDepositPublicValues::decode` (`crates/types/src/solana_bridge.rs:198,217-220,300`)
+    validates and preserves the `fast_finality` flag from `header[56]`
+    (`1 -> true`, `0 -> false`, `> 1 -> Err`).

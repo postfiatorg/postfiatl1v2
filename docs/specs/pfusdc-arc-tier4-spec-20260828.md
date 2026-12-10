@@ -252,3 +252,68 @@ trust narrowing in Section 3.4 must appear in any public materials derived from
 this work. "Trustless round trip" remains reserved for the state where both
 directions verify proofs on-chain with no committee and no downgrade path — the
 standard the July demonstration set, applied unchanged to Arc.
+
+## 8. Shipped Implementation Updates on `public/main` (`ca25d7d93`)
+
+The following Arc Tier-4 bridge liveness and recovery mechanisms are merged and
+enforced in code on `public/main`:
+
+- **Multi-deposit per Arc block, validator-rotation history, and expired deposit renewal (PR `#656`, `vault_bridge_deposit_liveness_v1`):**
+  - Gated behind governance parameter `vault_bridge_deposit_liveness_v1_activation_height`
+    (`crates/types/src/shielded_bridge_governance.rs:91`,
+    `AssetExecutionCompatibility::vault_bridge_deposit_liveness_v1_active` at
+    `crates/execution/src/nft_escrow_asset_execution.rs:1479`).
+  - `PfUsdcArcFinalityStateV1` (`crates/types/src/pfusdc_tier4_types.rs:430-690`)
+    records `latest_block_validator_set_commitment_in` and a bounded FIFO
+    `authenticated_rotations: Vec<PfUsdcArcValidatorRotationV1>` history
+    (`MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS = 64`,
+    `crates/types/src/pfusdc_tier4_types.rs:368,513-523,551-561`, evicting the
+    oldest entry once full), allowing multiple deposits in the same Arc block
+    and delayed deposits from rotating blocks (while their authenticated
+    rotation tuple remains retained) without permitting retired validator sets
+    to forge arbitrary blocks.
+  - Cross-asset route-wide single-use `deposit_id` enforcement runs in
+    `apply_vault_bridge_deposit_propose_with_genesis` at
+    `crates/execution/src/nav_vault_asset_execution.rs:1747-1766`, while
+    same-asset expired-deposit renewal (`:1584-1607`, calling
+    `ensure_vault_bridge_deposit_renewable` at `:1899-1943` to check record
+    status, matching evidence, expiry/snapshot age, and no prior allocation)
+    allows the asset holding an expired, unclaimed deposit record to renew it in
+    place once `vault_bridge_deposit_liveness_v1` is active. (Arc deposit
+    proposal, finalization, and claim are separate steps; replay protection uses
+    route and `deposit_id` rather than a source nullifier.)
+- **Deposit-free Arc header-sync rotation and trustless vault rejection refund (PR `#658`, `pfusdc_arc_recovery_v1`):**
+  - Gated behind governance parameter `pfusdc_arc_recovery_v1_activation_height`
+    (`crates/types/src/shielded_bridge_governance.rs:93`,
+    `AssetExecutionCompatibility::pfusdc_arc_recovery_v1_active` at
+    `crates/execution/src/nft_escrow_asset_execution.rs:1483`).
+  - **Deposit-free header sync:** SP1 guest
+    `programs/pfusdc-arc-ingress/src/header_sync.rs` (ELF
+    `programs/pfusdc-arc-ingress/elf/pfusdc-arc-header-sync`) proves Arc header
+    finality (strictly greater than two-thirds validator power,
+    `programs/pfusdc-arc-ingress/src/lib.rs:490`) and validator-set rotation
+    without requiring a deposit event. On PFTL, `arc_header_sync_v1`
+    (`crates/types/src/transactions_mempool_receipts.rs:4296`) is executed by
+    `apply_arc_header_sync`
+    (`crates/execution/src/nav_vault_asset_execution.rs:1477-1496`), verifying
+    the SP1 Groth16 proof under independent vkey
+    `0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee` and
+    calling `PfUsdcArcFinalityStateV1::sync_header`
+    (`crates/types/src/pfusdc_tier4_types.rs:527-542`).
+  - **Trustless rejection refund:** On PFTL, `apply_arc_deposit_cancel`
+    (`crates/execution/src/nav_vault_asset_execution.rs:1498-1542`, gated on
+    `pfusdc_arc_recovery_v1_active`, `bridge_exit_root_activation_height`, and
+    `PfUsdcArcFinalityStateV1::deposit_refunds_enabled`) permanently transitions
+    an unconsumed Arc deposit record to `VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED`
+    (either by the signed recipient or by any submitter when an objective family
+    supply-cap rejection holds). SP1 guest
+    `programs/pfusdc-egress/src/arc_refund.rs` (ELF
+    `programs/pfusdc-egress/elf/pfusdc-arc-refund`) proves the PFTL cancellation
+    for Arc EVM settlement via `ERC20BridgeVaultV2.sol::refundRejectedDeposit`
+    (`crates/ethereum-contracts/src/ERC20BridgeVaultV2.sol:264-274`), which
+    applies to deposits recorded on the direct-ingress path
+    (`refundableDeposits`, `ERC20BridgeVaultV2.sol:190`), delegates to
+    `IArcDepositRejectionVerifierV1.verifyDepositRejection` (declared at
+    `ERC20BridgeVaultV2.sol:22-24`, implemented at
+    `crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol:257-269`), and
+    enforces exact USDC repayment via `_payExact` (`ERC20BridgeVaultV2.sol:276-284`).
