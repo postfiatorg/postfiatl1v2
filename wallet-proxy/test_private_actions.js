@@ -920,6 +920,40 @@ async function main() {
             (err) => err.code === 'private_action_unknown_fields',
         );
 
+        // A wallet-built burn signs orchard_delivery once orchard_deposit_binding_v1 is
+        // active (#660). It is admitted and re-serialized in serde order: right after
+        // the operation tag, before owner, wherever the client put it.
+        const deliveredIngressObj = JSON.parse(JSON.stringify(boundIngressObj));
+        const plainUnsigned = deliveredIngressObj.burn_transaction.unsigned;
+        assert.strictEqual(plainUnsigned.orchard_delivery, undefined);
+        const deliveredUnsigned = {};
+        for (const [key, value] of Object.entries(plainUnsigned)) {
+            if (key === 'owner') deliveredUnsigned.orchard_delivery = '7c'.repeat(48);
+            deliveredUnsigned[key] = value;
+        }
+        deliveredIngressObj.burn_transaction.unsigned = deliveredUnsigned;
+        const parsedDelivered = parsePublicAction(JSON.stringify(deliveredIngressObj));
+        assert.strictEqual(parsedDelivered.canonical, JSON.stringify(deliveredIngressObj));
+        const { orchard_delivery: delivery, ...withoutDelivery } = deliveredUnsigned;
+        const reordered = JSON.parse(JSON.stringify(deliveredIngressObj));
+        reordered.burn_transaction.unsigned = { ...withoutDelivery, orchard_delivery: delivery };
+        assert.strictEqual(parsePublicAction(JSON.stringify(reordered)).canonical, parsedDelivered.canonical);
+        const deliveredSubmit = await post(port, 'submit', withIntent(parsedDelivered.canonical));
+        assert.strictEqual(deliveredSubmit.statusCode, 202, JSON.stringify(deliveredSubmit.body));
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, deliveredSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, parsedDelivered.canonical);
+        }
+        assert.throws(
+            () => parsePublicAction(JSON.stringify({
+                ...deliveredIngressObj,
+                burn_transaction: { ...deliveredIngressObj.burn_transaction,
+                    unsigned: { ...deliveredUnsigned, orchard_delivery: 7 } },
+            })),
+            (err) => err.code === 'private_action_malformed',
+        );
+
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });
         assert.strictEqual(disabled.enabled, false);

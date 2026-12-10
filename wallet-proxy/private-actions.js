@@ -73,7 +73,9 @@ const UNSIGNED_BURN = [
     ['chain_id', 'string'], ['genesis_hash', 'string'], ['protocol_version', 'u32'],
     ['address_namespace', 'string'], ['transaction_kind', 'string'],
     ['signature_algorithm_id', 'string'], ['source', 'string'], ['fee', 'u64'],
-    ['sequence', 'u64'], ['operation', 'const:asset_burn'], ['owner', 'string'],
+    ['sequence', 'u64'], ['operation', 'const:asset_burn'],
+    // AssetBurnOperation.orchard_delivery: first operation field, omitted when None (#660).
+    ['orchard_delivery', 'string', true], ['owner', 'string'],
     ['issuer', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
 ];
 const SIGNED_BURN = [
