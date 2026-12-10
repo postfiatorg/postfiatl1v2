@@ -643,6 +643,7 @@ fn admit_signed_asset_transaction_to_mempool(
             asset_execution_compatibility,
         )
         .map_err(precheck_refusal)?;
+        let before_root = overlay.clone();
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
             &genesis,
             &mut overlay,
@@ -657,6 +658,7 @@ fn admit_signed_asset_transaction_to_mempool(
                 format!("{}: {}", receipt.code, receipt.message),
             ));
         }
+        crate::block_state_work::enforce_admission_state_growth(&store, &before_root, &overlay)?;
         let due = root_control_due_height(&signed.unsigned.source, block_height);
         let mut entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
         entry.root_control_due_height = due;
