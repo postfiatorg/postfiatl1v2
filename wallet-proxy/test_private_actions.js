@@ -945,14 +945,18 @@ async function main() {
             assert.strictEqual(sent.length, 1);
             assert.strictEqual(sent[0].action_json, parsedDelivered.canonical);
         }
-        assert.throws(
-            () => parsePublicAction(JSON.stringify({
-                ...deliveredIngressObj,
-                burn_transaction: { ...deliveredIngressObj.burn_transaction,
-                    unsigned: { ...deliveredUnsigned, orchard_delivery: 7 } },
-            })),
-            (err) => err.code === 'private_action_malformed',
-        );
+        // The delivery is a SHA3-384 digest: 96 lowercase hex characters or refused.
+        for (const malformed of [7, '', '7c'.repeat(47), '7c'.repeat(49), '7C'.repeat(48), 'zz'.repeat(48)]) {
+            assert.throws(
+                () => parsePublicAction(JSON.stringify({
+                    ...deliveredIngressObj,
+                    burn_transaction: { ...deliveredIngressObj.burn_transaction,
+                        unsigned: { ...deliveredUnsigned, orchard_delivery: malformed } },
+                })),
+                (err) => err.code === 'private_action_malformed',
+                JSON.stringify(malformed),
+            );
+        }
 
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });
