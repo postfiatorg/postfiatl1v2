@@ -21,10 +21,12 @@
         panic!("bound transfer fee did not converge");
     }
 
-    /// The binding is part of the signature, is only valid on the burn-sink
-    /// funding transfer, and an unbound transfer executes exactly as before.
+    /// The binding is part of the signature, a bound transfer never executes on
+    /// its own (not even to the burn sink), only the atomic Orchard deposit
+    /// funding entry point accepts it, and an unbound transfer executes exactly
+    /// as before.
     #[test]
-    fn transfer_orchard_deposit_binding_is_signed_and_sink_only() {
+    fn transfer_orchard_deposit_binding_is_signed_and_rejected_standalone() {
         let genesis = fixture_genesis("postfiat-local");
         let key = ml_dsa_65_keygen().expect("sender keygen");
         let sender = fixture_address(&key.public_key);
@@ -56,8 +58,43 @@
             1,
             Some(binding.clone()),
         );
-        let receipt = execute_transfer(&genesis, &mut ledger.clone(), &funding);
+        // Standalone, a proposer could burn the victim's funds without creating
+        // the signed note: every ordinary transfer path refuses it untouched,
+        // and no rejected-transaction fee is claimed from the signer.
+        let compatibility = AssetExecutionCompatibility::strict();
+        let schemes = AllowedSchemes::default();
+        let standalone: [&dyn Fn(&mut LedgerState) -> Receipt; 3] = [
+            &|ledger| execute_transfer(&genesis, ledger, &funding),
+            &|ledger| execute_transfer_with_allowed_schemes(&genesis, ledger, &funding, &schemes),
+            &|ledger| execute_transfer_with_compatibility(&genesis, ledger, &funding, 3, compatibility),
+        ];
+        for execute in standalone {
+            let mut standalone_ledger = ledger.clone();
+            let receipt = execute(&mut standalone_ledger);
+            assert_eq!(receipt.code, "orchard_deposit_binding_unexpected", "{receipt:?}");
+            assert_eq!(standalone_ledger, ledger);
+            let claimed = claim_rejected_transfer_fee(
+                &genesis,
+                &mut standalone_ledger,
+                &funding,
+                receipt.clone(),
+                3,
+                compatibility,
+            );
+            assert_eq!(claimed, receipt);
+            assert_eq!(standalone_ledger, ledger);
+        }
+
+        // Atomic Orchard deposit application executes it through the dedicated
+        // funding entry point, which still refuses a bound non-sink transfer.
+        let mut funded_ledger = ledger.clone();
+        let receipt = execute_orchard_deposit_funding_transfer(&genesis, &mut funded_ledger, &funding);
         assert!(receipt.accepted, "{receipt:?}");
+        assert_ne!(funded_ledger, ledger);
+        let mut stray_ledger = ledger.clone();
+        let receipt = execute_orchard_deposit_funding_transfer(&genesis, &mut stray_ledger, &stray);
+        assert_eq!(receipt.code, "orchard_deposit_binding_unexpected", "{receipt:?}");
+        assert_eq!(stray_ledger, ledger);
         assert_ne!(
             transfer_tx_id(&funding),
             transfer_tx_id(&orchard_binding_signed_transfer(
@@ -74,14 +111,16 @@
             let mut forged = funding.clone();
             forged.unsigned.orchard_deposit_binding = swapped;
             let mut forged_ledger = ledger.clone();
-            let receipt = execute_transfer(&genesis, &mut forged_ledger, &forged);
+            let receipt =
+                execute_orchard_deposit_funding_transfer(&genesis, &mut forged_ledger, &forged);
             assert!(!receipt.accepted, "{receipt:?}");
             assert_eq!(forged_ledger, ledger);
         }
     }
 
     /// Delivery rules for an ingress burn on a chain without root accounts:
-    /// refused while the gate is unset (legacy), honoured once it is scheduled.
+    /// refused while the gate is unset and at every height below a scheduled
+    /// one (legacy), honoured from the activation height.
     #[test]
     fn ingress_burn_orchard_delivery_follows_orchard_deposit_binding_gate() {
         let legacy = fixture_genesis("postfiat-local");
@@ -113,19 +152,26 @@
                 }),
             )
         };
-        let ingress = |genesis: &Genesis,
-                       compatibility: AssetExecutionCompatibility,
-                       transaction: &SignedAssetTransaction,
-                       expected: Option<&str>| {
+        let ingress_at = |genesis: &Genesis,
+                          compatibility: AssetExecutionCompatibility,
+                          transaction: &SignedAssetTransaction,
+                          expected: Option<&str>,
+                          block_height: u64| {
             execute_asset_orchard_ingress_burn_with_delivery(
                 genesis,
                 &mut ledger.clone(),
                 transaction,
-                3,
+                block_height,
                 compatibility,
                 expected,
             )
             .code
+        };
+        let ingress = |genesis: &Genesis,
+                       compatibility: AssetExecutionCompatibility,
+                       transaction: &SignedAssetTransaction,
+                       expected: Option<&str>| {
+            ingress_at(genesis, compatibility, transaction, expected, 5)
         };
         let strict = AssetExecutionCompatibility::strict();
         const MISMATCH: &str = "orchard_delivery_mismatch";
@@ -136,11 +182,17 @@
         assert_eq!(ingress(&legacy, strict, &bound, Some(&delivery)), MISMATCH);
         assert_ne!(ingress(&legacy, strict, &plain, None), MISMATCH);
 
-        // Scheduled through genesis or governance: the signed delivery is honoured.
+        // Activated through genesis or governance: the signed delivery is honoured
+        // from the height, and refused one block earlier as on a legacy validator.
         let governed = strict.with_orchard_deposit_binding_v1_activation_height(Some(5));
         for (genesis, compatibility) in [(&scheduled, strict), (&legacy, governed)] {
             let bound = burn(genesis, Some(delivery.clone()));
             let plain = burn(genesis, None);
+            assert_eq!(ingress_at(genesis, compatibility, &bound, Some(&delivery), 4), MISMATCH);
+            assert_eq!(
+                ingress_at(genesis, compatibility, &plain, None, 4),
+                ingress_at(&legacy, strict, &burn(&legacy, None), None, 4)
+            );
             assert_ne!(ingress(genesis, compatibility, &bound, Some(&delivery)), MISMATCH);
             // A plain burn cannot stand in where a delivery is required, a burn
             // signed for another note is refused, and a bound burn is never an
@@ -154,7 +206,7 @@
                     genesis,
                     &mut ledger.clone(),
                     &bound,
-                    3,
+                    5,
                     compatibility
                 )
                 .code,

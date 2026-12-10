@@ -756,11 +756,13 @@ pub fn create_orchard_deposit_action(
     let memo = orchard_memo_bytes(options.memo_hex.as_deref())?;
     let (policy_id, disclosure_hash) =
         orchard_deposit_payload_values(options.policy_id.clone(), options.disclosure_hash.clone())?;
-    // Attach the signed funding binding as soon as `orchard_deposit_binding_v1`
-    // is scheduled; it is refused while the height is unset.
+    // Attach the signed funding binding only when the next block is at or past
+    // the `orchard_deposit_binding_v1` height; validators refuse it below that.
     let bind_funding = asset_execution_compatibility_from_store(&store)?
-        .orchard_deposit_binding_v1_activation_height(&genesis)
-        .is_some();
+        .orchard_deposit_binding_v1_active(
+            &genesis,
+            next_block_height_from_chain_tip(&store, &genesis)?,
+        );
 
     let mut fee = options.fee;
     let mut last_minimum_fee = 0;
@@ -1112,12 +1114,11 @@ pub fn create_asset_orchard_ingress(
         .is_some();
     let commitment_opening = attach_commitment_opening.then(|| asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note));
     let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
-        // Signed on every chain once `orchard_deposit_binding_v1` is scheduled.
-        orchard_delivery: genesis.root_account_hash.or_else(|| {
-            asset_execution_compatibility
-                .orchard_deposit_binding_v1_activation_height(&genesis)
-                .map(|_| ASSET_ORCHARD_DEFAULT_DELIVERY_HASH)
-        }).map(|hash| postfiat_types::asset_orchard_account_delivery(
+        // Signed on every chain once the next block reaches the
+        // `orchard_deposit_binding_v1` height; refused below it.
+        orchard_delivery: asset_orchard_ingress_delivery_hash(
+            &genesis, asset_execution_compatibility, block_height,
+        ).map(|hash| postfiat_types::asset_orchard_account_delivery(
             hash, ASSET_ORCHARD_POOL_ID_V1, &options.asset_id, options.amount, wallet_note.output_commitment.as_hex(),
             &encrypted_output, commitment_opening.as_ref())),
         owner: source.clone(),

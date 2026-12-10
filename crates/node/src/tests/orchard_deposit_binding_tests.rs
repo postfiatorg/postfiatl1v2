@@ -1,9 +1,11 @@
     // `orchard_deposit_binding_v1`: a signed funding transfer or ingress burn
     // names the one shielded output it pays for, so an observer cannot re-pair
-    // it with their own note. Both tests run on a legacy genesis (no height
-    // set) and activate the rule through governance.
+    // it with their own note. The tests run on a legacy genesis (no height
+    // set) and activate the rule through governance at height 10. Below that
+    // height the new signed forms are refused and never built, scheduled or
+    // not, so upgraded and legacy validators agree on every earlier block.
 
-    const ORCHARD_DEPOSIT_BINDING_TEST_HEIGHT: u64 = 500;
+    const ORCHARD_DEPOSIT_BINDING_TEST_HEIGHT: u64 = 10;
 
     fn orchard_deposit_binding_legacy_genesis() -> Genesis {
         let genesis = Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
@@ -12,13 +14,23 @@
         genesis
     }
 
-    fn orchard_deposit_binding_governance() -> GovernanceState {
+    fn orchard_deposit_binding_governance_at(activation_height: u64) -> GovernanceState {
         let mut governance = GovernanceState::new(1);
         governance.apply(pricing_enforcement_amendment(
             postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
-            ORCHARD_DEPOSIT_BINDING_TEST_HEIGHT as u32,
+            activation_height as u32,
         ));
         governance
+    }
+
+    fn orchard_deposit_binding_governance() -> GovernanceState {
+        orchard_deposit_binding_governance_at(ORCHARD_DEPOSIT_BINDING_TEST_HEIGHT)
+    }
+
+    /// Governance under which a wallet whose next block is height 1 already
+    /// builds the new signed forms.
+    fn orchard_deposit_binding_builder_governance() -> GovernanceState {
+        orchard_deposit_binding_governance_at(1)
     }
 
     /// Executes one shielded action against copies of the given state.
@@ -136,7 +148,14 @@
         assert_eq!(legacy.funding_transfer.unsigned.orchard_deposit_binding, None);
         let legacy_front_run = front_run(&legacy);
 
+        // Scheduled for a later height: the wallet still builds the legacy form.
         store.write_governance(&governed).expect("write governance");
+        let early = victim_deposit("scheduled-deposit.json");
+        assert_eq!(early.funding_transfer.unsigned.orchard_deposit_binding, None);
+
+        store
+            .write_governance(&orchard_deposit_binding_builder_governance())
+            .expect("write builder governance");
         let bound = victim_deposit("bound-deposit.json");
         assert_eq!(
             bound.funding_transfer.unsigned.orchard_deposit_binding,
@@ -167,16 +186,24 @@
                 active,
                 Some("orchard_deposit_binding_missing"),
             ),
-            // Activated: the bound transfer funds only the action it signed.
-            ("bound deposit, scheduled", payload(&bound, &bound.action), &governed, active - 1, None),
-            ("bound deposit, active", payload(&bound, &bound.action), &governed, active, None),
+            // Scheduled but not reached: the signed binding is refused, as on a
+            // legacy validator.
+            (
+                "bound deposit, scheduled",
+                payload(&bound, &bound.action),
+                &governed,
+                active - 1,
+                Some("orchard_deposit_binding_not_active"),
+            ),
             (
                 "bound front-run, scheduled",
                 bound_front_run.clone(),
                 &governed,
                 active - 1,
-                Some("orchard_deposit_binding_mismatch"),
+                Some("orchard_deposit_binding_not_active"),
             ),
+            // Activated: the bound transfer funds only the action it signed.
+            ("bound deposit, active", payload(&bound, &bound.action), &governed, active, None),
             (
                 "bound front-run, active",
                 bound_front_run,
@@ -259,7 +286,13 @@
         assert_eq!(signed_delivery(&legacy), None);
         let legacy_front_run = front_run(&legacy, &ingress("legacy-attacker", 0xb2));
 
+        // Scheduled for a later height: the wallet still builds the legacy form.
         store.write_governance(&governed).expect("write governance");
+        assert_eq!(signed_delivery(&ingress("scheduled-victim", 0xb5)), None);
+
+        store
+            .write_governance(&orchard_deposit_binding_builder_governance())
+            .expect("write builder governance");
         let bound = ingress("bound-victim", 0xb3);
         assert!(signed_delivery(&bound).is_some());
         let bound_front_run = front_run(&bound, &ingress("bound-attacker", 0xb4));
@@ -278,8 +311,16 @@
                 active,
                 Some("orchard_delivery_mismatch"),
             ),
+            // Scheduled but not reached: the signed delivery is refused, as on a
+            // legacy validator.
+            (
+                "bound ingress, scheduled",
+                &bound,
+                &governed,
+                active - 1,
+                Some("orchard_delivery_mismatch"),
+            ),
             // Activated: the burn funds only the note whose delivery it signed.
-            ("bound ingress, scheduled", &bound, &governed, active - 1, None),
             ("bound ingress, active", &bound, &governed, active, None),
             (
                 "bound front-run, scheduled",
@@ -310,4 +351,93 @@
         }
 
         fs::remove_dir_all(data_dir).expect("cleanup asset ingress binding test");
+    }
+
+    /// Governance schedules `H = 10`. At height 9 an upgraded validator returns
+    /// the same receipts as one with no height set (legacy): the signed
+    /// delivery is refused and the legacy form still applies. At height 10 the
+    /// signed form is required and accepted.
+    #[test]
+    fn orchard_deposit_binding_v1_is_gated_strictly_at_activation_height() {
+        let (data_dir, genesis, holder_key_file, _holder_key, asset_id, _asset_b) =
+            setup_two_asset_ingress_fixture_on_genesis(
+                "postfiat-orchard-deposit-binding-height-gate",
+                Some(orchard_deposit_binding_legacy_genesis()),
+            );
+        let store = NodeStore::new(&data_dir);
+        let ledger = store.read_ledger().expect("ledger");
+        let shielded = store.read_shielded().expect("shielded");
+        let ingress = |name: &str, seed: u8| -> AssetOrchardIngressV2ActionPayload {
+            let ingress_file = data_dir.join(format!("{name}-ingress.json"));
+            create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+                data_dir: data_dir.clone(),
+                key_file: holder_key_file.clone(),
+                asset_id: asset_id.clone(),
+                amount: 10,
+                fee: 0,
+                note_seed_hex: Some(bytes_to_hex(&[seed; 32])),
+                encrypted_output_hex: None,
+                ingress_file: ingress_file.clone(),
+                note_file: data_dir.join(format!("{name}-note.json")),
+                overwrite: false,
+            })
+            .expect("create ingress");
+            read_json_file::<AssetOrchardIngressFile>(&ingress_file, "ingress")
+                .expect("read ingress")
+                .payload
+        };
+        let signs_delivery = |payload: &AssetOrchardIngressV2ActionPayload| {
+            matches!(
+                &payload.burn_transaction.unsigned.operation,
+                AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()
+            )
+        };
+
+        let unset = GovernanceState::new(1);
+        let scheduled = orchard_deposit_binding_governance_at(10);
+        assert_eq!(scheduled.orchard_deposit_binding_v1_activation_height(), Some(10));
+
+        // Production: with `H = 10` scheduled and the next block at height 1, the
+        // wallet builds the legacy form; it signs the delivery once the next
+        // block is at or past the height.
+        store.write_governance(&scheduled).expect("write scheduled governance");
+        let legacy = ingress("legacy", 0xc1);
+        assert!(!signs_delivery(&legacy));
+        store
+            .write_governance(&orchard_deposit_binding_builder_governance())
+            .expect("write builder governance");
+        let bound = ingress("bound", 0xc2);
+        assert!(signs_delivery(&bound));
+
+        // Acceptance.
+        let execute = |payload: &AssetOrchardIngressV2ActionPayload,
+                       governance: &GovernanceState,
+                       height: u64| {
+            execute_orchard_deposit_binding_case(
+                &genesis,
+                &ledger,
+                &shielded,
+                ShieldedAction::AssetOrchardIngressV2(payload.clone()),
+                height,
+                governance,
+            )
+        };
+        // Height 9: byte-identical receipts to a validator with no height set.
+        for (label, payload, refusal) in [
+            ("legacy form at 9", &legacy, None),
+            ("signed form at 9", &bound, Some("orchard_delivery_mismatch")),
+        ] {
+            let receipt = execute(payload, &scheduled, 9);
+            assert_orchard_deposit_binding_outcome(label, &receipt, refusal);
+            assert_eq!(receipt, execute(payload, &unset, 9), "{label}");
+        }
+        // Height 10: the signed form is required and accepted.
+        assert_orchard_deposit_binding_outcome(
+            "legacy form at 10",
+            &execute(&legacy, &scheduled, 10),
+            Some("orchard_delivery_mismatch"),
+        );
+        assert_orchard_deposit_binding_outcome("signed form at 10", &execute(&bound, &scheduled, 10), None);
+
+        fs::remove_dir_all(data_dir).expect("cleanup height gate test");
     }

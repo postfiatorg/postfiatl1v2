@@ -267,6 +267,12 @@ pub fn claim_rejected_transfer_fee(
         return receipt;
     }
 
+    // A bound Orchard deposit funding transfer is refused outside its atomic
+    // deposit; claiming its fee there would still debit the signer and consume
+    // the sequence the deposit needs.
+    if transfer.unsigned.orchard_deposit_binding.is_some() {
+        return receipt;
+    }
     if !fee_claim_requested(&receipt, block_height, compatibility) || transfer.validate().is_err() {
         return receipt;
     }
