@@ -28,6 +28,9 @@ path = "docs/research/validator-round-time/2026-12-08-six-validators-on-six-mach
 path = "docs/research/validator-round-time/2026-12-09-validator-links-kept-open.md"
 
 [[docs]]
+path = "docs/research/validator-round-time/2026-12-10-round-after-wave-4.md"
+
+[[docs]]
 path = "docs/research/validator-round-time/2026-12-07-ml-kem-1024-link-handshake.md"
 
 [[proofs]]
