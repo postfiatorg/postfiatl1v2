@@ -4042,6 +4042,8 @@ mod validator_session_mldsa_tests {
     /// After the command's round has returned, a fresh v2 hello from another
     /// thread still signs with the key the dispatch registered; there is no
     /// default key file in the data directory.
+    /// Holds the registration the way main() does and opens the session from
+    /// another thread; it does not run main() or a round.
     #[test]
     fn a_hello_after_the_round_signs_with_the_dispatch_key() {
         let fleet = fleet_with("mldsa-after-round", 10_000, false, HelloMode::V2);
@@ -4065,7 +4067,7 @@ mod validator_session_mldsa_tests {
     }
 
     #[test]
-    fn commands_register_their_configured_vote_key() {
+    fn commands_select_their_configured_vote_key() {
         let (dir, key) = (Path::new("/data"), Path::new("/keys/vote.json"));
         let expected = Some((dir.to_path_buf(), key.to_path_buf()));
         for command in [
@@ -4077,6 +4079,7 @@ mod validator_session_mldsa_tests {
             "transport-peer-certified-batch-loop",
             "transport-peer-certified-private-egress-loop",
             "pftl-submit-certified-asset-ops",
+            "submit-certified-asset-ops",
             "asset-orchard-swap-live-round",
         ] {
             assert_eq!(
@@ -4087,6 +4090,9 @@ mod validator_session_mldsa_tests {
         let mut run = command_args("run", dir, key);
         assert_eq!(command_session_vote_key(&run), None);
         run.extend(["--mode", "peer-certified"].map(String::from));
+        assert_eq!(command_session_vote_key(&run), expected);
+        let mut run = command_args("run", dir, key);
+        run.extend(["--mode", "peer_certified"].map(String::from));
         assert_eq!(command_session_vote_key(&run), expected);
         let rpc = [
             "rpc-serve",
