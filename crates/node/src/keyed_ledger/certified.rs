@@ -610,6 +610,20 @@ impl Verifier {
         Ok(())
     }
 
+    /// Bytes of the state a journal replay has rebuilt so far: the parent it
+    /// keeps for the next block and that block's domains. `None` when the
+    /// last verified block was not replayed here.
+    pub fn replayed_host_state_bytes(&self) -> io::Result<Option<usize>> {
+        let parent = self.replay_parent.lock().unwrap();
+        let cursor = self.cursor.lock().unwrap();
+        match (parent.as_ref(), cursor.as_ref()) {
+            (Some(parent), Some((id, domains))) if parent.id == *id => Ok(Some(
+                super::runtime::host_state_bytes(&parent.mirror, domains)?,
+            )),
+            _ => Ok(None),
+        }
+    }
+
     pub fn prepare(
         &self,
         view: &View,

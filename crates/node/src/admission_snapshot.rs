@@ -300,7 +300,6 @@ impl AdmissionSnapshot {
             self.count(sender),
             self.senders.get(sender).is_some_and(|s| s.swap),
         )
-        .or_else(|| crate::block_state_work::admission_state_growth_refusal(&self.path))
     }
     pub fn enforce_limits(&self, sender: &str) -> io::Result<()> {
         match self.limit_refusal(sender) {

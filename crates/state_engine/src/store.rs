@@ -596,6 +596,11 @@ impl Engine {
     pub fn set_host_state_bytes(&self, bytes: usize) {
         self.view.config.set_host_state_bytes(bytes);
     }
+    /// The engine's configuration. Its clones share this engine's memory
+    /// accounting.
+    pub fn config(&self) -> &Config {
+        &self.view.config
+    }
     /// Height of the installed checkpoint generation.
     pub fn installed_manifest(&self) -> [u8; 32] {
         self.installed
@@ -1084,6 +1089,24 @@ impl Engine {
 
     /// Verify, stage and durably publish the next evidence item.
     pub fn submit(&mut self, h: u64, id: Hash, e: &[u8]) -> Result<Tip> {
+        self.publish(h, id, e, None)
+    }
+    /// [`Engine::submit`] for a host that holds decoded state for the engine.
+    /// `host_bytes` is what the host will hold once this block is published.
+    /// The block is refused with nothing written when it grows engine-owned
+    /// memory and would leave no room for the next stage reservation. An
+    /// empty or shrinking block is never refused here. On success the report
+    /// is replaced, as by [`Engine::set_host_state_bytes`].
+    pub fn submit_with_host_state(
+        &mut self,
+        h: u64,
+        id: Hash,
+        e: &[u8],
+        host_bytes: usize,
+    ) -> Result<Tip> {
+        self.publish(h, id, e, Some(host_bytes))
+    }
+    fn publish(&mut self, h: u64, id: Hash, e: &[u8], host: Option<usize>) -> Result<Tip> {
         if self.stopped {
             return Err(bad("writer stopped; reopen and reconcile"));
         }
@@ -1120,6 +1143,23 @@ impl Engine {
             file.clone(),
             self.offset,
         )?;
+        // Every edit of this block is retained while a checkpoint is in
+        // flight, a delete as much as an insert. Check the memory this block
+        // leaves charged before any byte of it is durable.
+        let compacting = self.compacting.upgrade().is_some();
+        let retained = if compacting {
+            let overlay = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+            let added = patch
+                .iter()
+                .filter(|(path, _)| !overlay.contains_key(path))
+                .count();
+            overlay.len().saturating_add(added)
+        } else {
+            0
+        };
+        self.view
+            .config
+            .publication_fits(next.rows, retained, host)?;
         let tip_record = TipRecord::new(active_start, self.offset, &record)?;
         let end = self
             .offset
@@ -1158,16 +1198,17 @@ impl Engine {
             w.advance((self.view.height, self.view.id), tip)?;
             self.view.config.event("witness advance")?
         }
-        if self.compacting.upgrade().is_some() {
-            self.overlay
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(patch);
-        } else {
-            self.overlay
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+        {
+            let mut overlay = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+            if compacting {
+                overlay.extend(patch);
+            } else {
+                overlay.clear();
+            }
+            self.view.config.set_overlay_entries(overlay.len());
+        }
+        if let Some(host) = host {
+            self.view.config.set_host_state_bytes(host);
         }
         self.segment_sums
             .entry(active_start)
@@ -1199,6 +1240,7 @@ impl Engine {
         let cut = self.view.snapshot();
         let job = Arc::new(());
         self.overlay = Overlay::default();
+        self.view.config.set_overlay_entries(0);
         self.compacting = Arc::downgrade(&job);
         let _ = self.active_segment()?;
         self.stopped = true;
@@ -1399,7 +1441,13 @@ impl BuiltCheckpoint {
 type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
 fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     // Only changed paths enter this merge. A delete carries Tree::Empty.
-    let changes = std::mem::take(&mut *overlay.lock().unwrap_or_else(PoisonError::into_inner));
+    // The drained entries leave the retained charge here and are covered by
+    // the reservation below until they are merged.
+    let changes = {
+        let mut retained = overlay.lock().unwrap_or_else(PoisonError::into_inner);
+        c.set_overlay_entries(0);
+        std::mem::take(&mut *retained)
+    };
     let _merge = c.memory(
         changes
             .len()

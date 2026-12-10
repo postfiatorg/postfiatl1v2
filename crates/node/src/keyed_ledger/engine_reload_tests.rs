@@ -509,3 +509,97 @@ fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::R
     assert_eq!(db.view()?.height(), 4);
     Ok(())
 }
+
+/// The host's state is checked before a block is durable, not reported after
+/// it. A block that grows it past the budget is refused with nothing
+/// written, a block that does not grow it is published, and a reopened
+/// engine is charged for the state its replay rebuilds.
+#[test]
+fn host_state_budget_is_checked_before_publication_and_during_restore() -> io::Result<()> {
+    const BUDGET: usize = 32 << 20;
+    const STAGE: usize = 65536;
+    let limited = || {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48])?,
+            },
+            Limits {
+                record: 4096,
+                stage: STAGE,
+                resident: BUDGET,
+                leases: 8,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut db = Engine::create(&dir, limited()?, std::iter::empty(), transition, None)?;
+    db.submit_with_host_state(1, [1; 48], &[1], 4096)?;
+    assert_eq!(db.memory_usage().host, 4096, "a published block reports");
+    let index = db.memory_usage().index;
+    assert!(index > 0);
+
+    // Growth that leaves no room for the next stage reservation is refused
+    // before the journal is written. The tip and the report do not move.
+    let room = BUDGET - STAGE - index;
+    let error = db
+        .submit_with_host_state(2, [2; 48], &[2], room + 1)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view()?.height(), 1);
+    assert_eq!(db.memory_usage().host, 4096);
+    assert_eq!(db.memory_usage().reserved, 0);
+    drop(db);
+    let mut db = Engine::open(&dir, limited()?, transition, None)?;
+    assert_eq!(db.view()?.height(), 1, "the refused block is not durable");
+
+    // Growth that leaves that room is published, and the tip it publishes
+    // can be followed: the next stage reservation still fits.
+    db.submit_with_host_state(2, [2; 48], &[2], room)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (2, room));
+    assert!(db.memory_usage().total() + STAGE <= BUDGET);
+    // At the limit a block that grows the state by one byte is refused,
+    // while an empty block and a shrinking block are published, so the
+    // capacity can be recovered.
+    let error = db
+        .submit_with_host_state(3, [3; 48], &[3], room + 1)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    db.submit_with_host_state(3, [3; 48], &[3], room)?;
+    db.submit_with_host_state(4, [4; 48], &[4], room / 2)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (4, room / 2));
+    db.submit_with_host_state(5, [5; 48], &[5], room)?;
+    assert_eq!((db.view()?.height(), db.memory_usage().host), (5, room));
+    drop(db);
+
+    // Restore: a clone of the configuration reports the state rebuilt for
+    // each replayed block, as the runtime's verifier does, so the reopened
+    // engine is charged before its host has the handle.
+    let config = limited()?;
+    let meter = config.clone();
+    let replayed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = replayed.clone();
+    let db = Engine::open(
+        &dir,
+        config,
+        move |view: &View, evidence: &[u8]| {
+            let block = transition(view, evidence)?;
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            meter.set_host_state_bytes(1000 * block.height as usize);
+            Ok(block)
+        },
+        None,
+    )?;
+    let replayed = replayed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(replayed > 0, "the journal was replayed");
+    assert_eq!(db.view()?.height(), 5);
+    assert_eq!(db.memory_usage().host, 5000);
+    assert_eq!(db.config().memory_usage(), db.memory_usage());
+    Ok(())
+}

@@ -1,8 +1,8 @@
 //! Engine memory budget shared by foreground work, readers and compaction.
 //!
 //! The budget counts only memory this engine owns: the resident index of the
-//! published tip, the state its host holds on its behalf, and every live
-//! reservation. It never samples the process. Verifying keys, caches and
+//! published tip, the edits retained for a checkpoint in flight, the state
+//! its host holds on its behalf, and every live reservation. It never samples the process. Verifying keys, caches and
 //! network buffers of the host process cannot exhaust it, and its decisions
 //! are a pure function of engine state.
 use crate::*;
@@ -60,16 +60,24 @@ pub(crate) struct Usage {
     leases: AtomicUsize,
     // Long-lived engine memory. Reservations cover transient work only.
     index: AtomicUsize,
+    overlay: AtomicUsize,
     host: AtomicUsize,
 }
 /// Charged for each row of the published tip: its resident slot, its share of
 /// the upper branches and its bucket header.
 pub(crate) const INDEX_ROW_BYTES: usize = 160;
+/// Charged for each edit retained while a checkpoint is in flight: its map
+/// entry and the leaf it keeps alive. A delete retains its entry too, so the
+/// charge follows retained entries and not the live row count.
+pub(crate) const OVERLAY_ENTRY_BYTES: usize =
+    std::mem::size_of::<(Hash, tree::Tree)>() + INDEX_ROW_BYTES;
 /// Engine-owned memory, in bytes, charged against [`Limits::resident`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
     /// Resident index of the published tip.
     pub index: usize,
+    /// Edits retained for a checkpoint in flight, deletions included.
+    pub overlay: usize,
     /// State the host reported with [`Engine::set_host_state_bytes`].
     pub host: usize,
     /// Live reservations for staging, reads, replay and compaction.
@@ -80,6 +88,7 @@ pub struct MemoryUsage {
 impl MemoryUsage {
     pub fn total(&self) -> usize {
         self.index
+            .saturating_add(self.overlay)
             .saturating_add(self.host)
             .saturating_add(self.reserved)
     }
@@ -181,11 +190,7 @@ impl Config {
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let owned = self
-            .usage
-            .index
-            .load(Ordering::Acquire)
-            .saturating_add(self.usage.host.load(Ordering::Acquire));
+        let owned = self.owned();
         if owned.saturating_add(*pending).saturating_add(bytes) > self.resident_limit {
             return Err(bad("engine memory budget"));
         }
@@ -196,6 +201,7 @@ impl Config {
     pub fn memory_usage(&self) -> MemoryUsage {
         MemoryUsage {
             index: self.usage.index.load(Ordering::Acquire),
+            overlay: self.usage.overlay.load(Ordering::Acquire),
             host: self.usage.host.load(Ordering::Acquire),
             reserved: *self
                 .usage
@@ -211,8 +217,51 @@ impl Config {
             .saturating_mul(INDEX_ROW_BYTES);
         self.usage.index.store(bytes, Ordering::Release);
     }
-    pub(crate) fn set_host_state_bytes(&self, bytes: usize) {
+    /// Charge the edits retained for a checkpoint in flight. Call it with the
+    /// overlay locked, so that the charge follows the map it describes.
+    pub(crate) fn set_overlay_entries(&self, entries: usize) {
+        self.usage.overlay.store(
+            entries.saturating_mul(OVERLAY_ENTRY_BYTES),
+            Ordering::Release,
+        );
+    }
+    /// Report the bytes of decoded state the host keeps resident for the
+    /// engine opened with this configuration or a clone of it. A host uses
+    /// this handle while `Engine::open` replays, before it has the engine.
+    pub fn set_host_state_bytes(&self, bytes: usize) {
         self.usage.host.store(bytes, Ordering::Release);
+    }
+    fn owned(&self) -> usize {
+        self.usage
+            .index
+            .load(Ordering::Acquire)
+            .saturating_add(self.usage.overlay.load(Ordering::Acquire))
+            .saturating_add(self.usage.host.load(Ordering::Acquire))
+    }
+    /// Check, before anything is written, the long-lived memory a block would
+    /// leave charged once it is published: `rows` index rows, `overlay`
+    /// retained edits and the host's state (`None` keeps the current report).
+    ///
+    /// A block that grows this memory must leave room for one more stage
+    /// reservation, so the tip it publishes can always be followed. A block
+    /// that does not grow it always fits, so capacity can be recovered.
+    pub(crate) fn publication_fits(
+        &self,
+        rows: u64,
+        overlay: usize,
+        host: Option<usize>,
+    ) -> Result<()> {
+        let projected = usize::try_from(rows)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(INDEX_ROW_BYTES)
+            .saturating_add(overlay.saturating_mul(OVERLAY_ENTRY_BYTES))
+            .saturating_add(host.unwrap_or_else(|| self.usage.host.load(Ordering::Acquire)));
+        if projected > self.owned()
+            && projected.saturating_add(self.stage_budget) > self.resident_limit
+        {
+            return Err(bad("engine memory budget"));
+        }
+        Ok(())
     }
     pub(crate) fn lease(
         &self,

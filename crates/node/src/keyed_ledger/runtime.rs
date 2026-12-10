@@ -95,10 +95,11 @@ impl Redo {
 /// keys, caches and network buffers and halted `submit`, `apply` and reopen
 /// once the process, not the engine, neared the limit.
 pub(super) fn host_state_bytes(mirror: &Mirror, domains: &Domains) -> io::Result<usize> {
-    Ok(mirror
-        .row_bytes()
-        .saturating_mul(2)
-        .saturating_add(domains.encoded_bytes()?))
+    Ok(host_bytes(mirror.row_bytes(), domains.encoded_bytes()?))
+}
+
+fn host_bytes(row_bytes: usize, domain_bytes: usize) -> usize {
+    row_bytes.saturating_mul(2).saturating_add(domain_bytes)
 }
 
 struct Runtime {
@@ -360,11 +361,23 @@ impl Runtime {
 
         let wal_redo = Arc::clone(&opening_redo);
         let shared = verifier.clone();
+        // Clones of the configuration share the engine's memory accounting.
+        // While the engine replays its journal on open, the state the
+        // verifier rebuilds is reported block by block, so the replay runs
+        // under the same budget as live submission.
+        let meter = config.clone();
+        let restoring = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let replaying = Arc::clone(&restoring);
         let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| {
             let height = view.height().saturating_add(1);
             let checked = shared
                 .verify(view, bytes)
                 .map_err(|e| invalid(format!("execution at height {height}: {e}")))?;
+            if replaying.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(bytes) = shared.replayed_host_state_bytes()? {
+                    meter.set_host_state_bytes(bytes);
+                }
+            }
             if let Some((_, redo)) = wal_redo
                 .lock()
                 .unwrap()
@@ -413,6 +426,7 @@ impl Runtime {
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
         };
+        restoring.store(false, std::sync::atomic::Ordering::Release);
         verifier.remember_installed_parent(&db.view()?, &ledger, &mirror);
         // A missing record is reconstructed by catch_up using live execution.
         opening_redo.lock().unwrap().take();
@@ -683,10 +697,21 @@ impl Runtime {
             self.verifier
                 .prepare(&view, &bytes, checked, execution.domains.clone())?;
             drop(view);
-            self.mirror.advance_after(&mut execution.ledger, |_| {
-                self.db.submit(height, id, &bytes)?;
-                Ok(())
-            })?;
+            // The engine checks the state this block leaves resident before
+            // it writes: a block that grows it past the budget fails here
+            // with nothing committed, and an empty or shrinking block passes.
+            let domain_bytes = execution.domains.encoded_bytes()?;
+            let db = &mut self.db;
+            self.mirror
+                .advance_after_sized(&mut execution.ledger, |_, row_bytes| {
+                    db.submit_with_host_state(
+                        height,
+                        id,
+                        &bytes,
+                        host_bytes(row_bytes, domain_bytes),
+                    )?;
+                    Ok(())
+                })?;
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);

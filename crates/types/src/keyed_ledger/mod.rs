@@ -409,8 +409,27 @@ impl Mirror {
         ledger: &mut LedgerState,
         submit: impl FnOnce(&Changes) -> io::Result<()>,
     ) -> io::Result<Changes> {
+        self.advance_after_sized(ledger, |delta, _| submit(delta))
+    }
+    /// [`Mirror::advance_after`] that also gives the caller the exact
+    /// [`Mirror::row_bytes`] this mirror will have once the delta is
+    /// published, so that the size can be checked before the durable commit.
+    pub fn advance_after_sized(
+        &mut self,
+        ledger: &mut LedgerState,
+        submit: impl FnOnce(&Changes, usize) -> io::Result<()>,
+    ) -> io::Result<Changes> {
         let delta = self.pending_attached(ledger)?;
-        submit(&delta)?;
+        let mut bytes = self.bytes;
+        for (k, v) in &delta {
+            if let Some(old) = self.rows.get(k) {
+                bytes = bytes.saturating_sub(k.len() + old.len());
+            }
+            if let Some(new) = v {
+                bytes = bytes.saturating_add(k.len() + new.len());
+            }
+        }
+        submit(&delta, bytes)?;
         Ok(self.publish(ledger, delta))
     }
     fn publish(&mut self, ledger: &mut LedgerState, delta: Changes) -> Changes {

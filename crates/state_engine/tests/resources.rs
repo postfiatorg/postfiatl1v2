@@ -310,3 +310,77 @@ fn memory_budget_counts_engine_state_and_ignores_process_memory() {
     db.apply(b"dx").unwrap();
     assert_eq!(db.view().unwrap().get(b"d").unwrap(), Some(vec![b'x']));
 }
+
+/// While a checkpoint is in flight every edit is retained, a delete as much
+/// as an insert. Inserting and deleting distinct keys keeps the live row
+/// count flat, so the retained entries carry their own charge.
+#[test]
+fn memory_budget_charges_overlay_entries_retained_for_a_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = Engine::create(
+        &tmp.path().join("s"),
+        limited(),
+        std::iter::empty(),
+        tape,
+        None,
+    )
+    .unwrap();
+    db.apply(b"X").unwrap();
+    assert_eq!(db.memory_usage().overlay, 0, "nothing is retained at rest");
+    db.apply(&[1, 1]).unwrap();
+    db.apply(&[1, 0]).unwrap();
+    assert_eq!(db.memory_usage().overlay, 0, "nothing is retained at rest");
+    db.apply(b"X").unwrap();
+
+    let rows = db.view().unwrap().rows();
+    let index = db.memory_usage().index;
+    let cut = db.begin_checkpoint(0).unwrap();
+    assert_eq!(db.memory_usage().overlay, 0);
+    db.apply(&[1, 1]).unwrap();
+    let entry = db.memory_usage().overlay;
+    assert!(entry > 160, "an entry costs its map slot and its leaf");
+    db.apply(&[1, 0]).unwrap();
+    assert_eq!(db.memory_usage().overlay, entry, "the tombstone replaces it");
+    for key in 2..=20u8 {
+        db.apply(&[key, 1]).unwrap();
+        db.apply(&[key, 0]).unwrap();
+        assert_eq!(db.memory_usage().overlay, entry * usize::from(key));
+    }
+    let usage = db.memory_usage();
+    assert_eq!(db.view().unwrap().rows(), rows, "the live row count is flat");
+    assert_eq!(usage.index, index);
+    assert_eq!(usage.overlay, 20 * entry);
+    assert_eq!(usage.total(), index + 20 * entry);
+
+    // The retained entries count against the budget before a block is
+    // written. With exactly one stage reservation left, a block that retains
+    // one more entry is refused and a block that retains none is published.
+    db.apply(&[30, 1]).unwrap();
+    let usage = db.memory_usage();
+    assert_eq!(usage.overlay, 21 * entry);
+    db.set_host_state_bytes(usage.limit - (8 << 20) - usage.index - usage.overlay);
+    let height = db.view().unwrap().height();
+    let error = db.apply(&[31, 1]).unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view().unwrap().height(), height, "nothing was published");
+    assert_eq!(db.memory_usage().overlay, 21 * entry);
+    db.apply(&[30, 2]).unwrap();
+    assert_eq!(db.memory_usage().overlay, 21 * entry);
+    db.set_host_state_bytes(0);
+
+    // Building the checkpoint drains the entries and releases their charge.
+    // Later edits are retained and charged again until it is installed.
+    let built = cut.build().unwrap();
+    assert_eq!(db.memory_usage().overlay, 0);
+    db.apply(&[40, 1]).unwrap();
+    db.apply(&[41, 1]).unwrap();
+    assert_eq!(db.memory_usage().overlay, 2 * entry);
+    let root = db.view().unwrap().root();
+    db.finish_checkpoint(built).unwrap();
+    let usage = db.memory_usage();
+    assert_eq!((usage.overlay, usage.reserved), (0, 0));
+    assert_eq!(usage.index, db.view().unwrap().rows() as usize * 160);
+    assert_eq!(db.view().unwrap().root(), root);
+    db.apply(&[42, 1]).unwrap();
+    assert_eq!(db.memory_usage().overlay, 0, "nothing is retained at rest");
+}
