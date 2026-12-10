@@ -214,6 +214,140 @@ fn deployment_status_rejects_stale_or_missing_verification_record() {
 }
 
 #[test]
+fn streaming_sha256_file_hex_matches_in_memory_digest_across_multiple_chunks() {
+    let root = unique_test_dir("postfiat-streaming-sha256");
+    fs::create_dir_all(&root).expect("create test root");
+    let path = root.join("payload.bin");
+    let payload: Vec<u8> = (0..(200 * 1024 + 137))
+        .map(|index| ((index * 31 + 17) & 0xff) as u8)
+        .collect();
+    atomic_write(&path, &payload).expect("write payload");
+
+    let mut hasher = Sha256::new();
+    Sha2Digest::update(&mut hasher, &payload);
+    let expected = bytes_to_hex(&hasher.finalize());
+    let actual = sha256_file_hex(&path, "streaming test payload").expect("hash payload");
+    assert_eq!(actual, expected);
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn deployment_runtime_identity_cache_hits_and_invalidates_on_tamper_and_expiry() {
+    let root = unique_test_dir("postfiat-deployment-identity-cache");
+    let (manifest_file, trusted_key_file) = signed_single_validator_deployment_manifest(&root);
+    let record_file = root.join("readiness/rpc.deployment-verified.json");
+    verify_deployment_manifest_with_record(
+        manifest_only_verify_options(&manifest_file, &trusted_key_file),
+        Some(&record_file),
+    )
+    .expect("verify signed manifest and write record");
+
+    let manifest: DeploymentManifest =
+        serde_json::from_slice(&fs::read(&manifest_file).expect("read manifest"))
+            .expect("parse manifest");
+    let in_window_now = manifest.valid_from_unix.saturating_add(1);
+    let expired_now = manifest.valid_until_unix.saturating_add(1);
+
+    let read_at = |now_unix: u64| {
+        deployment_runtime_identity_from_config_at(
+            Some(manifest_file.clone().into_os_string()),
+            Some("validator-0".into()),
+            Some(root.join("bindings.json").into_os_string()),
+            Some(root.join("postfiat-node").into_os_string()),
+            Some(root.join("topology.json").into_os_string()),
+            Some(root.join("swap.metadata.json").into_os_string()),
+            Some(root.join("egress.metadata.json").into_os_string()),
+            Some(record_file.clone().into_os_string()),
+            now_unix,
+        )
+    };
+
+    let (hits_before, misses_before) = deployment_runtime_identity_cache_stats();
+    let first = read_at(in_window_now).expect("first cold identity read");
+    assert!(first.manifest_verified);
+    let (_, misses_after_first) = deployment_runtime_identity_cache_stats();
+    assert!(
+        misses_after_first > misses_before,
+        "first call must miss cache"
+    );
+
+    let second = read_at(in_window_now).expect("second warm identity read");
+    assert_eq!(first, second);
+    let (hits_after_second, _) = deployment_runtime_identity_cache_stats();
+    assert!(
+        hits_after_second > hits_before,
+        "second identical call must hit cache"
+    );
+
+    // Manifest expiry must be detected even on a warm cache with untouched files.
+    let expired = read_at(expired_now).expect("expired identity read");
+    assert!(
+        !expired.manifest_verified,
+        "expired manifest must flip manifest_verified to false even on warm cache"
+    );
+    let reentered = read_at(in_window_now).expect("in-window read after expiry check");
+    assert!(reentered.manifest_verified);
+
+    // Modifying ANY tracked runtime or service artifact file must invalidate the
+    // warm cache and detect tampering immediately without caching the error.
+    for (label, filename) in [
+        ("binary", "postfiat-node"),
+        ("topology", "topology.json"),
+        ("swap metadata", "swap.metadata.json"),
+        ("private-egress metadata", "egress.metadata.json"),
+        ("rpc service unit", "rpc.service"),
+        ("rpc env", "rpc.env"),
+        ("transport service unit", "transport.service"),
+        ("transport env", "transport.env"),
+    ] {
+        let target = root.join(filename);
+        let original_bytes = fs::read(&target).expect("read original tracked file");
+        // Ensure cache is warm before tampering.
+        let warm = read_at(in_window_now).expect("warm cache before tamper");
+        assert!(warm.manifest_verified);
+
+        atomic_write(&target, format!("tampered-{label}-payload")).expect("tamper tracked file");
+        for attempt in 0..2 {
+            let err = read_at(in_window_now)
+                .expect_err(&format!("tampered {label} must fail on attempt {attempt}"));
+            assert!(
+                err.to_string().contains("do not match manifest"),
+                "{label}: {err}"
+            );
+        }
+
+        atomic_write(&target, original_bytes).expect("restore tracked file");
+        let restored = read_at(in_window_now).expect("restored identity must succeed");
+        assert_eq!(restored, first, "restored {label}");
+    }
+
+    // Modifying the manifest itself must invalidate the cache and fail verification.
+    let original_manifest_bytes = fs::read(&manifest_file).expect("read manifest bytes");
+    let mut tampered_manifest = manifest.clone();
+    tampered_manifest.binary_sha256 = "00".repeat(32);
+    atomic_write(
+        &manifest_file,
+        serde_json::to_vec_pretty(&tampered_manifest).expect("serialize tampered manifest"),
+    )
+    .expect("write tampered manifest");
+    let err = read_at(in_window_now).expect_err("tampered manifest must fail");
+    assert!(err.to_string().contains("do not match manifest"), "{err}");
+    atomic_write(&manifest_file, original_manifest_bytes).expect("restore manifest");
+    assert_eq!(read_at(in_window_now).expect("restored manifest"), first);
+
+    // Deleting the verified record file must invalidate the cache and report unverified.
+    let original_record_bytes = fs::read(&record_file).expect("read record bytes");
+    fs::remove_file(&record_file).expect("remove record file");
+    let unverified = read_at(in_window_now).expect("missing record reports unverified");
+    assert!(!unverified.manifest_verified);
+    atomic_write(&record_file, original_record_bytes).expect("restore record file");
+    assert!(read_at(in_window_now).expect("restored record").manifest_verified);
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn consensus_v2_snapshot_reader_accepts_bounded_legacy_outer_snapshot() {
     let root = unique_test_dir("postfiat-large-consensus-v2-snapshot-reader");
     fs::create_dir_all(&root).expect("create test root");

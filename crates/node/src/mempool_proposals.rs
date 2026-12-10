@@ -5023,11 +5023,13 @@ fn propose_batch_with_optional_required_parent(
     timings.store_init_ms = node_timing_elapsed_ms(stage_start);
 
     if let Some(required_parent) = required_parent {
-        let observed = status(NodeOptions {
-            data_dir: options.data_dir.clone(),
-        })?;
-        if observed.block_height != required_parent.height
-            || observed.block_tip_hash != required_parent.block_hash
+        let _store_lease = store.transactional_store_lease()?;
+        recover_ordered_commit_journal(&store)?;
+        let genesis = store.read_genesis()?;
+        crate::state_commitment::require_validator_ledger_profile(&genesis)?;
+        let observed = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+        if observed.height != required_parent.height
+            || observed.block_hash != required_parent.block_hash
             || observed.state_root != required_parent.state_root
         {
             return Err(io::Error::new(
@@ -5037,8 +5039,8 @@ fn propose_batch_with_optional_required_parent(
                     required_parent.height,
                     required_parent.block_hash,
                     required_parent.state_root,
-                    observed.block_height,
-                    observed.block_tip_hash,
+                    observed.height,
+                    observed.block_hash,
                     observed.state_root,
                 ),
             ));

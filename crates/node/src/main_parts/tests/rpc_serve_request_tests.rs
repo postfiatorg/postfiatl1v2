@@ -3120,4 +3120,41 @@ mod rpc_serve_request_tests {
         assert!(!cache_hit, "the count is not from the cached status's refresh");
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn rpc_serve_cached_status_stamps_after_slow_read_completes() {
+        let root = env::temp_dir().join(format!(
+            "postfiat-rpc-slow-status-stamp-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        init(InitOptions {
+            data_dir: root.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+
+        fn slow_read_status(options: NodeOptions) -> std::io::Result<StatusReport> {
+            thread::sleep(RPC_SERVE_HEALTH_STAMP_MAX_AGE + Duration::from_millis(50));
+            postfiat_node::read_status(options)
+        }
+
+        let cache = Mutex::new(RpcServeHealthCache::default());
+        let (first, hit_first) =
+            rpc_serve_cached_status_with(&root, &cache, slow_read_status).expect("slow refresh");
+        assert!(!hit_first);
+        let (second, hit_second) =
+            rpc_serve_cached_status_with(&root, &cache, slow_read_status).expect("immediate hit");
+        assert!(
+            hit_second,
+            "a slow successful refresh must not expire its own health stamp before insertion"
+        );
+        assert_eq!(first.block_tip_hash, second.block_tip_hash);
+        let _ = fs::remove_dir_all(root);
+    }
 }

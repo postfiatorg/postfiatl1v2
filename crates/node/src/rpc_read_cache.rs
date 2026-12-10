@@ -472,10 +472,21 @@ fn merge_rpc_replica_status_fields(
     }
 }
 
-/// A validator (the standard profile) keeps every read on the worker path, so
-/// shipping the in-process path changes nothing for it.
+/// A validator (the standard profile) keeps stateful and account reads on the
+/// isolated worker path, while bounded committed-metadata reads (`validators`,
+/// `manifests`, `fee`) are pure functions of committed block height (never
+/// mutated by mempool or owned-lane FastPay effects) and are served in-process
+/// with the height-keyed read cache.
 fn rpc_serve_reads_in_process(profile: RpcServeProfile, request: &RpcRequest) -> bool {
-    profile.is_replica() && is_in_process_standard_read_method(request)
+    if profile.is_replica() {
+        is_in_process_standard_read_method(request)
+    } else {
+        is_in_process_validator_metadata_read_method(request)
+    }
+}
+
+fn is_in_process_validator_metadata_read_method(request: &RpcRequest) -> bool {
+    matches!(request.method.as_str(), "validators" | "manifests" | "fee")
 }
 
 fn is_in_process_standard_read_method(request: &RpcRequest) -> bool {
@@ -947,10 +958,13 @@ fn execute_in_process_standard_read(
     }
 }
 
-/// Serve a read-only RPC method inside a replica's `rpc-serve`, returning
-/// `(response, cache_hit)`. Only replica profiles come here; a validator keeps
-/// the worker path. The same limits as the worker path apply: the global and
-/// per-caller concurrency caps, and the request time limit on the store lease.
+/// Serve a read-only RPC method inside `rpc-serve`, returning
+/// `(response, cache_hit)`. Replica profiles serve all standard read methods
+/// here; the standard validator profile only routes bounded committed-metadata
+/// reads (`validators`, `manifests`, `fee`) here while keeping account and
+/// stateful reads on the worker path. The same limits as the worker path apply:
+/// the global and per-caller concurrency caps, and the request time limit on
+/// the store lease.
 fn run_rpc_serve_in_process_read(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
@@ -1273,7 +1287,23 @@ mod rpc_read_cache_tests {
         assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &request));
         assert!(rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &request));
         assert!(rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &request));
+        for method in ["validators", "manifests", "fee"] {
+            let meta_req = RpcRequest::new("id", method, serde_json::json!({}));
+            assert!(
+                rpc_serve_reads_in_process(RpcServeProfile::Standard, &meta_req),
+                "standard profile should serve bounded metadata read `{method}` in-process"
+            );
+            assert!(
+                rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &meta_req),
+                "{method}"
+            );
+            assert!(
+                rpc_serve_reads_in_process(RpcServeProfile::PrivateReplica, &meta_req),
+                "{method}"
+            );
+        }
         let submit = RpcRequest::new("id", "mempool_submit_signed_payment_v2", serde_json::json!({}));
+        assert!(!rpc_serve_reads_in_process(RpcServeProfile::Standard, &submit));
         assert!(!rpc_serve_reads_in_process(RpcServeProfile::PublicReplica, &submit));
     }
 }

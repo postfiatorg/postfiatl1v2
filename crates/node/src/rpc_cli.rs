@@ -2372,9 +2372,11 @@ fn rpc_serve_cached_status_with(
     }
     // Transactional commits do not update the legacy JSON files. The age
     // limit must bound the report itself, not just checks of those files.
-    // Start the age before the read, and publish it only on success: a slow
-    // or failed refresh must not extend the lifetime of an old report.
-    let checked_at = Instant::now();
+    // Publish `status_checked_at` only after a successful refresh completes:
+    // a failed refresh must not extend the lifetime of an old report, and a
+    // momentarily slow successful refresh must not expire its own stamp
+    // before insertion.
+    //
     // The report of the last successful refresh, if it is recent enough to be
     // the answer while the sibling process holds the database for a commit.
     let before_commit = health_cache.lock().ok().and_then(|cache| {
@@ -2413,6 +2415,7 @@ fn rpc_serve_cached_status_with(
         }
         (Err(error), _) => return Err(format!("rpc status read failed: {error}")),
     };
+    let checked_at = Instant::now();
     if let Ok(mut cache) = health_cache.lock() {
         cache.status = Some(report.clone());
         cache.status_checked_at = Some(checked_at);
@@ -2446,9 +2449,9 @@ fn rpc_serve_cached_status_and_registry_count(
             }
         }
     }
-    let checked_at = Instant::now();
     // The commit's read summary holds both, from one commit, without the store.
     if let Ok(Some((report, count))) = postfiat_node::status_from_rpc_read_summary(data_dir) {
+        let checked_at = Instant::now();
         if let Ok(mut cache) = health_cache.lock() {
             cache.status = Some(report.clone());
             cache.registry_update_count = Some((checked_at, Ok(count)));
@@ -2471,6 +2474,7 @@ fn rpc_serve_cached_status_and_registry_count(
         .map(|governance| governance.validator_registry_updates.len() as u64)
         .map_err(|error| format!("rpc server_info metrics failed: {error}"));
     drop(store_lease);
+    let checked_at = Instant::now();
     if let Ok(mut cache) = health_cache.lock() {
         cache.status = Some(report.clone());
         cache.registry_update_count = Some((checked_at, registry_update_count.clone()));

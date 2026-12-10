@@ -1959,13 +1959,152 @@ pub(super) fn transactional_storage_status_report(
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct DeploymentRuntimeIdentity {
     pub(super) manifest_sha256: Option<String>,
     pub(super) manifest_verified: bool,
     pub(super) validator_id: Option<String>,
     pub(super) service_artifacts: Vec<DeploymentServiceArtifact>,
     pub(super) runtime_artifacts: Option<DeploymentRuntimeArtifactHashes>,
+}
+
+const DEPLOYMENT_IDENTITY_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeploymentIdentityConfigKey {
+    manifest_path: std::ffi::OsString,
+    validator_id_value: Option<std::ffi::OsString>,
+    bindings_file: Option<std::ffi::OsString>,
+    binary_file: Option<std::ffi::OsString>,
+    topology_file: Option<std::ffi::OsString>,
+    swap_circuit_metadata_file: Option<std::ffi::OsString>,
+    private_egress_circuit_metadata_file: Option<std::ffi::OsString>,
+    verified_record_file: Option<std::ffi::OsString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeploymentFileStatStamp {
+    canonical_path: PathBuf,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeploymentTrackedStamp {
+    Present(DeploymentFileStatStamp),
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeploymentTrackedFile {
+    path: PathBuf,
+    allow_missing: bool,
+    stamp: DeploymentTrackedStamp,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDeploymentIdentity {
+    config: DeploymentIdentityConfigKey,
+    tracked_files: Vec<DeploymentTrackedFile>,
+    valid_from_unix: u64,
+    valid_until_unix: u64,
+    was_in_validity_window: bool,
+    identity: DeploymentRuntimeIdentity,
+}
+
+static DEPLOYMENT_IDENTITY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Vec<CachedDeploymentIdentity>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static DEPLOYMENT_IDENTITY_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DEPLOYMENT_IDENTITY_CACHE_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn deployment_runtime_identity_cache_stats() -> (u64, u64) {
+    (
+        DEPLOYMENT_IDENTITY_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        DEPLOYMENT_IDENTITY_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn deployment_identity_cache() -> &'static std::sync::Mutex<Vec<CachedDeploymentIdentity>> {
+    DEPLOYMENT_IDENTITY_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn read_deployment_file_stamp(path: &Path, allow_missing: bool) -> Option<DeploymentTrackedStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let canonical_path = std::fs::canonicalize(path).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                Some(DeploymentTrackedStamp::Present(DeploymentFileStatStamp {
+                    canonical_path,
+                    len: meta.len(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    mtime_sec: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    ctime_sec: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                }))
+            }
+            #[cfg(not(unix))]
+            {
+                Some(DeploymentTrackedStamp::Present(DeploymentFileStatStamp {
+                    canonical_path,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                }))
+            }
+        }
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+            Some(DeploymentTrackedStamp::Missing)
+        }
+        Err(_) => None,
+    }
+}
+
+fn record_tracked_deployment_file(
+    tracked_files: &mut Vec<DeploymentTrackedFile>,
+    cacheable: &mut bool,
+    path: &Path,
+    allow_missing: bool,
+) {
+    if !*cacheable {
+        return;
+    }
+    if tracked_files
+        .iter()
+        .any(|existing| existing.path == path && existing.allow_missing == allow_missing)
+    {
+        return;
+    }
+    match read_deployment_file_stamp(path, allow_missing) {
+        Some(stamp) => tracked_files.push(DeploymentTrackedFile {
+            path: path.to_path_buf(),
+            allow_missing,
+            stamp,
+        }),
+        None => *cacheable = false,
+    }
 }
 
 pub(super) fn deployment_runtime_identity_from_env() -> io::Result<DeploymentRuntimeIdentity> {
@@ -1992,6 +2131,31 @@ pub(super) fn deployment_runtime_identity_from_config(
     private_egress_circuit_metadata_file: Option<std::ffi::OsString>,
     verified_record_file: Option<std::ffi::OsString>,
 ) -> io::Result<DeploymentRuntimeIdentity> {
+    deployment_runtime_identity_from_config_at(
+        manifest_path,
+        validator_id_value,
+        bindings_file,
+        binary_file,
+        topology_file,
+        swap_circuit_metadata_file,
+        private_egress_circuit_metadata_file,
+        verified_record_file,
+        unix_now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn deployment_runtime_identity_from_config_at(
+    manifest_path: Option<std::ffi::OsString>,
+    validator_id_value: Option<std::ffi::OsString>,
+    bindings_file: Option<std::ffi::OsString>,
+    binary_file: Option<std::ffi::OsString>,
+    topology_file: Option<std::ffi::OsString>,
+    swap_circuit_metadata_file: Option<std::ffi::OsString>,
+    private_egress_circuit_metadata_file: Option<std::ffi::OsString>,
+    verified_record_file: Option<std::ffi::OsString>,
+    now_unix: u64,
+) -> io::Result<DeploymentRuntimeIdentity> {
     let has_partial_identity = validator_id_value.is_some()
         || bindings_file.is_some()
         || binary_file.is_some()
@@ -2013,7 +2177,116 @@ pub(super) fn deployment_runtime_identity_from_config(
             "POSTFIAT_DEPLOYMENT_MANIFEST is empty",
         ));
     }
-    let bytes = std::fs::read(PathBuf::from(path)).map_err(|error| {
+
+    let config_key = DeploymentIdentityConfigKey {
+        manifest_path: path.clone(),
+        validator_id_value: validator_id_value.clone(),
+        bindings_file: bindings_file.clone(),
+        binary_file: binary_file.clone(),
+        topology_file: topology_file.clone(),
+        swap_circuit_metadata_file: swap_circuit_metadata_file.clone(),
+        private_egress_circuit_metadata_file: private_egress_circuit_metadata_file.clone(),
+        verified_record_file: verified_record_file.clone(),
+    };
+
+    let candidate = deployment_identity_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.iter().find(|entry| entry.config == config_key).cloned());
+    if let Some(entry) = candidate {
+        let in_window_now = (entry.valid_from_unix..=entry.valid_until_unix).contains(&now_unix);
+        if in_window_now == entry.was_in_validity_window
+            && entry.tracked_files.iter().all(|tracked| {
+                read_deployment_file_stamp(&tracked.path, tracked.allow_missing)
+                    .as_ref()
+                    .is_some_and(|current| current == &tracked.stamp)
+            })
+        {
+            #[cfg(test)]
+            DEPLOYMENT_IDENTITY_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(entry.identity);
+        }
+    }
+
+    #[cfg(test)]
+    DEPLOYMENT_IDENTITY_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let result = compute_deployment_runtime_identity(
+        path,
+        validator_id_value,
+        bindings_file,
+        binary_file,
+        topology_file,
+        swap_circuit_metadata_file,
+        private_egress_circuit_metadata_file,
+        verified_record_file,
+        now_unix,
+    );
+
+    let (identity, valid_from_unix, valid_until_unix, was_in_validity_window, tracked_files, cacheable) =
+        match result {
+            Ok(computed) => computed,
+            Err(error) => {
+                if let Ok(mut cache) = deployment_identity_cache().lock() {
+                    cache.retain(|entry| entry.config != config_key);
+                }
+                return Err(error);
+            }
+        };
+
+    // Re-stat every tracked file after hashing/verification so a concurrent
+    // in-place edit during computation is never cached under a stale stamp.
+    let stamps_unchanged = cacheable
+        && tracked_files.iter().all(|tracked| {
+            read_deployment_file_stamp(&tracked.path, tracked.allow_missing)
+                .as_ref()
+                .is_some_and(|current| current == &tracked.stamp)
+        });
+    if stamps_unchanged {
+        if let Ok(mut cache) = deployment_identity_cache().lock() {
+            cache.retain(|entry| entry.config != config_key);
+            cache.push(CachedDeploymentIdentity {
+                config: config_key,
+                tracked_files,
+                valid_from_unix,
+                valid_until_unix,
+                was_in_validity_window,
+                identity: identity.clone(),
+            });
+            while cache.len() > DEPLOYMENT_IDENTITY_CACHE_MAX_ENTRIES {
+                cache.remove(0);
+            }
+        }
+    }
+
+    Ok(identity)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compute_deployment_runtime_identity(
+    path: std::ffi::OsString,
+    validator_id_value: Option<std::ffi::OsString>,
+    bindings_file: Option<std::ffi::OsString>,
+    binary_file: Option<std::ffi::OsString>,
+    topology_file: Option<std::ffi::OsString>,
+    swap_circuit_metadata_file: Option<std::ffi::OsString>,
+    private_egress_circuit_metadata_file: Option<std::ffi::OsString>,
+    verified_record_file: Option<std::ffi::OsString>,
+    now_unix: u64,
+) -> io::Result<(
+    DeploymentRuntimeIdentity,
+    u64,
+    u64,
+    bool,
+    Vec<DeploymentTrackedFile>,
+    bool,
+)> {
+    let mut tracked_files = Vec::new();
+    let mut cacheable = true;
+
+    let manifest_path = PathBuf::from(path);
+    record_tracked_deployment_file(&mut tracked_files, &mut cacheable, &manifest_path, false);
+    let bytes = std::fs::read(&manifest_path).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("configured deployment manifest could not be read: {error}"),
@@ -2043,7 +2316,24 @@ pub(super) fn deployment_runtime_identity_from_config(
                     "POSTFIAT_DEPLOYMENT_VALIDATOR_BINDINGS_FILE is empty",
                 ));
             }
-            let bindings = read_deployment_validator_bindings_file(Path::new(&bindings_file))?;
+            let bindings_path = PathBuf::from(bindings_file);
+            record_tracked_deployment_file(
+                &mut tracked_files,
+                &mut cacheable,
+                &bindings_path,
+                false,
+            );
+            let bindings = read_deployment_validator_bindings_file_with_observer(
+                &bindings_path,
+                |service_path| {
+                    record_tracked_deployment_file(
+                        &mut tracked_files,
+                        &mut cacheable,
+                        service_path,
+                        false,
+                    );
+                },
+            )?;
             let binding = bindings
                 .into_iter()
                 .find(|binding| binding.validator_id == validator_id)
@@ -2095,21 +2385,33 @@ pub(super) fn deployment_runtime_identity_from_config(
                     "deployment runtime artifact path is empty",
                 ));
             }
+            let binary_path = PathBuf::from(binary);
+            let topology_path = PathBuf::from(topology);
+            let swap_path = PathBuf::from(swap);
+            let private_egress_path = PathBuf::from(private_egress);
+            record_tracked_deployment_file(&mut tracked_files, &mut cacheable, &binary_path, false);
+            record_tracked_deployment_file(
+                &mut tracked_files,
+                &mut cacheable,
+                &topology_path,
+                false,
+            );
+            record_tracked_deployment_file(&mut tracked_files, &mut cacheable, &swap_path, false);
+            record_tracked_deployment_file(
+                &mut tracked_files,
+                &mut cacheable,
+                &private_egress_path,
+                false,
+            );
             let actual = DeploymentRuntimeArtifactHashes {
-                binary_sha256: sha256_file_hex(
-                    &PathBuf::from(binary),
-                    "deployment runtime binary",
-                )?,
-                topology_sha256: sha256_file_hex(
-                    &PathBuf::from(topology),
-                    "deployment runtime topology",
-                )?,
+                binary_sha256: sha256_file_hex(&binary_path, "deployment runtime binary")?,
+                topology_sha256: sha256_file_hex(&topology_path, "deployment runtime topology")?,
                 swap_circuit_metadata_sha256: sha256_file_hex(
-                    &PathBuf::from(swap),
+                    &swap_path,
                     "deployment runtime swap circuit metadata",
                 )?,
                 private_egress_circuit_metadata_sha256: sha256_file_hex(
-                    &PathBuf::from(private_egress),
+                    &private_egress_path,
                     "deployment runtime private-egress circuit metadata",
                 )?,
             };
@@ -2139,20 +2441,31 @@ pub(super) fn deployment_runtime_identity_from_config(
     let manifest_verified = verified_record_file
         .filter(|path| !path.is_empty())
         .is_some_and(|path| {
+            let record_path = PathBuf::from(path);
+            record_tracked_deployment_file(&mut tracked_files, &mut cacheable, &record_path, true);
             deployment_manifest_verified_record_matches(
-                Path::new(&path),
+                &record_path,
                 &manifest_sha256,
                 &manifest,
-                unix_now(),
+                now_unix,
             )
         });
-    Ok(DeploymentRuntimeIdentity {
-        manifest_sha256: Some(manifest_sha256),
-        manifest_verified,
-        validator_id,
-        service_artifacts,
-        runtime_artifacts,
-    })
+    let was_in_validity_window =
+        (manifest.valid_from_unix..=manifest.valid_until_unix).contains(&now_unix);
+    Ok((
+        DeploymentRuntimeIdentity {
+            manifest_sha256: Some(manifest_sha256),
+            manifest_verified,
+            validator_id,
+            service_artifacts,
+            runtime_artifacts,
+        },
+        manifest.valid_from_unix,
+        manifest.valid_until_unix,
+        was_in_validity_window,
+        tracked_files,
+        cacheable,
+    ))
 }
 
 /// True only when `deployment-manifest-verify` recorded these exact manifest

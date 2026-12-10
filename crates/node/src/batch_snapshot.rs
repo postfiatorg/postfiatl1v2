@@ -2217,14 +2217,29 @@ pub fn import_signed_snapshot_from_finalized_checkpoint(
 }
 
 pub(super) fn sha256_file_hex(path: &Path, label: &str) -> io::Result<String> {
-    let bytes = std::fs::read(path).map_err(|error| {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("{label} `{}` read failed: {error}", path.display()),
         )
     })?;
     let mut hasher = Sha256::new();
-    Sha2Digest::update(&mut hasher, &bytes);
+    let mut buffer = [0u8; 65_536];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(bytes_read) => Sha2Digest::update(&mut hasher, &buffer[..bytes_read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{label} `{}` read failed: {error}", path.display()),
+                ));
+            }
+        }
+    }
     Ok(bytes_to_hex(&hasher.finalize()))
 }
 
@@ -2330,6 +2345,13 @@ fn validate_deployment_validator_bindings(
 pub(super) fn read_deployment_validator_bindings_file(
     path: &Path,
 ) -> io::Result<Vec<DeploymentValidatorBinding>> {
+    read_deployment_validator_bindings_file_with_observer(path, |_| {})
+}
+
+pub(super) fn read_deployment_validator_bindings_file_with_observer(
+    path: &Path,
+    mut before_hash: impl FnMut(&Path),
+) -> io::Result<Vec<DeploymentValidatorBinding>> {
     let input: DeploymentValidatorBindingsFile =
         read_json_file(path, "deployment validator bindings")?;
     if input.schema != DEPLOYMENT_VALIDATOR_BINDINGS_SCHEMA {
@@ -2353,16 +2375,20 @@ pub(super) fn read_deployment_validator_bindings_file(
                     "deployment validator service paths must be absolute",
                 ));
             }
+            before_hash(&service.service_unit_file);
+            let service_unit_sha256 = sha256_file_hex(
+                &service.service_unit_file,
+                "deployment validator service unit",
+            )?;
+            before_hash(&service.environment_file);
+            let environment_sha256 = sha256_file_hex(
+                &service.environment_file,
+                "deployment validator environment",
+            )?;
             services.push(DeploymentServiceArtifact {
                 service_id: service.service_id,
-                service_unit_sha256: sha256_file_hex(
-                    &service.service_unit_file,
-                    "deployment validator service unit",
-                )?,
-                environment_sha256: sha256_file_hex(
-                    &service.environment_file,
-                    "deployment validator environment",
-                )?,
+                service_unit_sha256,
+                environment_sha256,
             });
         }
         bindings.push(DeploymentValidatorBinding {
