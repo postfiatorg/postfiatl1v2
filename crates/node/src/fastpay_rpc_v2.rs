@@ -1748,15 +1748,24 @@ pub(crate) mod tests {
         let mut latched = false;
         let legacy = postfiat_types::FastPayProfileRules::LEGACY;
         let compact = postfiat_types::FastPayProfileRules::COMPACT;
-        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), legacy);
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            legacy
+        );
         assert!(!latched);
         tip.height = 4;
         store.write_chain_tip(&tip).unwrap();
-        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), compact);
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
         assert!(latched);
         // Latched: the tip is not read again.
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), compact);
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
     }
 
     /// The frame handler with an in-memory connection; returns what it wrote.
