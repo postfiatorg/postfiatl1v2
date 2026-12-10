@@ -86,6 +86,22 @@ impl Redo {
     }
 }
 
+/// Bytes of engine state resident in the node: the mirror's byte image, the
+/// decoded ledger charged at the size of the rows it decodes from, and the
+/// encoded non-ledger domains. The engine adds its own index and its live
+/// reservations (staging, WAL records, reads, compaction).
+///
+/// This replaces a whole-process `VmRSS` sample, which also counted verifying
+/// keys, caches and network buffers and halted `submit`, `apply` and reopen
+/// once the process, not the engine, neared the limit.
+pub(super) fn host_state_bytes(mirror: &Mirror, domains: &Domains) -> io::Result<usize> {
+    Ok(host_bytes(mirror.row_bytes(), domains.encoded_bytes()?))
+}
+
+fn host_bytes(row_bytes: usize, domain_bytes: usize) -> usize {
+    row_bytes.saturating_mul(2).saturating_add(domain_bytes)
+}
+
 struct Runtime {
     db: Engine,
     verifier: Arc<Verifier>,
@@ -345,11 +361,23 @@ impl Runtime {
 
         let wal_redo = Arc::clone(&opening_redo);
         let shared = verifier.clone();
+        // Clones of the configuration share the engine's memory accounting.
+        // While the engine replays its journal on open, the state the
+        // verifier rebuilds is reported block by block, so the replay runs
+        // under the same budget as live submission.
+        let meter = config.clone();
+        let restoring = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let replaying = Arc::clone(&restoring);
         let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| {
             let height = view.height().saturating_add(1);
             let checked = shared
                 .verify(view, bytes)
                 .map_err(|e| invalid(format!("execution at height {height}: {e}")))?;
+            if replaying.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(bytes) = shared.replayed_host_state_bytes()? {
+                    meter.set_host_state_bytes(bytes);
+                }
+            }
             if let Some((_, redo)) = wal_redo
                 .lock()
                 .unwrap()
@@ -398,6 +426,7 @@ impl Runtime {
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
         };
+        restoring.store(false, std::sync::atomic::Ordering::Release);
         verifier.remember_installed_parent(&db.view()?, &ledger, &mirror);
         // A missing record is reconstructed by catch_up using live execution.
         opening_redo.lock().unwrap().take();
@@ -413,7 +442,7 @@ impl Runtime {
             None if db.view()?.height() == 0 => (domains, None),
             None => return Err(invalid("missing published tip evidence")),
         };
-        Ok(Self {
+        let runtime = Self {
             db,
             verifier,
             ledger: Arc::new(ledger),
@@ -425,7 +454,17 @@ impl Runtime {
             check_publication_on_open: true,
             signed_tip,
             prepared: None,
-        })
+        };
+        runtime.account_state()?;
+        Ok(runtime)
+    }
+
+    /// Report the state this runtime holds for the engine, so that the
+    /// engine's memory budget follows engine-owned bytes and nothing else.
+    fn account_state(&self) -> io::Result<()> {
+        self.db
+            .set_host_state_bytes(host_state_bytes(&self.mirror, &self.domains)?);
+        Ok(())
     }
 
     fn capture(&mut self, store: &NodeStore) -> io::Result<CapturedCut> {
@@ -658,13 +697,25 @@ impl Runtime {
             self.verifier
                 .prepare(&view, &bytes, checked, execution.domains.clone())?;
             drop(view);
-            self.mirror.advance_after(&mut execution.ledger, |_| {
-                self.db.submit(height, id, &bytes)?;
-                Ok(())
-            })?;
+            // The engine checks the state this block leaves resident before
+            // it writes: a block that grows it past the budget fails here
+            // with nothing committed, and an empty or shrinking block passes.
+            let domain_bytes = execution.domains.encoded_bytes()?;
+            let db = &mut self.db;
+            self.mirror
+                .advance_after_sized(&mut execution.ledger, |_, row_bytes| {
+                    db.submit_with_host_state(
+                        height,
+                        id,
+                        &bytes,
+                        host_bytes(row_bytes, domain_bytes),
+                    )?;
+                    Ok(())
+                })?;
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
+            self.account_state()?;
         }
         for (agrees, field) in [
             (

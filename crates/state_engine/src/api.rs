@@ -14,6 +14,8 @@ pub struct Origin {
 pub struct Limits {
     pub record: usize,
     pub stage: usize,
+    /// Budget for engine-owned memory: the resident index, host-reported
+    /// state and live reservations. Unrelated process memory is not counted.
     pub resident: usize,
     pub leases: usize,
     pub disk_reserve: u64,

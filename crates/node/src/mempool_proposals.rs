@@ -332,6 +332,7 @@ fn admit_signed_transfer_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let after_candidate = if no_pending_after(&mempool, PendingStage::Transfers) {
         dry_run_ledger
     } else {
@@ -456,6 +457,7 @@ fn admit_signed_payment_v2_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let after_candidate = if no_pending_after(&mempool, PendingStage::PaymentV2) {
         dry_run_ledger
     } else {
@@ -641,6 +643,7 @@ fn admit_signed_asset_transaction_to_mempool(
             asset_execution_compatibility,
         )
         .map_err(precheck_refusal)?;
+        let before_root = overlay.clone();
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
             &genesis,
             &mut overlay,
@@ -655,6 +658,7 @@ fn admit_signed_asset_transaction_to_mempool(
                 format!("{}: {}", receipt.code, receipt.message),
             ));
         }
+        crate::block_state_work::enforce_admission_state_growth(&store, &before_root, &overlay)?;
         let due = root_control_due_height(&signed.unsigned.source, block_height);
         let mut entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
         entry.root_control_due_height = due;
@@ -735,6 +739,7 @@ fn admit_signed_asset_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let after_candidate = dry_run_ledger.clone();
     apply_pending_atomic_and_fastlane(
         &genesis,
@@ -912,6 +917,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &candidate_ledger)?;
     let entry = MempoolAtomicSwapEntry::new(tx_id, signed);
     let mut prospective = (*mempool.state).clone();
     prospective.pending_atomic_swaps.push(entry.clone());
@@ -1054,6 +1060,7 @@ pub fn admit_fastlane_primary_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     verify_global_issued_asset_supply_caps(&dry_run_ledger, &shielded).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1181,6 +1188,7 @@ fn admit_signed_escrow_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let after_candidate = dry_run_ledger.clone();
     run_pending_after_candidate::<MempoolNftTransactionEntry>(
         &mempool,
@@ -1285,6 +1293,7 @@ fn admit_signed_nft_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
     let entry = MempoolNftTransactionEntry::new(tx_id, signed);
     let updated = mempool.append(&store, |state| {
         state.pending_nft_transactions.push(entry.clone())
@@ -1373,6 +1382,7 @@ fn admit_signed_offer_transaction_to_mempool(
             ),
         ));
     }
+    crate::block_state_work::enforce_admission_state_growth(&store, &before, &dry_run_ledger)?;
 
     let entry = MempoolOfferTransactionEntry::new(tx_id, signed);
     let updated = mempool.append(&store, |state| {
@@ -4078,6 +4088,8 @@ fn create_mempool_batch_with_max_bytes_inner(
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     let read_tx_ids = mempool_state_tx_ids(&mempool);
+    let finalized_state =
+        crate::block_state_work::finalized_state_file_bytes(&store, Some(&genesis))?;
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
@@ -4597,6 +4609,42 @@ fn create_mempool_batch_with_max_bytes_inner(
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no valid pending transactions",
+        ));
+    }
+
+    // Checked for every batch, whatever the size of the finalized state: one
+    // batch can take a state from below the growth headroom past the bound,
+    // and `proposal_root` would then refuse it after selection.
+    if let Some(reason) =
+        crate::block_state_work::batch_state_size_refusal(finalized_state, &dry_run_ledger)?
+    {
+        if selected_count >= 2 {
+            // Nothing has been removed from the queue. A smaller prefix may
+            // fit, or hold only transactions that release state.
+            return create_mempool_batch_with_max_bytes_inner(
+                MempoolBatchOptions {
+                    max_transactions: selected_count / 2,
+                    ..options
+                },
+                max_batch_bytes,
+                remove_selected,
+            );
+        }
+        // Drop the one transaction that grows the state, so that the next
+        // proposal reaches what is queued behind it. The caller builds an
+        // empty or heartbeat block for this height.
+        mempool.pending = remaining;
+        mempool.pending_payment_v2 = remaining_payments_v2;
+        mempool.pending_asset_transactions = remaining_asset_transactions;
+        mempool.pending_atomic_swaps = remaining_atomic_swaps;
+        mempool.pending_fastlane_primary = remaining_fastlane_primary;
+        mempool.pending_escrow_transactions = remaining_escrow_transactions;
+        mempool.pending_nft_transactions = remaining_nft_transactions;
+        mempool.pending_offer_transactions = remaining_offer_transactions;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{reason}; dropped a state-growing transaction"),
         ));
     }
 

@@ -91,6 +91,23 @@ impl Domains {
         })
     }
 
+    /// Size of the canonical encoding, counted without allocating it.
+    pub(super) fn encoded_bytes(&self) -> io::Result<usize> {
+        struct Count(usize);
+        impl io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, &self.encoding_v1())?;
+        Ok(count.0)
+    }
+
     pub(super) fn digest(&self) -> io::Result<Hash> {
         digest(&hash_hex(
             "postfiat.ledger_engine.replay_inputs.v1",
@@ -591,6 +608,20 @@ impl Verifier {
         *self.checkpoint_parent.lock().unwrap() = parent;
         *self.base.lock().unwrap() = Some((id, domains));
         Ok(())
+    }
+
+    /// Bytes of the state a journal replay has rebuilt so far: the parent it
+    /// keeps for the next block and that block's domains. `None` when the
+    /// last verified block was not replayed here.
+    pub fn replayed_host_state_bytes(&self) -> io::Result<Option<usize>> {
+        let parent = self.replay_parent.lock().unwrap();
+        let cursor = self.cursor.lock().unwrap();
+        match (parent.as_ref(), cursor.as_ref()) {
+            (Some(parent), Some((id, domains))) if parent.id == *id => Ok(Some(
+                super::runtime::host_state_bytes(&parent.mirror, domains)?,
+            )),
+            _ => Ok(None),
+        }
     }
 
     pub fn prepare(
