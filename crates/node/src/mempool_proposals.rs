@@ -1363,8 +1363,14 @@ fn admit_signed_offer_transaction_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::Offers)
         .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
-    precheck_offer_transaction(&genesis, &before, &signed, block_height, asset_execution_compatibility)
-        .map_err(precheck_refusal)?;
+    precheck_offer_transaction(
+        &genesis,
+        &before,
+        &signed,
+        block_height,
+        asset_execution_compatibility,
+    )
+    .map_err(precheck_refusal)?;
     let mut dry_run_ledger = (*before).clone();
     let dry_run_receipt = admission_exec::offer(
         &genesis,
@@ -1972,8 +1978,13 @@ fn precheck_offer_transaction(
         },
     )?;
     let minimum_fee = postfiat_execution::offer_fee_estimate_with_compatibility(
-        genesis, ledger, signed, block_height, compatibility,
-    ).minimum_fee;
+        genesis,
+        ledger,
+        signed,
+        block_height,
+        compatibility,
+    )
+    .minimum_fee;
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "offer")
 }
 

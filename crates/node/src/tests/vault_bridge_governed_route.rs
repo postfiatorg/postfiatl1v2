@@ -1298,6 +1298,8 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
     })
     .expect("apply route matrix asset batch");
     assert!(setup_receipts.iter().all(|receipt| receipt.accepted));
+    // From fastpay_pruning_v1 (height 1 on a new chain) every block enables fence-aware minting.
+    setup_ledger.fastpay_mint_version = Some(1);
     assert_eq!(
         store.read_ledger().expect("committed route ledger"),
         setup_ledger

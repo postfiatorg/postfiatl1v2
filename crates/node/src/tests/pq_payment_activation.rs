@@ -31,6 +31,92 @@ pub(super) fn amendment(genesis: &Genesis, height: u32) -> GovernanceAmendment {
     a
 }
 
+/// Consensus v2 init keeps the pinned rehearsal genesis and gives every other
+/// chain exactly the new-chain genesis.
+#[test]
+fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
+    let rehearsal = rehearsal_genesis(&unique_test_dir("pq-init-rehearsal"));
+    assert_eq!(genesis_hash(&rehearsal), postfiat_types::PQ_REHEARSAL_GENESIS_HASH);
+
+    let dir = unique_test_dir("pq-init-new-chain");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: dir.clone(),
+        chain_id: "postfiat-new-chain-init".into(),
+        node_id: "validator-0".into(),
+        validator_count: 6,
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap();
+    let mut expected = Genesis::for_new_chain("postfiat-new-chain-init", 6)
+        .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
+    expected.consensus_v2_activation_height = Some(1000);
+    let written = NodeStore::new(&dir).read_genesis().unwrap();
+    assert_eq!(serde_json::to_vec(&written).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(written.dex_fill_budget_v1_activation_height, Some(1));
+    // Frozen at 9e06a5f97: these settings gave this canonical genesis hash before the
+    // rehearsal branch was added, and the ordinary path must keep it.
+    assert_eq!(
+        genesis_hash(&written),
+        "6b6d445d9a990c901de1246a531aa53406f0c3c6e4564e6738d40726018577bc9f3a6122fa70fa7ac4239bb9d6dfe430"
+    );
+
+    // The consensus v2 topology carries the same genesis as the init of each chain.
+    for (chain_id, expected_hash) in [
+        (pq_payment_fixture::CHAIN_ID, genesis_hash(&rehearsal)),
+        ("postfiat-new-chain-init", genesis_hash(&expected)),
+    ] {
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: chain_id.into(),
+            validators: 6,
+            base_port: 1,
+            rpc_base_port: None,
+            hosts: None,
+            output_file: dir.join(format!("{chain_id}.topology.json")),
+            activation_height: 1000,
+            storage_activation_height: None,
+        })
+        .unwrap();
+        assert_eq!(topology.genesis_hash, expected_hash, "{chain_id}");
+    }
+}
+
+/// The rehearsal chain id with settings other than the pinned ones (four validators
+/// instead of six) is refused by consensus v2 init and topology before either writes.
+#[test]
+fn pq_rehearsal_chain_id_with_other_settings_is_refused_before_writing() {
+    let root = unique_test_dir("pq-rehearsal-other-settings");
+    let data_dir = root.join("node");
+    let error = init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: pq_payment_fixture::CHAIN_ID.into(),
+        node_id: "validator-0".into(),
+        validator_count: 4,
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(!data_dir.exists());
+
+    let output_file = root.join("rehearsal.topology.json");
+    let error = write_consensus_v2_topology(TopologyConsensusV2Options {
+        chain_id: pq_payment_fixture::CHAIN_ID.into(),
+        validators: 4,
+        base_port: 1,
+        rpc_base_port: None,
+        hosts: None,
+        output_file: output_file.clone(),
+        activation_height: 1000,
+        storage_activation_height: None,
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(!output_file.exists());
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
