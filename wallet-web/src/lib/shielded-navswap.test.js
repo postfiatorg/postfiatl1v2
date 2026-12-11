@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+
+import * as wasm from '../wasm/postfiat_wallet_wasm.js';
+import { TxBuilder } from './tx-builder.js';
+import { snapshotQuote } from './quote-review.js';
+import { SwapServer } from './swap-server.js';
+import { CHAIN_ID, GENESIS_HASH, PROTOCOL_VERSION } from './utils.js';
 
 import {
   assertNoShieldedPrivateMaterial,
   assetOrchardIngressRecipientKey,
+  buildAssetOrchardIngressBurnOperation,
   buildAssetOrchardIngressPayload,
+  computeAssetOrchardDeliveryDigest,
+  orchardDepositBindingStateFromStatus,
   orchardIngressBindingActivationHeightFromStatus,
+  ASSET_ORCHARD_DELIVERY_DOMAIN,
+  ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
   deriveShieldedNoteVaultKey,
   LocalAssetOrchardProverClient,
   normalizeLocalProverReadiness,
@@ -1251,4 +1263,484 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
   assert.equal(badReadiness.ready, false);
   assert.equal(badReadiness.sound_circuits, null);
   assert.ok(badReadiness.missing.includes('sound_circuits'));
+});
+
+test('Asset-Orchard ingress orchard_delivery binds preflight -> real WASM signing -> submission and fails closed on tampering', async () => {
+  const wasmBytes = readFileSync(new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url));
+  wasm.initSync({ module: wasmBytes });
+
+  const wallet = wasm.wallet_keygen(CHAIN_ID, '22'.repeat(32), 0);
+  const issuer = wasm.wallet_keygen(CHAIN_ID, '55'.repeat(32), 0);
+  const assetId = 'aa'.repeat(48);
+  const amountAtoms = 250000;
+  const outputCommitment = '11'.repeat(32);
+  const encryptedOutput = '5046414f454e4331' + '22'.repeat(16);
+  const commitmentOpening = {
+    g_d: '33'.repeat(32),
+    pk_d: '44'.repeat(32),
+    rho: '55'.repeat(32),
+    psi: '66'.repeat(32),
+    rcm: '77'.repeat(32),
+  };
+  const walletNote = {
+    output_commitment: outputCommitment,
+    commitment_opening: commitmentOpening,
+  };
+
+  // Exact pinned SHA3-384 vectors verified against Rust `postfiat_types::asset_orchard_account_delivery`.
+  const RUST_VECTOR_WITHOUT_OPENING =
+    'e005cb96cc46a2ce6e0ded08ff9f5d9d865a939cc672d9d64badee012689e5e6fadcc0e3fa867dd53ddc8806070e665f';
+  const RUST_VECTOR_WITH_OPENING =
+    '7d31faa5c249fff59ef79e271fe1cc55dc6df9dbf81ab0a495b46c4f1a0053e9ccf7985291e0c7d781fa8d6aafac5dac';
+
+  assert.equal(ASSET_ORCHARD_DELIVERY_DOMAIN, 'postfiat.account.orchard.delivery.v1');
+  assert.equal(ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM, 'SHA3-384');
+  assert.equal(
+    computeAssetOrchardDeliveryDigest({
+      assetId,
+      amountAtoms,
+      outputCommitment,
+      encryptedOutput,
+      commitmentOpening: null,
+    }),
+    RUST_VECTOR_WITHOUT_OPENING,
+  );
+  assert.equal(
+    computeAssetOrchardDeliveryDigest({
+      assetId,
+      amountAtoms,
+      outputCommitment,
+      encryptedOutput,
+      commitmentOpening: {
+        rcm: commitmentOpening.rcm,
+        psi: commitmentOpening.psi,
+        rho: commitmentOpening.rho,
+        pk_d: commitmentOpening.pk_d,
+        g_d: commitmentOpening.g_d,
+      },
+    }),
+    RUST_VECTOR_WITH_OPENING,
+  );
+
+  // Status height resolution & fail-closed validation.
+  assert.deepEqual(
+    orchardDepositBindingStateFromStatus({
+      block_height: 0,
+      orchard_deposit_binding_v1_activation_height: 1,
+      orchard_deposit_binding_v1_active: false,
+    }),
+    {
+      specified: true,
+      activationHeight: 1,
+      blockHeight: 0,
+      nextHeight: 1,
+      active: false,
+      activeAtNextHeight: true,
+      deliveryHashAlgorithm: 'SHA3-384',
+      rootAccountChain: false,
+    },
+  );
+  assert.deepEqual(
+    orchardDepositBindingStateFromStatus({
+      block_height: 10,
+      orchard_deposit_binding_v1_activation_height: 500,
+      orchard_deposit_binding_v1_active: false,
+    }),
+    {
+      specified: true,
+      activationHeight: 500,
+      blockHeight: 10,
+      nextHeight: 11,
+      active: false,
+      activeAtNextHeight: false,
+      deliveryHashAlgorithm: 'SHA3-384',
+      rootAccountChain: false,
+    },
+  );
+  // Root-account chain with SHA3-384 requires orchard_delivery even when deposit binding height is unset.
+  assert.equal(
+    orchardDepositBindingStateFromStatus({
+      block_height: 0,
+      orchard_delivery_hash: 'SHA3-384',
+    }).activeAtNextHeight,
+    true,
+  );
+  // Unsupported SHA-384 root-account hash fails closed explicitly instead of silently computing SHA3-384.
+  assert.throws(
+    () => orchardDepositBindingStateFromStatus({ block_height: 0, orchard_delivery_hash: 'SHA-384' }),
+    /Unsupported orchard_delivery hash algorithm SHA-384/,
+  );
+  for (const badStatus of [
+    { ok: false, orchard_deposit_binding_v1_activation_height: 1 },
+    { block_height: 5, orchard_deposit_binding_v1_activation_height: 0 },
+    { block_height: 5, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: true },
+    { block_height: 10, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: false },
+    { orchard_deposit_binding_v1_activation_height: 1 },
+    { block_height: 5, orchard_deposit_binding_v1_active: true },
+    { orchard_deposit_binding_v1_activation_height: 500, orchard_deposit_binding_v1_active: true, orchard_deposit_binding_v1_active_at_next_height: false },
+    { block_height: 5, orchard_delivery_hash: 'SHA-256' },
+  ]) {
+    assert.throws(() => orchardDepositBindingStateFromStatus(badStatus), Error, JSON.stringify(badStatus));
+  }
+  // Strict integer parsing rejects fractional / scientific strings without parseInt truncation.
+  for (const badAmount of ['1.9', '1e3', '01', 1.5, 0, -5, '9007199254740993']) {
+    assert.throws(
+      () => computeAssetOrchardDeliveryDigest({
+        assetId,
+        amountAtoms: badAmount,
+        outputCommitment,
+        encryptedOutput,
+      }),
+      /positive safe integer/,
+      JSON.stringify(badAmount),
+    );
+  }
+
+  // Build mock RPC + real WASM TxBuilder.
+  const makeBuilder = (quoteMutator = null) => {
+    const rpc = {
+      async assetFeeQuote(source, operationJson) {
+        const op = JSON.parse(operationJson);
+        return {
+          ok: true,
+          result: {
+            chain_id: CHAIN_ID,
+            genesis_hash: GENESIS_HASH,
+            protocol_version: PROTOCOL_VERSION,
+            source,
+            minimum_fee: 42,
+            sequence: 7,
+            operation: quoteMutator ? quoteMutator(op) : op,
+            sender_meets_reserve_after_fee: true,
+          },
+        };
+      },
+    };
+    return new TxBuilder(rpc, () => wasm);
+  };
+
+  // 1. Active deposit binding + active ingress binding (new-chain genesis tip=0, activation=1):
+  //    preflight -> burn op -> quote -> real WASM sign -> payload -> SwapServer submit.
+  const activeChainStatus = {
+    block_height: 0,
+    orchard_deposit_binding_v1_activation_height: 1,
+    orchard_deposit_binding_v1_active: false,
+    orchard_ingress_binding_v1_activation_height: 1,
+    orchard_ingress_binding_v1_active: false,
+  };
+  const activePreflight = {
+    ok: true,
+    wallet_address: wallet.address,
+    amount_atoms: String(amountAtoms),
+    orchard_ingress_binding_v1_activation_height: 1,
+    orchard_ingress_binding_v1_active: false,
+    orchard_deposit_binding_v1_activation_height: 1,
+    orchard_deposit_binding_v1_active: false,
+    orchard_deposit_binding_v1_active_at_next_height: true,
+    orchard_delivery_required: true,
+    orchard_delivery: RUST_VECTOR_WITH_OPENING,
+    operation: {
+      operation: 'asset_burn',
+      orchard_delivery: RUST_VECTOR_WITH_OPENING,
+      owner: wallet.address,
+      issuer: issuer.address,
+      asset_id: assetId,
+      amount: amountAtoms,
+    },
+  };
+
+  const boundBurnOp = buildAssetOrchardIngressBurnOperation({
+    preflight: activePreflight,
+    walletNote,
+    encryptedOutput,
+    chainStatus: activeChainStatus,
+  });
+  assert.deepEqual(boundBurnOp, {
+    operation: 'asset_burn',
+    orchard_delivery: RUST_VECTOR_WITH_OPENING,
+    owner: wallet.address,
+    issuer: issuer.address,
+    asset_id: assetId,
+    amount: amountAtoms,
+  });
+
+  const builder = makeBuilder();
+  const rawQuote = await builder.quoteAsset(wallet.address, boundBurnOp);
+  const { signed: signedBoundBurn } = await builder.signAssetTransaction(wallet.backup_json, wallet.address, {
+    reviewedQuote: snapshotQuote(rawQuote),
+    operation: boundBurnOp,
+  });
+  assert.equal(signedBoundBurn.unsigned.operation, 'asset_burn');
+  assert.equal(signedBoundBurn.unsigned.orchard_delivery, RUST_VECTOR_WITH_OPENING);
+  assert.equal(signedBoundBurn.unsigned.owner, wallet.address);
+
+  // Rogue RPC stripping or tampering with orchard_delivery in quote is rejected BEFORE signing.
+  const strippingBuilder = makeBuilder((op) => {
+    const { orchard_delivery: _dropped, ...rest } = op;
+    return rest;
+  });
+  const strippedQuote = await strippingBuilder.quoteAsset(wallet.address, boundBurnOp);
+  await assert.rejects(
+    () => strippingBuilder.signAssetTransaction(wallet.backup_json, wallet.address, {
+      reviewedQuote: snapshotQuote(strippedQuote),
+      operation: boundBurnOp,
+    }),
+    /does not match the reviewed action/,
+  );
+
+  const boundPayload = buildAssetOrchardIngressPayload({
+    signedBurnTransaction: signedBoundBurn,
+    assetId,
+    amountAtoms,
+    walletNote,
+    encryptedOutput,
+    preflight: activePreflight,
+    chainStatus: activeChainStatus,
+  });
+  assert.equal(boundPayload.burn_transaction.unsigned.orchard_delivery, RUST_VECTOR_WITH_OPENING);
+  assert.deepEqual(boundPayload.commitment_opening, commitmentOpening);
+
+  // Verify SwapServer accepts both preflight with valid 5-field commitment_opening and final ingress submit,
+  // while still blocking private keys on preflight.
+  const posted = [];
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    posted.push({ url, body: JSON.parse(options.body) });
+    return {
+      ok: true,
+      async json() {
+        return { ok: true };
+      },
+    };
+  };
+  try {
+    const server = new SwapServer('http://127.0.0.1:8080');
+    await server.getShieldedNavswapPreflight({
+      wallet_address: wallet.address,
+      asset_id: assetId,
+      amount_atoms: amountAtoms,
+      output_commitment: outputCommitment,
+      encrypted_output: encryptedOutput,
+      commitment_opening: commitmentOpening,
+    });
+    await server.submitShieldedNavswapIngress({
+      wallet_address: wallet.address,
+      ingress_payload: boundPayload,
+    });
+    assert.equal(posted.length, 2);
+    assert.equal(
+      posted[1].body.ingress_payload.burn_transaction.unsigned.orchard_delivery,
+      RUST_VECTOR_WITH_OPENING,
+    );
+    await assert.rejects(
+      () => server.getShieldedNavswapPreflight({
+        wallet_address: wallet.address,
+        asset_id: assetId,
+        amount_atoms: amountAtoms,
+        output_commitment: outputCommitment,
+        encrypted_output: encryptedOutput,
+        commitment_opening: { ...commitmentOpening, nk: '99'.repeat(32) },
+      }),
+      /forbidden private wallet material/,
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+
+  // 2. Pre-activation (tip=10, activation=500): omits orchard_delivery, and signature differs from bound burn.
+  const preActivationStatus = {
+    block_height: 10,
+    orchard_deposit_binding_v1_activation_height: 500,
+    orchard_deposit_binding_v1_active: false,
+    orchard_ingress_binding_v1_activation_height: 1,
+    orchard_ingress_binding_v1_active: true,
+  };
+  const legacyBurnOp = buildAssetOrchardIngressBurnOperation({
+    owner: wallet.address,
+    issuer: issuer.address,
+    assetId,
+    amountAtoms,
+    walletNote,
+    encryptedOutput,
+    chainStatus: preActivationStatus,
+  });
+  assert.equal(Object.hasOwn(legacyBurnOp, 'orchard_delivery'), false);
+  const legacyQuote = await builder.quoteAsset(wallet.address, legacyBurnOp);
+  const { signed: signedLegacyBurn } = await builder.signAssetTransaction(wallet.backup_json, wallet.address, {
+    reviewedQuote: snapshotQuote(legacyQuote),
+    operation: legacyBurnOp,
+  });
+  assert.equal(Object.hasOwn(signedLegacyBurn.unsigned, 'orchard_delivery'), false);
+  assert.notEqual(signedLegacyBurn.signature_hex, signedBoundBurn.signature_hex);
+
+  // Legacy burn succeeds pre-activation, but FAILS CLOSED once deposit binding is active!
+  const legacyPayload = buildAssetOrchardIngressPayload({
+    signedBurnTransaction: signedLegacyBurn,
+    assetId,
+    amountAtoms,
+    walletNote,
+    encryptedOutput,
+    chainStatus: preActivationStatus,
+  });
+  assert.equal(Object.hasOwn(legacyPayload.burn_transaction.unsigned, 'orchard_delivery'), false);
+
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedLegacyBurn,
+      assetId,
+      amountAtoms,
+      walletNote,
+      encryptedOutput,
+      chainStatus: activeChainStatus,
+    }),
+    /must sign orchard_delivery once orchard_deposit_binding_v1 is active/,
+  );
+
+  // Bound burn FAILS CLOSED before activation!
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBoundBurn,
+      assetId,
+      amountAtoms,
+      walletNote,
+      encryptedOutput,
+      chainStatus: preActivationStatus,
+    }),
+    /must not sign orchard_delivery before orchard_deposit_binding_v1 activates/,
+  );
+
+  // Tampered preflight digest FAILS CLOSED before signing!
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      preflight: {
+        ...activePreflight,
+        orchard_delivery: 'ee'.repeat(48),
+        operation: { ...activePreflight.operation, orchard_delivery: 'ee'.repeat(48) },
+      },
+      walletNote,
+      encryptedOutput,
+      chainStatus: activeChainStatus,
+    }),
+    /does not match the locally computed delivery digest/,
+  );
+
+  // Wallet MUST NOT produce a signable unbound burn when no binding status source was provided.
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      owner: wallet.address,
+      issuer: issuer.address,
+      assetId,
+      amountAtoms,
+    }),
+    /requires chainStatus, preflight, privateReadiness, or orchardDepositBindingActivationHeight/,
+  );
+
+  // Explicit blockHeight at activation boundary (499 -> next 500 >= 500) rejects a stale
+  // preflight active_at_next_height=false instead of silently returning an unbound burn.
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      preflight: {
+        ok: true,
+        wallet_address: wallet.address,
+        amount_atoms: String(amountAtoms),
+        orchard_deposit_binding_v1_activation_height: 500,
+        orchard_deposit_binding_v1_active: false,
+        orchard_deposit_binding_v1_active_at_next_height: false,
+        operation: {
+          operation: 'asset_burn',
+          owner: wallet.address,
+          issuer: issuer.address,
+          asset_id: assetId,
+          amount: amountAtoms,
+        },
+      },
+      walletNote,
+      encryptedOutput,
+      blockHeight: 499,
+    }),
+    /disagrees with explicit blockHeight/,
+  );
+
+  // Wallet MUST NOT blindly copy an unverified preflight.orchard_delivery without walletNote + encryptedOutput.
+  assert.throws(
+    () => buildAssetOrchardIngressBurnOperation({
+      preflight: activePreflight,
+      chainStatus: activeChainStatus,
+    }),
+    /requires walletNote and encryptedOutput to compute orchard_delivery before signing/,
+  );
+
+  // Wallet supports note-less preflight (operation: null, burn_parameters populated) and projects 5 fields
+  // from walletNote.note containing ordinary extra metadata (matching buildAssetOrchardIngressPayload).
+  const burnFromNoteLessPreflight = buildAssetOrchardIngressBurnOperation({
+    preflight: {
+      ok: true,
+      status: 'delivery_binding_required',
+      wallet_address: wallet.address,
+      amount_atoms: String(amountAtoms),
+      operation: null,
+      burn_parameters: {
+        owner: wallet.address,
+        issuer: issuer.address,
+        asset_id: assetId,
+        amount: amountAtoms,
+      },
+      orchard_ingress_binding_v1_activation_height: 1,
+      orchard_deposit_binding_v1_activation_height: 1,
+      orchard_deposit_binding_v1_active_at_next_height: true,
+      orchard_delivery_required: true,
+      orchard_delivery: null,
+    },
+    walletNote: {
+      output_commitment: outputCommitment,
+      note: { ...commitmentOpening, diversifier: '88'.repeat(11), amount: amountAtoms },
+    },
+    encryptedOutput,
+    chainStatus: activeChainStatus,
+  });
+  assert.equal(burnFromNoteLessPreflight.orchard_delivery, RUST_VECTOR_WITH_OPENING);
+
+  // Non-root legacy chain whose StatusReport omits orchard_deposit_binding_v1_activation_height
+  // rejects a bound burn before submission.
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBoundBurn,
+      assetId,
+      amountAtoms,
+      walletNote,
+      encryptedOutput,
+      chainStatus: {
+        block_height: 10,
+        orchard_ingress_binding_v1_activation_height: 1,
+        orchard_ingress_binding_v1_active: true,
+      },
+    }),
+    /must not sign orchard_delivery before orchard_deposit_binding_v1 activates/,
+  );
+
+  // Tampered signed burn orchard_delivery or swapped output_commitment FAILS CLOSED before submission!
+  const tamperedBurn = structuredClone(signedBoundBurn);
+  tamperedBurn.unsigned.orchard_delivery = 'de'.repeat(48);
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: tamperedBurn,
+      assetId,
+      amountAtoms,
+      walletNote,
+      encryptedOutput,
+      chainStatus: activeChainStatus,
+    }),
+    /does not match the ingress payload delivery digest/,
+  );
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBoundBurn,
+      assetId,
+      amountAtoms,
+      walletNote: { ...walletNote, output_commitment: '99'.repeat(32) },
+      encryptedOutput,
+      chainStatus: activeChainStatus,
+    }),
+    /does not match the ingress payload delivery digest/,
+  );
 });

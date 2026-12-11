@@ -258,16 +258,29 @@ pub(super) fn execute(
             return Err(invalid("FastPay pre-state effect already anchored"));
         }
     }
-    replay::replay_confirmed_fastpay_fences_dependency_ordered(
-        &mut ledger,
-        &post.shielded,
-        &block.fastpay_pre_state_effects,
-        replay::FastPayFenceRules::at(
-            genesis,
-            post.governance.fastpay_fee_v1_activation_height(),
-            block.header.height,
-        ),
-    )?;
+    // A root-key chain settles its direct effects in the payload, at their phase.
+    if genesis.root_account_hash.is_none() {
+        replay::replay_confirmed_fastpay_fences_dependency_ordered(
+            &mut ledger,
+            &post.shielded,
+            &block.fastpay_pre_state_effects,
+            replay::FastPayFenceRules::at(
+                genesis,
+                post.governance.fastpay_fee_v1_activation_height(),
+                block.header.height,
+            ),
+        )?;
+    } else if !block.fastpay_pre_state_effects.iter().all(|fence| {
+        fence.inputs.iter().all(|input| {
+            ledger
+                .owned_object(&input.id)
+                .is_some_and(|object| object.version == input.version)
+        })
+    }) {
+        return Err(invalid(
+            "FastPay input must already exist in the certified parent",
+        ));
+    }
     let supply = native_pft_live_total(&ledger, &post.shielded)?;
     #[cfg(test)]
     let payload_start = std::time::Instant::now();

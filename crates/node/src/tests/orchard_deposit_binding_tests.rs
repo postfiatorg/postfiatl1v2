@@ -441,3 +441,58 @@
 
         fs::remove_dir_all(data_dir).expect("cleanup height gate test");
     }
+
+    #[test]
+    fn status_report_exposes_orchard_deposit_binding_activation_height_and_active() {
+        let legacy_dir = unique_test_dir("postfiat-orchard-deposit-binding-status-legacy");
+        let legacy_genesis = orchard_deposit_binding_legacy_genesis();
+        lifecycle_queries::init_with_genesis(
+            legacy_dir.clone(),
+            "validator-0".to_string(),
+            legacy_genesis,
+        )
+        .expect("init legacy");
+        let unset_status = status(NodeOptions {
+            data_dir: legacy_dir.clone(),
+        })
+        .expect("unset status");
+        assert_eq!(unset_status.orchard_deposit_binding_v1_activation_height, None);
+        assert_eq!(unset_status.orchard_deposit_binding_v1_active, None);
+        let unset_json = unset_status.to_json().expect("unset json");
+        assert!(!unset_json.contains("orchard_deposit_binding_v1_activation_height"));
+        assert!(!unset_json.contains("orchard_deposit_binding_v1_active"));
+
+        let store = NodeStore::new(&legacy_dir);
+        store
+            .write_governance(&orchard_deposit_binding_governance_at(10))
+            .expect("write governance");
+        let scheduled_status = status(NodeOptions {
+            data_dir: legacy_dir.clone(),
+        })
+        .expect("scheduled status");
+        assert_eq!(
+            scheduled_status.orchard_deposit_binding_v1_activation_height,
+            Some(10)
+        );
+        assert_eq!(scheduled_status.orchard_deposit_binding_v1_active, Some(false));
+        fs::remove_dir_all(legacy_dir).expect("cleanup legacy status dir");
+
+        let fresh_dir = unique_test_dir("postfiat-orchard-deposit-binding-status-fresh");
+        let fresh_genesis = Genesis::for_new_chain("postfiat-local", 1);
+        lifecycle_queries::init_with_genesis(
+            fresh_dir.clone(),
+            "validator-0".to_string(),
+            fresh_genesis,
+        )
+        .expect("init fresh");
+        let fresh_status = status(NodeOptions {
+            data_dir: fresh_dir.clone(),
+        })
+        .expect("fresh status");
+        assert_eq!(
+            fresh_status.orchard_deposit_binding_v1_activation_height,
+            Some(1)
+        );
+        assert_eq!(fresh_status.orchard_deposit_binding_v1_active, Some(false));
+        fs::remove_dir_all(fresh_dir).expect("cleanup fresh status dir");
+    }
