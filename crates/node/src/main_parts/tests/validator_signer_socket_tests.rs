@@ -82,6 +82,7 @@ mod validator_signer_socket_tests {
             chain_id: Some(chain.chain_id.clone()),
             genesis_hash: Some(chain.genesis_hash.clone()),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,

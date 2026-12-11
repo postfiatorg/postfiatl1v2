@@ -3,7 +3,12 @@
 # Create the record once by hand (--initialize-state, plus the node's
 # consensus marks for a key that already signed); never put
 # --initialize-state here. Type=notify: it reports ready once the socket
-# accepts. One runtime directory per validator.
+# accepts. One runtime directory per validator. On a chain whose genesis sets
+# fastpay_compact_recovery_activation_height, add --genesis-file with the
+# chain's genesis (its hash must be GENESIS_HASH): without it the FastPay
+# guard keeps the 16-input limit after the switch-on height. The guard takes
+# the next height from its own highest signed round (or its floor) plus one,
+# not the chain tip.
 # See docs/runbooks/validator-signer-move.md.
 [Unit]
 Description=PostFiat validator signer validator-0

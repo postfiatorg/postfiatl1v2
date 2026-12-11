@@ -700,6 +700,9 @@ pub struct ValidatorSignerServeOptions {
     /// `--min-height`: every consensus round below this height is refused.
     /// Set at initialization; on a restart it may only raise the floor.
     pub min_height: Option<u64>,
+    /// `--genesis-file`: the chain's genesis (its hash must be the guard
+    /// domain's); FastPay limits follow its rules, legacy ones without it.
+    pub genesis_file: Option<PathBuf>,
     /// `--import-owned-locks DIR`: a copy of the node's FastPay and
     /// owned-lane lock table (`owned_locks.json`, `owned_locks.wal`), written
     /// into the signer's record so the votes the key made before the move
@@ -1186,12 +1189,29 @@ pub fn validator_signer_serve_with_roles(
             Ok(export)
         })
         .transpose()?;
-    let guard = crate::validator_signer_guard::SignerGuard::open(
+    // The genesis file is read and checked before any guard state is
+    // created or changed.
+    let genesis = options
+        .genesis_file
+        .as_deref()
+        .map(|file| -> io::Result<postfiat_types::Genesis> {
+            let json = std::fs::read_to_string(file)?;
+            postfiat_types::Genesis::from_json(&json).map_err(|error| {
+                signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_state_invalid",
+                    format!("--genesis-file: {error}"),
+                )
+            })
+        })
+        .transpose()?;
+    let guard = crate::validator_signer_guard::SignerGuard::open_with_genesis(
         &options.state_dir,
         options.initialize_state,
         fingerprints,
         domain,
         options.min_height,
+        genesis.as_ref(),
     )?;
     if let Some(export) = &consensus_export {
         let count = guard.import_consensus_marks(&vote_keys, &proposal_keys, export)?;
@@ -2452,6 +2472,7 @@ mod validator_signer_tests {
             chain_id: Some(chain_id.to_string()),
             genesis_hash: Some(genesis_hash.to_string()),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -2519,6 +2540,7 @@ mod validator_signer_tests {
             chain_id: Some("profile-signer".into()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -2774,6 +2796,7 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -4253,6 +4276,7 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: Some(import_path),
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -4405,6 +4429,72 @@ mod validator_signer_tests {
         );
         validator_signer_holds_registered_link_key(&valid_desc, &data_dir, "validator-0")
             .expect("standalone link key check accepts registered link key");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A start with a genesis file of another chain fails before any guard
+    /// state is created or changed.
+    #[test]
+    fn validator_signer_wrong_genesis_leaves_the_guard_state_as_it_was() {
+        let root = temp_root("wrong-genesis");
+        let (key, _) = key_file(&root, "vote.json", "validator-0");
+        let wrong = root.join("wrong-genesis.json");
+        std::fs::write(
+            &wrong,
+            serde_json::to_vec(&postfiat_types::Genesis::new("another-chain")).unwrap(),
+        )
+        .unwrap();
+        let options = ValidatorSignerServeOptions {
+            state_dir: root.join("guard"),
+            initialize_state: true,
+            chain_id: Some("signer-test".to_string()),
+            genesis_hash: Some("a".repeat(96)),
+            min_height: None,
+            genesis_file: Some(wrong.clone()),
+            import_owned_locks: None,
+            import_fastswap_state: None,
+            import_consensus_marks: None,
+            key_file: key,
+            proposal_key_file: None,
+            // No such directory: a start that gets this far fails at the bind.
+            socket: root.join("missing").join("signer.sock"),
+            allowed_peer_uids: vec![current_euid()],
+            socket_group: None,
+            deadline_ms: 1000,
+            max_connections: Some(1),
+        };
+        let error = validator_signer_serve(options.clone(), |_| {}).unwrap_err();
+        assert!(error.to_string().contains("domain_mismatch"), "{error}");
+        assert!(!options.state_dir.exists(), "no state directory is left");
+
+        // An initialized guard; this start fails at the bind, after the state.
+        let mut first = options.clone();
+        first.genesis_file = None;
+        assert!(validator_signer_serve(first, |_| {}).is_err());
+        let snapshot = |dir: &Path| {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    files.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+            files
+        };
+        let before = snapshot(&options.state_dir);
+        assert!(!before.is_empty());
+        let mut raised = options.clone();
+        raised.initialize_state = false;
+        raised.chain_id = None;
+        raised.genesis_hash = None;
+        raised.min_height = Some(50);
+        let error = validator_signer_serve(raised, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("domain_mismatch"), "{error}");
+        assert_eq!(
+            snapshot(&options.state_dir),
+            before,
+            "the floor is not raised"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

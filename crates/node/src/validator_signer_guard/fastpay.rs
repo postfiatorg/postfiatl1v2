@@ -590,6 +590,7 @@ impl SignerGuard {
         }
         let key = key_tag(public)?;
         let double_sign = |detail: String| refusal("validator_signer_double_sign", detail);
+        let rules = self.fastpay_rules()?;
         let mut ledger = self.lanes()?;
         let mut new = Vec::new();
         let cancelled = |ledger: &FastPayLedger, lock_id: &str| {
@@ -597,6 +598,8 @@ impl SignerGuard {
                 .get(&format!("term|{key}|{lock_id}"))
                 .is_some_and(|terminal| terminal == "cancelled")
         };
+        // The rules of the next height the guard knows from its trusted
+        // genesis; the legacy limits without one.
         match claim {
             Claim::Order {
                 inputs,
@@ -606,7 +609,7 @@ impl SignerGuard {
             } => {
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > rules.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )
@@ -737,7 +740,7 @@ impl SignerGuard {
                 }
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > rules.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )
