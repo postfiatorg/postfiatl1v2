@@ -1361,17 +1361,47 @@ pub fn dispatch_fastpay_rpc_v2_request(
     }
 }
 
+/// Why the profile rules of a frame could not be chosen.
+#[derive(Debug)]
+pub(crate) enum FrameRulesError {
+    /// The stored tip cannot be read; the client may retry.
+    TipUnavailable(io::Error),
+    /// The stored tip is not of this chain or cannot advance; permanent.
+    TipInvalid(io::Error),
+}
+
+impl FrameRulesError {
+    fn response(&self) -> FastPayRpcV2Response {
+        let (status, error_message) = match self {
+            Self::TipUnavailable(error) => (
+                STATUS_TIP_UNAVAILABLE,
+                format!("chain tip unavailable, retry: {error}"),
+            ),
+            Self::TipInvalid(error) => {
+                (STATUS_INTERNAL_ERROR, format!("chain tip invalid: {error}"))
+            }
+        };
+        FastPayRpcV2Response {
+            request_id: 0,
+            status,
+            error_message,
+            vote: None,
+            apply_outcome: None,
+        }
+    }
+}
+
 /// The FastPay profile rules of the next block height for one frame. A chain
 /// that cannot switch keeps the legacy rules without a store read; on one
 /// that can, the stored tip alone is read (no reconstruction from history),
 /// and once the next height reaches the activation height the connection
 /// keeps the compact rules, since the tip never goes down. A tip that cannot
-/// be read is an error the caller answers as retryable.
+/// be read is retryable; a tip of another domain, or at the last height, is not.
 pub(crate) fn frame_profile_rules(
     store: &crate::NodeStore,
     genesis: &postfiat_types::Genesis,
     compact_latched: &mut bool,
-) -> io::Result<postfiat_types::FastPayProfileRules> {
+) -> Result<postfiat_types::FastPayProfileRules, FrameRulesError> {
     if genesis
         .root_account_hash
         .and(genesis.fastpay_compact_recovery_activation_height)
@@ -1382,12 +1412,17 @@ pub(crate) fn frame_profile_rules(
     if *compact_latched {
         return Ok(postfiat_types::FastPayProfileRules::COMPACT);
     }
-    let tip = store.read_chain_tip()?;
-    crate::storage_commit::validate_chain_tip_domain(&tip, genesis)?;
-    let next = tip
-        .height
-        .checked_add(1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let tip = store
+        .read_chain_tip()
+        .map_err(FrameRulesError::TipUnavailable)?;
+    crate::storage_commit::validate_chain_tip_domain(&tip, genesis)
+        .map_err(FrameRulesError::TipInvalid)?;
+    let next = tip.height.checked_add(1).ok_or_else(|| {
+        FrameRulesError::TipInvalid(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block height overflow",
+        ))
+    })?;
     let rules = genesis.fastpay_profile_rules_at(next);
     *compact_latched = rules.compact_filings();
     Ok(rules)
@@ -1473,14 +1508,7 @@ fn handle_framed_stream<S: Read + Write>(
         ) {
             Ok(rules) => rules,
             Err(error) => {
-                let err_resp = FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_TIP_UNAVAILABLE,
-                    error_message: format!("chain tip unavailable, retry: {error}"),
-                    vote: None,
-                    apply_outcome: None,
-                };
-                if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&err_resp) {
+                if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&error.response()) {
                     let _ = stream.write_all(&bytes);
                     let _ = stream.flush();
                 }
@@ -1724,7 +1752,81 @@ pub(crate) mod tests {
             postfiat_types::FastPayProfileRules::LEGACY
         );
         // The same missing store is read, and refused, once the chain can switch.
-        assert!(frame_profile_rules(&missing, &switchable_genesis(5), &mut latched).is_err());
+        assert!(matches!(
+            frame_profile_rules(&missing, &switchable_genesis(5), &mut latched),
+            Err(FrameRulesError::TipUnavailable(_))
+        ));
+    }
+
+    /// A store holding a tip of the switchable genesis, edited by `edit`.
+    fn frame_rules_tip(
+        label: &str,
+        genesis: &postfiat_types::Genesis,
+        edit: impl FnOnce(&mut postfiat_types::ChainTipState),
+    ) -> (PathBuf, crate::NodeStore) {
+        let dir = frame_rules_dir(label);
+        let store = crate::NodeStore::new(&dir);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        edit(&mut tip);
+        store.write_chain_tip(&tip).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn a_tip_of_another_chain_or_at_the_last_height_is_a_permanent_error() {
+        let genesis = switchable_genesis(5);
+        let edits: [(&str, fn(&mut postfiat_types::ChainTipState), &str); 4] = [
+            (
+                "schema",
+                |tip| tip.schema = "other".into(),
+                "unsupported chain tip schema",
+            ),
+            (
+                "chain-id",
+                |tip| tip.chain_id = "other".into(),
+                "chain_id does not match",
+            ),
+            (
+                "genesis-hash",
+                |tip| tip.genesis_hash = "00".into(),
+                "genesis_hash does not match",
+            ),
+            (
+                "last-height",
+                |tip| tip.height = u64::MAX,
+                "block height overflow",
+            ),
+        ];
+        for (label, edit, reason) in edits {
+            let (dir, store) = frame_rules_tip(label, &genesis, edit);
+            let response = frame_profile_rules(&store, &genesis, &mut false)
+                .unwrap_err()
+                .response();
+            assert_eq!(response.status, STATUS_INTERNAL_ERROR, "{label}");
+            assert!(response.error_message.contains(reason), "{response:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A tip that cannot be read stays retryable.
+        let dir = frame_rules_dir("unreadable-tip");
+        let response = frame_profile_rules(&crate::NodeStore::new(&dir), &genesis, &mut false)
+            .unwrap_err()
+            .response();
+        assert_eq!(response.status, STATUS_TIP_UNAVAILABLE);
+        assert!(response
+            .error_message
+            .contains("chain tip unavailable, retry"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
