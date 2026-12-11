@@ -1841,7 +1841,6 @@ fn exercise_issued_recovery_commit(
     let replayed = verify_blocks(NodeOptions { data_dir: replay.clone() }).unwrap();
     assert_eq!(replayed.block_count, usize::try_from(height).unwrap());
     crate::keyed_ledger::forget_test_parent(&replay).unwrap();
-    crate::keyed_ledger::forget_test_parent(&replay).unwrap();
 }
 
 /// A receipt encoded with its transaction id cleared: the id hashes hedged
