@@ -198,7 +198,7 @@ export function walletApi(wasm, network) {
   const api = { signReviewed: (backup, kind, quote, request) => sign(wasm, backup, kind, quote, request) };
   for (const name of ['random_master_seed', 'wallet_keygen', 'wallet_transaction_id', 'wallet_prepare_pftl_uniswap_mint_packet',
     'wallet_fastpay_transfer_lock_id', 'wallet_fastpay_transfer_certificate_digest', 'wallet_verify_fastpay_apply_ack',
-    'wallet_build_fastpay_recovery_filing',
+    'wallet_build_fastpay_recovery_filing', 'wallet_compact_fastpay_recovery_filing',
     'wallet_fastpay_unwrap_lock_id', 'wallet_fastpay_unwrap_certificate_digest', 'pq_check_address', 'pq_review_payment']) {
     if (typeof wasm[name] === 'function') api[name] = wasm[name].bind(wasm);
   }

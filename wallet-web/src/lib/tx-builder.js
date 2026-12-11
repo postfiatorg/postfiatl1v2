@@ -170,6 +170,56 @@ export class FastPayRecoveryPendingError extends Error {
   }
 }
 
+// Whether the chain takes compact recovery filings at the next block: its
+// genesis `fastpay_compact_recovery_activation_height`, reported by node
+// status, is set and reached. Only a successful status without the field
+// means the tag 6/7 form; a failed status keeps the recovery pending
+// (`recoverFastPay`).
+export function compactFilingsActive(statusResult) {
+  const activation = statusResult?.fastpay_compact_recovery_activation_height;
+  const height = statusResult?.block_height;
+  return Number.isSafeInteger(activation) && Number.isSafeInteger(height) && height + 1 >= activation;
+}
+
+// Root-profile recovery filings travel in their compact form once the chain's
+// activation height is reached; there the chain refuses the tag 6/7 form, so a
+// WASM without the encoder keeps the recovery pending. Every other filing
+// keeps the tag 6/7 form, which the chain takes before that height.
+export function compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive = false) {
+  if (!rootProfile || !compactActive) return filingJson;
+  if (typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') {
+    throw new FastPayRecoveryPendingError(
+      'This chain takes only compact FastPay recovery filings; load a wallet that can encode them',
+      pending,
+    );
+  }
+  try {
+    return wasm.wallet_compact_fastpay_recovery_filing(filingJson);
+  } catch (error) {
+    throw new FastPayRecoveryPendingError(String(error), pending);
+  }
+}
+
+// A root-profile filing built by the wallet in the chain's form. A WASM
+// whose builder predates the chain argument returns the tag 6/7 form, which
+// the chain refuses from the activation height, so the recovery stays pending.
+export function buildRecoveryFiling(wasm, committeeJson, filingJson, chainForm, pending) {
+  let built;
+  try {
+    built = wasm.wallet_build_fastpay_recovery_filing(committeeJson, filingJson, stringifyRpcJson(chainForm));
+  } catch (error) {
+    throw new FastPayRecoveryPendingError(String(error), pending);
+  }
+  const kind = JSON.parse(built)?.operation?.kind || '';
+  if (compactFilingsActive(chainForm) !== kind.startsWith('fast_pay_compact_')) {
+    throw new FastPayRecoveryPendingError(
+      'This chain takes only compact FastPay recovery filings; load a wallet that can encode them',
+      pending,
+    );
+  }
+  return built;
+}
+
 export class TxBuilder {
   constructor(rpcClient, wasmProvider) {
     this.rpc = rpcClient;
@@ -417,9 +467,10 @@ export class TxBuilder {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
     const rootProfile = recovery.owner_key_epoch != null;
-    const [chain, statusResponse] = await Promise.all([
+    const [chain, statusResponse, nodeStatus] = await Promise.all([
       rootProfile ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch) : this.fastPayRecoveryCapabilities(),
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
+      rootProfile && typeof this.rpc.status === 'function' ? this.rpc.status().catch(() => null) : null,
     ]);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
@@ -427,6 +478,29 @@ export class TxBuilder {
     }
     if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
     const currentHeight = Number(rootProfile ? chain.result.height : chain.current_height);
+    // The filing form comes from the chain's activation height, compared with
+    // the same height the recovery deadlines use. The committee read reports
+    // it (`null` on a chain without one); a node that does not falls back to
+    // a successful node status, and an unknown configuration stays pending.
+    const reported = rootProfile && Object.hasOwn(chain.result, 'fastpay_compact_recovery_activation_height');
+    const reportedActivation = reported ? chain.result.fastpay_compact_recovery_activation_height : null;
+    if (reportedActivation !== null && !Number.isSafeInteger(reportedActivation)) {
+      throw new FastPayRecoveryPendingError('The committee read reports an unreadable compact filing height', pending);
+    }
+    if (rootProfile && !reported && !nodeStatus?.ok) {
+      throw new FastPayRecoveryPendingError(
+        `Cannot read node status to choose the FastPay recovery filing form: ${rpcErrorMessage(nodeStatus)}`,
+        pending,
+      );
+    }
+    // The chain facts the wallet builder decides the filing form from.
+    const chainForm = rootProfile ? {
+      block_height: currentHeight,
+      fastpay_compact_recovery_activation_height: (reported
+        ? reportedActivation
+        : nodeStatus.result?.fastpay_compact_recovery_activation_height) ?? null,
+    } : null;
+    const compactActive = rootProfile && compactFilingsActive(chainForm);
     if (currentHeight <= Number(recovery.expires_at_height)) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
@@ -449,11 +523,11 @@ export class TxBuilder {
       };
       let filingJson = stringifyRpcJson(reveal);
       if (rootProfile) {
-        try {
-          filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(chain.result.committee), filingJson);
-        } catch (error) {
-          throw new FastPayRecoveryPendingError(String(error), pending);
-        }
+        // One call builds the filing in the chain's form, compact from the
+        // activation height, so the tag 6/7 limits never apply to it.
+        filingJson = buildRecoveryFiling(
+          wasm, stringifyRpcJson(chain.result.committee), filingJson, chainForm, pending,
+        );
       }
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
@@ -515,11 +589,13 @@ export class TxBuilder {
       ));
       decision.operation.request.cancel_attestations = responses
         .filter(r => r.status === 'fulfilled' && r.value?.ok).map(r => r.value.result);
-      try {
-        filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(committee), stringifyRpcJson(decision));
-      } catch (error) {
-        throw new FastPayRecoveryPendingError(String(error), pending);
-      }
+      filingJson = buildRecoveryFiling(
+        wasm, stringifyRpcJson(committee), stringifyRpcJson(decision), chainForm, pending,
+      );
+    } else {
+      // A confirmation of a revealed order carries no witnesses; it is only
+      // re-encoded in the chain's form.
+      filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive);
     }
     const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {

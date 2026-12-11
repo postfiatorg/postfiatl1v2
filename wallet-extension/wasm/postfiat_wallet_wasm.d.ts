@@ -122,6 +122,16 @@ export function wallet_build_offer_prune_ineligible(pruner: string, offer_ids_js
 export function wallet_build_train_a_nft_burn_payload(nft_id_hex: string, owner: string, issuer?: string | null): any;
 
 /**
+ * The compact form of a FastPay recovery filing (a compact filing is
+ * returned unchanged). Wallets submit this form only for root-profile orders
+ * on a chain whose `fastpay_compact_recovery_activation_height` is reached.
+ * It takes a filing that already keeps a quorum of votes (or attestations),
+ * such as a confirmation of a revealed order; a filing above the byte limit is
+ * refused, never trimmed here.
+ */
+export function wallet_compact_fastpay_recovery_filing(transaction_json: string): string;
+
+/**
  * Compute the deterministic Pillar 8 aggregated bridge hold key for `(asset_id, recipient)`.
  */
 export function wallet_compute_asset_bridge_hold_key(asset_id: string, recipient: string): string;
@@ -458,6 +468,7 @@ export interface InitOutput {
     readonly wallet_build_nav_fee_schedule_set: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_build_offer_prune_ineligible: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_build_train_a_nft_burn_payload: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_compact_fastpay_recovery_filing: (a: number, b: number) => [number, number, number, number];
     readonly wallet_compute_asset_bridge_hold_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wallet_compute_credential_id: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wallet_compute_credential_issuer_id: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
