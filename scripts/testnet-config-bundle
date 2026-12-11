@@ -88,7 +88,18 @@ copy_public_artifact() {
     echo "missing required public artifact: $source" >&2
     exit 1
   fi
-  cp "$source" "$destination"
+  # The source node ends its state files with a `pftmac1:<96 hex>` line keyed
+  # by its own .integrity.key, which is not shipped. Copy them without that
+  # line (split_mac_trailer in crates/storage); each validator tags them with
+  # its own key through the runbook's storage-integrity-migrate-legacy step.
+  local text last_line
+  text="$(cat "$source")"
+  last_line="${text##*$'\n'}"
+  if [[ "$text" == *$'\n'* && "$last_line" =~ ^pftmac1:[0-9a-f]{96}$ ]]; then
+    printf '%s\n' "${text%$'\n'*}" >"$destination"
+  else
+    cp "$source" "$destination"
+  fi
 }
 
 require_command jq
@@ -345,8 +356,9 @@ sudo mkdir -p $REMOTE_DATA_ROOT/validator-N $REMOTE_LOG_ROOT/validator-N
 sudo cp genesis.json governance.json ledger.json blocks.json batch_archive.json mempool.json ordered_batches.json receipts.json shielded.json bridge.json faucet_account.json validator_registry.json validator_registry_genesis.json remote-topology.json $REMOTE_DATA_ROOT/validator-N/
 printf '{\n  "node_id": "validator-N",\n  "status": "initialized",\n  "last_run_unix": 0\n}\n' | sudo tee $REMOTE_DATA_ROOT/validator-N/node_state.json >/dev/null
 sudo install -m 600 validator_keys.json $REMOTE_DATA_ROOT/validator-N/validator_keys.json
+$BINARY_PATH storage-integrity-migrate-legacy --data-dir $REMOTE_DATA_ROOT/validator-N --offline-confirmed
 $BINARY_PATH status --data-dir $REMOTE_DATA_ROOT/validator-N
-$BINARY_PATH run --data-dir $REMOTE_DATA_ROOT/validator-N
+$BINARY_PATH run --unsafe-devnet-json-storage --data-dir $REMOTE_DATA_ROOT/validator-N
 \`\`\`
 
 The current node runtime is still a single-shot MVP runner, so service supervision belongs to the next transport and operations milestones.

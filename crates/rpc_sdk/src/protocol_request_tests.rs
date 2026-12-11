@@ -5498,12 +5498,44 @@
         let resp = success_response("status-stale-inactive", &stale_inactive, vec![]).unwrap();
         assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
-        // Matching cross-field checks for orchard_ingress_binding_v1_* fields:
+        // Matching cross-field checks for orchard_ingress_binding_v1_* and orchard_deposit_binding_v1_* fields:
         let mut bad_ingress = base_status.clone();
         bad_ingress["block_height"] = json!(11);
         bad_ingress["orchard_ingress_binding_v1_activation_height"] = json!(12);
         bad_ingress["orchard_ingress_binding_v1_active"] = json!(true);
         let resp = success_response("status-bad-ingress", &bad_ingress, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut good_deposit = base_status.clone();
+        good_deposit["block_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        good_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-good-deposit", &good_deposit, vec![]).unwrap();
+        validate_response_kind(&resp, RpcResponseKind::Status)
+            .expect("status with consistent orchard_deposit_binding_v1_* passes");
+
+        let mut bad_deposit = base_status.clone();
+        bad_deposit["block_height"] = json!(11);
+        bad_deposit["orchard_deposit_binding_v1_activation_height"] = json!(12);
+        bad_deposit["orchard_deposit_binding_v1_active"] = json!(true);
+        let resp = success_response("status-bad-deposit", &bad_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut zero_deposit = base_status.clone();
+        zero_deposit["orchard_deposit_binding_v1_activation_height"] = json!(0);
+        let resp = success_response("status-zero-deposit", &zero_deposit, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        for valid_hash in ["SHA3-384", "SHA-384"] {
+            let mut root_status = base_status.clone();
+            root_status["orchard_delivery_hash"] = json!(valid_hash);
+            let resp = success_response("status-root-hash", &root_status, vec![]).unwrap();
+            validate_response_kind(&resp, RpcResponseKind::Status)
+                .expect("status with valid orchard_delivery_hash passes");
+        }
+        let mut bad_hash = base_status.clone();
+        bad_hash["orchard_delivery_hash"] = json!("SHA-256");
+        let resp = success_response("status-bad-root-hash", &bad_hash, vec![]).unwrap();
         assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
         let mut bad_height = base_status.clone();

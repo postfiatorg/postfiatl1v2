@@ -89,6 +89,17 @@ def load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_node_state_json(path: Path) -> Any:
+    # The node writes node_state.json with a final `pftmac1:<96 hex>` integrity
+    # line (split_mac_trailer in crates/storage). Drop it before parsing; the
+    # MAC is not checked here, only the node_id is read.
+    text = path.read_text(encoding="utf-8").rstrip("\r\n")
+    body, _, last_line = text.rpartition("\n")
+    if body and re.fullmatch(r"pftmac1:[0-9a-f]{96}", last_line):
+        text = body
+    return json.loads(text)
+
+
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(redact_text(text), encoding="utf-8")
@@ -604,7 +615,7 @@ def collect_validator(
     )
     if not node_id:
         try:
-            node_id = load_json(data_dir / "node_state.json").get("node_id")
+            node_id = load_node_state_json(data_dir / "node_state.json").get("node_id")
         except Exception:
             node_id = None
     summary["node_id"] = node_id

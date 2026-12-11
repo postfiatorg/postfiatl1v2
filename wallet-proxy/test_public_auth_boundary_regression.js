@@ -199,6 +199,8 @@ async function main() {
   assert(RPC_FLEET.every((endpoint) => endpoint.host === '127.0.0.1'));
   assert(!/64\.176\.220\.75|95\.179\.184\.122|66\.42\.48\.39|149\.28\.63\.106|95\.179\.179\.206|45\.32\.110\.170/.test(DEFAULT_RPC_FLEET));
   for (const method of [
+    'account_offers',
+    'offer_info',
     'owned_recovery_capabilities',
     'owned_certificate',
     'owned_recovery_status',
@@ -229,12 +231,13 @@ async function main() {
   assert(!require('./public-read-cache').PUBLIC_READ_CACHE_METHODS.has('owned_fence_status'));
   // Pin the whole public-read list: any addition is a deliberate review decision.
   assert.deepStrictEqual([...PUBLIC_READ_RPC_METHODS].sort(), [
-    'account', 'account_assets', 'account_lines', 'account_tx', 'asset_fee_quote', 'asset_info',
+    'account', 'account_assets', 'account_lines', 'account_offers', 'account_tx', 'asset_fee_quote', 'asset_info',
     'asset_orchard_action_status', 'asset_orchard_private_egress_binding', 'atomic_swap_fee_quote',
     'blocks', 'escrow_fee_quote', 'escrow_info', 'external_lane_info', 'fastpay_recovery_committee',
     'fee', 'fx_fix_info',
     'fx_fix_list', 'fx_fix_quote', 'fx_fix_reservation_info', 'mempool', 'nav_reserve_proof_status',
     'navcoin_bridge_routes', 'navcoin_bridge_supply_status', 'nft_fee_quote', 'offer_fee_quote',
+    'offer_info',
     'owned_certificate', 'owned_fence_status', 'owned_objects', 'owned_recovery_capabilities',
     'owned_recovery_status',
     'private_pool_page', 'private_pool_snapshot', 'private_readiness', 'receipt', 'server_info',

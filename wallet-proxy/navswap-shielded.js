@@ -13,6 +13,9 @@ const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.swap.pricing_bo
 const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.swap.pricing_bound.v5';
 const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.private_egress.v2';
 const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.private_egress.v3';
+const ASSET_ORCHARD_DELIVERY_DOMAIN = 'postfiat.account.orchard.delivery.v1';
+const ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM = 'SHA3-384';
+const ASSET_ORCHARD_COMMITMENT_OPENING_FIELDS = ['g_d', 'pk_d', 'rho', 'psi', 'rcm'];
 
 // The HTTP-side certifying executions answer this unless the legacy switch is on (S3.3).
 function legacyCertificationRefusal(schema) {
@@ -1236,8 +1239,182 @@ wss } = runtime;
         };
     }
 
+    function canonicalizeAssetOrchardCommitmentOpening(opening) {
+        if (opening === undefined || opening === null) return null;
+        if (!opening || typeof opening !== 'object' || Array.isArray(opening)) {
+            const err = new Error('ingress_payload.commitment_opening must be an object');
+            err.code = 'shielded_ingress_commitment_opening_invalid';
+            throw err;
+        }
+        const openingKeys = Object.keys(opening);
+        if (
+            openingKeys.length !== ASSET_ORCHARD_COMMITMENT_OPENING_FIELDS.length
+            || ASSET_ORCHARD_COMMITMENT_OPENING_FIELDS.some(
+                (field) => typeof opening[field] !== 'string' || !/^[0-9a-f]{64}$/.test(opening[field]),
+            )
+        ) {
+            const err = new Error('ingress_payload.commitment_opening must provide 64-char lowercase hex g_d, pk_d, rho, psi, and rcm');
+            err.code = 'shielded_ingress_commitment_opening_invalid';
+            throw err;
+        }
+        return {
+            g_d: opening.g_d,
+            pk_d: opening.pk_d,
+            rho: opening.rho,
+            psi: opening.psi,
+            rcm: opening.rcm,
+        };
+    }
+
+    function computeAssetOrchardDeliveryDigest({
+        poolId = ASSET_ORCHARD_POOL_ID,
+        assetId,
+        amountAtoms,
+        outputCommitment,
+        encryptedOutput,
+        commitmentOpening = null,
+        hashAlgorithm = ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+    } = {}) {
+        if (poolId !== ASSET_ORCHARD_POOL_ID) {
+            const err = new Error(`ingress_payload.pool_id must be ${ASSET_ORCHARD_POOL_ID}`);
+            err.code = 'shielded_ingress_pool_mismatch';
+            throw err;
+        }
+        const normalizedAssetId = parseNavswapHexId(assetId, 'asset_id');
+        const amount = parseNavswapActionInteger(amountAtoms, 'amount_atoms');
+        if (typeof outputCommitment !== 'string' || !/^[0-9a-f]{64}$/.test(outputCommitment)) {
+            const err = new Error('output_commitment must be 64 lowercase hex characters');
+            err.code = 'shielded_ingress_output_commitment_invalid';
+            throw err;
+        }
+        if (
+            typeof encryptedOutput !== 'string'
+            || encryptedOutput.length === 0
+            || encryptedOutput.length % 2 !== 0
+            || !/^[0-9a-f]+$/.test(encryptedOutput)
+            || !encryptedOutput.startsWith('5046414f454e4331')
+        ) {
+            const err = new Error('encrypted_output must be lowercase PFAOENC1 ciphertext hex');
+            err.code = 'shielded_ingress_encrypted_output_invalid';
+            throw err;
+        }
+        const canonicalOpening = canonicalizeAssetOrchardCommitmentOpening(commitmentOpening);
+        const nodeHash = hashAlgorithm === 'SHA3-384'
+            ? 'sha3-384'
+            : hashAlgorithm === 'SHA-384'
+                ? 'sha384'
+                : null;
+        if (!nodeHash) {
+            const err = new Error(`Unsupported orchard_delivery hash algorithm: ${hashAlgorithm}`);
+            err.code = 'shielded_ingress_delivery_hash_invalid';
+            throw err;
+        }
+        // Matches Rust postfiat_types::asset_orchard_account_delivery byte-for-byte:
+        // hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, opening))])
+        const fieldsJson = JSON.stringify([
+            poolId,
+            normalizedAssetId,
+            amount,
+            outputCommitment,
+            encryptedOutput,
+            canonicalOpening,
+        ]);
+        return crypto.createHash(nodeHash)
+            .update(Buffer.from(ASSET_ORCHARD_DELIVERY_DOMAIN, 'utf8'))
+            .update(Buffer.from([0]))
+            .update(Buffer.from(fieldsJson, 'utf8'))
+            .digest('hex');
+    }
+
+    function resolveOrchardDepositBindingFromStatus(chainStatus) {
+        if (!chainStatus || typeof chainStatus !== 'object' || Array.isArray(chainStatus)) {
+            const err = new Error('Chain status response was missing or malformed for shielded ingress.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const rawDeliveryHash = chainStatus.orchard_delivery_hash;
+        if (
+            rawDeliveryHash !== undefined
+            && rawDeliveryHash !== null
+            && rawDeliveryHash !== 'SHA3-384'
+            && rawDeliveryHash !== 'SHA-384'
+        ) {
+            const err = new Error('Chain status reported an invalid orchard_delivery_hash.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const rootAccountHash = rawDeliveryHash ?? null;
+        const rawDepositHeight = chainStatus.orchard_deposit_binding_v1_activation_height;
+        if (
+            rawDepositHeight !== undefined
+            && rawDepositHeight !== null
+            && (typeof rawDepositHeight !== 'number' || !Number.isSafeInteger(rawDepositHeight) || rawDepositHeight <= 0)
+        ) {
+            const err = new Error('Chain status reported an invalid orchard_deposit_binding_v1_activation_height.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const rawDepositActive = chainStatus.orchard_deposit_binding_v1_active;
+        if (rawDepositActive !== undefined && rawDepositActive !== null && typeof rawDepositActive !== 'boolean') {
+            const err = new Error('Chain status reported an invalid orchard_deposit_binding_v1_active.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const rawBlockHeight = chainStatus.block_height !== undefined
+            ? chainStatus.block_height
+            : chainStatus.height;
+        if (
+            rawBlockHeight !== undefined
+            && rawBlockHeight !== null
+            && (typeof rawBlockHeight !== 'number' || !Number.isSafeInteger(rawBlockHeight) || rawBlockHeight < 0)
+        ) {
+            const err = new Error('Chain status reported an invalid block_height for shielded ingress.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const blockHeight = rawBlockHeight ?? null;
+        const activationHeight = rawDepositHeight ?? null;
+        if (activationHeight === null) {
+            if (rawDepositActive === true) {
+                const err = new Error('Chain status reported orchard_deposit_binding_v1_active=true without an activation height.');
+                err.code = 'shielded_ingress_status_unavailable';
+                throw err;
+            }
+            return {
+                block_height: blockHeight,
+                next_height: blockHeight !== null ? blockHeight + 1 : null,
+                activation_height: null,
+                active: null,
+                active_at_next_height: rootAccountHash !== null,
+                root_account_chain: rootAccountHash !== null,
+                hash_algorithm: rootAccountHash || ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+            };
+        }
+        if (blockHeight === null) {
+            const err = new Error('Chain status omitted block_height while orchard_deposit_binding_v1_activation_height is set.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const expectedActive = blockHeight >= activationHeight;
+        if (rawDepositActive !== undefined && rawDepositActive !== null && rawDepositActive !== expectedActive) {
+            const err = new Error('Chain status orchard_deposit_binding_v1_active disagrees with block_height and activation height.');
+            err.code = 'shielded_ingress_status_unavailable';
+            throw err;
+        }
+        const nextHeight = blockHeight + 1;
+        return {
+            block_height: blockHeight,
+            next_height: nextHeight,
+            activation_height: activationHeight,
+            active: expectedActive,
+            active_at_next_height: rootAccountHash !== null || nextHeight >= activationHeight,
+            root_account_chain: rootAccountHash !== null,
+            hash_algorithm: rootAccountHash || ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+        };
+    }
+
     async function executeShieldedNavswapIngressPreflight(body = {}, rpcRequest = rpcTcpRequest) {
-        assertNoShieldedPrivateMaterial(body);
+        assertNoShieldedPrivateMaterial(body, { allowIngressPreflightCommitmentOpening: true });
         const config = shieldedNavswapIngressConfig();
         const walletAddress = parseNavswapWalletAddress(body.wallet_address || body.owner || body.source);
         const assetId = parseNavswapHexId(body.asset_id || body.assetId, 'asset_id');
@@ -1326,43 +1503,181 @@ wss } = runtime;
                 message: 'Chain status reported an invalid orchard_ingress_binding_v1_activation_height.',
             };
         }
+        let depositBinding;
+        try {
+            depositBinding = resolveOrchardDepositBindingFromStatus(chainStatus);
+        } catch (error) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                route: 'shielded_navswap',
+                code: error.code || 'shielded_ingress_status_unavailable',
+                message: error.message || 'Chain status reported invalid orchard_deposit_binding_v1 state.',
+            };
+        }
         const bindingHeight = rawBindingHeight ?? null;
         const bindingActive = bindingHeight !== null
             ? Boolean(chainStatus.orchard_ingress_binding_v1_active)
+            : null;
+        const hasOutputCommitment = body.output_commitment !== undefined && body.output_commitment !== null;
+        const hasEncryptedOutput = body.encrypted_output !== undefined && body.encrypted_output !== null;
+        const hasCommitmentOpening = body.commitment_opening !== undefined && body.commitment_opening !== null;
+        const hasExplicitDelivery = body.orchard_delivery !== undefined && body.orchard_delivery !== null;
+        if (hasOutputCommitment !== hasEncryptedOutput || (hasCommitmentOpening && !hasOutputCommitment)) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                route: 'shielded_navswap',
+                code: 'shielded_ingress_delivery_inputs_incomplete',
+                message: 'Preflight delivery binding requires both output_commitment and encrypted_output.',
+            };
+        }
+        if (hasExplicitDelivery) {
+            if (typeof body.orchard_delivery !== 'string' || !/^[0-9a-f]{96}$/.test(body.orchard_delivery)) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_delivery_invalid',
+                    message: 'orchard_delivery must be 96 lowercase hex characters.',
+                };
+            }
+            if (!depositBinding.active_at_next_height) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_delivery_not_active',
+                    message: 'orchard_delivery is refused before orchard_deposit_binding_v1 activates.',
+                };
+            }
+            if (!(hasOutputCommitment && hasEncryptedOutput)) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_delivery_inputs_incomplete',
+                    message: 'Explicit orchard_delivery requires output_commitment and encrypted_output for verification.',
+                };
+            }
+        }
+        let computedDelivery = null;
+        if (hasOutputCommitment && hasEncryptedOutput) {
+            if (bindingHeight !== null && !hasCommitmentOpening) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_commitment_opening_required',
+                    message: 'commitment_opening is required when orchard_ingress_binding_v1_activation_height is set.',
+                };
+            }
+            if (bindingHeight === null && hasCommitmentOpening) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_commitment_opening_not_active',
+                    message: 'commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset.',
+                };
+            }
+            try {
+                computedDelivery = computeAssetOrchardDeliveryDigest({
+                    poolId: ASSET_ORCHARD_POOL_ID,
+                    assetId,
+                    amountAtoms,
+                    outputCommitment: body.output_commitment,
+                    encryptedOutput: body.encrypted_output,
+                    commitmentOpening: hasCommitmentOpening ? body.commitment_opening : null,
+                    hashAlgorithm: depositBinding.hash_algorithm,
+                });
+            } catch (error) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: error.code || 'shielded_ingress_delivery_invalid',
+                    message: error.message || 'Invalid shielded ingress delivery fields.',
+                };
+            }
+            if (hasExplicitDelivery && body.orchard_delivery !== computedDelivery) {
+                return {
+                    ok: false,
+                    schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                    route: 'shielded_navswap',
+                    code: 'shielded_ingress_delivery_mismatch',
+                    message: 'Supplied orchard_delivery does not match the deterministic delivery digest.',
+                };
+            }
+        }
+        const orchardDelivery = depositBinding.active_at_next_height
+            ? computedDelivery
             : null;
         const publicDisclosure = ['wallet_address', 'asset_id', 'amount_atoms', 'burn_transaction', 'output_commitment'];
         if (bindingHeight !== null) {
             publicDisclosure.push('commitment_opening');
         }
-        const operation = {
-            operation: 'asset_burn',
+        if (depositBinding.active_at_next_height) {
+            publicDisclosure.push('orchard_delivery');
+        }
+        const burnParameters = {
             owner: walletAddress,
             issuer,
             asset_id: assetId,
             amount: amountAtoms,
         };
+        // Withhold a signable burn operation when orchard_delivery is required
+        // but note delivery fields have not yet been supplied, so callers cannot
+        // accidentally quote or sign an unbound burn.
+        const deliveryBindingMissing = depositBinding.active_at_next_height && orchardDelivery === null;
+        const operation = deliveryBindingMissing
+            ? null
+            : {
+                operation: 'asset_burn',
+                ...(orchardDelivery ? { orchard_delivery: orchardDelivery } : {}),
+                owner: walletAddress,
+                issuer,
+                asset_id: assetId,
+                amount: amountAtoms,
+            };
         return {
             ok: config.configured,
             schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
             route: 'shielded_navswap',
-            status: config.configured ? 'ready' : 'configuration_required',
-            message: config.configured
-                ? 'Review and sign this public asset burn locally, then submit the signed burn with the wallet-local ingress note payload.'
-                : 'Ingress relay is not configured; wallet may prepare locally but cannot certify yet.',
+            status: !config.configured
+                ? 'configuration_required'
+                : deliveryBindingMissing
+                    ? 'delivery_binding_required'
+                    : 'ready',
+            message: !config.configured
+                ? 'Ingress relay is not configured; wallet may prepare locally but cannot certify yet.'
+                : deliveryBindingMissing
+                    ? 'Generate the local ingress note first and bind its orchard_delivery digest before quoting or signing the burn.'
+                    : 'Review and sign this public asset burn locally, then submit the signed burn with the wallet-local ingress note payload.',
             wallet_address: walletAddress,
             asset: supported,
             asset_info: assetInfo,
             amount_atoms: String(amountAtoms),
             operation,
+            burn_parameters: burnParameters,
             orchard_ingress_binding_v1_activation_height: bindingHeight,
             orchard_ingress_binding_v1_active: bindingActive,
+            orchard_deposit_binding_v1_activation_height: depositBinding.activation_height,
+            orchard_deposit_binding_v1_active: depositBinding.active,
+            orchard_deposit_binding_v1_active_at_next_height: depositBinding.active_at_next_height,
+            ...(depositBinding.block_height !== null ? { block_height: depositBinding.block_height } : {}),
+            orchard_delivery_hash: depositBinding.root_account_chain ? depositBinding.hash_algorithm : null,
+            orchard_delivery_required: depositBinding.active_at_next_height,
+            orchard_delivery: orchardDelivery,
+            orchard_delivery_domain: ASSET_ORCHARD_DELIVERY_DOMAIN,
+            orchard_delivery_hash_algorithm: depositBinding.hash_algorithm,
             public_disclosure: publicDisclosure,
             ingress_endpoint: config.endpoint,
             relay_missing: config.missing,
         };
     }
 
-    function validateShieldedIngressPayload(body, config) {
+    function validateShieldedIngressPayload(body, config, options = {}) {
         const payload = body.ingress_payload || body.payload;
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
             const err = new Error('ingress_payload is required');
@@ -1431,27 +1746,51 @@ wss } = runtime;
             err.code = 'shielded_ingress_burn_payload_mismatch';
             throw err;
         }
-        if (payload.commitment_opening !== undefined) {
-            const opening = payload.commitment_opening;
-            const openingFields = ['g_d', 'pk_d', 'rho', 'psi', 'rcm'];
-            if (!opening || typeof opening !== 'object' || Array.isArray(opening)) {
-                const err = new Error('ingress_payload.commitment_opening must be an object');
-                err.code = 'shielded_ingress_commitment_opening_invalid';
+        const canonicalOpening = payload.commitment_opening !== undefined
+            ? canonicalizeAssetOrchardCommitmentOpening(payload.commitment_opening)
+            : null;
+        const expectedDelivery = computeAssetOrchardDeliveryDigest({
+            poolId: payload.pool_id,
+            assetId,
+            amountAtoms: amount,
+            outputCommitment: payload.output_commitment,
+            encryptedOutput,
+            commitmentOpening: canonicalOpening,
+            hashAlgorithm: options?.hashAlgorithm || ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+        });
+        const burnDelivery = burnOperation.orchard_delivery;
+        if (burnDelivery !== undefined) {
+            if (typeof burnDelivery !== 'string' || !/^[0-9a-f]{96}$/.test(burnDelivery)) {
+                const err = new Error('ingress burn orchard_delivery must be 96 lowercase hex characters');
+                err.code = 'shielded_ingress_burn_delivery_invalid';
                 throw err;
             }
-            const openingKeys = Object.keys(opening);
-            if (
-                openingKeys.length !== openingFields.length
-                || openingFields.some(
-                    (field) => typeof opening[field] !== 'string' || !/^[0-9a-f]{64}$/.test(opening[field]),
-                )
-            ) {
-                const err = new Error('ingress_payload.commitment_opening must provide 64-char lowercase hex g_d, pk_d, rho, psi, and rcm');
-                err.code = 'shielded_ingress_commitment_opening_invalid';
+            if (burnDelivery !== expectedDelivery) {
+                const err = new Error('ingress burn orchard_delivery does not match the ingress payload delivery digest');
+                err.code = 'shielded_ingress_burn_delivery_mismatch';
                 throw err;
             }
         }
-        return { walletAddress, payload, asset: supported, amount };
+        const requireDelivery = options?.requireOrchardDelivery === true
+            || options?.depositBindingActiveAtNextHeight === true;
+        if (requireDelivery && burnDelivery === undefined) {
+            const err = new Error('ingress burn must sign orchard_delivery once orchard_deposit_binding_v1 is active');
+            err.code = 'shielded_ingress_burn_delivery_missing';
+            throw err;
+        }
+        if (options?.depositBindingActiveAtNextHeight === false && burnDelivery !== undefined) {
+            const err = new Error('ingress burn orchard_delivery is refused before orchard_deposit_binding_v1 activates');
+            err.code = 'shielded_ingress_burn_delivery_not_active';
+            throw err;
+        }
+        return {
+            walletAddress,
+            payload,
+            asset: supported,
+            amount,
+            orchardDelivery: burnDelivery ?? null,
+            expectedOrchardDelivery: expectedDelivery,
+        };
     }
 
     const ASSET_ORCHARD_ACTION_CLEAR_KEYS = new Set([
@@ -2684,7 +3023,7 @@ wss } = runtime;
         };
     }
 
-    async function executeShieldedNavswapIngress(body = {}) {
+    async function executeShieldedNavswapIngress(body = {}, rpcRequest = rpcTcpRequest) {
         const retired = legacyCertificationRefusal(SHIELDED_NAVSWAP_INGRESS_SCHEMA);
         if (retired) return retired;
         assertNoShieldedPrivateMaterial(body, { allowIngressCommitmentOpening: true });
@@ -2699,7 +3038,23 @@ wss } = runtime;
                 missing: config.missing,
             };
         }
-        const { walletAddress, payload, asset, amount } = validateShieldedIngressPayload(body, config);
+        let depositBinding;
+        try {
+            const chainStatus = await navswapRpcRead('status', {}, rpcRequest);
+            depositBinding = resolveOrchardDepositBindingFromStatus(chainStatus);
+        } catch (error) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_INGRESS_SCHEMA,
+                route: 'shielded_navswap',
+                code: error.code || 'shielded_ingress_status_unavailable',
+                message: error.message || 'Could not read chain status for shielded ingress.',
+            };
+        }
+        const { walletAddress, payload, asset, amount } = validateShieldedIngressPayload(body, config, {
+            depositBindingActiveAtNextHeight: depositBinding.active_at_next_height,
+            hashAlgorithm: depositBinding.hash_algorithm,
+        });
         const stamp = new Date().toISOString().replace(/[-:.]/g, '').replace('T', '-').replace('Z', 'Z');
         const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'postfiat-shielded-ingress-'));
         const artifactDir = path.join(config.artifact_root, stamp);
@@ -3292,6 +3647,8 @@ wss } = runtime;
 
 
     return { ASSET_ORCHARD_ACTION_CLEAR_KEYS,
+ASSET_ORCHARD_DELIVERY_DOMAIN,
+ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
 ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
 ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
 ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
@@ -3305,6 +3662,7 @@ certifyShieldedBatchViaWarmLoop,
 chooseShieldedCatchUpSource,
 cloneJson,
 collectShieldedTopologyStatuses,
+computeAssetOrchardDeliveryDigest,
 createShieldedSwapBatchViaLocalService,
 executeShieldedNavswapBalances,
 executeShieldedNavswapEgress,
@@ -3330,6 +3688,7 @@ newNavswapRunId,
 parseShieldedPrivateEgressJson,
 parseShieldedSwapActionJson,
 resolveAssetOrchardSoundCircuitsState,
+resolveOrchardDepositBindingFromStatus,
 readAuthoritativeSoundCircuitsStatus,
 runShieldedLaggardCatchUp,
 runShieldedRpcCatchUp,
@@ -3366,6 +3725,7 @@ validateShieldedSwapSubmit };
 }
 
 module.exports = { create,
+    ASSET_ORCHARD_DELIVERY_DOMAIN, ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
     ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
     ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
 };

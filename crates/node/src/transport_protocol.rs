@@ -127,16 +127,7 @@ fn profile_link_key(
         }
         return Ok(ProfileLinkKey::Registered(presented.into()));
     }
-    let height = if history.validator_changes.is_empty() {
-        1
-    } else {
-        store
-            .read_chain_tip()
-            .map_err(|e| e.to_string())?
-            .height
-            .checked_add(1)
-            .ok_or("link identity height overflow")?
-    };
+    let height = next_identity_height(&store, &history)?;
     profile
         .epoch_at(&history.validator_changes, height)?
         .members
@@ -245,6 +236,178 @@ pub(super) fn cached_link_signing_key(
         cache.remove(&id);
     }
     Ok(entry)
+}
+
+/// A change in block H first affects H+1, so a live identity is the next block's.
+#[cfg(feature = "new-devnet-accounts")]
+fn next_identity_height(
+    store: &postfiat_storage::NodeStore,
+    history: &postfiat_types::GovernanceState,
+) -> Result<u64, String> {
+    if history.validator_changes.is_empty() {
+        return Ok(1);
+    }
+    store
+        .read_chain_tip()
+        .map_err(|e| e.to_string())?
+        .height
+        .checked_add(1)
+        .ok_or_else(|| "link identity height overflow".into())
+}
+
+/// The scheme and key `signer`'s votes verify under at the next block, as in
+/// `vote_registry_at`: `member.key(epoch.scheme)` of `epoch_at(journal, tip + 1)`.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn profile_session_key(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    signer: &str,
+) -> Result<(postfiat_crypto_provider::SignatureScheme, String), String> {
+    let store = postfiat_storage::NodeStore::try_new(data_dir).map_err(|e| e.to_string())?;
+    let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+    let profile = genesis
+        .validator_profile
+        .as_ref()
+        .ok_or("validator sessions require a validator profile")?;
+    if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
+        return Err("transport domain differs from registered vote domain".into());
+    }
+    let history = store.read_governance().map_err(|e| e.to_string())?;
+    let height = next_identity_height(&store, &history)?;
+    let epoch = profile.epoch_at(&history.validator_changes, height)?;
+    epoch
+        .members
+        .iter()
+        .find(|m| m.validator_id == signer)
+        .map(|m| (epoch.scheme, m.key(epoch.scheme).clone()))
+        .ok_or_else(|| "validator session signer is not an epoch member".into())
+}
+
+/// Signs a session hello or reply with the validator's vote key (`profile_session_key`)
+/// under `TRANSPORT_AUTH_CONTEXT`: through the signer socket, else the configured
+/// vote-key file, otherwise data_dir/validator_keys.json.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn sign_session_auth(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    signer: &str,
+    frame: &FramedMessage,
+) -> Result<TransportEnvelopeAuth, String> {
+    if frame.from != signer {
+        return Err("validator session signer does not match frame sender".into());
+    }
+    let (scheme, expected) = profile_session_key(data_dir, topology, signer)?;
+    let message = transport_auth_message(topology, frame)?;
+    let signature = if let Some(socket) =
+        postfiat_node::registered_validator_signer_for_data_dir(data_dir)
+    {
+        use postfiat_node::ValidatorSigner;
+        let key = socket
+            .validator_key(TRANSPORT_AUTH_CONTEXT, Some(signer))
+            .map_err(|e| e.to_string())?;
+        if key.algorithm_id != scheme.algorithm_id() || key.public_key_hex != expected {
+            return Err("the transport signer does not hold the registered vote key".into());
+        }
+        socket
+            .sign(signer, TRANSPORT_AUTH_CONTEXT, &message)
+            .map_err(|e| e.to_string())?
+    } else {
+        // The `--key-file` the votes sign with, as registered at start.
+        let path = postfiat_node::registered_validator_key_file_for_data_dir(data_dir)
+            .unwrap_or_else(|| data_dir.join(VALIDATOR_KEYS_FILE));
+        postfiat_node::refuse_key_file_in_socket_mode(&path).map_err(|e| e.to_string())?;
+        validate_transport_private_file_permissions(&path, "validator key file")?;
+        let keys: ValidatorKeyFile = read_transport_json_file(&path, "validator key file")?;
+        let key = transport_validator_key_record(&keys, signer)?;
+        if key.algorithm_id != scheme.algorithm_id() || key.public_key_hex != expected {
+            return Err("vote key differs from the registered epoch key".into());
+        }
+        let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(|e| e.to_string())?);
+        postfiat_crypto_provider::signature::sign(scheme, &secret, TRANSPORT_AUTH_CONTEXT, &message)
+            .map_err(|e| e.to_string())?
+    };
+    Ok(TransportEnvelopeAuth {
+        schema: TRANSPORT_AUTH_SCHEMA.into(),
+        signer: signer.into(),
+        algorithm_id: scheme.algorithm_id().into(),
+        public_key_hex: expected,
+        signature_hex: bytes_to_hex(&signature),
+    })
+}
+
+/// Checks a session hello or reply against the sender's vote key at the next
+/// block and returns the scheme and key it checked.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn validate_session_auth(
+    auth: &TransportEnvelopeAuth,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+) -> Result<(postfiat_crypto_provider::SignatureScheme, String), String> {
+    if auth.schema != TRANSPORT_AUTH_SCHEMA || auth.signer != frame.from {
+        return Err("invalid validator session authentication".into());
+    }
+    let (scheme, expected) = profile_session_key(data_dir, topology, &auth.signer)?;
+    if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
+        return Err("validator session vote key mismatch".into());
+    }
+    let public = decode_transport_hex("vote key", &expected, Some(scheme.public_key_len()))?;
+    let signature = decode_transport_hex(
+        "session signature",
+        &auth.signature_hex,
+        Some(scheme.signature_len()),
+    )?;
+    postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public,
+        TRANSPORT_AUTH_CONTEXT,
+        &transport_auth_message(topology, frame)?,
+        &signature,
+    )
+    .map_err(|_| "validator session signature mismatch".to_string())?;
+    Ok((scheme, expected))
+}
+
+/// Checks a v1 session hello or reply against the sender's registered link
+/// key, as `validate_transport_envelope_auth`, and returns the key it checked.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn validate_session_link_auth(
+    auth: &TransportEnvelopeAuth,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+) -> Result<String, String> {
+    let expected = current_session_link(data_dir, topology, &frame.from)?;
+    check_auth_header(auth, frame)?;
+    verify_link_auth(auth, &expected, topology, frame)?;
+    Ok(expected)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn verify_link_auth(
+    auth: &TransportEnvelopeAuth,
+    expected: &str,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+) -> Result<(), String> {
+    let scheme = postfiat_types::validator_profile::EMERGENCY;
+    if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
+        return Err("transport link identity mismatch".into());
+    }
+    let public = decode_transport_hex("link identity", expected, Some(scheme.public_key_len()))?;
+    let signature = decode_transport_hex(
+        "link signature",
+        &auth.signature_hex,
+        Some(scheme.signature_len()),
+    )?;
+    postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public,
+        postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT,
+        &transport_auth_message(topology, frame)?,
+        &signature,
+    )
+    .map_err(|_| "transport link signature mismatch".into())
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -426,17 +589,7 @@ pub(super) fn validate_transport_envelope_auth(
     validate_transport_auth_for_reader(auth, data_dir, topology, frame, false, None)
 }
 
-pub(super) fn validate_transport_auth_for_reader(
-    auth: Option<&TransportEnvelopeAuth>,
-    data_dir: &Path,
-    topology: &NetworkTopology,
-    frame: &FramedMessage,
-    history_read: bool,
-    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
-) -> Result<(), String> {
-    #[cfg(not(feature = "new-devnet-accounts"))]
-    let _ = (admission, history_read);
-    let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
+fn check_auth_header(auth: &TransportEnvelopeAuth, frame: &FramedMessage) -> Result<(), String> {
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
             "transport auth schema `{}` is not supported",
@@ -450,6 +603,21 @@ pub(super) fn validate_transport_auth_for_reader(
             transport_text(&frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
+    Ok(())
+}
+
+pub(super) fn validate_transport_auth_for_reader(
+    auth: Option<&TransportEnvelopeAuth>,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+    history_read: bool,
+    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = (admission, history_read);
+    let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
+    check_auth_header(auth, frame)?;
     #[cfg(feature = "new-devnet-accounts")]
     if let ProfileLinkKey::Registered(expected) = profile_link_key(
         data_dir,
@@ -464,25 +632,7 @@ pub(super) fn validate_transport_auth_for_reader(
             LinkLookup::Current
         },
     )? {
-        let scheme = postfiat_types::validator_profile::EMERGENCY;
-        if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
-            return Err("transport link identity mismatch".into());
-        }
-        let public =
-            decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
-        let signature = decode_transport_hex(
-            "link signature",
-            &auth.signature_hex,
-            Some(scheme.signature_len()),
-        )?;
-        return postfiat_crypto_provider::signature::verify(
-            scheme,
-            &public,
-            postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT,
-            &transport_auth_message(topology, frame)?,
-            &signature,
-        )
-        .map_err(|_| "transport link signature mismatch".into());
+        return verify_link_auth(auth, &expected, topology, frame);
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(
@@ -3036,6 +3186,9 @@ mod transport_cli_tests {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_delivery_hash: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            orchard_deposit_binding_v1_active: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
             asset_orchard_sound_circuits_v1_activation_height: None,

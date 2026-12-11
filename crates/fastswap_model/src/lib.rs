@@ -388,11 +388,18 @@ fn successors(state: State, config: ModelConfig) -> Vec<(Step, State)> {
                 continue;
             }
             let local = state.validators[validator];
+            // The two swaps spend the same object. A validator that applied
+            // one swap's confirmed effects no longer holds that object, so
+            // admission of the other swap fails (`InputMissing` in
+            // `crates/execution/src/fastswap.rs`).
+            let input_consumed =
+                (0..SWAPS).any(|other| other != swap && local.terminal[other] == 1);
             let honest_can_prepare = !state.fenced
                 && !state.expired[swap]
                 && local.reservation == 0
                 && local.terminal[swap] == 0
-                && !local.tombstone[swap];
+                && !local.tombstone[swap]
+                && !input_consumed;
             if honest_can_prepare || is_byzantine(validator) {
                 let mut next = state;
                 insert(&mut next.prepare_votes[swap], validator);
@@ -690,6 +697,88 @@ mod tests {
         let report = check(config(6, true)).expect("valid model configuration");
         assert_eq!(report.quorum, 5);
         assert!(report.counterexample.is_none(), "{report:#?}");
+    }
+
+    fn advance(state: State, config: ModelConfig, wanted: impl Fn(&Step) -> bool) -> State {
+        let (_, next) = successors(state, config)
+            .into_iter()
+            .find(|(step, _)| wanted(step))
+            .expect("expected step is enabled");
+        next
+    }
+
+    /// Regression for a guard the model lacked: after a validator applied
+    /// swap 0's confirmed effects, it could still prepare the conflicting
+    /// swap 1, and both swaps reached effects finality in 24 steps. The
+    /// depth-18 runs could not see it.
+    #[test]
+    fn honest_validator_refuses_prepare_after_conflicting_swap_consumed_the_input() {
+        let config = ModelConfig {
+            validator_count: 4,
+            max_depth: 24,
+            enforce_stale_qc_guard: true,
+        };
+        let mut state = State::initial(config);
+        for validator in 0..3 {
+            state = advance(state, config, |step| {
+                *step == Step::Prepare { swap: 0, validator }
+            });
+        }
+        state = advance(state, config, |step| *step == Step::FormLockQc { swap: 0 });
+        for validator in 0..3 {
+            state = advance(state, config, |step| {
+                *step
+                    == Step::Commit {
+                        swap: 0,
+                        validator,
+                        decision: Decision::Confirm,
+                    }
+            });
+        }
+        state = advance(state, config, |step| {
+            *step
+                == Step::FormDecisionQc {
+                    swap: 0,
+                    decision: Decision::Confirm,
+                }
+        });
+        for validator in 0..3 {
+            state = advance(state, config, |step| {
+                *step
+                    == Step::Apply {
+                        swap: 0,
+                        validator,
+                        decision: Decision::Confirm,
+                    }
+            });
+        }
+        state = advance(state, config, |step| {
+            *step
+                == Step::FormTerminalQc {
+                    swap: 0,
+                    decision: Decision::Confirm,
+                }
+        });
+        assert!(state.effects_qc[0]);
+
+        let enabled = successors(state, config);
+        for validator in 1..3 {
+            assert_eq!(state.validators[validator].terminal[0], 1);
+            assert!(
+                !enabled
+                    .iter()
+                    .any(|(step, _)| *step == Step::Prepare { swap: 1, validator }),
+                "validator {validator} applied swap 0 and must refuse swap 1"
+            );
+        }
+        // The untouched honest validator and the Byzantine one may still vote,
+        // which is below quorum.
+        assert!(enabled.iter().any(|(step, _)| *step
+            == Step::Prepare {
+                swap: 1,
+                validator: 3
+            }));
+        assert!(config.quorum() > 2);
     }
 
     #[test]

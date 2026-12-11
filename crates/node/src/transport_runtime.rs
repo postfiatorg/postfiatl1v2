@@ -417,8 +417,9 @@ fn with_standalone_transport_request<T>(
     let line = read_standalone_transport_frame(stream, context, limit)?;
     let mut writer = standalone_transport_writer(stream)?;
     #[cfg(feature = "new-devnet-accounts")]
-    if transport_envelope_schema(&line)? == transport_session::HELLO {
-        let (reply, mut session) = transport_session::accept(dir, topology, local, &line)?;
+    if transport_session::is_hello(&transport_envelope_schema(&line)?) {
+        let mode = transport_session::HelloMode::from_env()?;
+        let (reply, mut session) = transport_session::accept(dir, topology, local, &line, mode)?;
         write_json_line(&mut writer, &reply)?;
         let encrypted = read_transport_line_with_limit(
             stream,
@@ -1137,6 +1138,24 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
     }
 }
 
+/// File mode: the session hello is given only the data directory; while the
+/// guard lives it signs with `key_file`, the vote key the command was given.
+/// With a socket signer for the data directory or at `key_file` nothing is
+/// registered: the socket signs.
+pub(super) fn register_session_vote_key(
+    data_dir: &Path,
+    key_file: &Path,
+) -> Result<Option<postfiat_node::ValidatorKeyFileRegistration>, String> {
+    if postfiat_node::registered_validator_signer_for_data_dir(data_dir).is_some()
+        || postfiat_node::registered_socket_signer(key_file).is_some()
+    {
+        return Ok(None);
+    }
+    postfiat_node::register_validator_key_file_for_data_dir(data_dir, key_file)
+        .map(Some)
+        .map_err(|error| format!("session vote key registration failed: {error}"))
+}
+
 pub(super) struct TransportValidatorServeProcessGuards {
     _signer_registration: Option<postfiat_node::SocketSignerRegistration>,
     #[cfg(target_os = "linux")]
@@ -1206,6 +1225,7 @@ pub(super) fn transport_validator_serve(
     require_signed_proposal: bool,
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
+    announce_validator_session_hello(event_log.as_deref())?;
     let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
     transport_validator_serve_inner(
         data_dir,
@@ -1223,6 +1243,38 @@ pub(super) fn transport_validator_serve(
         &mut None,
         &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
     )
+}
+
+/// Checks `POSTFIAT_VALIDATOR_SESSION_HELLO` at start, so a bad value stops
+/// the node, and writes the value in force to stderr and the event log. Each
+/// handshake reads the setting again.
+pub(super) fn announce_validator_session_hello(event_log: Option<&Path>) -> Result<(), String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let mode = transport_session::HelloMode::from_env()?;
+        let sends = mode.sends().hello();
+        eprintln!(
+            "INFO validator session hello setting={} sends={sends}",
+            mode.name()
+        );
+        if let Some(path) = event_log {
+            write_event_log_line(
+                &mut open_transport_event_log(path)?,
+                &serde_json::json!({
+                    "schema": "postfiat-validator-session-hello-setting-v1",
+                    "setting": mode.name(),
+                    "sends": sends,
+                    "accepts_v1": mode.accepts(transport_session::Version::V1),
+                    "unix_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis()),
+                }),
+            )?;
+        }
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = event_log;
+    Ok(())
 }
 
 /// The process-wide stop flag SIGTERM and SIGINT set for
@@ -1742,8 +1794,10 @@ struct TransportValidatorRequestSlots {
 /// connection still gets to send its first request unless it has sent nothing
 /// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
 /// returns the error the read would have returned, so the caller closes it.
-/// A connection with an established validator session waits
-/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds.
+/// A validator session connection waits
+/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds,
+/// from its first sealed request after the hello on; a connection that sent a
+/// hello but no request keeps the plain limit.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
@@ -2213,6 +2267,11 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
         || error.contains("Broken pipe")
 }
 
+/// Test hook: the listener for this data directory answers each opened
+/// session request with a sealed echo and keeps the connection open.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+static SESSION_ECHO: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 #[cfg(test)]
 static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
@@ -2238,7 +2297,7 @@ fn transport_request_store_and_status(
         || crate::validator_loop::is_validator_loop_schema(kind);
     // The hello authenticates its own transcript and carries no service request.
     #[cfg(feature = "new-devnet-accounts")]
-    let skip_upfront_store_lease = skip_upfront_store_lease || kind == transport_session::HELLO;
+    let skip_upfront_store_lease = skip_upfront_store_lease || transport_session::is_hello(kind);
     if !skip_upfront_store_lease
         && !matches!(
             kind,
@@ -2362,6 +2421,10 @@ fn handle_transport_validator_connection(
     let frame_limit = transport_frame_limit(&data_dir);
     #[cfg(feature = "new-devnet-accounts")]
     let mut session: Option<transport_session::Session> = None;
+    // Set once a request of an allowed kind opens with the session key. A
+    // connection that sent a hello but no request keeps the plain limit.
+    #[cfg(feature = "new-devnet-accounts")]
+    let mut session_confirmed = false;
     let mut handled_request_count = 0u64;
     loop {
         if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
@@ -2377,7 +2440,7 @@ fn handle_transport_validator_connection(
             break;
         }
         #[cfg(feature = "new-devnet-accounts")]
-        let session_open = session.is_some();
+        let session_open = session_confirmed;
         #[cfg(not(feature = "new-devnet-accounts"))]
         let session_open = false;
         let ready = wait_for_transport_validator_request(
@@ -2482,6 +2545,14 @@ fn handle_transport_validator_connection(
             ) {
                 return Err("unexpected validator vote session request".into());
             }
+            session_confirmed = true;
+            #[cfg(test)]
+            if SESSION_ECHO.lock().unwrap().contains(&data_dir) {
+                let answer = channel.seal(format!("echo {opened}").as_bytes(), frame_limit)?;
+                write_transport_frame(&mut &stream, &answer)?;
+                handled_request_count = handled_request_count.saturating_add(1);
+                continue;
+            }
             opened
         } else {
             line
@@ -2525,28 +2596,48 @@ fn handle_transport_validator_connection(
             started: None,
         };
         #[cfg(feature = "new-devnet-accounts")]
-        if kind == transport_session::HELLO {
-            let (reply, channel) =
-                transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
+        if transport_session::is_hello(&kind) {
+            let (reply, channel) = transport_session::accept(
+                &data_dir,
+                &topology,
+                &local_status.node_id,
+                &line,
+                transport_session::HelloMode::from_env()?,
+            )?;
             drop(store_lease);
             write_json_line(&mut { socket }, &reply)?;
-            let mut events = event_writer
-                .lock()
-                .map_err(|_| "transport validator service event log lock poisoned".to_string())?;
-            write_transport_validator_event(
-                &mut events,
-                &local_status,
-                &topology,
-                connection_index,
-                transport_session::HELLO,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            if let Some(file) = events.as_mut() {
-                write_validator_session_event(file, &local_status.node_id, &channel.peer, false)?;
+            // The peer holds the session from the reply on: a log that cannot
+            // be written must not close it, as on the dialing side.
+            let written = match event_writer.lock() {
+                Ok(mut events) => write_transport_validator_event(
+                    &mut events,
+                    &local_status,
+                    &topology,
+                    connection_index,
+                    &kind,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .and_then(|()| {
+                    events.as_mut().map_or(Ok(()), |file| {
+                        write_validator_session_event(
+                            file,
+                            &local_status.node_id,
+                            &channel.peer,
+                            false,
+                        )
+                    })
+                }),
+                Err(_) => Err("transport validator service event log lock poisoned".into()),
+            };
+            if let Err(error) = written {
+                eprintln!(
+                    "WARN validator session event from {} not written: {error}",
+                    channel.peer
+                );
             }
             set_validator_session_keepalive(&stream)?;
             session = Some(channel);
@@ -5389,6 +5480,7 @@ fn validator_session_event_sinks() -> &'static Mutex<SessionEventSinks> {
 }
 
 /// One line per validator session set-up, on both sides, to count set-ups.
+/// The line marks the handshake (hello and reply), not the first request.
 #[cfg(feature = "new-devnet-accounts")]
 fn write_validator_session_event(
     file: &mut std::fs::File,
@@ -5521,7 +5613,8 @@ fn profile_transport_exchange_aged(
             vote_request_step_timeout_ms(timeout, deadline)?,
             "validator session dial",
         )?;
-        let channel = transport_session::initiate(dir, topology, local, peer, |hello| {
+        let mode = transport_session::HelloMode::from_env()?;
+        let channel = transport_session::initiate(dir, topology, local, peer, mode, |hello| {
             transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
                 .map(|v| v.0)
                 .map_err(TransportVoteExchangeError::into_message)

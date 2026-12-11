@@ -1035,13 +1035,13 @@ fn browser_asset_and_escrow_fields_reject_unknown_fields_and_preserve_defaults()
     assert!(err.contains("duplicate JSON key"), "{err}");
 
     let dup_nested_op = format!(
-        r#"{{"chain_id":"{}","genesis_hash":"{}","protocol_version":1,"source":"{}","fee":100,"sequence":1,"operation":{{"operation":"escrow_create","owner":"{}","recipient":"{}","recipient":"{}","asset_id":"PFT","amount":50,"cancel_after":100}}}}"#,
+        r#"{{"chain_id":"{}","genesis_hash":"{}","protocol_version":1,"source":"{}","fee":100,"sequence":1,"operation":{{"operation":"escrow_create","owner":"{}","recipient":"{}","recipient":"pf{}","asset_id":"PFT","amount":50,"cancel_after":100}}}}"#,
         backup.chain_id,
         genesis,
         identity.address,
         identity.address,
         recipient,
-        format!("pf{}", "ff".repeat(20))
+        "ff".repeat(20)
     );
     let err = sign_escrow_fields_for_browser(&backup, &dup_nested_op)
         .expect_err("duplicate operation recipient key must be rejected");

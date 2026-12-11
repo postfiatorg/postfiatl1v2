@@ -2,6 +2,8 @@
  "operations": {
   "account_set": "AccountSetOperation",
   "appoint_everyday_key": "EverydayKeyAppointment",
+  "arc_deposit_cancel_v1": "ArcDepositCancelOperation",
+  "arc_header_sync_v1": "ArcHeaderSyncOperation",
   "asset_burn": "AssetBurnOperation",
   "asset_clawback": "AssetClawbackOperation",
   "asset_create": "AssetCreateOperation",
@@ -80,6 +82,18 @@
    "account": "required",
    "set_flags": "int",
    "clear_flags": "int"
+  },
+  "ArcDepositCancelOperation": {
+   "submitter": "required",
+   "asset_id": "required",
+   "evidence_root": "required"
+  },
+  "ArcHeaderSyncOperation": {
+   "submitter": "required",
+   "policy_hash": "required",
+   "route_epoch": "required",
+   "proof": "required",
+   "public_values": "required"
   },
   "AssetBurnOperation": {
    "orchard_delivery": "option",

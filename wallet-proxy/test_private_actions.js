@@ -4,6 +4,7 @@
 // validators implementing private_action_submit / private_action_receipt.
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -15,7 +16,7 @@ const FIXTURES = path.join(__dirname, '..', 'crates', 'node', 'tests', 'fixtures
 const vectors = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'vectors.json'), 'utf8'));
 const assets = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'assets.json'), 'utf8')).assets;
 const schema = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'schema.json'), 'utf8'));
-const { batchIdFor, createPrivateActions, intentIdFor, parsePublicAction } = require('./private-actions');
+const { batchIdFor, createPrivateActions, intentIdFor, parsePublicAction, sha3Hex } = require('./private-actions');
 const { RPC_TRANSPORT_ERROR_CLASSES, rpcTransportError } = require('./rpc-transport-errors');
 
 const DOMAIN = vectors.domain;
@@ -67,6 +68,8 @@ function stub(validatorId) {
             ...DOMAIN, block_height: state.tip.height,
             asset_orchard_sound_circuits_v1_activation_height: state.soundHeight ?? 1,
             orchard_ingress_binding_v1_activation_height: state.bindingHeight === undefined ? state.tip.height + 2 : state.bindingHeight,
+            ...(state.depositBindingHeight !== undefined ? { orchard_deposit_binding_v1_activation_height: state.depositBindingHeight } : {}),
+            ...(state.deliveryHash !== undefined ? { orchard_delivery_hash: state.deliveryHash } : {}),
         } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
@@ -919,6 +922,126 @@ async function main() {
             })),
             (err) => err.code === 'private_action_unknown_fields',
         );
+
+        // Once orchard_deposit_binding_v1 is active (#660) a burn carries orchard_delivery
+        // inside what it signs. This fixture adds the field to an already signed burn, so its
+        // signature does not cover it: the proxy does not check burn signatures, the node
+        // does. The field is admitted and re-serialized in serde order: right after the
+        // operation tag, before owner, wherever the client put it.
+        const deliveredIngressObj = JSON.parse(JSON.stringify(boundIngressObj));
+        const plainUnsigned = deliveredIngressObj.burn_transaction.unsigned;
+        assert.strictEqual(plainUnsigned.orchard_delivery, undefined);
+        const deliveredUnsigned = {};
+        for (const [key, value] of Object.entries(plainUnsigned)) {
+            if (key === 'owner') deliveredUnsigned.orchard_delivery = '7c'.repeat(48);
+            deliveredUnsigned[key] = value;
+        }
+        deliveredIngressObj.burn_transaction.unsigned = deliveredUnsigned;
+        const parsedDelivered = parsePublicAction(JSON.stringify(deliveredIngressObj));
+        assert.strictEqual(parsedDelivered.canonical, JSON.stringify(deliveredIngressObj));
+        const { orchard_delivery: delivery, ...withoutDelivery } = deliveredUnsigned;
+        const reordered = JSON.parse(JSON.stringify(deliveredIngressObj));
+        reordered.burn_transaction.unsigned = { ...withoutDelivery, orchard_delivery: delivery };
+        assert.strictEqual(parsePublicAction(JSON.stringify(reordered)).canonical, parsedDelivered.canonical);
+        const deliveredSubmit = await post(port, 'submit', withIntent(parsedDelivered.canonical));
+        assert.strictEqual(deliveredSubmit.statusCode, 202, JSON.stringify(deliveredSubmit.body));
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, deliveredSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, parsedDelivered.canonical);
+        }
+        // The delivery is a SHA3-384 digest: 96 lowercase hex characters or refused.
+        for (const malformed of [7, '', '7c'.repeat(47), '7c'.repeat(49), '7C'.repeat(48), 'zz'.repeat(48)]) {
+            assert.throws(
+                () => parsePublicAction(JSON.stringify({
+                    ...deliveredIngressObj,
+                    burn_transaction: { ...deliveredIngressObj.burn_transaction,
+                        unsigned: { ...deliveredUnsigned, orchard_delivery: malformed } },
+                })),
+                (err) => err.code === 'private_action_malformed',
+                JSON.stringify(malformed),
+            );
+        }
+
+        // Once status reports orchard_deposit_binding_v1_activation_height active at height + 1,
+        // orchardPreflight rejects missing or tampered orchard_delivery with 409 orchard_delivery_mismatch
+        // and admits an ingress carrying the exact computed SHA3-384 digest.
+        a.state.depositBindingHeight = a.state.tip.height + 1;
+        b.state.depositBindingHeight = b.state.tip.height + 1;
+        const missingDeliveryObj = JSON.parse(JSON.stringify(boundIngressObj));
+        missingDeliveryObj.burn_transaction.unsigned.sequence = 9001;
+        const missingDeliveryResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(missingDeliveryObj)).canonical));
+        assert.strictEqual(missingDeliveryResp.statusCode, 409, JSON.stringify(missingDeliveryResp.body));
+        assert.strictEqual(missingDeliveryResp.body.code, 'orchard_delivery_mismatch');
+
+        const tamperedDeliveryObj = JSON.parse(JSON.stringify(deliveredIngressObj));
+        tamperedDeliveryObj.burn_transaction.unsigned.sequence = 9002;
+        tamperedDeliveryObj.burn_transaction.unsigned.orchard_delivery = '9a'.repeat(48);
+        const tamperedDeliveryResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(tamperedDeliveryObj)).canonical));
+        assert.strictEqual(tamperedDeliveryResp.statusCode, 409, JSON.stringify(tamperedDeliveryResp.body));
+        assert.strictEqual(tamperedDeliveryResp.body.code, 'orchard_delivery_mismatch');
+
+        const exactDeliveryObj = JSON.parse(JSON.stringify(deliveredIngressObj));
+        exactDeliveryObj.burn_transaction.unsigned.sequence = 9003;
+        const exactOpening = {
+            g_d: exactDeliveryObj.commitment_opening.g_d,
+            pk_d: exactDeliveryObj.commitment_opening.pk_d,
+            rho: exactDeliveryObj.commitment_opening.rho,
+            psi: exactDeliveryObj.commitment_opening.psi,
+            rcm: exactDeliveryObj.commitment_opening.rcm,
+        };
+        const expectedExactDigest = sha3Hex(
+            'postfiat.account.orchard.delivery.v1',
+            JSON.stringify([
+                exactDeliveryObj.pool_id,
+                exactDeliveryObj.asset_id,
+                exactDeliveryObj.amount,
+                exactDeliveryObj.output_commitment,
+                exactDeliveryObj.encrypted_output,
+                exactOpening,
+            ]),
+        );
+        exactDeliveryObj.burn_transaction.unsigned.orchard_delivery = expectedExactDigest;
+        const exactCanonical = parsePublicAction(JSON.stringify(exactDeliveryObj)).canonical;
+        const exactSubmit = await post(port, 'submit', withIntent(exactCanonical));
+        assert.strictEqual(exactSubmit.statusCode, 202, JSON.stringify(exactSubmit.body));
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, exactSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, exactCanonical);
+        }
+        a.state.depositBindingHeight = undefined;
+        b.state.depositBindingHeight = undefined;
+
+        // Root-account chain reporting orchard_delivery_hash='SHA-384' requires SHA-384 digest
+        // even when orchard_deposit_binding_v1_activation_height is unset, and rejects SHA3-384 digest.
+        a.state.deliveryHash = 'SHA-384';
+        b.state.deliveryHash = 'SHA-384';
+        const wrongHashObj = JSON.parse(JSON.stringify(exactDeliveryObj));
+        wrongHashObj.burn_transaction.unsigned.sequence = 9004;
+        const wrongHashResp = await post(port, 'submit', withIntent(parsePublicAction(JSON.stringify(wrongHashObj)).canonical));
+        assert.strictEqual(wrongHashResp.statusCode, 409, JSON.stringify(wrongHashResp.body));
+        assert.strictEqual(wrongHashResp.body.code, 'orchard_delivery_mismatch');
+
+        const sha2DeliveryObj = JSON.parse(JSON.stringify(exactDeliveryObj));
+        sha2DeliveryObj.burn_transaction.unsigned.sequence = 9005;
+        sha2DeliveryObj.burn_transaction.unsigned.orchard_delivery = crypto.createHash('sha384')
+            .update(Buffer.from('postfiat.account.orchard.delivery.v1', 'utf8'))
+            .update(Buffer.from([0]))
+            .update(Buffer.from(JSON.stringify([
+                sha2DeliveryObj.pool_id,
+                sha2DeliveryObj.asset_id,
+                sha2DeliveryObj.amount,
+                sha2DeliveryObj.output_commitment,
+                sha2DeliveryObj.encrypted_output,
+                exactOpening,
+            ]), 'utf8'))
+            .digest('hex');
+        const sha2Canonical = parsePublicAction(JSON.stringify(sha2DeliveryObj)).canonical;
+        const sha2Submit = await post(port, 'submit', withIntent(sha2Canonical));
+        assert.strictEqual(sha2Submit.statusCode, 202, JSON.stringify(sha2Submit.body));
+        a.state.deliveryHash = undefined;
+        b.state.deliveryHash = undefined;
 
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });

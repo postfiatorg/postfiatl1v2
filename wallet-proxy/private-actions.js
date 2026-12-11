@@ -14,6 +14,7 @@ const path = require('path');
 const { rpcTransportErrorClass } = require('./rpc-transport-errors');
 
 const {
+    ASSET_ORCHARD_DELIVERY_DOMAIN,
     ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
     ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
 } = require('./navswap-shielded');
@@ -51,6 +52,7 @@ const ORCHARD_FINAL_REFUSALS = new Set([
     'asset_orchard_legacy_circuit_replay_only',
     'asset_orchard_private_egress_legacy_circuit_replay_only',
     'asset_orchard_ingress_v2_missing_commitment_opening',
+    'orchard_delivery_mismatch',
 ]);
 const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch', ...ORCHARD_FINAL_REFUSALS]);
 // Not reserved: nothing was written on that node, so the reserved bytes are resent later.
@@ -73,7 +75,9 @@ const UNSIGNED_BURN = [
     ['chain_id', 'string'], ['genesis_hash', 'string'], ['protocol_version', 'u32'],
     ['address_namespace', 'string'], ['transaction_kind', 'string'],
     ['signature_algorithm_id', 'string'], ['source', 'string'], ['fee', 'u64'],
-    ['sequence', 'u64'], ['operation', 'const:asset_burn'], ['owner', 'string'],
+    ['sequence', 'u64'], ['operation', 'const:asset_burn'],
+    // AssetBurnOperation.orchard_delivery: first operation field, omitted when None (#660).
+    ['orchard_delivery', 'hex96', true], ['owner', 'string'],
     ['issuer', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
 ];
 const SIGNED_BURN = [
@@ -138,9 +142,10 @@ function serializeField(value, type, at) {
         if (value !== type.slice(6)) throw refusal(400, 'private_action_malformed', `${at} must be ${type.slice(6)}`);
         return JSON.stringify(value);
     }
-    if (type === 'string' || type === 'hex128') {
+    if (type === 'string' || type === 'hex128' || type === 'hex96') {
         if (typeof value !== 'string' || LONE_SURROGATE.test(value)
-            || (type === 'hex128' && !/^[0-9a-f]{32}$/.test(value))) {
+            || (type === 'hex128' && !/^[0-9a-f]{32}$/.test(value))
+            || (type === 'hex96' && !HEX96.test(value))) {
             throw refusal(400, 'private_action_malformed', `${at} is malformed`);
         }
         return JSON.stringify(value);
@@ -250,6 +255,46 @@ function orchardPreflight(record, status) {
     if (ingress) {
         if (active && !action.commitment_opening) return 'asset_orchard_ingress_v2_missing_commitment_opening';
         if (activation == null && action.commitment_opening) return 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        const rootDeliveryHash = status.orchard_delivery_hash;
+        if (rootDeliveryHash != null && rootDeliveryHash !== 'SHA3-384' && rootDeliveryHash !== 'SHA-384') {
+            return 'private_action_status_invalid';
+        }
+        const depositActivation = status.orchard_deposit_binding_v1_activation_height;
+        if (depositActivation != null && (!Number.isSafeInteger(depositActivation) || depositActivation < 1)) {
+            return 'private_action_status_invalid';
+        }
+        // When the node reports either root-account delivery hash or a deposit-binding
+        // activation height, enforce the exact delivery digest locally. When both are
+        // omitted (rolling upgrade against older PR #660 nodes), defer to the node.
+        if (rootDeliveryHash != null || depositActivation != null) {
+            const depositActive = rootDeliveryHash != null || height + 1 >= depositActivation;
+            const burnDelivery = action.burn_transaction?.unsigned?.orchard_delivery;
+            const canonicalOpening = action.commitment_opening
+                ? {
+                    g_d: action.commitment_opening.g_d,
+                    pk_d: action.commitment_opening.pk_d,
+                    rho: action.commitment_opening.rho,
+                    psi: action.commitment_opening.psi,
+                    rcm: action.commitment_opening.rcm,
+                }
+                : null;
+            const nodeHash = rootDeliveryHash === 'SHA-384' ? 'sha384' : 'sha3-384';
+            const expectedDelivery = crypto.createHash(nodeHash)
+                .update(Buffer.from(ASSET_ORCHARD_DELIVERY_DOMAIN, 'utf8'))
+                .update(Buffer.from([0]))
+                .update(Buffer.from(JSON.stringify([
+                    action.pool_id,
+                    action.asset_id,
+                    action.amount,
+                    action.output_commitment,
+                    action.encrypted_output,
+                    canonicalOpening,
+                ]), 'utf8'))
+                .digest('hex');
+            if (burnDelivery != null && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
+            if (depositActive && burnDelivery !== expectedDelivery) return 'orchard_delivery_mismatch';
+            if (!depositActive && burnDelivery != null) return 'orchard_delivery_not_active';
+        }
         return null;
     }
     const swap = action.kind === 'shielded_swap_v1';
