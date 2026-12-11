@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "523d6eae94c670c8943193c71fe8813787503d616bd1f39d5dee97889979837c",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "be69fae2dbef4591a30733481797d044e53534bbee329e2b02bf5003497a9857"
+    "crates/node/src/execution_actions.rs": "79aafc27c310514f1c231d0c95b34897643ac69ec82c3b2b41eba5fa3c3a85c4"
   },
   "systems": [
     {
@@ -1313,8 +1313,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x000797f05ed82e4e0b7069da4821224cd4f9e1bc068de72489fa5635bf3b83c3",
-      "elf_sha256": "e675d665888dd3ba5879d4fca6a146364aa2116cf8c6c5949363a7160c81be98",
+      "program_vkey": "0x00c4b9084cc2c884f8cf96613cb6eb689ce68a249bcebcab0017fadace713941",
+      "elf_sha256": "e6fc89f558e168ae2b80cf1c10080bb83132a02a7497dc13c4b6d2e03de7f6db",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1722,6 +1722,13 @@
     "sources": {
       "crates/types/src/external_lane_egress_types.rs": "PR #586 moves the genesis hash of external_lane_verifier_pins into Genesis::validated_hash, shared with the pfUSDC and Uniswap proofs, through one private hash helper; the pins keep their order of checks and their values.",
       "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
+    }
+  },
+  "fastpay_compact_recovery_source_refresh": {
+    "date": "2026-12-09",
+    "branch": "fastpay-compact-recovery-filing",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #604 changes three calls so that each passes the genesis FastPay profile rules (the compact recovery filing activation height): account_direct::settle in execute_transparent_batch_with_limits and in execute_ordered_shielded_block now take FastPayFenceRules::at(genesis, fee activation height, block height) instead of the fee activation height alone, and the FastPay recovery bootstrap in execute_governance_actions calls execute_fastpay_recovery_governance_update_with_profile_rules_v1 with the genesis profile rules at the block height. None of the three is on the Ethereum mainnet pfUSDC ingress path; the ingress route policy selection and proof public inputs are unchanged. The pin is refreshed after the merge of origin/main 9e06a5f97 (PR #659 FastPay pruning), which changes no ingress path either."
     }
   },
   "arc_recovery_and_execution_source_refresh": {

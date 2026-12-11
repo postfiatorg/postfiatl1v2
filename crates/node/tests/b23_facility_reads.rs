@@ -222,6 +222,7 @@ impl Fixture {
             protocol_version: genesis.protocol_version,
             root_accounts: genesis.root_account_hash.is_some(),
             account_verification_units: genesis.account_verification_units,
+            fastpay_compact_filings: false,
         };
         let batch =
             build_mixed_transaction_batch_with_assets(&domain, vec![], vec![], transactions)

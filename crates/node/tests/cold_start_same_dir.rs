@@ -324,6 +324,11 @@ impl Net {
             protocol_version: self.genesis.protocol_version,
             root_accounts: true,
             account_verification_units: self.genesis.account_verification_units,
+            fastpay_compact_filings: self.genesis.root_account_hash.is_some()
+                && self
+                    .genesis
+                    .fastpay_compact_recovery_activation_height
+                    .is_some(),
         };
         let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
             .unwrap()

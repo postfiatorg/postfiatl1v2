@@ -107,6 +107,7 @@ pub fn build_atomic_swap_batch(
         protocol_version: cobalt_domain.protocol_version,
         root_accounts: false,
         account_verification_units: None,
+        fastpay_compact_filings: false,
     };
     let available = build_mixed_transaction_batch_with_atomic_swaps(
         &domain,

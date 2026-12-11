@@ -3514,7 +3514,7 @@ pub fn reconstruct_block_certificate_from_archive(
 ) -> io::Result<BlockCertificateFile> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let block: BlockRecord = read_json_file(&options.block_file, "block record")?;
+    let block = read_block_record_file(&options.block_file, "block record", genesis.large_block_files())?;
     let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
         consensus_artifacts::committee_for_vote_height(&store, &genesis, block.header.height)?
     } else {
@@ -4348,8 +4348,8 @@ fn build_block_vote_equivocation_evidence(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
 
-    let first_proposal = read_block_proposal_file(&options.first_proposal_file)?;
-    let second_proposal = read_block_proposal_file(&options.second_proposal_file)?;
+    let first_proposal = read_block_proposal_file(&options.first_proposal_file, genesis.large_block_files())?;
+    let second_proposal = read_block_proposal_file(&options.second_proposal_file, genesis.large_block_files())?;
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, first_proposal.block_height)?;
     let validators = active_validator_ids(&governance)?;
@@ -4513,8 +4513,8 @@ fn build_block_proposal_equivocation_evidence(
     let governance = store.read_governance()?;
     let validators = active_validator_ids(&governance)?;
 
-    let first_proposal = read_block_proposal_file(&options.first_proposal_file)?;
-    let second_proposal = read_block_proposal_file(&options.second_proposal_file)?;
+    let first_proposal = read_block_proposal_file(&options.first_proposal_file, genesis.large_block_files())?;
+    let second_proposal = read_block_proposal_file(&options.second_proposal_file, genesis.large_block_files())?;
     validate_block_vote_equivocation_proposal(&first_proposal, &genesis, &validators)?;
     validate_block_vote_equivocation_proposal(&second_proposal, &genesis, &validators)?;
     require_signed_block_proposal(&first_proposal)?;
@@ -4849,7 +4849,7 @@ fn block_vote_target_with_timings(
             )
         })?;
         let stage_start = std::time::Instant::now();
-        let proposal = read_block_proposal_file(proposal_file)?;
+        let proposal = read_block_proposal_file(proposal_file, genesis.large_block_files())?;
         timings.proposal_read_ms = node_timing_elapsed_ms(stage_start);
 
         let stage_start = std::time::Instant::now();

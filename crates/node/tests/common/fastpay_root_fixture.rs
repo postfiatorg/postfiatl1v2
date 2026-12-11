@@ -244,13 +244,7 @@ pub fn submit_ordinary_transfer(
     .unwrap();
 }
 
-pub fn setup_seeded_root_chain(
-    root_dir: &Path,
-    name: &str,
-    validator_count: u32,
-    committee_members: &[(String, signature::SignatureKeyPair)],
-    input_count: usize,
-) -> (
+pub type SeededRootChain = (
     PathBuf,
     Genesis,
     Domain,
@@ -259,10 +253,39 @@ pub fn setup_seeded_root_chain(
     FastPayRecoveryCommitteeV1,
     Vec<OwnedObjectRef>,
     String,
-) {
+);
+
+pub fn setup_seeded_root_chain(
+    root_dir: &Path,
+    name: &str,
+    validator_count: u32,
+    committee_members: &[(String, signature::SignatureKeyPair)],
+    input_count: usize,
+) -> SeededRootChain {
+    setup_seeded_root_chain_with(
+        root_dir,
+        name,
+        validator_count,
+        committee_members,
+        input_count,
+        None,
+    )
+}
+
+/// `compact_activation`: genesis `fastpay_compact_recovery_activation_height`.
+#[allow(dead_code)]
+pub fn setup_seeded_root_chain_with(
+    root_dir: &Path,
+    name: &str,
+    validator_count: u32,
+    committee_members: &[(String, signature::SignatureKeyPair)],
+    input_count: usize,
+    compact_activation: Option<u64>,
+) -> SeededRootChain {
     let data_dir = root_dir.join(name);
     let mut genesis = Genesis::new_with_validator_count("root-fastpay-test", validator_count);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = compact_activation;
     let (_, keys) = registrations::register(&mut genesis).unwrap();
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),

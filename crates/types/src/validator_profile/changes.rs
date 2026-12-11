@@ -58,11 +58,16 @@ impl ValidatorEpoch {
         roster_digest(hash, self.scheme, &self.members)
     }
 
-    fn apply(&mut self, change: &ValidatorChange) -> Result<(), String> {
+    /// `cap`: the active validator cap of the change's rules. A committed
+    /// journal row was already checked under its own height's rules when it
+    /// was accepted, so replaying the journal passes the largest cap.
+    fn apply(&mut self, change: &ValidatorChange, cap: usize) -> Result<(), String> {
         match &change.change {
             Change::Admit { binding, .. } => {
-                if self.members.len() >= crate::FASTPAY_LAUNCH_COMMITTEE_CAP {
-                    return Err("admission exceeds the active validator cap of 7".into());
+                if self.members.len() >= cap {
+                    return Err(format!(
+                        "admission exceeds the active validator cap of {cap}"
+                    ));
                 }
                 let index = self
                     .members
@@ -138,7 +143,7 @@ impl ValidatorGenesis {
                     if rotation.first_effective >= first_effective {
                         return Err("vote switch conflicts with a pending rotation".into());
                     }
-                    epoch.apply(rotation)?;
+                    epoch.apply(rotation, crate::FASTPAY_COMPACT_COMMITTEE_CAP)?;
                 }
                 if pending.iter().any(|c| {
                     matches!(c.change, Change::Retire { .. }) && first_effective > c.first_effective
@@ -167,7 +172,7 @@ impl ValidatorGenesis {
             .into_iter()
             .filter(|c| c.first_effective <= height)
         {
-            epoch.apply(change)?;
+            epoch.apply(change, crate::FASTPAY_COMPACT_COMMITTEE_CAP)?;
         }
         Ok(epoch)
     }
@@ -426,7 +431,13 @@ impl ValidatorChange {
                 }
             }
         }
-        epoch.apply(self)?;
+        // An admission is judged by the rules at the height it takes effect.
+        epoch.apply(
+            self,
+            genesis
+                .fastpay_profile_rules_at(self.first_effective)
+                .committee_cap(),
+        )?;
         epoch.digest(hash)?;
         profile.verify_approvals(&self.governance, |id| {
             self.approval_message(genesis_hash, id)

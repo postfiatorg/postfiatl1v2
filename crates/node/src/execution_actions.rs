@@ -348,7 +348,11 @@ fn execute_transparent_batch_with_limits_inner(
             &mut staged,
             shielded,
             &confirmations,
-            governance.fastpay_fee_v1_activation_height(),
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                genesis,
+                governance.fastpay_fee_v1_activation_height(),
+                block_height,
+            ),
             block_height,
         )?);
         while inputs
@@ -2791,11 +2795,14 @@ fn execute_governance_actions(
                 "FastPay recovery governance bootstrap already applied",
             ));
         } else if let Some(ledger) = ledger.as_deref_mut() {
-            match postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
+            match postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
                 ledger,
                 bootstrap,
                 block_height,
                 governance.fastpay_committee_rules_v1_active(block_height),
+                genesis.map_or(postfiat_types::FastPayProfileRules::LEGACY, |genesis| {
+                    genesis.fastpay_profile_rules_at(block_height)
+                }),
             ) {
                 Ok(outcome) => {
                     apply_governance_amendment_with_lifecycle_records(
@@ -5374,7 +5381,11 @@ fn execute_ordered_shielded_block_inner(
             &mut staged_ledger,
             &staged_pool,
             &group,
-            governance.fastpay_fee_v1_activation_height(),
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                genesis,
+                governance.fastpay_fee_v1_activation_height(),
+                height,
+            ),
             height,
         )?);
         if !range.is_empty() {

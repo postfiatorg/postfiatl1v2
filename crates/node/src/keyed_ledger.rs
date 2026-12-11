@@ -36,7 +36,7 @@ pub fn restore_fastpay_candidate(
     view: &View,
     shielded: &crate::ShieldedState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
-    fee_activation: Option<u64>,
+    fee_activation: crate::block_replay_wallet::FastPayFenceRules,
 ) -> io::Result<(LedgerState, Mirror)> {
     let (mut ledger, mirror) = restore_ledger(view)?;
     crate::block_replay_wallet::replay_confirmed_fastpay_fences_dependency_ordered(

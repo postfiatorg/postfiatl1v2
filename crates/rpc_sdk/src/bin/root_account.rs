@@ -11,6 +11,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Collected responses of a ceiling-sized committee for one recovery filing:
+/// every member's vote or cancel attestation over an order at the input cap.
+const FASTPAY_COLLECTED_FILING_BYTES: usize =
+    2 * postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_PARAM_BYTES;
+
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
 postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
@@ -933,17 +938,43 @@ fn run(args: &[String]) -> Result<(), String> {
                 )?,
             )
         }
-        ["fastpay-recovery-filing", committee, collected, output] => {
-            let committee = serde_json::from_slice(&bounded_read(committee, 128 * 1024)?)
-                .map_err(|e| format!("invalid committee: {e}"))?;
+        ["fastpay-recovery-filing", committee, collected, output]
+        | ["fastpay-recovery-filing", "--text-form", committee, collected, output] => {
+            // `--text-form`: a chain before its compact recovery activation
+            // height takes the tag 6/7 filing.
+            let compact = !args.contains(&"--text-form");
+            // A ceiling-sized committee and every member's response, before the
+            // builder keeps a quorum and compacts the filing.
+            let committee = serde_json::from_slice(&bounded_read(
+                committee,
+                postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_PARAM_BYTES,
+            )?)
+            .map_err(|e| format!("invalid committee: {e}"))?;
             let collected: postfiat_types::FastLanePrimaryTransactionV1 =
-                serde_json::from_slice(&bounded_read(collected, 256 * 1024)?)
+                serde_json::from_slice(&bounded_read(collected, FASTPAY_COLLECTED_FILING_BYTES)?)
                     .map_err(|e| format!("invalid collected transaction: {e}"))?;
-            let filing =
-                postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, collected.operation)?;
+            let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing_in_form(
+                &committee,
+                collected.operation,
+                compact,
+            )?;
             create_file(
                 output,
                 &serde_json::to_vec(&filing).map_err(|e| e.to_string())?,
+            )
+        }
+        ["fastpay-compact-filing", input, output] => {
+            // A filing without witnesses (a confirmation), in the compact form
+            // a chain takes from its compact recovery activation height.
+            let filing: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_slice(&bounded_read(input, FASTPAY_COLLECTED_FILING_BYTES)?)
+                    .map_err(|e| format!("invalid filing: {e}"))?;
+            let compact = filing
+                .compacted()
+                .map_err(|e| format!("FastPay filing encoding failed: {e:?}"))?;
+            create_file(
+                output,
+                &serde_json::to_vec(&compact).map_err(|e| e.to_string())?,
             )
         }
         ["fastpay-transfer-lock", input, output] => {

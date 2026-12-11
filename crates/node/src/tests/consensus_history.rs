@@ -2226,7 +2226,7 @@ fn certify_batch_round_uses_split_keys_without_combined_file() {
     assert!(certificate_file.exists());
     assert!(vote_dir.join("validator-0.block_vote.json").exists());
     let signed_proposal =
-        read_block_proposal_file(&proposal_file).expect("read signed certified proposal");
+        read_block_proposal_file(&proposal_file, false).expect("read signed certified proposal");
     assert_eq!(
         signed_proposal
             .signature
@@ -5515,4 +5515,60 @@ fn finalized_checkpoint_binds_profile_header_roots() {
     assert!(!crate::batch_snapshot::checkpoint_header_roots_match(
         true, &before, &pre_clock
     ));
+}
+
+/// With a history checkpoint at the tip and an empty retained block log, the
+/// FastPay height (no recorded chain tip) and the tip-effect replay height are
+/// the checkpoint height and the one after it, not 0 and 1.
+#[test]
+fn fastpay_height_after_full_prune_is_the_checkpoint_height() {
+    let data_dir = unique_test_dir("postfiat-fastpay-logical-tip");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-local".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+    })
+    .expect("init");
+    for amount in [25, 26] {
+        let batch_file = data_dir.join(format!("batch-{amount}.json"));
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: "pfrecipient000000000000000000000000000001".into(),
+            amount,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap();
+    }
+    let store = NodeStore::new(&data_dir);
+    assert_eq!(store.read_chain_tip().unwrap().height, 2);
+    let handoff_file = data_dir.join("archive-handoff.json");
+    create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+        data_dir: data_dir.clone(),
+        from_height: 1,
+        to_height: 2,
+        archive_uri: Some("archive://unit/logical-tip".into()),
+        output_file: handoff_file.clone(),
+        overwrite: false,
+    })
+    .unwrap();
+    let mut options = HistoryOptions::with_defaults(data_dir.clone());
+    options.prune_up_to_height = Some(2);
+    options.retain_recent_blocks = 0;
+    options.minimum_replay_window_blocks = 0;
+    options.archive_handoff_file = Some(handoff_file);
+    assert!(history_prune(options).unwrap().pruned);
+    let blocks = store.read_blocks().unwrap();
+    assert!(blocks.blocks.is_empty());
+    assert_eq!(crate::lifecycle_queries::logical_next_height(&store, &blocks).unwrap(), 3);
+    fs::remove_file(data_dir.join("chain_tip.json")).unwrap();
+    assert_eq!(crate::fastpay_recovery_node::fastpay_height(&store).unwrap(), 2);
+    fs::remove_dir_all(data_dir).unwrap();
 }

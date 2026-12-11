@@ -31,7 +31,7 @@ pub(super) fn settle(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     effects: &[&FastPayVersionFenceV1],
-    fee_activation: Option<u64>,
+    fee_activation: super::block_replay_wallet::FastPayFenceRules,
     height: u64,
 ) -> io::Result<Vec<Receipt>> {
     let mut receipts = Vec::with_capacity(effects.len());
@@ -83,6 +83,8 @@ fn single_phase_section(
     }
     let [_, root, daily] = phases(ledger, effects)?;
     let mut staged = ledger.clone();
+    let fee_activation =
+        super::block_replay_wallet::FastPayFenceRules::at(genesis, fee_activation, height);
     let mut receipts = settle(&mut staged, shielded, &root, fee_activation, height)?;
     if root_payer {
         receipts.extend(execute(&mut staged)?);

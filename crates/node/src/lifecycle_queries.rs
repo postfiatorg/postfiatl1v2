@@ -1875,6 +1875,9 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
             crate::block_clock::unix_now_ms(),
         ),
         compact_vote_activation_height: genesis.compact_vote_activation_height,
+        fastpay_compact_recovery_activation_height: genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height),
         late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
             .then(|| postfiat_types::late_vote_window_ms(genesis)),
         mempool_pending,
@@ -2808,10 +2811,18 @@ pub(super) fn replicated_state_root_of_parts(
     }
 }
 
+// A store fault the next height read returns in tests.
+#[cfg(test)]
+std::thread_local! { pub(crate) static NEXT_HEIGHT_READ_FAULT: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) }; }
+
 pub(super) fn next_block_height_from_chain_tip(
     store: &NodeStore,
     genesis: &Genesis,
 ) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Some(kind) = NEXT_HEIGHT_READ_FAULT.with(std::cell::Cell::get) {
+        return Err(io::Error::new(kind, "injected next height read fault"));
+    }
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, genesis)?;
     chain_tip
         .height

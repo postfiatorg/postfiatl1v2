@@ -1835,8 +1835,36 @@ pub(super) fn write_block_proposal_file(
     atomic_write(path, format!("{json}\n"))
 }
 
-pub(super) fn read_block_proposal_file(path: &Path) -> io::Result<BlockProposalFile> {
-    read_json_file(path, "block proposal")
+/// A stored proposal or block record. The limit comes from the trusted
+/// genesis before the file is read: with `Genesis::large_block_files` (a
+/// profile chain with the compact recovery activation height) the profile
+/// block limit (64 MiB; 64 of the largest FastPay effects at 25 validators
+/// and 64 inputs are about 16.5 MB pretty), whatever suite signed the file;
+/// elsewhere the 8 MiB local limit.
+pub(super) fn read_block_proposal_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<BlockProposalFile> {
+    read_chain_sized_json(path, "block proposal", profile_chain)
+}
+
+pub(super) fn read_block_record_file(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<BlockRecord> {
+    read_chain_sized_json(path, label, profile_chain)
+}
+
+fn read_chain_sized_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<T> {
+    if !profile_chain {
+        return read_json_file(path, label);
+    }
+    read_certificate_json(path, label, |_: &T| true)
 }
 
 #[allow(dead_code)]
@@ -2019,8 +2047,11 @@ pub(super) struct HistoricalBlockReplay {
     pub(super) receipt_ids: Vec<String>,
 }
 
-pub(crate) fn historical_block_replay_from_file(path: &Path) -> io::Result<HistoricalBlockReplay> {
-    let block: BlockRecord = read_json_file(path, "historical replay block record")?;
+pub(crate) fn historical_block_replay_from_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<HistoricalBlockReplay> {
+    let block = read_block_record_file(path, "historical replay block record", profile_chain)?;
     Ok(HistoricalBlockReplay {
         block: block.clone(),
         view: block.header.view,
@@ -2038,10 +2069,11 @@ pub(super) fn historical_replay_commit_inputs(
     certificate_material: &CommitCertificateMaterial,
     replay_block_file: Option<&Path>,
     batch_file: &Path,
+    profile_chain: bool,
 ) -> io::Result<(Option<HistoricalBlockReplay>, Option<Box<str>>)> {
     let historical_replay = if certificate_material.external_certificate.is_some() {
         replay_block_file
-            .map(historical_block_replay_from_file)
+            .map(|path| historical_block_replay_from_file(path, profile_chain))
             .transpose()?
     } else {
         None
@@ -3789,4 +3821,68 @@ pub(super) struct OwnedBlockEvidence {
     pub(super) time_and_late_votes_root: Option<String>,
     pub(super) receipt_ids: Vec<String>,
     pub(super) fastpay_pre_state_effects: Vec<postfiat_types::FastPayVersionFenceV1>,
+}
+
+#[cfg(test)]
+mod profile_reader_tests {
+    use super::*;
+
+    /// Read2 F5: a proposal above 8 MiB is read with the profile limit only
+    /// on a profile chain, whatever suite signed it (here the emergency
+    /// suite, as after a roster switch); elsewhere the 8 MiB local file
+    /// limit refuses it.
+    #[test]
+    fn large_profile_proposal_needs_a_profile_genesis() {
+        let dir =
+            std::env::temp_dir().join(format!("postfiat-proposal-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proposal.json");
+        let receipt_ids = vec!["ab".repeat(48); 9 * 1024 * 1024 / 96];
+        let proposal = serde_json::json!({
+            "schema": "postfiat-block-proposal-v1",
+            "chain_id": "c",
+            "genesis_hash": "00",
+            "protocol_version": 1,
+            "block_height": 1,
+            "parent_hash": "00",
+            "batch_kind": "transparent",
+            "batch_id": "b",
+            "payload_hash": "00",
+            "state_root": "00",
+            "receipt_count": receipt_ids.len(),
+            "receipt_ids": receipt_ids,
+            "signature": {
+                "signer": "v",
+                "algorithm_id": postfiat_types::validator_profile::EMERGENCY.algorithm_id(),
+                "public_key_hex": "00",
+                "signature_hex": "00",
+            },
+        });
+        std::fs::write(&path, serde_json::to_vec(&proposal).unwrap()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOCAL_JSON_FILE_BYTES);
+        assert!(read_block_proposal_file(&path, false).is_err());
+        assert_eq!(
+            read_block_proposal_file(&path, true).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        // A profile genesis without the compact recovery activation height
+        // keeps the 8 MiB limit; with it, the profile limit.
+        let mut genesis = Genesis::new("reader");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.validator_profile = Some(postfiat_types::validator_profile::ValidatorGenesis {
+            nonce_hex: String::new(),
+            validators: Vec::new(),
+            governance: Vec::new(),
+            governance_threshold: 0,
+        });
+        assert!(!genesis.large_block_files());
+        assert!(read_block_proposal_file(&path, genesis.large_block_files()).is_err());
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        assert!(genesis.large_block_files());
+        assert_eq!(
+            read_block_proposal_file(&path, genesis.large_block_files()).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

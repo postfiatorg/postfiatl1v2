@@ -22,19 +22,27 @@ WAN quorum in a 6-node fleet, with `9.33 calls/s` across `K = 8` concurrent
 
 ## Root-profile recovery filings
 
-The opt-in root profile accepts up to 7 active validators and 16 inputs per order.
-A seven-member committee requires five signatures. To prepare a reveal or cancellation
+The opt-in root profile accepts up to 7 active validators and 16 inputs per order,
+with recovery filings as FastLane tags 6 and 7. A root-profile genesis may set
+`fastpay_compact_recovery_activation_height`: from that height the caps are
+25 validators and 64 inputs, and recovery filings must use the compact form
+(tags 9 and 10); tags 6 and 7 are refused there. A 7-member committee requires
+five signatures, a 25-member committee 17. To prepare a reveal or cancellation
 from collected responses, export the `committee` object from `fastpay_recovery_committee`
 and pass the candidate FastLane transaction to the offline SDK command.
 
 ```sh
 postfiat-root-account fastpay-recovery-filing committee.json collected.json filing.json
+postfiat-root-account fastpay-recovery-filing --text-form committee.json collected.json filing.json
 ```
+
+The first form writes the compact filing; use `--text-form` (tags 6 and 7) on
+a chain without the activation height or before it.
 
 For a reveal, use the order's committee. For a cancellation, use the committee
 that signed the cancel attestations, which can belong to a later epoch.
 The builder verifies the witnesses, takes a quorum in validator-ID order and
-checks the 131,072-byte canonical limit. Submit `filing.json` through
+checks the 131,072-byte canonical limit (of the compact bytes for a compact filing). Submit `filing.json` through
 `mempool_submit_fastlane_primary`. Confirmation of a previously revealed
 certificate uses the signed order alone.
 

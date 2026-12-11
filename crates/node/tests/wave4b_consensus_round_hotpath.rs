@@ -107,6 +107,7 @@ impl ProfileFleet {
             protocol_version: self.genesis.protocol_version,
             root_accounts: true,
             account_verification_units: self.genesis.account_verification_units,
+            fastpay_compact_filings: false,
         };
         let batch = build_heartbeat_batch(&domain, height)
             .expect("heartbeat batch")

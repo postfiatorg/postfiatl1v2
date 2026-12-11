@@ -1528,7 +1528,7 @@ pub fn verify_governance_replay_package(
                 .map(|path| resolve_governance_replay_path(&options.package_file, path))
                 .transpose()?;
             let registry = read_validator_registry_file(&new_registry_file)?;
-            let block: BlockRecord = read_json_file(&block_file, "post-change block record")?;
+            let block = read_block_record_file(&block_file, "post-change block record", genesis.large_block_files())?;
             if block.header.height < update.activation_height {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2853,6 +2853,7 @@ fn apply_governance_batch_internal(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
+        genesis.large_block_files(),
     )?;
     let supplied_effects = certificate_material.external_certificate.as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());

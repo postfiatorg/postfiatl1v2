@@ -3077,6 +3077,27 @@ fn run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(
                 format!("FastLane primary JSON parse failed: {error}"),
             )
         })?;
+    // The cheap form check, then the bounded structural check (encoding,
+    // id, compact expansion), before the finality round is prepared, so a
+    // malformed filing costs no timeout-vote or signature work; admission
+    // repeats both.
+    // A store error is no form refusal; the caller retries.
+    match crate::fastlane_primary_filing_form_refusal(&context.data_dir, &transaction) {
+        Ok(None) => {}
+        Ok(Some(refusal)) => return Err(("rpc_protocol_error".to_string(), refusal)),
+        Err(error) => {
+            return Err((
+                "rpc_finality_submit_failed".to_string(),
+                format!("FastLane primary form check failed, retry: {error}"),
+            ))
+        }
+    }
+    transaction.tx_id().map_err(|error| {
+        (
+            "rpc_protocol_error".to_string(),
+            format!("FastLane primary encoding failed: {error:?}"),
+        )
+    })?;
     let _finality_guard = match context.finality_submit_lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -6451,6 +6472,46 @@ mod child_dispatch_limit_tests {
         }
     }
 
+    /// A compact filing on a chain without the compact recovery activation
+    /// is refused by the form check before `tx_id` decodes it.
+    #[test]
+    fn finality_submit_refuses_an_inactive_compact_filing_before_decoding() {
+        let root = std::env::temp_dir()
+            .join(format!("postfiat-finality-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: root.clone(),
+            chain_id: "finality-form".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 4,
+        })
+        .expect("init");
+        let mut context = child_dispatch_test_context(8, 2);
+        context.data_dir = root.clone();
+        let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![0xff; 3],
+            },
+        };
+        assert!(transaction.tx_id().is_err(), "the filing is malformed");
+        let request = RpcRequest {
+            version: "2.0".to_string(),
+            id: "1".to_string(),
+            method: "mempool_submit_fastlane_primary_finality".to_string(),
+            params: serde_json::json!({
+                "fastlane_primary_json": serde_json::to_string(&transaction).unwrap(),
+            }),
+        };
+        let Err((code, message)) =
+            run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(0, &request, &context)
+        else {
+            panic!("an inactive compact filing must be refused");
+        };
+        assert_eq!(code, "rpc_protocol_error");
+        assert!(message.contains("not active"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // N3 regression: the N+1-th concurrent child dispatch request from one
     // peer fails fast with a clear error instead of queueing a process spawn.
     #[test]
@@ -6522,6 +6583,7 @@ mod catch_up_source_not_ahead_tests {
             block_tip_hash: tip.to_string(),
             block_tip_time_ms: None,
             compact_vote_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,
@@ -6621,6 +6683,7 @@ mod oversized_reply_tests {
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
             compact_vote_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,

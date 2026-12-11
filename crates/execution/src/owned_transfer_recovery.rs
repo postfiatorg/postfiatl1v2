@@ -9,6 +9,9 @@ pub struct FastPayRecoveryVerificationContext<'a> {
     pub committee_epoch: u64,
     pub policy: &'a postfiat_types::FastPayRecoveryPolicyV1,
     pub quorum: usize,
+    /// FastPay profile rules at the verification height (voter and input
+    /// caps); from `AssetExecutionCompatibility::fastpay_profile_rules`.
+    pub profile_rules: postfiat_types::FastPayProfileRules,
 }
 
 fn append_fastpay_v3_text(bytes: &mut Vec<u8>, value: &str) {
@@ -466,9 +469,11 @@ pub fn validate_owned_transfer_v3_admission(
         policy,
         current_height,
         false,
+        postfiat_types::FastPayProfileRules::LEGACY,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn validate_owned_transfer_v3_admission_with_fee_v1(
     ledger: &LedgerState,
     signed: &postfiat_types::SignedOwnedTransferOrderV3,
@@ -477,6 +482,7 @@ pub fn validate_owned_transfer_v3_admission_with_fee_v1(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     current_height: u64,
     fee_v1_active: bool,
+    profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(), OwnedTransferError> {
     validate_transfer_admission_for(
         ledger,
@@ -487,6 +493,7 @@ pub fn validate_owned_transfer_v3_admission_with_fee_v1(
         current_height,
         fee_v1_active,
         FastPayAuthorityUse::Vote,
+        profile_rules,
     )
 }
 
@@ -516,6 +523,7 @@ fn validate_transfer_admission_for(
     current_height: u64,
     fee_v1_active: bool,
     usage: FastPayAuthorityUse,
+    profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(), OwnedTransferError> {
     let expected_lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&signed.order);
     validate_fastpay_v3_recovery(
@@ -559,6 +567,7 @@ fn validate_transfer_admission_for(
         matches!(usage, FastPayAuthorityUse::Cancel),
         Some(usage.business_height(current_height)),
         Some(&signed.order.recovery.lock_id),
+        profile_rules,
     )
     .map(|_| ())
 }
@@ -579,9 +588,11 @@ pub fn validate_owned_unwrap_v3_admission(
         policy,
         current_height,
         false,
+        postfiat_types::FastPayProfileRules::LEGACY,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn validate_owned_unwrap_v3_admission_with_fee_v1(
     ledger: &LedgerState,
     signed: &postfiat_types::SignedOwnedUnwrapOrderV3,
@@ -590,6 +601,7 @@ pub fn validate_owned_unwrap_v3_admission_with_fee_v1(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     current_height: u64,
     fee_v1_active: bool,
+    profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(), OwnedTransferError> {
     validate_unwrap_admission_for(
         ledger,
@@ -600,6 +612,7 @@ pub fn validate_owned_unwrap_v3_admission_with_fee_v1(
         current_height,
         fee_v1_active,
         FastPayAuthorityUse::Vote,
+        profile_rules,
     )
 }
 
@@ -613,6 +626,7 @@ fn validate_unwrap_admission_for(
     current_height: u64,
     fee_v1_active: bool,
     usage: FastPayAuthorityUse,
+    profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(), OwnedTransferError> {
     let expected_lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&signed.order);
     validate_fastpay_v3_recovery(
@@ -643,9 +657,9 @@ fn validate_unwrap_admission_for(
     }
     let semantic = unwrap_v3_semantic_order(&signed.order);
     let height = Some(usage.business_height(current_height));
-    let (_, input_value) = prepare_fastpay_unwrap(ledger, &semantic, &signed.owner_pubkey_hex, false, height)?;
+    let (_, input_value) = prepare_fastpay_unwrap(ledger, &semantic, &signed.owner_pubkey_hex, false, height, profile_rules)?;
     if semantic.asset != OWNED_NATIVE_ASSET {
-        settle_fastpay_unwrap(&mut ledger.clone(), &semantic, &signed.owner_pubkey_hex, fee_v1_active, false, height, Some(&signed.order.recovery.lock_id))?;
+        settle_fastpay_unwrap(&mut ledger.clone(), &semantic, &signed.owner_pubkey_hex, fee_v1_active, false, height, Some(&signed.order.recovery.lock_id), profile_rules)?;
     }
     if fee_v1_active {
         validate_fastpay_unwrap_v3_fee_v1(&signed.order, signing_bytes.len(), input_value)?;
@@ -696,6 +710,7 @@ pub fn verify_owned_transfer_certificate_v3(
     verify_owned_transfer_certificate_v3_with_owner_profile(
         certificate, FastPayRecoveryVerificationContext {
             validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         }, current_height, OwnedAccountAuthority::Legacy,
     )
 }
@@ -706,9 +721,9 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
     current_height: u64,
     authority: OwnedAccountAuthority<'_>,
 ) -> Result<usize, OwnedTransferError> {
-    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
+    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum, profile_rules } = context;
     certificate
-        .validate_commitment_shape()
+        .validate_commitment_shape_for(profile_rules)
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let expected_lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&certificate.order);
     validate_fastpay_v3_recovery(
@@ -764,6 +779,7 @@ pub fn verify_owned_unwrap_certificate_v3(
     verify_owned_unwrap_certificate_v3_with_owner_profile(
         certificate, FastPayRecoveryVerificationContext {
             validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         }, current_height, OwnedAccountAuthority::Legacy,
     )
 }
@@ -774,9 +790,9 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
     current_height: u64,
     authority: OwnedAccountAuthority<'_>,
 ) -> Result<usize, OwnedTransferError> {
-    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
+    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum, profile_rules } = context;
     certificate
-        .validate_commitment_shape()
+        .validate_commitment_shape_for(profile_rules)
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let expected_lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&certificate.order);
     validate_fastpay_v3_recovery(
@@ -930,6 +946,7 @@ fn apply_owned_transfer_certificate_v3_at_decision(
         fee_v1_active,
         true,
         Some(if origin == postfiat_types::FastPayFenceOriginV1::Consensusless { verification_height.saturating_add(1) } else { decision_height }),
+        context.profile_rules,
     )?;
     ledger.fastpay_version_fences.push(fence);
     Ok(outcome)
@@ -1015,6 +1032,7 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
             &certificate.owner_pubkey_hex,
             true,
             Some(height),
+            context.profile_rules,
         )?;
         let signing_bytes_len = owned_unwrap_v3_signing_bytes(&certificate.order).len();
         validate_fastpay_unwrap_v3_fee_v1(&certificate.order, signing_bytes_len, input_value)?;
@@ -1029,6 +1047,7 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
         fee_v1_active,
         true,
         Some(height),
+        context.profile_rules,
     )?;
     ledger.fastpay_version_fences.push(fence);
     Ok(outcome)
@@ -1493,6 +1512,7 @@ pub fn execute_fastpay_recovery_decision_v1(
                 value.order.recovery.expires_at_height,
                 false,
                 FastPayAuthorityUse::Cancel,
+                context.profile_rules,
             )?;
         }
         postfiat_types::FastPaySignedOrderV1::Unwrap(value) => {
@@ -1505,6 +1525,7 @@ pub fn execute_fastpay_recovery_decision_v1(
                 value.order.recovery.expires_at_height,
                 false,
                 FastPayAuthorityUse::Cancel,
+                context.profile_rules,
             )?;
         }
     }
@@ -1880,7 +1901,7 @@ pub fn record_fastpay_recovery_reveal_v2(
         "record_fastpay_recovery_reveal_v2",
         record_fastpay_recovery_reveal_v2(ledger, certificate.clone(), context, current_height)
     );
-    if certificate.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
+    if certificate.inputs().len() > context.profile_rules.input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     if ledger.fastpay_mint_version.is_some() {
@@ -2010,10 +2031,10 @@ pub fn execute_fastpay_recovery_decision_v2(
         execute_fastpay_recovery_decision_v2(ledger, request, context, current_height)
     );
     request
-        .validate_shape()
+        .validate_shape_for(context.profile_rules)
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let inputs = request.signed_order.inputs();
-    if inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
+    if inputs.len() > context.profile_rules.input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     if request.submitted_at_height != current_height
@@ -2125,6 +2146,7 @@ pub fn execute_fastpay_recovery_decision_v2(
                 value.order.recovery.expires_at_height,
                 false,
                 FastPayAuthorityUse::Cancel,
+                context.profile_rules,
             )?;
         }
         postfiat_types::FastPaySignedOrderV1::Unwrap(value) => {
@@ -2137,6 +2159,7 @@ pub fn execute_fastpay_recovery_decision_v2(
                 value.order.recovery.expires_at_height,
                 false,
                 FastPayAuthorityUse::Cancel,
+                context.profile_rules,
             )?;
         }
     }
@@ -2182,9 +2205,10 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
     order_committee_epoch: u64,
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     current_height: u64,
+    profile_rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(), OwnedTransferError> {
     if signed_order.inputs().is_empty()
-        || signed_order.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
+        || signed_order.inputs().len() > profile_rules.input_limit(ledger.everyday_key_owners.is_some())
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
@@ -2210,6 +2234,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
             value.order.recovery.expires_at_height,
             false,
             FastPayAuthorityUse::Cancel,
+            profile_rules,
         ),
         postfiat_types::FastPaySignedOrderV1::Unwrap(value) => validate_unwrap_admission_for(
             ledger,
@@ -2220,6 +2245,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
             value.order.recovery.expires_at_height,
             false,
             FastPayAuthorityUse::Cancel,
+            profile_rules,
         ),
     }
 }
@@ -2242,6 +2268,23 @@ pub fn execute_fastpay_recovery_governance_update_v1(
         finalized_height,
         false,
     )
+}
+
+/// [`execute_fastpay_recovery_governance_update_with_rules_v1`] with the
+/// committee cap of `profile_rules` (the rules at `finalized_height`, the
+/// install height); the function without them keeps the cap of 7.
+pub fn execute_fastpay_recovery_governance_update_with_profile_rules_v1(
+    ledger: &mut LedgerState,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    finalized_height: u64,
+    committee_rules_v1_active: bool,
+    profile_rules: postfiat_types::FastPayProfileRules,
+) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
+    let cap = profile_rules.committee_cap();
+    if ledger.everyday_key_owners.is_some() && bootstrap.payload.committee.validators.len() > cap {
+        return Err(format!("FastPay committee exceeds the active validator cap of {cap}"));
+    }
+    governance_update_after_cap(ledger, bootstrap, finalized_height, committee_rules_v1_active)
 }
 
 /// The first height a rotation installed at `installing_height` may start:
@@ -2316,11 +2359,21 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
             committee_rules_v1_active
         )
     );
-    if ledger.everyday_key_owners.is_some()
-        && bootstrap.payload.committee.validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
-    {
-        return Err("FastPay committee exceeds the active validator cap of 7".into());
-    }
+    execute_fastpay_recovery_governance_update_with_profile_rules_v1(
+        ledger,
+        bootstrap,
+        finalized_height,
+        committee_rules_v1_active,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
+}
+
+fn governance_update_after_cap(
+    ledger: &mut LedgerState,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    finalized_height: u64,
+    committee_rules_v1_active: bool,
+) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
     bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
     let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
     if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }
@@ -2603,6 +2656,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = LedgerState::empty();
         ledger.owned_objects.push(postfiat_types::OwnedObject {
@@ -2644,6 +2698,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut early = LedgerState::empty();
         early.owned_objects.push(postfiat_types::OwnedObject {
@@ -2783,6 +2838,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
         let request = recovery_request(&certificate, 120);
@@ -2816,6 +2872,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
         let reveal = record_fastpay_recovery_reveal_v1(
@@ -2861,6 +2918,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 7,
             policy: &recovery_policy,
             quorum: 3,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = ledger_with_input(&certificate);
         let reveal = record_fastpay_recovery_reveal_v1(
@@ -3132,6 +3190,7 @@ mod owned_transfer_recovery_tests {
             committee_epoch: 2,
             policy: &policy,
             quorum: epoch2.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         ledger.owned_objects.push(postfiat_types::OwnedObject {
             owner_address: None,

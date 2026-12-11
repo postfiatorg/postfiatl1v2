@@ -215,7 +215,7 @@ impl Probe {
         &self,
         shielded: &ShieldedState,
         effects: &[postfiat_types::FastPayVersionFenceV1],
-        fee_activation: Option<u64>,
+        fee_activation: crate::block_replay_wallet::FastPayFenceRules,
     ) -> io::Result<LedgerState> {
         let (child, parent) = crate::keyed_ledger::restore_fastpay_candidate(
             &self.engine.view()?,
