@@ -3081,9 +3081,17 @@ fn run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(
     // id, compact expansion), before the finality round is prepared, so a
     // malformed filing costs no timeout-vote or signature work; admission
     // repeats both.
-    check_fastlane_primary_filing_form(&context.data_dir, &transaction).map_err(|error| {
-        ("rpc_protocol_error".to_string(), error.to_string())
-    })?;
+    // A store error is no form refusal; the caller retries.
+    match crate::fastlane_primary_filing_form_refusal(&context.data_dir, &transaction) {
+        Ok(None) => {}
+        Ok(Some(refusal)) => return Err(("rpc_protocol_error".to_string(), refusal)),
+        Err(error) => {
+            return Err((
+                "rpc_finality_submit_failed".to_string(),
+                format!("FastLane primary form check failed, retry: {error}"),
+            ))
+        }
+    }
     transaction.tx_id().map_err(|error| {
         (
             "rpc_protocol_error".to_string(),
