@@ -426,13 +426,12 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                             if ledger.everyday_key_owners.is_some()
                                 && ledger.fastpay_version_fences.len() > fence_count
                             {
+                                // The confirmed order burns its fee in native atoms
+                                // whatever asset it moves.
                                 let burn = match &request.signed_order {
-                                    postfiat_types::FastPaySignedOrderV1::Transfer(v) => v
-                                        .order
-                                        .outputs
-                                        .first()
-                                        .filter(|o| o.asset == crate::OWNED_NATIVE_ASSET)
-                                        .map_or(0, |_| v.order.fee),
+                                    postfiat_types::FastPaySignedOrderV1::Transfer(v) => {
+                                        v.order.fee
+                                    }
                                     postfiat_types::FastPaySignedOrderV1::Unwrap(v) => v.order.fee,
                                 };
                                 receipt.with_fee_policy(burn, burn, 0, 0)

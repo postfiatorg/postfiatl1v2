@@ -1812,12 +1812,36 @@ fn exercise_issued_recovery_commit(
     assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CERTIFICATE_REVEALED, "{receipt:?}");
     let height = tip + 2;
     let before = native_pft_live_total(&store.read_ledger().unwrap(), &store.read_shielded().unwrap()).unwrap();
+    let options = || NodeOptions { data_dir: dir.to_path_buf() };
+    let burned_before = metrics(options()).unwrap().execution.burned_fee_total;
     let decision = recovery_decision(FastPaySignedOrderV1::Transfer(signed), height);
-    let error = try_commit_fastlane_primary(dir, "issued-confirm", decision).unwrap_err().to_string();
-    eprintln!("{error}");
-    assert!(error.contains(&format!("block {height} native supply conservation failed")), "{error}");
-    assert!(error.contains(&format!("live before {before}, receipt fee burn 0,")), "{error}");
+    let receipts = try_commit_fastlane_primary(dir, "issued-confirm", decision).unwrap();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    let receipt = &receipts[0];
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!((receipt.fee_charged, receipt.fee_burned), (fee, fee), "{receipt:?}");
+    assert_eq!(store.read_chain_tip().unwrap().height, height);
+    let ledger = store.read_ledger().unwrap();
+    let after = native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap();
+    assert_eq!(after, before - u128::from(fee));
+    let mut issued: Vec<_> = ledger.owned_objects.iter().filter(|o| o.asset == id).map(|o| o.value).collect();
+    issued.sort_unstable();
+    assert_eq!(issued, [20, 80]);
+    assert_eq!(verify_blocks(options()).unwrap().block_count, usize::try_from(height).unwrap());
+    verify_state(options()).unwrap();
+    // The lifecycle metrics count the burn; with the live supply it accounts for genesis.
+    let burned = metrics(options()).unwrap().execution.burned_fee_total;
+    assert_eq!(burned - burned_before, fee);
+    let supply = u128::from(genesis.expected_native_supply_atoms());
+    assert_eq!(after + u128::from(burned), supply);
     crate::keyed_ledger::forget_test_parent(dir).unwrap();
+    // A fresh copy replays every block from genesis.
+    let replay = dir.with_file_name("issued-replay");
+    copy_fastpay_node_dir(dir, &replay);
+    let replayed = verify_blocks(NodeOptions { data_dir: replay.clone() }).unwrap();
+    assert_eq!(replayed.block_count, usize::try_from(height).unwrap());
+    crate::keyed_ledger::forget_test_parent(&replay).unwrap();
+    crate::keyed_ledger::forget_test_parent(&replay).unwrap();
 }
 
 /// A receipt encoded with its transaction id cleared: the id hashes hedged
