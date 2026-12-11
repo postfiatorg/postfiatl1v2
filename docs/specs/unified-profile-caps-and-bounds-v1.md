@@ -1,470 +1,430 @@
 # Unified Validator Profile Caps, FastPay Quorum Trim & Bridge RPC Size Bounds v1
 
-- **Status:** Normative engineering specification (zero open design decisions; ready for implementation).
-- **Version scope:** `postfiatl1v2` at commit `c845b0632`. Every file path, line number, struct, function, and constant cited as baseline behavior was verified directly at `c845b0632`.
-- **Components:** `crates/types`, `crates/crypto_provider`, `crates/ordering_fast`, `crates/bridge`, `crates/network`, `crates/rpc_sdk`, `crates/wallet_wasm`, `crates/node`, `wallet-web`, and `wallet-extension`.
-- **Activation model:** Height-gated via optional `Genesis` activation fields (`#[serde(default, skip_serializing_if = "Option::is_none")]`) so legacy chains keep identical genesis hashes and byte-for-byte historical replay.
+Status — Engineering proposal for implementation and boundary testing. Sections 3–7 specify admission, representation and replay. Section 9 defines acceptance evidence. This document neither schedules a live upgrade nor changes quorum, authorizes a larger active roster, adds signature schemes or guarantees inclusion under arbitrary local budgets.
 
----
+Source anchors are informative at `postfiatl1v2@c845b0632`. Paths of the form `types/src/…` are relative to `crates/`. New fields, constants and APIs are proposals. Sizes count bytes, with MiB = 1,048,576 and MB = 1,000,000.
 
-## 1. Executive Summary & Normative Engineering Decisions
+## 1. Executive summary
 
-At `postfiatl1v2@c845b0632`, committee caps, recovery witness trimming, bridge receipt proof bounds, network frame limits, and compact vote signature widths are defined independently across seven crates. The resulting mismatches create four concrete protocol failures:
+The baseline has separate limits for roster admission, consensus construction, wire decoding and auxiliary committees. The active root roster already stops at 7 or 25. The emergency sizing examples above that range stress the representation. They do not describe reachable governance states.
 
-1. **Fragmented committee caps (`7 / 25 / 35 / 64 / 128 / 1024 / unbounded`) and emergency SLH-DSA block overflow:** `validator_profile.rs` hardcodes `35` in `roster_digest` and governance validation, delegates active validator checks to FastPay's `25` (`FASTPAY_COMPACT_COMMITTEE_CAP`), leaves `ConsensusV2ValidatorSet::try_new` uncapped, caps FastSwap/Ethereum checkpoint committees at `64`, caps legacy FastPay at `128`, and allows `1024` in `CompactVoteSet`. Under emergency `SLH-DSA-SHA2-256s` (`29,792 B` signatures), a worst-case Consensus V2 view-change block overflows `MAX_PROFILE_BLOCK_BYTES` (`64 MiB`) at **39 validators** with all-$n$ vote sets (`69,668,992 B` with a 3 MB batch) and at **47 validators** even with quorum-trimmed vote sets (`67,881,816 B` with a 3 MB batch).
-2. **FastPay 64-input reveal overflow above minimal quorum:** A root-profile `ML-DSA-87` compact reveal (Tag 9) with 64 inputs, 8 outputs, and 4 memos fits `FASTSWAP_MAX_INTENT_BYTES` (`131,072 B`) at exact BFT quorum $q(25) = 17$ (`111,171 B` typical, `116,078 B` worst-case), but overflows `131,072 B` starting at **21 votes** worst-case (`135,614 B`) and **22 votes** typical (`134,376 B`), reaching `148,299–155,150 B` at all 25 votes. Yet `fastpay_compact_filing.rs` sets `MAX_ITEMS = 25`, `FastLanePrimaryTransactionV1::compacted()` does not trim, and non-root JS/RPC callers bypass `select_quorum`.
-3. **Bridge RPC & block-loop size inversion + unbounded network framing:** `EthereumExternalEventProofV1` permits `64` proof nodes × `64 KiB` (`4 MiB`) + `1 MiB` receipt + `64` votes × `16 KiB` signature cap = `6,308,288 B` raw, which expands via `serde_json` `Vec<u8>` decimal arrays (up to 4×) to **`25,233,152 B` (~24.06 MiB)**—exceeding `MAX_RPC_REQUEST_BYTES` (`8 MiB`), `MAX_PROFILE_COMMITTEE_FRAME_BYTES` (`4 MiB`), and `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3,000,000 B`). Separately, `crates/network/src/lib.rs` (`frame_message`, `verify_message_payload`) performs zero length checks against `MAX_PROFILE_FRAME_BYTES` (`128 MiB`) before allocating and hashing payloads.
-4. **Height-blind, rigid `CompactVoteSet` v1 codec:** `compact_vote.rs` hardcodes `version = 0x01`, a `u16` signature length, a global compiled width table (`SignatureScheme::signature_len()`), and `COMPACT_VOTE_SET_MAX_COMMITTEE = 1024`, preventing safe signature-width evolution without risking historical replay breakage or pre-allocation DoS.
+| Decision | Scope |
+| --- | --- |
+| D1 | Derive caps once per chain and height. Separate the active roster from the 35-member root consensus ceiling. Section 3.1 controls every enforcement site. |
+| D2 | Bound candidate work, verify before deduplication and file exactly the required FastPay quorum. |
+| D3 | Bound proof bytes, the signed transaction, batch and complete network frame separately. Use one 2 MiB bridge transaction JSON cap. |
+| D4 | Freeze V1 and give Compact Vote V2 one fixed-width layout for the same four scheme tags. |
+| D5 | Activate by height, preserve earlier bytes and IDs, and revalidate pending work on every transition. |
 
-This specification establishes **five closed engineering decisions**:
-
-| ID | Decision | Normative Outcome |
-| :--- | :--- | :--- |
-| **D1** | **Single source of truth for validator & committee caps** | Introduce `ValidatorProfileLimits` in `crates/types/src/validator_profile.rs` deriving all caps from genesis profile + height: `PROFILE_EMERGENCY_SLH_CEILING = 35` (hard consensus, governance, and emergency SLH-DSA ceiling), `PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH = 7` (pre-compact root profile), and `PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT = 25` (compact root profile active validator, FastPay, FastSwap, and Ethereum checkpoint cap). Legacy non-profile chains retain `64` (FastSwap/bridge) and `128` (legacy FastPay) strictly for historical replay. |
-| **D2** | **Deterministic FastPay quorum-trim rule** | Lock minimal BFT quorum to $q(n) = \lfloor 2n/3 \rfloor + 1 = n - \lfloor (n-1)/3 \rfloor$ (never $\lceil 2n/3 \rceil$). Every client/SDK/WASM builder trims reveals and cancel decisions deterministically via verify-before-dedup sorted `(validator_id ASC, signature_hex ASC)` selection to exactly $q(n)$ witnesses. From activation, Tag 9/10 codecs and mempool admission enforce `witness_count == q(n)` (or `0` for witness-free confirmations). |
-| **D3** | **Bounded Ethereum receipt proof + certificate envelope & network frame enforcement** | Introduce `EthereumExternalEventProofV2` with canonical base64 byte serialization, single-source bounds (`receipt <= 512 KiB`, `nodes <= 24`, `internal_node <= 2 KiB`, `total_nodes <= 576 KiB`, `total_raw <= 1,280 KiB`, exact scheme signature width, quorum-trimmed votes) guaranteeing the full `SignedAssetTransaction` JSON (`<= 1.78 MiB`) strictly nests inside `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3.0 MB`) `< MAX_PROFILE_COMMITTEE_FRAME_BYTES` (`4 MiB`) `< MAX_RPC_REQUEST_BYTES` (`8 MiB`). Enforce `MAX_PROFILE_FRAME_BYTES` / `MAX_LEGACY_TRANSPORT_FRAME_BYTES` pre-allocation in `crates/network/src/lib.rs`. |
-| **D4** | **Versioned `CompactVoteSet` v2 codec with immutable width profiles** | Freeze `0x01` immutably for historical replay `< compact_vote_v2_activation_height`. Activate `0x02` adding a 1-byte `codec_profile_id` (`0x01 = STD_U16` with +1 B header / 0 B per-vote overhead; `0x02 = EXT_U32` supporting `u32be` lengths up to `256 KiB` and future tags `0x05..=0x7F` via immutable height-gated width tables), plus `CompactVoteDecodePolicy` enforcing height-exact version and pre-allocation length checks. |
-| **D5** | **Height-gated activation & zero-regression replay** | Gate all breaking consensus/codec/envelope rules on three explicit optional `Genesis` fields (`unified_profile_bounds_v1_activation_height`, `bridge_proof_bounds_v1_activation_height`, `compact_vote_v2_activation_height`), preserving all existing genesis hashes and historical replay. |
-
----
-
-## 2. Baseline Codebase Audit (`postfiatl1v2@c845b0632`)
+## 2. Baseline codebase audit
 
 ### 2.1 Cryptographic Primitive Sizes (`crates/crypto_provider/src/signature.rs`)
 
-All byte calculations in this specification use the exact FIPS 204 / FIPS 205 constants verified in `crates/crypto_provider/src/signature.rs:31-45` and `crates/crypto_provider/src/signature/tests.rs:28-73`:
+The sizing vectors use the widths in `crypto_provider/src/signature.rs:31-45` and `crypto_provider/src/signature/tests.rs:28-73`. Tags and validator roles follow `types/src/compact_vote.rs:61-78` and `types/src/validator_profile.rs:18-19`.
 
-| Scheme (`SignatureScheme`) | Compact Tag (`compact_vote.rs:61-68`) | Public Key (raw / hex) | Signature (raw / hex) | Private Key (raw) | Role in Root-Key Profile (`validator_profile.rs:18-19`) |
+| Scheme (`SignatureScheme`) | Compact tag | Public Key (raw / hex) | Signature (raw / hex) | Private Key (raw) | Consensus role |
 | :--- | :---: | ---: | ---: | ---: | :--- |
-| `MlDsa65` (`"ML-DSA-65"`) | `0x01` | `1,952 B` / `3,904` | `3,309 B` / `6,618` | `4,032 B` | Legacy default chain only |
+| `MlDsa65` (`"ML-DSA-65"`) | `0x01` | `1,952 B` / `3,904` | `3,309 B` / `6,618` | `4,032 B` | Legacy default |
 | `MlDsa87` (`"ML-DSA-87"`) | `0x02` | `2,592 B` / `5,184` | `4,627 B` / `9,254` | `4,896 B` | `ACTIVE` validator & everyday suite |
-| `SlhDsaSha2_256s` (`"SLH-DSA-SHA2-256s"`) | `0x03` | `64 B` / `128` | `29,792 B` / `59,584` | `128 B` | `EMERGENCY` validator, link & governance suite |
+| `SlhDsaSha2_256s` (`"SLH-DSA-SHA2-256s"`) | `0x03` | `64 B` / `128` | `29,792 B` / `59,584` | `128 B` | `EMERGENCY` validator suite |
 | `SlhDsaShake256s` (`"SLH-DSA-SHAKE-256s"`) | `0x04` | `64 B` / `128` | `29,792 B` / `59,584` | `128 B` | Reserved (`experimental-slh`) |
 
-### 2.2 Inventory of Conflicting Caps & Unbounded Paths at `c845b0632`
+### 2.2 Baseline paths and limits
 
-| Subsystem | File & Lines (`c845b0632`) | Current Value / Behavior | Defect Closed by This Spec |
-| :--- | :--- | :--- | :--- |
-| Profile block & frame limits | `crates/types/src/validator_profile.rs:13-16` | `MAX_PROFILE_BLOCK_BYTES = 67,108,864` (64 MiB); `MAX_PROFILE_FRAME_BYTES = 134,217,728` (128 MiB) | Comment assumes `<= 35` SLH members, but no shared constant binds consensus/auxiliary committees to `35` or `25`. |
-| Profile roster & council cap | `crates/types/src/validator_profile.rs:115, 163` | Hardcoded magic literal `35` in `roster_digest` and `ValidatorGenesis::descriptor_digest` | Disconnected from `FASTPAY_COMPACT_COMMITTEE_CAP = 25` (`validator_profile.rs:240`) and `changes.rs:146, 175, 438`. |
-| Consensus V2 validator set | `crates/ordering_fast/src/consensus_v2.rs:85-120` | `try_new` and `for_profile` have **no upper bound** on validator count | Allows constructing `n > 35` sets that overflow `MAX_PROFILE_BLOCK_BYTES` under emergency SLH-DSA view changes (`commit.prior_qcs.len() <= n`, `:1277`). |
-| Compact vote wire codec | `crates/types/src/compact_vote.rs:15, 22, 225-232, 271, 293, 314-322` | `VERSION = 0x01`; `MAX_COMMITTEE = 1024`; `u16` sig len checked against global `scheme.signature_len()` | Height-blind; allocates `Vec::with_capacity(count)` up to 1,024 before verifying profile cap; cannot add >64 KiB schemes or evolve width tables safely. |
-| FastPay launch & compact caps | `crates/types/src/fastpay_recovery_types.rs:54-67, 100-131` | `MAX_FASTPAY_RECOVERY_VALIDATORS = 128`; `FASTPAY_LAUNCH_COMMITTEE_CAP = 7`; `FASTPAY_COMPACT_COMMITTEE_CAP = 25`; `FASTPAY_COMPACT_INPUT_CAP = 64` | Four separate cap constants; compact codec (`fastpay_compact_filing.rs:38`) sets `MAX_ITEMS = 25` instead of trimming/enforcing quorum `q(25) = 17`. |
-| FastPay client/SDK assembly | `crates/rpc_sdk/src/fastpay_filing.rs:12-48, 85-172`; `wallet-web/src/lib/tx-builder.js:516-615`; `crates/types/src/fastswap_types.rs:1219-1234` | `select_quorum` trims only inside `build_fastpay_recovery_filing_in_form`; `tx-builder.js:527` invokes it only when `rootProfile`; `compacted()` does not trim | Any caller submitting 21–25 collected votes on a 64-input order exceeds `FASTSWAP_MAX_INTENT_BYTES` (`131,072 B`) and fails admission. |
-| FastSwap & bridge committees | `crates/types/src/fastswap_types.rs:18, 260`; `crates/types/src/ethereum_bridge_types.rs:178` | `FASTSWAP_MAX_VALIDATORS = 64`; `EthereumCheckpointCertificateV1` allows `<= 64` votes with `<= 16,384 B` sigs (`:194`) | Unreconciled with root profile cap (`25` active / `35` hard ceiling); allows arbitrary 16 KiB garbage signatures prior to scheme check. |
-| Ethereum receipt proof bounds | `crates/types/src/ethereum_bridge_types.rs:4-6, 205-249`; `crates/bridge/src/ethereum_receipt.rs:4-6, 684-715` | Duplicated private constants: `64` nodes × `64 KiB` + `1 MiB` receipt; **no total node byte cap**; `Vec<u8>` JSON serialization | Worst-case proof + certificate = `6,308,288 B` raw → **`25,233,152 B` JSON**, breaking `MAX_RPC_REQUEST_BYTES` (`8 MiB`), `MAX_PROFILE_COMMITTEE_FRAME_BYTES` (`4 MiB`), and `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3 MB`). |
-| RPC / HTTP edge / mempool limits | `crates/rpc_sdk/src/protocol_requests.rs:217, 235-241, 442-448`; `crates/node/src/rpc_http_edge.rs:119, 372-377`; `crates/node/src/rpc_cli.rs:1024-1036`; `crates/node/src/lifecycle_queries.rs:3322-3342`; `crates/node/src/lib.rs:326` | `8 MiB` RPC line; `4 MiB` profile HTTP edge & `check_asset_json_size`; `64 KiB` non-profile HTTP edge; `3,000,000 B` validator loop block cap | Non-monotonic limits allow 3.01–4.00 MiB asset transactions carrying bridge proofs to enter mempool yet never fit in a proposed block. |
-| Network message framing | `crates/network/src/lib.rs:215-284` | `frame_message` and `verify_message_payload` perform **no payload size check** before `Vec::with_capacity` and hashing | Disconnected from `transport_protocol.rs:1156-1162` (`MAX_PROFILE_FRAME_BYTES = 128 MiB` / `MAX_TRANSPORT_FRAME_BYTES = 4 MiB`). |
+| Path at the reference commit | What it checks |
+| --- | --- |
+| `types/src/validator_profile.rs:105-120,143-165,219-249` and `types/src/validator_profile/changes.rs:434-441` | Roster digest and council each stop at 35. Genesis checks the serving roster at height 1. Admission evaluates the change's first effective height. |
+| `ordering_fast/src/consensus_v2.rs:76-134` and `node/src/consensus_artifacts_compact.rs:305-360` | The node selects different constructors for root and legacy. Both reject empty or duplicate sets through a common helper, which has no upper count check. |
+| `types/src/compact_vote.rs:15-22,267-322,346-365` | V1 accepts committee sizes up to 1,024 and reserves vote storage before checking the remaining record bytes. |
+| `types/src/fastpay_recovery_types.rs:54-67,100-131` and `types/src/fastpay_compact_filing.rs:38-55,650-659` | Root launch and compact limits differ. Compact count checks allow up to 25, even when 17 suffice. |
+| `types/src/fastswap_types.rs:14-19,178-215,232-266` and `types/src/ethereum_bridge_types.rs:176-201` | FastSwap permits 4–64 members. Ethereum checks up to 64 ordered votes and a structural signature ceiling of 16,384 bytes before committee verification. |
+| `types/src/core_chain.rs:603-625,751-767` | A valid root genesis has both `root_account_hash` and `validator_profile` set. The 64 MiB local block-file limit requires a configured compact recovery height. Otherwise the local limit is 8 MiB. |
+| `mempool_dag/src/lib.rs:10,605-617,1235-1253` and `node/src/lib.rs:326-327` | Compact batch payload, reserved account capacity, escaped proposal bytes and transport frames have distinct budgets. Section 5 traces them. |
 
----
+## 3. Decision D1 — Unified validator profile limits
 
-## 3. Decision D1 — Unified `ValidatorProfileLimits` Single Source of Truth
+### 3.1 Normative Enforcement-Site Table
 
-### 3.1 Normative Constants & Derivation Model
+Add `ValidatorProfileLimits` in `types/src/validator_profile.rs`. Resolve it once using validated genesis, the committed governance schedule and the subject height (§7). Pass it explicitly through the named functions, changing their signatures where needed. Retain these names. Context-free shape checks alone never authorize admission. No default to the tip or the largest cap is permitted.
 
-Every committee-size and block-size bound MUST be derived from a single module in `crates/types/src/validator_profile.rs`. No crate may hardcode `35`, `25`, `64`, or `128` as an independent root-profile bound.
+Let F be the existing FastPay compact recovery height. On root chains A(h) is 7 before F or if F is absent, and 25 from F. U, B and C are the unified, bridge and compact vote V2 heights (§7). Each arrow means strictly before → at and after the named gate. An absent gate stays on the left. Other gates leave the row unchanged. An em dash means the path is unavailable. The historical V1 wire ceiling applies only when compact votes are enabled. Counts are inclusive maxima unless a range or equality is given.
+
+| Check site at the reference commit | Gate | Root profile | Legacy |
+| --- | --- | --- | --- |
+| `roster_digest` and `ValidatorGenesis::descriptor_digest` | Always | 35 roster and 35 council independently | — |
+| `ValidatorGenesis::validate` via `ValidatorGenesis::check_proofs` | F | A(1) serving validators | — |
+| `ValidatorChange::check` → `ValidatorChange::check_with_nonce` → `ValidatorEpoch::apply` | F | A(first_effective) on resulting membership, including pending changes | — |
+| `ValidatorGenesis::epoch_before_change` and `ValidatorGenesis::epoch_at` | U | Already admitted rows replay with structural maximum 25 → recheck each new effective row against A(first_effective), preserve earlier rows | — |
+| `validator_set_for_height` | F, U | Effective registered roster, A(h) throughout | No added count limit → 64 at U |
+| `ConsensusV2ValidatorSet::for_profile` → `ConsensusV2ValidatorSet::from_keys` | U | No constructor count ceiling → 35 for either vote suite | — |
+| `ConsensusV2ValidatorSet::try_new` → `ConsensusV2ValidatorSet::from_keys` | U | — | No constructor count ceiling → 64 |
+| `CompactVoteSet::from_base64`, `CompactVoteSet::decode`, `CompactVoteSet::encode` | C | V1 1,024 → V2 35 | V1 1,024 → V2 64 |
+| `ConsensusV2ValidatorSet::pack`, `ConsensusV2ValidatorSet::check_compact`, `CompactVoteSet::check_slot` | U, C | Exact roster match, n ≤ A(h), within codec ceiling | Match actual roster within codec ceiling, additionally ≤64 from U |
+| `block_votes_for_height`, `resolve_block_votes`, `precommit_reference`, `check_precommit_reference` | C | Reference the precommit at its slot limits, no extra vote set | Noncompact before compact start, then V1 1,024 → V2 64, exact roster match |
+| `prepare_next_fastpay_committee`, `execute_fastpay_recovery_governance_update_with_profile_rules_v1` | F | A(install height), 16 → 64 inputs for orders under the corresponding rules | 128 FastPay members, 2,048 inputs throughout, subject to membership checks |
+| `FastSwapCommitteeDomainV1::validate`, `FastSwapCommitteeV1::validate` | U | 4–64 → 4–25 | 4–64 throughout |
+| `FastLaneCheckpointCertificateV1::validate_canonical_order`, `verify_fastlane_checkpoint_certificate` | U | 64 → 25 vote slots, verified count q(n)…n | 64 slots, verified count q(n)…n |
+| `EthereumCheckpointCertificateV1::validate_canonical_order`, `verify_ethereum_checkpoint_certificate` | U, B | 64 → 25 slots at U, q(n)…n → exactly q(n) at B (≤17) | 64 slots, q(n)…n → exactly q(n) at B (≤43) |
+| `FastLanePrimaryTransactionV1::check_fastpay_filing_form`, `encode_compact_fastpay_filing`, `decode_compact_fastpay_filing` | F, U | Tags 9/10 forbidden before F, ≤25 witnesses from F until U, ≤17 from U | Tags 9/10 forbidden throughout |
+| `check_fastlane_primary_filing_form_at`, `admit_fastlane_primary_to_mempool`, `execute_fastlane_primary_transaction_with_compatibility` | F, U | When compact, q(n)…n → exactly q(n) at U for reveals and cancels. Tag 10 confirmed reveal permits zero (§4) | Tags 6/7 retain existing checks, no compact admission |
+| `EthereumExternalEventProofV1::validate_bounds`, `EthereumReceiptProofV1::validate_bounds`, `validate_proof_bounds`, `verify_ethereum_receipt_log` | B | V1 only (receipt 1,048,576, 64 nodes of 65,536 each) → V2 only (receipt 524,288, 24 nodes totaling ≤589,824, §5.2) | Same |
+| `read_http_request`, `handle_connection` | Software rollout | 4,194,304 body throughout | 65,536 default, 4,194,304 for V2 quotes on upgraded edges. Node requires B |
+| `handle_rpc_serve_connection`, `read_rpc_line_bounded`, `validate_rpc_serve_request_line_bounded` | Always | 4,194,304 request bytes excluding LF | 8,388,608 request bytes excluding LF |
+| `RpcRequest::validate_for_profiles`, `check_asset_json_size`, `asset_fee_quote`, `submit_signed_asset_transaction_json_to_mempool`, `admit_signed_asset_transaction_to_mempool` | B | 4,194,304 inner bytes → 2,097,152 for all assets | RPC quote 98,304, signed and node 131,072 → 2,097,152 for V2 carriers only |
+| `verified_external_log`, `verify_external_lane_lock`, `reference_for_batch`, `verify_batch_payload` | B | V1, ordinary 1,048,576 payload → V2, signed ≤2,097,152 and singleton rule (§5.3) | Same |
+| `reference_for_mixed_transactions_with_assets`, `check_account_budget_with_external_work` | B | 1,048,576 → 2,359,296 only for V2 singleton, reserve 262,144 throughout | Same payload budgets, no root reservation |
+| `json_escaped_string_len` in `handle_transport_block_proposal_line` and `handle_transport_block_vote_line` | Always | Fresh embedded batch ≤3,000,000 | Same |
+| `frame_message`, `verify_message_payload` | Always on upgraded nodes | Logical payload ≤134,217,727 plus complete frame check | Logical payload ≤4,194,303 plus complete frame check |
+| `transport_frame_limit_for_profile`, `read_transport_line_from`, `write_transport_frame_io` | Always | 134,217,728 complete wire bytes | 4,194,304 complete wire bytes |
+
+On root, the constructor ceiling is a structural guard before building the key map. A synthetic set of 26–35 may pass that guard. It cannot become the active roster. Check membership and registered keys at `validator_set_for_height` before construction. A suite retirement changes keys, never A(h). Reject use of the opposite chain's constructor.
+
+Additional source anchors for the table are `types/src/validator_profile/changes.rs:62-70,109-178,291-324`, `ordering_fast/src/consensus_v2/compact.rs:19-50`, `types/src/compact_vote.rs:418-458`, `node/src/fastpay_committee_prepare.rs:163,240-253`, `execution/src/owned_transfer_recovery.rs:2276-2289`, `types/src/fastswap_types.rs:1172-1195,2257-2268`, and `execution/src/fastswap_checkpoint.rs:153-188`. Sections 4–5 identify the admission and transport callers.
+
+### 3.2 Compile-time and genesis invariants
+
+Define the following proposed constants once. Make `FASTPAY_LAUNCH_COMMITTEE_CAP`, `FASTPAY_COMPACT_COMMITTEE_CAP`, `FASTSWAP_MAX_VALIDATORS` and `MAX_FASTPAY_RECOVERY_VALIDATORS` aliases of their corresponding bounds. Use separate legacy limits for consensus and auxiliary committees even though both are 64. Retain `COMPACT_VOTE_SET_MAX_COMMITTEE` for the V1 codec.
 
 ```rust
-// crates/types/src/validator_profile.rs
-
-/// Hard consensus, governance, and emergency SLH-DSA-SHA2-256s validator ceiling.
-/// Derived directly from MAX_PROFILE_BLOCK_BYTES (64 MiB) for a worst-case
-/// Consensus V2 view-change block carrying up to N prior prepare QCs plus TC,
-/// prepare QC, precommit QC, block certificate, proposal signature, and a 3 MB batch.
 pub const PROFILE_EMERGENCY_SLH_CEILING: usize = 35;
-
-/// Root-key profile governance council ceiling (SLH-DSA-SHA2-256s approvals).
 pub const PROFILE_GOVERNANCE_COUNCIL_CAP: usize = PROFILE_EMERGENCY_SLH_CEILING;
-
-/// Active validator & FastPay committee cap on the root-key profile prior to
-/// `fastpay_compact_recovery_activation_height`.
 pub const PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH: usize = 7;
-
-/// Active validator & unified committee cap on the root-key profile from
-/// `fastpay_compact_recovery_activation_height` while FASTSWAP_MAX_INTENT_BYTES
-/// remains 131,072 B and FastPay committee membership equals the active validator set.
 pub const PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT: usize = 25;
-
-/// Legacy non-root-profile bounds retained solely for historical replay compatibility.
+pub const LEGACY_CONSENSUS_CAP: usize = 64;
 pub const LEGACY_FASTSWAP_COMMITTEE_CAP: usize = 64;
 pub const LEGACY_FASTPAY_COMMITTEE_CAP: usize = 128;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValidatorProfileLimits {
-    pub root_profile: bool,
-    pub active_validator_cap: usize,
-    pub emergency_slh_ceiling: usize,
-    pub governance_council_cap: usize,
-    pub fastpay_committee_cap: usize,
-    pub fastpay_input_cap: usize,
-    pub auxiliary_committee_cap: usize, // FastSwap, Ethereum checkpoint, Uniswap proofs
-    pub compact_vote_max_committee: u16,
-    pub max_block_bytes: usize,
-    pub max_frame_bytes: usize,
-}
 ```
 
-#### Resolution Rule (`Genesis::validator_profile_limits_at(height: u64)`)
+Keep `MAX_PROFILE_BLOCK_BYTES` and `MAX_PROFILE_FRAME_BYTES` in `types/src/validator_profile.rs:13-16`, `MAX_NODE_TRANSPORT_FRAME_BYTES` and `MAX_VALIDATOR_LOOP_BLOCK_BYTES` in `node/src/lib.rs:326-327`, and `FASTSWAP_MAX_INTENT_BYTES` in `types/src/fastswap_types.rs:14`. Derive A and the input limit through `Genesis::fastpay_profile_rules_at`. Represent an absent historical constructor bound explicitly. Keep block-file selection in `Genesis::large_block_files`. Validate the schedule in §7 separately from these compile-time assertions.
 
-1. **Root-key profile (`genesis.validator_profile.is_some()` or `genesis.root_account_hash.is_some()`):**
-   - `emergency_slh_ceiling = PROFILE_EMERGENCY_SLH_CEILING` (`35`).
-   - `governance_council_cap = PROFILE_GOVERNANCE_COUNCIL_CAP` (`35`).
-   - `active_validator_cap = genesis.fastpay_profile_rules_at(height).committee_cap()` → **`7`** before `fastpay_compact_recovery_activation_height`, **`25`** at and after `fastpay_compact_recovery_activation_height`.
-   - `fastpay_committee_cap = active_validator_cap` (`7` or `25`), matching the existing invariant `"committee members must be exactly the active validators"` (`crates/node/src/fastpay_committee_prepare.rs:250-252`).
-   - `fastpay_input_cap = genesis.fastpay_profile_rules_at(height).input_cap()` (`16` or `64`).
-   - `auxiliary_committee_cap`:
-     - Before `unified_profile_bounds_v1_activation_height`: `LEGACY_FASTSWAP_COMMITTEE_CAP` (`64`) for historical replay.
-     - At and after `unified_profile_bounds_v1_activation_height`: `active_validator_cap` (`7` or `25`, strictly `<= 35`).
-   - `compact_vote_max_committee`:
-     - Before `compact_vote_v2_activation_height`: `COMPACT_VOTE_SET_MAX_COMMITTEE` (`1024`) in wire decoder, `active_validator_cap` in `ConsensusV2ValidatorSet::for_profile`.
-     - At and after `compact_vote_v2_activation_height`: `PROFILE_EMERGENCY_SLH_CEILING as u16` (`35`) in wire decoder and `active_validator_cap` in active roster admission.
-   - `max_block_bytes = MAX_PROFILE_BLOCK_BYTES` (`67,108,864 B` = 64 MiB); `max_frame_bytes = MAX_PROFILE_FRAME_BYTES` (`134,217,728 B` = 128 MiB).
-2. **Legacy non-root-profile (`genesis.validator_profile.is_none() && genesis.root_account_hash.is_none()`):**
-   - Retains `fastpay_committee_cap = 128`, `auxiliary_committee_cap = 64`, `fastpay_input_cap = MAX_OWNED_INPUTS_PER_TRANSFER` (`2,048`), `max_block_bytes = 8 * 1024 * 1024` (local JSON limit), and `max_frame_bytes = MAX_NODE_TRANSPORT_FRAME_BYTES` (`4,194,304 B`).
-   - From `unified_profile_bounds_v1_activation_height` (if ever set on a legacy chain), `ConsensusV2ValidatorSet::try_new` enforces `validators.len() <= LEGACY_FASTSWAP_COMMITTEE_CAP` (`64`), closing the unbounded `L11` gap in `crates/ordering_fast/src/consensus_v2.rs:102-120`.
+1. Require `7 ≤ 25 ≤ 35`. For each codec the all-member SLH sizing subtotal at 35 plus the batch is 57,273,204 B, below `floor(0.90 × 67,108,864) = 60,397,977`. This leaves 3,124,773 B for remaining serialization within that target and 9,835,660 B to the file limit. Test the complete serialization separately.
+2. Require the §4.4 compact reveal at q(25) to fit `floor(0.90 × 131,072) = 117,964`. It uses 116,078 B. A hypothetical q(35) = 24 would use 117,218 B for counted votes alone and 150,266 B total, exceeding the intent limit by 19,194 B. Raising A requires revisiting both the filing budget and committee coupling.
 
-### 3.2 Compile-Time & Genesis Safety Invariants
+### 3.3 Byte-math proof A — View-change sizing
 
-The following invariants MUST be enforced by `const` assertions in `crates/types/src/validator_profile.rs` and validated in `Genesis::validate()`:
+`verify_consensus_v2_commit` bounds prior prepare QCs by n (`ordering_fast/src/consensus_v2.rs:1264-1298`). Budget one timeout certificate, prepare QC, precommit QC and block certificate in addition, plus one proposal signature. For V1 use `L(v,s) = 54 + v × (5 + s)` and padded base64 `b(x) = 4 × ceil(x/3)` (`types/src/compact_vote.rs:82-84,346-348`). Each subtotal is `(n+4) × b(L(v,s)) + b(L(1,s))`. The proposal contributes 39,804 B for SLH or 6,248 B for ML-DSA-87. Add 3,000,000 B in the batch columns.
 
-1. `PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH <= PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT <= PROFILE_EMERGENCY_SLH_CEILING` (`7 <= 25 <= 35`).
-2. `PROFILE_EMERGENCY_SLH_CEILING` satisfies the worst-case emergency SLH-DSA view-change block bound:
-   $$\text{b64\_view\_change\_slh}(N, N) + \text{MAX\_VALIDATOR\_LOOP\_BLOCK\_BYTES} \le \lfloor 0.90 \times \text{MAX\_PROFILE\_BLOCK\_BYTES} \rfloor$$
-   Verified at $N = 35$: $54,273,204 + 3,000,000 = 57,273,204\text{ B} \le 60,397,977\text{ B}$ (`85.3%` of 64 MiB; `9,835,660 B` absolute headroom).
-3. `PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT` satisfies the worst-case 64-input FastPay compact filing bound with at least `10%` spare headroom:
-   $$\text{fastpay\_compact\_reveal\_worst\_case}(q(N_{\text{active}}), 64, 8, 4) \le \lfloor 0.90 \times \text{FASTSWAP\_MAX\_INTENT\_BYTES} \rfloor$$
-   Verified at $N_{\text{active}} = 25, q(25) = 17$: $116,078\text{ B} \le 117,964\text{ B}$ (`88.6%` of 128 KiB; `14,994 B` spare).
-4. **Why `25` and `35` are BOTH required and non-contradictory:** Raising `PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT` from `25` to `35` while keeping `FASTSWAP_MAX_INTENT_BYTES = 131,072 B` is mathematically impossible: at $N = 35$, minimal quorum is $q(35) = 24$, and 24 `ML-DSA-87` votes alone consume `117,218 B` worst-case, pushing a 64-input compact reveal to **`150,266 B`** (`+19,194 B` over `131,072 B`). Therefore:
-   - `25` is the active validator and unified committee ceiling for this protocol version.
-   - `35` is the hard emergency SLH-DSA block-size and governance-council ceiling.
-   - Any future governance or protocol upgrade raising the active validator cap above `25` (up to `35`) MUST simultaneously raise `FASTSWAP_MAX_INTENT_BYTES` (or decouple FastPay committee size from the consensus set) and pass the `const` invariant above.
+This conservative model budgets an independent block vote set. On root the block certificate actually references the precommit positions and ID (`node/src/consensus_artifacts_compact.rs:8-110`). Thus the model includes one extra set, worth 1,390,600 B in the all-35 SLH example. These exact component sums exclude JSON structure, reference metadata and other block fields. Measure the real root layout separately. V2 changes the header as shown in §6.4. All size columns are in bytes.
 
-### 3.3 Byte-Math Proof Table A — Emergency SLH-DSA & Active ML-DSA-87 View-Change Blocks
+| n | q(n) | One SLH set at q | SLH subtotal at q | With batch |
+| ---: | ---: | ---: | ---: | ---: |
+| 7 | 5 | 198,720 | 2,225,724 | 5,225,724 |
+| 25 | 17 | 675,472 | 19,628,492 | 22,628,492 |
+| 35 | 24 | 953,576 | 37,229,268 | 40,229,268 |
+| 38 | 26 | 1,033,036 | 43,427,316 | 46,427,316 |
+| 39 | 27 | 1,072,764 | 46,168,656 | 49,168,656 |
+| 40 | 27 | 1,072,764 | 47,241,420 | 50,241,420 |
+| 46 | 31 | 1,231,684 | 61,624,004 | 64,624,004 |
+| 47 | 32 | 1,271,412 | 64,881,816 | 67,881,816 |
+| 48 | 33 | 1,311,140 | 68,219,084 | 71,219,084 |
+| 64 | 43 | 1,708,436 | 116,213,452 | 119,213,452 |
 
-From `crates/types/src/compact_vote.rs:82-84` and `crates/ordering_fast/src/consensus_v2.rs:1277`, a worst-case Consensus V2 view-change block carries:
-- Up to $n$ distinct prior `Prepare` QCs (`commit.prior_qcs.len() <= n`),
-- `1` `TimeoutCertificate`, `1` `Prepare` QC, `1` `Precommit` QC, and `1` `BlockCertificate` → **$(n + 4)$ compact vote sets**,
-- `1` `ProposalSignature` (`1` vote: `39,804 B` base64 for SLH-DSA; `6,248 B` base64 for ML-DSA-87),
-- `1` transaction batch up to `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3,000,000 B`).
+| n | SLH subtotal at n | With batch | Margin to 67,108,864 | ML-DSA-87 subtotal at n |
+| ---: | ---: | ---: | ---: | ---: |
+| 7 | 3,099,784 | 6,099,784 | +61,009,080 | 482,592 |
+| 25 | 28,845,736 | 31,845,736 | +35,263,128 | 4,485,936 |
+| 35 | 54,273,204 | 57,273,204 | +9,835,660 | 8,439,296 |
+| 38 | 63,450,900 | 66,450,900 | +657,964 | 9,866,168 |
+| 39 | 66,668,992 | 69,668,992 | -2,560,128 | 10,366,496 |
+| 40 | 69,966,716 | 72,966,716 | -5,857,852 | 10,879,176 |
+| 46 | 91,421,004 | 94,421,004 | -27,312,140 | 14,214,648 |
+| 47 | 95,274,756 | 98,274,756 | -31,165,892 | 14,813,792 |
+| 48 | 99,207,964 | 102,207,964 | -35,099,100 | 15,425,288 |
+| 64 | 172,946,940 | 175,946,940 | -108,838,076 | 26,889,096 |
 
-One compact vote set of $v$ votes occupies $L_{\text{raw}}(v, s) = 54 + v \cdot (5 + s)$ raw bytes and $L_{\text{b64}}(v, s) = 4 \cdot \lceil L_{\text{raw}}(v, s) / 3 \rceil$ bytes in `BlockHeader` JSON (`CompactVoteSet::to_base64`, `compact_vote.rs:346-348`).
+In this V1 model with the batch, SLH first exceeds the file budget at 39 using all members and at 47 using quorum. Without it the corresponding counts are 40 and 48. A positive margin still has to cover all omitted fields. The 64-member all-vote example exceeds even the root frame budget.
 
-| Validators $n$ | Quorum $q(n)$ | 1 SLH Set ($q$ votes, b64) | $(n+4)$ SLH Sets ($q$ votes, b64) + Prop | Quorum SLH + 3 MB Batch | vs 64 MiB (`67,108,864 B`) | $(n+4)$ SLH Sets (all-$n$, b64) + Prop | All-$n$ SLH + 3 MB Batch | vs 64 MiB (`67,108,864 B`) | $(n+4)$ ML-DSA-87 Sets (all-$n$, b64) |
-| ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: | ---: |
-| 7 | 5 | 198,720 B | 2,225,724 B | 5,225,724 B | **PASS** (+61.88 MB) | 3,099,784 B | 6,099,784 B | **PASS** (+61.01 MB) | 482,592 B |
-| **25** | **17** | **675,472 B** | **19,628,492 B** | **22,628,492 B** | **PASS** (+44.48 MB) | **28,845,736 B** | **31,845,736 B** | **PASS** (+35.26 MB) | **4,485,936 B** |
-| **35** | **24** | **953,576 B** | **37,229,268 B** | **40,229,268 B** | **PASS** (+26.88 MB) | **54,273,204 B** | **57,273,204 B** | **PASS** (+9.84 MB) | **8,439,296 B** |
-| 38 | 26 | 1,033,036 B | 43,427,316 B | 46,427,316 B | PASS (+20.68 MB) | 63,450,900 B | 66,450,900 B | MARGINAL (+0.66 MB) | 9,854,264 B |
-| **39** | **27** | 1,072,764 B | 46,168,656 B | 49,168,656 B | PASS (+17.94 MB) | 66,668,992 B | **69,668,992 B** | **OVERFLOW (-2.56 MB)** | 10,351,704 B |
-| **40** | **27** | 1,072,764 B | 47,241,420 B | 50,241,420 B | PASS (+16.87 MB) | **69,966,716 B** | **72,966,716 B** | **OVERFLOW (-5.86 MB)** | 10,861,516 B |
-| 46 | 31 | 1,231,684 B | 61,624,004 B | 64,624,004 B | MARGINAL (+2.48 MB) | 91,421,004 B | 94,421,004 B | OVERFLOW (-27.31 MB) | 14,193,656 B |
-| **47** | **32** | **1,271,412 B** | **64,881,816 B** | **67,881,816 B** | **OVERFLOW (-0.77 MB)** | **95,274,756 B** | **98,274,756 B** | **OVERFLOW (-31.17 MB)** | **14,813,792 B** |
-| **48** | **33** | 1,311,140 B | **68,219,084 B** | **71,219,084 B** | **OVERFLOW (-4.11 MB)** | 99,207,964 B | 102,207,964 B | OVERFLOW (-35.10 MB) | 15,446,304 B |
-| 64 | 43 | 1,708,436 B | 116,213,452 B | 119,213,452 B | OVERFLOW (-52.10 MB) | 172,946,940 B | 175,946,940 B | OVERFLOW (-108.84 MB) | 26,889,096 B |
+## 4. Decision D2 — Deterministic FastPay quorum trim
 
-**Proof takeaways:**
-- At **$n = 47$**, even quorum-trimmed SLH-DSA vote sets plus a single 3 MB batch (`67,881,816 B`) overflow `MAX_PROFILE_BLOCK_BYTES` (`67,108,864 B`); at **$n = 48$**, quorum-trimmed SLH-DSA vote sets alone (`68,219,084 B`) overflow an empty block; at **$n = 64$**, all-$n$ SLH-DSA vote sets (`172.95 MB`) exceed even `MAX_PROFILE_FRAME_BYTES` (`134.22 MB`).
-- At **$n = 35$** (`PROFILE_EMERGENCY_SLH_CEILING`), both quorum-trimmed (`40.23 MB`, `40.1%` spare) and all-$n$ (`57.27 MB`, `14.7%` spare) view-change blocks fit strictly inside `64 MiB`, with two full blocks (`114.55 MB`) fitting inside `MAX_PROFILE_FRAME_BYTES` (`134.22 MB`) with `19.67 MB` spare.
-- Replacing hardcoded `35` in `validator_profile.rs:115, 163`, enforcing `active_validator_cap` in `ConsensusV2ValidatorSet::for_profile` (`consensus_v2.rs:85-100`), and capping `FastSwapCommitteeDomainV1::validate` (`fastswap_types.rs:251-266`) and `EthereumCheckpointCertificateV1::validate_canonical_order` (`ethereum_bridge_types.rs:176-201`) to `limits.auxiliary_committee_cap` closes every committee-size bypass simultaneously.
+### 4.1 Exact BFT quorum
 
----
+For n ≥ 1 use `q(n) = floor(2n/3) + 1 = n − floor((n−1)/3)`. See `bft_quorum_threshold` (`ordering_fast/src/lib.rs:343-351`), `FastPayRecoveryCommitteeV1::expected_quorum` (`types/src/fastpay_recovery_types.rs:326-328`), `types/src/fastswap_types.rs:258-262` and `types/src/compact_vote.rs:442-448`. Rounding 2n/3 up misses one vote when n is divisible by three. For example, q(6) = 5 and q(24) = 17. The root launch and compact maxima need 5 and 17 votes respectively.
 
-## 4. Decision D2 — Deterministic FastPay Quorum Trim Rule
+### 4.2 Deterministic quorum selection
 
-### 4.1 Exact BFT Quorum Formula (No `ceil(2n/3)` Off-By-One)
+Apply this algorithm to new reveals, cancellations and Ethereum checkpoint certificates before encoding, signing the wrapper or computing a transaction ID. Never rewrite an existing filing.
 
-Across `crates/ordering_fast/src/lib.rs:345`, `crates/types/src/fastpay_recovery_types.rs:326-328`, `crates/types/src/fastswap_types.rs:259`, and `crates/types/src/compact_vote.rs:445`, Post Fiat defines minimal BFT quorum for $n \ge 1$ validators as strictly greater than $2n/3$:
+1. Resolve the trusted order committee for a reveal, the attesting committee for a cancellation or the governed checkpoint committee. Check membership bounds, strictly increasing UTF-8 IDs, root, suite, epoch, domain and expected quorum. Use the actual committee length even when the profile permits more members. Never derive n from relay input.
+2. Set `MAX_TRIM_CANDIDATES = 2 × committee_len` using checked arithmetic. Count every supplied entry across sources, including duplicates, unknown signers and malformed entries. Check the complete count before sorting or verifying any candidate signature. Stream at most the limit plus one item under the input byte limits. Reject the entire oversized collection with `too_many_trim_candidates`, even if the prefix contains quorum. Never truncate. Maximum counts are 14 or 50 for root FastPay, 256 for legacy FastPay, and twice the applicable auxiliary cap for checkpoints. Also bound file counts before reading vote files.
+3. Skip malformed fields, unknown IDs and signatures of the wrong width. Normalize newly collected hex signatures to lowercase ASCII. Sort ascending by validator ID bytes, then normalized signature bytes (raw bytes for Ethereum). All signed data must match the intended statement.
+4. Skip an ID only if it already has a verified entry. Resolve its registered key, verify, and insert only on success. A smaller forged signature cannot displace a genuine response. For transfer and unwrap use `owned_transfer_v3_signing_bytes` or `owned_unwrap_v3_signing_bytes` with `OWNED_TRANSFER_CONTEXT_V3` or `OWNED_UNWRAP_CONTEXT_V3`. For cancellation check the attesting domain and epoch, order lock ID and inputs, shape and `verify_fastpay_cancel_attestation_v1`. For Ethereum use the exact checkpoint and vote context in §5.2.
+5. Stop at q(n) distinct valid members. Fail without submitting on exhaustion. Identical candidate sets produce identical selected bytes. Different valid subsets can still produce different IDs.
 
-$$q(n) = \left\lfloor \frac{2n}{3} \right\rfloor + 1 = n - \left\lfloor \frac{n - 1}{3} \right\rfloor$$
+### 4.3 Protocol, codec and client enforcement
 
-Implementations MUST NOT use $\lceil 2n/3 \rceil$: whenever $3 \mid n$ (e.g., $n = 6 \Rightarrow \lceil 12/3 \rceil = 4 \ne 5$; $n = 24 \Rightarrow \lceil 48/3 \rceil = 16 \ne 17$), $\lceil 2n/3 \rceil$ undercounts by 1 vote, causing valid certificates to be rejected as below quorum. For the active root-profile caps:
-- $n = 7 \Rightarrow q(7) = 5$
-- $n = 25 \Rightarrow q(25) = 17$
-- $n = 35 \Rightarrow q(35) = 24$
+Extend `select_quorum` and `build_fastpay_recovery_filing_in_form` (`rpc_sdk/src/fastpay_filing.rs:12-60,85-172`) to use the committee scheme, including legacy ML-DSA-65 in text form. The CLI, SDK, WASM, web wallet and extension must use the same selection. Route reveals and cancellations through `wallet_build_fastpay_recovery_filing` and confirmations through `wallet_build_fastpay_recovery_confirmation` in wallet callers. See `wallet_wasm/src/lib.rs:785-840`, `wallet-web/src/lib/tx-builder.js:516-632` and `wallet-extension/lib/reviewed-signing.js:201-202`. Only root at or after F selects compact form. `FastLanePrimaryTransactionV1::compacted` changes representation without selecting a quorum (`types/src/fastswap_types.rs:1219-1236`).
 
-### 4.2 Normative Deterministic Quorum-Trim Algorithm
+At U pass the count policy into the codec before per-item allocation. Retain historical `MAX_ITEMS` for older compact bytes. Enforce the actual committee quorum after resolution in admission, fresh proposals and execution (`node/src/mempool_proposals.rs:999-1047,5033-5055`, `execution/src/fastlane_primary.rs:105-148,340-437`). Reject a non-exact reveal or cancellation with `fastpay_filing_untrimmed_witnesses`. Zero attestations are allowed only for a Tag 10 confirmation backed by an already recorded reveal. Reject empty cancellations and empty reveals. Clients may trim before U without changing validation of previously filed transactions.
 
-Every FastPay recovery producer—`crates/rpc_sdk/src/fastpay_filing.rs`, `crates/rpc_sdk/src/bin/root_account.rs`, `crates/wallet_wasm/src/lib.rs`, `wallet-web/src/lib/tx-builder.js`, and `wallet-extension/lib/reviewed-signing.js`—MUST apply the following deterministic quorum-trim procedure before encoding or computing the filing transaction ID (`FastLanePrimaryTransactionV1::tx_id`):
+### 4.4 Byte-math proof B — FastPay compact filing
 
-1. **Validate committee & domain:** Verify `committee.validate()`, confirm `committee.validators` is strictly ascending by `validator_id` (UTF-8 byte order), and confirm `certificate.domain == committee.certificate_domain()` and `committee_epoch` matches.
-2. **Normalize signature spelling:** Convert every candidate `signature_hex` to lowercase ASCII (`make_ascii_lowercase()`), matching `fastpay_filing.rs:53-55`, so valid uppercase hex responses from RPC peers participate cleanly and encode in `HEX_EXPECTED` compact form (`fastpay_compact_filing.rs:143-152`) instead of bloating into `HEX_TEXT`.
-3. **Canonical total sort:** Sort all collected witness candidates `(validator_id, signature_hex)` ascending by `(validator_id.as_bytes(), signature_hex.as_bytes())` (`fastpay_filing.rs:20`).
-4. **Verify-before-dedup selection (anti-poisoning invariant):** Iterate through the sorted candidates maintaining `selected: Vec<W>`:
-   - If `selected.last().is_some_and(|prev| prev.validator_id == candidate.validator_id)`, skip (we already hold a **verified** witness for this validator).
-   - Binary-search `committee.validators` for `candidate.validator_id`; if absent, skip.
-   - Verify the full witness binding (for reveals: exact scheme signature over `owned_transfer_v3_signing_bytes` / `owned_unwrap_v3_signing_bytes` with `OWNED_TRANSFER_CONTEXT_V3` / `OWNED_UNWRAP_CONTEXT_V3`; for cancellations: `domain`, `committee_epoch`, `lock_id`, `inputs`, `validate_shape()`, and `verify_fastpay_cancel_attestation_v1`).
-   - Only if verification succeeds, push `candidate` into `selected`.
-   - Stop immediately when `selected.len() == committee.quorum` ($= q(n)$).
-   - **Critical security property:** Deduplicating *before* signature verification is forbidden. Because `selected` records only verified witnesses, a Byzantine relay that injects a lexicographically smaller forged signature `"0000..."` for an honest validator cannot shadow that validator's real signature.
-5. **Failure on under-quorum:** If the loop terminates with `selected.len() < committee.quorum`, return a deterministic error (`"only {found} valid distinct responses for quorum {quorum}"`) and do not submit.
+The sizing vector is an ML-DSA-87 transfer with 64 inputs, eight outputs, four memos, standard schemas, owner epoch present, computed lock ID, and expected-width packed lowercase hex. See `types/src/core_chain.rs:308-314` and `types/src/validator_profile.rs:6`. Use 64-byte chain and asset strings, 512 packed memo bytes and 255-byte IDs for the wide case. The typical case uses 32, 3, 256 and 12 respectively. These are explicit vector assumptions. In particular the 64-byte chain check at `types/src/core_chain.rs:811-817` is conditional. Continue enforcing the actual encoded size on all forms, including text fallbacks.
 
-### 4.3 Protocol, Codec & Client Enforcement Closure
+| Component (`types/src/fastpay_compact_filing.rs:143-313,331-408`) | Wide case | Bytes |
+| --- | --- | ---: |
+| Magic, tag, order kind | 17 + 1 + 1 | 19 |
+| Domain | 1 + 4 + 64 + 49 + 4 + 49 | 171 |
+| Recovery | 9 + 1 + 8 + 1 + 24 | 43 |
+| Inputs | 2 + 64 × (1 + 48 + 8) | 3,650 |
+| Outputs | 2 + 8 × (1 + 2,592 + 8 + 4 + 64) | 21,354 |
+| Fee and nonce | 8 + 8 | 16 |
+| Memos | 2 + 4 × 15 + 512 | 574 |
+| Owner key and signature | 1 + 2,592 + 1 + 4,627 | 7,221 |
+| Before the witness count | Sum | 33,048 |
 
-At `c845b0632`, `select_quorum` is optional for callers that build `FastLanePrimaryTransactionV1` directly or call `compacted()` (`fastswap_types.rs:1219`), and `wallet-web/src/lib/tx-builder.js:527` only trims when `rootProfile` is true. This spec closes all three gaps:
+Tag 9 adds `2 + V × (4,629 + id_bytes)` to 33,048 B wide or 32,272 B typical. For V > 0, Tag 10 adds another `8 + 2 + V` when domain and epoch match and every attestation uses the compact flag. A different shared domain or epoch adds its encoded fields. Zero attestations add only the submitted height beyond the empty counted vector.
 
-1. **Client/SDK/WASM universality:**
-   - Extend `build_fastpay_recovery_filing_in_form` (`crates/rpc_sdk/src/fastpay_filing.rs:85`) so it supports both `ACTIVE` (`ML-DSA-87`, root profile) and `ML-DSA-65` (legacy profile) committees, removing the `committee.scheme()? != ACTIVE` rejection on legacy chains when `compact = false`.
-   - Update `wallet-web/src/lib/tx-builder.js:526-541` and `wallet-extension/lib/reviewed-signing.js` to route **all** FastPay recovery reveals and cancel decisions (root-profile and legacy) through `wallet_build_fastpay_recovery_filing` so no client ever emits an untrimmed witness vector.
-   - Add a `build_fastpay_recovery_reveal_request` / `build_fastpay_recovery_decision_request` helper in `crates/rpc_sdk/src/protocol_requests.rs` that invokes `build_fastpay_recovery_filing_in_form` before JSON-RPC wrapping.
-2. **Height-gated protocol & compact codec exact-quorum bound (from `unified_profile_bounds_v1_activation_height`):**
-   - In `crates/types/src/fastpay_compact_filing.rs:38`, tighten `MAX_ITEMS` for Tag 9 reveals and Tag 10 cancel attestations from `FASTPAY_COMPACT_COMMITTEE_CAP` (`25`) to `FASTPAY_COMPACT_QUORUM_CAP = expected_quorum(FASTPAY_COMPACT_COMMITTEE_CAP)` (`17`) at the codec boundary (while preserving `25` when decoding historical blocks `< unified_profile_bounds_v1_activation_height`).
-   - In `crates/execution/src/fastlane_primary.rs` and `crates/node/src/mempool_proposals.rs`, at heights $\ge$ `unified_profile_bounds_v1_activation_height`, reject any compact Tag 9 reveal whose `votes.len() != committee.quorum` and any compact Tag 10 cancel decision whose `cancel_attestations.len()` is neither `0` (witness-free confirmation of an already-revealed order) nor `committee.quorum`, with error code `fastpay_filing_untrimmed_witnesses`.
-   - **Canonical ID determinism:** Because two different valid $q(n)$-subsets have different `tx_id` hashes (`fastpay_compact_filing.rs:6-7`), deterministic first-$q(n)$ sorted selection ensures honest concurrent submitters who observe the same set of validator responses produce byte-identical compact filings and identical `tx_id`s, preventing duplicate mempool churn.
+| V | Tag 9 typical | Tag 9 wide | Tag 10 shared, wide | Tag 9 wide base64 | Wide Tag 9 margin to 131,072 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 55,479 | 57,470 | 57,485 | 76,628 | +73,602 |
+| 7 | 64,761 | 67,238 | 67,255 | 89,652 | +63,834 |
+| 17 | 111,171 | 116,078 | 116,105 | 154,772 | +14,994 |
+| 20 | 125,094 | 130,730 | 130,760 | 174,308 | +342 |
+| 21 | 129,735 | 135,614 | 135,645 | 180,820 | -4,542 |
+| 22 | 134,376 | 140,498 | 140,530 | 187,332 | -9,426 |
+| 24 | 143,658 | 150,266 | 150,300 | 200,356 | -19,194 |
+| 25 | 148,299 | 155,150 | 155,185 | 206,868 | -24,078 |
 
-### 4.4 Byte-Math Proof Table B — FastPay Compact Filing (Tag 9 & Tag 10) vs `131,072 B`
+The 5- and 7-vote rows vary witness count on the same 64-input vector. Launch filings use tags 6/7 and at most 16 inputs. Counts above 17 are stress cases after U. At 17 the 154,772 B base64 value leaves 107,372 B for other JSON within `MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES`. Check the full request separately against `FASTPAY_RPC_JSON_FRAME_LIMIT` (528,384 B, `rpc_sdk/src/protocol_requests.rs:231-244`).
 
-Exact byte accounting from `crates/types/src/fastpay_compact_filing.rs:115-315` for a ceiling-sized root-profile `ML-DSA-87` Transfer order (`K = 64` inputs, `O = 8` outputs, `M = 4` memos, `FASTSWAP_MAX_INTENT_BYTES = 131,072 B`):
+## 5. Decision D3 — Bridge proof and frame bounds
 
-- **Fixed & order body (worst-case max-width fields: `chain_id = 64 B` [`core_chain.rs:814`], `asset = 64 B`, `memos = 512 B` [`core_chain.rs:312`], `validator_id = 255 B` [`validator_profile.rs:6`], computed `lock_id` flag `0`):**
-  - `MAGIC (17) + tag (1) + kind (1)` = `19 B`
-  - `domain`: `1 + (4 + 64) + 49 + 4 + 49` = `171 B`
-  - `recovery`: `9 + 1 + 8 + 1 + 24` = `43 B`
-  - `inputs (64)`: `2 + 64 × (1 + 48 + 8)` = `3,650 B`
-  - `outputs (8)`: `2 + 8 × (1 + 2,592 + 8 + 4 + 64)` = `21,354 B`
-  - `fee (8) + nonce (8)` = `16 B`
-  - `memos (4)`: `2 + 4 × 15 + 512` = `574 B`
-  - `owner_pubkey (1 + 2,592) + owner_signature (1 + 4,627)` = `7,221 B`
-  - **Order subtotal (worst-case):** **`33,048 B`** (typical with `chain_id = 32 B`, `asset = 3 B`, `memos = 256 B`: **`32,272 B`**).
-- **Per-vote record (`fastpay_compact_filing.rs:268-278`):** `1 + id_len + 1 + 4,627 = 4,629 + id_len` (`4,884 B` worst-case at `id_len = 255`; `4,641 B` typical at `id_len = 12`).
-- **Tag 10 Cancel Decision delta (`fastpay_compact_filing.rs:279-314, 400`):** adds `submitted_at_height (8) + shared_header_flags (2) + V × compact_flag (1)` = `10 + V` bytes over Tag 9.
+### 5.1 What the baseline limits measure
 
-| Witness Count $V$ | Scenario | Tag 9 Typical (`id=12`) | Tag 9 Worst-Case (`id=255`) | Tag 10 Worst-Case (`id=255`) | Base64 JSON (Tag 9 Worst) | Headroom vs `131,072 B` (Worst) | Verdict |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| 5 | Launch quorum $q(7)$ | 55,479 B | 57,470 B | 57,485 B | 76,628 B | +73,602 B (+56.2%) | **FITS** |
-| 7 | Launch full $n=7$ | 64,761 B | 67,238 B | 67,255 B | 89,652 B | +63,834 B (+48.7%) | **FITS** |
-| **17** | **Compact quorum $q(25)$ (Normative)** | **111,171 B** | **116,078 B** | **116,105 B** | **154,772 B** | **+14,994 B (+11.4%)** | **FITS (>10% margin)** |
-| 20 | Untrimmed partial | 125,094 B | 130,730 B | 130,760 B | 174,308 B | +342 B (+0.3%) | MARGINAL |
-| **21** | **Untrimmed partial** | 129,735 B | **135,614 B** | **135,645 B** | 180,820 B | **-4,542 B** | **OVERFLOW (worst)** |
-| **22** | **Untrimmed partial** | **134,376 B** | **140,498 B** | **140,530 B** | 187,332 B | **-9,426 B** | **OVERFLOW (all)** |
-| **24** | **Quorum of $n=35$ ($q(35)$)** | **143,658 B** | **150,266 B** | **150,300 B** | 200,356 B | **-19,194 B** | **OVERFLOW (all)** |
-| **25** | **Untrimmed full $n=25$** | **148,299 B** | **155,150 B** | **155,185 B** | 206,868 B | **-24,078 B** | **OVERFLOW (all)** |
+The four carriers are the three optional `external_event_proof` fields and the required external-lane `proof` in `types/src/transactions_mempool_receipts.rs:3716-3725,3769-3776,3812-3828,3959-3968`. An absent optional proof stays subject to the existing operation and route rules. This change never allows an absent proof where verification requires one.
 
-At $V = 17$, the base64-encoded JSON body (`154,772 B` + ~200 B wrapper = `~155 KiB`) also fits cleanly inside `MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES` (`262,144 B`, `protocol_requests.rs:231`) with `107 KiB` (`40.9%`) spare and inside `FASTPAY_RPC_JSON_FRAME_LIMIT` (`528,384 B`, `protocol_requests.rs:244`) with `373 KiB` (`70.7%`) spare.
+The V1 receipt and node limits are duplicated in `types/src/ethereum_bridge_types.rs:4-6,176-249` and `bridge/src/ethereum_receipt.rs:4-6,684-715`. The original decimal-array stress calculation uses the following component sizes.
 
----
-
-## 5. Decision D3 — Bounded Ethereum Bridge Proof Envelope & Network Frame Enforcement
-
-### 5.1 Root Cause of the Bridge RPC & Block-Loop Size Inversion
-
-At `c845b0632`, `EthereumExternalEventProofV1` (`crates/types/src/ethereum_bridge_types.rs:239-243`) is embedded inside `PftlUniswapDestinationConsumeOperation`, `PftlUniswapRefundSourceOperation`, `PftlUniswapReturnImportOperation` (`crates/types/src/transactions_mempool_receipts.rs:3724, 3775, 3827`), and `ExternalLaneReleaseOperationV1` (`:3967`), all submitted via `SignedAssetTransaction` JSON (`mempool_submit_signed_asset_transaction`, `asset_fee_quote`). Four separate flaws combine:
-
-1. **Duplicated unbounded proof constants:** `ETHEREUM_RECEIPT_PROOF_MAX_NODES = 64`, `ETHEREUM_RECEIPT_PROOF_MAX_NODE_BYTES = 64 KiB`, and `ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES = 1 MiB` are duplicated as private constants in `crates/bridge/src/ethereum_receipt.rs:4-6`, with **no aggregate node-bytes cap**.
-2. **Arbitrary `16 KiB` checkpoint signature bound & 64-vote cap:** `EthereumCheckpointCertificateV1::validate_canonical_order` (`ethereum_bridge_types.rs:178, 194`) allows up to `64` votes of `16,384 B` each (`1,064,896 B`), even though `ML-DSA-87` is `4,627 B` and `ML-DSA-65` is `3,309 B`.
-3. **4× `Vec<u8>` JSON decimal-array expansion:** `receipt_rlp: Vec<u8>`, `proof_nodes_rlp: Vec<Vec<u8>>`, and `signature: Vec<u8>` serialize via default `serde_json` as `[0,255,...]`, expanding raw bytes by **3.57× average / 4.00× worst-case**. The legal raw worst-case (`6,308,288 B`) explodes to **`25,233,152 B` JSON**—3.01× `MAX_RPC_REQUEST_BYTES` (`8 MiB`), 6.02× `MAX_PROFILE_COMMITTEE_FRAME_BYTES` (`4 MiB`), and 8.41× `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3,000,000 B`).
-4. **Mempool-vs-proposer cap inversion:** Even a smaller `3.5 MiB` JSON proof passes `rpc-serve` (`8 MiB`), `rpc-http-edge` (`4 MiB` on profile, `rpc_http_edge.rs:373`), and `check_asset_json_size` (`4 MiB` on profile, `lifecycle_queries.rs:3331`), entering mempool where it can **never be proposed** because `MAX_VALIDATOR_LOOP_BLOCK_BYTES` is `3,000,000 B` (`crates/node/src/lib.rs:326`).
-
-### 5.2 Normative Monotonic Nesting Invariant & V2 Wire Envelope
-
-Every layer of the bridge proof pipeline MUST satisfy the strict monotonic inequality:
-
-$$\text{Raw Proof+Cert} \le 1{,}310{,}720\text{ B} < \text{V2 Base64 Tx JSON} \le 1{,}820{,}000\text{ B} < \text{MAX\_VALIDATOR\_LOOP\_BLOCK\_BYTES}\ (3{,}000{,}000\text{ B}) < \text{MAX\_PROFILE\_COMMITTEE\_FRAME\_BYTES}\ (4{,}194{,}304\text{ B}) < \text{MAX\_RPC\_REQUEST\_BYTES}\ (8{,}388{,}608\text{ B})$$
-
-#### Normative V2 Bounds (`crates/types/src/ethereum_bridge_types.rs`, single source of truth imported by `crates/bridge/src/ethereum_receipt.rs`)
-
-1. **Remove private duplicate constants** `MAX_PROOF_NODES`, `MAX_NODE_BYTES`, and `MAX_RECEIPT_BYTES` from `crates/bridge/src/ethereum_receipt.rs:4-6`; import all bounds exclusively from `postfiat_types`.
-2. **Tighten MPT & receipt bounds (height-gated at `bridge_proof_bounds_v1_activation_height`):**
-   - `ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES_V2: usize = 512 * 1024` (`524,288 B` = 512 KiB). Ethereum bridge Lock/Consume/ReturnBurn receipts are 1–8 KiB; 512 KiB provides >64× headroom for complex router logs while cutting the 1 MiB cap in half.
-   - `ETHEREUM_RECEIPT_PROOF_MAX_NODES_V2: usize = 24`. In Ethereum's Receipts MPT, keys are RLP-encoded `u64` transaction indices (at most 9 bytes = 18 nibbles), so any valid path has at most 19 nodes; 24 provides 5 nodes of structural headroom while cutting the 64-node budget by 62.5%.
-   - `ETHEREUM_RECEIPT_PROOF_MAX_INTERNAL_NODE_BYTES_V2: usize = 2_048`. Every non-terminal Ethereum MPT branch node has 17 slots of at most 32-byte keccak hashes (`<= 564 B` RLP) and every extension node is `<= 68 B`; 2,048 B covers every non-terminal node with >3.6× margin.
-   - `ETHEREUM_RECEIPT_PROOF_MAX_TOTAL_NODE_BYTES_V2: usize = 576 * 1024` (`589,824 B`). Accommodates 1 terminal leaf/branch carrying a full `524,288 B` receipt plus up to 23 internal nodes (`<= 47,104 B`) plus RLP framing.
-   - `ETHEREUM_EXTERNAL_EVENT_PROOF_MAX_RAW_BYTES_V2: usize = 1_280 * 1024` (`1,310,720 B` = 1.25 MiB). Hard aggregate cap on `receipt_rlp.len() + sum(node.len()) + sum(vote.validator_id.len() + vote.signature.len()) + checkpoint_fixed_bytes`.
-3. **Checkpoint certificate bounds & deterministic quorum trim:**
-   - Replace the hardcoded `FASTSWAP_MAX_VALIDATORS` check in `EthereumCheckpointCertificateV1::validate_canonical_order` (`ethereum_bridge_types.rs:178`) with `limits.auxiliary_committee_cap` (`25` on compact root profile, `7` pre-compact, `64` on legacy non-profile).
-   - Replace the `vote.signature.len() > 16 * 1024` ceiling (`ethereum_bridge_types.rs:194`) with an exact signature-width check against `committee.domain.signature_scheme()?.signature_len()` (`4,627 B` for `ML-DSA-87`, `3,309 B` for `ML-DSA-65`) during verification and `<= ACTIVE.signature_len()` (`4,627 B`) in `validate_bounds_v2()`.
-   - Checkpoint certificate builders (`crates/node/src/ethereum_checkpoint_signing.rs`) MUST trim collected checkpoint votes to exact minimal BFT quorum $q(n)$ using the identical verify-before-dedup ascending `(validator_id, signature)` rule of Section 4.2. From `bridge_proof_bounds_v1_activation_height`, `verify_ethereum_checkpoint_certificate` enforces `certificate.votes.len() == usize::from(committee.domain.quorum)`.
-4. **Canonical Base64 Wire Encoding (`EthereumExternalEventProofV2`):**
-   - Introduce `EthereumExternalEventProofV2` (and `EthereumReceiptProofV2`, `EthereumCheckpointVoteV2`) using the same strict padded-base64 serde codec as `fastpay_compact_filing::base64_bytes` (`fastpay_compact_filing.rs:819-852`: standard padded base64, canonical round-trip check, pre-decode length check before allocating).
-   - Commitment domain separation: `EthereumExternalEventProofV2::commitment()` hashes the identical canonical binary payload as V1 under domain `"postfiat.ethereum.external-event-proof.v2"`, while historical V1 proofs `< bridge_proof_bounds_v1_activation_height` continue hashing under `"postfiat.ethereum.external-event-proof.v1"`.
-   - From `bridge_proof_bounds_v1_activation_height`, mempool admission and block execution accept only `EthereumExternalEventProofV2` (rejecting legacy `Vec<u8>` V1 JSON proofs with `ethereum_proof_v1_retired`), while historical replay `< bridge_proof_bounds_v1_activation_height` continues verifying V1.
-5. **Cross-layer RPC & mempool limit alignment:**
-   - Introduce `MAX_BRIDGE_PROOF_TX_JSON_BYTES: usize = 2_097_152` (`2 MiB`) in `crates/rpc_sdk/src/protocol_requests.rs` and `crates/node/src/lifecycle_queries.rs`.
-   - For `SignedAssetTransaction` / `AssetTransactionOperation` carrying `EthereumExternalEventProofV2`, enforce `<= MAX_BRIDGE_PROOF_TX_JSON_BYTES` (`2 MiB`) uniformly in `protocol_requests.rs`, `rpc_http_edge.rs`, `rpc_cli.rs`, and `lifecycle_queries.rs:check_asset_json_size` (on both profile and non-profile chains once activated), eliminating the `4 MiB` mempool vs `3 MB` block-loop inversion.
-
-### 5.3 Byte-Math Proof Table C — Bridge Proof Envelope Across Every Wire & Block Gate
-
-| Configuration | Receipt Max | Proof Nodes Max | Checkpoint Votes Raw | Total Raw Bytes | Wire JSON Size (`+64 KiB` Tx & Sig Wrapper) | Headroom vs `3,000,000 B` Loop Cap | Headroom vs `4 MiB` Edge / Mempool | Headroom vs `8 MiB` `MAX_RPC_REQUEST_BYTES` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline V1 worst-case (`Vec<u8>` 4×)** | 1,048,576 B | 4,194,304 B | 1,064,896 B (64×16K) | 6,308,288 B | **25,298,688 B** | **-22,298,688 B (FAIL)** | **-21,104,384 B (FAIL)** | **-16,910,080 B (FAIL)** |
-| **Baseline V1 ML-DSA-87 $q=17$ (`Vec<u8>` 4×)** | 1,048,576 B | 4,194,304 B | 82,994 B | 5,326,386 B | **21,371,080 B** | **-18,371,080 B (FAIL)** | **-17,176,776 B (FAIL)** | **-12,982,472 B (FAIL)** |
-| **Hardened V2 — Root $n=25, q=17$ (ML-DSA-87)** | **524,288 B** | **589,824 B** | **82,994 B** | **1,197,618 B** | **1,662,360 B** | **+1,337,640 B (44.6%)** | **+2,531,944 B (60.4%)** | **+6,726,248 B (80.2%)** |
-| Hardened V2 — Root $n=25$, all-25 (ML-DSA-87) | 524,288 B | 589,824 B | 122,050 B | 1,236,674 B | 1,714,436 B | +1,285,564 B (42.9%) | +2,479,868 B (59.1%) | +6,674,172 B (79.6%) |
-| Hardened V2 — Ceiling $n=35, q=24$ (ML-DSA-87) | 524,288 B | 589,824 B | 117,168 B | 1,231,792 B | 1,707,928 B | +1,292,072 B (43.1%) | +2,486,376 B (59.3%) | +6,680,680 B (79.6%) |
-| Hardened V2 — Legacy $n=64, q=43$ (ML-DSA-65) | 524,288 B | 589,824 B | 153,252 B | 1,267,876 B | 1,756,040 B | +1,243,960 B (41.5%) | +2,438,264 B (58.1%) | +6,632,568 B (79.1%) |
-
-Even if a pre-retirement V1 JSON relay transmits a proof bounded by `ETHEREUM_EXTERNAL_EVENT_PROOF_MAX_RAW_BYTES_V2` (`1,310,720 B`) in `Vec<u8>` array form (4.0× worst case = `5,308,416 B`), it stays strictly below `MAX_RPC_REQUEST_BYTES` (`8,388,608 B`) by `3,080,192 B`.
-
-### 5.4 Network Frame Length Enforcement (`crates/network/src/lib.rs`)
-
-At `c845b0632`, `crates/network/Cargo.toml` depends only on `postfiat-crypto-provider`, `serde`, and `serde_json`, and `crates/network/src/lib.rs:215-284` hashes arbitrary-length payloads without checking `MAX_PROFILE_FRAME_BYTES` (`134,217,728 B`) or `MAX_NODE_TRANSPORT_FRAME_BYTES` (`4,194,304 B`).
-
-#### Normative Changes to `crates/network/src/lib.rs`
-
-1. Add `postfiat-types = { path = "../types" }` to `crates/network/Cargo.toml` (no cycle: `crates/types` does not depend on `crates/network`), and re-export:
-   - `pub const MAX_PROFILE_FRAME_BYTES: usize = postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES;` (`134,217,728 B`, 128 MiB).
-   - `pub const MAX_LEGACY_FRAME_BYTES: usize = 4 * 1024 * 1024;` (`4,194,304 B`, 4 MiB, matching `postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES` at `crates/node/src/lib.rs:327`).
-2. Add bounded framing entry points and harden existing functions:
-   - `pub fn frame_message_with_limit(domain: &NetworkDomain, from: impl Into<String>, to: Option<String>, topic: impl Into<String>, payload: &[u8], max_frame_bytes: usize) -> Result<FramedMessage, NetworkError>`:
-     - Rejects `max_frame_bytes == 0 || max_frame_bytes > MAX_PROFILE_FRAME_BYTES` (`"invalid network frame limit"`).
-     - Rejects `payload.len() > max_frame_bytes` **before** calling `network_payload_hash` or allocating `preimage` (`"network payload of {len} bytes exceeds frame limit of {max_frame_bytes} bytes"`).
-     - Rejects `from.is_empty() || from.len() > MAX_VALIDATOR_ID_BYTES`, `to.as_ref().is_some_and(|t| t.is_empty() || t.len() > MAX_VALIDATOR_ID_BYTES)`, and `topic.is_empty() || topic.len() > 255`.
-   - `pub fn frame_message(...)` delegates to `frame_message_with_limit(..., MAX_PROFILE_FRAME_BYTES)` so no existing caller can allocate >128 MiB.
-   - `pub fn verify_message_payload_with_limit(domain: &NetworkDomain, message: &FramedMessage, payload: &[u8], max_frame_bytes: usize) -> bool`:
-     - Immediately returns `false` (zero allocations) if `max_frame_bytes == 0 || max_frame_bytes > MAX_PROFILE_FRAME_BYTES`, or `payload.len() > max_frame_bytes`, or `message.payload_len != payload.len() as u64`, or `message.payload_len > max_frame_bytes as u64`.
-     - Only then computes `network_payload_hash` and compares `payload_hash` and `message_id`.
-   - `pub fn verify_message_payload(...)` delegates to `verify_message_payload_with_limit(..., MAX_PROFILE_FRAME_BYTES)`.
-   - Transport callers in `crates/node/src/transport_protocol.rs` pass `transport_frame_limit_for_profile(profile) as usize` (`128 MiB` on profile chains, `4 MiB` on legacy chains) to `frame_message_with_limit` and `verify_message_payload_with_limit`, uniting TCP line limits (`transport_protocol.rs:1156-1162, 1301-1347`) with `FramedMessage` envelope validation.
-
----
-
-## 6. Decision D4 — Compact Vote Codec Versioned Width Extensibility (`CompactVoteSet` v2)
-
-### 6.1 Problem Statement (`crates/types/src/compact_vote.rs`)
-
-`CompactVoteSet` v1 (`COMPACT_VOTE_SET_VERSION = 0x01`, `compact_vote.rs:15`) hardcodes:
-- A 54-byte header (`version:1 | kind:1 | committee_root:48 | committee_size:2 | vote_count:2`),
-- A 5-byte per-vote prefix (`signer_position:2 | scheme_tag:1 | sig_len:2`),
-- Static validation `length == scheme.signature_len()` against the compiled global enum (`:225-232, 315-322`),
-- Unprofiled `committee_size <= 1024` (`:22, 280`) with `Vec::with_capacity(usize::from(count))` (`:293`) before checking remaining buffer bytes.
-
-If a future cryptographic upgrade introduces a >65,535 B signature scheme (e.g., composite hybrid or stateless hash-based parameter sets exceeding `u16::MAX`), or updates allowed schemes/widths, V1 cannot express >64 KiB lengths and cannot version its width table without breaking historical replay or introducing cross-height acceptance ambiguity.
-
-### 6.2 Normative V1 Freeze & V2 Wire Layout
-
-1. **Immutable V1 Freeze (`0x01`):**
-   - `COMPACT_VOTE_SET_VERSION_V1 = 0x01` is frozen permanently with its exact 4-entry width table:
-     `{ 0x01 (MlDsa65): 3_309, 0x02 (MlDsa87): 4_627, 0x03 (SlhDsaSha2_256s): 29_792, 0x04 (SlhDsaShake256s): 29_792 }`, `u16be` length field, and `max_committee = 1024`.
-   - No scheme tag or width in V1 may ever be added, removed, or modified. All blocks at `height < compact_vote_v2_activation_height` continue encoding/decoding V1 byte-for-byte.
-2. **Version 2 Wire Format (`COMPACT_VOTE_SET_VERSION_V2 = 0x02`):**
-   - **Header (`55 bytes`, +1 byte over V1):**
-     - Byte `0`: `version = 0x02` (`u8`)
-     - Byte `1`: `codec_profile_id` (`u8`)
-     - Byte `2`: `kind` (`CompactVoteSetKind::tag()`, `0x01..=0x05`)
-     - Bytes `3..51`: `committee_root` (`[u8; 48]`)
-     - Bytes `51..53`: `committee_size` (`u16be`)
-     - Bytes `53..55`: `vote_count` (`u16be`)
-   - **Immutable `codec_profile_id` Registry:**
-
-| `codec_profile_id` | Name | `sig_len` Wire Width | Per-Vote Overhead | Max Sig Bytes | Allowed Scheme Width Table (Immutable per Profile ID) |
-| :---: | :--- | :---: | ---: | ---: | :--- |
-| `0x01` | `STD_U16` | `u16be` (2 B) | `5 B` (`pos:2 \| tag:1 \| len:2`) | `29,792 B` | `{ 0x01: 3_309, 0x02: 4_627, 0x03: 29_792, 0x04: 29_792 }` |
-| `0x02` | `EXT_U32` | `u32be` (4 B) | `7 B` (`pos:2 \| tag:1 \| len:4`) | `262,144 B` | Inherits `0x01..=0x04` plus any future height-gated tags `0x05..=0x7F` registered via new protocol activation; old tags remain immutable |
-
-   - **No mutation rule:** A future signature scheme MUST receive a fresh `scheme_tag` (`>= 0x05`) and—if it alters the allowed set—a new height-gated activation entry in `CompactVoteDecodePolicy`. An existing `(codec_profile_id, scheme_tag) -> exact_len` mapping is immutable forever.
-   - **Non-malleability rule for `STD_U16` vs `EXT_U32`:** For schemes in `0x01..=0x04` (`ML-DSA-65`, `ML-DSA-87`, `SLH-DSA-256s`), V2 writers MUST emit `codec_profile_id = 0x01` (`STD_U16`) and decoders MUST reject `codec_profile_id = 0x02` when all votes use tags `0x01..=0x04` (`CompactVoteSetError::NonCanonicalProfile`). Thus every vote set has **exactly one** canonical encoding and one `append_id_field` digest (`compact_vote.rs:452-458`).
-
-### 6.3 Height-Gated `CompactVoteDecodePolicy` & Pre-Allocation Hardening
-
-```rust
-// crates/types/src/compact_vote.rs
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactVoteDecodePolicy {
-    pub expected_version: u8,          // 0x01 pre-activation; 0x02 from compact_vote_v2_activation_height
-    pub max_committee: u16,            // 1024 (V1 replay) or 35 (V2 root profile) / 64 (V2 legacy)
-    pub allow_ext_u32_profile: bool,   // false until an extended scheme tag >= 0x05 is activated
-}
+```text
+1,048,576 + 64 × 65,536 + 64 × (255 + 16,384) + 512 = 6,308,288 B
+4 × 6,308,288 = 25,233,152 B
 ```
 
-`CompactVoteSet::decode_with_policy(bytes: &[u8], policy: CompactVoteDecodePolicy)` enforces:
-1. **Exact version match:** `bytes[0] != policy.expected_version` fails immediately with `UnsupportedVersion(bytes[0])`. At `height >= compact_vote_v2_activation_height`, V1 (`0x01`) is refused so an attacker cannot malleate `certificate_id` by re-encoding a V2 vote set as V1.
-2. **Profile committee cap:** `committee_size == 0 || committee_size > policy.max_committee` fails before any vote loop.
-3. **Pre-allocation lower-bound check:** Compute `min_record_bytes = record_overhead + min_sig_len_for_profile` (`5 + 3_309 = 3_314 B` for `STD_U16`) and verify `usize::from(count).checked_mul(min_record_bytes).is_some_and(|min| remaining >= min)` **before** calling `Vec::with_capacity(usize::from(count))`. An attacker sending a 55-byte header claiming `count = 35` (or `1024`) triggers zero heap allocation.
-4. **Scheme-table lookup:** Look up `expected_len` from `(version, codec_profile_id, scheme_tag)`—never from a mutable global table—and reject mismatched lengths or trailing bytes (`!rest.is_empty()`).
+This comparison uses 255-byte IDs and a 512-byte checkpoint allowance. For k > 0 a decimal byte array costs up to `4k + 1` bytes including brackets. IDs are strings, V1 allows up to 4,096 ID bytes, and punctuation costs extra. The comparison is neither an exact serialized transaction nor proof that such a transaction can be committed. In particular, V1 commitment uses `Encoder::fixed` with the 131,072 B FastSwap limit and the optional operation helper has a fallback hash (`types/src/ethereum_bridge_types.rs:251-279`, `types/src/fastswap_types.rs:2378-2416`, `types/src/transactions_mempool_receipts.rs:4014-4031`).
 
-### 6.4 Byte-Math Proof Table D — Compact Vote Set V1 vs V2 Overhead
+A profile asset string can pass a 4 MiB length check even when it cannot fit an ordinary 1 MiB batch or the 3,000,000 B fresh proposal budget. Other validation can still refuse it. Passing a length check alone does not prove acceptance.
 
-| Vote Set | V1 Raw (`0x01`) | V1 Base64 | V2 `STD_U16` (`0x02/0x01`) Raw | V2 `STD_U16` Delta | V2 `EXT_U32` (`0x02/0x02`) Raw | V2 `EXT_U32` Delta |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ML-DSA-87`, $n=25, q=17$ | 78,798 B | 105,064 B | 78,799 B | **+1 B** | 78,833 B | +35 B |
-| `ML-DSA-87`, $n=35, q=24$ | 111,222 B | 148,296 B | 111,223 B | **+1 B** | 111,271 B | +49 B |
-| `SLH-DSA-256s`, $n=25, q=17$ | 506,603 B | 675,472 B | 506,604 B | **+1 B** | 506,638 B | +35 B |
-| `SLH-DSA-256s`, $n=35, q=24$ | 715,182 B | 953,576 B | 715,183 B | **+1 B** | 715,231 B | +49 B |
-| `SLH-DSA-256s`, $n=35$, all-35 | 1,042,949 B | 1,390,600 B | 1,042,950 B | **+1 B** | 1,043,020 B | +71 B |
+### 5.2 V2 proof format and bounds
 
-For all currently deployed schemes (`ML-DSA-65`, `ML-DSA-87`, `SLH-DSA-SHA2-256s`), V2 `STD_U16` adds exactly **1 byte** per vote set (+39 B total across a worst-case 35-validator view-change block = `0.00006%` of 64 MiB).
+At B use proposed `EthereumExternalEventProofV2` for every present proof. Retain V1 field names, order and nesting, prepend numeric `"version":2` to the proof object, and replace only `receipt_rlp`, individual `proof_nodes_rlp` elements and vote `signature` values with canonical padded standard base64 strings. Use compact UTF-8 JSON with struct order and decimal integers as emitted by the reference serializer. Reject duplicate or unknown fields, alternate encodings and noncanonical round trips for V2. Preserve fixed checkpoint byte arrays as decimal arrays. For V1 preserve the original schema, validation, commitment and replay bytes.
 
----
+Define these proposed constants in `types/src/ethereum_bridge_types.rs`. Import the V1 and V2 limits in `bridge/src/ethereum_receipt.rs`. Keep the existing V1 methods for earlier heights. Add `EthereumExternalEventProofV2::validate_bounds` for §5.2 and dispatch by policy before any V1-only validation. Never pass a V2 leaf back through the V1 65,536 B node check.
 
-## 7. Height-Gated Activation, Historical Replay & Rollout Sequencing
+| V2 constant | Inclusive bound |
+| --- | ---: |
+| `ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES_V2` | 524,288 |
+| `ETHEREUM_RECEIPT_PROOF_MAX_NODES_V2` | 24 |
+| `ETHEREUM_RECEIPT_PROOF_MAX_INTERNAL_NODE_BYTES_V2` | 2,048 |
+| `ETHEREUM_RECEIPT_PROOF_MAX_TOTAL_NODE_BYTES_V2` | 589,824 |
+| `ETHEREUM_EXTERNAL_EVENT_PROOF_MAX_RAW_BYTES_V2` | 1,310,720 |
+| `MAX_BRIDGE_PROOF_TX_JSON_BYTES` | 2,097,152 |
 
-### 7.1 New Optional `Genesis` Fields (`crates/types/src/core_chain.rs`)
+Require a nonempty receipt, node list and individual nodes. Only the last node may exceed the internal limit and it must terminate the verified path. Reject unused nodes. The aggregate allows 23 internal nodes of 2,048 B, a leaf carrying 524,288 B and 18,432 B for encoding. Maintain receipt, path and event verification (`bridge/src/ethereum_receipt.rs:146-160,717-821`). Before allocating decoded buffers bound encoded lengths by b(limit), account for padding, check decoded lengths against remaining budgets and require re-encoding equality. Use checked sums throughout.
 
-Add three optional `u64` fields to `Genesis` (all `#[serde(default, skip_serializing_if = "Option::is_none")]`, following the exact convention of `fastpay_compact_recovery_activation_height` at `core_chain.rs:427-428`):
+Require 1–255 UTF-8 bytes per validator ID, and 1–256 each for checkpoint chain and route IDs. Count raw bytes as receipt + nodes + all ID and signature bytes + `EthereumFinalizedCheckpointV1::signing_bytes` length + 8 for transaction index + 4 for log index. The signing body is at most 891 B (379 fixed including lengths, plus two 256 B strings, `types/src/ethereum_bridge_types.rs:46-135`). At full quorum for the largest committees the resulting bounds are 1,198,009 B root and 1,268,267 B legacy.
 
-1. `unified_profile_bounds_v1_activation_height: Option<u64>`
-   - Validation in `Genesis::validate()`: must not be `Some(0)`. On a root-key profile chain where `fastpay_compact_recovery_activation_height` is `Some(a)`, must satisfy `height >= a` (or if `Some(1)` on a new chain, `fastpay_compact_recovery_activation_height == Some(1)`).
-   - Activates: unified `ValidatorProfileLimits` auxiliary committee cap (`25` on compact root profile, `7` pre-compact), `ConsensusV2ValidatorSet` upper cap (`25` active / `35` emergency ceiling on root profile; `64` on legacy), and exact-quorum `q(n)` enforcement on Tag 9/10 compact FastPay filings.
-2. `bridge_proof_bounds_v1_activation_height: Option<u64>`
-   - Validation in `Genesis::validate()`: must not be `Some(0)`.
-   - Activates: `EthereumExternalEventProofV2` (base64 wire encoding, `512 KiB` receipt, `24` nodes, `2 KiB` internal node, `576 KiB` total nodes, `1,280 KiB` total raw, exact scheme signature width, exact-quorum $q(n)$ checkpoint certificate, `2 MiB` JSON tx limit), retiring V1 `Vec<u8>` proofs at heights $\ge$ activation.
-3. `compact_vote_v2_activation_height: Option<u64>`
-   - Validation in `Genesis::validate()`: must not be `Some(0)`; requires `compact_vote_activation_height.is_some_and(|v1| v1 <= v2)` and `consensus_v2_activation_height.is_some_and(|cv2| cv2 <= v2)` (mirroring `core_chain.rs:853-863`).
-   - Activates: `CompactVoteSet` version `0x02` with `codec_profile_id` and `CompactVoteDecodePolicy`, retiring V1 (`0x01`) for blocks at `height >= compact_vote_v2_activation_height`.
+Keep the governed epoch, committee root, chain, strict order and `ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1` binding in `verify_ethereum_checkpoint_certificate` (`bridge/src/ethereum_checkpoint.rs:22-57`). At B require `FastSwapCommitteeDomainV1::matches_validator_profile` and exactly q(n) valid votes, each exactly 4,627 B root or 3,309 B legacy per `FastSwapCommitteeDomainV1::signature_scheme`. Both `assemble_ethereum_checkpoint_certificate` and `assemble_external_lane_checkpoint_certificate` apply §4.2 (`node/src/ethereum_checkpoint_signing.rs:349-371`, `node/src/external_lane_checkpoint_source.rs:627-688`). FastSwap's own checkpoint retains its distinct quorum range.
 
-Governance amendment kinds (`GOVERNANCE_KIND_UNIFIED_PROFILE_BOUNDS_V1_ACTIVATION_HEIGHT`, `GOVERNANCE_KIND_BRIDGE_PROOF_BOUNDS_V1_ACTIVATION_HEIGHT`, `GOVERNANCE_KIND_COMPACT_VOTE_V2_ACTIVATION_HEIGHT`) allow running chains to schedule each gate at a future block height, with earliest-wins resolution matching `orchard_ingress_binding_v1_activation_height` (`core_chain.rs:580-587`).
+For V2 commitment stream the V1 binary field sequence and length widths under `postfiat.ethereum.external-event-proof.v2` instead of `postfiat.ethereum.external-event-proof.v1`. Use a dedicated bounded writer, retaining the checkpoint digest and excluding JSON spelling. Its maximum preimage is `15 + 48 + 2 + 43 × (8 + 255 + 3,309) + 8 + 4 + 524,288 + 2 + 24 × 4 + 589,824 + 4 = 1,267,887 B` for legacy. Root has fewer vote bytes. Fail on any encoding error. Do not use the V1 fallback or enlarge the FastSwap encoder. Bind this commitment in all four operation signing paths, including `append_external_event_proof_commitment`.
 
-### 7.2 Pre-Activation vs Post-Activation Replay Matrix
+### 5.3 Byte-math proof C — Proof, transaction and batch
 
-| Rule / Path | `height < activation` (or field `None`) | `height >= activation` | Genesis Hash Impact on Existing Chains |
-| :--- | :--- | :--- | :--- |
-| Genesis JSON serialization | Fields omitted (`skip_serializing_if = "Option::is_none"`) | Present when configured on new chains | **Zero** (byte-identical) |
-| Historical `ValidatorChange` journal replay (`changes.rs:161-178`) | Uses `ValidatorProfileLimits::at(change.first_effective).active_validator_cap` | Same height-indexed rule; admissions $> 25$ rejected at both admission and activation | **Zero** |
-| FastPay Tag 9/10 filings | Legacy `MAX_ITEMS = 25` allowed during replay | Exact `q(n)` witnesses required (`17` at $n=25$, `0` for confirmations) | **Zero** |
-| Ethereum external event proofs | `EthereumExternalEventProofV1` (`Vec<u8>`, domain `.v1`, legacy bounds) | `EthereumExternalEventProofV2` (base64, domain `.v2`, `1,280 KiB` raw / `2 MiB` JSON) | **Zero** |
-| Consensus compact vote sets | `CompactVoteSet` V1 (`0x01`, `1024` wire cap) | `CompactVoteSet` V2 (`0x02`, `STD_U16`, `35` root / `64` legacy wire cap) | **Zero** |
-| `crates/network` frame bounds | Enforced unconditionally (`MAX_PROFILE_FRAME_BYTES` = 128 MiB / `MAX_LEGACY_FRAME_BYTES` = 4 MiB); non-consensus transport safety | Enforced unconditionally | **Zero** |
+#### Proof JSON
 
-### 7.3 Safe Upgrade & Rollout Order
+The calculated worst-case V2 proof JSON envelope for the root sizing vector is 1,662,360 B. This conservative bound leaves 434,792 B before the wrapper. The sole whole-transaction JSON size limit is `MAX_BRIDGE_PROOF_TX_JSON_BYTES = 2,097,152` (2 MiB). The earlier sizing convention is `b(524,288 + 589,824 + q × (255 + s) + 512) + 65,536`. The final term bounds the difference between aggregate base64 and field-by-field proof JSON. The independent count below proves this difference is at most 25,322 B root and 57,124 B legacy. The wrapper is entirely separate.
 
-1. **Phase 1 (Non-breaking software rollout):** Deploy updated node binaries, RPC edges, `wallet_wasm`, `wallet-web`, and `wallet-extension` with all three activation heights unset (`None`) on existing chains. Client/SDK quorum trimming (D2) and `crates/network` frame limits (D3) take effect immediately without altering consensus validity.
-2. **Phase 2 (New chains):** Fresh root-key profile devnets/mainnets set all three activation heights to `Some(1)` alongside `consensus_v2_activation_height = Some(1)`, `compact_vote_activation_height = Some(1)`, and `fastpay_compact_recovery_activation_height = Some(1)`.
-3. **Phase 3 (Live-chain governance activation):** Schedule `unified_profile_bounds_v1_activation_height`, `bridge_proof_bounds_v1_activation_height`, and `compact_vote_v2_activation_height` at a target future height `H_act > tip + 1,000` only after confirming: (a) active validator count $\le 25$, (b) all bridge relayers emit `EthereumExternalEventProofV2`, and (c) all validators run binaries supporting `CompactVoteSet` V2.
+| Profile | n, q | Comparison input to b | b(input) | Proof envelope |
+| --- | --- | ---: | ---: | ---: |
+| Root ML-DSA-87 | 25, 17 | 1,197,618 | 1,596,824 | 1,662,360 |
+| Legacy ML-DSA-65 | 64, 43 | 1,267,876 | 1,690,504 | 1,756,040 |
 
----
+Each blob pads independently. Receipt contributes 699,052 B. For m ≤ 24 nodes totaling S bytes, `sum b(node_len) ≤ 4 × floor((S + 2m)/3) ≤ 786,496`. Each signature contributes 6,172 or 4,412 B. Each ID contributes at most `6 × 255 = 1,530` escaped content bytes.
 
-## 8. Adversarial Failure Modes & Mitigations
+To reproduce the structural count, serialize the V2 proof with empty blob and voter ID strings, 24 empty node strings, schema 1, maximum decimal widths for other integers, all fixed bytes 255, and two checkpoint strings of 256 six-byte escapes each. This sizing template need not validate. The checkpoint occupies 4,814 B. The rest including keys, delimiters and empty strings brings the template to `5,069 + 35q` B for q ≥ 1. Replacing those empty contents gives these upper bounds, increasing with count.
 
-| # | Adversarial Vector | Concrete Failure at `c845b0632` | Normative Mitigation in This Spec |
-| :---: | :--- | :--- | :--- |
-| **A1** | **Emergency SLH-DSA block-size halt** | A chain admitted to 39+ (all-$n$) or 47+ (quorum) validators switches via `Change::Retire` to `SLH-DSA-SHA2-256s`; the next view-change block exceeds `MAX_PROFILE_BLOCK_BYTES` (`64 MiB`) and cannot be stored or delivered, permanently halting consensus. | **D1:** `PROFILE_EMERGENCY_SLH_CEILING = 35` enforced in `roster_digest`, `ValidatorGenesis`, `ValidatorChange`, `ConsensusV2ValidatorSet::for_profile`, and `CompactVoteSet` V2; `const` assertion guarantees worst-case 35-validator SLH view-change block + 3 MB batch (`57.27 MB`) fits `< 90%` of `64 MiB`. |
-| **A2** | **FastPay recovery self-DoS / relay griefing** | A client collects 21–25 validator votes on a 64-input order and submits an untrimmed reveal (`135,614–155,150 B`), exceeding `FASTSWAP_MAX_INTENT_BYTES` (`131,072 B`); funds remain locked until recovery expiry or manual retry. | **D2:** Mandatory client/SDK/WASM deterministic trim to $q(n) = 17$ (`<= 116,078 B`, `+14,994 B` margin) plus exact-quorum protocol gate rejecting untrimmed filings with `fastpay_filing_untrimmed_witnesses`. |
-| **A3** | **Lexicographic witness poisoning during quorum trim** | A Byzantine validator or MITM relay injects a forged signature `"0000..."` for an honest validator `validator-0`. A naive client that deduplicates by `validator_id` before verifying signatures discards `validator-0`'s real signature, pushing the honest subset below quorum. | **D2 (Section 4.2 step 4):** Sort by `(validator_id, signature_hex)` and check cryptographic validity *before* inserting into `selected` (matching `fastpay_filing.rs:22-41`); forged signatures are skipped without blocking valid signatures from the same validator. |
-| **A4** | **Off-by-one `ceil(2n/3)` quorum truncation** | For any committee with $3 \mid n$ (e.g., $n = 6, 12, 18, 24$), trimming to $\lceil 2n/3 \rceil$ produces $2k$ votes instead of $2k + 1$, causing every reveal/cancel filing to fail consensus quorum checks. | **D2 (Section 4.1):** Normative formula $q(n) = \lfloor 2n/3 \rfloor + 1 = n - \lfloor (n-1)/3 \rfloor$, verified by exhaustive property tests across $n \in 1..=128$. |
-| **A5** | **Bridge proof memory-amplification & mempool-poisoning DoS** | An attacker submits a legal-bounds `EthereumExternalEventProofV1` with 64 × 64 KiB padded nodes + 1 MiB receipt (`25.23 MiB` `Vec<u8>` JSON) to exhaust RPC parser RAM, or crafts a `3.5 MiB` JSON tx that passes `4 MiB` mempool checks (`lifecycle_queries.rs:3331`) but can never fit `MAX_VALIDATOR_LOOP_BLOCK_BYTES` (`3 MB`), permanently clogging mempool slots. | **D3:** Base64 V2 wire format, `24` max nodes, `2 KiB` max internal node, `576 KiB` total node cap, `512 KiB` receipt cap, `1,280 KiB` total raw cap, and `2 MiB` uniform JSON cap across RPC edge, `rpc-serve`, and mempool—strictly below `3 MB` block loop cap with `>= 1.24 MB` spare. |
-| **A6** | **Pre-allocation OOM in `crates/network`** | Calling `frame_message` or `verify_message_payload` with an oversized slice or spoofed `FramedMessage.payload_len` allocates `Vec::with_capacity(prefix.len() + payload.len())` (`network/src/lib.rs:280`) with zero cap. | **D3 (Section 5.4):** Enforce `max_frame_bytes <= MAX_PROFILE_FRAME_BYTES` and `message.payload_len == payload.len() as u64` *before* any allocation or hashing. |
-| **A7** | **Compact vote dual-encoding malleability & `Vec::with_capacity` DoS** | Across a codec upgrade, allowing both V1 (`0x01`) and V2 (`0x02`)—or both `STD_U16` and `EXT_U32` for `ML-DSA-87`—creates two distinct byte encodings for the same certificate, producing distinct `certificate_id` hashes (`append_id_field`, `compact_vote.rs:452`). Independently, a crafted 54-byte buffer with `count = 1024` allocates before verifying length. | **D4:** Exact height-gated version enforcement (`0x01` strictly `< H`, `0x02` strictly `>= H`), strict minimal profile rule (`STD_U16` mandatory for tags `0x01..=0x04`), and pre-allocation `remaining >= count * min_record_bytes` check. |
-| **A8** | **Auxiliary committee cap drift on root profile** | Governance installs a 40-member FastSwap or Ethereum checkpoint committee on a root-profile chain using `FASTSWAP_MAX_VALIDATORS = 64`, violating the 25-validator profile cap and exceeding emergency SLH-DSA sizing. | **D1:** `FastSwapCommitteeDomainV1::validate_for_limits` and `EthereumCheckpointCertificateV1::validate_for_limits` bind auxiliary committees to `limits.auxiliary_committee_cap` (`25` compact / `7` launch on root profile). |
+| Profile | All base64 content | ID content | Template | Sum | Envelope spare |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Root | 1,590,472 | 26,010 | 5,664 | 1,622,146 | 40,214 |
+| Legacy | 1,675,264 | 65,790 | 6,574 | 1,747,628 | 8,412 |
 
----
+#### Outer transaction wrapper
 
-## 9. Implementation Manifest & Verification Acceptance Matrix
+For every V2 carrier enforce the following limits on serialized string contents after escaping, excluding quotes. Keep all stricter field, scheme, authorization and operation checks. Numeric slots use at most 20 digits for u64 and 10 for u32. The proof appears exactly once. Measure wrapper bytes by subtracting that complete proof value from compact `SignedAssetTransaction` JSON. Fee quotes use the corresponding operation alone.
 
-### 9.1 Per-Crate Code Change Manifest
+Source shapes are in `types/src/transactions_mempool_receipts.rs:4163-4166,4280-4289,5025-5031,5066-5085,5176-5182`, `types/src/root_accounts/address.rs:7-11,174-177`, `types/src/root_accounts.rs:10-12` and `types/src/transactions_validation_helpers.rs:514-519`.
 
-| Crate / Client | Files | Exact Symbols / Changes |
-| :--- | :--- | :--- |
-| `crates/types` | `src/validator_profile.rs`, `src/validator_profile/changes.rs` | Add `PROFILE_EMERGENCY_SLH_CEILING = 35`, `PROFILE_GOVERNANCE_COUNCIL_CAP = 35`, `PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH = 7`, `PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT = 25`, `ValidatorProfileLimits`, compile-time `const` size assertions; replace hardcoded `35` in `roster_digest` (`:115`) and `descriptor_digest` (`:163`). |
-| `crates/types` | `src/core_chain.rs` | Add optional `unified_profile_bounds_v1_activation_height`, `bridge_proof_bounds_v1_activation_height`, `compact_vote_v2_activation_height` to `Genesis`, validation in `Genesis::validate()`, and `Genesis::validator_profile_limits_at(height)`. |
-| `crates/types` | `src/compact_vote.rs` | Freeze `COMPACT_VOTE_SET_VERSION_V1 = 0x01`; add `COMPACT_VOTE_SET_VERSION_V2 = 0x02`, `CompactVoteCodecProfile` (`STD_U16 = 0x01`, `EXT_U32 = 0x02`), `CompactVoteDecodePolicy`, `decode_with_policy`, `encode_with_policy`, pre-allocation lower-bound check, and `NonCanonicalProfile` error variant. |
-| `crates/types` | `src/fastpay_recovery_types.rs`, `src/fastpay_compact_filing.rs`, `src/fastswap_types.rs` | Derive `FASTPAY_LAUNCH_COMMITTEE_CAP` / `FASTPAY_COMPACT_COMMITTEE_CAP` from `validator_profile`; add `FASTPAY_COMPACT_QUORUM_CAP = 17` and height-gated exact-quorum check; add `FastSwapCommitteeDomainV1::validate_for_limits`. |
-| `crates/types` | `src/ethereum_bridge_types.rs`, `src/transactions_mempool_receipts.rs` | Export V2 constants (`512 KiB`, `24`, `2 KiB`, `576 KiB`, `1,280 KiB`), `EthereumExternalEventProofV2` with canonical base64 serde, domain `.v2` commitment, and exact scheme signature length check. |
-| `crates/ordering_fast` | `src/consensus_v2.rs`, `src/consensus_v2/compact.rs` | Enforce `limits.active_validator_cap` / `limits.emergency_slh_ceiling` in `ConsensusV2ValidatorSet::for_profile` and `try_new_with_limits`; thread `CompactVoteDecodePolicy` by block height in `pack`, `check_compact`, and `decode`. |
-| `crates/bridge` | `src/ethereum_receipt.rs`, `src/ethereum_checkpoint.rs` | Delete duplicated private constants (`ethereum_receipt.rs:4-6`), import from `postfiat_types`, enforce per-internal-node (`2 KiB`) and total-node (`576 KiB`) bounds in `validate_proof_bounds_v2`, and enforce exact quorum + exact scheme sig length in `verify_ethereum_checkpoint_certificate_v2`. |
-| `crates/network` | `Cargo.toml`, `src/lib.rs` | Depend on `postfiat-types`; add `MAX_PROFILE_FRAME_BYTES`, `MAX_LEGACY_FRAME_BYTES`, `frame_message_with_limit`, `verify_message_payload_with_limit`; bound `frame_message` and `verify_message_payload` before allocation. |
-| `crates/rpc_sdk` | `src/fastpay_filing.rs`, `src/protocol_requests.rs` | Generalize `build_fastpay_recovery_filing_in_form` to legacy `ML-DSA-65` + root `ML-DSA-87`; add `MAX_BRIDGE_PROOF_TX_JSON_BYTES = 2_097_152`; enforce on bridge-proof `operation_json` and `signed_asset_transaction_json`. |
-| `crates/node` | `src/mempool_proposals.rs`, `src/lifecycle_queries.rs`, `src/rpc_http_edge.rs`, `src/rpc_cli.rs`, `src/transport_protocol.rs`, `src/ethereum_checkpoint_signing.rs` | Enforce exact-quorum Tag 9/10 gate, V2 bridge proof `2 MiB` cap across edge/RPC/mempool, checkpoint vote quorum trim, and `frame_message_with_limit` / `verify_message_payload_with_limit` with `transport_frame_limit_for_profile`. |
-| `crates/wallet_wasm`, `wallet-web`, `wallet-extension` | `crates/wallet_wasm/src/lib.rs`, `wallet-web/src/lib/tx-builder.js`, `wallet-extension/lib/reviewed-signing.js` | Always route FastPay recovery reveals & cancels (root and legacy) through `wallet_build_fastpay_recovery_filing`; preserve `compact` flag gating on `fastpay_compact_recovery_activation_height`. |
+| Common fields, including both optional objects for sizing | Bytes |
+| --- | ---: |
+| `chain_id`, `address_namespace`, `transaction_kind`, `source` at 512 each | 2,048 |
+| `genesis_hash` 96, `signature_algorithm_id` and `algorithm_id` 64 each | 224 |
+| `public_key_hex` 5,184, `signature_hex` and `root_business.everyday_approval` 59,584 each | 124,352 |
+| `everyday_intent.chain_hash` 8, both epochs, fee, sequence and protocol version | 98 |
+| Keys, quotes and delimiters including `unsigned`, before adding the flattened operation | 322 |
+| Common subtotal | 127,044 |
 
-### 9.2 Rust & JS/WASM Test Acceptance Matrix
+The operation discriminator must equal the literal below. Each listed free text slot is ≤512 escaped bytes. Each increment includes the discriminator, all field contents, the leading comma, keys and syntax, excluding only the proof value. To reproduce the increment, insert the flattened operation with a four-byte `null` placeholder, subtract four and subtract the common subtotal.
 
-| Test ID | Target Crate / File | Normative Verification Requirement |
-| :---: | :--- | :--- |
-| **T1** | `crates/types/src/validator_profile/tests.rs` | **Unified cap & SLH-DSA emergency ceiling proof:** Assert `ValidatorProfileLimits` at `launch` (`7`), `compact` (`25`), `emergency_slh_ceiling` (`35`); assert `roster_digest` and `ValidatorGenesis::validate` accept `35` council / `25` compact validators and reject `26` (active) and `36` (council/ceiling). Construct synthetic 35-validator SLH-DSA view-change block (`39` all-$n$ vote sets + proposal sig + 3 MB batch) and assert exact serialized size `<= 60,397,977 B` (`< 90%` of `64 MiB`), while 39 all-$n$ and 47 quorum-trimmed exceed `64 MiB`. |
-| **T2** | `crates/ordering_fast/src/consensus_v2/tests.rs` | **Consensus V2 cap enforcement:** `for_profile` refuses `26` active (or `36` ceiling) validators; `try_new_with_limits` refuses `65` on post-activation legacy chains; historical replay `< unified_profile_bounds_v1_activation_height` remains unaffected. |
-| **T3** | `crates/types/src/compact_vote/tests.rs` | **CompactVoteSet V1 freeze & V2 versioned widths:** Round-trip V1 (`0x01`) for all 4 schemes; round-trip V2 `STD_U16` (`0x02/0x01`) verifying exact `+1 B` delta; reject V1 at `height >= activation` and V2 at `height < activation`; reject `EXT_U32` (`0x02/0x02`) when carrying tags `0x01..=0x04` (`NonCanonicalProfile`); verify `EXT_U32` decodes a synthetic test scheme tag `> 65,535 B` (e.g., `80,000 B`) when enabled in policy; verify truncated 55-byte buffer claiming `count = 35` rejects with `Truncated` without large allocation. |
-| **T4** | `crates/rpc_sdk/tests/fastpay_compact_filing.rs` | **Deterministic FastPay quorum trim & anti-poisoning:** Given 25 collected `ML-DSA-87` votes on a 64-input, 8-output, 4-memo order with 255-byte validator IDs, assert `build_fastpay_recovery_filing` trims to exact $q(25) = 17$ votes in ascending `(validator_id, signature_hex)` order, produces `<= 116,078 B` (`<= 131,072 B`), and ignores injected forged `"00..00"` signatures for honest validators (anti-poisoning). Assert exact $q(n) = \lfloor 2n/3 \rfloor + 1$ for every $n \in 1..=128$, specifically verifying $n \in \{6, 12, 18, 24\}$ reject $\lceil 2n/3 \rceil$. |
-| **T5** | `crates/node/tests/fastpay_profile_limits.rs` | **Height-gated untrimmed filing rejection:** Pre-activation block accepts historical 18..25-vote compact filing (when `<= 131,072 B`); post-activation mempool and block execution reject 18-vote reveal on a 25-validator committee with `fastpay_filing_untrimmed_witnesses`, accept 17-vote reveal and 0-attestation confirmation, and reject 21+ votes at 64 inputs. |
-| **T6** | `crates/bridge/src/ethereum_receipt.rs` & `crates/bridge/src/ethereum_checkpoint.rs` | **Bridge V2 MPT & certificate bounds:** Assert V2 rejects `receipt_rlp = 524,289 B`, `25` proof nodes, an internal node of `2,049 B`, total nodes of `589,825 B`, aggregate raw proof+cert of `1,310,721 B`, non-exact checkpoint signature length (`4,626` or `4,628 B` for `ML-DSA-87`), or untrimmed `18`-vote checkpoint cert at $n=25$. Assert max-legal V2 `SignedAssetTransaction` JSON (`n=25, q=17` and `n=35, q=24`) is `<= 1,800,000 B` (`< 2 MiB < 3 MB < 4 MiB < 8 MiB`). |
-| **T7** | `crates/node/src/rpc_http_edge.rs` & `crates/node/src/main_parts/tests/rpc_serve_request_tests.rs` | **Monotonic RPC/edge/mempool/proposer end-to-end test:** Submit max-legal `EthereumExternalEventProofV2` `SignedAssetTransaction` through `rpc-http-edge` → `rpc-serve` → `submit_signed_asset_transaction_json_to_mempool` → block proposal and verify inclusion in a single block; verify a `2,097,153 B` JSON tx is rejected consistently at edge, RPC, and mempool, and a legacy V1 `Vec<u8>` proof is rejected at `height >= bridge_proof_bounds_v1_activation_height`. |
-| **T8** | `crates/network/src/lib.rs` | **Pre-allocation network frame limit enforcement:** Assert `frame_message_with_limit` accepts `payload.len() == limit` and rejects `limit + 1` for both `MAX_LEGACY_FRAME_BYTES` (`4 MiB`) and `MAX_PROFILE_FRAME_BYTES` (`128 MiB`); assert `verify_message_payload_with_limit` rejects spoofed `message.payload_len > limit` and `payload.len() > limit` immediately without allocation. |
-| **T9** | `wallet-web/src/lib/tx-builder.test.js` & `crates/wallet_wasm/src/lib.rs` | **JS/WASM client trim & form parity:** Verify `wallet-web` routes both root-profile and legacy FastPay reveals/cancels through `wallet_build_fastpay_recovery_filing`, trims 25 collected votes to 17 on a 64-input order, normalizes uppercase hex signatures to lowercase, emits `fast_pay_compact_recovery_reveal` at `height >= activation` and `fast_pay_recovery_reveal` pre-activation, and matches Rust `build_fastpay_recovery_filing_in_form` byte-for-byte on identical inputs. |
+| Operation | Free text slots | Other contents excluding discriminator | Increment |
+| --- | --- | --- | ---: |
+| `pftl_uniswap_destination_consume` | operator, route_id | packet_hash 96, ethereum_consume_tx_hash 64, consumed_height and finalized_height (u64) | 1,409 |
+| `pftl_uniswap_refund_source` | operator, route_id | packet_hash and non_consumption_proof_hash 96 each | 1,358 |
+| `pftl_uniswap_return_import` | operator, route_id, pftl_recipient | burn_event_hash and return_nonce 64 each, bridge_controller, wrapped_navcoin_token and ethereum_sender 42 each, native_nav_asset_id 96, ethereum_chain_id, amount_atoms, burn_height and finalized_height (u64) | 2,286 |
+| `external_lane_release_v1` | submitter, lane_id, recipient | lock_contract_address 40, source_chain_id, lock_nonce and amount_atoms (u64) | 1,803 |
+
+Thus the normative wrapper bound is `127,044 + 2,286 = 129,330 B`. Optional fields, mutually exclusive maxima and smaller operations cannot increase it. Reject any excess independently of the whole-transaction check.
+
+| Profile | Proof envelope | Plus wrapper | Spare to 2,097,152 | Difference to 3,000,000 before batch framing |
+| --- | ---: | ---: | ---: | ---: |
+| Root | 1,662,360 | 1,791,690 | 305,462 | 1,208,310 |
+| Legacy | 1,756,040 | 1,885,370 | 211,782 | 1,114,630 |
+
+#### Admission and proposal order
+
+1. Bound the HTTP body or RPC line before parsing. Legacy RPC uses the SDK `MAX_RPC_REQUEST_BYTES` (8,388,608 B). Profile RPC and the profile HTTP body use `MAX_PROFILE_COMMITTEE_FRAME_BYTES` (4,194,304 B). Permit that body budget on upgraded legacy edges for V2 fee quotes only, retaining the 65,536 B default for other methods. Use a bounded streaming reader for large requests. On a legacy edge above 65,536 B, require the fee quote method, an inner operation no larger than 2,097,152 B and a V2 proof carrier as identified in step 2 before forwarding. Reject duplicate keys and unrelated methods before building a JSON tree. Apply the same inner ceiling to V2 quotes on profile edges. The edge has no chain store. It checks V2 shape for sizing while the node decides activation. Preserve `edge_serves_method` and its allowlist. It serves `asset_fee_quote`, not signed asset submission. Submit through an authorized RPC endpoint.
+2. From B apply the same 2,097,152 B pre-parse ceiling to **all** asset `operation_json` and `signed_asset_transaction_json` strings, including finality submission and direct node input. Count UTF-8 bytes after outer RPC unescaping, including inner whitespace. Stop at the first excess byte before inner deserialization. This avoids needing a bridge discriminator to reject oversized input. For bounded values match the exact `operation` tag at the operation root or under `unsigned` and the corresponding non-null proof field. Reject ambiguity, misplaced proof fields and version mismatches. Only recognized V2 carriers qualify for legacy size relief. Preserve tighter legacy limits otherwise. Recheck compact serialized bytes for typed submissions and in block validation. No external JSON whitespace rule changes earlier block validity.
+3. Apply the singleton fit check below to all new asset admissions, including before B under historical batch limits. Measure the submitted inner length and the compact singleton separately. Reject non-bridge submissions in the 3,000,000…4,194,304 B range. Apply this local refusal even to padded JSON that would shrink on reserialization. Do not grant them the V2 exception. A fee quote does not reserve mempool space.
+4. From B only, allow a batch containing exactly one V2 proof transaction and no other entry a compact payload budget of `MAX_BRIDGE_PROOF_TX_JSON_BYTES + 2 × MAX_ROOT_RPC_BYTES = 2,359,296` B. Apply the same budget in construction, reference recomputation and verification, retaining the root reservation of 262,144 B and all verification work limits. The singleton payload tuple adds at most 635 B (512 chain, 96 genesis, 10 protocol digits and 17 syntax bytes). The compact batch adds 153 B for a 96-byte batch ID, empty transfers and one asset entry. Hence at most 1,886,005 B payload and 1,885,523 B batch, both within the remaining 2,097,152 B. Keep the ordinary `MAX_BATCH_PAYLOAD_BYTES` (1,048,576 B) for every other batch. This exception requires height context throughout the DAG.
+5. For that singleton emit compact batch JSON. Base64 content needs no further escaping. The escaped batch including string quotes is bounded by `1,675,264 + 2 × (65,790 + 6,574 + 129,330 + 153) + 2 = 2,078,960 B`. The same bound without batch syntax leaves room under 4 MiB for a compact RPC wrapper, which must also pass the actual body limit. At `exceeds_batch_byte_caps` replace the unconditional first-entry bypass with this singleton fit decision. Measure the actual escaped batch at admission and proposal against the smaller of the configured fresh proposal budget and 3,000,000 B. Reject an entry that cannot fit alone, including the first selected entry. Defer one that only fails because of other entries. Preserve verified reproposal, precommit and historical replay exceptions. A smaller local budget can prevent inclusion. These local checks do not redefine historical block validity.
+
+Relevant callers are `read_http_request` and `handle_connection` (`node/src/rpc_http_edge.rs:114-120,198-201,289-296,371-379,470-530`), `handle_rpc_serve_connection` (`node/src/rpc_cli.rs:908-940,1024-1038,4234-4240`, `node/src/rpc_serve_runtime.rs:209-221`, `node/src/transport_protocol.rs:1359-1381`), `rpc_sdk/src/protocol_requests.rs:217-244,417-450,2808-2815`, `node/src/lifecycle_queries.rs:16,3322-3351` and `node/src/mempool_proposals.rs:154-165,511,3500-3536,3619-3649`. Apply the exception in `reference_for_mixed_transactions_with_assets` and `check_account_budget_with_external_work` (`mempool_dag/src/lib.rs:535-617,1212-1253`, `types/src/root_accounts.rs:60`). Check `json_escaped_string_len` in `node/src/transport_runtime.rs:3869-3880,4118-4153,4329,4408-4420`. Execution paths are `execution/src/pftl_uniswap_ethereum_verification.rs:340-378` and `execution/src/external_lane_release.rs:167-220`.
+
+### 5.4 Complete network frame
+
+`FramedMessage` is metadata. Its `payload_len` counts logical bytes hashed by `network_payload_hash` (`network/src/lib.rs:42-49,215-304`). The TCP wire format is one JSON envelope followed by LF. It has **zero length-prefix bytes**. The hash preimage prefix is local. See `transport_frame_limit_for_profile`, `read_transport_line_with_limit`, `read_transport_line_from` and `write_transport_frame_io` in `node/src/transport_protocol.rs:1152-1162,1282-1347,1434-1447` and the legacy alias in `node/src/transport_cli.rs:37`.
+
+Let L be the §3.1 chain limit, P the actual serialized payload fields including quotes and escaping, and E every other serialized byte including schema/discriminator, authentication, all metadata, decimal lengths, field names, separators and braces. Count each byte once. The invariant is `prefix + E + P + LF = 0 + E + P + 1 ≤ L`. Consequently the complete JSON body is at most 134,217,727 B root or 4,194,303 B legacy. For a measured E the payload budget is exactly `L − 1 − E`. Reject arithmetic overflow or underflow. A payload of L bytes never fits.
+
+- Pass the chain limit into `frame_message` and `verify_message_payload`. Reject zero or a limit above the selected chain maximum, empty or oversized IDs and topic (255 B each, recipient optional), chain IDs over 256 B and invalid domains. Require both declared and actual logical length ≤ L − 1 and equal on verification before hashing, copying or reserving payload-sized buffers.
+- Before transmission count the exact envelope through a checked, bounded serializer, including nested escaping. Fixed-width digest placeholders may be used for the pre-hash count. Stop at L − 1 body bytes if another byte is requested. Check the final wire bytes again. An in-memory metadata object alone cannot authorize transmission.
+- Receive incrementally with bounded storage, reject missing LF and excess bytes before envelope parsing or payload hashing. A one-byte overrun probe is never part of accepted storage. Any adapter with a p-byte length prefix must require `P ≤ L − p − E − 1` and reject oversized declared lengths before allocation. Do not add a prefix to existing TCP lines.
+
+## 6. Decision D4 — Compact Vote V2
+
+### 6.1 V1 freeze
+
+Freeze `COMPACT_VOTE_SET_VERSION = 0x01` with its original 54-byte header, 5-byte record prefix and the four tag widths of §2.1. Keep V1 preimages, base64, IDs and allowed schemes at their historical heights. The existing compact activation still determines whether a compact set is used at all. Earlier noncompact slots stay noncompact.
+
+### 6.2 One V2 layout
+
+Introduce `COMPACT_VOTE_SET_VERSION_V2 = 0x02`. Ranges below are half-open, all multibyte integers big-endian. The profile byte is fixed at 0x01. Reject any other value.
+
+| V2 bytes | Meaning |
+| --- | --- |
+| [0,1) | Version 0x02 |
+| [1,2) | Profile 0x01, fixed u16 signature length |
+| [2,3) | `CompactVoteSetKind::tag` from 0x01 through 0x05 |
+| [3,51) | 48-byte committee root |
+| [51,53) | Committee size, u16 |
+| [53,55) | Vote count, u16 |
+| From 55 | Each record is signer position u16, scheme tag u8, signature length u16, then exactly that many signature bytes |
+
+Both versions use the immutable widths 0x01 → 3,309, 0x02 → 4,627, 0x03 and 0x04 → 29,792. Recognizing a tag does not authorize that scheme for a committee. A signature above 65,535 B requires another wire version. See `types/src/compact_vote.rs:26-84,193-235,248-332`.
+
+### 6.3 Policy and allocation order
+
+Pass the proposed `CompactVoteDecodePolicy` (expected version and maximum committee) to the existing codec entry points in §3.1. Carry the selected version through construction, serialization, deserialization and `CompactVoteSet::append_id_field` (`types/src/compact_vote.rs:346-379,452-458`). If the enclosing height has not yet been validated, retain a bounded byte slice until it is available. Do not infer policy from the first byte.
+
+1. Before base64 decoding bound text by `b(header + max_committee × 29,797)`. Require canonical padded round trip. Check header presence, exact version, V2 profile and known kind.
+2. Require `1 ≤ count ≤ committee_size ≤ policy.max_committee` and one vote for a proposal. Before reserving the vote vector, reject if remaining bytes are fewer than `count × 3,314` or more than `count × 29,797`, using checked arithmetic.
+3. Check strictly increasing in-range positions, known scheme tags, exact widths and enough bytes before copying each signature. Require exact exhaustion. Check slot, root, committee size, scheme, quorum or proposer identity and signatures against the authenticated committee. Hash only the accepted version's canonical bytes.
+
+### 6.4 Byte-math proof D — Codec delta
+
+V2 adds one raw byte per set and zero per vote. Base64 grows by four bytes exactly when V1 raw length is divisible by three.
+
+| Scheme and votes | V1 raw | V1 base64 | V2 raw | V2 base64 | Base64 delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-87, 17 of 25 | 78,798 | 105,064 | 78,799 | 105,068 | +4 |
+| ML-DSA-87, 24 of 35 | 111,222 | 148,296 | 111,223 | 148,300 | +4 |
+| SLH, 17 of 25 | 506,603 | 675,472 | 506,604 | 675,472 | 0 |
+| SLH, 24 of 35 | 715,182 | 953,576 | 715,183 | 953,580 | +4 |
+| SLH, 35 of 35 | 1,042,949 | 1,390,600 | 1,042,950 | 1,390,600 | 0 |
+
+At 35 the 39 full SLH sets and the one-vote proposal add 40 raw bytes total. The proposal grows from 29,851 to 29,852 raw bytes and stays at 39,804 base64 bytes. The all-member base64 subtotal remains 54,273,204 B. The quorum subtotal grows by 156 B to 37,229,424 B.
+
+## 7. Decision D5 — Activation, compatibility and replay
+
+### 7.1 Schedule validation
+
+Add three optional u64 fields to `Genesis`, each with `#[serde(default, skip_serializing_if = "Option::is_none")]`, following `types/src/core_chain.rs:422-428`. Omitted fields preserve existing genesis serialization and hashes. Configuring fields at genesis changes those bytes. Running chains schedule through governance without rewriting genesis. The proposed amendment kinds are `GOVERNANCE_KIND_UNIFIED_PROFILE_BOUNDS_V1_ACTIVATION_HEIGHT`, `GOVERNANCE_KIND_BRIDGE_PROOF_BOUNDS_V1_ACTIVATION_HEIGHT` and `GOVERNANCE_KIND_COMPACT_VOTE_V2_ACTIVATION_HEIGHT`.
+
+| Symbol | Height field | Effect |
+| --- | --- | --- |
+| F | `fastpay_compact_recovery_activation_height` (existing) | Root compact filings and active roster change |
+| U | `unified_profile_bounds_v1_activation_height` | Constructor, auxiliary and compact filing checks |
+| B | `bridge_proof_bounds_v1_activation_height` | V2 proof, exact Ethereum quorum and bridge batch rule |
+| C | `compact_vote_v2_activation_height` | V2 compact vote slots |
+
+Apply these invariants in `Genesis::validate` and to the complete prospective effective schedule before accepting any amendment. Preserve existing checks in `types/src/core_chain.rs:797-799,840-863` and `types/src/validator_profile.rs:237-249`.
+
+- Reject zero for any configured F, U, B or C. An absent effective height never fires. Root requires both profile fields and both existing consensus V2 and compact V1 start heights set to 1. Legacy requires both profile fields and F to be absent.
+- Root U requires F present with F ≤ U. Legacy U has no F dependency. B requires U present and U ≤ B on both chains. C requires U present and U ≤ C on both chains. Reject a missing prerequisite even if a dependent gate starts at 1.
+- C additionally requires both existing heights to be present and `0 < consensus_v2_activation_height ≤ compact_vote_activation_height ≤ C`. No order is required between B and C. Equality is permitted throughout. In particular, U = B = C = 1 requires F = 1 on root.
+- For each new gate take the earliest specified genesis or committed governance height, following the minimum rule at `types/src/core_chain.rs:578-587`. A new governance height must be strictly after its inclusion height. Reject retroactive, postponing or disabling changes. A later duplicate cannot move an earlier gate. Resolve coordinated changes atomically, validate the result and freeze each activated rule on that history. Resolve policy for block h using the committed parent state and genesis, never amendments inside h.
+
+### 7.2 H-1 / H / H+1 activation-gate interaction and compatibility matrix
+
+Each row sets H to its own gate. Entries describe that gate's change only. Evaluate all rows at each actual height, including adjacent activations. For ties apply F, then U, then B and C independently, with no intermediate acceptance window. For H = 1 the H-1 fixture is the genesis state.
+
+| Chain and H | H-1 | H | H+1 |
+| --- | --- | --- | --- |
+| Root U | Constructor uncapped, auxiliaries ≤64. Before F tags 6/7, otherwise compact with up to 25 witnesses | Constructor ≤35, active and auxiliaries ≤25. Tags 9/10 exact quorum or confirmed zero | Same U checks |
+| Legacy U | Constructor uncapped, auxiliaries ≤64, tags 6/7 | Constructor ≤64, auxiliaries ≤64, tags 6/7 | Same U checks |
+| Root B | V1 proof, q(n)…n votes, auxiliary cap 64 if U = B else 25 | V2 only, n ≤25, exactly q(n) votes (≤17), §5 singleton enabled | Same B checks |
+| Legacy B | V1 proof, n ≤64, q(n)…n votes | V2 only, n ≤64, exactly q(n) votes (≤43), §5 singleton enabled | Same B checks |
+| Root C | Compact V1 ≤1,024 | V2 only ≤35, actual active roster ≤25 | Same C checks |
+| Legacy C | V1 ≤1,024 if compact active, otherwise existing noncompact form | V2 only ≤64 | Same C checks |
+
+With U alone, earlier proof and vote versions remain in force. With U and B only, compact votes remain on the old schedule. With U and C only, the V1 proof path remains available under U's auxiliary limits. With all three active, require both V2 representations. The transport cap, local singleton fit check and client work limit apply immediately on software upgrade. Neither changes historical consensus validity.
+
+### 7.3 Subject heights
+
+- Consensus uses the authenticated `certificate_height` (round height for proposals, prepare and precommit QCs and timeout certificates, certified block height for block certificates). For a commit these must equal its `block_height`, including prior prepare QCs from earlier rounds of that height (`ordering_fast/src/consensus_v2.rs:656-677,1282-1316`). Reject mismatches. A separately referenced historical certificate in a later sync response retains its own height and historical roster. Never transcode its ID.
+- For new FastSwap checkpoints, Ethereum certificates embedded in operations, receipt proofs and FastPay filings, use the admitting PFTL `block_height`. Here `proof_height` means that PFTL inclusion height. Neither Ethereum block number, observed head, log index, claimed submission height nor signature collection time selects the gate. Resolve the authorized epoch independently. Replaying an already committed proof uses its original inclusion height. A fresh submission of an older event must use the currently required representation.
+- Resolve validator changes by `first_effective`, even when proposed earlier. Install FastPay committees under the install height rules. For mempool admission and fee estimates use the next candidate block height and its parent schedule. Proposal and execution recheck against the actual block.
+
+### 7.4 State transition and rollout
+
+1. Upgrade validators, RPC clients, wallets and relayers with U, B and C unset first. On a running chain target a height more than 1,000 blocks beyond the tip after readiness checks. This rollout lead time is distinct from consensus schedule validation.
+2. No grandfathering for live oversized committees. Before scheduling U, complete governance rotation or retirement of every root auxiliary roster above 25, including route, lane and pending assignments. Drain obligations and finalize checkpoints that still require the old roster. Require any replacement committee and its root to be effective by U-1. For a genesis schedule check initial memberships directly. Reject a schedule if this is unsatisfied. Once scheduled, reject any intervening change that would leave an oversized roster at U-1 or later. Apply the same preflight to legacy consensus sets above 64. Apply the same schedule and intervening-change checks to B for checkpoint ID and domain widths. Never truncate a registered committee or change quorum in place. Keep superseded oversized epochs solely for historical verification.
+3. Whenever the candidate height or parent changes, including restart, reorg and each gate, revalidate pending and persisted entries before selection or relay. At B evict V1 proofs even for earlier events (`ethereum_proof_v1_retired`). At U evict disallowed filings and stale committee references. At C discard pending consensus artifacts encoded for the wrong subject height. Evict all entries that no longer fit. Retain still-valid entries with unchanged bytes and IDs. Clients must rebuild and re-sign changed transactions. Nodes must not convert signed bytes.
+4. On an allowed rollback or branch switch restore the parent schedule, committee journal and epoch state together. Invalidate branch-dependent caches and re-evaluate disconnected transactions at the new next height. Re-admit only valid original bytes. A return below B rejects V2 and can accept a resubmitted V1. A return below C selects the earlier slot format. Crossing forward again must reproduce the same decisions on the same history. Never roll back finalized state merely to disable a gate. A binary unable to validate the active rules must stop before processing them.
+
+## 8. Failure modes and required responses
+
+| Case | Required response |
+| --- | --- |
+| A1. Emergency view change | Reject oversized construction before key-map allocation. Test complete blocks with all prior QCs as well as the §3.3 subtotals. |
+| A2. Excess FastPay responses | Select only q(n) before computing the filing ID. Enforce the actual intent byte limit independently. |
+| A3. Forged earlier signature or duplicate flood | Reject oversized collections before any candidate verification. Within budget only a verified witness can occupy a signer slot. |
+| A4. Committee size divisible by three | Require one more than two thirds. |
+| A5. Large decimal proof or stranded pending entry | Bound input before decoding, require the correct proof version and test actual singleton fit. |
+| A6. Small logical payload, oversized escaped frame | Count all envelope bytes and the terminator. Reject spoofed lengths before hashing. |
+| A7. Wrong vote version or truncated records | Resolve subject height first. Refuse the wrong representation or impossible aggregate length before vector allocation. |
+| A8. Stale auxiliary committee | Require rotation before scheduling U and recheck epoch and membership at use. |
+
+## 9. Implementation manifest and verification acceptance
+
+### 9.1 Integration boundaries
+
+- `types` owns the constants, schedule checks, height policy, canonical codecs, transaction shapes and commitments. `ordering_fast` and the node's consensus artifact readers must carry that policy through every construction and certificate path.
+- `execution` and `bridge` must use the same resolved limits for installation, filing, checkpoint and proof verification. `mempool_dag` and `node` must agree on the exact payload, reserved account capacity, fresh proposal and replay checks.
+- `network` and node transport must count complete frames. `rpc_sdk`, the HTTP edge, RPC server, CLI, `wallet_wasm`, `wallet-web` and `wallet-extension` must share admission or construction rules where applicable. Section 3.1 names the enforcement sites.
+
+### 9.2 Required tests
+
+These are acceptance requirements for implementation. The numerical examples alone do not establish runtime behavior.
+
+| ID | Evidence required |
+| --- | --- |
+| T1 | Test root launch 7/8 and compact 25/26 at genesis, admission, pending rotation and first effective height. Test digest and council 35/36 independently. Serialize synthetic full 35-member SLH view changes for both codecs including metadata and the batch. Require ≤60,397,977 B. Reproduce every §3.3 subtotal and both overflow crossings. |
+| T2 | Isolate `for_profile` with valid synthetic keys at 25, 26, 35 and 36. After U the constructor accepts through 35 and rejects 36. Separately refuse activation of 26 through governance and registry resolution. Test legacy `try_new` at 64/65 before and from U. Reject cross-profile constructor use. |
+| T3 | Round-trip all four tag widths in both versions, preserve V1 golden bytes and IDs, and reproduce §6.4. Reject unknown profile, wrong version, wrong slot, wrong width, surplus bytes, unsorted or duplicate positions and oversized base64. Header-only cases claiming 1,024 V1 or 35 V2 votes must fail before vote allocation. |
+| T4 | For n = 1…128 verify both quorum formulas, especially 6, 12, 18 and 24. At exactly 2n candidates test duplicates, forged lexicographically earlier signatures and shuffled input. At 2n + 1 assert deterministic refusal and zero candidate signature calls, including checkpoint file lists and wallet inputs. |
+| T5 | Reproduce §4.4 and check the actual encoded length, including nonmatching cancellation headers. On n = 25 test a small valid 18-vote pre-U filing, reject it from U, accept 17, accept a recorded confirmation with zero and reject a zero-witness cancellation. Reject 21 wide votes on size alone before U. |
+| T6 | Exercise each §5.2 component at limit and limit + 1, malformed base64, unused nodes, wrong ID length, wrong scheme, wrong quorum and V1/V2 commitment vectors. Unit-test the raw accumulator independently when other bounds make its maximum unreachable. Serialize both proof templates and all four wrappers, including escaped strings and optional authorization. |
+| T7 | Quote via the HTTP edge and submit via authorized RPC and direct admission on both profiles. Include valid V2 proofs larger than 1 MiB through singleton proposal, DAG verification, execution and replay. Reject mixed-batch use of the exception. Test the length guard alone at 2,097,152 and 2,097,153 B, keeping shape checks separate. Reject oversized ordinary assets, including a 3.5 MiB input. Test a smaller local proposal cap. |
+| T8 | For both L values hold envelope width fixed and vary serialized content to make full frames L−1, L and L+1. Accept the first two, refuse the third on read and write. Include escaped payloads, auth, length digit changes, missing LF, any adapter prefix, spoofed lengths and a logical payload of L. Check early failures perform no payload-sized allocation or hashing. |
+| T9 | Compare Rust CLI/SDK, JS, extension and WASM selection, normalized signatures, tags, bytes and IDs for the same inputs. Cover root before and after F, legacy text filings, transfer, unwrap, cancellation, confirmation and insufficient quorum. |
+| T10 | Require immutable golden historical fixtures from the reference implementation for both chain types, including omitted-field genesis hashes, old filings, checkpoint commitments, vote IDs, blocks, receipts and state roots. Replay unchanged prefixes and restart from snapshots. Compare an independent implementation with Rust on serialized bytes, accepted and rejected cases, IDs and resulting state for every boundary in §7.2. |
+| T11 | Cover all permitted schedules on both profiles. Test none, U alone, U then B only or C only, U=B, U=C, U=B=C, U<B=C, U=B<C, U=C<B, U<B<C and U<C<B. Include adjacent and separated heights, F=U and F<U on root, legacy compact start at C or earlier, genesis start, governance minima, H-1/H/H+1 and reverse then forward replay. Reject zero, absent prerequisites, B<U, C<U, root U<F and retroactive changes. Exercise mandatory shrink, stale assignments, mempool eviction and disconnected resubmission across each transition. |

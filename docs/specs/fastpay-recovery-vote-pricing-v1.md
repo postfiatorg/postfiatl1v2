@@ -2,11 +2,54 @@
 
 **Proposed consensus change and local admission policy for `postfiatl1v2@c845b0632`.** Source locations below refer to that snapshot. The rules, new declarations and acceptance tests are a specification. They have no effect on an unmodified validator.
 
-## 1. Executive summary and defect audit
+## 1. Executive summary
 
-Price the signatures a filing can cause the validator to check, including signatures it reads from the ledger. A compact confirmation can carry **zero votes** and verify **25**. With one ML owner witness per authorization, the default root profile currently admits three such decisions by work. This specification admits 56, leaves 1,536 regular units outside the recovery allocation and protects both root edits. A holder needs no separate gas balance.
+**Restore confirmation capacity.** A compact FastPay decision can carry zero votes and cause the validator to verify 25 stored votes plus two owner signatures. The legacy gate charges 770 units for those 27 checks. A 27-unit reservation raises capacity from **3 to 56 full confirmations per block** and from **81 to 1,512 verifications** in one pass. These figures assume the default compact root profile, one ML signature per owner authorization, independent orders and no competing work. Holders need no extra gas balance.
 
-Three limits apply independently. Canonical bytes constrain a single filing. JSON bytes constrain the batch. Verification units constrain the work induced by both the batch and its first-anchored direct effects. Passing any one of the three says nothing about the other two.
+**Close denial-of-service gaps.** Close the non-root bypass, price committee signatures by scheme, meter admission before dry runs, stop re-executing halved batches and reject duplicate reveals before verifying them. SLH-DSA committee pricing is **defensive only**. At `c845b0632` a validator epoch can enter emergency mode, but a FastPay committee cannot use SLH-DSA (§1.3).
+
+The change spans **five crates** — types, mempool DAG, execution, node and Cobalt for governance activation (§8.1). The canonical algorithm in §3 enforces per-filing canonical bytes, batch bytes and verification work independently.
+
+### Defect-to-Fix Summary
+
+| Current defect | Direction | Controlling step in §3 |
+| --- | --- | --- |
+| Fixed settlement allowance and doubled decision charge | over-charge | Steps 2–3 reserve the profile bound and charge the resolved decision branch once. |
+| Reveal charged twice despite one execution pass | over-charge | Step 2 counts each ordered reveal once outside the rejected-fee multiplier. |
+| Count-only committee pricing would treat a costly signature as one ML check | under-charge | Step 3 prices every checked vote or attestation under its authenticated committee scheme. |
+| Compact expansion failure contributes zero in the estimator | bypass | Step 1 refuses any frame that fails canonical expansion. |
+| Non-root or empty-effect shortcuts skip shared checks | bypass | Step 1 runs on both profiles even when either list is empty. |
+| Direct work can escape the combined budget | under-charge | Step 3 adds every first-anchored certificate once to external work. |
+| Unmetered recovery admission and repeated failed attempts | amplification | Step 4 atomically reserves queue and attempt capacity before candidate verification. |
+| Over-budget selection halves and executes the prefix again | wasted work | Step 4 tests each increment before execution and defers entries that do not fit. |
+| Different quorum subsets can repeat verification of one reveal | wasted work | Step 5 rejects an existing (lock, order digest) pair before checking that filing’s signatures. |
+| Late failures consume verification work without settlement | amplification | Step 5 invalidates the block on the first breach of either rejection ceiling. |
+
+### Symbol & Notation Glossary
+
+Work is in verification units (VU). One ML verification costs one VU. Counts, heights, byte lengths and VU use checked `u64` after conversion from Rust lengths. Subscripts `wire` and `floor` denote alternative estimates of the same subtotal. Never add those estimates to its stateful charge.
+
+| Symbol | Meaning and type or units | Definition |
+| --- | --- | --- |
+| `h`, `H` | Target block height and optional first pricing height | §6 |
+| `s`, `t` | Active validator scheme and authenticated committee scheme, respectively (`SignatureScheme`) | §§1.3, 6 |
+| `ℓ`, `V(t)`, `W(ℓ,t)` | Expanded signature hex length in bytes, scheme weight and length-adjusted weight in VU per signature | §2.1 |
+| `c`, `r`, `x` | Certificate, decision request and any owner-bearing signed order or certificate | §2.1 |
+| `O(x)`, `o` | Owner VU for a witness and specifically `O(r.signed_order)` | §§2.1, 2.3 |
+| `N`, `p`, `q` | Profile voter cap, actual roster size and required quorum in members | §2.2 |
+| `n`, `m` | Supplied items in a codec vector and cancel attestations in a request, in entries | §§5.1, 2.4 |
+| `votes`, `att`, `U` | Vote sum, attestation sum and one decision's stateless upper bound in VU | §§2.3–2.4 |
+| `L`, `E`, `R`, `C`, `K` | Block limit, one edit slot, both slots, regular capacity and ordered recovery cap in VU | §4.1 |
+| `A`, `D` | Non-Lane work before doubling and other Lane work already doubled, in VU | §4.1 |
+| `f[i]`, `F`, `X`, `T` | Ordered filing reservation at index `i`, ordered recovery sum, external direct work and total transparent work in VU | §§3, 4.1 |
+| `Y` | Fixed external reservation in VU for a partial check, zero for full blocks | §§3, 3.3 |
+| `FIT` | Boolean capacity predicate for a given pair of work subtotals and edit credits | §3 |
+| `a`, `d`, `z` | Ordered filing count, first-anchored effect count and occupied edit slots | §3 |
+| `P`, `B`, `G` | Protected edit work in VU, protected edit bytes and nontransparent payload work in VU | §§3, 4.1 |
+| `j`, `Z`, `Zmax` | Rejected filing count, their reserved VU and the rejection ceiling in VU | §§3, 4.3 |
+| `pending`, `in_flight`, `attempted` | Local queue occupancy, outstanding reservations and cumulative attempt debits in VU | §3.1 |
+| `b`, `J`, `k`, `[n>0]` | Compact bytes, JSON bytes per entry, entry count and 0/1 indicator of a nonempty list | §5.1 |
+| `C(25,17)` | Binomial coefficient (number of subsets), distinct from capacity `C` | §7 |
 
 ### 1.1 What the snapshot charges
 
@@ -15,14 +58,14 @@ Three limits apply independently. Canonical bytes constrain a single filing. JSO
 | Ordered reveal | `crates/mempool_dag/src/lib.rs:490-496` adds owner work and the vote count. Each vote costs one regardless of scheme. `crates/mempool_dag/src/lib.rs:515` doubles the sum. A 25-vote ML reveal costs 52. |
 | Direct effect | `crates/node/src/account_block_budget.rs:18-36` uses the same count in `owner_and_votes` and `anchored_work`, once. The same certificate costs 26. Missing certificates are errors. |
 | Ordered decision | `crates/mempool_dag/src/lib.rs:498-515` reserves `2 × 128 + 128 = 384` for settlement and takes the maximum of that and the attestation count. One ML owner gives `2 × (1 + 384) = 770`. Three cost 2,310. Four cost 3,080, eight above 3,072. Neither the stored vote count nor the attesting suite enters the price. |
-| Rejected-fee pass | The transfer, payment, asset and swap arms can claim a rejected fee. `TransparentInput::Lane` calls its executor once and returns the receipt directly. Escrow, NFT and offer resume the claim pattern (`crates/node/src/execution_actions.rs:509-629`, especially lines 578–586). |
+| Rejected-fee pass | The transfer, payment, asset and swap arms can claim a rejected fee. `TransparentInput::Lane` calls its executor once and returns the receipt directly. The escrow, NFT and offer arms each invoke a separate rejected-fee claim after a failed execution (`crates/node/src/execution_actions.rs:509-629`, especially lines 578–586). |
 | Bad compact frame | The estimator silently continues on expansion failure (`crates/mempool_dag/src/lib.rs:462-468`). Its zero contribution is a defect in that helper. Reference validation separately calls `canonical_bytes()` and can refuse the frame (`crates/mempool_dag/src/lib.rs:750-764`). |
 | Missing enforcement | `crates/mempool_dag/src/lib.rs:535-543` skips non-root chains. `crates/node/src/account_block_budget.rs:148-156` also skips empty effects. `crates/node/src/execution_actions.rs:289-320` bypasses the budget on non-root chains but checks a root transparent batch even with no effects. |
 | Local load | `crates/node/src/mempool_proposals.rs:1075-1142` checks global count and transaction ID. The local `account_debit` match covers only the two deposit variants. Recovery gets neither sender limits nor a lock key or work cap before dry run. `crates/node/src/mempool_proposals.rs:4521-4566` selects by count and bytes before execution. `crates/node/src/mempool_proposals.rs:4773-4795` can rebuild half the selection after the work has already been done. |
 
 ### 1.2 Which signatures actually run
 
-The ordered executor computes the original ID, checks the filing era and expands compact bytes (`crates/execution/src/fastlane_primary.rs:105-155`). It resolves policy, committee epoch, registry root, domain and order window at `crates/execution/src/fastlane_primary.rs:49-90`. Both root accounts and an effective recovery-v2 gate select v2. Legacy v1 refuses attestations (`crates/execution/src/fastlane_primary.rs:342-442`).
+The ordered executor computes the original ID, checks the filing era and expands compact bytes (`crates/execution/src/fastlane_primary.rs:105-155`). It resolves policy, committee epoch, registry root, domain and order window at `crates/execution/src/fastlane_primary.rs:49-90`. Either root accounts or an active recovery-v2 gate selects v2. Legacy v1 refuses attestations (`crates/execution/src/fastlane_primary.rs:342-442`).
 
 The next five paths are in `crates/execution/src/owned_transfer_recovery.rs`.
 
@@ -36,11 +79,11 @@ The next five paths are in `crates/execution/src/owned_transfer_recovery.rs`.
 
 `ACTIVE` is ML-DSA-87 and `EMERGENCY` is SLH-DSA-SHA2-256s (`crates/types/src/validator_profile.rs:18-19`). `ValidatorEpoch.scheme` is a field. `Change::Retire` changes it to `EMERGENCY` (`crates/types/src/validator_profile/changes.rs:50-54`, `crates/types/src/validator_profile/changes.rs:97-98`). `check_fastpay_signing_height` stops signing on everyday retirement or a different epoch suite (`crates/node/src/fastpay_recovery_node.rs:2602-2628`).
 
-A FastPay recovery committee has a separate history. Its `scheme()` permits only uniform ML-DSA-65 or `ACTIVE` (`crates/types/src/fastpay_recovery_types.rs:245-267`). `OwnedAccountAuthority::committee_scheme` selects 65 for legacy and 87 otherwise (`crates/execution/src/owned_transfer.rs:422-426`). `committee_key_scheme` and `verify_committee_key` accept only ML committee keys (`crates/types/src/validator_profile.rs:318-330`). **Retirement cannot turn stored ML votes into SLH votes.** Pricing v1 retains those restrictions. The 128-fold difference is a missing defensive weight, not evidence of an executable SLH committee attack at this revision.
+A FastPay recovery committee has a separate history. Its `scheme()` permits only uniform ML-DSA-65 or `ACTIVE` (`crates/types/src/fastpay_recovery_types.rs:245-267`). `OwnedAccountAuthority::committee_scheme` selects 65 for legacy and 87 otherwise (`crates/execution/src/owned_transfer.rs:422-426`). `committee_key_scheme` and `verify_committee_key` accept only ML committee keys (`crates/types/src/validator_profile.rs:318-330`). **Retirement cannot turn stored ML votes into SLH votes.** Pricing v1 retains those restrictions. The 128-fold weight protects against a future pricing mismatch. No SLH committee is executable at this revision.
 
 ## 2. Normative verification units
 
-All sums, products and counters use checked `u64` arithmetic or saturation to `u64::MAX` followed by rejection above the limit. Convert lengths with `u64::try_from` before arithmetic. Reject conversion failure, underflow, impossible shapes and unknown required committees. Division floors. No timing measurement enters validation.
+Use checked `u64` arithmetic for all sums, products and counters. Reject overflow. Convert lengths with `u64::try_from` before arithmetic. Reject conversion failure, underflow, impossible shapes and unknown required committees. Division floors. No timing measurement enters validation.
 
 ### 2.1 Shared primitives
 
@@ -70,7 +113,7 @@ pub fn wire_validator_sig_units(signature_hex_len: usize, active_scheme: Signatu
 }
 ```
 
-Write `V(s)` and `W(n,s)` for these functions. Length means bytes of the expanded hex string. Length can raise the reservation, never authorize a scheme. A short malformed ML frame still weighs one and must fail the applicable format or signature check. An SLH-width frame weighs at least 128 even before roster lookup.
+Write `V(t)` and `W(ℓ,t)` for these functions, substituting `s` for `t` during wire estimation. Length means bytes of the expanded hex string. Length can raise the reservation, never authorize a scheme. A short malformed ML frame still weighs one and must fail the applicable format or signature check. An SLH-width frame weighs at least 128 even before roster lookup.
 
 Write `O(x) = direct_owner_work(x.owner_signature_hex.len())` after matching the transfer or unwrap variant. The existing ladder (`crates/mempool_dag/src/lib.rs:343-356`) is exact for pricing.
 
@@ -93,30 +136,30 @@ Use `rules = genesis.fastpay_profile_rules_at(h)` and `N = rules.voter_limit(roo
 | Root from compact | 9, 10 | `FASTPAY_COMPACT_COMMITTEE_CAP = 25` | `FASTPAY_COMPACT_INPUT_CAP = 64` |
 | Non-root | 6, 7 | `MAX_FASTPAY_RECOVERY_VALIDATORS = 128` | `MAX_OWNED_INPUTS_PER_TRANSFER` |
 
-The other bounds remain `MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK = 64`, `MAX_FASTPAY_RECOVERY_REVEALS = 4_096` and `MAX_FASTPAY_VERSION_FENCES = 65_536` (`crates/types/src/fastpay_recovery_types.rs:50-67`). For an actual roster of size `n > 0`, `q = n − floor((n − 1)/3)` by `FastPayRecoveryCommitteeV1::expected_quorum` (326–328). Use the roster's quorum, never the cap's quorum, to validate signatures.
+The other bounds remain `MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK = 64`, `MAX_FASTPAY_RECOVERY_REVEALS = 4_096` and `MAX_FASTPAY_VERSION_FENCES = 65_536` (`crates/types/src/fastpay_recovery_types.rs:50-67`). For an actual roster of size `p > 0`, `q = p − floor((p − 1)/3)` by `FastPayRecoveryCommitteeV1::expected_quorum` (326–328). Use the roster's quorum, never the cap's quorum, to validate signatures.
 
 Before estimating, call `check_fastpay_filing_form(root_profile, rules)`, enforce canonical encoding and call `expanded()`. Return `Err(AvailabilityError)` on any error or residual compact variant. Never skip an entry. Keep the original transaction ID. Tags 6 and 7 encode the legacy envelope. Tags 9 and 10 contain their own canonical bytes (`crates/types/src/fastswap_types.rs:1142-1215`, `crates/types/src/fastswap_types.rs:1259-1262`). The compact codec fixes `MAX_ITEMS = 25`, `MAX_INPUTS = 64`, `FASTLANE_PRIMARY_COMPACT_REVEAL_TAG = 9` and `FASTLANE_PRIMARY_COMPACT_DECISION_TAG = 10` (`crates/types/src/fastpay_compact_filing.rs:37-63`).
 
 ### 2.3 Certificates and decisions
 
-Let `s` be the domain's active validator scheme for the wire estimate. For ledger pricing use the authenticated scheme of the committee actually checked, even for a historical order. The block's emergency mode still follows the active validator epoch. Define
+Use the active validator scheme `s` from §6 for wire estimation. For stateful pricing use the authenticated scheme `t` of each actual committee, including historical ones. Evaluate the same functions with the indicated scheme.
 
 ```text
-votes(c,s)       = Σ W(v.signature_hex.len(),s) over c.votes
-att(r,s)         = Σ W(a.signature_hex.len(),s) over r.cancel_attestations
-direct_effect_units(c,s) = O(c) + votes(c,s)
-reveal_units(c,s)        = O(c) + votes(c,s)
+votes(c,t)               = Σ W(ℓ,t) over signatures in c.votes
+att(r,t)                 = Σ W(ℓ,t) over signatures in r.cancel_attestations
+direct_effect_units(c,t) = O(c) + votes(c,t)
+reveal_units(c,t)        = O(c) + votes(c,t)
 ```
 
 Charge every supplied vote once, including redundancy. A `FastPayVersionFenceV1` supplied as a direct effect must carry a confirmed consensusless certificate (`crates/node/src/block_replay_wallet.rs:3640-3673`). Charge it to external work only. Tags 6 and 9 charge the ordered recovery subtotal. Neither receives a rejected-fee multiplier.
 
-Resolve decisions from the ordered parent view in §3. The four relevant ledger fields are in `crates/types/src/market_nav_asset_types.rs:3855-3861`. Resolve the order committee exactly as `fastpay_recovery_context` does. For a cancellation use `fastpay_cancel_relevant_committees`, including the root last-committee fallback. Two relevant committees mean `NotYetValid`. No committee permits only the legacy empty-attestation exception in v2 (`crates/execution/src/owned_transfer_recovery.rs:1778-1805`, `crates/execution/src/owned_transfer_recovery.rs:1842-1854`). Preserve v1's separate rules. For an empty list define its sum as zero.
+Resolve decisions from the ordered parent view in §3. The four relevant ledger fields are in `crates/types/src/market_nav_asset_types.rs:3855-3861`. Resolve the order committee exactly as `fastpay_recovery_context` does. For a cancellation use `fastpay_cancel_relevant_committees`, including the root last-committee fallback. Two or more relevant committees mean `NotYetValid`. With no relevant committee, v2 permits cancellation only on non-root chains with an empty attestation list (`crates/execution/src/owned_transfer_recovery.rs:1778-1805`, `crates/execution/src/owned_transfer_recovery.rs:1842-1854`). V1 requires an empty list and does not select a cancel committee. In either permitted case with no roster, use zero for the attestation sum without calling `scheme()`. An ambiguous or missing required roster fails pricing before signatures.
 
 For tags 7 and 10 put `o = O(r.signed_order)`. Select the first applicable branch.
 
 | State | Stateful charge |
 | --- | --- |
-| Exact fence on `(lock_id, inputs)` | `o + max(1, att(r,s))`. Use the order committee for this unused list. Preserve replay authorization. |
+| Exact fence on `(lock_id, inputs)` | `o + max(1, att(r,t))`. Use the order committee for this unused list. Preserve replay authorization. |
 | Confirm with retained certificate `c` | `o + O(c) + c.vote_count() × V(order_committee.scheme()?)` |
 | Cancel without a reveal | `2 × o + att(r,cancel_committee.scheme()?)` |
 
@@ -130,31 +173,128 @@ For `m = r.cancel_attestations.len()`, after the profile checks, compute
 U = 2 × o + max(max(m,N) × V(s), att(r,s))
 ```
 
-For canonical frames this is `2 × o + max(m,N) × V(s)`. The second maximum covers oversized cross-suite signatures. With one-unit owners the ordinary bounds are 9, 27 and 130 for launch, compact and legacy. They are upper bounds, not claims that every cancellation consumes a full roster.
+When all attestation widths cost at most `V(s)`, this reduces to `2 × o + max(m,N) × V(s)`. The outer maximum covers oversized cross-suite signatures. With one-unit owners the ordinary bounds are 9, 27 and 130 for launch, compact and legacy. They are upper bounds, not claims that every cancellation consumes a full roster.
 
 Require **stateful charge ≤ U** before crypto. Verify `c.vote_count() ≤ N`, `O(c) ≤ o` and that each resolved committee weight is at most `V(s)`. Reject an invariant violation, never truncate the charge. The owner inequality follows for valid retained V3 witnesses here because legacy uses ML-DSA-65 and the root epoch and object-key paths require ML-DSA-87 (`crates/execution/src/owned_transfer_recovery.rs:189-237`, `crates/execution/src/owned_transfer.rs:446-508`). Compare weights explicitly even when keys differ. The confirm sum is then bounded term by term. Cancellation is bounded by the wire sum. Replay uses at most that sum or one plus a single owner. A malformed lookup that cannot be classified fails before verification.
 
-**Two independent checks.** In ML mode batch references must fit using the sum of wire bounds, and execution must independently fit using the stateful sum. A compact 17-vote confirmation costs 19 in state and reserves 27 on the wire. In emergency mode require at most one ordered filing. Retain the full bound for comparison, but if the bound alone exceeds capacity, require mandatory ledger resolution before accepting a proposal. For this case decline a reference on work grounds only when a lower bound already exceeds capacity. For the lower bound charge the known ordinary work and use `O(c) + votes(c,SignatureScheme::MlDsa65)` for each reveal or direct certificate. This counts every vote and retains the SLH length floor. For a decision use only `o + 1` as its floor, since a confirmation may ignore attestations. Apply the corresponding floor to direct effects. A reference alone never certifies budget compliance. Missing state at the proposal or replay gate is an error.
+A stateless reference receives the height context and payload, without the ledger's committee history, retained certificates or cancel horizon. A claimed epoch cannot authenticate its own roster. Keep `s` for the wire bound and defer only the capacity comparison expressly permitted in §3 step 2. For example, a 17-vote compact ML confirmation reserves 27 and costs 19. Replacing `N` with quorum would miss a retained full certificate.
 
-For example, a 25-seat emergency decision has `U = 2 + 25 × 128 = 3,202 > 3,072`. Replacing 25 by 17 would underbound a stored full certificate. A historical ML confirmation still costs 27 for 25 votes and can settle if otherwise eligible. A synthetic 17-SLH-vote confirmation costs 2,178. A full SLH confirmation would require at least `3,202 + 1,024 = 4,226` genesis units. Neither raising the limit nor pricing a synthetic vector enables SLH committees.
+## 3. Canonical validation algorithm
 
+This is the sole decision procedure for pricing v1. All callers resolve activation first. Once active, local admission and selection enter at step 4 and invoke the common checks per trial. Other callers proceed in order and skip step 4. Sections 2 and 4 define the operands. Sections 3.1–3.4 map the steps to callers. A reference can reject a batch or pass it on for stateful validation. Only a successful full pass can establish block validity.
 
-## 3. Independent enforcement at four checkpoints
+Inputs are genesis, certified parent and governance at that parent, target height, original payload and complete first-anchored effect list. A standalone reference has only the derived §6 context and the supplied bytes. If effects are unavailable there, check the payload alone and repeat steps 1–2 with all effects before step 3. Local admission also supplies a versioned queue and its checkpoint. Every failed requirement aborts the current trial and discards its overlay, including prior writes, fees, fences, receipts and tentative counters. Local attempt and failure debits survive a failed verification.
+
+```text
+Resolve H from genesis and the certified parent's governance (§6).
+If H is absent or h < H, return the historical result for this caller.
+
+1  Resolve context and validate shape
+   Resolve profile, rules, s, N, L, E, R, C, K. Use both lists even if empty.
+   Check payload count and byte caps, §2.2 forms, canonical IDs and expansion.
+   Check declared locks against orders. Count ordered reveals and decisions as a.
+   Reject repeated (lock_id, order_digest) reveals or repeated decision locks in the batch.
+   Validate effect shape, order and uniqueness (§3.3). Require d ≤ 64.
+   For each effect require a confirmed consensusless certificate.
+   Compute A and D for transparent payloads, or G for other payloads (§3.3).
+   Set Y = 0 except for a partial check with disjoint fixed work (§3.3).
+   Determine provisional edit credits (z,P,B) by §4.1. Use zeros without edits.
+
+   Throughout steps 2, 3 and 6, FIT(F,X,z,P,B) means all applicable tests pass:
+       X ≤ C and F ≤ K
+       transparent: T = 2 × A + D + F + X
+                    T ≤ L − (2 − z) × E and T − P ≤ C
+                    serialized batch bytes − B ≤ 786,432
+       other:       a = 0 and X + G ≤ L
+   Keep the independent payload and per-edit byte caps in every pass.
+
+2  Stateless preflight
+   F_wire = sum of reveal_units(c,s) for ordered reveals + sum of U for decisions
+   X_wire = Y + sum of direct_effect_units(c,s) for all d effects
+   If V(s) = 128 require a ≤ 1, regardless of available capacity.
+   Abort immediately on arithmetic or byte errors.
+   If FIT(F_wire,X_wire,z,P,B) fails on work:
+       Require V(s) = 128. This is the only emergency fallback.
+       For every supplied certificate use O(c) + votes(c,MlDsa65) as its floor.
+       F_floor = sum of ordered reveal floors + sum of (o + 1) for decisions
+       X_floor = Y + sum of all direct certificate floors, including when a = 0
+       Require FIT(F_floor,X_floor,z,P,B), keeping all other work and bytes fixed.
+   Retain the original wire bounds. Reference-only calls stop here pending state.
+
+3  Resolve and reserve before any recovery or direct signature
+   For admission use the versioned checkpoint (§3.1). Otherwise require the
+   matching parent, remove speculative credits, apply beginning pruning and
+   project exact direct fences for lookup only (§3.4).
+   Authenticate every required roster. Require V(t) ≤ V(s) for each.
+   For each direct certificate require its stateful charge ≤ its wire charge.
+   X = Y + sum of direct_effect_units(c,t) for those certificates, each once.
+   For each ordered filing i in execution order:
+       f[i] = reveal_units(c,t) or the first matching decision charge in §2.3
+       Require f[i] ≤ its own wire charge (U for a decision), including after the fallback.
+   F = sum of f[i]. Require FIT(F,X,z,P,B) before reconciliation or verification.
+   Freeze these stateful reservations for this trial. Never use a floor as an execution charge.
+
+4  Local gates only
+   Admission: run steps 1–3 on the candidate alone against the FastLane checkpoint
+   after the cheap key and stale-entry filters (§3.1). Run §4.3 cheap checks.
+   Atomically require pending + in_flight + F ≤ 4 × K, owner failure units plus
+   that owner's in-flight work + F ≤ K, and attempted + F ≤ 4 × K.
+   Reserve key and occupancy, debit attempted by F, then dry-run the filing.
+   Require an accepted receipt. Append on the same snapshot only.
+   Release holds per §3.1 and return.
+   Selection: preflight required effects alone, then try each dependency-ready
+   increment through steps 1–3 on the tentative prefix before executing that entry.
+   On capacity failure defer without execution. Never halve for work (§3.2).
+   Discard rejected recovery trials. Commit tentative totals only on acceptance.
+   Freeze the proposal and run steps 1–6 independently in block order, skipping
+   step 4. Rebuild on any changed input or failed simulation. Return only success.
+   Received blocks, certified apply and replay skip step 4.
+
+5  Execute on a private overlay
+   Set j = Z = 0 and derive Zmax (§4.3). Follow §3.4 in a single ordered pass.
+   At each direct effect verify and settle it exactly once.
+   Any invalid direct effect aborts the block. Preserve other families' rules.
+   At each ordered filing reclassify against staged state before verification.
+   Abort on an unpriceable branch or a charge above f[i]. Keep f[i] if lower.
+   Before signatures run §4.3 cheap checks. Reject a recorded reveal pair.
+   Map priceable filing failures to rejected receipts without applying their writes.
+   Immediately after each rejected ordered recovery receipt:
+       j += 1, Z += f[i]
+       Require j ≤ 2 and Z ≤ Zmax (§4.3) immediately. Never refund F.
+
+6  Post-execution validation
+   Recompute (z,P,B) from actual eligible successes in original batch order.
+   Require success of any ticket and FIT(F,X,z,P,B).
+   If V(s) = 1 also require FIT(F_wire,X_wire,z,P,B).
+   For a fresh local proposal require j = 0. Finish end pruning and existing checks.
+   Return staged results. Only a successful commit publishes them atomically.
+```
+
+Only step 2 can defer an excessive wire estimate. A fixed external reservation in a partial check remains in every external subtotal (§3.3). Every direct or revealed vote still costs at least one and retains the length floor. Every decision costs at least one owner plus one unit even if it ignores all attestations. Emergency validation always uses the full stateful totals with final edit credits. In ML mode the wire gate also binds with final credits. Neither mode refunds unused reservations to another filing.
+
+| Ordered filings | No direct effects | With direct effects, including mixed ordinary work |
+| --- | --- | --- |
+| Zero | `F_wire = F = 0` and `X = Y`. Check ordinary work, edits and bytes. | Direct-only blocks use `F = 0`. Test the entire `X` alongside ordinary work or `G`. Step 2 tests the floor if emergency `X_wire` is too high. |
+| One | Test the filing against `K` and the shared budget including `Y`. Emergency may defer an inflated wire estimate to step 3. | Test the same filing plus all effects together, including both floors if needed. Only the ordered filing consumes `K`. |
+| Two or more | ML must fit both sums independently with `Y` unchanged. Emergency rejects before signatures. | Same count rule. ML must also fit all external work in each pass. Effects never consume an ordered count slot. |
+
+For a default emergency compact decision, `U = 2 + 25 × 128 = 3,202` exceeds 3,072. A historical full ML confirmation costs 27. With one full ML direct effect the combined reservation in step 3 is 53. With no edits, 3,018 additional ordinary units fit and 3,020 fail in step 3 despite passing the step 2 floor. The effect alone reserves 3,201 on the wire and resolves to 26. An assumed 17-SLH-vote confirmation costs 2,178, while a full one would require at least `3,202 + 1,024 = 4,226` genesis units. Neither changing the limit nor passing a synthetic arithmetic test enables an SLH committee.
 
 ### 3.1 Admission
 
-Change `admit_fastlane_primary_to_mempool` (`crates/node/src/mempool_proposals.rs:1012-1172`). Use one coherent parent, governance snapshot, next height and pending version. Retain the early form check, canonical ID, global 1,024-entry limit and version-conflict handling. The existing limits are in `crates/node/src/lifecycle_queries.rs:13-14`.
+Implement §3 step 4 in `admit_fastlane_primary_to_mempool` (`crates/node/src/mempool_proposals.rs:1012-1172`). Use one coherent parent, governance snapshot, next height and pending version. Retain the early form check, canonical ID, global 1,024-entry limit and version-conflict handling. The existing limits are in `crates/node/src/lifecycle_queries.rs:13-14`.
 
 1. Before building a pending checkpoint, expand the candidate, derive its lock from the order and compare with the declared lock. Compute the order digest with `fastpay_transfer_order_digest_v3` or `fastpay_unwrap_order_digest_v3` (`crates/execution/src/owned_transfer_recovery.rs:40-53`). Reject a second pending reveal for the same `(lock_id, order_digest)`, a second decision for that lock, an already recorded pair, or an exact fenced lock and input list. Compare semantic keys even when transaction IDs differ. Include concurrent in-flight keys in this local check and release an in-flight key on failure.
 2. Rebuild pending keys and costs in queue order after a parent, rules or pending-version change. Remove stale entries, including decisions whose `submitted_at_height` has passed. Keep only the first admissible entry per key. Run this filter before a cold pending-view rebuild and before the two-ledger comparison in `crates/node/src/mempool_proposals.rs:2324-2351`. The view caches by execution inputs and can re-execute the FastLane family (`crates/node/src/mempool_pending_view.rs:1-22`, `crates/node/src/mempool_pending_view.rs:192-210`).
-3. At `before = mempool.checkpoint(&ledger, &execution, PendingStage::FastLane)` use the stateful charge. Reject a candidate that cannot fit alone under both gates in §2.4. Require `pending + in_flight + candidate ≤ MAX_MEMPOOL_PENDING_RECOVERY_UNITS = 4 × recovery_block_cap` in stateful units. This is 6,144 normally and 12,288 in default emergency mode. The one-filing emergency limit applies to a block. It does not restrict the queue to one.
-4. Before the candidate dry run, reserve its key and units atomically against the same snapshot. Bound failed attempts too. Per process and parent height, allow at most another `4 × recovery_block_cap` units of candidate signature attempts in total, debited before verification, with no refund for a failed attempt. Reuse a successful dry run on append. Keep this local attempt counter independent of the pending occupancy counter. A stale snapshot must restart admission. Do not bill a second time for an unchanged candidate on a version retry that reuses the same verified result. Never persist unverified entries.
+3. At `before = mempool.checkpoint(&ledger, &execution, PendingStage::FastLane)` run §3 steps 1–3 for this filing alone with no external work. Apply §4.3's cheap checks before charging attempts. For the local failure quota use the first input's owner at its current ledger version (`OwnedObject.owner_address` when present, otherwise `owner_pubkey_hex`, `crates/types/src/account_owned_asset_types.rs:56-65`). Refuse missing or stale inputs before reserving any units. Never trust a caller-supplied identity.
+4. Apply §3 step 4 with `MAX_MEMPOOL_PENDING_RECOVERY_UNITS = 4 × K`. A failed trial transfers its owner hold to failed work and releases occupancy. A successful append transfers occupancy to pending and releases the owner hold. Neither refunds attempts. Eviction frees only pending occupancy.
+5. Count failures and attempts per process and parent height. A queue edit or same-height fork cannot reset them. On a stale snapshot release holds and restart. Count a failed verification against the original owner even if the snapshot changed. Reuse the result only for identical bytes and unchanged execution inputs. Reusing that verified result requires no second attempt debit. A new verification always requires a new debit. Never persist an unverified entry.
 
-Step 4 bounds repeated invalid submissions that never enter the queue. It trades admission availability at one node for a CPU ceiling. It cannot guarantee inclusion or bound decoding, ledger reconstruction or traffic at other nodes. No local counter or pending entry participates in consensus.
+On quota exhaustion refuse the candidate locally without a dry run. Continue proposing already verified entries and validating incoming blocks. On parent-height advance reset the attempt and owner counters and reprice surviving entries. No local quota participates in consensus. §7 quantifies the remaining availability risk.
 
 ### 3.2 Incremental selection
 
-In `create_mempool_batch_with_max_bytes_inner` compute the block context before selection. Initialize `used_verification_units` with eligible external work, `used_recovery_units` and the recovery count with zero. Maintain the corresponding wire totals separately. Select protective controls first, retaining sender and sequence dependencies (`crates/node/src/mempool_proposals.rs:4197-4213`, `crates/node/src/mempool_proposals.rs:4238-4296`).
+Implement §3 step 4 in `create_mempool_batch_with_max_bytes_inner`. Compute the block context before selection. Initialize `used_verification_units` with eligible external work, `used_recovery_units` and the recovery count with zero. Maintain the corresponding wire totals separately. Select protective controls first, retaining sender and sequence dependencies (`crates/node/src/mempool_proposals.rs:4197-4213`, `crates/node/src/mempool_proposals.rs:4238-4296`).
 
 For each family compute the tentative work, edit occupancy, count and both serialized sizes before executing the candidate. In the FastLane loop at lines 4521–4566, run the cheap checks against the staging ledger and try both budgets **before** `execute_fastlane_primary_for_chain_with_compatibility`. On capacity failure leave all counters and state unchanged, push the entry to `remaining_fastlane_primary` and continue. A smaller independent entry may fit. Drop definitively stale or invalid filings. Retain a deferred decision only while its signed submission height remains usable. Commit the tentative totals only on acceptance. Recompute the final batch independently.
 
@@ -162,21 +302,23 @@ After activation a mismatch at lines 4773–4795 is an assembly error. Do not ha
 
 ### 3.3 Batch reference and direct effects
 
-`reference_for_batch` checks the account budget before dispatch (`crates/mempool_dag/src/lib.rs:619-641`). Keep that order. Pass the block context to `check_account_budget_with_external_work`. Remove the non-root bypass only under pricing v1. The stateless stage must validate forms, count, wire reservation, edit capacity and bytes. Only the one-filing emergency exception in §2.4 can defer an inconclusive reservation.
+`reference_for_batch` checks the account budget before dispatch (`crates/mempool_dag/src/lib.rs:619-641`). Keep that order. Pass the block context to `check_account_budget_with_external_work`. Remove the non-root bypass only under pricing v1. Use §3 steps 1–2 for reference validation and §3 step 3 before applying any effect. Preserve the strictly increasing lock IDs and canonical decision height required by `validate_fastpay_pre_state_effects` (`crates/node/src/block_replay_wallet.rs:3640-3689`).
 
-Extend `BatchAccountWork::checks_with_effects` and `check_batch` to take the same context (`crates/node/src/account_block_budget.rs:82-96`, `crates/node/src/account_block_budget.rs:148-156`). Check empty effect lists too, including the early return at lines 197–200. Keep the governance, shielded and bridge payload computations at lines 98–146. Enforce `external ≤ regular_capacity` and their existing combined total limit. Their payloads do not occupy transparent edit slots.
+An external-work scalar handed to a partial budget check is a fixed reservation `Y`. Include it unchanged in every tested `X`, including the emergency floor, in addition to any **disjoint** certificates. Never infer a discount from an opaque number. A caller needing the emergency fallback for an effect must provide its certificate instead of that scalar. For full block validation always reconstruct `X` from the complete effect list and discard local reservations.
+
+Extend `BatchAccountWork::checks_with_effects` and `check_batch` to take the same context (`crates/node/src/account_block_budget.rs:82-96`, `crates/node/src/account_block_budget.rs:148-156`). Check empty effect lists too, including the early return at lines 197–200. For `G` retain `governance_work`, `shielded_account_work` or zero for bridge payloads (lines 98–146). Their payloads do not occupy transparent edit slots.
 
 In `block_effects` and `ordered_account_effects` (160–255), validate supplied or locally selected effects before replay. Preserve the parent rollback, eligible-input test and omission check for root chains. For non-root chains preflight the complete selected list before reconciliation, preserving dependency order. Never charge a local speculative copy in addition to its supplied copy. In `build_transparent_batch_proposal` move height resolution ahead of reference validation (`crates/node/src/mempool_proposals.rs:5492-5549`).
 
-For direct admission apply `check_direct_capacity` on both profiles. At signing reserve `O + quorum × V(committee_scheme)`. At application recompute from the actual signatures and all pending effects under next-block rules. Replace the count-only argument in `check_direct_account_capacity` with the calculated candidate units. Keep the root-only provisional-output restriction and the 64-effect count check (`crates/node/src/fastpay_recovery_node.rs:2570-2599`, `crates/node/src/fastpay_recovery_node.rs:2667-2673`, `crates/node/src/fastpay_recovery_node.rs:2767-2773`, `crates/node/src/fastpay_recovery_node.rs:3530-3537`, `crates/node/src/fastpay_recovery_node.rs:3684-3690`).
+For direct admission apply `check_direct_capacity` on both profiles. At signing reserve `O(x) + q × V(t)`. At application use §3 steps 1–3 with the actual certificate and all pending effects under next-block rules. Replace the count-only argument in `check_direct_account_capacity` with the calculated candidate units. Keep the root-only provisional-output restriction and the 64-effect count check (`crates/node/src/fastpay_recovery_node.rs:2570-2599`, `crates/node/src/fastpay_recovery_node.rs:2667-2673`, `crates/node/src/fastpay_recovery_node.rs:2767-2773`, `crates/node/src/fastpay_recovery_node.rs:3530-3537`, `crates/node/src/fastpay_recovery_node.rs:3684-3690`).
 
 ### 3.4 Execution, commit and archived blocks
 
-Use the certified parent, excluding speculative local credits. On a private overlay apply the existing beginning-of-block pruning rule, including its empty-effects condition (`crates/execution/src/owned_transfer_recovery.rs:1108-1124`). Use this view for ledger pricing. A terminal fence or reveal pruned at this boundary cannot justify a cheap replay charge.
+For §3 steps 3 and 5 use the certified parent, excluding speculative local credits. On a private overlay apply the existing beginning-of-block pruning rule, including its empty-effects condition (`crates/execution/src/owned_transfer_recovery.rs:1108-1124`). Use this view for ledger pricing. A terminal fence or reveal pruned at this boundary cannot justify a cheap replay charge.
 
-1. Before any direct or ordered recovery signature, validate the full batch and effect list, total the work and reject either limit breach. Do this before legacy reconciliation as well as at `execute_transparent_batch_with_limits_inner` (`crates/node/src/execution_actions.rs:245-332`). For a legacy effect list, project the exact fence identities into the lookup view before classifying decisions. Do not install unverified effects in live state. Reject duplicate ordered reveal keys and repeated decision locks in one batch. A reveal requires `expires < h < closes`, whereas a decision requires `submitted_at_height = h ≥ closes`. A matching order cannot first reveal and then confirm in the same block.
-2. Root effects settle in phases 1 or 2 before the corresponding ordered inputs. Recovery is phase 2 (`crates/node/src/account_direct.rs:9-45`, `crates/node/src/execution_actions.rs:187-222`, `crates/node/src/execution_actions.rs:332-380`). Account for a projected exact fence as replay. For a different lock racing the same input, reserve the parent branch and let the actual fence check reject it. Keep legacy effect ordering and receipt counts. Immediately before each filing, reclassify on the staged state. Fail the block before verification if the new charge exceeds its reservation. Never reclaim a failed filing's reservation.
-3. Stage even the former no-edits and non-root fast paths. Count rejected filings from the original Lane variants and `receipt.accepted`, independent of receipt text and direct-receipt offsets. Recheck edit eligibility with actual successes and apply §4. Publish only after all checks, including end pruning, succeed. On error discard the entire overlay, including fees, fences and receipts. The existing pruning wrapper alone stages only when pruning is active (`crates/node/src/execution_actions.rs:225-243`).
+1. Use §3 step 3 before legacy reconciliation and at `execute_transparent_batch_with_limits_inner` (`crates/node/src/execution_actions.rs:245-332`). Project exact fence identities on both profiles without installing unverified effects. A reveal requires `expires < h < closes`, whereas a decision requires `submitted_at_height = h ≥ closes`. A matching order cannot first reveal and then confirm in the same block.
+2. Preserve legacy dependency order and receipt counts. On root chains use the stable phase order at `crates/node/src/account_direct.rs:9-45`, `crates/node/src/execution_actions.rs:187-222` and `crates/node/src/execution_actions.rs:332-380`. Controls run first. Phase 1 and 2 effects settle before the ordered inputs in their phase. Recovery runs in phase 2. Price an exact projected fence as replay. For a different lock racing the same input, reserve the parent branch and let the staged fence check reject the filing.
+3. Stage even the former no-edits and non-root fast paths. For §3 step 5 associate each original Lane variant with its own `receipt.accepted`, independent of receipt text and direct-receipt offsets. The existing pruning wrapper alone stages only when pruning is active (`crates/node/src/execution_actions.rs:225-243`).
 4. The commit entry point is `apply_batch_with_timings_inner` in `crates/node/src/batch_snapshot.rs:681-738`. Resolve height before reference validation, then use the same effects and execution gates at lines 779–806. A verified certificate grants no exemption.
 5. Pass historical governance and block height to `verify_archived_payload` and `verify_archived_transparent_batch_id` (`crates/node/src/block_replay_wallet.rs:620-653`, `crates/node/src/block_replay_wallet.rs:715-740`). Run the pricing check outside the legacy ID exception. An ID-only check cannot establish ledger validity. In full replay load the batch and perform the parent preflight **before** legacy effect application at lines 2477–2534. Cover both branches at lines 4159–4189. Apply the same transactional budget and rejection checks to `execute_transparent_batch_for_archive_replay`, including its separate legacy Lane loop (`crates/node/src/execution_actions.rs:1087-1133`, `crates/node/src/execution_actions.rs:1233-1241`). Never apply an already reconciled effect twice.
 
@@ -186,22 +328,18 @@ Use the certified parent, excluding speculative local credits. On a private over
 
 Use `L = limit(genesis)`, `E = 4 × ROOT_VERIFY_FEE = 512`, `R = 2E = 1,024` and `C = L − R`. Genesis permits a configured limit only with root accounts and requires at least 1,024 (`crates/types/src/core_chain.rs:779-783`). Non-root therefore uses 4,096. Direct work must fit with both slots empty (`crates/node/src/account_block_budget.rs:8-16`, `crates/node/src/account_block_budget.rs:38-55`).
 
-Let `A` be the unchanged pre-multiplier non-Lane work at `crates/mempool_dag/src/lib.rs:360-431`. Let `F` be ordered recovery work. For **other** Lane operations preserve the historical numerical allowance as their own weight `D = 2 × sum(old non-recovery Lane terms)` (432–489). This retains the guarded deposit test's 2 and 258 (`crates/mempool_dag/src/lib.rs:2300-2317`). A blanket removal of doubling on every Lane operation would change that test. Put `X` equal to external direct work.
+For §3's `FIT`, use the unchanged pre-multiplier non-Lane work `A` at `crates/mempool_dag/src/lib.rs:360-431`. Preserve `D = 2 × sum(old non-recovery Lane terms)` (432–489), including the guarded deposit test's 2 and 258 (`crates/mempool_dag/src/lib.rs:2300-2317`). Ordered recovery `F` and direct work `X` enter once each.
 
-```text
-lane_units = D + F
-T = 2 × A + lane_units + X
-K = recovery_block_cap = RECOVERY_BLOCK_SUBCAP
-  = min(floor(C / 2), 1,536)   if V(active_validator_scheme) = 1
-  = C                          otherwise, with at most one ordered filing
-F ≤ K
-T ≤ L − (2 − occupied_slots) × E
-T − actual_work_of_occupied_edits ≤ C
-```
+`K = recovery_block_cap = RECOVERY_BLOCK_SUBCAP` is `min(floor(C / 2), 1,536)` in ML mode (`V(s) = 1`) and `C` in emergency mode (`V(s) = 128`), subject to the count limit in §3 step 2. If `L = R`, both regular and recovery capacity are zero.
 
-The last inequality prevents recycling a cheap edit's unused units. At most one successful paid and one successful ticket-funded eligible `ReplaceEverydayKey` or enabling `SetFastPayGuard` receive protection. Use the first qualifying paid edit in batch order and at most one ticket. Charge other paid edits as ordinary. An ineligible or unsuccessful ticket invalidates the batch. Before execution use provisional eligibility, then recompute from successes. Keep each edit within 131,072 JSON bytes, all other batch bytes within 786,432 and the independent payload cap (`crates/mempool_dag/src/lib.rs:552-616`). Reserve both slots even without root accounts. For a stateless check, grant provisional protection to the first syntactically eligible ticket and the highest-work syntactically eligible paid edit, breaking ties by batch order. Independently subtract the largest eligible paid size for the byte check. These optimistic bounds cannot exclude a block whose first successful eligible paid edit differs. Use the actual selected edits for both final checks. If `L = R`, regular work and recovery capacity are zero. Such a genesis cannot support recovery under this gate.
+**Edit credits for §3 steps 1 and 6.** Reserve both slots even on non-root chains. On root chains the syntactic candidates are `ReplaceEverydayKey` and enabling `SetFastPayGuard` operations. Non-root chains receive no credits. Limit each to 131,072 JSON bytes. A zero-fee candidate uses the sole ticket slot. Reject a second ticket. Preserve the independent payload cap (`crates/mempool_dag/src/lib.rs:552-616`).
 
-At the default `C = 3,072` and ordinary `K = 1,536`. The work-only limits are as follows.
+* **Provisional.** Count the ticket if present and one paid slot if any candidate pays a fee. For `P` credit the ticket's work plus the largest eligible paid work, measured as each edit's contribution to `2 × A`. For `B` credit the ticket's serialized length plus the largest eligible paid length independently. Break ties by batch order. These optimistic maxima can belong to different edits.
+* **Final.** An edit qualifies only if `can_use_prepaid_edit` holds for the payer in the pre-execution parent view (`crates/types/src/transactions_mempool_receipts.rs:4532-4544`) and its receipt succeeded. Require every ticket to qualify. Select the ticket and the first qualifying paid edit in batch order. Set `z` to their count and use those exact same edits for `P` and `B`. All other edits pay ordinary capacity. Absent slots contribute zero to every credit.
+
+The two bounds on `T` in §3 protect empty slots and prevent lending any unused part of an occupied slot. Only serialized edit bodies earn byte credits. Commas and container bytes stay in the regular batch.
+
+With default `C = 3,072` and ML `K = 1,536`, §3 gives these work-only limits.
 
 | ML-DSA-87 work per filing | Count | Used | Next would use |
 | --- | ---: | ---: | ---: |
@@ -221,9 +359,9 @@ Run structural checks, profile and height checks, derived lock, domain, roster m
 
 From activation, both reveal routes return `OwnedTransferError::InvalidRecovery` on an existing `(lock_id, order_digest)` before owner or vote verification. Keep the existing rejected receipt mapping. A consensus decision replay can still return the existing fence after its applicable authorization. Wallets and relayers should choose the first `q` distinct **verified** members in ascending validator ID order before encoding. Consensus accepts surplus votes within all caps and charges them all. Never trim a submitted or retained certificate during validation.
 
-Unencodable frames, wrong forms, impossible pricing inputs and failed budget checks invalidate the block directly. For remaining execution failures set `MAX_REJECTED_RECOVERY_FILINGS_PER_BLOCK = 2`. Stop on the third rejected receipt and roll back. Two slots tolerate independent conflicts with direct effects that were absent at admission, for example an anchor with parent height equal to expiry and a reveal in the next block (`crates/execution/src/owned_transfer_recovery.rs:263-296`). Two is a policy allowance, not a bound on possible races. A proposer must rebuild if more race.
+In §3 steps 1–3, unencodable frames, wrong forms, impossible pricing inputs and failed budget checks invalidate the block directly. For remaining execution failures §3 step 5 uses `MAX_REJECTED_RECOVERY_FILINGS_PER_BLOCK = 2`. Stop on the third rejected receipt and roll back. Two slots tolerate independent conflicts with direct effects that were absent at admission, for example an anchor with parent height equal to expiry and a reveal in the next block (`crates/execution/src/owned_transfer_recovery.rs:263-296`). Two is a policy allowance, not a bound on possible races. A proposer must rebuild if more race.
 
-Also enforce `MAX_REJECTED_RECOVERY_UNITS_PER_BLOCK = min(K, 2 × (2 + N))` in ML mode, and `K` in emergency mode. Sum the original stateful reservations of rejected filings. This bounds unusually large malformed witnesses too. At 25 seats the ML ceiling is 54 units in a **valid** block. An invalid proposal may already have spent more before detection. The complete preflight ceiling still applies. Neither the receipt limit nor the fee policy limits the number of distinct proposals received.
+Set `Zmax = MAX_REJECTED_RECOVERY_UNITS_PER_BLOCK = min(K, 2 × (2 + N))` in ML mode, and `K` in emergency mode. Sum the original stateful reservations of rejected filings. This bounds unusually large malformed witnesses too. At 25 seats the ML ceiling is 54 units in a **valid** block. An invalid proposal may already have spent more before detection. The complete preflight ceiling still applies. Neither the receipt limit nor the fee policy limits the number of distinct proposals received.
 
 
 ## 5. Byte and CPU budgets
@@ -316,9 +454,13 @@ The supplied median ratio is 1.69. The local binary was run without rebuilding a
 | Synthetic emergency quorum reveal | 2,177 | 607.6 | 4.05 | 19.60 / 12.66 |
 | Emergency recovery ceiling | 3,072 | 857.4 | 5.72 | 27.66 / 17.86 |
 
-One SLH weight represents `128 × 279.1 µs = 35.7248 ms` of budget. As a sensitivity calculation only, assuming 10–25 ms per verification gives 170–425 ms for 17 votes. At 20 ms the votes take 340 ms, 2.27% of the timeout, before owner work. The ML benchmark measures no SLH timings.
+The provisional SLH weight of 128 reuses `ROOT_VERIFY_FEE` (§2.1). One such weight represents `128 × 279.1 µs = 35.7248 ms` of budget. As a sensitivity calculation only, assuming 10–25 ms per verification gives 170–425 ms for 17 votes. At 20 ms the votes take 340 ms, 2.27% of the timeout, before owner work. Relative to the 0.2791 ms ML-87 reference, the assumed range is 35.8–89.6×. A 128× allowance gives about 43% headroom above that scenario's high end. This is a conservative provisional upper bound for budgeting. The ML benchmark measures no SLH timings.
 
-| Synthetic SLH votes | Vote units | Reveal with one ML owner | Decision with two ML owners | Default regular result |
+Before any SLH committee activation, measure both SLH variants and ML on the same supported validator hardware, release build, message sizes and valid and late-failing workloads. Publish paired p95 ratios against ML-87 and absolute times. If any ratio exceeds 128, block activation until a separately gated weight and the resulting capacities are revalidated. Require codec and quorum-fit evidence independently. Runtime measurements never change a validator's price.
+
+For §3 step 3 the following synthetic cases assume a 25-seat emergency profile, no competing work and ML owners. Every decision still has `U = 3,202` in §3 step 2. Each reveal has equal wire and stateful cost under the assumed SLH scheme.
+
+| Synthetic SLH votes | Vote units | Reveal with one ML owner | Confirmation with two ML owners | Default regular result |
 | ---: | ---: | ---: | ---: | --- |
 | 17 | 2,176 | 2,177 | 2,178 | 895 or 894 units left |
 | 23 | 2,944 | 2,945 | 2,946 | 127 or 126 left |
@@ -358,7 +500,7 @@ pub fn fastpay_recovery_vote_pricing_v1_activation_height(
 }
 ```
 
-**Governance dependency.** The node verifies Cobalt evidence (`crates/node/src/consensus_artifacts.rs:3596-3603`). Cobalt invokes `validate_amendment_kind` (`crates/consensus_cobalt/src/internal_validation.rs:1496-1508`). Its closed list includes recovery v2 and pruning, then rejects unknown kinds (1924–1946). A four-crate pricing implementation must keep that refusal. A governance rollout requires the new constant to be admitted alongside those two kinds by Cobalt, retaining the nonzero check at lines 1990–1998. Until that prerequisite is present, **only genesis can activate pricing**. Do not reuse another kind, synthesize governance state or bypass evidence verification.
+**Governance dependency.** The node verifies Cobalt evidence (`crates/node/src/consensus_artifacts.rs:3596-3603`). Cobalt invokes `validate_amendment_kind` (`crates/consensus_cobalt/src/internal_validation.rs:1496-1508`). Its closed list includes recovery v2 and pruning, then rejects unknown kinds (1924–1946). For governance activation, add this kind alongside those two in Cobalt. Retain the unknown-kind refusal for every other unsupported kind and the nonzero check at lines 1990–1998. Until that prerequisite is present, **only genesis can activate pricing**. Do not reuse another kind, synthesize governance state or bypass evidence verification.
 
 ### Height context
 
@@ -375,7 +517,19 @@ Use `epoch_at` as defined at `crates/types/src/validator_profile/changes.rs:161-
 * **Absent or below H.** Execute the original functions, including v1/v2 selection, duplicate behavior, compact estimator skip, blanket multiplier, empty-effect shortcut, non-root bypass and historical replay exceptions. Preserve verdicts, receipt bytes and IDs, ordered history and state roots. The existing compact, fee, pruning and recovery-v2 heights continue to act independently.
 * **At H and later.** Switch the meter, protected capacity, admission and selection policy, duplicate refusal, non-root checks and rejected-filing ceilings together. Reprice pending entries and unanchored effects for the target block. Discard cached selections across the boundary. A decision for H−1 cannot be relabelled H. Keep the submitted bytes immutable. A restart or reorganization reconstructs the rules from the corresponding parent. Never use today's tip to price an archived block.
 
-## 7. Adversarial cases
+## 7. Griefing & Liveness Analysis
+
+**Half the regular budget.** In ML mode `C − K ≥ ceil(C / 2)`. At default limits, ordered recovery can spend at most 1,536 of 3,072 regular units (428.7 ms in §5.2). That leaves room for 768 ordinary two-unit transfers or an equivalent mix of transactions and direct effects, in addition to the two protected edits. The absolute ceiling prevents a larger genesis budget from increasing recovery latency. Consensus traffic outside this meter gains CPU headroom, without a scheduling guarantee. Emergency mode trades that partition for at most one ordered filing because even the synthetic 2,178-unit quorum confirmation exceeds 1,536.
+
+**Independent 4× limits.** Four block budgets let the queue retain one candidate set and three alternatives across size, dependency and state conflicts. At default ML limits each counter stops at 6,144 units. The queue fits 236 full reveals (37.03 MiB of §5.1 JSON) or 227 full confirmations (2.19 MiB), subject to 1,024 total entries. These are fixture sizes, not heap bounds. Four times the cap also bounds one full pass of candidate attempts to about 1,715 ms of modeled work per process per parent height, including failed attempts that never occupy the queue. Emergency limits are 12,288 units each (about 3,430 ms for attempts). The count and encoding limits still apply. Neither limit extends a signed filing window.
+
+**Cheap invalid submissions.** Form, lock, duplicate, membership and version failures spend zero attempt units. The per-owner quota in §3 step 4 limits failed and concurrent attempts against one ledger owner to one quarter of the height budget. For example, 59 failed full reveals consume 1,534 units and a 60th cannot start for that owner. Other owners retain 4,610 units if there is no other traffic. A forged witness can still target a known owner, and traffic spread over multiple owners can exhaust the global cap. Local exhaustion delays new admissions until height advances, potentially longer during a stall. A relayer can try another validator while the signed height remains valid. The cap covers candidate verification only, excluding decoding, cold reconstruction and other nodes.
+
+**Two rejected filings.** One slot tolerates one stale input race. A second tolerates an independent race in the same block. At default compact limits their combined ceiling is 54/3,072 = 1.76% of regular work (15.1 ms). A third full decision would raise that to 81/3,072 = 2.64%. Launch and legacy ceilings are 18 and 260 units (0.59% and 8.46% at default capacity). Smaller configured budgets can reach the `K` clamp. Emergency admits at most one filing and can spend all of `C` on it.
+
+**Proposer responsibility.** A successful mempool dry run alone cannot predict later anchors. Freeze the parent, effects and exact payload order, simulate §3 steps 5–6 before signing and omit rejected filings. Rebuild on a changed parent, effects, ordering or failed simulation. The same inputs give peers the same receipts, so an attacker cannot add a third failure after that check without changing the proposal. A proposer that includes three failures loses the entire proposal, including any prior successes. This rule adds no slashing penalty. Peers may already have verified the third filing, and repeated invalid proposals remain a separate load risk.
+
+### Adversarial examples
 
 | Attempt | Exposure and enforced limit |
 | --- | --- |
@@ -383,20 +537,20 @@ Use `epoch_at` as defined at `crates/types/src/validator_profile/changes.rs:161-
 | Quorum-subset flood | A pool of 25 valid signatures permits `C(25,17) = 1,081,575` sorted subsets for one order, hence that many distinct canonical preimages and, barring a hash collision, IDs. A subset costs 18 checks, the full set 26. Pending deduplication and the ledger check use the order identity. A different subset cannot replace the first record. |
 | Late rejection | Use 16 valid and nine cryptographically invalid but well-formed votes from 25 distinct members, or corrupt the final cancel attestation. The former can consume all 26 checks. Two rejected filings instead of a theoretical 59 reduce that count by 96.61%. The fixture fits only four full reveals by bytes, so the corresponding byte-limited reduction is 50%. A third invalidates the block. |
 | Queue and retry amplification | At 1,024 pending slots a cold rebuild can revisit a whole family. The default pending cap permits at most 236 full reveals or 227 full confirmations. For a byte-fitting prefix of 77 full confirmations, old successive selections of 77, 38, 19, 9, 4 and 2 can execute 149 decisions, 4,023 checks or about 1,123 ms. Incremental selection admits 56 on the first pass. |
-| Suite confusion | A count-only estimate assigns 17 units to 17 synthetic SLH votes instead of 2,176. Force the length floor, authenticate the committee independently of the epoch, preserve signing retirement and limit the emergency block to one filing. Real ML history remains recoverable subject to the existing authorization rules. |
+| Suite confusion | A count-only estimate assigns 17 units to 17 synthetic SLH votes instead of 2,176. Force the length floor, authenticate the committee independently of the epoch, preserve signing retirement and limit the emergency block to one ordered filing. Real ML history remains recoverable subject to the existing authorization rules. |
 | Edit starvation | With 59 full ML reveals by work and 60 direct certificates of 26 units, `1,534 + 1,560 = 3,094` exceeds 3,072. Even when the ordered bytes fit a different mix, the shared regular limit rejects the excess. Neither empty nor partially consumed edit slots are lendable. |
 
 ## 8. Implementation and Rust acceptance gate
 
-### 8.1 Four-crate change set
+### 8.1 Five-crate change set
 
-The following are proposed interfaces. Existing names in the audit retain their snapshot meanings. Keep pricing pure in the DAG crate and ledger interpretation beside the execution rules. The DAG must not depend on the node or executor.
+The implementation touches `postfiat-types`, `postfiat-mempool-dag`, `postfiat-execution`, `postfiat-node` and `postfiat-consensus-cobalt`. The following are proposed interfaces. Existing names in the audit retain their snapshot meanings. Keep pricing pure in the DAG crate and ledger interpretation beside the execution rules. The DAG must not depend on the node or executor.
 
 ```rust
 // crates/mempool_dag/src/lib.rs — proposed signatures
-pub fn direct_effect_units(cert: &FastPayCertificateV1, active_scheme: SignatureScheme)
+pub fn direct_effect_units(cert: &FastPayCertificateV1, scheme: SignatureScheme)
     -> Result<u64, AvailabilityError>;
-pub fn reveal_units(cert: &FastPayCertificateV1, active_scheme: SignatureScheme)
+pub fn reveal_units(cert: &FastPayCertificateV1, scheme: SignatureScheme)
     -> Result<u64, AvailabilityError>;
 pub fn stateless_decision_units(
     req: &FastPayRecoveryDecisionRequestV1, rules: FastPayProfileRules,
@@ -419,6 +573,7 @@ pub(super) fn check_recovery_budget(
 | Existing source | Required delta |
 | --- | --- |
 | `crates/types/src/core_chain.rs`, `crates/types/src/shielded_bridge_governance.rs` | Implement §6, including defaults and resolution. Leave the independent profile, signing and codec rules unchanged. |
+| `crates/consensus_cobalt/src/internal_validation.rs:1924-1946` | Extend `validate_amendment_kind` for §6 and keep `validate_amendment_value` and evidence checks intact. |
 | `crates/mempool_dag/src/lib.rs` | Implement §2, extract per-family terms, return errors for invalid expansion, preserve the old estimator for historical callers. Thread §6 parameters through height-aware versions of the reference, verification, attachment and budget paths, including the separate attachment check at lines 700–713 and the second reference derivation in `verify_batch_payload` at lines 963–976. Sum recovery once. |
 | `crates/execution/src/nft_escrow_asset_execution.rs:936-942`, `crates/execution/src/nft_escrow_asset_execution.rs:1619-1630` | Extend `AssetExecutionCompatibility` with the resolved option, default absent, builder and height predicate following recovery v2. |
 | `crates/execution/src/fastlane_primary.rs`, `crates/execution/src/owned_transfer_recovery.rs` | Share non-cryptographic branch resolution between pricing and application. Expose the selected stored certificate or cancel roster by reference to the node. Pass the active bit from the executor to the reveal and decision paths. Keep existing public entry points delegating to historical behavior when no pricing context is supplied. Preserve fee and error mapping. |
@@ -429,7 +584,7 @@ pub(super) fn check_recovery_budget(
 
 ### 8.2 Acceptance tests
 
-These are test targets for the implementation. Use real signed transfer **and** unwrap fixtures for execution. Filler bytes are permitted only for codec, arithmetic and deliberately malformed vectors. Count actual calls in test-only wrappers around the owner and committee verification sites. Reset counters per pass. A rejection before crypto must report zero calls for that filing.
+Use §3 as the sole acceptance oracle. Assert the failing step, wire and stateful totals, receipt counts and rollback where applicable. These are proposed implementation tests. Use real signed transfer **and** unwrap fixtures for execution. Filler bytes are permitted only for codec, arithmetic and deliberately malformed vectors. Count actual calls in test-only wrappers around the owner and committee verification sites. Reset counters per pass. A rejection before crypto must report zero calls for that filing.
 
 The following proposed unit test belongs in `crates/mempool_dag/src/lib.rs` inside `tests`. It runs without SLH keys.
 
@@ -513,27 +668,31 @@ Use the following existing test locations. Each row below names a new `#[test] f
 | M | `crates/node/src/mempool_proposals.rs:6103-6109`, `mempool_batch_tests` |
 | N | `crates/node/src/tests/fastpay_account_epoch.rs`, `tests::fastpay_account_epoch` with `new-devnet-accounts` |
 | G | `crates/node/src/tests/governance_amendment_replay_tests.rs`, `tests::governance_amendment_replay_tests` |
+| Cobalt | `crates/consensus_cobalt/src/tests.rs`, `tests` |
 
 | Location and test | Setup and required assertion |
 | --- | --- |
 | T `fastpay_pricing_wire_vectors` | Rebuild §5.1. Assert `canonical_bytes()` and JSON lengths, each last fitting and first overflowing batch, compact round trip, and refusal of oversize legacy frames. |
 | D `fastpay_pricing_tags_and_profiles` | Check 6/9 and 7/10 on both order variants. Charge equal expanded certificates equally. Assert 9/27/130 for empty ML decisions. Reject wrong era, profile mismatch, trailing bytes, mismatched tag and excess counts. |
-| D `fastpay_pricing_emergency_bounds` | Use synthetic lengths for 17, 23, 24 and 25 votes. Match §5.2, preserve 3,202 as the full bound, reject a second emergency filing and reject overflow including `u64::MAX` external work. |
+| D `fastpay_pricing_emergency_bounds` | Use synthetic lengths for 17, 23, 24 and 25 votes. Match §5.2, preserve 3,202 as the full bound, reject a second emergency filing and reject overflow including `u64::MAX` external work. With a fixed disjoint external reservation of 3,046 and a full ML direct certificate, the emergency floor is 3,072. At 3,047 it fails before lookup. |
 | D `fastpay_pricing_mixed_multiplier` | One ordinary ML transfer, guarded owned deposit, full reveal and one full direct effect give `2 + 258 + 26 + 26 = 312`. Pre-activation expect 338. |
-| E `fastpay_pricing_branch_counts` | For 17 and 25 votes assert v2 owner/committee calls of 1/n on reveal, 2/n on confirm and 2/n on cancel. Assert 1/0 on authorized replay with charge 2 for an empty list. Compare v1 calls separately. |
+| E `fastpay_pricing_branch_counts` | For 17 and 25 members assert v2 checks every supplied vote or attestation plus one owner on reveal and two on confirmation or cancellation. Assert 1/0 on authorized replay with charge 2 for an empty list. Compare v1 calls separately. |
 | E `fastpay_pricing_retained_order_selection` | Two historical subsets, reversed storage order, different owner witnesses and a rotated signing key. Select the same retained digest as execution. Reject conflicting orders and an unrelated replay signer. Verify stateful work never exceeds the bound. |
 | E `fastpay_pricing_cancel_rotation` | Exercise zero, one and two relevant committees, the root fallback and legacy horizon expiry. Check the exact attesting roster, overlap refusal and failed last attestation with unchanged versions. |
 | E `fastpay_pricing_duplicate_before_crypto` | Repeat the same subset and a different subset at 4,096 reveals. V2 before H verifies the duplicate. At H both paths reject before signatures. Check expiry, wrong input, existing fence and 65,536 occupied obligations separately. |
 | M `fastpay_pricing_admission_keys` | Race two subsets on the same pending version. Admit one. Reject the second before candidate crypto, a repeated decision lock, a recorded reveal and a fenced replay. Retry on a changed parent. |
 | M `fastpay_pricing_pending_units` | Exercise 6,144 exactly and one over with synthetic counters. With real full reveals keep 236 and refuse the 237th. Check cold rebuild, eviction, failed-attempt charging and height rollover. |
+| M `fastpay_pricing_attempt_isolation` | Check that structural failures before §3 step 4 consume no attempt units. Race two attempts for the final owner allowance. With 59 failed 26-unit trials reject the 60th for that owner, allow another owner and preserve debits across queue changes. Exhaust 6,144 across owners, verify block processing continues and reset at the next height. |
 | M `fastpay_pricing_incremental_selection` | Queue 77 independent compact full confirms. Select 56, defer 21 without dry runs or budget halving. Include a smaller fitting entry after a deferred large one in a separate mixed fixture. Recheck expiry on the next height. |
 | M `fastpay_pricing_nonroot_empty_effects` | Legacy genesis, empty effects. Twelve empty-list decisions reserve 1,560 and fail from H even with no root accounts. Eleven reserve 1,430. Verify live and historical paths, including a malformed compact frame. |
-| N `fastpay_pricing_proposer_limits` | Hand-build 57 full confirmations and an over-budget mixed block. Reject before any recovery signature in proposal, certified apply and replay. Check the emergency one-filing exception with stored ML votes. |
-| N `fastpay_pricing_rejected_receipts` | Use distinct locks with 16/25 valid votes. Accept blocks with one and two rejected receipts, invalidate three and roll back earlier accepted effects. Check 24/25 succeeds and two same-block direct races consume both slots. |
-| N `fastpay_pricing_edit_reserve` | Test 3,072 and 3,073 regular units with zero, one and two edits. Cover paid, ticket, disabled guard, failed edit, second ticket, cheap-edit slack, byte limits, 64/65 effects and missing certificates. |
+| N `fastpay_pricing_proposer_limits` | Hand-build 57 full confirmations and an over-budget mixed block. Reject before any recovery signature in proposal, certified apply and replay. Repeat §3 steps 2–3 with missing state and stored ML votes. |
+| N `fastpay_pricing_effect_matrix` | Run all six §3 table cells in ML and emergency mode. Use independent 25-vote ML certificates. With no edits assert emergency direct-only 3,201 → 26 and one confirm plus one effect 6,403 → 53. In a work-only fixture add 3,018 ordinary units to pass, 3,020 to fail in step 3. Reject two emergency filings even with room. For nontransparent payloads check `X = 26` with synthetic `G = 4,070/4,071` at the combined limit. |
+| N `fastpay_pricing_rejected_receipts` | Use distinct locks with 16/25 valid votes. Accept blocks with one and two rejected receipts, invalidate three and roll back earlier accepted effects. Check 24/25 succeeds and two same-block direct races consume both slots. Isolate the count gate with three cheap rejections totaling ≤54 and the unit gate with synthetic rejected totals 54/55. An honest builder facing three races must rebuild with zero rejected filings before signing. |
+| N `fastpay_pricing_edit_reserve` | Test 3,072 and 3,073 regular units with zero, one and two edits. Cover paid, ticket, disabled guard, failed edit, second ticket, cheap-edit slack, different provisional maxima for work and bytes, first successful paid edit, final wire failure despite stateful fit, byte limits, 64/65 effects and missing certificates. |
 | N `fastpay_pricing_native_burn_once` | Give the holder no spare gas. Confirm native, issued and unwrap orders. Match the first fee, native supply delta and receipt fields. Replay, reject, cancel and reveal with no second burn. |
 | N `fastpay_pricing_activation_archive` | Run absent, H−1, H and H+1 against pinned parent snapshots. Match pre-H receipt bytes, IDs, roots and verdicts. Rebuild a stale H−1 queue at H. Compare proposal, commit, restart and archive with pruning on and off. |
 | G `fastpay_pricing_activation_precedence` | Check absent-field JSON and genesis hash, zero rejection, future-only scheduling, earliest positive value, genesis override and rollback. Confirm unknown-kind refusal until §6's prerequisite lands, then run signed amendment replay and supersession. |
+| Cobalt `fastpay_pricing_governance_kind` | Accept the exact §6 kind with a nonzero height, reject zero, a near-match and tampered evidence. |
 
 Keep the existing `duplicate_reveal_at_full_table` fixture with pricing absent (`crates/execution/src/fastpay_recovery_v2_tests.rs:602-611`). Pin #688 to `crates/node/src/tests/fastpay_account_epoch.rs:116-126` and `crates/node/src/tests/fastpay_account_epoch.rs:1855-1857`. Retain legacy zero-burn coverage at `crates/execution/src/fastpay_recovery_receipt_pin_tests.rs:77`. Extend the governance kind inventories at `crates/node/src/tests/governance_amendment_replay_tests.rs:726-730` and `crates/node/src/tests/governance_bft_quorum.rs:254-256`.
 
@@ -542,6 +701,7 @@ Run the focused gate after implementation. Require every named case to appear an
 ```sh
 cargo test -p postfiat-types --features new-devnet-accounts --lib fastpay_pricing_
 cargo test -p postfiat-mempool-dag --lib fastpay_pricing_
+cargo test -p postfiat-consensus-cobalt --lib fastpay_pricing_
 cargo test -p postfiat-execution --lib fastpay_pricing_
 cargo test -p postfiat-execution --features new-devnet-accounts --lib fastpay_pricing_
 cargo test -p postfiat-node --lib fastpay_pricing_
