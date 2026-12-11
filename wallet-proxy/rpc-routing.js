@@ -2441,16 +2441,303 @@ wss } = runtime;
         };
     }
 
+    const activeWalletSubscriptions = new Set();
+    const activeWalletSubscriptionsByOwner = new Map();
+    const activeWalletSubscriptionsByAddress = new Map();
+    const walletSnapshotInFlight = new Map();
+    let fastpayApplyNotificationEpoch = 0;
+    const WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES)
+        && runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES > 0
+        ? runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES
+        : 1024 * 1024;
+
+    function normalizeWalletIndexKey(value) {
+        if (typeof value !== 'string') return '';
+        return value.trim().toLowerCase();
+    }
+
+    function normalizeWalletPubkeyHex(value) {
+        if (typeof value === 'string') {
+            return value.trim().toLowerCase();
+        }
+        if (
+            Array.isArray(value)
+            && value.length > 0
+            && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+        ) {
+            return Buffer.from(value).toString('hex');
+        }
+        return '';
+    }
+
+    function walletSnapshotFlightKey(params, epoch) {
+        const addressKey = normalizeWalletIndexKey(params.address);
+        const ownerKey = normalizeWalletIndexKey(params.owner_public_key_hex);
+        const asset = typeof params.asset === 'string' && params.asset.trim()
+            ? params.asset.trim()
+            : 'PFT';
+        const includeAssets = params.include_assets === true;
+        const ownedLimit = Number.isInteger(params.owned_limit)
+            ? Math.max(1, Math.min(params.owned_limit, FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT))
+            : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT;
+        return JSON.stringify([epoch, addressKey, ownerKey, asset, includeAssets, ownedLimit]);
+    }
+
+    function fetchWalletSnapshotCoalesced(params) {
+        const key = walletSnapshotFlightKey(params, fastpayApplyNotificationEpoch);
+        const existing = walletSnapshotInFlight.get(key);
+        if (existing) return existing;
+        const promise = fetchWalletSnapshot(params);
+        const cleanup = () => {
+            if (walletSnapshotInFlight.get(key) === promise) {
+                walletSnapshotInFlight.delete(key);
+            }
+        };
+        promise.then(cleanup, cleanup);
+        walletSnapshotInFlight.set(key, promise);
+        return promise;
+    }
+
+    function isWalletSocketBackpressured(ws) {
+        return typeof ws?.bufferedAmount === 'number'
+            && ws.bufferedAmount >= WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES;
+    }
+
+    function addWalletSubscriptionIndex(indexMap, key, subscription) {
+        if (!key) return;
+        let bucket = indexMap.get(key);
+        if (!bucket) {
+            bucket = new Set();
+            indexMap.set(key, bucket);
+        }
+        bucket.add(subscription);
+    }
+
+    function removeWalletSubscriptionIndex(indexMap, key, subscription) {
+        if (!key) return;
+        const bucket = indexMap.get(key);
+        if (!bucket) return;
+        bucket.delete(subscription);
+        if (bucket.size === 0) {
+            indexMap.delete(key);
+        }
+    }
+
+    function registerWalletSubscription(subscription) {
+        if (!subscription || subscription.stopped) return;
+        activeWalletSubscriptions.add(subscription);
+        addWalletSubscriptionIndex(
+            activeWalletSubscriptionsByOwner,
+            subscription._ownerIndexKey,
+            subscription,
+        );
+        addWalletSubscriptionIndex(
+            activeWalletSubscriptionsByAddress,
+            subscription._addressIndexKey,
+            subscription,
+        );
+    }
+
+    function unregisterWalletSubscription(subscription) {
+        if (!subscription) return;
+        activeWalletSubscriptions.delete(subscription);
+        removeWalletSubscriptionIndex(
+            activeWalletSubscriptionsByOwner,
+            subscription._ownerIndexKey,
+            subscription,
+        );
+        removeWalletSubscriptionIndex(
+            activeWalletSubscriptionsByAddress,
+            subscription._addressIndexKey,
+            subscription,
+        );
+    }
+
+    function getActiveWalletSubscriptionRegistryStats() {
+        return {
+            total: activeWalletSubscriptions.size,
+            ownerKeyCount: activeWalletSubscriptionsByOwner.size,
+            addressKeyCount: activeWalletSubscriptionsByAddress.size,
+        };
+    }
+
+    function parseJsonObjectSafe(value) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            return value;
+        }
+        if (typeof value !== 'string' || !value.trim()) {
+            return null;
+        }
+        try {
+            const parsed = JSON.parse(value);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function collectFastpayCertificateTargets(certObj, ownerKeys, addressKeys) {
+        if (!certObj || typeof certObj !== 'object') return;
+        const addOwner = (value) => {
+            const key = normalizeWalletPubkeyHex(value);
+            if (key) ownerKeys.add(key);
+        };
+        const addAddress = (value) => {
+            const key = normalizeWalletIndexKey(value);
+            if (key) addressKeys.add(key);
+        };
+
+        addOwner(certObj.owner_pubkey_hex);
+        addOwner(certObj.owner_public_key_hex);
+        addAddress(certObj.to_address);
+
+        const order = certObj.order && typeof certObj.order === 'object'
+            ? certObj.order
+            : certObj;
+        addOwner(order.owner_pubkey_hex);
+        addOwner(order.owner_public_key_hex);
+        addAddress(order.to_address);
+
+        if (Array.isArray(order.outputs)) {
+            for (const output of order.outputs) {
+                if (!output || typeof output !== 'object') continue;
+                addOwner(output.owner_pubkey_hex);
+                addOwner(output.owner_public_key_hex);
+            }
+        }
+    }
+
+    function extractWalletTargetsForOwnedApply({ method, request, result, certificate } = {}) {
+        const ownerKeys = new Set();
+        const addressKeys = new Set();
+        const addOwner = (value) => {
+            const key = normalizeWalletPubkeyHex(value);
+            if (key) ownerKeys.add(key);
+        };
+        const addAddress = (value) => {
+            const key = normalizeWalletIndexKey(value);
+            if (key) addressKeys.add(key);
+        };
+
+        const params = request?.params && typeof request.params === 'object' ? request.params : null;
+        const resolvedMethod = typeof method === 'string' && method
+            ? method
+            : (typeof request?.method === 'string' ? request.method : '');
+
+        if (resolvedMethod === 'mempool_submit_fastlane_primary_finality') {
+            // Only extract targets from the authoritative fastlane_primary_json payload
+            // that validators actually verify and execute.
+            const tx = params ? parseJsonObjectSafe(params.fastlane_primary_json) : null;
+            const op = tx?.operation && typeof tx.operation === 'object' ? tx.operation : null;
+            const deposit = op?.signed?.deposit || null;
+            if (deposit && typeof deposit === 'object') {
+                addAddress(deposit.source_address);
+                addOwner(deposit.destination_owner_pubkey);
+            }
+            const claim = op?.signed?.claim || null;
+            if (claim && typeof claim === 'object') {
+                addAddress(claim.to_address);
+                addAddress(claim.destination_address);
+                addOwner(claim.owner_pubkey);
+                addOwner(claim.owner_pubkey_hex);
+            }
+            if (op?.certificate && typeof op.certificate === 'object') {
+                collectFastpayCertificateTargets(op.certificate, ownerKeys, addressKeys);
+            }
+        } else if (certificate && typeof certificate === 'object') {
+            collectFastpayCertificateTargets(certificate, ownerKeys, addressKeys);
+        } else if (params) {
+            // Only inspect the single authoritative certificate payload for owned_apply* / owned_unwrap_apply*.
+            const rawCert = params.cert_json !== undefined
+                ? params.cert_json
+                : (params.certificate_json !== undefined
+                    ? params.certificate_json
+                    : (params.certificate !== undefined ? params.certificate : params.cert));
+            const certFromParams = parseJsonObjectSafe(rawCert);
+            if (certFromParams) {
+                collectFastpayCertificateTargets(certFromParams, ownerKeys, addressKeys);
+            }
+        }
+
+        if (result && typeof result === 'object' && Array.isArray(result.created_objects)) {
+            for (const obj of result.created_objects) {
+                if (!obj || typeof obj !== 'object') continue;
+                addOwner(obj.owner_pubkey_hex);
+                addOwner(obj.owner_public_key_hex);
+            }
+        }
+
+        return { ownerKeys, addressKeys };
+    }
+
+    function notifyWalletSubscribersForOwnedApply({ method, request, result, certificate } = {}) {
+        try {
+            if (activeWalletSubscriptions.size === 0) return 0;
+            const { ownerKeys, addressKeys } = extractWalletTargetsForOwnedApply({
+                method,
+                request,
+                result,
+                certificate,
+            });
+            if (ownerKeys.size === 0 && addressKeys.size === 0) return 0;
+
+            const matched = new Set();
+            for (const ownerKey of ownerKeys) {
+                const bucket = activeWalletSubscriptionsByOwner.get(ownerKey);
+                if (!bucket) continue;
+                for (const subscription of bucket) {
+                    matched.add(subscription);
+                }
+            }
+            for (const addressKey of addressKeys) {
+                const bucket = activeWalletSubscriptionsByAddress.get(addressKey);
+                if (!bucket) continue;
+                for (const subscription of bucket) {
+                    matched.add(subscription);
+                }
+            }
+
+            if (matched.size === 0) return 0;
+            // Advance the single-flight epoch so post-apply immediate polls share one
+            // fresh snapshot fetch with each other and never join a stale pre-apply flight.
+            fastpayApplyNotificationEpoch += 1;
+
+            let triggered = 0;
+            for (const subscription of matched) {
+                if (typeof subscription.triggerImmediatePoll === 'function') {
+                    if (subscription.triggerImmediatePoll('fastpay_apply')) {
+                        triggered += 1;
+                    }
+                }
+            }
+            return triggered;
+        } catch (_) {
+            return 0;
+        }
+    }
+
     function stopWalletSubscription(subscription) {
+        if (!subscription) return;
         subscription.stopped = true;
+        subscription.pendingImmediateReason = null;
         if (subscription.timer) {
             clearInterval(subscription.timer);
             subscription.timer = null;
         }
+        if (subscription.initialHandle) {
+            clearImmediate(subscription.initialHandle);
+            subscription.initialHandle = null;
+        }
+        if (subscription.immediateHandle) {
+            clearImmediate(subscription.immediateHandle);
+            subscription.immediateHandle = null;
+        }
+        unregisterWalletSubscription(subscription);
     }
 
     function sendWalletNotification(ws, subscription, snapshot, reason) {
-        if (ws.readyState !== 1 || subscription.stopped) return;
+        if (ws.readyState !== 1 || subscription.stopped) return false;
+        if (isWalletSocketBackpressured(ws)) return false;
         try {
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
@@ -2467,8 +2754,10 @@ wss } = runtime;
                     message: 'wallet snapshot changed',
                 }],
             }));
+            return true;
         } catch (_) {
             // Socket closed concurrently while pushing a notification.
+            return false;
         }
     }
 
@@ -2479,54 +2768,101 @@ wss } = runtime;
             id,
             params,
             timer: null,
+            initialHandle: null,
+            immediateHandle: null,
             stopped: false,
             polling: false,
             lastDigest: null,
+            pendingImmediateReason: null,
+            triggerImmediatePoll: null,
+            _ownerIndexKey: normalizeWalletIndexKey(params.owner_public_key_hex),
+            _addressIndexKey: normalizeWalletIndexKey(params.address),
         };
         subscriptions.set(id, subscription);
+        registerWalletSubscription(subscription);
 
-        const poll = async (reason) => {
-            if (subscription.stopped || subscription.polling) return;
+        const poll = async (initialReason) => {
+            if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) return;
+            if (subscription.polling) return;
             subscription.polling = true;
+            let currentReason = initialReason;
             try {
-                const snapshot = await fetchWalletSnapshot(subscription.params);
-                const digest = walletSnapshotDigest(snapshot);
-                if (reason === 'initial' || digest !== subscription.lastDigest) {
-                    subscription.lastDigest = digest;
-                    sendWalletNotification(ws, subscription, snapshot, reason);
+                while (!subscription.stopped && ws.readyState === 1 && !isWalletSocketBackpressured(ws)) {
+                    try {
+                        const snapshot = await fetchWalletSnapshotCoalesced(subscription.params);
+                        if (subscription.stopped || ws.readyState !== 1) break;
+                        const digest = walletSnapshotDigest(snapshot);
+                        if (currentReason === 'initial' || digest !== subscription.lastDigest) {
+                            if (sendWalletNotification(ws, subscription, snapshot, currentReason)) {
+                                subscription.lastDigest = digest;
+                            }
+                        }
+                    } catch (error) {
+                        if (subscription.stopped || ws.readyState !== 1) break;
+                        const snapshot = {
+                            schema: 'postfiat-wallet-snapshot-v1',
+                            address: subscription.params.address || null,
+                            owner_public_key_hex: subscription.params.owner_public_key_hex || null,
+                            asset: subscription.params.asset,
+                            observed_at_ms: Date.now(),
+                            account: null,
+                            account_error: {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            },
+                            owned: null,
+                            owned_error: {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            },
+                            assets: null,
+                            assets_error: subscription.params.include_assets ? {
+                                code: 'proxy_wallet_feed_error',
+                                message: error?.message || String(error),
+                            } : null,
+                            sources: { account: null, owned: null, assets: null },
+                        };
+                        sendWalletNotification(ws, subscription, snapshot, 'error');
+                    }
+                    if (!subscription.pendingImmediateReason) {
+                        break;
+                    }
+                    currentReason = subscription.pendingImmediateReason;
+                    subscription.pendingImmediateReason = null;
                 }
-            } catch (error) {
-                const snapshot = {
-                    schema: 'postfiat-wallet-snapshot-v1',
-                    address: subscription.params.address || null,
-                    owner_public_key_hex: subscription.params.owner_public_key_hex || null,
-                    asset: subscription.params.asset,
-                    observed_at_ms: Date.now(),
-                    account: null,
-                    account_error: {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    },
-                    owned: null,
-                    owned_error: {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    },
-                    assets: null,
-                    assets_error: subscription.params.include_assets ? {
-                        code: 'proxy_wallet_feed_error',
-                        message: error?.message || String(error),
-                    } : null,
-                    sources: { account: null, owned: null, assets: null },
-                };
-                sendWalletNotification(ws, subscription, snapshot, 'error');
             } finally {
                 subscription.polling = false;
             }
         };
 
+        subscription.triggerImmediatePoll = (reason = 'fastpay_apply') => {
+            if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) return false;
+            subscription.pendingImmediateReason = reason;
+            if (subscription.polling || subscription.immediateHandle) {
+                return true;
+            }
+            subscription.immediateHandle = setImmediate(() => {
+                subscription.immediateHandle = null;
+                if (subscription.stopped || ws.readyState !== 1 || isWalletSocketBackpressured(ws)) {
+                    subscription.pendingImmediateReason = null;
+                    return;
+                }
+                if (subscription.polling) {
+                    return;
+                }
+                const nextReason = subscription.pendingImmediateReason;
+                if (!nextReason) return;
+                subscription.pendingImmediateReason = null;
+                poll(nextReason);
+            });
+            return true;
+        };
+
         subscription.timer = setInterval(() => poll('interval'), params.interval_ms);
-        setImmediate(() => poll('initial'));
+        subscription.initialHandle = setImmediate(() => {
+            subscription.initialHandle = null;
+            poll('initial');
+        });
         return subscription;
     }
 
@@ -2892,6 +3228,22 @@ wss } = runtime;
         if (terminalRecord && RPC_FLEET.every(entry => terminalRecord.applied_validators.includes(entry.validatorId))) {
             fastpayCertificateOutbox.complete(record.certificate_id);
         }
+        notifyWalletSubscribersForOwnedApply({
+            method: request.method,
+            request,
+            result: terminalResult,
+            certificate,
+        });
+        if (terminalResult.replication_pending_count > 0) {
+            launched.done.then(() => {
+                notifyWalletSubscribersForOwnedApply({
+                    method: request.method,
+                    request,
+                    result: terminalResult,
+                    certificate,
+                });
+            }).catch(() => {});
+        }
         return responseEnvelope(request.id, true, terminalResult, null, [{
             event_type: 'proxy_fastpay_certificate_finality',
             subject: request.method,
@@ -3126,14 +3478,43 @@ wss } = runtime;
                 );
             };
 
+            let resolvedSuccess = false;
+            let resolvedPendingCount = 0;
+            let resolvedResult = null;
+            const resolveSuccess = () => {
+                const response = successResponse();
+                resolvedSuccess = true;
+                resolvedPendingCount = response.result?.pending_count || 0;
+                resolvedResult = response.result;
+                notifyWalletSubscribersForOwnedApply({
+                    method: request.method,
+                    request,
+                    result: response.result,
+                });
+                resolve(response);
+            };
+
             const maybeResolve = () => {
-                if (resolved) return;
+                if (resolved) {
+                    // If we resolved early at quorum while remaining validators were still
+                    // replicating, notify once all remaining validators settle so lagging
+                    // replicas/reads cannot leave subscribers stale until their next interval.
+                    if (resolvedSuccess && resolvedPendingCount > 0 && settled === majority.length) {
+                        resolvedPendingCount = 0;
+                        notifyWalletSubscribersForOwnedApply({
+                            method: request.method,
+                            request,
+                            result: resolvedResult,
+                        });
+                    }
+                    return;
+                }
                 if (
                     quorumSuccesses().length >= required_count
                     && (!FASTPAY_REQUIRE_PRIMARY_SUCCESS || primarySucceeded())
                 ) {
                     resolved = true;
-                    resolve(successResponse());
+                    resolveSuccess();
                     return;
                 }
                 if (settled === majority.length) {
@@ -3148,7 +3529,11 @@ wss } = runtime;
                         err: r.error ? (r.error.message || r.error.code || JSON.stringify(r.error)).slice(0, 200) : null,
                     }));
                     console.log(`[fastpay-broadcast] method=${request.method} ok=${ok} applied=${quorumSuccesses().length}/${requiredDenominator} required=${required_count} tally=${JSON.stringify(tally)}`);
-                    resolve(ok ? successResponse() : failureResponse());
+                    if (ok) {
+                        resolveSuccess();
+                    } else {
+                        resolve(failureResponse());
+                    }
                 }
             };
 
@@ -3230,6 +3615,7 @@ fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
 firstStructuredFastpayResult,
 fleetFallbackCommittee,
+getActiveWalletSubscriptionRegistryStats,
 isFastpayBroadcastMethod,
 isFastpayCertificateApplyMethod,
 isFastpayCommitteeMember,
@@ -3238,6 +3624,7 @@ markEndpointHealthy,
 markEndpointUnhealthy,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
+notifyWalletSubscribersForOwnedApply,
 parseFastpayCapabilitiesReport,
 parseFastpayCommitteeReport,
 readFleetRpcMajority,
