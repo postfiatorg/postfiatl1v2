@@ -1353,14 +1353,41 @@ fn validate_history_checkpoint_state(
             "history checkpoint ordered batch prefix length does not match pruned height",
         ));
     }
-    let expected_state_root = replicated_state_root(
+    // The root the checkpoint block was committed with, chosen as
+    // build_history_checkpoint_state chooses it: the ordered-history v2 root
+    // from the storage commitment activation height on, the v1 root below it.
+    let expected_state_root = if effective_storage_commitment_activation_height(
         &genesis,
         &checkpoint.governance,
-        &checkpoint.ledger,
-        &checkpoint.ordered_batches,
-        &checkpoint.shielded,
-        &checkpoint.bridge,
-    )?;
+    )
+    .is_some_and(|activation_height| checkpoint.pruned_up_to_height >= activation_height)
+    {
+        let mut ordered_history = postfiat_storage::OrderedHistoryCommitment::genesis(
+            &genesis.chain_id,
+            &genesis_hash_hex,
+            genesis.protocol_version,
+        )?;
+        for batch_id in &checkpoint.ordered_batches {
+            ordered_history = ordered_history.append(batch_id)?;
+        }
+        replicated_state_root_v2(
+            &genesis,
+            &checkpoint.governance,
+            &checkpoint.ledger,
+            &ordered_history,
+            &checkpoint.shielded,
+            &checkpoint.bridge,
+        )?
+    } else {
+        replicated_state_root(
+            &genesis,
+            &checkpoint.governance,
+            &checkpoint.ledger,
+            &checkpoint.ordered_batches,
+            &checkpoint.shielded,
+            &checkpoint.bridge,
+        )?
+    };
     if checkpoint.checkpoint_state_root != expected_state_root {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
