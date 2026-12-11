@@ -330,7 +330,9 @@ struct TransportLateVoteRelayEnvelope {
     schema: String,
     topology_id: String,
     frame: FramedMessage,
-    auth: TransportEnvelopeAuth,
+    /// Absent only inside a validator session, which authenticates the sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<TransportEnvelopeAuth>,
     late_votes: Vec<postfiat_types::LateBlockVote>,
 }
 

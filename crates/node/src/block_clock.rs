@@ -1025,11 +1025,6 @@ pub fn admit_late_votes_to_pool(
         if late_votes.iter().any(|vote| vote.validator != sender) {
             return Err(invalid("a validator relays only its own attendance votes"));
         }
-        if !take_relay_budget(sender, late_votes.len()) {
-            return Err(invalid(format!(
-                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
-            )));
-        }
     }
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
@@ -1056,6 +1051,16 @@ pub fn admit_late_votes_to_pool(
         .collect::<Vec<_>>();
     if wanted.is_empty() {
         return Ok(0);
+    }
+    // Charged after the slot check: a resend of votes already kept (a reply
+    // lost on a session) costs nothing, while every vote that reaches
+    // signature verification is charged.
+    if let Some(sender) = sender {
+        if !take_relay_budget(sender, wanted.len()) {
+            return Err(invalid(format!(
+                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+            )));
+        }
     }
     let mut voted_blocks = Vec::new();
     for height in wanted

@@ -3246,6 +3246,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
     };
     config.validate()?;
     transport_runtime::announce_validator_session_hello(event_log.as_deref())?;
+    transport_runtime::announce_attendance_relay_setting(event_log.as_deref())?;
     let guards = transport_runtime::prepare_transport_validator_serve_process(
         &data_dir,
         signer_socket.as_deref(),
