@@ -2621,16 +2621,22 @@ mod fastpay_root_fixture;
 
 /// Block A-1 committed between an admission's height read and its ledger and
 /// pending snapshot does not leave a text reveal pending for block A: the
-/// admission refuses with a retryable conflict, and the retry reads A.
+/// admission refuses with a retryable conflict, and the retry reads A. On a
+/// chain without the activation height the same interleaving admits, as main.
 #[test]
 fn admission_height_moves_with_its_snapshot() {
+    admission_height_race(Some(8));
+    admission_height_race(None);
+}
+
+fn admission_height_race(activation_height: Option<u64>) {
     use fastpay_root_fixture::*;
     let root = unique_test_dir("admission-height-snapshot");
     fs::create_dir_all(&root).unwrap();
-    let activation = 8;
+    let activation = activation_height.unwrap_or(8);
     let members = make_committee_members(4);
     let (dir, genesis, _, faucet, key, _, inputs, receiver) =
-        setup_seeded_root_chain_with(&root, "chain", 4, &members, 1, Some(activation));
+        setup_seeded_root_chain_with(&root, "chain", 4, &members, 1, activation_height);
     let store = NodeStore::new(&dir);
     let keys: ValidatorKeyFile =
         serde_json::from_slice(&fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap()).unwrap();
@@ -2689,12 +2695,21 @@ fn admission_height_moves_with_its_snapshot() {
         }));
     });
     let raced = admit_fastlane_primary_to_mempool(&dir, reveal.clone());
+    if activation_height.is_none() {
+        crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());
+        let admitted = raced.unwrap();
+        assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+        let pending = store.read_mempool().unwrap().pending_fastlane_primary;
+        assert_eq!(pending.len(), 1, "{}", admitted.tx_id);
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
     assert!(raced.is_err(), "a text reveal admitted for block A: {:?}", raced.map(|e| e.tx_id));
     let raced = raced.unwrap_err();
     assert!(postfiat_storage::is_admission_version_conflict(&raced), "{raced}");
     assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
     let retried = admit_fastlane_primary_to_mempool(&dir, reveal).unwrap_err();
-    assert_eq!(*heights.borrow(), vec![activation - 1, activation]);
+    assert_eq!(*heights.borrow(), vec![Some(activation - 1), Some(activation)]);
     assert!(retried.to_string().contains("must be compact"), "{retried}");
     assert!(store.read_mempool().unwrap().pending_fastlane_primary.is_empty());
     crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());

@@ -1015,17 +1015,33 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    // One read of the next height for the form check and the dry run.
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    // The cheap form check first: an inactive compact filing is refused
+    // before it is decoded. Only a chain that can switch reads the next height
+    // for it; a chain that cannot has one form and reads it once, as main.
+    let can_switch = genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_some();
+    let form_height = if can_switch {
+        Some(next_block_height_from_chain_tip(&store, &genesis)?)
+    } else {
+        None
+    };
     #[cfg(test)]
     ADMISSION_HEIGHT_READ.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
-            hook(block_height);
+            hook(form_height);
         }
     });
-    // The cheap form check first: an inactive compact filing is refused
-    // before it is decoded.
-    check_fastlane_primary_filing_form_at(&genesis, &transaction, block_height)?;
+    match form_height {
+        Some(height) => check_fastlane_primary_filing_form_at(&genesis, &transaction, height)?,
+        None => transaction
+            .check_fastpay_filing_form(
+                genesis.root_account_hash.is_some(),
+                postfiat_types::FastPayProfileRules::LEGACY,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+    }
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -1047,9 +1063,11 @@ pub fn admit_fastlane_primary_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
     let mempool = admission_snapshot(&store)?;
-    // The height must belong to the same parent as the ledger and the
-    // snapshot: a block committed since the first read is a retryable conflict.
-    if next_block_height_from_chain_tip(&store, &genesis)? != block_height {
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    // On a chain that can switch, the form height must belong to the same
+    // parent as the ledger and the snapshot: a block committed since the form
+    // read is a retryable conflict.
+    if form_height.is_some_and(|height| height != block_height) {
         return Err(postfiat_storage::admission_version_conflict(
             "chain tip advanced during admission; retry submission",
         ));
@@ -3845,9 +3863,10 @@ fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool 
     reordered
 }
 
-/// Runs after a FastLane primary admission reads its next height.
+/// Runs after a FastLane primary admission reads its form height (`None` on
+/// a chain that cannot switch).
 #[cfg(test)]
-type AdmissionHeightHook = Option<Box<dyn FnMut(u64)>>;
+type AdmissionHeightHook = Option<Box<dyn FnMut(Option<u64>)>>;
 #[cfg(test)]
 std::thread_local! { pub(super) static ADMISSION_HEIGHT_READ: std::cell::RefCell<AdmissionHeightHook> = const { std::cell::RefCell::new(None) }; }
 
