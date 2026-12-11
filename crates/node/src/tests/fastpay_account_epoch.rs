@@ -2700,3 +2700,36 @@ fn admission_height_moves_with_its_snapshot() {
     crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());
     let _ = fs::remove_dir_all(&root);
 }
+
+/// On a genesis that cannot switch to compact filings the form check reads
+/// no chain tip: an unreadable tip does not fail it, and a compact filing is
+/// still refused.
+#[test]
+fn filing_form_check_reads_no_tip_on_a_chain_that_cannot_switch() {
+    for root_account_hash in [None, Some(ChainHash::Sha3_384)] {
+        let parent = unique_test_dir("form-check-no-tip");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join("node");
+        let mut genesis = Genesis::new("form-check-no-tip");
+        genesis.root_account_hash = root_account_hash;
+        if root_account_hash.is_some() {
+            registrations::register(&mut genesis).unwrap();
+        }
+        init_with_genesis_and_faucet(
+            dir.clone(),
+            "validator-0".into(),
+            genesis,
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+        )
+        .unwrap();
+        fs::write(dir.join(postfiat_storage::CHAIN_TIP_FILE), b"not a tip").unwrap();
+        let compact = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![],
+            },
+        };
+        let error = check_fastlane_primary_filing_form(&dir, &compact).unwrap_err();
+        assert!(error.to_string().contains("not active"), "{error}");
+        fs::remove_dir_all(parent).unwrap();
+    }
+}

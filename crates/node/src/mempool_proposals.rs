@@ -965,6 +965,20 @@ pub fn check_fastlane_primary_filing_form(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // A genesis that cannot switch has one form at every height; no tip read,
+    // as the proposer's check.
+    if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        return transaction
+            .check_fastpay_filing_form(
+                genesis.root_account_hash.is_some(),
+                postfiat_types::FastPayProfileRules::LEGACY,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     check_fastlane_primary_filing_form_at(&genesis, transaction, block_height)
 }
