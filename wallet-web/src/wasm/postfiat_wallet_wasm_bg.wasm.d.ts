@@ -23,7 +23,6 @@ export const wallet_build_nav_fee_schedule_cancel: (a: number, b: number, c: num
 export const wallet_build_nav_fee_schedule_set: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const wallet_build_offer_prune_ineligible: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_build_train_a_nft_burn_payload: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
-export const wallet_compact_fastpay_recovery_filing: (a: number, b: number) => [number, number, number, number];
 export const wallet_compute_asset_bridge_hold_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const wallet_compute_credential_id: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const wallet_compute_credential_issuer_id: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];

@@ -473,37 +473,6 @@ export function wallet_build_train_a_nft_burn_payload(nft_id_hex, owner, issuer)
 }
 
 /**
- * The compact form of a FastPay recovery filing (a compact filing is
- * returned unchanged). Wallets submit this form only for root-profile orders
- * on a chain whose `fastpay_compact_recovery_activation_height` is reached.
- * It takes a filing that already keeps a quorum of votes (or attestations),
- * such as a confirmation of a revealed order; a filing above the byte limit is
- * refused, never trimmed here.
- * @param {string} transaction_json
- * @returns {string}
- */
-export function wallet_compact_fastpay_recovery_filing(transaction_json) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(transaction_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wallet_compact_fastpay_recovery_filing(ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
  * Compute the deterministic Pillar 8 aggregated bridge hold key for `(asset_id, recipient)`.
  * @param {string} asset_id
  * @param {string} recipient

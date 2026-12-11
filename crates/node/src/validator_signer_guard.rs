@@ -41,24 +41,6 @@ pub(crate) const ALLOWANCE_CAP: u64 = ALLOWANCE_STEPS_PER_SECOND * 3_600;
 const IMPORTED_MARK_DOMAIN: &str = "postfiat.validator-signer.imported-mark.v1";
 const LOWERED_JOURNAL: &str = "lowered.journal";
 
-fn check_genesis_domain(domain: &GuardDomain, genesis: &postfiat_types::Genesis) -> io::Result<()> {
-    if genesis.chain_id != domain.chain_id
-        || postfiat_execution::genesis_hash(genesis) != domain.genesis_hash
-    {
-        return Err(refusal(
-            "validator_signer_state_domain_mismatch",
-            "the genesis file is not the genesis of the guard's chain id and genesis hash",
-        ));
-    }
-    Ok(())
-}
-
-fn fastpay_activation_of(genesis: &postfiat_types::Genesis) -> Option<u64> {
-    genesis
-        .root_account_hash
-        .and(genesis.fastpay_compact_recovery_activation_height)
-}
-
 fn refusal(code: &str, detail: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{code}: {detail}"))
 }
@@ -248,10 +230,6 @@ pub(super) struct SignerGuard {
     _lock: File,
     /// Fixed at open; FastPay and FastSwap read it without the consensus lock.
     domain: GuardDomain,
-    /// `--genesis-file`: the trusted genesis's compact recovery activation
-    /// height (root-key profile only). Without it FastPay limits are the
-    /// legacy ones (`FastPayProfileRules::LEGACY`).
-    fastpay_activation: Option<u64>,
     consensus: Mutex<State>,
     /// FastPay, owned-lane and FastSwap record (`fastpay.rs`, `fastswap.rs`).
     lanes: Mutex<fastpay::FastPayLedger>,
@@ -516,27 +494,12 @@ impl SignerGuard {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn open(
-        directory: &Path,
-        initialize: bool,
-        keys: Vec<String>,
-        domain: Option<GuardDomain>,
-        min_height: Option<u64>,
-    ) -> io::Result<Self> {
-        Self::open_with_genesis(directory, initialize, keys, domain, min_height, None)
-    }
-
-    /// `open`, taking the FastPay rules from `genesis`, which must be the
-    /// genesis of the guard's domain; it is checked before any state is
-    /// created or changed.
-    pub(super) fn open_with_genesis(
         directory: &Path,
         initialize: bool,
         mut keys: Vec<String>,
         domain: Option<GuardDomain>,
         min_height: Option<u64>,
-        genesis: Option<&postfiat_types::Genesis>,
     ) -> io::Result<Self> {
         keys.sort();
         keys.dedup();
@@ -558,9 +521,6 @@ impl SignerGuard {
                 "validator_signer_state_invalid",
                 "--initialize-state needs --chain-id and --genesis-hash",
             ));
-        }
-        if let (true, Some(domain), Some(genesis)) = (initialize, &domain, genesis) {
-            check_genesis_domain(domain, genesis)?;
         }
         if initialize {
             // An explicit first-use operation. Existing or missing restart state
@@ -600,9 +560,6 @@ impl SignerGuard {
                     "the guard state belongs to another chain id or genesis hash",
                 ));
             }
-            if let Some(genesis) = genesis {
-                check_genesis_domain(&state.domain, genesis)?;
-            }
             let ledger = if state.lanes_record {
                 fastpay::FastPayLedger::open(&directory)?
             } else {
@@ -627,7 +584,6 @@ impl SignerGuard {
         }
         Ok(Self {
             domain: state.domain.clone(),
-            fastpay_activation: genesis.and_then(fastpay_activation_of),
             directory,
             _lock: lock,
             consensus: Mutex::new(state),
@@ -643,50 +599,6 @@ impl SignerGuard {
     pub(super) fn highest_signed_height(&self) -> Option<u64> {
         let state = self.consensus.lock().ok()?;
         state.families.values().map(|mark| mark.height).max()
-    }
-
-    /// Takes the FastPay rules from `genesis`, which must be the genesis of
-    /// the guard's domain.
-    #[cfg(test)]
-    pub(super) fn with_fastpay_genesis(
-        mut self,
-        genesis: &postfiat_types::Genesis,
-    ) -> io::Result<Self> {
-        check_genesis_domain(&self.domain, genesis)?;
-        self.fastpay_activation = fastpay_activation_of(genesis);
-        Ok(self)
-    }
-
-    /// FastPay rules at the next height this guard knows of (its highest
-    /// signed round plus one, or its floor); `LEGACY` without a trusted
-    /// genesis or height. The guard holds no trusted committed height (an
-    /// imported export's committed height only raises the marks), so this
-    /// can lead the chain by a block after an uncommitted proposal or lag it
-    /// after missed rounds. Node admission checks the real tip, so the
-    /// difference affects liveness, never block validity.
-    pub(super) fn fastpay_rules(&self) -> io::Result<postfiat_types::FastPayProfileRules> {
-        // Without an activation height the rules never change: no lookup.
-        let Some(activation) = self.fastpay_activation else {
-            return Ok(postfiat_types::FastPayProfileRules::LEGACY);
-        };
-        let floor = {
-            let state = self.consensus()?;
-            let mut floor = state.min_height;
-            for mark in state.families.values() {
-                let next = mark.height.checked_add(1).ok_or_else(|| {
-                    refusal(
-                        "validator_signer_state_invalid",
-                        "a consensus mark is at the last height; no next height has FastPay rules",
-                    )
-                })?;
-                floor = floor.max(Some(next));
-            }
-            floor
-        };
-        Ok(match floor {
-            Some(height) => postfiat_types::FastPayProfileRules::at(Some(activation), height),
-            None => postfiat_types::FastPayProfileRules::LEGACY,
-        })
     }
 
     /// Entries in the lane record (`describe` and tests).

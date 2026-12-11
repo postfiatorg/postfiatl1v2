@@ -781,82 +781,20 @@ pub fn wallet_verify_fastpay_apply_ack(
     Ok(true)
 }
 
-/// Verify collected witnesses and serialize the quorum filing in the form
-/// the chain takes at its next block: compact (tags 9 and 10, compact limits)
-/// once `fastpay_compact_recovery_activation_height` is reached at
-/// `block_height + 1`, else tags 6 and 7. `chain_json` is node status:
-/// `{"block_height": H, "fastpay_compact_recovery_activation_height": A}`.
-/// A compact filing is built directly, so the tag 6/7 limits never apply to
-/// it.
+/// Verify collected witnesses and serialize the quorum filing before submission.
 #[cfg(feature = "new-devnet-accounts")]
 #[wasm_bindgen]
 pub fn wallet_build_fastpay_recovery_filing(
     committee_json: &str,
     transaction_json: &str,
-    chain_json: &str,
 ) -> Result<String, JsValue> {
-    build_fastpay_recovery_filing_for_chain(committee_json, transaction_json, chain_json)
-        .map_err(|error| JsValue::from_str(&error))
-}
-
-#[cfg(feature = "new-devnet-accounts")]
-fn build_fastpay_recovery_filing_for_chain(
-    committee_json: &str,
-    transaction_json: &str,
-    chain_json: &str,
-) -> Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct Chain {
-        block_height: u64,
-        #[serde(default)]
-        fastpay_compact_recovery_activation_height: Option<u64>,
-    }
-    let parse = |error: serde_json::Error| error.to_string();
+    let parse = |error: serde_json::Error| JsValue::from_str(&error.to_string());
     let committee = serde_json::from_str(committee_json).map_err(parse)?;
     let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
         serde_json::from_str(transaction_json).map_err(parse)?;
-    let chain: Chain = serde_json::from_str(chain_json).map_err(parse)?;
-    let next_height = chain
-        .block_height
-        .checked_add(1)
-        .ok_or("block height overflow")?;
-    let compact = postfiat_types::FastPayProfileRules::at(
-        chain.fastpay_compact_recovery_activation_height,
-        next_height,
-    )
-    .compact_filings();
-    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing_in_form(
-        &committee,
-        transaction.operation,
-        compact,
-    )?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, transaction.operation)
+        .map_err(|error| JsValue::from_str(&error))?;
     serde_json::to_string(&filing).map_err(parse)
-}
-
-/// The compact form of a FastPay recovery filing (a compact filing is
-/// returned unchanged). Wallets submit this form only for root-profile orders
-/// on a chain whose `fastpay_compact_recovery_activation_height` is reached.
-/// It takes a filing that already keeps a quorum of votes (or attestations),
-/// such as a confirmation of a revealed order; a filing above the byte limit is
-/// refused, never trimmed here.
-#[wasm_bindgen]
-pub fn wallet_compact_fastpay_recovery_filing(transaction_json: &str) -> Result<String, JsValue> {
-    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
-        serde_json::from_str(transaction_json)
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
-    if !matches!(
-        transaction.operation,
-        postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
-            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
-            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
-            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
-    ) {
-        return Err(JsValue::from_str("expected a FastPay recovery filing"));
-    }
-    let compact = transaction.compacted().map_err(|error| {
-        JsValue::from_str(&format!("FastPay filing encoding failed: {error:?}"))
-    })?;
-    serde_json::to_string(&compact).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Canonical, domain-separated signing bytes for an owned-transfer order.
@@ -1901,170 +1839,5 @@ mod pq_address_wasm_tests {
             pq_encode_address_inner(chain, &genesis_hex, &owner, &non_canonical_kem),
             Err("invalid ML-KEM-1024 encapsulation key")
         );
-    }
-}
-
-#[cfg(all(test, feature = "new-devnet-accounts"))]
-mod fastpay_recovery_filing_tests {
-    use super::build_fastpay_recovery_filing_for_chain;
-    use postfiat_crypto_provider::{bytes_to_hex, signature};
-    use postfiat_execution::{owned_transfer_v3_signing_bytes, OWNED_TRANSFER_CONTEXT_V3};
-    use postfiat_rpc_sdk::root_accounts::{sign_everyday_transaction, EverydayBackup};
-    use postfiat_types::root_accounts::EVERYDAY;
-    use postfiat_types::*;
-
-    /// A 25-member committee (quorum 17) with 17 responses and 64 inputs: the
-    /// chain call builds the compact reveal and cancel directly; the tag 6/7
-    /// build the wallet used before (then compacted) refuses the same input.
-    #[test]
-    fn compact_chain_builds_a_25_member_64_input_reveal_and_cancel() {
-        let members: Vec<_> = (0..25u8)
-            .map(|i| {
-                (
-                    format!("member-{i:03}"),
-                    signature::keygen_from_seed(EVERYDAY, &[i + 1; 32]).unwrap(),
-                )
-            })
-            .collect();
-        let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
-            "root-fastpay-test".into(),
-            "ab".repeat(48),
-            1,
-            1,
-            1,
-            50,
-            members
-                .iter()
-                .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
-                .collect(),
-            EVERYDAY,
-        )
-        .unwrap();
-        assert_eq!(committee.quorum, 17);
-        let mut order = OwnedTransferOrderV3 {
-            domain: committee.certificate_domain(),
-            recovery: FastPayOrderRecoveryV1 {
-                owner_key_epoch: Some(2),
-                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
-                committee_epoch: committee.committee_epoch,
-                lock_id: String::new(),
-                valid_from_height: 4,
-                expires_at_height: 6,
-                recovery_closes_at_height: 9,
-            },
-            inputs: (0..64)
-                .map(|i| OwnedObjectRef {
-                    id: format!("{i:096x}"),
-                    version: 1,
-                })
-                .collect(),
-            outputs: vec![OwnedOutputSpec {
-                owner_pubkey_hex: bytes_to_hex(&members[0].1.public_key),
-                asset: "PFT".into(),
-                value: 64,
-            }],
-            fee: 0,
-            nonce: 29,
-            memos: vec![],
-        };
-        order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
-        let key = EverydayBackup::generate().unwrap();
-        let signed: SignedOwnedTransferOrderV3 = serde_json::from_slice(
-            &sign_everyday_transaction(
-                &key,
-                2,
-                "fastpay-transfer",
-                &serde_json::to_vec(&order).unwrap(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let message = owned_transfer_v3_signing_bytes(&signed.order);
-        let responders = &members[..17];
-        let reveal = FastLanePrimaryTransactionV1 {
-            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
-                certificate: FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
-                    order: signed.order.clone(),
-                    owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
-                    owner_signature_hex: signed.owner_signature_hex.clone(),
-                    votes: responders
-                        .iter()
-                        .map(|(id, kp)| OwnedTransferVote {
-                            validator_id: id.clone(),
-                            signature_hex: bytes_to_hex(
-                                &signature::sign(
-                                    EVERYDAY,
-                                    &kp.private_key,
-                                    OWNED_TRANSFER_CONTEXT_V3,
-                                    &message,
-                                )
-                                .unwrap(),
-                            ),
-                        })
-                        .collect(),
-                }),
-            },
-        };
-        let signed = FastPaySignedOrderV1::Transfer(signed);
-        let cancel = FastLanePrimaryTransactionV1 {
-            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
-                request: FastPayRecoveryDecisionRequestV1 {
-                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
-                    submitted_at_height: 9,
-                    signed_order: signed.clone(),
-                    cancel_attestations: responders
-                        .iter()
-                        .map(|(id, kp)| {
-                            let mut a = FastPayCancelAttestationV1 {
-                                schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
-                                domain: committee.certificate_domain(),
-                                committee_epoch: committee.committee_epoch,
-                                lock_id: signed.recovery().lock_id.clone(),
-                                inputs: signed.inputs().to_vec(),
-                                validator_id: id.clone(),
-                                signature_hex: String::new(),
-                            };
-                            a.signature_hex = bytes_to_hex(
-                                &signature::sign(
-                                    EVERYDAY,
-                                    &kp.private_key,
-                                    FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
-                                    &a.signing_bytes().unwrap(),
-                                )
-                                .unwrap(),
-                            );
-                            a
-                        })
-                        .collect(),
-                },
-            },
-        };
-        let committee_json = serde_json::to_string(&committee).unwrap();
-        let chain = r#"{"block_height":9,"fastpay_compact_recovery_activation_height":10}"#;
-        for (filing, compact_kind) in [
-            (&reveal, "fast_pay_compact_recovery_reveal"),
-            (&cancel, "fast_pay_compact_recovery_decision"),
-        ] {
-            let json = serde_json::to_string(filing).unwrap();
-            let built = build_fastpay_recovery_filing_for_chain(&committee_json, &json, chain)
-                .unwrap_or_else(|error| panic!("{compact_kind}: {error}"));
-            let built: serde_json::Value = serde_json::from_str(&built).unwrap();
-            assert_eq!(built["operation"]["kind"], compact_kind);
-            // The tag 6/7 build the wallet used before compacting refuses it.
-            assert!(postfiat_rpc_sdk::build_fastpay_recovery_filing_in_form(
-                &committee,
-                filing.operation.clone(),
-                false
-            )
-            .is_err());
-        }
-        // Before the activation height the chain call keeps the tag 6/7 form.
-        let early = r#"{"block_height":8,"fastpay_compact_recovery_activation_height":10}"#;
-        assert!(build_fastpay_recovery_filing_for_chain(
-            &committee_json,
-            &serde_json::to_string(&reveal).unwrap(),
-            early
-        )
-        .is_err());
     }
 }

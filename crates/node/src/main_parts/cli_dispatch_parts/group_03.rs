@@ -651,7 +651,6 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(str::parse::<u64>)
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
-                    genesis_file: flag_value(flags, "--genesis-file").map(PathBuf::from),
                     import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
                     import_fastswap_state: flag_value(flags, "--import-fastswap-state").map(PathBuf::from),
                     import_consensus_marks: flag_value(flags, "--import-consensus-marks").map(PathBuf::from),

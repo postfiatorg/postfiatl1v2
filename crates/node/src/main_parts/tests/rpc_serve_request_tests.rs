@@ -1193,7 +1193,7 @@ mod rpc_serve_request_tests {
             .expect("read loopback port")
             .port();
         let options = RpcServeOptions {
-            max_requests: 6,
+            max_requests: 5,
             ..node_serving_read_only_options(&root, port, false)
         };
         let ready_file = options.ready_file.clone();
@@ -1220,15 +1220,6 @@ mod rpc_serve_request_tests {
             .expect("decode active committee");
         assert!(active.active);
         assert_eq!(active.height, 25);
-        // A chain without the compact filing height says so with `null`.
-        assert_eq!(active.fastpay_compact_recovery_activation_height, None);
-        let raw = read("raw", None);
-        assert_eq!(
-            raw.result
-                .as_ref()
-                .and_then(|result| result.get("fastpay_compact_recovery_activation_height")),
-            Some(&serde_json::Value::Null)
-        );
         assert_eq!(active.committee, ledger.fastpay_recovery_committees[1]);
         assert_eq!(Some(active.policy.clone()), ledger.fastpay_recovery_policy);
         let first = read("epoch-1", Some(serde_json::json!(1)))

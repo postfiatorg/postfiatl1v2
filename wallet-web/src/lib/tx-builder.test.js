@@ -1,5 +1,5 @@
 import { snapshotQuote } from './quote-review.js';
-import { CHAIN_ID, GENESIS_HASH, webWalletApi } from './utils.js';
+import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -9,8 +9,6 @@ import {
   FastPayRecoveryPendingError,
   TxBuilder,
   buildTrustSetOperation,
-  compactFilingsActive,
-  compactRecoveryFiling,
   encodePaymentMemoFields,
   fastPayBftQuorum,
 } from './tx-builder.js';
@@ -1323,7 +1321,6 @@ test('recoverFastPay reveals a retained quorum certificate and gates on its acce
       return { ok: true, result: { status: 'open_or_unknown', lock_id: lockId } };
     },
     async submitFastlanePrimary(transactionJson) {
-      // The default profile files the tag 6/7 form even when the WASM can compact.
       const transaction = JSON.parse(transactionJson);
       assert.deepEqual(transaction, {
         operation: {
@@ -1334,10 +1331,7 @@ test('recoverFastPay reveals a retained quorum certificate and gates on its acce
       return { ok: true, result: { tx_id: 'reveal-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({
-    wallet_transaction_id: () => 'reveal-tx',
-    wallet_compact_fastpay_recovery_filing: json => JSON.stringify({ compacted: JSON.parse(json) }),
-  }));
+  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'reveal-tx' }));
   builder.pollReceipt = async txId => ({
     tx_id: txId,
     accepted: true,
@@ -1388,10 +1382,7 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
       return { ok: true, result: { tx_id: 'decision-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({
-    wallet_transaction_id: () => 'decision-tx',
-    wallet_compact_fastpay_recovery_filing: json => JSON.stringify({ compacted: JSON.parse(json) }),
-  }));
+  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'decision-tx' }));
   builder.pollReceipt = async () => ({ accepted: null, code: 'unknown' });
   await assert.rejects(
     async () => builder.recoverFastPay({ signed_order: signedOrder }),
@@ -1409,7 +1400,6 @@ test('a refused root reveal retains the pending recovery for retry', async () =>
   const rpc = {
     fastpayRecoveryCommittee: async () => ({ ok: true, result: { height: 7, committee: {} } }),
     ownedRecoveryStatus: async () => ({ ok: true, result: { status: 'open_or_unknown' } }),
-    status: async () => ({ ok: true, result: { block_height: 7 } }),
   };
   const builder = new TxBuilder(rpc, async () => ({
     wallet_build_fastpay_recovery_filing() { throw new Error('under quorum'); },
@@ -1418,134 +1408,52 @@ test('a refused root reveal retains the pending recovery for retry', async () =>
     error instanceof FastPayRecoveryPendingError && error.recovery === pending && /under quorum/.test(error.message));
 });
 
-// activation: the chain's fastpay_compact_recovery_activation_height in
-// node status (null: absent). Compact when set and reached; the text form
-// only on a successful status without it or before it.
-for (const [compactWasm, activation] of [[true, 1], [true, null], [true, 20], [false, null]]) {
-  test(`root recovery submits and identifies the SDK filing using the attesting epoch after rotation (${compactWasm ? 'compact' : 'old-form'} WASM, activation ${activation})`, async () => {
-    const validators = Array.from({ length: 7 }, (_, i) => ({ validator_id: `v${i}` }));
-    const committee = epoch => ({ committee_epoch: epoch, valid_from_height: epoch === 1 ? 1 : 11,
-      new_orders_through_height: epoch === 1 ? 10 : 20, validators, quorum: 5 });
-    const certificate = { order: { recovery: { owner_key_epoch: 0, committee_epoch: 1, lock_id: 'lock',
-      expires_at_height: 6, recovery_closes_at_height: 10 } }, votes: validators };
-    const requests = [];
-    let height = 7;
-    let submitted;
-    const rpc = {
-      async fastpayRecoveryCommittee(epoch) {
-        return epoch <= 2 ? { ok: true, result: { committee: committee(epoch), height } }
-          : { ok: false, error: { code: 'fastpay_recovery_committee_unknown_epoch' } };
-      },
-      async ownedRecoveryStatus() { return { ok: true, result: { status: 'open_or_unknown' } }; },
-      async ownedCancelAttestV3(_order, id, epoch) {
-        assert.equal(epoch, 2);
-        requests.push(id);
-        return { ok: true, result: { validator_id: id } };
-      },
-      async submitFastlanePrimary(json) { submitted = json; return { ok: true, result: { tx_id: 'filing' } }; },
-      async status() {
-        return { ok: true, result: { block_height: height, fastpay_compact_recovery_activation_height: activation } };
-      },
-    };
-    const epochs = [];
-    const wasm = {
-      // The builder takes the chain's height and activation height and
-      // returns the compact form from it; an old-form WASM ignores them.
-      wallet_build_fastpay_recovery_filing(roster, json, chainJson) {
-        epochs.push(JSON.parse(roster).committee_epoch);
-        const chain = JSON.parse(chainJson);
-        assert.deepEqual(chain, { block_height: height, fastpay_compact_recovery_activation_height: activation });
-        const tx = JSON.parse(json);
-        const op = tx.operation;
-        const responses = op.request ? op.request.cancel_attestations : op.certificate.certificate.votes;
-        assert.equal(responses.length, 7);
-        responses.length = 5;
-        if (compactWasm && compactFilingsActive(chain)) op.kind = op.kind.replace('fast_pay_', 'fast_pay_compact_');
-        return JSON.stringify(tx);
-      },
-      wallet_transaction_id(_kind, json) { assert.equal(json, submitted); return 'filing'; },
-    };
-    if (compactWasm) wasm.wallet_compact_fastpay_recovery_filing = () => assert.fail('a built filing is not compacted again');
-    // Before the activation height (or without one) the tag 6/7 form is filed.
-    const filed = () => {
-      const compact = activation != null && height + 1 >= activation;
-      const parsed = JSON.parse(submitted);
-      assert.equal(parsed.operation.kind.startsWith('fast_pay_compact_'), compact);
-      return parsed;
-    };
-    const builder = new TxBuilder(rpc, async () => wasm);
-    builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
-      code: height === 7 ? 'fastpay_recovery_certificate_revealed' : 'fastpay_recovery_cancelled' });
-    assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
-    assert.equal(filed().operation.certificate.certificate.votes.length, 5);
-    // After both order windows have ended, epoch 2 is still the cancellation witness.
-    height = 30;
-    assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
-    assert.equal(filed().operation.request.cancel_attestations.length, 5);
-    assert.deepEqual(requests, validators.map(v => v.validator_id));
-    assert.deepEqual(epochs, [1, 2]);
-  });
-}
-
-// P10: a failed status, or a compact-only height without the encoder, keeps
-// the recovery pending and submits nothing; a successful status without the
-// activation field files the text form.
-test('root recovery submits nothing on a failed status or a missing compact encoder', async () => {
+test('root recovery submits and identifies the SDK filing using the attesting epoch after rotation', async () => {
   const validators = Array.from({ length: 7 }, (_, i) => ({ validator_id: `v${i}` }));
-  const committee = { committee_epoch: 1, valid_from_height: 1, new_orders_through_height: 10, validators, quorum: 5 };
+  const committee = epoch => ({ committee_epoch: epoch, valid_from_height: epoch === 1 ? 1 : 11,
+    new_orders_through_height: epoch === 1 ? 10 : 20, validators, quorum: 5 });
   const certificate = { order: { recovery: { owner_key_epoch: 0, committee_epoch: 1, lock_id: 'lock',
     expires_at_height: 6, recovery_closes_at_height: 10 } }, votes: validators };
-  const run = async (status, compactWasm, reported = {}) => {
-    const submitted = [];
-    const rpc = {
-      async fastpayRecoveryCommittee() { return { ok: true, result: { committee, height: 7, ...reported } }; },
-      async ownedRecoveryStatus() { return { ok: true, result: { status: 'open_or_unknown' } }; },
-      async submitFastlanePrimary(json) { submitted.push(json); return { ok: true, result: { tx_id: 'filing' } }; },
-      status,
-    };
-    const wasm = {
-      wallet_build_fastpay_recovery_filing(_roster, json) { return json; },
-      wallet_transaction_id() { return 'filing'; },
-    };
-    if (compactWasm) wasm.wallet_compact_fastpay_recovery_filing = json => JSON.stringify({ compacted: JSON.parse(json) });
-    const builder = new TxBuilder(rpc, async () => wasm);
-    builder.pollReceipt = async tx_id => ({ tx_id, accepted: true, code: 'fastpay_recovery_certificate_revealed' });
-    const pending = { certificate };
-    let outcome;
-    try {
-      outcome = await builder.recoverFastPay(pending);
-    } catch (error) {
-      assert.ok(error instanceof FastPayRecoveryPendingError, String(error));
-      assert.equal(error.recovery, pending);
-      outcome = error;
-    }
-    return { outcome, submitted };
+  const requests = [];
+  let height = 7;
+  let submitted;
+  const rpc = {
+    async fastpayRecoveryCommittee(epoch) {
+      return epoch <= 2 ? { ok: true, result: { committee: committee(epoch), height } }
+        : { ok: false, error: { code: 'fastpay_recovery_committee_unknown_epoch' } };
+    },
+    async ownedRecoveryStatus() { return { ok: true, result: { status: 'open_or_unknown' } }; },
+    async ownedCancelAttestV3(_order, id, epoch) {
+      assert.equal(epoch, 2);
+      requests.push(id);
+      return { ok: true, result: { validator_id: id } };
+    },
+    async submitFastlanePrimary(json) { submitted = json; return { ok: true, result: { tx_id: 'filing' } }; },
   };
-  const failed = await run(async () => { throw new Error('offline'); }, true);
-  assert.match(failed.outcome.message, /Cannot read node status/);
-  assert.deepEqual(failed.submitted, []);
-  const notOk = await run(async () => ({ ok: false, error: { code: 'rpc_unavailable' } }), true);
-  assert.match(notOk.outcome.message, /rpc_unavailable/);
-  assert.deepEqual(notOk.submitted, []);
-  const missing = await run(async () => ({ ok: true, result: { block_height: 7, fastpay_compact_recovery_activation_height: 5 } }), false);
-  assert.match(missing.outcome.message, /only compact FastPay recovery filings/);
-  assert.deepEqual(missing.submitted, []);
-  const text = await run(async () => ({ ok: true, result: { block_height: 7 } }), false);
-  assert.equal(text.outcome.status, 'certificate_revealed');
-  assert.equal(text.submitted.length, 1);
-  // The committee read reports the chain's height: a known chain without it
-  // files the text form with only status down; an unreadable one stays pending.
-  const down = async () => { throw new Error('offline'); };
-  const known = await run(down, false, { fastpay_compact_recovery_activation_height: null });
-  assert.equal(known.outcome.status, 'certificate_revealed');
-  assert.equal(JSON.parse(known.submitted[0]).operation.kind, 'fast_pay_recovery_reveal');
-  const compactKnown = await run(down, false, { fastpay_compact_recovery_activation_height: 5 });
-  assert.match(compactKnown.outcome.message, /only compact FastPay recovery filings/);
-  assert.deepEqual(compactKnown.submitted, []);
-  const unreadable = await run(down, false, { fastpay_compact_recovery_activation_height: 'five' });
-  assert.match(unreadable.outcome.message, /unreadable compact filing height/);
-  assert.deepEqual(unreadable.submitted, []);
-  assert.equal('compacted' in JSON.parse(text.submitted[0]), false);
+  const epochs = [];
+  const wasm = {
+    wallet_build_fastpay_recovery_filing(roster, json) {
+      epochs.push(JSON.parse(roster).committee_epoch);
+      const tx = JSON.parse(json);
+      const op = tx.operation;
+      const responses = op.request ? op.request.cancel_attestations : op.certificate.certificate.votes;
+      assert.equal(responses.length, 7);
+      responses.length = 5;
+      return JSON.stringify(tx);
+    },
+    wallet_transaction_id(_kind, json) { assert.equal(json, submitted); return 'filing'; },
+  };
+  const builder = new TxBuilder(rpc, async () => wasm);
+  builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
+    code: height === 7 ? 'fastpay_recovery_certificate_revealed' : 'fastpay_recovery_cancelled' });
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
+  assert.equal(JSON.parse(submitted).operation.certificate.certificate.votes.length, 5);
+  // After both order windows have ended, epoch 2 is still the cancellation witness.
+  height = 30;
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
+  assert.equal(JSON.parse(submitted).operation.request.cancel_attestations.length, 5);
+  assert.deepEqual(requests, validators.map(v => v.validator_id));
+  assert.deepEqual(epochs, [1, 2]);
 });
 
 test('sendOwnedTransfer collects FastPay quorum without waiting for slow validator', async () => {
@@ -2886,32 +2794,3 @@ test('Send accepts only an accepted receipt for the locally identified signed tr
   }), false);
   assert.equal(await builder.hasAcceptedReceipt('transfer', result), true);
 });
-
-test('recovery filings are compacted only for the root profile and a WASM without the encoder stays pending', () => {
-  const filing = JSON.stringify({ operation: { kind: 'fast_pay_recovery_reveal' } });
-  const compact = JSON.stringify({ operation: { kind: 'fast_pay_compact_recovery_reveal', compact: 'AA==' } });
-  const newWasm = webWalletApi({ wallet_compact_fastpay_recovery_filing: () => compact });
-  const oldWasm = webWalletApi({});
-  assert.equal(compactRecoveryFiling(newWasm, filing, {}, true, true), compact);
-  assert.equal(compactRecoveryFiling(newWasm, filing, {}, false, true), filing);
-  assert.throws(() => compactRecoveryFiling(oldWasm, filing, {}, true, true), FastPayRecoveryPendingError);
-  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, true, false), filing);
-  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, false, true), filing);
-  const pending = { lock_id: 'lock' };
-  const failing = webWalletApi({ wallet_compact_fastpay_recovery_filing() { throw new Error('bad filing'); } });
-  assert.throws(() => compactRecoveryFiling(failing, filing, pending, true, true),
-    error => error instanceof FastPayRecoveryPendingError && error.recovery === pending && /bad filing/.test(error.message));
-});
-
-test('compact recovery filings follow the chain activation height', () => {
-  assert.equal(compactFilingsActive(null), false);
-  assert.equal(compactFilingsActive({ block_height: 9 }), false);
-  assert.equal(compactFilingsActive({ block_height: 8, fastpay_compact_recovery_activation_height: 10 }), false);
-  assert.equal(compactFilingsActive({ block_height: 9, fastpay_compact_recovery_activation_height: 10 }), true);
-  assert.equal(compactFilingsActive({ block_height: 50, fastpay_compact_recovery_activation_height: 1 }), true);
-  const wasm = { wallet_compact_fastpay_recovery_filing: () => 'compact' };
-  assert.equal(compactRecoveryFiling(wasm, 'text', null, true, false), 'text');
-  assert.equal(compactRecoveryFiling(wasm, 'text', null, false, true), 'text');
-  assert.equal(compactRecoveryFiling(wasm, 'text', null, true, true), 'compact');
-});
-
