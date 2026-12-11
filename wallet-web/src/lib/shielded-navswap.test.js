@@ -1700,8 +1700,52 @@ test('Asset-Orchard ingress orchard_delivery binds preflight -> real WASM signin
   });
   assert.equal(burnFromNoteLessPreflight.orchard_delivery, RUST_VECTOR_WITH_OPENING);
 
-  // Non-root legacy chain whose StatusReport omits orchard_deposit_binding_v1_activation_height
-  // rejects a bound burn before submission.
+  // Mixed-version node status omitting orchard_deposit_binding_v1_activation_height (including
+  // partial status with only orchard_deposit_binding_v1_active=false) MUST fail closed in the
+  // burn builder instead of building an unbound asset_burn.
+  for (const partialStatus of [
+    {
+      block_height: 10,
+      orchard_ingress_binding_v1_activation_height: 1,
+      orchard_ingress_binding_v1_active: true,
+    },
+    {
+      block_height: 499,
+      orchard_deposit_binding_v1_active: false,
+    },
+  ]) {
+    assert.throws(
+      () => buildAssetOrchardIngressBurnOperation({
+        owner: wallet.address,
+        issuer: issuer.address,
+        assetId,
+        amountAtoms,
+        walletNote,
+        encryptedOutput,
+        chainStatus: partialStatus,
+      }),
+      /requires chainStatus, preflight, privateReadiness, or orchardDepositBindingActivationHeight/,
+    );
+  }
+
+  // Explicit unset deposit-binding attestation builds an unbound burn and rejects a bound burn.
+  const explicitlyUnsetStatus = {
+    block_height: 10,
+    orchard_ingress_binding_v1_activation_height: 1,
+    orchard_ingress_binding_v1_active: true,
+    orchard_deposit_binding_v1_activation_height: null,
+    orchard_deposit_binding_v1_active: false,
+  };
+  const explicitlyUnsetBurn = buildAssetOrchardIngressBurnOperation({
+    owner: wallet.address,
+    issuer: issuer.address,
+    assetId,
+    amountAtoms,
+    walletNote,
+    encryptedOutput,
+    chainStatus: explicitlyUnsetStatus,
+  });
+  assert.equal(Object.hasOwn(explicitlyUnsetBurn, 'orchard_delivery'), false);
   assert.throws(
     () => buildAssetOrchardIngressPayload({
       signedBurnTransaction: signedBoundBurn,
@@ -1709,11 +1753,7 @@ test('Asset-Orchard ingress orchard_delivery binds preflight -> real WASM signin
       amountAtoms,
       walletNote,
       encryptedOutput,
-      chainStatus: {
-        block_height: 10,
-        orchard_ingress_binding_v1_activation_height: 1,
-        orchard_ingress_binding_v1_active: true,
-      },
+      chainStatus: explicitlyUnsetStatus,
     }),
     /must not sign orchard_delivery before orchard_deposit_binding_v1 activates/,
   );

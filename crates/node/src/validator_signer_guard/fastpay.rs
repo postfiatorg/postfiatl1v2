@@ -606,7 +606,7 @@ impl SignerGuard {
             } => {
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )
@@ -737,7 +737,7 @@ impl SignerGuard {
                 }
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )

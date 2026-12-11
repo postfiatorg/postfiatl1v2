@@ -170,3 +170,32 @@ pub fn build_fastpay_recovery_filing_in_form(
     }
     .map_err(|error| format!("FastPay filing encoding failed: {error:?}"))
 }
+
+/// Encode a witness-free root-profile FastPay recovery confirmation decision
+/// (for an already-revealed order) in compact (tag 10, `compact = true`) or
+/// legacy (tag 7, `compact = false`) form.
+///
+/// Refuses non-decision operations, non-root-profile orders, and decisions
+/// carrying cancel attestations (which must go through
+/// [`build_fastpay_recovery_filing_in_form`] for quorum verification).
+pub fn build_fastpay_recovery_confirmation_in_form(
+    operation: FastLanePrimaryOperationV1,
+    compact: bool,
+) -> Result<FastLanePrimaryTransactionV1, String> {
+    let FastLanePrimaryOperationV1::FastPayRecoveryDecision { ref request } = operation else {
+        return Err("expected a FastPay recovery confirmation decision".into());
+    };
+    if request.signed_order.recovery().owner_key_epoch.is_none() {
+        return Err("confirmation requires a root-profile FastPay order".into());
+    }
+    if !request.cancel_attestations.is_empty() {
+        return Err("confirmation decision must not carry cancel attestations".into());
+    }
+    let filing = FastLanePrimaryTransactionV1 { operation };
+    if compact {
+        filing.compacted()
+    } else {
+        filing.canonical_bytes().map(|_| filing)
+    }
+    .map_err(|error| format!("FastPay confirmation encoding failed: {error:?}"))
+}

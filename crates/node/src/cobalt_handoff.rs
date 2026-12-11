@@ -1007,6 +1007,43 @@ pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> us
         + batch.storage_commitment_cancellations.len()
 }
 
+/// Number of receipts emitted by `apply_governance_action_batch` on a chain
+/// without a root-key profile: mirrors `execution_actions.rs`, where
+/// authorization amendments paired with a storage-commitment activation or
+/// cancellation are skipped in the amendment loop so the paired record emits
+/// one literal receipt.
+pub(super) fn governance_batch_expected_receipt_count(batch: &GovernanceActionBatch) -> usize {
+    if batch.validator_change.is_some() {
+        return 1;
+    }
+    let paired_auth_ids: std::collections::HashSet<&str> = batch
+        .storage_commitment_activations
+        .iter()
+        .map(|record| record.authorization_amendment_id.as_str())
+        .chain(
+            batch
+                .storage_commitment_cancellations
+                .iter()
+                .map(|record| record.authorization_amendment_id.as_str()),
+        )
+        .collect();
+    let standalone_amendments = batch
+        .amendments
+        .iter()
+        .filter(|amendment| !paired_auth_ids.contains(amendment.amendment_id.as_str()))
+        .count();
+    batch.account_policy_action_count()
+        + standalone_amendments
+        + batch.validator_registry_updates.len()
+        + batch.cobalt_authority_transitions.len()
+        + batch.governance_agent_dry_runs.len()
+        + batch.fastswap_bootstraps.len()
+        + batch.fastpay_recovery_bootstraps.len()
+        + batch.vault_bridge_route_profile_activations.len()
+        + batch.storage_commitment_activations.len()
+        + batch.storage_commitment_cancellations.len()
+}
+
 fn validate_digest(label: &str, value: &str) -> io::Result<()> {
     validate_lower_hex_len(label, value, 96).map_err(invalid)
 }

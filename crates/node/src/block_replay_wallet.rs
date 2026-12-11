@@ -668,7 +668,7 @@ pub(super) fn verify_archived_payload(
                 let count = if genesis.root_account_hash.is_some() {
                     block.receipt_ids.len()
                 } else {
-                    crate::cobalt_handoff::governance_batch_action_count(&batch)
+                    crate::cobalt_handoff::governance_batch_expected_receipt_count(&batch)
                 };
                 return verify_archived_payload_receipt_count(block, count as u64);
             }
@@ -676,16 +676,8 @@ pub(super) fn verify_archived_payload(
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
                 block,
-                (usize::from(batch.validator_change.is_some())
-                    + batch.amendments.len()
-                    + batch.validator_registry_updates.len()
-                    + batch.cobalt_authority_transitions.len()
-                    + batch.governance_agent_dry_runs.len()
-                    + batch.fastswap_bootstraps.len()
-                    + batch.fastpay_recovery_bootstraps.len()
-                    + batch.vault_bridge_route_profile_activations.len()
-                    + batch.account_policy_action_count()
-                    + direct) as u64,
+                (crate::cobalt_handoff::governance_batch_expected_receipt_count(&batch) + direct)
+                    as u64,
             )
         }
         "shielded" => {

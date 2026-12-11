@@ -13,7 +13,8 @@ AMOUNT=int(os.environ.get('FAUCET_AMOUNT_ATOMS','500000'))
 MAX_PER_ACCOUNT=int(os.environ.get('FAUCET_MAX_PER_ACCOUNT','3'))
 MAX_PER_DAY=int(os.environ.get('FAUCET_MAX_PER_DAY','20'))
 PFT=os.environ.get('FAUCET_PFT_BIN','/home/postfiat/.local/bin/pft')
-COORD=Path('/home/postfiat/repos/b23-coord');E=COORD/'evidence/faucet';E.mkdir(parents=True,exist_ok=True)
+COORD=Path(os.environ.get('FAUCET_COORD_DIR','/home/postfiat/repos/b23-coord'));E=COORD/'evidence/faucet';E.mkdir(parents=True,exist_ok=True)
+ADDRESS_RE=re.compile(r'pf(?:[0-9a-f]{40}|[0-9a-f]{64})')
 STATE=E/'grants.json';LOCK=COORD/'chain.lock'
 mutex=threading.Lock();wake=threading.Event()
 now=lambda:datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -69,9 +70,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             if self.path!='/api/bridge/faucet':return self.reply(404,dict(ok=False,code='not_found'))
-            body=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),4096)) or b'{}')
+            raw_len=self.headers.get('Content-Length','0')
+            if not isinstance(raw_len,str) or not re.fullmatch(r'[0-9]{1,5}',raw_len.strip()):
+                return self.reply(400,dict(ok=False,code='invalid_faucet_request',message='Invalid starter PFT request.'))
+            content_length=int(raw_len.strip())
+            if content_length>4096:
+                return self.reply(400,dict(ok=False,code='invalid_faucet_request',message='Invalid starter PFT request.'))
+            raw=self.rfile.read(content_length) if content_length else b'{}'
+            body=json.loads(raw)
+            if not isinstance(body,dict):
+                return self.reply(400,dict(ok=False,code='invalid_faucet_request',message='Invalid starter PFT request.'))
             address,account=body.get('address',''),body.get('account','')
-            if not isinstance(address,str) or not re.fullmatch(r'pf[0-9a-f]{40}',address) or not isinstance(account,str) or not re.fullmatch(r'[A-Za-z0-9:_@.\-]{1,128}',account):
+            if not isinstance(address,str) or not ADDRESS_RE.fullmatch(address) or not isinstance(account,str) or not re.fullmatch(r'[A-Za-z0-9:_@.\-]{1,128}',account):
                 return self.reply(400,dict(ok=False,code='invalid_faucet_request',message='Invalid starter PFT request.'))
             with mutex:
                 grants=load();g=grants.get(address)

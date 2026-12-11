@@ -506,3 +506,139 @@ fn untrimmed_ceiling_certificate_is_filed_with_a_quorum_of_votes() {
     assert_eq!(voters, first_quorum);
     round_trip(&expanded, &committee, context);
 }
+
+#[test]
+fn recovery_filing_and_confirmation_gate_compact_vs_legacy_form() {
+    use postfiat_rpc_sdk::{
+        build_fastpay_recovery_confirmation_in_form, build_fastpay_recovery_filing_in_form,
+    };
+    let strings = Strings {
+        label: "form-gating",
+        chain_id: "root-fastpay-test".into(),
+        asset: "PFT".into(),
+        id_len: None,
+    };
+    let members = members(FASTPAY_LAUNCH_COMMITTEE_CAP, None);
+    let committee = committee(&strings, &members);
+    let key = EverydayBackup::generate().unwrap();
+    let (signed, message, context) = signed_order(&key, &committee, &strings, 2, false);
+    let FastPaySignedOrderV1::Transfer(s) = signed.clone() else {
+        unreachable!()
+    };
+    let votes = members
+        .iter()
+        .map(|(id, kp)| OwnedTransferVote {
+            validator_id: id.clone(),
+            signature_hex: bytes_to_hex(
+                &signature::sign(EVERYDAY, &kp.private_key, context, &message).unwrap(),
+            ),
+        })
+        .collect();
+    let reveal_op = FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+        certificate: FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+            order: s.order,
+            owner_pubkey_hex: s.owner_pubkey_hex,
+            owner_signature_hex: s.owner_signature_hex,
+            votes,
+        }),
+    };
+
+    // Pre-activation (compact = false) emits legacy tag 6; post-activation (compact = true) emits tag 9.
+    let legacy_reveal =
+        build_fastpay_recovery_filing_in_form(&committee, reveal_op.clone(), false).unwrap();
+    assert!(matches!(
+        legacy_reveal.operation,
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+    ));
+    assert!(legacy_reveal
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_ok());
+    assert!(legacy_reveal
+        .check_fastpay_filing_form(true, FastPayProfileRules::COMPACT)
+        .is_err());
+
+    let compact_reveal =
+        build_fastpay_recovery_filing_in_form(&committee, reveal_op, true).unwrap();
+    assert!(matches!(
+        compact_reveal.operation,
+        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+    ));
+    assert!(compact_reveal
+        .check_fastpay_filing_form(true, FastPayProfileRules::COMPACT)
+        .is_ok());
+    assert!(compact_reveal
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_err());
+
+    // Witness-free confirmation decision: legacy tag 7 pre-activation, compact tag 10 post-activation.
+    let confirm_op = FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+        request: FastPayRecoveryDecisionRequestV1 {
+            schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+            submitted_at_height: 9,
+            signed_order: signed.clone(),
+            cancel_attestations: Vec::new(),
+        },
+    };
+    let legacy_confirm =
+        build_fastpay_recovery_confirmation_in_form(confirm_op.clone(), false).unwrap();
+    assert!(matches!(
+        legacy_confirm.operation,
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+    ));
+    assert!(legacy_confirm
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_ok());
+    assert!(legacy_confirm
+        .check_fastpay_filing_form(true, FastPayProfileRules::COMPACT)
+        .is_err());
+
+    let compact_confirm =
+        build_fastpay_recovery_confirmation_in_form(confirm_op.clone(), true).unwrap();
+    assert!(matches!(
+        compact_confirm.operation,
+        FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+    ));
+    assert!(compact_confirm
+        .check_fastpay_filing_form(true, FastPayProfileRules::COMPACT)
+        .is_ok());
+    assert!(compact_confirm
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_err());
+    assert_eq!(
+        compact_confirm.expanded().unwrap().into_owned(),
+        legacy_confirm
+    );
+
+    // Witness-free confirmation builder must reject decisions carrying cancel attestations.
+    let mut bad_confirm = FastPayRecoveryDecisionRequestV1 {
+        schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+        submitted_at_height: 9,
+        signed_order: signed,
+        cancel_attestations: vec![FastPayCancelAttestationV1 {
+            schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+            domain: committee.certificate_domain(),
+            committee_epoch: committee.committee_epoch,
+            lock_id: "00".repeat(48),
+            inputs: Vec::new(),
+            validator_id: members[0].0.clone(),
+            signature_hex: "00".repeat(32),
+        }],
+    };
+    assert!(build_fastpay_recovery_confirmation_in_form(
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: bad_confirm.clone(),
+        },
+        true,
+    )
+    .is_err());
+    // Witnessed cancel builder must reject empty cancel attestations.
+    bad_confirm.cancel_attestations.clear();
+    assert!(build_fastpay_recovery_filing_in_form(
+        &committee,
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: bad_confirm,
+        },
+        true,
+    )
+    .is_err());
+}

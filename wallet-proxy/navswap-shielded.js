@@ -1380,11 +1380,18 @@ wss } = runtime;
                 err.code = 'shielded_ingress_status_unavailable';
                 throw err;
             }
+            if (rootAccountHash === null && rawDepositHeight !== null) {
+                const err = new Error(
+                    'Chain status omitted orchard_deposit_binding_v1_activation_height; refusing to build an unbound asset_burn.',
+                );
+                err.code = 'shielded_ingress_status_unavailable';
+                throw err;
+            }
             return {
                 block_height: blockHeight,
                 next_height: blockHeight !== null ? blockHeight + 1 : null,
                 activation_height: null,
-                active: null,
+                active: rawDepositActive ?? null,
                 active_at_next_height: rootAccountHash !== null,
                 root_account_chain: rootAccountHash !== null,
                 hash_algorithm: rootAccountHash || ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
@@ -1515,6 +1522,9 @@ wss } = runtime;
                 message: error.message || 'Chain status reported invalid orchard_deposit_binding_v1 state.',
             };
         }
+        parseNavswapWalletAddress(walletAddress, {
+            rootAccountChain: depositBinding.root_account_chain,
+        });
         const bindingHeight = rawBindingHeight ?? null;
         const bindingActive = bindingHeight !== null
             ? Boolean(chainStatus.orchard_ingress_binding_v1_active)
@@ -1627,9 +1637,10 @@ wss } = runtime;
             amount: amountAtoms,
         };
         // Withhold a signable burn operation when orchard_delivery is required
-        // but note delivery fields have not yet been supplied, so callers cannot
+        // (or next-height deposit binding state is not positively inactive) and
+        // note delivery fields have not yet been supplied, so callers cannot
         // accidentally quote or sign an unbound burn.
-        const deliveryBindingMissing = depositBinding.active_at_next_height && orchardDelivery === null;
+        const deliveryBindingMissing = depositBinding.active_at_next_height !== false && orchardDelivery === null;
         const operation = deliveryBindingMissing
             ? null
             : {
@@ -1684,7 +1695,10 @@ wss } = runtime;
             err.code = 'shielded_ingress_payload_missing';
             throw err;
         }
-        const walletAddress = parseNavswapWalletAddress(body.wallet_address || body.owner || body.source);
+        const walletAddress = parseNavswapWalletAddress(
+            body.wallet_address || body.owner || body.source,
+            { rootAccountChain: options.rootAccountChain ?? null },
+        );
         const assetId = parseNavswapHexId(payload.asset_id, 'ingress_payload.asset_id');
         const amount = parseNavswapActionInteger(payload.amount, 'ingress_payload.amount');
         const supported = shieldedIngressSupportedAsset(config, assetId);
@@ -3054,6 +3068,7 @@ wss } = runtime;
         const { walletAddress, payload, asset, amount } = validateShieldedIngressPayload(body, config, {
             depositBindingActiveAtNextHeight: depositBinding.active_at_next_height,
             hashAlgorithm: depositBinding.hash_algorithm,
+            rootAccountChain: depositBinding.root_account_chain,
         });
         const stamp = new Date().toISOString().replace(/[-:.]/g, '').replace('T', '-').replace('Z', 'Z');
         const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'postfiat-shielded-ingress-'));

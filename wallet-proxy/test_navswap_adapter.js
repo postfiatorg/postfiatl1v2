@@ -4765,10 +4765,16 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
 
   try {
     await withEnvAsync(env, async () => {
-      // 1. Unset (field absent and explicit null): ok=true, activation height null, no commitment_opening disclosure.
+      // 1. Explicitly attested unset deposit binding: ok=true, activation height null, no commitment_opening disclosure.
       for (const statusResult of [
-        { height: 10 },
-        { height: 10, orchard_ingress_binding_v1_activation_height: null, orchard_ingress_binding_v1_active: null },
+        { height: 10, orchard_deposit_binding_v1_activation_height: null, orchard_deposit_binding_v1_active: false },
+        {
+          height: 10,
+          orchard_ingress_binding_v1_activation_height: null,
+          orchard_ingress_binding_v1_active: null,
+          orchard_deposit_binding_v1_activation_height: null,
+          orchard_deposit_binding_v1_active: false,
+        },
       ]) {
         const preflight = await executeShieldedNavswapIngressPreflight(
           baseBody,
@@ -4781,6 +4787,16 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
         assert.strictEqual(preflight.public_disclosure.includes('commitment_opening'), false);
       }
 
+      // 1b. Mixed-version status omitting orchard_deposit_binding_v1_* and orchard_delivery_hash fails closed
+      //     instead of building an unbound asset_burn.
+      const omittedDepositStatus = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({ ok: true, result: { height: 10 } })),
+      );
+      assert.strictEqual(omittedDepositStatus.ok, false);
+      assert.strictEqual(omittedDepositStatus.code, 'shielded_ingress_status_unavailable');
+      assert.strictEqual(omittedDepositStatus.operation, undefined);
+
       // 2. Scheduled (height set, active=false): exposes height, active=false, discloses commitment_opening.
       const scheduled = await executeShieldedNavswapIngressPreflight(
         baseBody,
@@ -4790,6 +4806,8 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
             height: 10,
             orchard_ingress_binding_v1_activation_height: 500,
             orchard_ingress_binding_v1_active: false,
+            orchard_deposit_binding_v1_activation_height: 500,
+            orchard_deposit_binding_v1_active: false,
           },
         })),
       );
@@ -4808,11 +4826,14 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
             height: 500,
             orchard_ingress_binding_v1_activation_height: 500,
             orchard_ingress_binding_v1_active: true,
+            orchard_deposit_binding_v1_activation_height: 500,
+            orchard_deposit_binding_v1_active: true,
           },
         })),
       );
       assert.strictEqual(active.ok, true);
-      assert.strictEqual(active.status, 'ready');
+      assert.strictEqual(active.status, 'delivery_binding_required');
+      assert.strictEqual(active.operation, null);
       assert.strictEqual(active.orchard_ingress_binding_v1_activation_height, 500);
       assert.strictEqual(active.orchard_ingress_binding_v1_active, true);
       assert.strictEqual(active.public_disclosure.includes('commitment_opening'), true);
@@ -5053,9 +5074,11 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       });
 
       // 4b. Root-account chain (orchard_delivery_hash set, even without deposit binding height):
-      //     requires orchard_delivery at every height using the reported hash algorithm.
+      //     requires a canonical 64-hex Option D root address and orchard_delivery at every height.
+      const rootWalletAddress = 'pf' + 'aa'.repeat(32);
+      const rootDeliveryBody = { ...deliveryBody, wallet_address: rootWalletAddress };
       const rootChainSha3 = await executeShieldedNavswapIngressPreflight(
-        deliveryBody,
+        rootDeliveryBody,
         makeRpcStub({
           block_height: 0,
           orchard_delivery_hash: 'SHA3-384',
@@ -5063,14 +5086,16 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       );
       assert.strictEqual(rootChainSha3.ok, true);
       assert.strictEqual(rootChainSha3.status, 'ready');
+      assert.strictEqual(rootChainSha3.wallet_address, rootWalletAddress);
       assert.strictEqual(rootChainSha3.orchard_delivery_hash, 'SHA3-384');
       assert.strictEqual(rootChainSha3.orchard_delivery_hash_algorithm, 'SHA3-384');
       assert.strictEqual(rootChainSha3.orchard_delivery_required, true);
       assert.strictEqual(rootChainSha3.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
       assert.strictEqual(rootChainSha3.operation.orchard_delivery, RUST_VECTOR_WITHOUT_OPENING);
+      assert.strictEqual(rootChainSha3.operation.owner, rootWalletAddress);
 
       const rootChainSha2 = await executeShieldedNavswapIngressPreflight(
-        deliveryBody,
+        rootDeliveryBody,
         makeRpcStub({
           block_height: 0,
           orchard_delivery_hash: 'SHA-384',
@@ -5091,6 +5116,34 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
           commitmentOpening: null,
           hashAlgorithm: 'SHA-384',
         }),
+      );
+
+      // Legacy 40-hex address is rejected on a root-account chain, 64-hex address is rejected on a legacy chain,
+      // and non-string addresses (such as singleton arrays) are rejected before chain status.
+      await assert.rejects(
+        () => executeShieldedNavswapIngressPreflight(
+          { ...deliveryBody, wallet_address: [rootWalletAddress] },
+          makeRpcStub({ block_height: 0, orchard_delivery_hash: 'SHA3-384' }),
+        ),
+        (err) => err.code === 'invalid_navswap_wallet_address',
+      );
+      await assert.rejects(
+        () => executeShieldedNavswapIngressPreflight(
+          deliveryBody,
+          makeRpcStub({ block_height: 0, orchard_delivery_hash: 'SHA3-384' }),
+        ),
+        (err) => err.code === 'invalid_navswap_wallet_address',
+      );
+      await assert.rejects(
+        () => executeShieldedNavswapIngressPreflight(
+          rootDeliveryBody,
+          makeRpcStub({
+            block_height: 10,
+            orchard_deposit_binding_v1_activation_height: 500,
+            orchard_deposit_binding_v1_active: false,
+          }),
+        ),
+        (err) => err.code === 'invalid_navswap_wallet_address',
       );
 
       // 5. Fail-closed preflight cases: tampered digest, standalone explicit digest without note fields,
@@ -5145,6 +5198,8 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       assert.strictEqual(incompleteInputs.code, 'shielded_ingress_delivery_inputs_incomplete');
 
       for (const badStatus of [
+        { block_height: 5 }, // mixed-version node omitting orchard_deposit_binding_v1_* metadata
+        { block_height: 499, orchard_deposit_binding_v1_active: false }, // partial status: current active=false cannot prove next-height inactivity
         { block_height: 5, orchard_deposit_binding_v1_activation_height: 0 },
         { block_height: 5, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: true },
         { block_height: 10, orchard_deposit_binding_v1_activation_height: 10, orchard_deposit_binding_v1_active: false },
@@ -5196,10 +5251,23 @@ async function testShieldedNavswapIngressOrchardDeliveryPreflightAndValidation()
       const okBound = validateShieldedIngressPayload(
         makeIngressBody(RUST_VECTOR_WITH_OPENING, true),
         cfg,
-        { depositBindingActiveAtNextHeight: true },
+        { depositBindingActiveAtNextHeight: true, rootAccountChain: false },
       );
       assert.strictEqual(okBound.orchardDelivery, RUST_VECTOR_WITH_OPENING);
       assert.strictEqual(okBound.expectedOrchardDelivery, RUST_VECTOR_WITH_OPENING);
+
+      // Canonical 64-hex Option D root address validates cleanly on root-account chains.
+      const rootIngressBody = makeIngressBody(RUST_VECTOR_WITH_OPENING, true);
+      rootIngressBody.wallet_address = rootWalletAddress;
+      rootIngressBody.ingress_payload.burn_transaction.unsigned.source = rootWalletAddress;
+      rootIngressBody.ingress_payload.burn_transaction.unsigned.owner = rootWalletAddress;
+      const okRootBound = validateShieldedIngressPayload(
+        rootIngressBody,
+        cfg,
+        { depositBindingActiveAtNextHeight: true, rootAccountChain: true },
+      );
+      assert.strictEqual(okRootBound.walletAddress, rootWalletAddress);
+      assert.strictEqual(okRootBound.orchardDelivery, RUST_VECTOR_WITH_OPENING);
 
       // Missing when active -> fail closed.
       assert.throws(

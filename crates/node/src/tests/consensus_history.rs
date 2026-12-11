@@ -3980,6 +3980,192 @@ fn live_and_replay_execution_parity_at_registry_activation() {
     verify_registry_rotation(true);
 }
 
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn storage_commitment_governance_receipt_count_on_engine_chain_without_root_key() {
+    let data_dir = unique_test_dir("postfiat-engine-no-root-storage-gov");
+    let mut genesis = Genesis::new_with_validator_count("engine-no-root-storage-gov", 2);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    assert!(genesis.root_account_hash.is_none());
+    init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
+
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    let genesis_id = genesis_hash(&genesis);
+    let validators = vec!["validator-0".to_string(), "validator-1".to_string()];
+    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
+        .expect("validator keys");
+    let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
+    let sign_amendment = |tag: &str, kind: String, value: u32, proposal_slot: u64| {
+        let amendment_file = data_dir.join(format!("{tag}.amendment.json"));
+        let signed_file = data_dir.join(format!("{tag}.signed-amendment.json"));
+        ratify_governance(RatifyGovernanceOptions {
+            data_dir: data_dir.clone(),
+            validators: validators.clone(),
+            support: validators.clone(),
+            kind,
+            value,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            amendment_file: amendment_file.clone(),
+        })
+        .unwrap();
+        let authorization_files = split_key_files
+            .iter()
+            .map(|(validator, key_file)| {
+                let authorization_file = data_dir.join(format!("{tag}.{validator}.auth.json"));
+                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                    data_dir: data_dir.clone(),
+                    amendment_file: amendment_file.clone(),
+                    validator: validator.clone(),
+                    validator_key_file: key_file.clone(),
+                    proposal_slot,
+                    expires_at_height: proposal_slot + 10,
+                    authorization_file: authorization_file.clone(),
+                })
+                .unwrap();
+                authorization_file
+            })
+            .collect();
+        assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+            data_dir: data_dir.clone(),
+            amendment_file,
+            authorization_files,
+            proposal_slot,
+            output_file: signed_file,
+        })
+        .unwrap()
+    };
+
+    // Block 1 (live commit + replay): storage-commitment cancellation on an engine chain without a
+    // root key (1 authorization amendment + 1 cancellation record -> 1 literal receipt).
+    let mut cancellation = postfiat_types::StorageCommitmentCancellationRecordV1 {
+        schema: postfiat_types::STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1.to_string(),
+        cancellation_id: String::new(),
+        activation_id: "ab".repeat(48),
+        authorization_amendment_id: "0".repeat(96),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_id.clone(),
+        protocol_version: genesis.protocol_version,
+        cancellation_height: 1,
+        reason: "cancel test activation".to_string(),
+    };
+    cancellation.cancellation_id = cancellation.expected_cancellation_id().unwrap();
+    let cancel_amendment =
+        sign_amendment("storage-cancel", cancellation.authorization_kind(), 1, 1);
+    cancellation.authorization_amendment_id = cancel_amendment.amendment_id.clone();
+    let cancel_batch =
+        build_storage_commitment_cancellation_batch(&genesis, cancel_amendment, cancellation)
+            .unwrap();
+    let cancel_batch_file = data_dir.join("storage-cancel.batch.json");
+    atomic_write(
+        &cancel_batch_file,
+        serde_json::to_vec(&cancel_batch).unwrap(),
+    )
+    .unwrap();
+    let cancel_receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        batch_file: cancel_batch_file,
+        certificate_file: None,
+    })
+    .expect("apply storage commitment cancellation governance batch");
+    assert_eq!(cancel_receipts.len(), 1);
+    assert_eq!(
+        cancel_receipts[0].code,
+        "storage_commitment_cancellation_rejected"
+    );
+
+    // Archived cancellation block verifies with receipt_count=1 and refuses double-counted 2.
+    let blocks = store.read_blocks().expect("blocks");
+    let archive = store.read_batch_archive().expect("batch archive");
+    assert_eq!(blocks.blocks.len(), 1);
+    let block = &blocks.blocks[0];
+    assert_eq!(block.header.batch_kind, BATCH_KIND_GOVERNANCE);
+    assert_eq!(block.header.receipt_count, 1);
+    let entry = archive
+        .find(&block.header.batch_kind, &block.header.batch_id)
+        .expect("archived governance batch");
+    verify_archived_payload(&genesis, block, entry)
+        .expect("storage-commitment cancellation governance block verifies");
+    let mut tampered = block.clone();
+    tampered.header.receipt_count = 2;
+    let error = verify_archived_payload(&genesis, &tampered, entry)
+        .expect_err("double-counted receipt_count=2 must be refused");
+    assert!(
+        error.to_string().contains("does not match receipt count"),
+        "{error}"
+    );
+
+    // Full block replay succeeds across the storage-commitment governance block.
+    let verified = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("verify_blocks on engine chain without root key");
+    assert!(verified.verified);
+    assert_eq!(verified.block_count, 1);
+
+    // Also verify archived payload receipt count for a storage-commitment activation batch
+    // (1 authorization amendment + 1 activation record -> 1 receipt, not 2).
+    let mut activation = postfiat_types::StorageCommitmentActivationRecordV1 {
+        schema: postfiat_types::STORAGE_COMMITMENT_ACTIVATION_SCHEMA_V1.to_string(),
+        feature_id: postfiat_types::STORAGE_COMMITMENT_FEATURE_ID_V1.to_string(),
+        activation_id: String::new(),
+        authorization_amendment_id: "0".repeat(96),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_id,
+        protocol_version: genesis.protocol_version,
+        scheduling_block_height: 2,
+        activation_height: 5,
+        legacy_commitment_version: postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1.to_string(),
+        new_commitment_version: postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1.to_string(),
+        pre_activation_finalized_height: 1,
+        pre_activation_block_hash: "11".repeat(48),
+        pre_activation_state_root: "22".repeat(48),
+        pre_activation_ordered_count: 1,
+        pre_activation_ordered_accumulator: "33".repeat(48),
+        migration_packet_root: "44".repeat(48),
+        required_verifier_version: postfiat_types::STORAGE_COMMITMENT_VERIFIER_VERSION_V2
+            .to_string(),
+    };
+    activation.activation_id = activation.expected_activation_id().unwrap();
+    let act_amendment = sign_amendment("storage-act", activation.authorization_kind(), 5, 2);
+    activation.authorization_amendment_id = act_amendment.amendment_id.clone();
+    let act_batch =
+        build_storage_commitment_activation_batch(&genesis, act_amendment, activation).unwrap();
+    let act_payload_json = serde_json::to_string(&act_batch).unwrap();
+    let act_entry = BatchArchiveEntry {
+        batch_kind: BATCH_KIND_GOVERNANCE.to_string(),
+        batch_id: act_batch.batch_id.clone(),
+        payload_hash: batch_archive_payload_hash(
+            &genesis,
+            BATCH_KIND_GOVERNANCE,
+            &act_batch.batch_id,
+            &act_payload_json,
+        )
+        .unwrap(),
+        payload_json: act_payload_json,
+    };
+    let mut act_block = dummy_block_record(2);
+    act_block.header.batch_kind = BATCH_KIND_GOVERNANCE.to_string();
+    act_block.header.batch_id = act_batch.batch_id.clone();
+    act_block.header.receipt_count = 1;
+    verify_archived_payload(&genesis, &act_block, &act_entry)
+        .expect("storage-commitment activation archived payload verifies with receipt_count=1");
+    act_block.header.receipt_count = 2;
+    let error = verify_archived_payload(&genesis, &act_block, &act_entry)
+        .expect_err("double-counted activation receipt_count=2 must be refused");
+    assert!(
+        error.to_string().contains("does not match receipt count"),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().expect("genesis");

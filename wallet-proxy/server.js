@@ -702,6 +702,11 @@ const NAVSWAP_IDEMPOTENCY_STORE_DEFAULT_PATH = path.join(
 
 // S3.1: Limit WS message size to 1 MB (RPC max is 8 MB, but wallet requests are small)
 const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
+const MAX_WS_OUTBOUND_BUFFERED_BYTES = parseBoundedPositiveIntegerEnv(
+    'MAX_WS_OUTBOUND_BUFFERED_BYTES',
+    4 * 1024 * 1024,
+    64 * 1024 * 1024,
+);
 const MAX_WS_CONNECTIONS = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS', 256, 65_536);
 const MAX_WS_CONNECTIONS_PER_IP = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS_PER_IP', 32, 4096);
 const WS_HEARTBEAT_INTERVAL_MS = parseBoundedIntegerEnv('WALLET_PROXY_WS_HEARTBEAT_INTERVAL_MS', 30_000, 0, 600_000);
@@ -1098,6 +1103,7 @@ LEGACY_A651_UNISWAP_POOL_ID,
 LISTEN_PORT,
 MAX_TCP_PER_WS,
 MAX_WS_MESSAGE_BYTES,
+MAX_WS_OUTBOUND_BUFFERED_BYTES,
 NAVSWAP_CAPABILITIES_SCHEMA,
 NAVSWAP_DEVNET_FUNDING_SCHEMA,
 NAVSWAP_IDEMPOTENCY_STORE_DEFAULT_PATH,
@@ -1641,8 +1647,26 @@ function resolveWsClientIp(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
     return peerIp;
 }
 
-function safeWsSend(ws, payload) {
+function safeWsSend(ws, payload, maxBufferedBytes = MAX_WS_OUTBOUND_BUFFERED_BYTES) {
     if (ws.readyState !== WebSocket.OPEN) return false;
+    const buffered = typeof ws.bufferedAmount === 'number' && Number.isFinite(ws.bufferedAmount)
+        ? ws.bufferedAmount
+        : 0;
+    const frameBytes = typeof payload === 'string'
+        ? Buffer.byteLength(payload, 'utf8')
+        : (Buffer.isBuffer(payload)
+            ? payload.length
+            : (ArrayBuffer.isView(payload)
+                ? payload.byteLength
+                : (payload instanceof ArrayBuffer ? payload.byteLength : null)));
+    if (frameBytes === null || buffered >= maxBufferedBytes || buffered + frameBytes > maxBufferedBytes) {
+        try {
+            ws.close(1008, 'outbound buffer limit exceeded');
+        } catch (_) {
+            try { ws.terminate(); } catch (_) { /* best effort */ }
+        }
+        return false;
+    }
     try {
         ws.send(payload);
         return true;
@@ -1874,6 +1898,18 @@ wss.on('connection', (ws, req) => {
     });
 
     ws.on('message', async (data) => {
+        if (
+            typeof ws.bufferedAmount === 'number'
+            && Number.isFinite(ws.bufferedAmount)
+            && ws.bufferedAmount >= MAX_WS_OUTBOUND_BUFFERED_BYTES
+        ) {
+            try {
+                ws.close(1008, 'outbound buffer limit exceeded');
+            } catch (_) {
+                try { ws.terminate(); } catch (_) { /* best effort */ }
+            }
+            return;
+        }
         let parsed = null;
         let mutationAdmission = null;
         try {
@@ -2451,6 +2487,8 @@ module.exports = {
     MAX_WALLET_SUBSCRIPTIONS_PER_WS,
     MAX_WS_CONNECTIONS,
     MAX_WS_CONNECTIONS_PER_IP,
+    MAX_WS_OUTBOUND_BUFFERED_BYTES,
+    safeWsSend,
     MUTATION_RATE_MAX_PRINCIPALS,
     WS_HEARTBEAT_INTERVAL_MS,
     WS_SHUTDOWN_GRACE_MS,
