@@ -635,6 +635,38 @@
       "program_vkey": "0x000797f05ed82e4e0b7069da4821224cd4f9e1bc068de72489fa5635bf3b83c3",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261211-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "3521e5105285a9ebc217197bb7ccec31e1860350",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "#604 adds the compact FastPay recovery filing codec and the genesis field fastpay_compact_recovery_activation_height to crates/types, which the guest links; the guest's own statement does not change",
+      "runs": [
+        {
+          "run_id": 48792068771,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3521e5105285a9ebc217197bb7ccec31e1860350",
+          "artifact_id": 16525854075,
+          "artifact_digest": "sha256:dbcde63aecc8e3048e9f0979bea54fac887287b1cafd8f193ccd6f596fa707ff"
+        },
+        {
+          "run_id": 48795496625,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3521e5105285a9ebc217197bb7ccec31e1860350",
+          "artifact_id": 16528137706,
+          "artifact_digest": "sha256:b70b71f764191ae787ce989b05fec665e7d2b53db5f0a5b0605a5d6a812b72d4"
+        }
+      ],
+      "elf_sha256": "e6fc89f558e168ae2b80cf1c10080bb83132a02a7497dc13c4b6d2e03de7f6db",
+      "program_vkey": "0x00c4b9084cc2c884f8cf96613cb6eb689ce68a249bcebcab0017fadace713941",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

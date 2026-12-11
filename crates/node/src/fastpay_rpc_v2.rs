@@ -59,6 +59,9 @@ pub const STATUS_UNSUPPORTED_PROTOCOL_VERSION: u32 = 2;
 pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
+/// The chain tip could not be read to choose the frame rules; the frame was
+/// not judged and the client may resend it.
+pub const STATUS_TIP_UNAVAILABLE: u32 = 6;
 
 const HASH_48_BYTES: usize = 48;
 
@@ -757,9 +760,24 @@ pub fn decode_fastpay_rpc_v2_frame(
     )
 }
 
+/// The frame under the legacy rules (those of every height without the
+/// compact recovery activation).
 pub fn decode_fastpay_rpc_v2_frame_for_scheme(
     frame: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_frame_with_rules(
+        frame,
+        scheme,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
+}
+
+/// The frame under the FastPay rules of the height it is handled at.
+pub fn decode_fastpay_rpc_v2_frame_with_rules(
+    frame: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     if frame.len() < 5 {
         return Err(FastPayRpcV2DecodeError::Malformed(
@@ -784,18 +802,23 @@ pub fn decode_fastpay_rpc_v2_frame_for_scheme(
             frame.len() - 5
         )));
     }
-    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme)
+    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme, rules)
 }
 
 pub fn decode_fastpay_rpc_v2_body(
     body: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
-    decode_fastpay_rpc_v2_body_for_scheme(body, postfiat_crypto_provider::SignatureScheme::MlDsa65)
+    decode_fastpay_rpc_v2_body_for_scheme(
+        body,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
 }
 
 fn decode_fastpay_rpc_v2_body_for_scheme(
     body: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     let len = body.len();
     let limit = frame_limit(scheme);
@@ -850,14 +873,24 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
         }
     }
 
-    if validator_id.is_empty() || validator_id.len() > 128 {
+    // The registry's 255-byte id bound on the root-key profile from the
+    // compact recovery activation; 128 bytes otherwise.
+    let root_profile = scheme == postfiat_types::root_accounts::EVERYDAY;
+    let max_id = if root_profile && rules.compact_filings() {
+        postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
+    } else {
+        128
+    };
+    if validator_id.is_empty() || validator_id.len() > max_id {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "invalid validator_id".to_string(),
         ));
     }
 
-    let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+    // The root-profile committee cap of the rules the listener holds: 7
+    // before the compact recovery activation, 25 from it.
+    let max_votes = if root_profile {
+        rules.committee_cap()
     } else {
         16
     };
@@ -1328,6 +1361,73 @@ pub fn dispatch_fastpay_rpc_v2_request(
     }
 }
 
+/// Why the profile rules of a frame could not be chosen.
+#[derive(Debug)]
+pub(crate) enum FrameRulesError {
+    /// The stored tip cannot be read; the client may retry.
+    TipUnavailable(io::Error),
+    /// The stored tip is not of this chain or cannot advance; permanent.
+    TipInvalid(io::Error),
+}
+
+impl FrameRulesError {
+    fn response(&self) -> FastPayRpcV2Response {
+        let (status, error_message) = match self {
+            Self::TipUnavailable(error) => (
+                STATUS_TIP_UNAVAILABLE,
+                format!("chain tip unavailable, retry: {error}"),
+            ),
+            Self::TipInvalid(error) => {
+                (STATUS_INTERNAL_ERROR, format!("chain tip invalid: {error}"))
+            }
+        };
+        FastPayRpcV2Response {
+            request_id: 0,
+            status,
+            error_message,
+            vote: None,
+            apply_outcome: None,
+        }
+    }
+}
+
+/// The FastPay profile rules of the next block height for one frame. A chain
+/// that cannot switch keeps the legacy rules without a store read; on one
+/// that can, the stored tip alone is read (no reconstruction from history),
+/// and once the next height reaches the activation height the connection
+/// keeps the compact rules, since the tip never goes down. A tip that cannot
+/// be read is retryable; a tip of another domain, or at the last height, is not.
+pub(crate) fn frame_profile_rules(
+    store: &crate::NodeStore,
+    genesis: &postfiat_types::Genesis,
+    compact_latched: &mut bool,
+) -> Result<postfiat_types::FastPayProfileRules, FrameRulesError> {
+    if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        return Ok(postfiat_types::FastPayProfileRules::LEGACY);
+    }
+    if *compact_latched {
+        return Ok(postfiat_types::FastPayProfileRules::COMPACT);
+    }
+    let tip = store
+        .read_chain_tip()
+        .map_err(FrameRulesError::TipUnavailable)?;
+    crate::storage_commit::validate_chain_tip_domain(&tip, genesis)
+        .map_err(FrameRulesError::TipInvalid)?;
+    let next = tip.height.checked_add(1).ok_or_else(|| {
+        FrameRulesError::TipInvalid(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block height overflow",
+        ))
+    })?;
+    let rules = genesis.fastpay_profile_rules_at(next);
+    *compact_latched = rules.compact_filings();
+    Ok(rules)
+}
+
 fn handle_framed_stream<S: Read + Write>(
     stream: &mut S,
     peer_ip: IpAddr,
@@ -1336,11 +1436,17 @@ fn handle_framed_stream<S: Read + Write>(
     event_log: Option<&Mutex<std::fs::File>>,
     limiter: &PerIpRateLimiter,
 ) {
-    let Ok(genesis) = crate::NodeStore::new(data_dir).read_genesis() else {
+    // One store per connection; one that cannot be opened closes it, as an
+    // unreadable genesis does.
+    let Ok(store) = crate::NodeStore::try_new(data_dir) else {
+        return;
+    };
+    let Ok(genesis) = store.read_genesis() else {
         return;
     };
     let scheme = genesis.account_signature_scheme(false);
     let limit = frame_limit(scheme);
+    let mut compact_latched = false;
     let mut header = [0u8; 5];
     loop {
         match stream.read_exact(&mut header) {
@@ -1400,36 +1506,49 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        let (method_label, response) = match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme) {
-            Ok(req) => {
-                let label = match &req.payload {
-                    FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => "owned_apply_v3_fast_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
-                };
-                (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
+        let rules = match frame_profile_rules(&store, &genesis, &mut compact_latched) {
+            Ok(rules) => rules,
+            Err(error) => {
+                if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&error.response()) {
+                    let _ = stream.write_all(&bytes);
+                    let _ = stream.flush();
+                }
+                continue;
             }
-            Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
-                    error_message: format!("UnsupportedProtocolVersion: {v}"),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
-            Err(error) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_INVALID_INPUT,
-                    error_message: error.to_string(),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
         };
+        let (method_label, response) =
+            match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme, rules) {
+                Ok(req) => {
+                    let label = match &req.payload {
+                        FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => {
+                            "owned_apply_v3_fast_v2"
+                        }
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
+                    };
+                    (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
+                }
+                Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
+                        error_message: format!("UnsupportedProtocolVersion: {v}"),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+                Err(error) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_INVALID_INPUT,
+                        error_message: error.to_string(),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+            };
         let fp_metrics = take_fastpay_rpc_metrics();
         let handler_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(log_lock) = event_log {
@@ -1600,8 +1719,214 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn switchable_genesis(activation: u64) -> postfiat_types::Genesis {
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(activation);
+        genesis
+    }
+
+    fn frame_rules_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-frame-rules-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn frame_rules_take_no_store_read_on_a_chain_that_cannot_switch() {
+        // The integrity key lives outside the missing directory, so opening
+        // the store does not create it.
+        let missing_dir = frame_rules_dir("missing").join("data-dir");
+        let missing = crate::NodeStore::try_new_with_integrity_key(
+            &missing_dir,
+            missing_dir.with_extension("key"),
+        )
+        .unwrap();
+        let mut latched = false;
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.fastpay_compact_recovery_activation_height = Some(5);
+        assert_eq!(
+            frame_profile_rules(&missing, &genesis, &mut latched).unwrap(),
+            postfiat_types::FastPayProfileRules::LEGACY
+        );
+        // The same missing store is read, and refused, once the chain can switch.
+        assert!(matches!(
+            frame_profile_rules(&missing, &switchable_genesis(5), &mut latched),
+            Err(FrameRulesError::TipUnavailable(_))
+        ));
+        assert!(!missing_dir.exists());
+        std::fs::remove_dir_all(missing_dir.parent().unwrap()).unwrap();
+    }
+
+    /// A store holding a tip of the switchable genesis, edited by `edit`.
+    fn frame_rules_tip(
+        label: &str,
+        genesis: &postfiat_types::Genesis,
+        edit: impl FnOnce(&mut postfiat_types::ChainTipState),
+    ) -> (PathBuf, crate::NodeStore) {
+        let dir = frame_rules_dir(label);
+        let store = crate::NodeStore::new(&dir);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        edit(&mut tip);
+        store.write_chain_tip(&tip).unwrap();
+        (dir, store)
+    }
+
+    /// One minimal frame: version, length 4, four zero bytes.
+    fn one_frame() -> Vec<u8> {
+        let mut input = vec![FASTPAY_RPC_V2_VERSION];
+        input.extend_from_slice(&4u32.to_be_bytes());
+        input.extend_from_slice(&[0; 4]);
+        input
+    }
+
+    #[test]
+    fn a_tip_of_another_chain_or_at_the_last_height_is_a_permanent_error() {
+        let genesis = switchable_genesis(5);
+        type TipEdit = fn(&mut postfiat_types::ChainTipState);
+        let edits: [(&str, TipEdit, &str); 4] = [
+            (
+                "schema",
+                |tip| tip.schema = "other".into(),
+                "unsupported chain tip schema",
+            ),
+            (
+                "chain-id",
+                |tip| tip.chain_id = "other".into(),
+                "chain_id does not match",
+            ),
+            (
+                "genesis-hash",
+                |tip| tip.genesis_hash = "00".into(),
+                "genesis_hash does not match",
+            ),
+            (
+                "last-height",
+                |tip| tip.height = u64::MAX,
+                "block height overflow",
+            ),
+        ];
+        for (label, edit, reason) in edits {
+            let (dir, store) = frame_rules_tip(label, &genesis, edit);
+            let response = frame_profile_rules(&store, &genesis, &mut false)
+                .unwrap_err()
+                .response();
+            assert_eq!(response.status, STATUS_INTERNAL_ERROR, "{label}");
+            assert!(response.error_message.contains(reason), "{response:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A tip that cannot be read stays retryable.
+        let dir = frame_rules_dir("unreadable-tip");
+        let response = frame_profile_rules(&crate::NodeStore::new(&dir), &genesis, &mut false)
+            .unwrap_err()
+            .response();
+        assert_eq!(response.status, STATUS_TIP_UNAVAILABLE);
+        assert!(response
+            .error_message
+            .contains("chain tip unavailable, retry"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_closes_the_connection_without_a_panic() {
+        // A regular file where the data directory should be: the integrity
+        // key cannot be created under it.
+        let parent = frame_rules_dir("store-unopenable");
+        let not_a_dir = parent.join("data-dir");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        assert!(crate::NodeStore::try_new(&not_a_dir).is_err());
+        assert!(serve_frames_for_test(&not_a_dir, one_frame()).is_empty());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn frame_rules_latch_compact_once_the_next_height_reaches_activation() {
+        let dir = frame_rules_dir("latch");
+        let store = crate::NodeStore::new(&dir);
+        let genesis = switchable_genesis(5);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        store.write_chain_tip(&tip).unwrap();
+        let mut latched = false;
+        let legacy = postfiat_types::FastPayProfileRules::LEGACY;
+        let compact = postfiat_types::FastPayProfileRules::COMPACT;
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            legacy
+        );
+        assert!(!latched);
+        tip.height = 4;
+        store.write_chain_tip(&tip).unwrap();
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
+        assert!(latched);
+        // Latched: the tip is not read again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            frame_profile_rules(&store, &genesis, &mut latched).unwrap(),
+            compact
+        );
+    }
+
+    /// The frame handler with an in-memory connection; returns what it wrote.
+    pub(crate) fn serve_frames_for_test(data_dir: &std::path::Path, input: Vec<u8>) -> Vec<u8> {
+        struct Duplex(io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Duplex {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Duplex {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = Duplex(io::Cursor::new(input), Vec::new());
+        let limiter = PerIpRateLimiter::new(100.0, 100.0);
+        handle_framed_stream(
+            &mut stream,
+            "127.0.0.1".parse().unwrap(),
+            data_dir,
+            "validator-0",
+            None,
+            &limiter,
+        );
+        stream.1
+    }
 
     #[test]
     fn conn_limiter_caps_one_ip_without_starving_others() {
@@ -1773,21 +2098,84 @@ mod tests {
                 },
             }
         };
-        for signers in [5, 6, 7] {
-            let request = request_with_votes(signers);
-            let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
+        // Root-key genesis without the activation field, and with it at 10.
+        let mut genesis = postfiat_types::Genesis::new("rpc-v2-votes");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let legacy = genesis.fastpay_profile_rules_at(20);
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        let below = genesis.fastpay_profile_rules_at(9);
+        let compact = genesis.fastpay_profile_rules_at(10);
+        for (rules, cap) in [(legacy, 7), (below, 7), (compact, 25)] {
+            for signers in [5, cap] {
+                let request = request_with_votes(signers);
+                let frame =
+                    encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
+                assert_eq!(
+                    decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                    Ok(request)
+                );
+            }
+            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(
+                &request_with_votes(cap + 1),
+                scheme,
+            )
+            .unwrap();
             assert_eq!(
-                decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-                Ok(request)
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "too many votes in apply_fast_req".into()
+                ))
             );
         }
-        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(8)).unwrap();
+    }
+
+    /// R6: the requesting validator id takes the registry's 255-byte bound
+    /// on the root-key profile from the compact recovery activation; 128
+    /// bytes, main's bound, otherwise.
+    #[test]
+    fn requester_id_takes_the_registry_bound() {
+        let request =
+            |scheme: postfiat_crypto_provider::SignatureScheme, length| FastPayRpcV2Request {
+                request_id: 1,
+                validator_id: "v".repeat(length),
+                payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                    lock_id: "00".repeat(48),
+                    votes: vec![OwnedTransferVote {
+                        validator_id: "validator-0".into(),
+                        signature_hex: "00".repeat(scheme.signature_len()),
+                    }],
+                },
+            };
+        use postfiat_types::FastPayProfileRules as Rules;
+        let root = postfiat_types::root_accounts::EVERYDAY;
+        let default = postfiat_crypto_provider::SignatureScheme::MlDsa65;
         assert_eq!(
-            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-            Err(FastPayRpcV2DecodeError::Malformed(
-                "too many votes in apply_fast_req".into()
-            ))
+            postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES,
+            255
         );
+        for (scheme, rules, bound) in [
+            (default, Rules::LEGACY, 128),
+            (default, Rules::COMPACT, 128),
+            (root, Rules::LEGACY, 128),
+            (root, Rules::COMPACT, 255),
+        ] {
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Ok(request(scheme, bound))
+            );
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound + 1), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "invalid validator_id".into()
+                ))
+            );
+        }
     }
 
     #[test]

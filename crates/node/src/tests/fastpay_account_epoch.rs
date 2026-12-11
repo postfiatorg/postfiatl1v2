@@ -439,6 +439,7 @@ fn exercise_epoch_mode(
         let mut scratch = (*NodeStore::new(&first).read_block_ledger().unwrap()).clone();
         postfiat_execution::apply_fastpay_unwrap_v3_outputs(
             &mut scratch, order, &signed.owner_pubkey_hex, false, true, Some(tip + 1),
+            postfiat_types::FastPayProfileRules::LEGACY,
         ).unwrap().change_object.unwrap().id
     };
     let canonical = change_id(&signed.order);
@@ -2946,5 +2947,325 @@ fn issued_asset_owned_deposit_mempool_admission_checks_trustline_not_pft_princip
         0
     );
 
+    fs::remove_dir_all(parent).unwrap();
+}
+
+/// Governance replay with an external certificate reads its block file with
+/// the profile limit only when the genesis sets the compact recovery
+/// activation height, as the other replay callers do.
+#[test]
+fn governance_replay_block_file_limit_follows_the_compact_recovery_field() {
+    for activation in [None, Some(10)] {
+        let parent = unique_test_dir("governance-replay-block-limit");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join("node");
+        let mut genesis = Genesis::new("governance-replay-block-limit");
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = activation;
+        let (council, _) = registrations::register(&mut genesis).unwrap();
+        init_with_genesis_and_faucet(
+            dir.clone(),
+            "validator-0".into(),
+            genesis.clone(),
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+        )
+        .unwrap();
+        write_validator_registry_file(
+            &dir.join(VALIDATOR_REGISTRY_FILE),
+            &ValidatorRegistry { validators: vec![] },
+        )
+        .unwrap();
+        use postfiat_types::validator_profile::{
+            roster_digest, Approval, Change, ValidatorChange, EMERGENCY, GOVERNANCE_CONTEXT,
+        };
+        let hash = genesis_hash(&genesis);
+        let epoch = genesis
+            .validator_profile
+            .as_ref()
+            .unwrap()
+            .epoch_at(&[], 1)
+            .unwrap();
+        let mut retire = ValidatorChange {
+            nonce: 1,
+            first_effective: 2,
+            previous_roster: bytes_to_hex(&epoch.digest(ChainHash::Sha3_384).unwrap()),
+            change: Change::Retire {
+                readiness_digest: bytes_to_hex(
+                    &roster_digest(ChainHash::Sha3_384, EMERGENCY, &epoch.members).unwrap(),
+                ),
+                cancel_rotation_nonce: None,
+            },
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        };
+        retire.governance.push(Approval {
+            position: 0,
+            signature: bytes_to_hex(
+                &signature::sign(
+                    EMERGENCY,
+                    &council.private_key,
+                    GOVERNANCE_CONTEXT,
+                    &retire.approval_message(&hash, "council-0").unwrap(),
+                )
+                .unwrap(),
+            ),
+        });
+        let mut batch = GovernanceActionBatch::new("", vec![]);
+        batch.validator_change = Some(retire);
+        batch.batch_id = validator_change_batch_id(&genesis, &batch).unwrap();
+        let batch_file = parent.join("batch.json");
+        fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let certificate = BlockCertificate {
+            validators: vec![],
+            quorum: 1,
+            registry_root: String::new(),
+            votes: CertificateVotes::Precommit {
+                precommit: PrecommitReference {
+                    certificate_id: "c".into(),
+                    signer_positions: vec![0],
+                },
+            },
+        };
+        let certificate_file = parent.join("certificate.json");
+        let file = serde_json::json!({
+            "schema": "postfiat-block-certificate-v1",
+            "chain_id": genesis.chain_id,
+            "genesis_hash": "00",
+            "protocol_version": genesis.protocol_version,
+            "block_height": 1,
+            "certificate_id": "c",
+            "certificate": certificate,
+        });
+        fs::write(&certificate_file, serde_json::to_vec(&file).unwrap()).unwrap();
+        let block = serde_json::json!({
+            "header": {
+                "height": 1,
+                "parent_hash": "00",
+                "proposer": "validator-0",
+                "batch_kind": "governance",
+                "batch_id": batch.batch_id,
+                "state_root": "00",
+                "receipt_count": 0,
+                "certificate_id": "c",
+                "certificate": certificate,
+                "block_hash": "00",
+            },
+            "receipt_ids": vec!["ab".repeat(48); 9 * 1024 * 1024 / 96],
+        });
+        let block_file = parent.join("block.json");
+        fs::write(&block_file, serde_json::to_vec(&block).unwrap()).unwrap();
+        assert!(fs::metadata(&block_file).unwrap().len() > 8 * 1024 * 1024);
+        let error = apply_governance_batch_with_replay(
+            ApplyBatchOptions {
+                data_dir: dir,
+                batch_file,
+                certificate_file: Some(certificate_file),
+            },
+            Some(block_file),
+        )
+        .expect_err("the fixture certificate is not valid")
+        .to_string();
+        let refused_for_size = error.contains("historical replay block record") && error.contains("exceeds");
+        assert_eq!(refused_for_size, activation.is_none(), "{error}");
+        fs::remove_dir_all(parent).unwrap();
+    }
+}
+
+/// On a chain that can switch, a FastPay v2 frame whose chain tip cannot be
+/// read is answered with the retryable status, not judged malformed.
+#[test]
+fn fastpay_v2_frame_without_a_readable_tip_gets_a_retryable_answer() {
+    use crate::fastpay_rpc_v2::{FASTPAY_RPC_V2_VERSION, STATUS_TIP_UNAVAILABLE};
+    let dir = unique_test_dir("fastpay-v2-tip-unavailable");
+    fs::create_dir_all(&dir).unwrap();
+    let mut genesis = Genesis::new("fastpay-v2-tip-unavailable");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = Some(5);
+    registrations::register(&mut genesis).unwrap();
+    NodeStore::new(&dir).write_genesis(&genesis).unwrap();
+    let mut input = vec![FASTPAY_RPC_V2_VERSION];
+    input.extend_from_slice(&4u32.to_be_bytes());
+    input.extend_from_slice(&[0; 4]);
+    let out = crate::fastpay_rpc_v2::tests::serve_frames_for_test(&dir, input);
+    assert!(out.len() > 5, "a response frame is written");
+    assert!(out[5..]
+        .windows(2)
+        .any(|w| w == [0x10, STATUS_TIP_UNAVAILABLE as u8]));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("chain tip unavailable, retry"), "{text}");
+    assert!(!text.contains("malformed"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[allow(dead_code)]
+#[path = "../../tests/common/fastpay_root_fixture.rs"]
+mod fastpay_root_fixture;
+
+/// Block A-1 committed between an admission's height read and its ledger and
+/// pending snapshot does not leave a text reveal pending for block A: the
+/// admission refuses with a retryable conflict, and the retry reads A. On a
+/// chain without the activation height the same interleaving admits, as main.
+#[test]
+fn admission_height_moves_with_its_snapshot() {
+    admission_height_race(Some(8));
+    admission_height_race(None);
+}
+
+fn admission_height_race(activation_height: Option<u64>) {
+    use fastpay_root_fixture::*;
+    let root = unique_test_dir("admission-height-snapshot");
+    fs::create_dir_all(&root).unwrap();
+    let activation = activation_height.unwrap_or(8);
+    let members = make_committee_members(4);
+    let (dir, genesis, _, faucet, key, _, inputs, receiver) =
+        setup_seeded_root_chain_with(&root, "chain", 4, &members, 1, activation_height);
+    let store = NodeStore::new(&dir);
+    let keys: ValidatorKeyFile =
+        serde_json::from_slice(&fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap()).unwrap();
+    let members = keys
+        .validators
+        .into_iter()
+        .map(|v| {
+            (
+                v.node_id,
+                signature::SignatureKeyPair {
+                    scheme: EVERYDAY,
+                    public_key: hex_to_bytes(&v.public_key_hex).unwrap(),
+                    private_key: hex_to_bytes(&v.private_key_hex).unwrap().into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let mut ledger = store.read_ledger().unwrap();
+    ledger.fastpay_recovery_committees = ledger_vec(vec![committee.clone()]);
+    store.write_ledger(&ledger).unwrap();
+    let reveal = build_signed_reveal(
+        &key, &committee, &members, vec![inputs[0].clone()], &[], "PFT", vec![], 4, 6, 12,
+        members.len(),
+    );
+    let commit_next = |dir: &Path| {
+        let path = dir.join("race-batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: dir.to_path_buf(),
+            batch_file: path.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.to_path_buf(),
+            certificate_file: Some(batch_certificate(dir, &path)),
+            batch_file: path,
+        })
+        .unwrap();
+        assert!(receipts[0].accepted, "{receipts:?}");
+    };
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    commit_next(&dir);
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation - 1);
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    let heights = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen, commit_dir) = (heights.clone(), dir.clone());
+    crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |height| {
+            seen.borrow_mut().push(height);
+            if seen.borrow().len() > 1 {
+                return;
+            }
+            // Another thread commits block A-1 here.
+            commit_next(&commit_dir);
+        }));
+    });
+    let raced = admit_fastlane_primary_to_mempool(&dir, reveal.clone());
+    if activation_height.is_none() {
+        crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());
+        let admitted = raced.unwrap();
+        assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+        let pending = store.read_mempool().unwrap().pending_fastlane_primary;
+        assert_eq!(pending.len(), 1, "{}", admitted.tx_id);
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    assert!(raced.is_err(), "a text reveal admitted for block A: {:?}", raced.map(|e| e.tx_id));
+    let raced = raced.unwrap_err();
+    assert!(postfiat_storage::is_admission_version_conflict(&raced), "{raced}");
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+    let retried = admit_fastlane_primary_to_mempool(&dir, reveal).unwrap_err();
+    assert_eq!(*heights.borrow(), vec![Some(activation - 1), Some(activation)]);
+    assert!(retried.to_string().contains("must be compact"), "{retried}");
+    assert!(store.read_mempool().unwrap().pending_fastlane_primary.is_empty());
+    crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// On a genesis that cannot switch to compact filings the form check reads
+/// no chain tip: an unreadable tip does not fail it, and a compact filing is
+/// still refused.
+#[test]
+fn filing_form_check_reads_no_tip_on_a_chain_that_cannot_switch() {
+    for root_account_hash in [None, Some(ChainHash::Sha3_384)] {
+        let parent = unique_test_dir("form-check-no-tip");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join("node");
+        let mut genesis = Genesis::new("form-check-no-tip");
+        genesis.root_account_hash = root_account_hash;
+        if root_account_hash.is_some() {
+            registrations::register(&mut genesis).unwrap();
+        }
+        init_with_genesis_and_faucet(
+            dir.clone(),
+            "validator-0".into(),
+            genesis,
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+        )
+        .unwrap();
+        fs::write(dir.join(postfiat_storage::CHAIN_TIP_FILE), b"not a tip").unwrap();
+        let compact = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![],
+            },
+        };
+        let error = check_fastlane_primary_filing_form(&dir, &compact).unwrap_err();
+        assert!(error.to_string().contains("not active"), "{error}");
+        fs::remove_dir_all(parent).unwrap();
+    }
+}
+
+/// A store read of the filing form check that fails, even with the kind of a
+/// form refusal, is a store error and not a refusal; an unopenable store is
+/// an error and not a panic.
+#[test]
+fn filing_form_refusal_keeps_store_errors_apart_from_refusals() {
+    let parent = unique_test_dir("form-refusal-store-error");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let mut genesis = Genesis::new("form-refusal-store-error");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = Some(5);
+    registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis,
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+    )
+    .unwrap();
+    let compact = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact: vec![] },
+    };
+    let refused = fastlane_primary_filing_form_refusal(&dir, &compact).unwrap();
+    assert!(refused.is_some_and(|message| message.contains("not active")));
+    crate::lifecycle_queries::NEXT_HEIGHT_READ_FAULT
+        .with(|fault| fault.set(Some(io::ErrorKind::InvalidInput)));
+    let faulted = fastlane_primary_filing_form_refusal(&dir, &compact);
+    crate::lifecycle_queries::NEXT_HEIGHT_READ_FAULT.with(|fault| fault.set(None));
+    assert_eq!(faulted.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    // A NUL byte in the data directory: the integrity key cannot be read.
+    let unopenable = parent.join("no\0de");
+    let opened = std::panic::catch_unwind(|| {
+        fastlane_primary_filing_form_refusal(&unopenable, &compact).map(|_| ())
+    });
+    assert!(opened.expect("no panic").is_err());
     fs::remove_dir_all(parent).unwrap();
 }

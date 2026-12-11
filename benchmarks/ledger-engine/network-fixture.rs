@@ -194,6 +194,7 @@ fn main() -> Result<()> {
                 &postfiat_mempool_dag::MempoolBatchDomain {
                     root_accounts: genesis.root_account_hash.is_some(),
                     account_verification_units: None,
+                    fastpay_compact_filings: false,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,

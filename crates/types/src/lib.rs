@@ -3,6 +3,7 @@
 mod certificate_votes;
 pub use certificate_votes::*;
 pub mod compact_vote;
+pub mod fastpay_compact_filing;
 pub mod pq_address;
 pub mod pq_payment;
 pub mod root_accounts;

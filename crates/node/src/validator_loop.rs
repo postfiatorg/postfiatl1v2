@@ -2474,6 +2474,8 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
         account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?
@@ -2682,9 +2684,15 @@ struct LoopSubmit {
     schema: &'static str,
     event: &'static str,
     admit: LoopAdmit,
+    /// The refusal of a text filing whose form the next block no longer
+    /// accepts; answered only when the filing has no finality yet.
+    form_refusal: Option<(String, String)>,
 }
 
-fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String, String)>> {
+fn parse_loop_submit(
+    request: &RpcRequest,
+    data_dir: &std::path::Path,
+) -> Option<Result<LoopSubmit, (String, String)>> {
     fn param<'a>(request: &'a RpcRequest, key: &str) -> Result<&'a str, (String, String)> {
         request
             .params
@@ -2712,6 +2720,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_transfer_json")?.to_string();
                 let signed: postfiat_types::SignedTransfer = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::transfer_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-transfer-finality-v1",
                     event: "mempool_submit_signed_transfer_finality",
@@ -2730,6 +2739,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_payment_v2_json")?.to_string();
                 let signed: postfiat_types::SignedPaymentV2 = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::payment_v2_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-payment-v2-finality-v1",
                     event: "mempool_submit_signed_payment_v2_finality",
@@ -2748,6 +2758,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_asset_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedAssetTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::asset_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-asset-transaction-finality-v1",
                     event: "mempool_submit_signed_asset_transaction_finality",
@@ -2766,6 +2777,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_escrow_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedEscrowTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::escrow_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-escrow-transaction-finality-v1",
                     event: "mempool_submit_signed_escrow_transaction_finality",
@@ -2784,6 +2796,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_atomic_swap_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedAtomicSwapTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::atomic_swap_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-atomic-swap-finality-v1",
                     event: "mempool_submit_signed_atomic_swap_transaction_finality",
@@ -2801,6 +2814,32 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
             "mempool_submit_fastlane_primary_finality" => {
                 let json = param(request, "fastlane_primary_json")?.to_string();
                 let signed: postfiat_types::FastLanePrimaryTransactionV1 = parsed(&json)?;
+                // The form check before `tx_id`, which expands a compact filing.
+                // A text filing is refused only after its finality lookup: a
+                // retry of one committed before the switch gets its answer.
+                let form_refusal = match postfiat_node::fastlane_primary_filing_form_refusal(
+                    data_dir, &signed,
+                ) {
+                    Ok(None) => None,
+                    Ok(Some(message)) => {
+                        let refusal = ("rpc_protocol_error".to_string(), message);
+                        if !matches!(
+                                signed.operation,
+                                postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+                                    | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+                            ) {
+                                return Err(refusal);
+                            }
+                        Some(refusal)
+                    }
+                    // A store error is no form refusal; the caller retries.
+                    Err(error) => {
+                        return Err((
+                            "rpc_finality_submit_failed".to_string(),
+                            format!("FastLane primary form check failed, retry: {error}"),
+                        ))
+                    }
+                };
                 let tx_id = postfiat_crypto_provider::bytes_to_hex(
                     &signed
                         .tx_id()
@@ -2813,6 +2852,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                         .0,
                 );
                 Ok(LoopSubmit {
+                    form_refusal,
                     tx_id,
                     schema: "postfiat-rpc-mempool-submit-fastlane-primary-finality-v1",
                     event: "mempool_submit_fastlane_primary_finality",
@@ -2825,6 +2865,7 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                 let json = param(request, "signed_offer_transaction_json")?.to_string();
                 let signed: postfiat_types::SignedOfferTransaction = parsed(&json)?;
                 Ok(LoopSubmit {
+                    form_refusal: None,
                     tx_id: postfiat_execution::offer_transaction_tx_id(&signed),
                     schema: "postfiat-rpc-mempool-submit-signed-offer-transaction-finality-v1",
                     event: "mempool_submit_signed_offer_transaction_finality",
@@ -2889,6 +2930,30 @@ fn probe_confirmed_finality(data_dir: &Path, tx_id: &str) -> FinalityProbe {
     }
 }
 
+/// The finality probe of a submit, before admission and round preparation;
+/// a submit with a form refusal and no finality is refused here.
+fn committed_finality_or_form_refusal(
+    data_dir: &Path,
+    submit: &LoopSubmit,
+) -> Result<FinalityProbe, (String, String)> {
+    match (
+        probe_confirmed_finality(data_dir, &submit.tx_id),
+        &submit.form_refusal,
+    ) {
+        (FinalityProbe::Confirmed(finality), _) => Ok(FinalityProbe::Confirmed(finality)),
+        (FinalityProbe::NotFound, Some(refusal)) => Err(refusal.clone()),
+        // A failed lookup is no conclusive miss: retryable, not the refusal.
+        (FinalityProbe::TransientError, Some(_)) => Err((
+            "rpc_finality_submit_failed".to_string(),
+            format!(
+                "{} finality lookup for `{}` failed, retry",
+                submit.event, submit.tx_id
+            ),
+        )),
+        (probe, None) => Ok(probe),
+    }
+}
+
 fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) -> bool {
     let elapsed = wait_start.elapsed();
     if elapsed >= deadline {
@@ -2933,7 +2998,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             "proxy timeout votes and nonzero view parameters are disabled while the validator block loop is active",
         ));
     }
-    let submit = match parse_loop_submit(request) {
+    let submit = match parse_loop_submit(request, &context.data_dir) {
         Some(Ok(submit)) => submit,
         Some(Err((code, message))) => {
             return Some(rpc_serve_error_response(&request.id, &code, &message))
@@ -2970,7 +3035,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             // Capture the sidecar before probing so a block commit racing with
             // this probe advances the sidecar past `last_checked_tip`.
             let sidecar_before = postfiat_node::read_transactional_tip_sidecar(&context.data_dir);
-            match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
+            match committed_finality_or_form_refusal(&context.data_dir, &submit)? {
                 FinalityProbe::Confirmed(finality) => {
                     replay = true;
                     immediate_finality = Some(*finality);
@@ -3246,6 +3311,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
     };
     config.validate()?;
     transport_runtime::announce_validator_session_hello(event_log.as_deref())?;
+    transport_runtime::announce_attendance_relay_setting(event_log.as_deref())?;
     let guards = transport_runtime::prepare_transport_validator_serve_process(
         &data_dir,
         signer_socket.as_deref(),

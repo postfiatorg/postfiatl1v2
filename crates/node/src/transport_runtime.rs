@@ -437,6 +437,7 @@ fn with_standalone_transport_request<T>(
             channel: Some(&mut session),
             pending: Vec::new(),
             limit,
+            failed: None,
         };
         return process(&plain, Some(&peer), &mut writer);
     }
@@ -1226,6 +1227,7 @@ pub(super) fn transport_validator_serve(
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
     announce_validator_session_hello(event_log.as_deref())?;
+    announce_attendance_relay_setting(event_log.as_deref())?;
     let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
     transport_validator_serve_inner(
         data_dir,
@@ -1277,6 +1279,26 @@ pub(super) fn announce_validator_session_hello(event_log: Option<&Path>) -> Resu
     Ok(())
 }
 
+/// Reads `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY` once, where the process starts
+/// and before any thread or socket, and writes the value in force to stderr
+/// and the event log.
+pub(super) fn announce_attendance_relay_setting(event_log: Option<&Path>) -> Result<(), String> {
+    let relay = announce_attendance_relay(std::env::var(ATTENDANCE_RELAY_ENV))?;
+    if let Some(path) = event_log {
+        write_event_log_line(
+            &mut open_transport_event_log(path)?,
+            &serde_json::json!({
+                "schema": "postfiat-validator-attendance-relay-setting-v1",
+                "setting": relay.name(),
+                "unix_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis()),
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// The process-wide stop flag SIGTERM and SIGINT set for
 /// `transport-validator-serve`; the validator block loop stops on it too.
 pub(super) fn transport_validator_shutdown_flag() -> &'static std::sync::atomic::AtomicBool {
@@ -1313,6 +1335,12 @@ pub(super) fn transport_validator_serve_inner(
         .peer(&local_status.node_id)
         .ok_or_else(|| format!("local node `{}` is not in topology", local_status.node_id))?;
     validate_status_matches_topology(&local_status, &topology)?;
+    check_attendance_relay_fits_chain(
+        attendance_relay_mode(),
+        &data_dir,
+        &topology,
+        &local_status.node_id,
+    )?;
     let bind_host = bind_host.unwrap_or_else(|| local_peer.host.clone());
     validate_controlled_transport_bind_host(&bind_host)?;
     let bind_address = socket_address(&bind_host, local_peer.p2p_port);
@@ -1972,6 +2000,9 @@ pub(super) struct TransportValidatorAnswerWriter<'a> {
     pass_ending: &'a OnceLock<Instant>,
     timeout: Duration,
     started: Option<Instant>,
+    /// Set when a write or flush fails: the peer then misses all or part of
+    /// the answer, and a session must not read the next request.
+    failed: Option<&'a std::cell::Cell<bool>>,
 }
 
 static STANDALONE_PASS: OnceLock<Instant> = OnceLock::new();
@@ -1983,6 +2014,7 @@ pub(super) fn standalone_transport_writer(
         stream,
         pass_ending: &STANDALONE_PASS,
         started: None,
+        failed: None,
         timeout: stream
             .write_timeout()
             .map_err(|e| e.to_string())?
@@ -2083,6 +2115,26 @@ fn transport_frame_read_budget(timeout_ms: u64) -> Duration {
 
 impl std::io::Write for TransportValidatorAnswerWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.write_answer(buffer);
+        self.note_failure(written.is_err());
+        written
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let flushed = self.flush_answer();
+        self.note_failure(flushed.is_err());
+        flushed
+    }
+}
+
+impl TransportValidatorAnswerWriter<'_> {
+    fn note_failure(&self, failed: bool) {
+        if let (true, Some(flag)) = (failed, self.failed) {
+            flag.set(true);
+        }
+    }
+
+    fn write_answer(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let started = *self.started.get_or_insert_with(Instant::now);
         let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
         let mut progress = Instant::now();
@@ -2140,7 +2192,7 @@ impl std::io::Write for TransportValidatorAnswerWriter<'_> {
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush_answer(&mut self) -> std::io::Result<()> {
         let mut stream = self.stream;
         stream.flush()
     }
@@ -2228,6 +2280,7 @@ fn record_cached_transport_refusal(
             channel: session,
             pending: Vec::new(),
             limit: transport_frame_limit_for_profile(true),
+            failed: None,
         };
         #[cfg(feature = "new-devnet-accounts")]
         let stream = &mut stream;
@@ -2274,6 +2327,60 @@ static SESSION_ECHO: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 #[cfg(test)]
 static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
+/// Test hook: runs once for this data directory after commit recovery,
+/// before the session peer is checked again.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static AFTER_RECOVERY: Mutex<BTreeMap<PathBuf, Box<dyn FnOnce() + Send>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Test hook: a lower per-connection request limit for this data directory.
+#[cfg(test)]
+static REQUEST_LIMITS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// Test hook: the next handler's answer starts with a partial line and then
+/// a part beyond the session's answer limit, before the handler writes its own.
+#[cfg(test)]
+static OVERSIZED_ANSWERS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Test hook: the next request's answer cannot be written (the write half is
+/// shut down first), as when the peer's connection breaks.
+#[cfg(test)]
+static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn transport_validator_request_limit(_data_dir: &Path) -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = REQUEST_LIMITS.lock().unwrap().get(_data_dir) {
+        return *limit;
+    }
+    TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
+}
+
+/// A request refused before its handler. Only a busy store is transient:
+/// every other cause (a changed peer link, a failed recovery, a status error)
+/// may mean the session no longer holds, so only `busy` keeps it.
+struct PreHandlerRefusal {
+    error: String,
+    busy: bool,
+}
+
+impl From<String> for PreHandlerRefusal {
+    fn from(error: String) -> Self {
+        Self { error, busy: false }
+    }
+}
+
+impl From<&str> for PreHandlerRefusal {
+    fn from(error: &str) -> Self {
+        error.to_owned().into()
+    }
+}
+
+/// The store's writer-busy error, as the RPC service's busy fallback reads it.
+fn transport_store_busy(error: &str) -> bool {
+    error.contains("storage_writer_busy")
+}
+
 fn transport_request_store_and_status(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -2286,11 +2393,14 @@ fn transport_request_store_and_status(
         Option<Arc<postfiat_storage::transactional::TransactionalStore>>,
         StatusReport,
     ),
-    String,
+    PreHandlerRefusal,
 > {
     #[cfg(test)]
     if let Some(error) = REQUEST_ERRORS.lock().unwrap().remove(data_dir) {
-        return Err(error.into());
+        return Err(PreHandlerRefusal {
+            busy: transport_store_busy(error),
+            error: error.into(),
+        });
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
@@ -2310,7 +2420,8 @@ fn transport_request_store_and_status(
     {
         return Err(format!(
             "transport validator service schema `{kind}` is not supported"
-        ));
+        )
+        .into());
     }
     #[cfg(feature = "keyed-ledger")]
     let check_publication = !skip_upfront_store_lease
@@ -2345,7 +2456,12 @@ fn transport_request_store_and_status(
     {
         None
     } else {
-        postfiat_node::hold_transactional_store(data_dir)?
+        // Only another writer holding the store passes on its own; any
+        // other lease failure is not known to, so it closes the session.
+        postfiat_node::hold_transactional_store(data_dir).map_err(|error| PreHandlerRefusal {
+            busy: transport_store_busy(&error),
+            error,
+        })?
     };
     #[cfg(feature = "keyed-ledger")]
     if check_publication {
@@ -2401,6 +2517,17 @@ fn transport_request_store_and_status(
             local_status
         }
     };
+    // Recovery above can apply a commit that removes the peer or changes its
+    // link; the one-shot path resolves the sender's link after that point,
+    // so a session is checked again here to admit the same senders.
+    #[cfg(test)]
+    if let Some(hook) = AFTER_RECOVERY.lock().unwrap().remove(data_dir) {
+        hook();
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(channel) = session {
+        channel.check_peer(data_dir, topology)?;
+    }
     Ok((store_lease, local_status))
 }
 
@@ -2425,8 +2552,9 @@ fn handle_transport_validator_connection(
     #[cfg(feature = "new-devnet-accounts")]
     let mut session_confirmed = false;
     let mut handled_request_count = 0u64;
+    let request_limit = transport_validator_request_limit(&data_dir);
     loop {
-        if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
+        if handled_request_count >= request_limit {
             break;
         }
         // One store open per request (STO-07): released before blocking on the
@@ -2538,7 +2666,9 @@ fn handle_transport_validator_connection(
             let opened = channel.open(&line, frame_limit)?;
             if !matches!(
                 transport_envelope_schema(&opened)?.as_str(),
-                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                    | TRANSPORT_BATCH_SCHEMA
+                    | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
             ) {
                 return Err("unexpected validator vote session request".into());
             }
@@ -2554,6 +2684,15 @@ fn handle_transport_validator_connection(
         } else {
             line
         };
+        // Every opened request counts, also one refused before its handler
+        // after which the session continues.
+        handled_request_count = handled_request_count.saturating_add(1);
+        // Read after the open: the request that confirmed the session is
+        // itself a session request.
+        #[cfg(feature = "new-devnet-accounts")]
+        let in_session = session_confirmed;
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let in_session = false;
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) = match transport_request_store_and_status(
             &data_dir,
@@ -2565,8 +2704,8 @@ fn handle_transport_validator_connection(
             &shared_state,
         ) {
             Ok(state) => state,
-            Err(error) => {
-                record_cached_transport_refusal(
+            Err(refusal) => {
+                let written = record_cached_transport_refusal(
                     Some(&mut stream),
                     #[cfg(feature = "new-devnet-accounts")]
                     session.as_mut(),
@@ -2575,17 +2714,28 @@ fn handle_transport_validator_connection(
                     &event_writer,
                     connection_index,
                     "connection",
-                    error,
+                    refusal.error,
                 )?;
+                // A busy store passes; the session survives it once its sealed
+                // refusal went out in full.
+                if refusal.busy && in_session && written && stream.set_nonblocking(false).is_ok()
+                {
+                    continue;
+                }
                 break;
             }
         };
-        handled_request_count = handled_request_count.saturating_add(1);
+        #[cfg(test)]
+        if FAILED_REPLIES.lock().unwrap().remove(&data_dir) {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        let reply_failed = std::cell::Cell::new(false);
         let socket = TransportValidatorAnswerWriter {
             stream: &stream,
             pass_ending: &request_slots.pass_ending,
             timeout: Duration::from_millis(request_slots.request_timeout_ms.max(1)),
             started: None,
+            failed: Some(&reply_failed),
         };
         #[cfg(feature = "new-devnet-accounts")]
         if transport_session::is_hello(&kind) {
@@ -2645,11 +2795,17 @@ fn handle_transport_validator_connection(
             channel: session.as_mut(),
             pending: Vec::new(),
             limit: frame_limit,
+            failed: Some(&reply_failed),
         };
         let mut writer = WriteAfterStoreRelease {
             socket,
             lease: store_lease,
         };
+        #[cfg(test)]
+        if OVERSIZED_ANSWERS.lock().unwrap().remove(&data_dir) {
+            let _ = std::io::Write::write(&mut writer, b"stale ");
+            let _ = std::io::Write::write(&mut writer, &vec![b'x'; frame_limit as usize + 1]);
+        }
         match kind.as_str() {
             TRANSPORT_BATCH_SCHEMA => {
                 match prepare_transport_batch_ack(
@@ -2699,7 +2855,7 @@ fn handle_transport_validator_connection(
                         }
                     }
                     Err(error) => {
-                        record_transport_validator_rejection(
+                        let written = record_transport_validator_rejection(
                             &mut writer,
                             &data_dir,
                             &topology,
@@ -2710,6 +2866,11 @@ fn handle_transport_validator_connection(
                             &event_writer,
                             &shared_state,
                         )?;
+                        // A session request refused for its content keeps the
+                        // session once its whole refusal went out.
+                        if in_session && written && !reply_failed.get() {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -2750,7 +2911,7 @@ fn handle_transport_validator_connection(
                         .record_block_vote_response(response);
                 }
                 Err(error) => {
-                    record_transport_validator_rejection(
+                    let written = record_transport_validator_rejection(
                         &mut writer,
                         &data_dir,
                         &topology,
@@ -2761,6 +2922,11 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
+                    // A session request refused for its content keeps the
+                    // session once its whole refusal went out.
+                    if in_session && written && !reply_failed.get() {
+                        continue;
+                    }
                     break;
                 }
             },
@@ -2919,8 +3085,9 @@ fn handle_transport_validator_connection(
                     &topology,
                     &local_status,
                     &line,
+                    peer.as_deref(),
                 ) {
-                    record_transport_validator_rejection(
+                    let written = record_transport_validator_rejection(
                         &mut writer,
                         &data_dir,
                         &topology,
@@ -2931,6 +3098,9 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
+                    if in_session && written && !reply_failed.get() {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -2973,6 +3143,10 @@ fn handle_transport_validator_connection(
                 break;
             }
         }
+        // An answer that did not go out in full leaves the peer out of step.
+        if in_session && reply_failed.get() {
+            break;
+        }
     }
     Ok(())
 }
@@ -2988,7 +3162,7 @@ fn record_transport_validator_rejection(
     error: String,
     event_writer: &Arc<Mutex<Option<std::fs::File>>>,
     shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let rejection = transport_validator_rejection(
         data_dir,
         topology,
@@ -2999,8 +3173,8 @@ fn record_transport_validator_rejection(
     )?;
     // A peer that reset or closed its connection does not get the line; that
     // is a closed connection, not a service error. The rejection is still
-    // recorded and logged.
-    let _ = write_transport_validator_rejection_response(response_stream, &rejection);
+    // recorded and logged; the caller learns whether the reply went out.
+    let written = write_transport_validator_rejection_response(response_stream, &rejection).is_ok();
     {
         let mut writer = event_writer
             .lock()
@@ -3022,7 +3196,7 @@ fn record_transport_validator_rejection(
         .lock()
         .map_err(|_| "transport validator service state lock poisoned".to_string())?
         .record_rejection(rejection);
-    Ok(())
+    Ok(written)
 }
 
 fn write_transport_validator_rejection_response(
@@ -3044,10 +3218,11 @@ fn handle_transport_late_vote_relay_line(
     topology: &NetworkTopology,
     local_status: &StatusReport,
     line: &str,
+    session_peer: Option<&str>,
 ) -> Result<TransportLateVoteRelayAck, String> {
     let envelope: TransportLateVoteRelayEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("transport late vote relay parse failed: {error}"))?;
-    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status)?;
+    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status, session_peer)?;
     let admitted = postfiat_node::block_clock::admit_late_votes_to_pool(
         data_dir,
         Some(&envelope.frame.from),
@@ -3118,6 +3293,112 @@ fn transport_one_shot_exchange(
     Ok(line)
 }
 
+/// How a validator sends its attendance votes: `one-shot` (default) signs an
+/// envelope with the link key and opens a connection per peer; `session`
+/// sends over the peer's validator session, without that signature and
+/// without falling back to `one-shot`. Use `session` only after every
+/// validator runs a binary that accepts relays on a session: an older one
+/// closes the session and the vote is not delivered. The setting is read once
+/// at start; a change needs a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttendanceRelayMode {
+    OneShot,
+    Session,
+}
+
+pub(super) const ATTENDANCE_RELAY_ENV: &str = "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY";
+
+static ATTENDANCE_RELAY_MODE: OnceLock<AttendanceRelayMode> = OnceLock::new();
+
+impl AttendanceRelayMode {
+    pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("one-shot") => Ok(Self::OneShot),
+            Some("session") if cfg!(feature = "new-devnet-accounts") => Ok(Self::Session),
+            Some("session") => Err(format!(
+                "{ATTENDANCE_RELAY_ENV}=session needs a build with validator sessions"
+            )),
+            Some(other) => Err(format!(
+                "{ATTENDANCE_RELAY_ENV} must be `one-shot` or `session`, not `{}`",
+                other.escape_debug()
+            )),
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::OneShot => "one-shot",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// Reads `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY` once at start: a bad value
+/// stops the node; the value in force goes to the node log.
+pub(super) fn announce_attendance_relay(
+    value: Result<String, std::env::VarError>,
+) -> Result<AttendanceRelayMode, String> {
+    let mode = match value {
+        Ok(value) => AttendanceRelayMode::parse(Some(&value))?,
+        Err(std::env::VarError::NotPresent) => AttendanceRelayMode::parse(None)?,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{ATTENDANCE_RELAY_ENV} is not UTF-8"))
+        }
+    };
+    let mode = *ATTENDANCE_RELAY_MODE.get_or_init(|| mode);
+    eprintln!("INFO validator attendance relay setting={}", mode.name());
+    Ok(mode)
+}
+
+/// `session` needs registered profile links on this chain: without them no
+/// session can open and every relay would fail, so the node does not start.
+fn check_attendance_relay_fits_chain(
+    mode: AttendanceRelayMode,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+) -> Result<(), String> {
+    if mode != AttendanceRelayMode::Session {
+        return Ok(());
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    check_attendance_relay_hello(mode, transport_session::HelloMode::from_env()?)?;
+    #[cfg(feature = "new-devnet-accounts")]
+    let usable = current_session_link(data_dir, topology, local).map(drop);
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let usable: Result<(), String> = {
+        let _ = (data_dir, topology, local);
+        Err("validator sessions need the new-devnet-accounts build".into())
+    };
+    usable.map_err(|error| {
+        format!("{ATTENDANCE_RELAY_ENV}=session cannot be used on this chain: {error}")
+    })
+}
+
+/// A v1 hello and its reply are each signed with the SLH-DSA link key, which
+/// takes seconds per signature, so a relay session would not open inside
+/// `LATE_VOTE_RELAY_SESSION_DEADLINE_MS`.
+#[cfg(feature = "new-devnet-accounts")]
+fn check_attendance_relay_hello(
+    mode: AttendanceRelayMode,
+    hello: transport_session::HelloMode,
+) -> Result<(), String> {
+    if mode == AttendanceRelayMode::Session && hello == transport_session::HelloMode::V1 {
+        return Err(format!(
+            "{ATTENDANCE_RELAY_ENV}=session needs {}=v2 or v2-only, not v1",
+            transport_session::HELLO_ENV
+        ));
+    }
+    Ok(())
+}
+
+fn attendance_relay_mode() -> AttendanceRelayMode {
+    ATTENDANCE_RELAY_MODE
+        .get()
+        .copied()
+        .unwrap_or(AttendanceRelayMode::OneShot)
+}
+
 /// Sends this validator's own attendance votes to one validator.
 fn transport_late_vote_relay_request(
     data_dir: &Path,
@@ -3125,7 +3406,52 @@ fn transport_late_vote_relay_request(
     local_status: &StatusReport,
     target: &str,
     late_votes: &[postfiat_types::LateBlockVote],
+    mode: AttendanceRelayMode,
 ) -> Result<TransportLateVoteRelayAck, String> {
+    let line = transport_late_vote_relay_exchange(
+        data_dir,
+        topology,
+        local_status,
+        target,
+        late_votes,
+        mode,
+    )?;
+    if let Some(reason) = transport_refusal_reason(&line) {
+        return Err(format!("late vote relay refused by `{target}`: {reason}"));
+    }
+    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
+        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
+    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
+        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    }
+    Ok(ack)
+}
+
+/// The reason of a typed refusal line (`postfiat-transport-validator-serve-rejection-v1`).
+fn transport_refusal_reason(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("schema")?.as_str()? != "postfiat-transport-validator-serve-rejection-v1" {
+        return None;
+    }
+    // The peer's text goes to this node's log: bounded as the receiver
+    // bounds it, and escaped so it stays one line.
+    let reason = value.get("error")?.as_str()?;
+    Some(
+        transport_text(reason, TRANSPORT_DETAIL_BYTES)
+            .escape_debug()
+            .to_string(),
+    )
+}
+
+/// The relay's request and its one-line answer (an ack or a refusal).
+fn transport_late_vote_relay_exchange(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+    mode: AttendanceRelayMode,
+) -> Result<String, String> {
     let payload = transport_late_vote_relay_payload(&topology.topology_id, late_votes)?;
     let frame = frame_message(
         &network_domain_from_topology(topology),
@@ -3135,7 +3461,15 @@ fn transport_late_vote_relay_request(
         &payload,
     )
     .map_err(|error| format!("late vote relay frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(data_dir, topology, &local_status.node_id, &frame)?;
+    let auth = match mode {
+        AttendanceRelayMode::OneShot => Some(sign_transport_envelope_auth(
+            data_dir,
+            topology,
+            &local_status.node_id,
+            &frame,
+        )?),
+        AttendanceRelayMode::Session => None,
+    };
     let envelope = TransportLateVoteRelayEnvelope {
         schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
         topology_id: topology.topology_id.clone(),
@@ -3145,14 +3479,89 @@ fn transport_late_vote_relay_request(
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("late vote relay serialization failed: {error}"))?;
-    let line =
-        transport_one_shot_exchange(topology, target, &envelope_json, LATE_VOTE_RELAY_TIMEOUT_MS)?;
-    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
-        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
-    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
-        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    match mode {
+        AttendanceRelayMode::OneShot => transport_one_shot_exchange(
+            topology,
+            target,
+            &envelope_json,
+            LATE_VOTE_RELAY_TIMEOUT_MS,
+        ),
+        AttendanceRelayMode::Session => {
+            late_vote_relay_on_session(data_dir, topology, local_status, target, &envelope_json)
+        }
     }
-    Ok(ack)
+}
+
+/// The whole session relay, dial and set-up included, ends by this deadline.
+/// It is longer than the one-shot relay's 2 s because opening the session
+/// waits for the receiver's SLH-DSA reply signature, which a one-shot relay
+/// does not need.
+#[cfg(feature = "new-devnet-accounts")]
+const LATE_VOTE_RELAY_SESSION_DEADLINE_MS: u64 = 5_000;
+
+/// Relays to a target still running: a stalled peer then holds one thread
+/// and one dial, not one per block.
+#[cfg(feature = "new-devnet-accounts")]
+static SESSION_RELAYS_IN_FLIGHT: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+#[cfg(feature = "new-devnet-accounts")]
+struct SessionRelayInFlight((PathBuf, String));
+
+#[cfg(feature = "new-devnet-accounts")]
+impl Drop for SessionRelayInFlight {
+    fn drop(&mut self) {
+        let mut relays = SESSION_RELAYS_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        relays.remove(&self.0);
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn late_vote_relay_on_session(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    envelope_json: &str,
+) -> Result<String, String> {
+    let peer = topology
+        .peer(target)
+        .ok_or_else(|| format!("target `{target}` is not in topology"))?;
+    let address = socket_address(&peer.host, peer.p2p_port);
+    let id = (data_dir.to_path_buf(), target.to_owned());
+    let inserted = SESSION_RELAYS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id.clone());
+    if !inserted {
+        return Err(format!("a relay to `{target}` is still in flight; skipped"));
+    }
+    let _in_flight = SessionRelayInFlight(id);
+    let timeout = LATE_VOTE_RELAY_SESSION_DEADLINE_MS;
+    profile_session_exchange(
+        SessionPurpose::Relay,
+        data_dir,
+        topology,
+        (&local_status.node_id, target, &address),
+        envelope_json,
+        (timeout, timeout),
+        Some(Instant::now() + Duration::from_millis(timeout)),
+        transport_frame_limit(data_dir),
+        Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
+    )
+    .map(|reply| reply.0)
+}
+
+#[cfg(not(feature = "new-devnet-accounts"))]
+fn late_vote_relay_on_session(
+    _: &Path,
+    _: &NetworkTopology,
+    _: &StatusReport,
+    _: &str,
+    _: &str,
+) -> Result<String, String> {
+    Err("validator sessions need the new-devnet-accounts build".to_string())
 }
 
 static PENDING_ATTENDANCE_BROADCASTS: Mutex<Vec<std::thread::JoinHandle<()>>> =
@@ -3185,6 +3594,7 @@ pub(super) fn broadcast_own_attendance_after_apply(
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
+    let mode = attendance_relay_mode();
     // Where the system refuses a thread, the vote is not sent this time.
     let spawned = std::thread::Builder::new().spawn(move || {
         let vote = match postfiat_node::block_clock::own_attendance_after_apply(
@@ -3218,6 +3628,7 @@ pub(super) fn broadcast_own_attendance_after_apply(
                         local_status,
                         target,
                         votes,
+                        mode,
                     ) {
                         eprintln!(
                             "WARN attendance vote for block {} not sent to `{target}`: {error}",
@@ -5345,8 +5756,21 @@ fn set_validator_session_keepalive(stream: &TcpStream) -> Result<(), String> {
 }
 
 #[cfg(feature = "new-devnet-accounts")]
-type ValidatorSessionPool =
-    std::collections::HashMap<(PathBuf, String, String, String, String), ProfileSessionLink>;
+type ValidatorSessionPool = std::collections::HashMap<
+    (PathBuf, String, String, String, String, SessionPurpose),
+    ProfileSessionLink,
+>;
+
+/// What a pooled session carries. The attendance relay has its own session
+/// per peer, so it never takes the round's session out of the pool while a
+/// vote request needs it, and a peer that closes on a relay closes only the
+/// relay's session.
+#[cfg(feature = "new-devnet-accounts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SessionPurpose {
+    Round,
+    Relay,
+}
 
 #[cfg(feature = "new-devnet-accounts")]
 struct ProfileSessionLink {
@@ -5404,6 +5828,32 @@ fn profile_transport_exchange_aged(
     peer: &str,
     address: &str,
     request: &str,
+    timeouts: (u64, u64),
+    deadline: Option<Instant>,
+    limit: u64,
+    max_age: Duration,
+) -> Result<(String, f64, f64, f64), String> {
+    profile_session_exchange(
+        SessionPurpose::Round,
+        dir,
+        topology,
+        (local, peer, address),
+        request,
+        timeouts,
+        deadline,
+        limit,
+        max_age,
+    )
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(clippy::too_many_arguments)]
+fn profile_session_exchange(
+    purpose: SessionPurpose,
+    dir: &Path,
+    topology: &NetworkTopology,
+    (local, peer, address): (&str, &str, &str),
+    request: &str,
     (timeout, read_timeout): (u64, u64),
     deadline: Option<Instant>,
     limit: u64,
@@ -5416,6 +5866,7 @@ fn profile_transport_exchange_aged(
         local.to_owned(),
         peer.to_owned(),
         address.to_owned(),
+        purpose,
     );
     // Taken out under the lock and checked after it is released: the close
     // check is a socket call and must not hold up other dialers.
@@ -6233,6 +6684,7 @@ fn committed_engine_heartbeat(
         chain_id: certification.chain_id.clone(),
         genesis_hash: certification.genesis_hash.clone(),
         protocol_version: certification.protocol_version,
+        fastpay_compact_filings: genesis.root_account_hash.is_some() && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let heartbeat =
         postfiat_mempool_dag::build_heartbeat_batch(&domain, certification.block_height)

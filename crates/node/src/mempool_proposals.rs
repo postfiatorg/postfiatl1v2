@@ -956,12 +956,92 @@ pub fn fastlane_primary_receipt_is_success(
             .contains(&receipt.code.as_str())
 }
 
+/// The FastPay filing form check at the next block height under the
+/// genesis rules: an inactive compact filing is refused before it is decoded
+/// (`tx_id` expands it). Every FastLane primary entry point runs it first.
+pub fn check_fastlane_primary_filing_form(
+    data_dir: &Path,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<()> {
+    match fastlane_primary_filing_form_refusal(data_dir, transaction)? {
+        Some(refusal) => Err(io::Error::new(io::ErrorKind::InvalidInput, refusal)),
+        None => Ok(()),
+    }
+}
+
+/// The filing form check apart from its store reads: `Err` is a store error,
+/// `Ok(Some(_))` the refusal of a filing the next block does not accept.
+pub fn fastlane_primary_filing_form_refusal(
+    data_dir: &Path,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<Option<String>> {
+    let store = NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    // A genesis that cannot switch has one form at every height; no tip read,
+    // as the proposer's check.
+    let rules = if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        postfiat_types::FastPayProfileRules::LEGACY
+    } else {
+        genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?)
+    };
+    Ok(transaction
+        .check_fastpay_filing_form(genesis.root_account_hash.is_some(), rules)
+        .err()
+        .map(|refusal| refusal.to_string()))
+}
+
+/// The filing form check at a given next block height; an admission reads
+/// that height once and passes it here and to its dry run.
+pub(crate) fn check_fastlane_primary_filing_form_at(
+    genesis: &Genesis,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+    block_height: u64,
+) -> io::Result<()> {
+    transaction
+        .check_fastpay_filing_form(
+            genesis.root_account_hash.is_some(),
+            genesis.fastpay_profile_rules_at(block_height),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
 pub fn admit_fastlane_primary_to_mempool(
     data_dir: &Path,
     transaction: postfiat_types::FastLanePrimaryTransactionV1,
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // The cheap form check first: an inactive compact filing is refused
+    // before it is decoded. Only a chain that can switch reads the next height
+    // for it; a chain that cannot has one form and reads it once, as main.
+    let can_switch = genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_some();
+    let form_height = if can_switch {
+        Some(next_block_height_from_chain_tip(&store, &genesis)?)
+    } else {
+        None
+    };
+    #[cfg(test)]
+    ADMISSION_HEIGHT_READ.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(form_height);
+        }
+    });
+    match form_height {
+        Some(height) => check_fastlane_primary_filing_form_at(&genesis, &transaction, height)?,
+        None => transaction
+            .check_fastpay_filing_form(
+                genesis.root_account_hash.is_some(),
+                postfiat_types::FastPayProfileRules::LEGACY,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+    }
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -983,6 +1063,15 @@ pub fn admit_fastlane_primary_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
     let mempool = admission_snapshot(&store)?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    // On a chain that can switch, the form height must belong to the same
+    // parent as the ledger and the snapshot: a block committed since the form
+    // read is a retryable conflict.
+    if form_height.is_some_and(|height| height != block_height) {
+        return Err(postfiat_storage::admission_version_conflict(
+            "chain tip advanced during admission; retry submission",
+        ));
+    }
     if mempool.ordinary_count() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1017,7 +1106,6 @@ pub fn admit_fastlane_primary_to_mempool(
             ));
         }
     }
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let compatibility = asset_execution_compatibility_from_store(&store)?;
     let execution = PendingExecution {
         genesis: &genesis,
@@ -2826,7 +2914,11 @@ fn verify_mempool_with_prefix(
             postfiat_types::FastLanePrimaryOperationV1::Control { .. }
             | postfiat_types::FastLanePrimaryOperationV1::IssuerControl { .. } => {}
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
-            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision {
+                ..
+            } => {}
         }
         // Block execution, not proposer selection: the fence limit refusal is
         // an admission rule, and a queued deposit at the limit must not make
@@ -3770,6 +3862,13 @@ fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool 
         });
     reordered
 }
+
+/// Runs after a FastLane primary admission reads its form height (`None` on
+/// a chain that cannot switch).
+#[cfg(test)]
+type AdmissionHeightHook = Option<Box<dyn FnMut(Option<u64>)>>;
+#[cfg(test)]
+std::thread_local! { pub(super) static ADMISSION_HEIGHT_READ: std::cell::RefCell<AdmissionHeightHook> = const { std::cell::RefCell::new(None) }; }
 
 #[cfg(test)]
 std::thread_local! { pub(super) static RECEIPT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -4899,6 +4998,74 @@ pub fn check_operator_batch_submission(
     Ok(())
 }
 
+/// False when a verified timeout certificate carries a high QC that does
+/// not require this proposal as its reproposal (the existing exemption of
+/// the fresh-proposal checks below).
+fn fresh_proposal(
+    store: &NodeStore,
+    proposal: &BlockProposalFile,
+    timeout_certificate_file: Option<&Path>,
+) -> io::Result<bool> {
+    if let Some(path) = timeout_certificate_file {
+        let certificate = crate::read_block_timeout_certificate_file(path)?;
+        if let Some(v2) = certificate
+            .consensus_v2_certificate
+            .as_ref()
+            .filter(|v2| v2.high_qc.is_some())
+        {
+            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A node does not originate a block with a FastPay recovery filing in the
+/// wrong form for the block's height (a compact filing before the genesis
+/// `fastpay_compact_recovery_activation_height`, a text filing from it), as
+/// the mempool builder leaves such a filing out. A block built elsewhere
+/// still executes it as a refused receipt that applies nothing. A genesis
+/// that cannot switch to compact filings is not checked here, as on main
+/// (nothing is read); its execution refuses a compact filing.
+fn decline_fresh_proposal_with_inactive_filing_form(
+    store: &NodeStore,
+    genesis: &Genesis,
+    proposal: &BlockProposalFile,
+    batch_file: &Path,
+    timeout_certificate_file: Option<&Path>,
+) -> io::Result<()> {
+    if proposal.batch_kind != BATCH_KIND_TRANSPARENT
+        || genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height)
+            .is_none()
+    {
+        return Ok(());
+    }
+    let batch = read_batch_file(batch_file)?;
+    let rules = genesis.fastpay_profile_rules_at(proposal.block_height);
+    let refused = batch.fastlane_primary_transactions.iter().find_map(|tx| {
+        tx.check_fastpay_filing_form(genesis.root_account_hash.is_some(), rules)
+            .err()
+    });
+    let Some(error) = refused else {
+        return Ok(());
+    };
+    if !fresh_proposal(store, proposal, timeout_certificate_file)? {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "fresh proposal declined at height {}: {error}",
+            proposal.block_height
+        ),
+    ))
+}
+
 /// A node does not originate a fresh block with an owned deposit its own
 /// ledger has no FastPay fence room for. A reproposal the verified timeout
 /// certificate requires is exempt; votes, execution and replay never check.
@@ -4918,22 +5085,10 @@ fn decline_fresh_proposal_at_fence_limit(
             postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
         )
     };
-    if !batch.fastlane_primary_transactions.iter().any(is_deposit) {
+    if !batch.fastlane_primary_transactions.iter().any(is_deposit)
+        || !fresh_proposal(store, proposal, timeout_certificate_file)?
+    {
         return Ok(());
-    }
-    if let Some(path) = timeout_certificate_file {
-        let certificate = crate::read_block_timeout_certificate_file(path)?;
-        if let Some(v2) = certificate
-            .consensus_v2_certificate
-            .as_ref()
-            .filter(|v2| v2.high_qc.is_some())
-        {
-            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
-                .is_none()
-            {
-                return Ok(());
-            }
-        }
     }
     let genesis = store.read_genesis()?;
     let governance = store.read_governance()?;
@@ -5113,13 +5268,21 @@ fn propose_batch_with_optional_required_parent(
     )?;
     timings.timeout_evidence_ms = node_timing_elapsed_ms(stage_start);
     // The proposer's own choices: the block time and the late votes.
+    let genesis = store.read_genesis()?;
     crate::block_clock::stamp_block_proposal(
         &store,
-        &store.read_genesis()?,
+        &genesis,
         &mut proposal,
         options.timeout_certificate_file.as_deref(),
     )?;
 
+    decline_fresh_proposal_with_inactive_filing_form(
+        &store,
+        &genesis,
+        &proposal,
+        &options.batch_file,
+        options.timeout_certificate_file.as_deref(),
+    )?;
     decline_fresh_proposal_at_fence_limit(
         &store,
         &proposal,
@@ -5724,6 +5887,7 @@ mod burn5_tests {
             protocol_version: 1,
             root_accounts: false,
             account_verification_units: None,
+            fastpay_compact_filings: false,
         };
         let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
             .expect("heartbeat")
@@ -6165,6 +6329,7 @@ mod mempool_batch_tests {
             protocol_version: 1,
             root_accounts: false,
             account_verification_units: None,
+            fastpay_compact_filings: false,
         };
         let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
 
@@ -7280,5 +7445,29 @@ mod mempool_batch_tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+}
+
+#[cfg(test)]
+mod filing_form_height_tests {
+    use super::*;
+
+    /// The admission's one height decides the form: a compact filing is
+    /// refused at 7 and passes at the switch-on height 8; without the field it
+    /// is refused at 8.
+    #[test]
+    fn filing_form_check_takes_the_admission_height() {
+        let mut genesis = Genesis::new_with_validator_count("form-height", 4);
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(8);
+        let compact = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![0; 4],
+            },
+        };
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 7).is_err());
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 8).is_ok());
+        genesis.fastpay_compact_recovery_activation_height = None;
+        assert!(check_fastlane_primary_filing_form_at(&genesis, &compact, 8).is_err());
     }
 }

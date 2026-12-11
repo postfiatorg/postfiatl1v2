@@ -78,6 +78,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         let mut ledger = net.ledger.clone();
         apply_owned_transfer_certificate_v3(&mut ledger, &cert, context, 101).unwrap();
@@ -163,6 +164,7 @@ mod fastpay_pruning {
             committee_epoch: 7,
             policy: &policy(),
             quorum: net.committee.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
 
         apply_owned_transfer_certificate_v3(&mut ledger, &cert_a, context, 101).unwrap();

@@ -264,7 +264,11 @@ pub(super) fn execute(
             &mut ledger,
             &post.shielded,
             &block.fastpay_pre_state_effects,
-            post.governance.fastpay_fee_v1_activation_height(),
+            replay::FastPayFenceRules::at(
+                genesis,
+                post.governance.fastpay_fee_v1_activation_height(),
+                block.header.height,
+            ),
         )?;
     } else if !block.fastpay_pre_state_effects.iter().all(|fence| {
         fence.inputs.iter().all(|input| {

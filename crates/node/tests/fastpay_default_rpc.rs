@@ -1396,6 +1396,7 @@ mod root_profile_fastpay_tests {
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
 
         // 4. Recovery reveal signed by everyday key alone vs matching-root tail

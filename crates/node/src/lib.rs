@@ -52,6 +52,9 @@ use postfiat_consensus_cobalt::{
     ValidatorRegistryUpdateRequest, VALIDATOR_REGISTRY_OP_ADMIT, VALIDATOR_REGISTRY_OP_REACTIVATE,
     VALIDATOR_REGISTRY_OP_REMOVE, VALIDATOR_REGISTRY_OP_ROTATE_KEY, VALIDATOR_REGISTRY_OP_SUSPEND,
 };
+// Lets lib tests include the integration-test fixtures written against the crate name.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+extern crate self as postfiat_node;
 #[cfg(test)]
 use postfiat_crypto_provider::MlDsa65KeyPair;
 use postfiat_crypto_provider::{
@@ -380,9 +383,10 @@ use mempool_proposals::{
     ledger_after_executable_mempool, normalize_block_proposal_batch_kind, proposed_ordered_state,
 };
 pub use mempool_proposals::{
-    admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
-    create_signed_asset_transaction_batch, create_transfer_batch,
+    admit_fastlane_primary_to_mempool, check_fastlane_primary_filing_form,
+    check_operator_batch_submission, create_mempool_batch, create_mempool_batch_with_max_bytes,
+    create_mempool_batch_with_max_bytes_retaining_pending, create_signed_asset_transaction_batch,
+    create_transfer_batch, fastlane_primary_filing_form_refusal,
     fastlane_primary_receipt_is_success, mempool_state, prepare_finality_admission, propose_batch,
     propose_batch_with_required_parent_and_effects_with_timings,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,

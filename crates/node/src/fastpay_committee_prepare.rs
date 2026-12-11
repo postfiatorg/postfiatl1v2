@@ -143,6 +143,8 @@ pub struct FastPayCommitteeInputs<'a> {
     pub requested_valid_from_height: Option<u64>,
     pub new_orders_through_height: Option<u64>,
     pub committee_rules_v1_active: bool,
+    /// FastPay profile rules at `installing_height` (the committee cap).
+    pub profile_rules: postfiat_types::FastPayProfileRules,
     pub min_window_blocks: u64,
     pub commitment_version: postfiat_types::FastPayRecoveryCommitmentVersion,
 }
@@ -235,10 +237,11 @@ pub fn prepare_next_fastpay_committee(
         ));
     }
 
-    if inputs.ledger.everyday_key_owners.is_some()
-        && inputs.active_validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
-    {
-        return Err("FastPay committee exceeds the active validator cap of 7".into());
+    let cap = inputs.profile_rules.committee_cap();
+    if inputs.ledger.everyday_key_owners.is_some() && inputs.active_validators.len() > cap {
+        return Err(format!(
+            "FastPay committee exceeds the active validator cap of {cap}"
+        ));
     }
     let mut active = inputs.active_validators.to_vec();
     active.sort();
@@ -345,13 +348,15 @@ fn dry_run_fastpay_committee_batch(
         {
             return Err(refused("FastPay committee amendment already applied"));
         }
-        let outcome = postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
-            &mut ledger,
-            bootstrap,
-            height,
-            governance.fastpay_committee_rules_v1_active(height),
-        )
-        .map_err(refused)?;
+        let outcome =
+            postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
+                &mut ledger,
+                bootstrap,
+                height,
+                governance.fastpay_committee_rules_v1_active(height),
+                genesis.fastpay_profile_rules_at(height),
+            )
+            .map_err(refused)?;
         return match outcome {
             postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => {
                 Ok("unsigned_fastpay_committee_rotation_prepared".into())
@@ -555,6 +560,7 @@ pub fn fastpay_committee_prepare(
         requested_valid_from_height: options.valid_from_height,
         new_orders_through_height: options.new_orders_through_height,
         committee_rules_v1_active: rules_active,
+        profile_rules: genesis.fastpay_profile_rules_at(next_block),
         min_window_blocks: options
             .min_window_blocks
             .unwrap_or(FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS),
@@ -589,11 +595,12 @@ pub fn fastpay_committee_prepare(
         next_block,
     )?;
     let mut rotated = ledger.clone();
-    postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
+    postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
         &mut rotated,
         bootstrap,
         next_block,
         rules_active,
+        genesis.fastpay_profile_rules_at(next_block),
     )
     .map_err(refused)?;
     let settings = health_settings(&governance, next_block);
@@ -743,6 +750,7 @@ mod tests {
         FastPayCommitteeInputs {
             ledger,
             installing_height: tip + 1,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
             active_validators: ids,
             registered_keys: registered,
             member_keys: members,

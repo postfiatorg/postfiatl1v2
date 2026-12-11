@@ -2052,6 +2052,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         &policy,
         10,
         false,
+        postfiat_types::FastPayProfileRules::LEGACY,
     )
     .unwrap();
     // Post-activation (fee_v1_active = true): 0-fee self-transfer rejects with InsufficientFee!
@@ -2063,6 +2064,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         &policy,
         10,
         true,
+        postfiat_types::FastPayProfileRules::LEGACY,
     )
     .unwrap_err();
     assert!(matches!(err, OwnedTransferError::InsufficientFee { .. }));

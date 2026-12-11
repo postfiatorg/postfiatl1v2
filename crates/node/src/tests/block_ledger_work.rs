@@ -238,7 +238,7 @@ fn measure_role() {
     let role = std::env::var("POSTFIAT_BLOCK_WORK_ROLE").unwrap();
     let batch = root.join("measured-batch.json");
     let proposal_file = root.join("proposal.json");
-    let proposal = read_block_proposal_file(&proposal_file).unwrap();
+    let proposal = read_block_proposal_file(&proposal_file, false).unwrap();
     seed_transfer(&dir, &batch, &proposal.receipt_ids);
     let keys = dir.join(VALIDATOR_KEYS_FILE);
     let tip = NodeStore::new(&dir).read_chain_tip().unwrap();

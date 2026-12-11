@@ -419,6 +419,13 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Root-key profile only: height from which FastPay recovery filings are
+    /// carried compact (primary tags 9 and 10, in place of 6 and 7) and the
+    /// FastPay caps are 25 validators and 64 inputs instead of 7 and 16 (see
+    /// [`crate::FastPayProfileRules`]). Absent, so existing genesis files,
+    /// hashes and rules are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_compact_recovery_activation_height: Option<u64>,
     /// Reclaim terminal FastPay obligations at and after this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_pruning_v1_activation_height: Option<u64>,
@@ -588,6 +595,30 @@ impl Genesis {
         state
     }
 
+    /// The FastPay profile rules at `height`: the compact recovery filing and
+    /// its caps on the root-key profile from
+    /// `fastpay_compact_recovery_activation_height`, the old rules otherwise.
+    /// The genesis validator set serves from block 1, so it is checked
+    /// against the rules at height 1.
+    pub fn fastpay_profile_rules_at(&self, height: u64) -> crate::FastPayProfileRules {
+        crate::FastPayProfileRules::at(
+            self.root_account_hash
+                .and(self.fastpay_compact_recovery_activation_height),
+            height,
+        )
+    }
+
+    /// Proposal and block files are read with the profile block limit
+    /// (64 MiB) only on a profile chain with the compact recovery activation
+    /// height; every other chain keeps the 8 MiB local limit.
+    pub fn large_block_files(&self) -> bool {
+        self.validator_profile.is_some()
+            && self
+                .root_account_hash
+                .and(self.fastpay_compact_recovery_activation_height)
+                .is_some()
+    }
+
     pub fn compact_votes_at(&self, height: u64) -> bool {
         self.compact_vote_activation_height
             .is_some_and(|activation| height >= activation)
@@ -612,6 +643,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -665,6 +697,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -803,6 +836,11 @@ impl Genesis {
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if let Some(height) = self.fastpay_compact_recovery_activation_height {
+            if height == 0 || self.root_account_hash.is_none() {
+                return Err("genesis fastpay_compact_recovery_activation_height must be positive and needs the root-key profile".to_string());
+            }
         }
         if self.fastpay_pruning_v1_activation_height == Some(0) {
             return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());
@@ -1064,6 +1102,10 @@ pub struct StatusReport {
     /// Once active, readers use this genesis height for historical artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_vote_activation_height: Option<u64>,
+    /// Genesis `fastpay_compact_recovery_activation_height` on the root-key
+    /// profile: wallets file compact recovery filings from this height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_compact_recovery_activation_height: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,

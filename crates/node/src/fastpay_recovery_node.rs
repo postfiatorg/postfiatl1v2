@@ -344,7 +344,10 @@ fn read_fastpay_ledger_snapshot_sidecar(
     let path = data_dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE);
     let raw = std::fs::read(&path).ok()?;
     let snapshot: FastPayLedgerSnapshotSidecarV1 = serde_json::from_slice(&raw).ok()?;
-    if snapshot.genesis.ledger_engine_activation_height.is_some()
+    // The snapshot embeds a genesis; trust it only when it is the store's.
+    let store_genesis = NodeStore::new(data_dir).read_genesis().ok()?;
+    if genesis_hash(&snapshot.genesis) != genesis_hash(&store_genesis)
+        || snapshot.genesis.ledger_engine_activation_height.is_some()
         || snapshot.schema != FASTPAY_LEDGER_SNAPSHOT_SIDECAR_SCHEMA_V1
         || snapshot.generation != expected_sidecar.generation
         || snapshot.finalized_height != expected_sidecar.finalized_height
@@ -429,7 +432,11 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            snapshot.fastpay_fee_v1_activation_height,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &snapshot.genesis,
+                snapshot.fastpay_fee_v1_activation_height,
+                sidecar.finalized_height.saturating_add(1),
+            ),
         )?;
     }
     // Verify the finalized tip sidecar did not advance concurrently while reading WAL.
@@ -622,7 +629,11 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            snapshot.fastpay_fee_v1_activation_height,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &snapshot.genesis,
+                snapshot.fastpay_fee_v1_activation_height,
+                sidecar.finalized_height.saturating_add(1),
+            ),
         )
         .is_err()
         {
@@ -1249,15 +1260,31 @@ struct FastPayOperationGuard {
 fn try_load_fastpay_state_cached(
     store: &NodeStore,
     take_ownership: bool,
-    outer_lease_held: bool,
+    outer_lease: Option<&std::sync::Arc<postfiat_storage::transactional::TransactionalStore>>,
 ) -> io::Result<Option<LoadedFastPayState>> {
     // Check the <256 B tip-generation sidecar + stat(db_path) + O(1) WAL head
     // hash. This helper opens no redb handle itself; its caller
     // `lock_and_load_fastpay_state` has already taken the redb lease when a
     // transactional database exists.
+    let outer_lease_held = outer_lease.is_some();
     let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
         return Ok(None);
     };
+    // A crash between the database commit and the sidecar refresh leaves the
+    // sidecar behind the durable tip: trust it only when it names that tip.
+    let Some(transactional) = outer_lease else {
+        return Ok(None);
+    };
+    let meta = transactional.meta()?;
+    if meta.generation != sidecar.generation
+        || meta.finalized_height != sidecar.finalized_height
+        || meta.finalized_block_hash != sidecar.finalized_block_hash
+        || meta.finalized_state_root != sidecar.finalized_state_root
+        || meta.ordered_history_accumulator != sidecar.ordered_history_accumulator
+        || meta.scheduled_activation_height != sidecar.scheduled_activation_height
+    {
+        return Ok(None);
+    }
     let active = sidecar
         .scheduled_activation_height
         .is_some_and(|activation| sidecar.finalized_height >= activation);
@@ -1324,6 +1351,15 @@ fn try_load_fastpay_state_cached(
         take_ownership,
         outer_lease_held,
     )
+}
+
+/// The height and genesis hash a FastPay operation would act on.
+#[cfg(test)]
+pub(crate) fn loaded_fastpay_height_and_genesis_hash(
+    store: &NodeStore,
+) -> io::Result<(u64, String)> {
+    let (_guard, state) = lock_and_load_fastpay_state(store, false)?;
+    Ok((state.height, genesis_hash(&state.genesis)))
 }
 
 fn lock_and_load_fastpay_state(
@@ -1406,9 +1442,7 @@ fn load_fastpay_state(
         });
     }
     if store.storage_backend_mode()?.is_transactional() {
-        if let Some(cached) =
-            try_load_fastpay_state_cached(store, take_ownership, outer_lease.is_some())?
-        {
+        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, outer_lease)? {
             return Ok(cached);
         }
 
@@ -1610,7 +1644,11 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             std::sync::Arc::make_mut(&mut ledger),
             &empty_shielded,
             &effects,
-            fastpay_fee_v1_activation,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &store.read_genesis()?,
+                fastpay_fee_v1_activation,
+                tip.height.saturating_add(1),
+            ),
         )?;
         if store.read_chain_tip()? == tip {
             return Ok(ledger);
@@ -2167,11 +2205,7 @@ pub(super) fn fastpay_height(store: &NodeStore) -> io::Result<u64> {
         .map(|tip| tip.height)
         .or_else(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Ok(store
-                    .read_blocks()?
-                    .blocks
-                    .last()
-                    .map_or(0, |block| block.header.height))
+                crate::lifecycle_queries::logical_tip_height(store, &store.read_blocks()?)
             } else {
                 Err(error)
             }
@@ -2659,6 +2693,9 @@ pub fn owned_sign_v3_typed(
         &policy,
         height,
         state.fee_v1_active,
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2756,6 +2793,9 @@ pub fn owned_unwrap_sign_v3(
         &policy,
         height,
         state.fee_v1_active,
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2850,6 +2890,9 @@ pub fn owned_cancel_attest_v3_typed(
         order_committee.committee_epoch,
         &policy,
         height,
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -3112,6 +3155,9 @@ fn rollback_fastpay_speculative_effect(
                 false,
                 true,
                 None,
+                // Re-derives an effect this node already accepted under the cap of
+                // its height; the cap only gates admission, so the largest applies.
+                postfiat_types::FastPayProfileRules::COMPACT,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -3146,6 +3192,9 @@ fn rollback_fastpay_speculative_effect(
                 false,
                 true,
                 None,
+                // Re-derives an effect this node already accepted under the cap of
+                // its height; the cap only gates admission, so the largest applies.
+                postfiat_types::FastPayProfileRules::COMPACT,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -3261,6 +3310,9 @@ fn rollback_issued_fastpay_effect(
             false,
             true,
             height,
+            // Re-derives an effect this node already accepted under the cap of
+            // its height; the cap only gates admission, so the largest applies.
+            postfiat_types::FastPayProfileRules::COMPACT,
         )
         .map(|_| ()),
         FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
@@ -3270,6 +3322,9 @@ fn rollback_issued_fastpay_effect(
             false,
             true,
             height,
+            // Re-derives an effect this node already accepted under the cap of
+            // its height; the cap only gates admission, so the largest applies.
+            postfiat_types::FastPayProfileRules::COMPACT,
         )
         .map(|_| ()),
     };
@@ -3487,6 +3542,9 @@ pub(super) fn owned_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: state
+                .genesis
+                .fastpay_profile_rules_at(next_block_height(height)),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -3637,6 +3695,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: state
+                .genesis
+                .fastpay_profile_rules_at(next_block_height(height)),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -4029,6 +4090,13 @@ pub(crate) fn fastpay_local_signer_eligible_for_test(
     validator_id: &str,
 ) -> io::Result<bool> {
     fastpay_local_signer_eligible(data_dir, committee, validator_id)
+}
+
+/// The FastPay signer endpoints judge an order by the rules of the next
+/// block, as mempool admission and execution do: an order signed at tip
+/// `h` settles at `h + 1` at the earliest.
+fn next_block_height(tip: u64) -> u64 {
+    tip.saturating_add(1)
 }
 
 #[cfg(test)]

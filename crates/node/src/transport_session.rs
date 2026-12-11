@@ -430,11 +430,14 @@ pub(super) struct Answer<'a, W> {
     pub(super) channel: Option<&'a mut Session>,
     pub(super) pending: Vec<u8>,
     pub(super) limit: u64,
+    /// The writer's failure flag: an answer cut short here is a failed reply,
+    /// and the session must not read the next request.
+    pub(super) failed: Option<&'a std::cell::Cell<bool>>,
 }
-impl<W: std::io::Write> std::io::Write for Answer<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl<W: std::io::Write> Answer<'_, W> {
+    fn seal_parts(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let Some(channel) = self.channel.as_mut() else {
-            return self.writer.write(bytes);
+            return Ok(());
         };
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             let message = part.strip_suffix(b"\n").unwrap_or(part);
@@ -451,6 +454,22 @@ impl<W: std::io::Write> std::io::Write for Answer<'_, W> {
                 self.pending.clear();
                 writeln!(self.writer, "{encoded}")?;
             }
+        }
+        Ok(())
+    }
+}
+impl<W: std::io::Write> std::io::Write for Answer<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.channel.is_none() {
+            return self.writer.write(bytes);
+        }
+        if let Err(error) = self.seal_parts(bytes) {
+            // Bytes of a broken answer must never prefix a later frame.
+            self.pending.clear();
+            if let Some(flag) = self.failed {
+                flag.set(true);
+            }
+            return Err(error);
         }
         Ok(bytes.len())
     }

@@ -569,6 +569,7 @@ fn certified_membership_changes_verify_and_catch_up() {
         protocol_version: genesis.protocol_version,
         root_accounts: true,
         account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: false,
     };
     let joining = (
         keygen(ACTIVE).unwrap(),
