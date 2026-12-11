@@ -1212,11 +1212,13 @@ fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
 firstStructuredFastpayResult,
 fleetFallbackCommittee,
+getActiveWalletSubscriptionRegistryStats,
 isFastpayBroadcastMethod,
 isFastpayCommitteeMember,
 isFinalityMethod,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
+notifyWalletSubscribersForOwnedApply,
 parseFastpayCapabilitiesReport,
 parseFastpayCommitteeReport,
 readFleetRpcMajority,
@@ -2287,9 +2289,17 @@ wss.on('connection', (ws, req) => {
                 }
                 if (isFinalityMethod(parsed.method)) {
                     try {
-                        if (JSON.parse(line)?.ok === true) {
+                        const finalityResponse = JSON.parse(line);
+                        if (finalityResponse?.ok === true) {
                             clearFastpayFleetStatusCache();
                             clearFastpayCommitteeCache();
+                            if (parsed.method === 'mempool_submit_fastlane_primary_finality') {
+                                notifyWalletSubscribersForOwnedApply({
+                                    method: parsed.method,
+                                    request: parsed,
+                                    result: finalityResponse.result,
+                                });
+                            }
                         }
                     } catch (_) { /* ignore malformed upstream response */ }
                 }
@@ -2475,9 +2485,11 @@ module.exports = {
     convergedFleetGroup,
     fastpayRequestCommitteeEpoch,
     fleetFallbackCommittee,
+    getActiveWalletSubscriptionRegistryStats,
     isFastpayBroadcastMethod,
     isFastpayCommitteeMember,
     isFinalityMethod,
+    notifyWalletSubscribersForOwnedApply,
     parseFastpayCapabilitiesReport,
     parseFastpayCommitteeReport,
     queueMutationAdmission,
