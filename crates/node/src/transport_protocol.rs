@@ -21,9 +21,19 @@ pub(super) fn read_bounded_transport_text(
     max_bytes: u64,
     label: &str,
 ) -> Result<String, String> {
-    use std::io::Read as _;
     let file = std::fs::File::open(path)
         .map_err(|error| format!("{label} read `{}` failed: {error}", path.display()))?;
+    read_bounded_transport_handle(file, path, max_bytes, label)
+}
+
+/// As [`read_bounded_transport_text`], from a file already opened.
+pub(super) fn read_bounded_transport_handle(
+    file: std::fs::File,
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    use std::io::Read as _;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -139,61 +149,141 @@ fn profile_link_key(
 
 /// One parsed link key: the record's public fields and its imported SLH-DSA
 /// key (or why it cannot be imported, reported only when it is used).
+/// Importing recomputes the key's top XMSS tree, so a signer that signs often
+/// keeps the imported key instead of the file.
 #[cfg(feature = "new-devnet-accounts")]
 pub(super) struct CachedLinkKey {
-    identity: Option<LinkKeyFileIdentity>,
     pub(super) public_key_hex: String,
     pub(super) algorithm_id: String,
-    pub(super) signing_key:
-        Result<Arc<postfiat_crypto_provider::signature::SlhDsaSha2_256sSigningKey>, String>,
+    signing_key: Result<fips205::slh_dsa_sha2_256s::PrivateKey, String>,
 }
 
-/// Device, inode, size and modification time of the link key file.
 #[cfg(feature = "new-devnet-accounts")]
-type LinkKeyFileIdentity = (u64, u64, u64, i64, i64);
+impl CachedLinkKey {
+    /// Signs as `postfiat_crypto_provider::signature::sign` does for
+    /// SLH-DSA-SHA2-256s: hedged, under `context`.
+    pub(super) fn sign(&self, context: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
+        use fips205::traits::Signer;
+        let key = self.signing_key.as_ref().map_err(Clone::clone)?;
+        key.try_sign(message, context, true)
+            .map(|signature| signature.to_vec())
+            .map_err(|reason| format!("link key signing failed: {reason}"))
+    }
+}
 
+/// Device, inode, size, modification and change time of the link key file,
+/// read from the descriptor the key is read from. The change time moves on
+/// every write and cannot be set back by user tools.
+#[cfg(feature = "new-devnet-accounts")]
+type LinkKeyFileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+/// The opened link key file: its identity (none where the platform has no
+/// file identity, so nothing is cached there) after the mode check.
 #[cfg(all(feature = "new-devnet-accounts", unix))]
-fn link_key_file_identity(path: &Path) -> Result<Option<LinkKeyFileIdentity>, String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)
+fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileIdentity>), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("link key read `{}` failed: {error}", path.display()))?;
+    let m = file
+        .metadata()
         .map_err(|error| format!("link key inspect `{}` failed: {error}", path.display()))?;
-    Ok(Some((
+    if !m.is_file() {
+        return Err(format!("link key `{}` is not a regular file", path.display()));
+    }
+    let mode = m.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!(
+            "link key `{}` has mode {mode:o}, expected 600",
+            path.display()
+        ));
+    }
+    let identity = (
         m.dev(),
         m.ino(),
         m.size(),
         m.mtime(),
         m.mtime_nsec(),
-    )))
+        m.ctime(),
+        m.ctime_nsec(),
+    );
+    Ok((file, Some(identity)))
 }
 
 #[cfg(all(feature = "new-devnet-accounts", not(unix)))]
-fn link_key_file_identity(_: &Path) -> Result<Option<LinkKeyFileIdentity>, String> {
-    Ok(None)
+fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileIdentity>), String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("link key read `{}` failed: {error}", path.display()))?;
+    Ok((file, None))
 }
 
-/// Reads of each link key file by [`cached_link_signing_key`].
+/// Reads of each link key file by [`link_signing_key`].
 #[cfg(all(test, feature = "new-devnet-accounts"))]
 pub(super) static LINK_KEY_FILE_READS: Mutex<BTreeMap<PathBuf, usize>> =
     Mutex::new(BTreeMap::new());
 
-/// The signer's record of the link key file, parsed once per file identity.
-/// A file with another device, inode, size or modification time is read
-/// again. The caller still runs every check on each use.
+/// At most this many parsed link keys are kept; the cache is cleared when
+/// one more would be added. A node signs with one or two.
 #[cfg(feature = "new-devnet-accounts")]
-pub(super) fn cached_link_signing_key(
+const LINK_KEY_CACHE_ENTRIES: usize = 8;
+
+#[cfg(feature = "new-devnet-accounts")]
+type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
+
+#[cfg(feature = "new-devnet-accounts")]
+fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
+    static CACHE: Mutex<LinkKeyCache> = Mutex::new(BTreeMap::new());
+    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(super) fn link_key_cached(path: &Path, signer: &str) -> bool {
+    link_key_cache().contains_key(&(path.to_path_buf(), signer.to_owned()))
+}
+
+/// Drops the parsed keys of `path` (of one signer, or all of them), so a key
+/// that can no longer be used is not kept in memory either.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn evict_link_signing_keys(path: &Path, signer: Option<&str>) {
+    link_key_cache().retain(|(cached, id), _| cached != path || signer.is_some_and(|s| s != id));
+}
+
+/// The parsed link key of `signer` in `path`, after the socket-mode and mode
+/// checks; `accepts` is the registration check. A parsed key is kept only
+/// once it passed all of them, and dropped when any of them fails.
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn link_signing_key(
     path: &Path,
     signer: &str,
+    accepts: impl Fn(&CachedLinkKey) -> bool,
 ) -> Result<Arc<CachedLinkKey>, String> {
-    type Cache = BTreeMap<(PathBuf, String), Arc<CachedLinkKey>>;
-    static CACHE: Mutex<Cache> = Mutex::new(BTreeMap::new());
+    if let Err(error) = postfiat_node::refuse_key_file_in_socket_mode(path) {
+        evict_link_signing_keys(path, None);
+        return Err(error.to_string());
+    }
+    let loaded = load_link_signing_key(path, signer, &accepts);
+    if loaded.is_err() {
+        evict_link_signing_keys(path, Some(signer));
+    }
+    loaded
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn load_link_signing_key(
+    path: &Path,
+    signer: &str,
+    accepts: &impl Fn(&CachedLinkKey) -> bool,
+) -> Result<Arc<CachedLinkKey>, String> {
+    let (file, identity) = open_link_key_file(path)?;
     let id = (path.to_path_buf(), signer.to_owned());
-    let before = link_key_file_identity(path)?;
-    if before.is_some() {
-        let cache = CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.get(&id).filter(|entry| entry.identity == before) {
-            return Ok(Arc::clone(entry));
+    if let Some(identity) = identity {
+        let hit = link_key_cache()
+            .get(&id)
+            .filter(|(cached, _)| *cached == identity)
+            .map(|(_, entry)| Arc::clone(entry));
+        if let Some(entry) = hit {
+            return accepts(&entry)
+                .then_some(entry)
+                .ok_or_else(|| "link key differs from genesis registration".into());
         }
     }
     #[cfg(test)]
@@ -204,38 +294,50 @@ pub(super) fn cached_link_signing_key(
             .entry(path.to_path_buf())
             .or_default() += 1;
     }
-    let keys: ValidatorKeyFile = read_transport_json_file(path, "link key")?;
+    let raw = read_bounded_transport_handle(file, path, MAX_TRANSPORT_LOCAL_JSON_BYTES, "link key")?;
+    let keys: ValidatorKeyFile = serde_json::from_str(&raw)
+        .map_err(|error| format!("link key parse `{}` failed: {error}", path.display()))?;
     let record = transport_validator_key_record(&keys, signer)?;
-    let signing_key = if record.algorithm_id
-        == postfiat_types::validator_profile::EMERGENCY.algorithm_id()
-    {
-        hex_to_bytes(&record.private_key_hex)
-            .map_err(|e| e.to_string())
-            .map(Zeroizing::new)
-            .and_then(|secret| {
-                postfiat_crypto_provider::signature::SlhDsaSha2_256sSigningKey::from_bytes(&secret)
-                    .map_err(|e| e.to_string())
-            })
-            .map(Arc::new)
-    } else {
-        Err("link key differs from genesis registration".into())
-    };
-    let after = link_key_file_identity(path)?;
+    let signing_key =
+        if record.algorithm_id == postfiat_types::validator_profile::EMERGENCY.algorithm_id() {
+            import_link_signing_key(&record.private_key_hex)
+        } else {
+            Err("link key differs from genesis registration".into())
+        };
     let entry = Arc::new(CachedLinkKey {
-        identity: before.filter(|_| before == after),
         public_key_hex: record.public_key_hex.clone(),
         algorithm_id: record.algorithm_id.clone(),
         signing_key,
     });
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if entry.identity.is_some() {
-        cache.insert(id, Arc::clone(&entry));
-    } else {
-        cache.remove(&id);
+    if !accepts(&entry) {
+        return Err("link key differs from genesis registration".into());
+    }
+    if let (Some(identity), true) = (identity, entry.signing_key.is_ok()) {
+        let mut cache = link_key_cache();
+        if cache.len() >= LINK_KEY_CACHE_ENTRIES && !cache.contains_key(&id) {
+            cache.clear();
+        }
+        cache.insert(id, (identity, Arc::clone(&entry)));
     }
     Ok(entry)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn import_link_signing_key(
+    private_key_hex: &str,
+) -> Result<fips205::slh_dsa_sha2_256s::PrivateKey, String> {
+    use fips205::traits::SerDes;
+    let secret = Zeroizing::new(hex_to_bytes(private_key_hex).map_err(|e| e.to_string())?);
+    let bytes: Zeroizing<[u8; fips205::slh_dsa_sha2_256s::SK_LEN]> =
+        Zeroizing::new(secret.as_slice().try_into().map_err(|_| {
+            format!(
+                "link key has {} private key bytes, expected {}",
+                secret.len(),
+                fips205::slh_dsa_sha2_256s::SK_LEN
+            )
+        })?);
+    fips205::slh_dsa_sha2_256s::PrivateKey::try_from_bytes(*bytes)
+        .map_err(|reason| format!("link key is malformed: {reason}"))
 }
 
 /// A change in block H first affects H+1, so a live identity is the next block's.
@@ -473,21 +575,12 @@ pub(super) fn sign_transport_envelope_auth(
             )
         } else {
             let path = data_dir.join("validator_link_keys.json");
-            postfiat_node::refuse_key_file_in_socket_mode(&path).map_err(|e| e.to_string())?;
-            validate_transport_private_file_permissions(&path, "link key")?;
-            let key = cached_link_signing_key(&path, signer)?;
-            if !accepts(&key.public_key_hex)
-                || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
-            {
-                return Err("link key differs from genesis registration".into());
-            }
-            let signing_key = key.signing_key.as_ref().map_err(Clone::clone)?;
-            (
-                key.public_key_hex.clone(),
-                signing_key
-                    .sign(context, &message)
-                    .map_err(|e| e.to_string())?,
-            )
+            let key = link_signing_key(&path, signer, |key| {
+                accepts(&key.public_key_hex)
+                    && key.algorithm_id
+                        == postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            })?;
+            (key.public_key_hex.clone(), key.sign(context, &message)?)
         };
         return Ok(TransportEnvelopeAuth {
             schema: TRANSPORT_AUTH_SCHEMA.into(),
@@ -710,7 +803,12 @@ pub(super) fn validate_transport_late_vote_relay(
     ) {
         return Err("transport late vote relay payload binding mismatch".to_string());
     }
+    // A session request carries no envelope signature, as votes and batches
+    // on a session: one that does is not checked, so it is refused.
     match session_peer {
+        Some(_) if envelope.auth.is_some() => {
+            Err("request differs from authenticated validator session".to_string())
+        }
         Some(peer) if envelope.frame.from == peer => Ok(()),
         Some(_) => Err("transport late vote relay sender is not the session peer".to_string()),
         None => validate_transport_envelope_auth(

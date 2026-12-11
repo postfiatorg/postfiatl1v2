@@ -1226,6 +1226,7 @@ pub(super) fn transport_validator_serve(
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
     announce_validator_session_hello(event_log.as_deref())?;
+    announce_attendance_relay_setting(event_log.as_deref())?;
     let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
     transport_validator_serve_inner(
         data_dir,
@@ -1277,6 +1278,26 @@ pub(super) fn announce_validator_session_hello(event_log: Option<&Path>) -> Resu
     Ok(())
 }
 
+/// Reads `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY` once, where the process starts
+/// and before any thread or socket, and writes the value in force to stderr
+/// and the event log.
+pub(super) fn announce_attendance_relay_setting(event_log: Option<&Path>) -> Result<(), String> {
+    let relay = announce_attendance_relay(std::env::var(ATTENDANCE_RELAY_ENV))?;
+    if let Some(path) = event_log {
+        write_event_log_line(
+            &mut open_transport_event_log(path)?,
+            &serde_json::json!({
+                "schema": "postfiat-validator-attendance-relay-setting-v1",
+                "setting": relay.name(),
+                "unix_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis()),
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// The process-wide stop flag SIGTERM and SIGINT set for
 /// `transport-validator-serve`; the validator block loop stops on it too.
 pub(super) fn transport_validator_shutdown_flag() -> &'static std::sync::atomic::AtomicBool {
@@ -1299,7 +1320,6 @@ pub(super) fn transport_validator_serve_inner(
     pass_listener: &mut Option<TcpListener>,
     shutdown_signal: &std::sync::atomic::AtomicBool,
 ) -> Result<TransportValidatorServeReport, String> {
-    announce_attendance_relay(std::env::var(ATTENDANCE_RELAY_ENV))?;
     if max_connections == 0 {
         return Err("--max-connections must be positive".to_string());
     }
@@ -1314,6 +1334,12 @@ pub(super) fn transport_validator_serve_inner(
         .peer(&local_status.node_id)
         .ok_or_else(|| format!("local node `{}` is not in topology", local_status.node_id))?;
     validate_status_matches_topology(&local_status, &topology)?;
+    check_attendance_relay_fits_chain(
+        attendance_relay_mode(),
+        &data_dir,
+        &topology,
+        &local_status.node_id,
+    )?;
     let bind_host = bind_host.unwrap_or_else(|| local_peer.host.clone());
     validate_controlled_transport_bind_host(&bind_host)?;
     let bind_address = socket_address(&bind_host, local_peer.p2p_port);
@@ -1973,6 +1999,9 @@ pub(super) struct TransportValidatorAnswerWriter<'a> {
     pass_ending: &'a OnceLock<Instant>,
     timeout: Duration,
     started: Option<Instant>,
+    /// Set when a write or flush fails: the peer then misses all or part of
+    /// the answer, and a session must not read the next request.
+    failed: Option<&'a std::cell::Cell<bool>>,
 }
 
 static STANDALONE_PASS: OnceLock<Instant> = OnceLock::new();
@@ -1984,6 +2013,7 @@ pub(super) fn standalone_transport_writer(
         stream,
         pass_ending: &STANDALONE_PASS,
         started: None,
+        failed: None,
         timeout: stream
             .write_timeout()
             .map_err(|e| e.to_string())?
@@ -2084,6 +2114,26 @@ fn transport_frame_read_budget(timeout_ms: u64) -> Duration {
 
 impl std::io::Write for TransportValidatorAnswerWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.write_answer(buffer);
+        self.note_failure(written.is_err());
+        written
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let flushed = self.flush_answer();
+        self.note_failure(flushed.is_err());
+        flushed
+    }
+}
+
+impl TransportValidatorAnswerWriter<'_> {
+    fn note_failure(&self, failed: bool) {
+        if let (true, Some(flag)) = (failed, self.failed) {
+            flag.set(true);
+        }
+    }
+
+    fn write_answer(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let started = *self.started.get_or_insert_with(Instant::now);
         let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
         let mut progress = Instant::now();
@@ -2141,7 +2191,7 @@ impl std::io::Write for TransportValidatorAnswerWriter<'_> {
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush_answer(&mut self) -> std::io::Result<()> {
         let mut stream = self.stream;
         stream.flush()
     }
@@ -2275,6 +2325,50 @@ static SESSION_ECHO: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 #[cfg(test)]
 static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
+/// Test hook: runs once for this data directory after commit recovery,
+/// before the session peer is checked again.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static AFTER_RECOVERY: Mutex<BTreeMap<PathBuf, Box<dyn FnOnce() + Send>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Test hook: a lower per-connection request limit for this data directory.
+#[cfg(test)]
+static REQUEST_LIMITS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// Test hook: the next request's answer cannot be written (the write half is
+/// shut down first), as when the peer's connection breaks.
+#[cfg(test)]
+static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn transport_validator_request_limit(_data_dir: &Path) -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = REQUEST_LIMITS.lock().unwrap().get(_data_dir) {
+        return *limit;
+    }
+    TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
+}
+
+/// A request refused before its handler. Only a busy store is transient:
+/// every other cause (a changed peer link, a failed recovery, a status error)
+/// may mean the session no longer holds, so only `busy` keeps it.
+struct PreHandlerRefusal {
+    error: String,
+    busy: bool,
+}
+
+impl From<String> for PreHandlerRefusal {
+    fn from(error: String) -> Self {
+        Self { error, busy: false }
+    }
+}
+
+impl From<&str> for PreHandlerRefusal {
+    fn from(error: &str) -> Self {
+        error.to_owned().into()
+    }
+}
+
 fn transport_request_store_and_status(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -2287,11 +2381,14 @@ fn transport_request_store_and_status(
         Option<Arc<postfiat_storage::transactional::TransactionalStore>>,
         StatusReport,
     ),
-    String,
+    PreHandlerRefusal,
 > {
     #[cfg(test)]
     if let Some(error) = REQUEST_ERRORS.lock().unwrap().remove(data_dir) {
-        return Err(error.into());
+        return Err(PreHandlerRefusal {
+            busy: error.starts_with("storage_writer_busy"),
+            error: error.into(),
+        });
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
@@ -2311,7 +2408,8 @@ fn transport_request_store_and_status(
     {
         return Err(format!(
             "transport validator service schema `{kind}` is not supported"
-        ));
+        )
+        .into());
     }
     #[cfg(feature = "keyed-ledger")]
     let check_publication = !skip_upfront_store_lease
@@ -2346,7 +2444,10 @@ fn transport_request_store_and_status(
     {
         None
     } else {
-        postfiat_node::hold_transactional_store(data_dir)?
+        // The lease fails only when another writer holds the store
+        // (`storage_writer_busy`), which passes on its own.
+        postfiat_node::hold_transactional_store(data_dir)
+            .map_err(|error| PreHandlerRefusal { error, busy: true })?
     };
     #[cfg(feature = "keyed-ledger")]
     if check_publication {
@@ -2402,6 +2503,17 @@ fn transport_request_store_and_status(
             local_status
         }
     };
+    // Recovery above can apply a commit that removes the peer or changes its
+    // link; the one-shot path resolves the sender's link after that point,
+    // so a session is checked again here to admit the same senders.
+    #[cfg(test)]
+    if let Some(hook) = AFTER_RECOVERY.lock().unwrap().remove(data_dir) {
+        hook();
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(channel) = session {
+        channel.check_peer(data_dir, topology)?;
+    }
     Ok((store_lease, local_status))
 }
 
@@ -2426,8 +2538,9 @@ fn handle_transport_validator_connection(
     #[cfg(feature = "new-devnet-accounts")]
     let mut session_confirmed = false;
     let mut handled_request_count = 0u64;
+    let request_limit = transport_validator_request_limit(&data_dir);
     loop {
-        if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
+        if handled_request_count >= request_limit {
             break;
         }
         // One store open per request (STO-07): released before blocking on the
@@ -2557,6 +2670,15 @@ fn handle_transport_validator_connection(
         } else {
             line
         };
+        // Every opened request counts, also one refused before its handler
+        // after which the session continues.
+        handled_request_count = handled_request_count.saturating_add(1);
+        // Read after the open: the request that confirmed the session is
+        // itself a session request.
+        #[cfg(feature = "new-devnet-accounts")]
+        let in_session = session_confirmed;
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let in_session = false;
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) = match transport_request_store_and_status(
             &data_dir,
@@ -2568,7 +2690,7 @@ fn handle_transport_validator_connection(
             &shared_state,
         ) {
             Ok(state) => state,
-            Err(error) => {
+            Err(refusal) => {
                 let written = record_cached_transport_refusal(
                     Some(&mut stream),
                     #[cfg(feature = "new-devnet-accounts")]
@@ -2578,22 +2700,28 @@ fn handle_transport_validator_connection(
                     &event_writer,
                     connection_index,
                     "connection",
-                    error,
+                    refusal.error,
                 )?;
-                // A session request refused before its handler (a busy store)
-                // keeps the session once its sealed refusal went out in full.
-                if session_open && written && stream.set_nonblocking(false).is_ok() {
+                // A busy store passes; the session survives it once its sealed
+                // refusal went out in full.
+                if refusal.busy && in_session && written && stream.set_nonblocking(false).is_ok()
+                {
                     continue;
                 }
                 break;
             }
         };
-        handled_request_count = handled_request_count.saturating_add(1);
+        #[cfg(test)]
+        if FAILED_REPLIES.lock().unwrap().remove(&data_dir) {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        let reply_failed = std::cell::Cell::new(false);
         let socket = TransportValidatorAnswerWriter {
             stream: &stream,
             pass_ending: &request_slots.pass_ending,
             timeout: Duration::from_millis(request_slots.request_timeout_ms.max(1)),
             started: None,
+            failed: Some(&reply_failed),
         };
         #[cfg(feature = "new-devnet-accounts")]
         if transport_session::is_hello(&kind) {
@@ -2707,7 +2835,7 @@ fn handle_transport_validator_connection(
                         }
                     }
                     Err(error) => {
-                        record_transport_validator_rejection(
+                        let written = record_transport_validator_rejection(
                             &mut writer,
                             &data_dir,
                             &topology,
@@ -2718,9 +2846,9 @@ fn handle_transport_validator_connection(
                             &event_writer,
                             &shared_state,
                         )?;
-                        // A session request that opened and then was refused for its
-                        // content got its typed refusal sealed on the session: keep it.
-                        if session_open {
+                        // A session request refused for its content keeps the
+                        // session once its whole refusal went out.
+                        if in_session && written && !reply_failed.get() {
                             continue;
                         }
                         break;
@@ -2763,7 +2891,7 @@ fn handle_transport_validator_connection(
                         .record_block_vote_response(response);
                 }
                 Err(error) => {
-                    record_transport_validator_rejection(
+                    let written = record_transport_validator_rejection(
                         &mut writer,
                         &data_dir,
                         &topology,
@@ -2774,9 +2902,9 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
-                    // A session request that opened and then was refused for its
-                    // content got its typed refusal sealed on the session: keep it.
-                    if session_open {
+                    // A session request refused for its content keeps the
+                    // session once its whole refusal went out.
+                    if in_session && written && !reply_failed.get() {
                         continue;
                     }
                     break;
@@ -2939,7 +3067,7 @@ fn handle_transport_validator_connection(
                     &line,
                     peer.as_deref(),
                 ) {
-                    record_transport_validator_rejection(
+                    let written = record_transport_validator_rejection(
                         &mut writer,
                         &data_dir,
                         &topology,
@@ -2950,7 +3078,7 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
-                    if session_open {
+                    if in_session && written && !reply_failed.get() {
                         continue;
                     }
                     break;
@@ -3010,7 +3138,7 @@ fn record_transport_validator_rejection(
     error: String,
     event_writer: &Arc<Mutex<Option<std::fs::File>>>,
     shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let rejection = transport_validator_rejection(
         data_dir,
         topology,
@@ -3021,8 +3149,8 @@ fn record_transport_validator_rejection(
     )?;
     // A peer that reset or closed its connection does not get the line; that
     // is a closed connection, not a service error. The rejection is still
-    // recorded and logged.
-    let _ = write_transport_validator_rejection_response(response_stream, &rejection);
+    // recorded and logged; the caller learns whether the reply went out.
+    let written = write_transport_validator_rejection_response(response_stream, &rejection).is_ok();
     {
         let mut writer = event_writer
             .lock()
@@ -3044,7 +3172,7 @@ fn record_transport_validator_rejection(
         .lock()
         .map_err(|_| "transport validator service state lock poisoned".to_string())?
         .record_rejection(rejection);
-    Ok(())
+    Ok(written)
 }
 
 fn write_transport_validator_rejection_response(
@@ -3144,7 +3272,10 @@ fn transport_one_shot_exchange(
 /// How a validator sends its attendance votes: `one-shot` (default) signs an
 /// envelope with the link key and opens a connection per peer; `session`
 /// sends over the peer's validator session, without that signature and
-/// without falling back to `one-shot`.
+/// without falling back to `one-shot`. Use `session` only after every
+/// validator runs a binary that accepts relays on a session: an older one
+/// closes the session and the vote is not delivered. The setting is read once
+/// at start; a change needs a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AttendanceRelayMode {
     OneShot,
@@ -3195,6 +3326,29 @@ pub(super) fn announce_attendance_relay(
     Ok(mode)
 }
 
+/// `session` needs registered profile links on this chain: without them no
+/// session can open and every relay would fail, so the node does not start.
+fn check_attendance_relay_fits_chain(
+    mode: AttendanceRelayMode,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+) -> Result<(), String> {
+    if mode != AttendanceRelayMode::Session {
+        return Ok(());
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    let usable = current_session_link(data_dir, topology, local).map(drop);
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let usable: Result<(), String> = {
+        let _ = (data_dir, topology, local);
+        Err("validator sessions need the new-devnet-accounts build".into())
+    };
+    usable.map_err(|error| {
+        format!("{ATTENDANCE_RELAY_ENV}=session cannot be used on this chain: {error}")
+    })
+}
+
 fn attendance_relay_mode() -> AttendanceRelayMode {
     ATTENDANCE_RELAY_MODE
         .get()
@@ -3236,7 +3390,14 @@ fn transport_refusal_reason(line: &str) -> Option<String> {
     if value.get("schema")?.as_str()? != "postfiat-transport-validator-serve-rejection-v1" {
         return None;
     }
-    Some(value.get("error")?.as_str()?.to_owned())
+    // The peer's text goes to this node's log: bounded as the receiver
+    // bounds it, and escaped so it stays one line.
+    let reason = value.get("error")?.as_str()?;
+    Some(
+        transport_text(reason, TRANSPORT_DETAIL_BYTES)
+            .escape_debug()
+            .to_string(),
+    )
 }
 
 /// The relay's request and its one-line answer (an ack or a refusal).
@@ -3305,17 +3466,19 @@ fn late_vote_relay_on_session(
         .peer(target)
         .ok_or_else(|| format!("target `{target}` is not in topology"))?;
     let address = socket_address(&peer.host, peer.p2p_port);
-    profile_transport_exchange(
+    profile_session_exchange(
+        SessionPurpose::Relay,
         data_dir,
         topology,
-        &local_status.node_id,
-        target,
-        &address,
+        (&local_status.node_id, target, &address),
         envelope_json,
-        LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+        (
+            LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+            LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+        ),
         None,
         transport_frame_limit(data_dir),
-        LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
+        Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
     )
     .map(|reply| reply.0)
 }
@@ -5523,8 +5686,21 @@ fn set_validator_session_keepalive(stream: &TcpStream) -> Result<(), String> {
 }
 
 #[cfg(feature = "new-devnet-accounts")]
-type ValidatorSessionPool =
-    std::collections::HashMap<(PathBuf, String, String, String, String), ProfileSessionLink>;
+type ValidatorSessionPool = std::collections::HashMap<
+    (PathBuf, String, String, String, String, SessionPurpose),
+    ProfileSessionLink,
+>;
+
+/// What a pooled session carries. The attendance relay has its own session
+/// per peer, so it never takes the round's session out of the pool while a
+/// vote request needs it, and a peer that closes on a relay closes only the
+/// relay's session.
+#[cfg(feature = "new-devnet-accounts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SessionPurpose {
+    Round,
+    Relay,
+}
 
 #[cfg(feature = "new-devnet-accounts")]
 struct ProfileSessionLink {
@@ -5582,6 +5758,32 @@ fn profile_transport_exchange_aged(
     peer: &str,
     address: &str,
     request: &str,
+    timeouts: (u64, u64),
+    deadline: Option<Instant>,
+    limit: u64,
+    max_age: Duration,
+) -> Result<(String, f64, f64, f64), String> {
+    profile_session_exchange(
+        SessionPurpose::Round,
+        dir,
+        topology,
+        (local, peer, address),
+        request,
+        timeouts,
+        deadline,
+        limit,
+        max_age,
+    )
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(clippy::too_many_arguments)]
+fn profile_session_exchange(
+    purpose: SessionPurpose,
+    dir: &Path,
+    topology: &NetworkTopology,
+    (local, peer, address): (&str, &str, &str),
+    request: &str,
     (timeout, read_timeout): (u64, u64),
     deadline: Option<Instant>,
     limit: u64,
@@ -5594,6 +5796,7 @@ fn profile_transport_exchange_aged(
         local.to_owned(),
         peer.to_owned(),
         address.to_owned(),
+        purpose,
     );
     // Taken out under the lock and checked after it is released: the close
     // check is a socket call and must not hold up other dialers.
