@@ -1802,7 +1802,8 @@ pub(crate) mod tests {
     #[test]
     fn a_tip_of_another_chain_or_at_the_last_height_is_a_permanent_error() {
         let genesis = switchable_genesis(5);
-        let edits: [(&str, fn(&mut postfiat_types::ChainTipState), &str); 4] = [
+        type TipEdit = fn(&mut postfiat_types::ChainTipState);
+        let edits: [(&str, TipEdit, &str); 4] = [
             (
                 "schema",
                 |tip| tip.schema = "other".into(),
