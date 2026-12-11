@@ -2245,6 +2245,7 @@ mod request_slot_tests {
             timeout: Duration::from_secs(1),
             pass_ending: &std::sync::OnceLock::new(),
             started: None,
+            failed: None,
         };
         let started = Instant::now();
         let written = writer.write_all(&vec![b'x'; 64 << 20]);
@@ -3105,6 +3106,44 @@ mod validator_session_fixture {
         events: Option<std::fs::File>,
         cap: Option<usize>,
     ) -> Fleet {
+        fleet_served_keeping(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            production,
+            events,
+            cap,
+            true,
+        )
+    }
+
+    /// The production handler without a kept clone of each server stream
+    /// (`keep` false), so a handler that closes its connection closes it.
+    pub(super) fn fleet_production(label: &str, idle_close_ms: u64) -> Fleet {
+        fleet_served_keeping(
+            label,
+            idle_close_ms,
+            false,
+            transport_session::HelloMode::V1,
+            Some(Arc::new(Mutex::new(Vec::new()))),
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fleet_served_keeping(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
+        events: Option<std::fs::File>,
+        cap: Option<usize>,
+        keep: bool,
+    ) -> Fleet {
         let events = Arc::new(Mutex::new(events));
         let live = Arc::new(AtomicUsize::new(0));
         let live_served = Arc::clone(&live);
@@ -3161,7 +3200,9 @@ mod validator_session_fixture {
                     if cap.is_some_and(|cap| live_served.load(Ordering::SeqCst) >= cap) {
                         continue;
                     }
-                    kept.lock().unwrap().push(stream.try_clone().unwrap());
+                    if keep {
+                        kept.lock().unwrap().push(stream.try_clone().unwrap());
+                    }
                     hellos.fetch_add(1, Ordering::SeqCst);
                     let events = Arc::clone(&events);
                     let live = Arc::clone(&live_served);
@@ -3357,7 +3398,7 @@ mod validator_session_fixture {
             "mempool_pending": 0,
         }))
         .unwrap();
-        let _ = handle_transport_validator_connection(
+        let served = handle_transport_validator_connection(
             stream,
             dir.to_path_buf(),
             dir.join(VALIDATOR_KEYS_FILE),
@@ -3372,6 +3413,9 @@ mod validator_session_fixture {
             true,
             &slots,
         );
+        if let Err(error) = served {
+            eprintln!("session fixture: connection closed: {error}");
+        }
     }
 
     pub(super) fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
@@ -3823,6 +3867,918 @@ mod validator_session_keep_open_tests {
                 TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS < TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS
             )
         };
+    }
+}
+
+/// The link key file is parsed once per file identity; every use still runs
+/// the permission and registration checks.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod link_key_cache_tests {
+    use super::validator_session_fixture::fleet;
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// Every test here uses a cache of its own thread: other tests sign
+    /// through the process-wide cache, and the cap test clears its cache.
+    fn own_cache() {
+        let own: &'static Mutex<transport_protocol::LinkKeyCache> =
+            Box::leak(Box::new(Mutex::new(BTreeMap::new())));
+        transport_protocol::TEST_LINK_KEY_CACHE.with(|cache| cache.set(Some(own)));
+    }
+
+    fn inserts(path: &Path) -> usize {
+        transport_protocol::LINK_KEY_CACHE_INSERTS
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn reads(path: &Path) -> usize {
+        transport_protocol::LINK_KEY_FILE_READS
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Writes `keys` to a new file and renames it over `path` (a new inode).
+    fn replace(path: &Path, keys: &ValidatorKeyFile) {
+        let fresh = path.with_extension("fresh");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&fresh)
+            .unwrap();
+        serde_json::to_writer(file, keys).unwrap();
+        fs::rename(&fresh, path).unwrap();
+    }
+
+    fn frame(topology: &NetworkTopology) -> FramedMessage {
+        frame_message(
+            &network_domain_from_topology(topology),
+            "validator-0",
+            Some("validator-1".to_string()),
+            TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+            b"{}",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_second_use_does_not_read_the_link_key_file_again() {
+        own_cache();
+        let fleet = fleet("link-cache-hit", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        let first = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        let second = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert_eq!(reads(&path), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_replaced_link_key_file_is_read_again() {
+        own_cache();
+        let fleet = fleet("link-cache-replaced", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        let keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        replace(&path, &keys);
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert_eq!(reads(&path), 2);
+    }
+
+    #[test]
+    fn a_link_key_that_no_longer_matches_the_registration_is_refused() {
+        own_cache();
+        let fleet = fleet("link-cache-unregistered", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        // Warm the cache with the registered key, then swap in another one.
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        let other = postfiat_crypto_provider::signature::keygen(
+            postfiat_types::validator_profile::EMERGENCY,
+        )
+        .unwrap();
+        replace(
+            &path,
+            &ValidatorKeyFile {
+                validators: vec![ValidatorKeyRecord {
+                    node_id: "validator-0".into(),
+                    algorithm_id: other.scheme.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&other.public_key),
+                    private_key_hex: bytes_to_hex(&other.private_key),
+                }],
+            },
+        );
+        let error = sign_transport_envelope_auth(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            &frame(&fleet.topology),
+        )
+        .unwrap_err();
+        assert_eq!(error, "link key differs from genesis registration");
+        // A file that loses its private mode is refused before any cache use.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = sign_transport_envelope_auth(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            &frame(&fleet.topology),
+        )
+        .unwrap_err();
+        assert!(error.contains("expected 600"), "{error}");
+    }
+
+    fn cached(path: &Path) -> bool {
+        transport_protocol::link_key_cached(path, "validator-0")
+    }
+
+    #[test]
+    fn an_unregistered_link_key_is_not_cached() {
+        own_cache();
+        let fleet = fleet("link-cache-refused", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        let refused = transport_protocol::link_signing_key(&path, "validator-0", |_| false);
+        assert!(refused.is_err());
+        assert_eq!(inserts(&path), 0, "a refused key was put into the cache");
+        assert!(!cached(&path));
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert_eq!(reads(&path), 2);
+        assert!(cached(&path));
+    }
+
+    #[test]
+    fn a_link_key_file_that_loses_its_mode_or_record_is_evicted() {
+        own_cache();
+        use std::os::unix::fs::PermissionsExt;
+        let fleet = fleet("link-cache-evicted", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert!(cached(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = transport_protocol::link_signing_key(&path, "validator-0", |_| true)
+            .err()
+            .unwrap();
+        assert!(error.contains("expected 600"), "{error}");
+        assert!(!cached(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert!(cached(&path));
+        replace(&path, &ValidatorKeyFile { validators: vec![] });
+        assert!(transport_protocol::link_signing_key(&path, "validator-0", |_| true).is_err());
+        assert!(!cached(&path));
+    }
+
+    #[test]
+    fn a_private_key_that_does_not_import_fails_and_is_evicted() {
+        own_cache();
+        let fleet = fleet("link-cache-bad-private", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert!(cached(&path));
+        let mut keys: ValidatorKeyFile =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let record = keys
+            .validators
+            .iter_mut()
+            .find(|record| record.node_id == "validator-0")
+            .unwrap();
+        record.private_key_hex = "00".repeat(8);
+        replace(&path, &keys);
+        let error = transport_protocol::link_signing_key(&path, "validator-0", |_| true)
+            .err()
+            .unwrap();
+        assert!(error.contains("private key bytes"), "{error}");
+        assert!(!cached(&path), "the older key stayed in memory");
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_the_mtime_is_read_again() {
+        own_cache();
+        let fleet = fleet("link-cache-same-mtime", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        // Same inode, size and modification time; only the change time moves.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, &bytes).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert_eq!(reads(&path), 2);
+    }
+
+    #[test]
+    fn the_cache_is_cleared_when_it_would_hold_a_ninth_key() {
+        own_cache();
+        let fleet = fleet("link-cache-cap", 10_000, false);
+        let source = fleet.dialer.join("validator_link_keys.json");
+        let keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+        let paths = (0..9)
+            .map(|i| fleet.dialer.join(format!("link-copy-{i}.json")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            replace(path, &keys);
+            transport_protocol::link_signing_key(path, "validator-0", |_| true).unwrap();
+        }
+        assert!(!cached(&paths[0]), "the first key outlived a full cache");
+        assert!(cached(&paths[8]));
+    }
+
+    #[test]
+    fn a_link_signature_made_in_the_node_verifies_with_the_provider() {
+        own_cache();
+        let fleet = fleet("link-cache-verify", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        let key = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        let context = postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT;
+        let signature = key.sign(context, b"link envelope").unwrap();
+        let scheme = postfiat_types::validator_profile::EMERGENCY;
+        let public = hex_to_bytes(&key.public_key_hex).unwrap();
+        postfiat_crypto_provider::signature::verify(
+            scheme,
+            &public,
+            context,
+            b"link envelope",
+            &signature,
+        )
+        .unwrap();
+        assert!(postfiat_crypto_provider::signature::verify(
+            scheme,
+            &public,
+            context,
+            b"another envelope",
+            &signature
+        )
+        .is_err());
+    }
+}
+
+/// A session survives a request that it opened and the handler then refused;
+/// a record that fails the session's own checks still closes it.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_refusal_tests {
+    use super::validator_session_fixture::{fleet_production, Fleet};
+    use super::*;
+
+    fn refused_request() -> String {
+        format!(r#"{{"schema":"{TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA}"}}"#)
+    }
+
+    /// The pool's send, with room for debug-build SLH-DSA signing.
+    fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
+        profile_transport_exchange(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            &fleet.address,
+            request,
+            120_000,
+            None,
+            1 << 20,
+            120_000,
+        )
+        .map(|reply| reply.0)
+    }
+
+    fn production(label: &str) -> Fleet {
+        fleet_production(label, 120_000)
+    }
+
+    #[test]
+    fn a_refused_request_keeps_the_session_for_the_next_request() {
+        let fleet = production("refusal-keeps-session");
+        let first = send(&fleet, &refused_request()).unwrap();
+        assert!(
+            first.contains("postfiat-transport-validator-serve-rejection-v1"),
+            "{first}"
+        );
+        assert!(first.contains("block_vote_request"), "{first}");
+        // A server that closed is seen by the pool, which then reconnects.
+        let second = send(&fleet, &refused_request()).unwrap();
+        assert!(second.contains("block_vote_request"), "{second}");
+        assert_eq!(
+            fleet.hellos.load(Ordering::SeqCst),
+            1,
+            "session was reopened"
+        );
+    }
+
+    #[test]
+    fn a_busy_store_refusal_keeps_the_session_for_the_next_request() {
+        let fleet = production("refusal-busy-store");
+        let receiver = fleet.dialer.parent().unwrap().join("validator-1");
+        send(&fleet, &refused_request()).unwrap();
+        REQUEST_ERRORS.lock().unwrap().insert(
+            receiver,
+            "storage_writer_busy: engine restart recovery is pending",
+        );
+        let busy = send(&fleet, &refused_request()).unwrap();
+        assert!(busy.contains("storage_writer_busy"), "{busy}");
+        let after = send(&fleet, &refused_request()).unwrap();
+        assert!(after.contains("block_vote_request"), "{after}");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+    }
+
+    /// Opens a session by hand and returns its stream and channel.
+    fn open(fleet: &Fleet) -> (TcpStream, transport_session::Session) {
+        let mut stream = TcpStream::connect(&fleet.address).unwrap();
+        let channel = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            transport_session::HelloMode::V1,
+            |hello| {
+                transport_vote_exchange_on_stream(&mut stream, hello, 120_000, None, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
+            },
+        )
+        .unwrap();
+        (stream, channel)
+    }
+
+    /// Waits for `done` with a deadline instead of a fixed sleep.
+    fn within(done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    }
+
+    fn closed_within(stream: &TcpStream) -> bool {
+        within(|| pooled_transport_stream_closed(stream))
+    }
+
+    #[test]
+    fn a_store_error_that_is_not_busy_closes_the_session() {
+        let fleet = production("refusal-not-busy");
+        send(&fleet, &refused_request()).unwrap();
+        REQUEST_ERRORS.lock().unwrap().insert(
+            fleet.listener.clone(),
+            "transport validator service commit recovery failed: injected",
+        );
+        let refused = send(&fleet, &refused_request()).unwrap();
+        assert!(refused.contains("commit recovery failed"), "{refused}");
+        let after = send(&fleet, &refused_request()).unwrap();
+        assert!(after.contains("block_vote_request"), "{after}");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2, "session was kept");
+    }
+
+    #[test]
+    fn refusals_before_the_handler_count_toward_the_request_limit() {
+        let fleet = production("refusal-counted");
+        // The hello, one refused request and one busy refusal reach it.
+        REQUEST_LIMITS
+            .lock()
+            .unwrap()
+            .insert(fleet.listener.clone(), 3);
+        send(&fleet, &refused_request()).unwrap();
+        REQUEST_ERRORS.lock().unwrap().insert(
+            fleet.listener.clone(),
+            "storage_writer_busy: engine restart recovery is pending",
+        );
+        let busy = send(&fleet, &refused_request()).unwrap();
+        assert!(busy.contains("storage_writer_busy"), "{busy}");
+        let after = send(&fleet, &refused_request()).unwrap();
+        assert!(after.contains("block_vote_request"), "{after}");
+        assert_eq!(
+            fleet.hellos.load(Ordering::SeqCst),
+            2,
+            "a busy refusal was not counted"
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_written_closes_the_session() {
+        let fleet = production("refusal-unwritten");
+        let (mut stream, mut channel) = open(&fleet);
+        FAILED_REPLIES
+            .lock()
+            .unwrap()
+            .insert(fleet.listener.clone());
+        let sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{sealed}").unwrap();
+        assert!(
+            within(|| fleet.live.load(Ordering::SeqCst) == 0),
+            "the listener kept a session whose answer did not go out"
+        );
+        drop(stream);
+    }
+
+    #[test]
+    fn a_handler_answer_beyond_the_limit_closes_the_session() {
+        let fleet = production("refusal-oversized-answer");
+        let (mut stream, mut channel) = open(&fleet);
+        OVERSIZED_ANSWERS
+            .lock()
+            .unwrap()
+            .insert(fleet.listener.clone());
+        let sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{sealed}").unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        // Every frame the listener still sends, up to its close.
+        let mut reader = std::io::BufReader::new(&stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let opened = channel.open(line.trim_end(), 1 << 20).unwrap();
+            assert!(!opened.starts_with("stale"), "{opened}");
+            line.clear();
+        }
+        assert!(
+            within(|| fleet.live.load(Ordering::SeqCst) == 0),
+            "the listener kept a session whose answer was cut short"
+        );
+    }
+
+    #[test]
+    fn a_peer_removed_by_commit_recovery_is_refused_and_its_session_closes() {
+        let fleet = production("refusal-removed-peer");
+        let (mut stream, mut channel) = open(&fleet);
+        let listener = fleet.listener.clone();
+        AFTER_RECOVERY.lock().unwrap().insert(
+            listener.clone(),
+            Box::new(move || {
+                super::validator_session_fixture::commit_change(
+                    &listener,
+                    postfiat_types::validator_profile::Change::Remove {
+                        validator_id: "validator-0".into(),
+                    },
+                )
+            }),
+        );
+        let sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{sealed}").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+        let reply = channel.open(line.trim_end(), 1 << 20).unwrap();
+        // Refused before the handler, not as a vote request.
+        assert!(reply.contains(r#""kind":"connection""#), "{reply}");
+        assert!(
+            closed_within(&stream),
+            "session kept after its peer was removed"
+        );
+    }
+
+    #[test]
+    fn a_record_with_a_skipped_counter_closes_the_session() {
+        let fleet = production("refusal-bad-counter");
+        let (mut stream, mut channel) = open(&fleet);
+        let _skipped = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        let second = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{second}").unwrap();
+        assert!(closed_within(&stream), "session kept after a counter gap");
+    }
+
+    #[test]
+    fn a_corrupted_record_closes_the_session() {
+        let fleet = production("refusal-corrupt");
+        let (mut stream, mut channel) = open(&fleet);
+        let mut sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        let last = sealed.pop().unwrap();
+        sealed.push(if last == 'A' { 'B' } else { 'A' });
+        writeln!(stream, "{sealed}").unwrap();
+        assert!(
+            closed_within(&stream),
+            "session kept after a corrupted record"
+        );
+    }
+}
+
+/// The attendance relay inside a validator session: accepted with the
+/// session's peer as sender, refused exactly as a one-shot relay is.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod attendance_relay_session_tests {
+    use super::validator_session_fixture::{fleet_production, Fleet};
+    use super::*;
+
+    fn production(label: &str) -> Fleet {
+        fleet_production(label, 120_000)
+    }
+
+    fn dialer_status(fleet: &Fleet) -> StatusReport {
+        serde_json::from_value(serde_json::json!({
+            "chain_id": fleet.topology.chain_id,
+            "genesis_hash": fleet.topology.genesis_hash,
+            "protocol_version": fleet.topology.protocol_version,
+            "build_git_revision": "test",
+            "build_profile": "test",
+            "validator_count": 2,
+            "node_id": "validator-0",
+            "status": "ready",
+            "last_run_unix": 0,
+            "state_root": "",
+            "block_height": 0,
+            "block_tip_hash": "",
+            "mempool_pending": 0,
+        }))
+        .unwrap()
+    }
+
+    fn vote(validator: &str, height: u64) -> postfiat_types::LateBlockVote {
+        postfiat_types::LateBlockVote {
+            block_height: height,
+            block_id: "00".repeat(48),
+            validator: validator.into(),
+            algorithm_id: postfiat_types::validator_profile::ACTIVE
+                .algorithm_id()
+                .into(),
+            signature_hex: "00".repeat(postfiat_types::validator_profile::ACTIVE.signature_len()),
+        }
+    }
+
+    fn relay(
+        fleet: &Fleet,
+        votes: &[postfiat_types::LateBlockVote],
+        mode: AttendanceRelayMode,
+    ) -> String {
+        transport_late_vote_relay_exchange(
+            &fleet.dialer,
+            &fleet.topology,
+            &dialer_status(fleet),
+            "validator-1",
+            votes,
+            mode,
+        )
+        .unwrap()
+    }
+
+    /// The refusal reason the receiver wrote, or the ack itself.
+    fn outcome(line: &str) -> serde_json::Value {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        match value.get("error").cloned() {
+            Some(error) => error,
+            None => {
+                value.as_object_mut().unwrap().remove("request_message_id");
+                value
+            }
+        }
+    }
+
+    fn pooled(fleet: &Fleet) -> bool {
+        validator_session_pool()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|id| id.0 == fleet.dialer)
+    }
+
+    #[test]
+    fn a_session_relay_gets_the_answer_a_one_shot_relay_gets() {
+        let fleet = production("relay-same-answer");
+        for votes in [
+            // Another validator's vote: a validator relays only its own.
+            vec![vote("validator-1", 1)],
+            // Its own vote with a signature that does not verify.
+            vec![vote("validator-0", 1)],
+        ] {
+            let one_shot = relay(&fleet, &votes, AttendanceRelayMode::OneShot);
+            let session = relay(&fleet, &votes, AttendanceRelayMode::Session);
+            assert_eq!(
+                outcome(&session),
+                outcome(&one_shot),
+                "{session} / {one_shot}"
+            );
+        }
+        assert!(pooled(&fleet), "the session relay used the session pool");
+    }
+
+    #[test]
+    fn the_one_shot_setting_sends_no_session_request() {
+        let fleet = production("relay-one-shot");
+        let line = relay(
+            &fleet,
+            &[vote("validator-0", 1)],
+            AttendanceRelayMode::OneShot,
+        );
+        assert!(!line.is_empty());
+        assert!(!pooled(&fleet), "one-shot relay opened a session");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "one connection");
+    }
+
+    #[test]
+    fn a_session_relay_whose_frame_names_another_sender_is_refused() {
+        let fleet = production("relay-other-sender");
+        let topology = &fleet.topology;
+        let votes = vec![vote("validator-1", 1)];
+        let payload = transport_late_vote_relay_payload(&topology.topology_id, &votes).unwrap();
+        let frame = frame_message(
+            &network_domain_from_topology(topology),
+            "validator-1",
+            Some("validator-1".to_string()),
+            TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+            &payload,
+        )
+        .unwrap();
+        let envelope = TransportLateVoteRelayEnvelope {
+            schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
+            topology_id: topology.topology_id.clone(),
+            frame,
+            auth: None,
+            late_votes: votes,
+        };
+        let line = late_vote_relay_on_session(
+            &fleet.dialer,
+            topology,
+            &dialer_status(&fleet),
+            "validator-1",
+            &serde_json::to_string(&envelope).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&line),
+            "transport late vote relay sender is not the session peer"
+        );
+    }
+
+    #[test]
+    fn a_refused_session_relay_reports_the_refusal() {
+        let fleet = production("relay-refused-reason");
+        let error = transport_late_vote_relay_request(
+            &fleet.dialer,
+            &fleet.topology,
+            &dialer_status(&fleet),
+            "validator-1",
+            &[vote("validator-1", 1)],
+            AttendanceRelayMode::Session,
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("late vote relay refused by `validator-1`: ")
+                && error.ends_with("a validator relays only its own attendance votes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_session_relay_has_its_own_session_beside_the_rounds() {
+        let fleet = production("relay-own-session");
+        let round = || {
+            profile_transport_exchange(
+                &fleet.dialer,
+                &fleet.topology,
+                "validator-0",
+                "validator-1",
+                &fleet.address,
+                &format!(r#"{{"schema":"{TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA}"}}"#),
+                120_000,
+                None,
+                1 << 20,
+                120_000,
+            )
+            .unwrap()
+        };
+        let votes = [vote("validator-0", 1)];
+        round();
+        relay(&fleet, &votes, AttendanceRelayMode::Session);
+        round();
+        relay(&fleet, &votes, AttendanceRelayMode::Session);
+        assert_eq!(
+            fleet.hellos.load(Ordering::SeqCst),
+            2,
+            "one session for the rounds and one for relays"
+        );
+        let purposes = validator_session_pool()
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.0 == fleet.dialer)
+            .map(|id| id.5)
+            .collect::<Vec<_>>();
+        assert!(purposes.contains(&SessionPurpose::Round), "{purposes:?}");
+        assert!(purposes.contains(&SessionPurpose::Relay), "{purposes:?}");
+    }
+
+    #[test]
+    fn a_stalled_peer_holds_at_most_one_session_relay_within_the_deadline() {
+        let fleet = production("relay-stalled-peer");
+        // Accepts every dial and never answers, holding each connection.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stalled.local_addr().unwrap().port();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&dials);
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in stalled.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let mut topology = fleet.topology.clone();
+        let peer = topology
+            .peers
+            .iter_mut()
+            .find(|peer| peer.node_id == "validator-1")
+            .unwrap();
+        peer.host = "127.0.0.1".into();
+        peer.p2p_port = port;
+        let status = dialer_status(&fleet);
+        let votes = [vote("validator-0", 1)];
+        let bound = Duration::from_millis(LATE_VOTE_RELAY_SESSION_DEADLINE_MS + 3_000);
+        let results = thread::scope(|scope| {
+            let relays = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        let result = transport_late_vote_relay_exchange(
+                            &fleet.dialer,
+                            &topology,
+                            &status,
+                            "validator-1",
+                            &votes,
+                            AttendanceRelayMode::Session,
+                        );
+                        (result, started.elapsed())
+                    })
+                })
+                .collect::<Vec<_>>();
+            relays
+                .into_iter()
+                .map(|relay| relay.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (result, elapsed) in &results {
+            assert!(result.is_err(), "{result:?}");
+            assert!(*elapsed < bound, "a relay waited {elapsed:?}");
+        }
+        let skipped = results
+            .iter()
+            .filter(|(result, _)| {
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.ends_with("still in flight; skipped"))
+            })
+            .count();
+        assert_eq!(skipped, 3, "{results:?}");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "more than one relay dialled");
+    }
+
+    #[test]
+    fn a_session_relay_that_carries_auth_is_refused() {
+        let fleet = production("relay-with-auth");
+        let topology = &fleet.topology;
+        let votes = vec![vote("validator-0", 1)];
+        let payload = transport_late_vote_relay_payload(&topology.topology_id, &votes).unwrap();
+        let frame = frame_message(
+            &network_domain_from_topology(topology),
+            "validator-0",
+            Some("validator-1".to_string()),
+            TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+            &payload,
+        )
+        .unwrap();
+        let auth =
+            sign_transport_envelope_auth(&fleet.dialer, topology, "validator-0", &frame).unwrap();
+        let envelope = TransportLateVoteRelayEnvelope {
+            schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
+            topology_id: topology.topology_id.clone(),
+            frame,
+            auth: Some(auth),
+            late_votes: votes,
+        };
+        let line = late_vote_relay_on_session(
+            &fleet.dialer,
+            topology,
+            &dialer_status(&fleet),
+            "validator-1",
+            &serde_json::to_string(&envelope).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome(&line),
+            "request differs from authenticated validator session"
+        );
+    }
+
+    #[test]
+    fn the_session_relay_setting_needs_registered_profile_links() {
+        let fleet = production("relay-setting-chain");
+        transport_session::TEST_HELLO_MODE
+            .with(|m| m.set(Some(transport_session::HelloMode::V2)));
+        check_attendance_relay_fits_chain(
+            AttendanceRelayMode::Session,
+            &fleet.listener,
+            &fleet.topology,
+            "validator-1",
+        )
+        .unwrap();
+        // A chain without a validator profile: no session can open.
+        let legacy = fleet.listener.with_file_name("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        let genesis = postfiat_types::Genesis::new_with_validator_count("relay-legacy", 2);
+        NodeStore::new(&legacy).write_genesis(&genesis).unwrap();
+        NodeStore::new(&legacy)
+            .write_governance(&postfiat_types::GovernanceState::new(2))
+            .unwrap();
+        let topology = NetworkTopology {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            ..fleet.topology.clone()
+        };
+        let error = check_attendance_relay_fits_chain(
+            AttendanceRelayMode::Session,
+            &legacy,
+            &topology,
+            "validator-1",
+        )
+        .unwrap_err();
+        assert!(error.starts_with(ATTENDANCE_RELAY_ENV), "{error}");
+        check_attendance_relay_fits_chain(
+            AttendanceRelayMode::OneShot,
+            &legacy,
+            &topology,
+            "validator-1",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_session_relay_setting_needs_a_v2_hello() {
+        use transport_session::HelloMode;
+        let error =
+            check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V1).unwrap_err();
+        assert!(
+            error.contains(ATTENDANCE_RELAY_ENV) && error.contains(transport_session::HELLO_ENV),
+            "{error}"
+        );
+        check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V2).unwrap();
+        check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V2Only).unwrap();
+        check_attendance_relay_hello(AttendanceRelayMode::OneShot, HelloMode::V1).unwrap();
+    }
+
+    #[test]
+    fn votes_that_reach_no_verification_do_not_use_the_relay_budget() {
+        let fleet = production("relay-budget-resend");
+        let genesis = NodeStore::new(&fleet.listener).read_genesis().unwrap();
+        NodeStore::new(&fleet.listener)
+            .write_chain_tip(&postfiat_types::ChainTipState {
+                schema: "postfiat-chain-tip-v1".into(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height: 1,
+                block_hash: String::new(),
+                state_root: String::new(),
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
+        // A sender name of its own: the budget is per sender and process.
+        let sender = format!("validator-budget-{}", std::process::id());
+        let votes = vec![vote(&sender, 1); postfiat_node::block_clock::MAX_LATE_VOTES_PER_RELAY];
+        // Ten full relays exceed the minute's budget only if each is charged.
+        for _ in 0..10 {
+            assert_eq!(
+                postfiat_node::block_clock::admit_late_votes_to_pool(
+                    &fleet.listener,
+                    Some(&sender),
+                    &votes
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn the_attendance_relay_setting_is_one_shot_or_session() {
+        use std::env::VarError;
+        assert_eq!(
+            AttendanceRelayMode::parse(None).unwrap(),
+            AttendanceRelayMode::OneShot
+        );
+        assert_eq!(
+            AttendanceRelayMode::parse(Some("one-shot")).unwrap(),
+            AttendanceRelayMode::OneShot
+        );
+        assert_eq!(
+            AttendanceRelayMode::parse(Some("session")).unwrap(),
+            AttendanceRelayMode::Session
+        );
+        let error = announce_attendance_relay(Ok("sideways".into())).unwrap_err();
+        assert_eq!(
+            error,
+            "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY must be `one-shot` or `session`, not `sideways`"
+        );
+        assert!(announce_attendance_relay(Err(VarError::NotUnicode("x".into()))).is_err());
     }
 }
 

@@ -603,6 +603,38 @@
       "program_vkey": "0x002f7fa1a195867af45ff7abb1e46e2c7fdc70f530699c993147316c785f58c9",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261211",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "247b96904f8cbc7a14a6fa93d86853b9f60e93d2",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record current main lane export identity after #682 (797bd1040) added fields to crates/types/src/core_chain.rs, which the guest links; guest source unchanged and verifier_pins empty",
+      "runs": [
+        {
+          "run_id": 48664223679,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247b96904f8cbc7a14a6fa93d86853b9f60e93d2",
+          "artifact_id": 16464433417,
+          "artifact_digest": "sha256:fa9cd5c271bd9c37b34e1f6ae2046f22ecf473297c3b8f9d5b2567713527f06b"
+        },
+        {
+          "run_id": 48751172908,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247b96904f8cbc7a14a6fa93d86853b9f60e93d2",
+          "artifact_id": 16504578836,
+          "artifact_digest": "sha256:40e4a6bf5215b970317bf613dc857666f9aa32125031de2805873de28257e0b9"
+        }
+      ],
+      "elf_sha256": "e675d665888dd3ba5879d4fca6a146364aa2116cf8c6c5949363a7160c81be98",
+      "program_vkey": "0x000797f05ed82e4e0b7069da4821224cd4f9e1bc068de72489fa5635bf3b83c3",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

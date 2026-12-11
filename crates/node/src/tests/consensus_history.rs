@@ -3980,6 +3980,35 @@ fn live_and_replay_execution_parity_at_registry_activation() {
     verify_registry_rotation(true);
 }
 
+fn assert_rotation_block_receipt_count(data_dir: &Path, engine: bool) {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    assert!(genesis.root_account_hash.is_none());
+    assert_eq!(genesis.ledger_engine_activation_height.is_some(), engine);
+    let blocks = store.read_blocks().expect("blocks");
+    let block = blocks
+        .blocks
+        .iter()
+        .find(|block| block.header.batch_kind == BATCH_KIND_GOVERNANCE)
+        .expect("rotation governance block");
+    assert_eq!(block.header.batch_kind, "governance");
+    let archive = store.read_batch_archive().expect("batch archive");
+    let entry = archive
+        .find(&block.header.batch_kind, &block.header.batch_id)
+        .expect("archived rotation batch");
+    verify_archived_payload(&genesis, block, entry).expect("stored governance block verifies");
+    for delta in [1i64, -1] {
+        let mut tampered = block.clone();
+        tampered.header.receipt_count = tampered.header.receipt_count.checked_add_signed(delta).unwrap();
+        let error = verify_archived_payload(&genesis, &tampered, entry)
+            .expect_err("changed receipt count is refused");
+        assert!(
+            error.to_string().contains("does not match receipt count"),
+            "{error}"
+        );
+    }
+}
+
 fn verify_registry_rotation(engine: bool) {
     let data_dir = std::env::temp_dir().join(format!(
         "postfiat-registry-history-replay-test-{}",
@@ -4191,6 +4220,8 @@ fn verify_registry_rotation(engine: bool) {
     .expect("verify blocks after live key rotation");
     assert_eq!(verified.block_count, 3);
     assert!(verified.verified);
+    // `verify_archived_payload`: engine runs the no-root-key branch, no engine the batch field sum.
+    assert_rotation_block_receipt_count(&data_dir, engine);
     // The activation block installs the new registry. Its successor uses
     // the rotated signer, while the custodian retains its original pin.
     let mut rotated_keys = old_validator_keys;

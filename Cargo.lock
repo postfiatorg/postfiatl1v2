@@ -3409,6 +3409,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "ed25519-dalek",
+ "fips205",
  "flate2",
  "k256",
  "libc",
