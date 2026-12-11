@@ -1436,7 +1436,12 @@ fn handle_framed_stream<S: Read + Write>(
     event_log: Option<&Mutex<std::fs::File>>,
     limiter: &PerIpRateLimiter,
 ) {
-    let Ok(genesis) = crate::NodeStore::new(data_dir).read_genesis() else {
+    // One store per connection; one that cannot be opened closes it, as an
+    // unreadable genesis does.
+    let Ok(store) = crate::NodeStore::try_new(data_dir) else {
+        return;
+    };
+    let Ok(genesis) = store.read_genesis() else {
         return;
     };
     let scheme = genesis.account_signature_scheme(false);
@@ -1501,11 +1506,7 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        let rules = match frame_profile_rules(
-            &crate::NodeStore::new(data_dir),
-            &genesis,
-            &mut compact_latched,
-        ) {
+        let rules = match frame_profile_rules(&store, &genesis, &mut compact_latched) {
             Ok(rules) => rules,
             Err(error) => {
                 if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&error.response()) {
@@ -1741,9 +1742,14 @@ pub(crate) mod tests {
 
     #[test]
     fn frame_rules_take_no_store_read_on_a_chain_that_cannot_switch() {
-        let missing = crate::NodeStore::new(
-            std::env::temp_dir().join("postfiat-frame-rules-missing-data-dir"),
-        );
+        // The integrity key lives outside the missing directory, so opening
+        // the store does not create it.
+        let missing_dir = frame_rules_dir("missing").join("data-dir");
+        let missing = crate::NodeStore::try_new_with_integrity_key(
+            &missing_dir,
+            missing_dir.with_extension("key"),
+        )
+        .unwrap();
         let mut latched = false;
         let mut genesis = postfiat_types::Genesis::new("frame-rules");
         genesis.fastpay_compact_recovery_activation_height = Some(5);
@@ -1756,6 +1762,8 @@ pub(crate) mod tests {
             frame_profile_rules(&missing, &switchable_genesis(5), &mut latched),
             Err(FrameRulesError::TipUnavailable(_))
         ));
+        assert!(!missing_dir.exists());
+        std::fs::remove_dir_all(missing_dir.parent().unwrap()).unwrap();
     }
 
     /// A store holding a tip of the switchable genesis, edited by `edit`.
@@ -1781,6 +1789,14 @@ pub(crate) mod tests {
         edit(&mut tip);
         store.write_chain_tip(&tip).unwrap();
         (dir, store)
+    }
+
+    /// One minimal frame: version, length 4, four zero bytes.
+    fn one_frame() -> Vec<u8> {
+        let mut input = vec![FASTPAY_RPC_V2_VERSION];
+        input.extend_from_slice(&4u32.to_be_bytes());
+        input.extend_from_slice(&[0; 4]);
+        input
     }
 
     #[test]
@@ -1830,6 +1846,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_store_that_cannot_open_closes_the_connection_without_a_panic() {
+        // A regular file where the data directory should be: the integrity
+        // key cannot be created under it.
+        let parent = frame_rules_dir("store-unopenable");
+        let not_a_dir = parent.join("data-dir");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        assert!(crate::NodeStore::try_new(&not_a_dir).is_err());
+        assert!(serve_frames_for_test(&not_a_dir, one_frame()).is_empty());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
     fn frame_rules_latch_compact_once_the_next_height_reaches_activation() {
         let dir = frame_rules_dir("latch");
         let store = crate::NodeStore::new(&dir);
@@ -1871,7 +1899,6 @@ pub(crate) mod tests {
     }
 
     /// The frame handler with an in-memory connection; returns what it wrote.
-    #[cfg(feature = "new-devnet-accounts")]
     pub(crate) fn serve_frames_for_test(data_dir: &std::path::Path, input: Vec<u8>) -> Vec<u8> {
         struct Duplex(io::Cursor<Vec<u8>>, Vec<u8>);
         impl Read for Duplex {
