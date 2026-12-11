@@ -172,6 +172,14 @@ async function testReadRoutingAndWriteIsolation() {
     assert.strictEqual(replica0.requests.length + replica1.requests.length, before);
 
     // owned_objects is NOT a replica read method: it must query the validator fleet.
+    const ownedTarget = await routing.resolveRpcTarget('owned_objects');
+    assert.ok(ownedTarget.endpoint.validatorId.startsWith('validator-'));
+    const directOwned = await routing.rpcForwardLine(
+      { id: 'post-unwrap-objects', method: 'owned_objects', params: { owner_public_key_hex: 'aa'.repeat(32) } },
+      2000, 'default', ownedTarget.endpoint,
+    );
+    assert.ok(JSON.parse(directOwned.line).result.served_by.startsWith('validator-'));
+    assert.strictEqual(replica0.requests.length + replica1.requests.length, before);
     const owned = await routing.readFleetRpcMajority('owned_objects', { owner_public_key_hex: 'aa'.repeat(32) });
     assert.strictEqual(owned.ok, true);
     assert.strictEqual(owned.source.read_replica, undefined);
