@@ -1023,7 +1023,165 @@ async function testRegistryZeroLeakUnit() {
   }
 }
 
+async function testSafeWsSendBackpressureAndFrameSizing() {
+  const { safeWsSend } = require('./server');
+  const rpcRoutingModule = require('./rpc-routing');
+
+  // 1. safeWsSend enforces bufferedAmount + frameBytes backpressure and closes slow sockets with 1008.
+  const sentFrames = [];
+  const closeCalls = [];
+  const slowWs = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send: (frame) => sentFrames.push(frame),
+    close: (code, reason) => closeCalls.push({ code, reason }),
+    terminate: () => closeCalls.push({ terminated: true }),
+  };
+  assert.strictEqual(safeWsSend(slowWs, 'hello', 1024), true);
+  assert.strictEqual(sentFrames.length, 1);
+  assert.strictEqual(closeCalls.length, 0);
+
+  // Buffered + next frame exceeds budget -> refuse send and close slow client.
+  slowWs.bufferedAmount = 900;
+  assert.strictEqual(safeWsSend(slowWs, 'x'.repeat(200), 1024), false);
+  assert.strictEqual(sentFrames.length, 1, 'must not queue frame above outbound buffer budget');
+  assert.strictEqual(closeCalls.length, 1);
+  assert.strictEqual(closeCalls[0].code, 1008);
+
+  // Buffered at or above budget -> refuse send and close slow client even for tiny replies.
+  slowWs.bufferedAmount = 1024;
+  assert.strictEqual(safeWsSend(slowWs, 'ok', 1024), false);
+  assert.strictEqual(sentFrames.length, 1);
+  assert.strictEqual(closeCalls.length, 2);
+
+  // Empty queue (bufferedAmount === 0) must still enforce budget: oversized first send rejected,
+  // exact-budget send accepted, multibyte UTF-8 and Uint8Array measured accurately, unsupported types rejected.
+  slowWs.bufferedAmount = 0;
+  assert.strictEqual(safeWsSend(slowWs, 'a'.repeat(1024), 1024), true);
+  assert.strictEqual(sentFrames.length, 2);
+  assert.strictEqual(safeWsSend(slowWs, 'a'.repeat(1025), 1024), false);
+  assert.strictEqual(sentFrames.length, 2);
+  assert.strictEqual(closeCalls.length, 3);
+  // 4-byte UTF-8 emoji × 257 = 1028 bytes > 1024 even though .length is 514.
+  assert.strictEqual(safeWsSend(slowWs, '😀'.repeat(257), 1024), false);
+  assert.strictEqual(sentFrames.length, 2);
+  assert.strictEqual(closeCalls.length, 4);
+  assert.strictEqual(safeWsSend(slowWs, new Uint8Array(1025), 1024), false);
+  assert.strictEqual(sentFrames.length, 2);
+  assert.strictEqual(closeCalls.length, 5);
+  assert.strictEqual(safeWsSend(slowWs, { unsupported: true }, 1024), false);
+  assert.strictEqual(sentFrames.length, 2);
+  assert.strictEqual(closeCalls.length, 6);
+
+  // 2. wallet_subscribe passes omit_owner_keys=true by default and truncates >maxFrameBytes push snapshots
+  //    instead of blasting oversized frames that trigger gateway WS 1011 kill loops.
+  let observedOmitOwnerKeys = null;
+  const server = net.createServer((socket) => {
+    let buffer = '';
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        let result = {};
+        if (req.method === 'owned_objects') {
+          observedOmitOwnerKeys = req.params?.omit_owner_keys;
+          result = {
+            schema: 'postfiat-owned-objects-v1',
+            objects: Array.from({ length: 40 }, (_, i) => ({
+              id: `obj-${i}-${'a'.repeat(40)}`,
+              version: 1,
+              value: 1000,
+              asset: 'PFT',
+            })),
+            object_count: 40,
+            total_value: 40000,
+            truncated: false,
+            height: 10,
+            node_id: 'node-0',
+            inventory_revision: { finalized_height: 10, fastpay_sequence: 1 },
+          };
+        }
+        socket.write(`${JSON.stringify({ version: 'postfiat-local-rpc-v1', id: req.id, ok: true, result, error: null, events: [] })}\n`);
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const routing = rpcRoutingModule.create({
+      crypto,
+      net,
+      RPC_FLEET: [{ validatorId: 'validator-0', host: '127.0.0.1', port }],
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: port,
+      FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT: 2048,
+      WALLET_SUBSCRIPTION_INTERVAL_MS: 60000,
+      WALLET_SUBSCRIPTION_MIN_INTERVAL_MS: 750,
+      WALLET_SUBSCRIPTION_READ_TIMEOUT_MS: 2000,
+      WALLET_SUBSCRIPTION_MAX_FRAME_BYTES: 2048,
+      TCP_TIMEOUT_MS: 2000,
+      ENABLE_UPSTREAM_KEEPALIVE: false,
+    });
+    const pushed = [];
+    const mockWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (payload) => pushed.push(payload),
+    };
+    const perWsMap = new Map();
+    const sub = routing.startWalletSubscription(mockWs, {
+      params: { owner_public_key_hex: 'cd'.repeat(32), interval_ms: 60000 },
+    }, perWsMap);
+    await sleep(80);
+    routing.stopWalletSubscription(sub);
+
+    assert.strictEqual(observedOmitOwnerKeys, true, 'wallet_subscribe must request omit_owner_keys=true by default');
+    assert.ok(pushed.length >= 1, 'initial snapshot push must be delivered');
+    assert.ok(Buffer.byteLength(pushed[0], 'utf8') <= 2048, 'oversized snapshot must be compacted within frame budget');
+    const parsedPush = JSON.parse(pushed[0]);
+    assert.strictEqual(parsedPush.params.snapshot.frame_truncated, true);
+    assert.strictEqual(parsedPush.params.snapshot.owned_complete, false);
+    assert.deepStrictEqual(parsedPush.params.snapshot.owned.objects, []);
+
+    // Ceiling smaller than even the minimal envelope must not emit any oversized frame.
+    const tinyRouting = rpcRoutingModule.create({
+      crypto,
+      net,
+      RPC_FLEET: [{ validatorId: 'validator-0', host: '127.0.0.1', port }],
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: port,
+      FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT: 2048,
+      WALLET_SUBSCRIPTION_INTERVAL_MS: 60000,
+      WALLET_SUBSCRIPTION_MIN_INTERVAL_MS: 750,
+      WALLET_SUBSCRIPTION_READ_TIMEOUT_MS: 2000,
+      WALLET_SUBSCRIPTION_MAX_FRAME_BYTES: 64,
+      TCP_TIMEOUT_MS: 2000,
+      ENABLE_UPSTREAM_KEEPALIVE: false,
+    });
+    const tinyPushed = [];
+    const tinyWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (payload) => tinyPushed.push(payload),
+    };
+    const tinySub = tinyRouting.startWalletSubscription(tinyWs, {
+      params: { owner_public_key_hex: 'cd'.repeat(32), interval_ms: 60000 },
+    }, new Map());
+    await sleep(80);
+    tinyRouting.stopWalletSubscription(tinySub);
+    assert.strictEqual(tinyPushed.length, 0, 'frame smaller than minimum envelope must not be emitted');
+    console.log('PASS safeWsSend backpressure and wallet_subscribe frame sizing guards');
+  } finally {
+    server.close();
+  }
+}
+
 async function main() {
+  await testSafeWsSendBackpressureAndFrameSizing();
   await testRegistryZeroLeakUnit();
   await testOwnedApplyV3InstantPush();
   await testInFlightPollCoalescing();

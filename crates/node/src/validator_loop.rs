@@ -1507,7 +1507,7 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profil
             let Ok(raw) = read_bounded_transport_text(
                 &entry.path(),
                 if profile {
-                    2 * 1024 * 1024
+                    postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64
                 } else {
                     MAX_VOTE_REQUEST_PROPOSAL_BYTES
                 },

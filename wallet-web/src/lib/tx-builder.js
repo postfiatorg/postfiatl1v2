@@ -417,16 +417,78 @@ export class TxBuilder {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
     const rootProfile = recovery.owner_key_epoch != null;
-    const [chain, statusResponse] = await Promise.all([
-      rootProfile ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch) : this.fastPayRecoveryCapabilities(),
+    const [chain, statusResponse, chainStatusResponse] = await Promise.all([
+      rootProfile
+        ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch).catch((err) => ({
+          ok: false,
+          error: { message: err?.message || String(err) },
+        }))
+        : this.fastPayRecoveryCapabilities(),
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
+      rootProfile
+        ? this.rpc.status().catch((err) => ({
+          ok: false,
+          error: { message: err?.message || String(err) },
+        }))
+        : Promise.resolve(null),
     ]);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
       return { status: status.status, recovery_status: status, receipt: null };
     }
     if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
-    const currentHeight = Number(rootProfile ? chain.result.height : chain.current_height);
+    let compactFilings = false;
+    let currentHeight = rootProfile ? 0 : Number(chain.current_height);
+    if (rootProfile) {
+      const rawCommitteeHeight = chain.result?.height;
+      if (
+        typeof rawCommitteeHeight !== 'number'
+        || !Number.isSafeInteger(rawCommitteeHeight)
+        || rawCommitteeHeight < 0
+      ) {
+        throw new FastPayRecoveryPendingError(
+          'FastPay recovery committee reported an invalid height',
+          pending,
+        );
+      }
+      if (!chainStatusResponse?.ok || !chainStatusResponse.result || typeof chainStatusResponse.result !== 'object') {
+        throw new FastPayRecoveryPendingError(
+          `FastPay recovery requires chain status: ${rpcErrorMessage(chainStatusResponse)}`,
+          pending,
+        );
+      }
+      const chainStatus = chainStatusResponse.result;
+      const rawStatusHeight = chainStatus.block_height !== undefined
+        ? chainStatus.block_height
+        : chainStatus.height;
+      if (typeof rawStatusHeight !== 'number' || !Number.isSafeInteger(rawStatusHeight) || rawStatusHeight < 0) {
+        throw new FastPayRecoveryPendingError('Chain status reported an invalid block_height for FastPay recovery', pending);
+      }
+      const rawActivation = chainStatus.fastpay_compact_recovery_activation_height;
+      if (
+        rawActivation !== undefined
+        && rawActivation !== null
+        && (typeof rawActivation !== 'number' || !Number.isSafeInteger(rawActivation) || rawActivation <= 0)
+      ) {
+        throw new FastPayRecoveryPendingError(
+          'Chain status reported an invalid fastpay_compact_recovery_activation_height',
+          pending,
+        );
+      }
+      const committeeNext = rawCommitteeHeight + 1;
+      const statusNext = rawStatusHeight + 1;
+      if (!Number.isSafeInteger(committeeNext) || !Number.isSafeInteger(statusNext)) {
+        throw new FastPayRecoveryPendingError('FastPay recovery height overflow', pending);
+      }
+      if (rawActivation != null && (committeeNext >= rawActivation) !== (statusNext >= rawActivation)) {
+        throw new FastPayRecoveryPendingError(
+          'Chain status and FastPay committee heights straddle compact recovery activation; retry on next block',
+          pending,
+        );
+      }
+      currentHeight = Math.max(rawCommitteeHeight, rawStatusHeight);
+      compactFilings = rawActivation != null && statusNext >= rawActivation;
+    }
     if (currentHeight <= Number(recovery.expires_at_height)) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
@@ -437,6 +499,20 @@ export class TxBuilder {
     if (rootProfile && typeof wasm.wallet_build_fastpay_recovery_filing !== 'function') {
       throw new FastPayRecoveryPendingError('Load the new-devnet-accounts wallet to file root-profile recovery', pending);
     }
+    const assertFilingKind = (json, expectedKind) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(json);
+      } catch (error) {
+        throw new FastPayRecoveryPendingError(`Invalid FastPay recovery filing JSON: ${error}`, pending);
+      }
+      if (parsed?.operation?.kind !== expectedKind) {
+        throw new FastPayRecoveryPendingError(
+          `FastPay recovery filing form mismatch: expected ${expectedKind}, got ${parsed?.operation?.kind || 'unknown'}`,
+          pending,
+        );
+      }
+    };
     if (certificate && currentHeight < Number(recovery.recovery_closes_at_height)) {
       const reveal = {
         operation: {
@@ -450,10 +526,18 @@ export class TxBuilder {
       let filingJson = stringifyRpcJson(reveal);
       if (rootProfile) {
         try {
-          filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(chain.result.committee), filingJson);
+          filingJson = wasm.wallet_build_fastpay_recovery_filing(
+            stringifyRpcJson(chain.result.committee),
+            filingJson,
+            compactFilings,
+          );
         } catch (error) {
           throw new FastPayRecoveryPendingError(String(error), pending);
         }
+        assertFilingKind(
+          filingJson,
+          compactFilings ? 'fast_pay_compact_recovery_reveal' : 'fast_pay_recovery_reveal',
+        );
       }
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
@@ -516,9 +600,41 @@ export class TxBuilder {
       decision.operation.request.cancel_attestations = responses
         .filter(r => r.status === 'fulfilled' && r.value?.ok).map(r => r.value.result);
       try {
-        filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(committee), stringifyRpcJson(decision));
+        filingJson = wasm.wallet_build_fastpay_recovery_filing(
+          stringifyRpcJson(committee),
+          stringifyRpcJson(decision),
+          compactFilings,
+        );
       } catch (error) {
         throw new FastPayRecoveryPendingError(String(error), pending);
+      }
+      assertFilingKind(
+        filingJson,
+        compactFilings ? 'fast_pay_compact_recovery_decision' : 'fast_pay_recovery_decision',
+      );
+    } else if (rootProfile && status?.status === 'certificate_revealed') {
+      if (compactFilings) {
+        if (typeof wasm.wallet_build_fastpay_recovery_confirmation !== 'function') {
+          throw new FastPayRecoveryPendingError(
+            'Load an updated new-devnet-accounts wallet to file compact FastPay recovery confirmations',
+            pending,
+          );
+        }
+        try {
+          filingJson = wasm.wallet_build_fastpay_recovery_confirmation(filingJson, true);
+        } catch (error) {
+          throw new FastPayRecoveryPendingError(String(error), pending);
+        }
+        assertFilingKind(filingJson, 'fast_pay_compact_recovery_decision');
+      } else {
+        if (typeof wasm.wallet_build_fastpay_recovery_confirmation === 'function') {
+          try {
+            filingJson = wasm.wallet_build_fastpay_recovery_confirmation(filingJson, false);
+          } catch (error) {
+            throw new FastPayRecoveryPendingError(String(error), pending);
+          }
+        }
+        assertFilingKind(filingJson, 'fast_pay_recovery_decision');
       }
     }
     const submit = await this.rpc.submitFastlanePrimary(filingJson);

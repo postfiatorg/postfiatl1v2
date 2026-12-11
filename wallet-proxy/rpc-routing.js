@@ -2358,6 +2358,7 @@ wss } = runtime;
             : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT;
 
         const includeAssets = params.include_assets === true;
+        const omitOwnerKeys = params.omit_owner_keys !== false;
 
         const [accountRead, ownedRead, assetsRead] = await Promise.all([
             address
@@ -2371,6 +2372,7 @@ wss } = runtime;
                     // Nodes send node_id and inventory_revision only when
                     // asked; older nodes ignore the parameter.
                     include_inventory_revision: true,
+                    ...(omitOwnerKeys ? { omit_owner_keys: true } : {}),
                 })
                 : Promise.resolve({ ok: false, result: null, error: null, source: null }),
             includeAssets && address
@@ -2431,6 +2433,7 @@ wss } = runtime;
             owner_public_key_hex: ownerPublicKeyHex,
             asset: typeof params.asset === 'string' && params.asset.trim() ? params.asset.trim() : 'PFT',
             include_assets: params.include_assets === true,
+            omit_owner_keys: params.omit_owner_keys !== false,
             owned_limit: Number.isInteger(params.owned_limit)
                 ? Math.max(1, Math.min(params.owned_limit, FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT))
                 : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -2446,9 +2449,21 @@ wss } = runtime;
     const activeWalletSubscriptionsByAddress = new Map();
     const walletSnapshotInFlight = new Map();
     let fastpayApplyNotificationEpoch = 0;
-    const WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES)
+    const SERVER_MAX_WS_OUTBOUND_BUFFERED_BYTES = Number.isInteger(runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES)
+        && runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES > 0
+        ? runtime.MAX_WS_OUTBOUND_BUFFERED_BYTES
+        : Infinity;
+    const RAW_WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES)
         && runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES > 0
         ? runtime.WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES
+        : 1024 * 1024;
+    const WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES = Math.min(
+        RAW_WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES,
+        SERVER_MAX_WS_OUTBOUND_BUFFERED_BYTES,
+    );
+    const WALLET_SUBSCRIPTION_MAX_FRAME_BYTES = Number.isInteger(runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES)
+        && runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES > 0
+        ? runtime.WALLET_SUBSCRIPTION_MAX_FRAME_BYTES
         : 1024 * 1024;
 
     function normalizeWalletIndexKey(value) {
@@ -2477,10 +2492,11 @@ wss } = runtime;
             ? params.asset.trim()
             : 'PFT';
         const includeAssets = params.include_assets === true;
+        const omitOwnerKeys = params.omit_owner_keys !== false;
         const ownedLimit = Number.isInteger(params.owned_limit)
             ? Math.max(1, Math.min(params.owned_limit, FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT))
             : FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT;
-        return JSON.stringify([epoch, addressKey, ownerKey, asset, includeAssets, ownedLimit]);
+        return JSON.stringify([epoch, addressKey, ownerKey, asset, includeAssets, omitOwnerKeys, ownedLimit]);
     }
 
     function fetchWalletSnapshotCoalesced(params) {
@@ -2498,9 +2514,12 @@ wss } = runtime;
         return promise;
     }
 
-    function isWalletSocketBackpressured(ws) {
-        return typeof ws?.bufferedAmount === 'number'
-            && ws.bufferedAmount >= WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES;
+    function isWalletSocketBackpressured(ws, additionalBytes = 0) {
+        if (typeof ws?.bufferedAmount !== 'number' || !Number.isFinite(ws.bufferedAmount)) {
+            return false;
+        }
+        return ws.bufferedAmount >= WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES
+            || ws.bufferedAmount + additionalBytes > WALLET_SUBSCRIPTION_MAX_BUFFERED_BYTES;
     }
 
     function addWalletSubscriptionIndex(indexMap, key, subscription) {
@@ -2735,25 +2754,65 @@ wss } = runtime;
         unregisterWalletSubscription(subscription);
     }
 
+    function encodeWalletNotificationFrame(subscription, snapshot, reason) {
+        const buildFrame = (payloadSnapshot) => JSON.stringify({
+            version: 'postfiat-local-rpc-v1',
+            method: 'wallet_update',
+            params: {
+                subscription_id: subscription.id,
+                reason,
+                interval_ms: subscription.params.interval_ms,
+                snapshot: payloadSnapshot,
+            },
+            events: [{
+                event_type: 'proxy_wallet_feed',
+                subject: subscription.id,
+                message: 'wallet snapshot changed',
+            }],
+        });
+        let frame = buildFrame(snapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        // Keep push notifications under the WS frame ceiling so large wallets
+        // never trigger >1 MiB gateway disconnect/reconnect storms.
+        const compactSnapshot = {
+            ...snapshot,
+            owned: snapshot.owned && typeof snapshot.owned === 'object'
+                ? { ...snapshot.owned, objects: [], truncated: true }
+                : snapshot.owned,
+            owned_complete: snapshot.owned ? false : snapshot.owned_complete,
+            frame_truncated: true,
+        };
+        frame = buildFrame(compactSnapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        const minimalSnapshot = {
+            schema: snapshot.schema || 'postfiat-wallet-snapshot-v1',
+            address: snapshot.address ?? null,
+            owner_public_key_hex: snapshot.owner_public_key_hex ?? null,
+            asset: snapshot.asset || 'PFT',
+            observed_at_ms: snapshot.observed_at_ms || Date.now(),
+            owned_complete: false,
+            frame_truncated: true,
+        };
+        frame = buildFrame(minimalSnapshot);
+        if (Buffer.byteLength(frame, 'utf8') <= WALLET_SUBSCRIPTION_MAX_FRAME_BYTES) {
+            return frame;
+        }
+        return null;
+    }
+
     function sendWalletNotification(ws, subscription, snapshot, reason) {
         if (ws.readyState !== 1 || subscription.stopped) return false;
         if (isWalletSocketBackpressured(ws)) return false;
         try {
-            ws.send(JSON.stringify({
-                version: 'postfiat-local-rpc-v1',
-                method: 'wallet_update',
-                params: {
-                    subscription_id: subscription.id,
-                    reason,
-                    interval_ms: subscription.params.interval_ms,
-                    snapshot,
-                },
-                events: [{
-                    event_type: 'proxy_wallet_feed',
-                    subject: subscription.id,
-                    message: 'wallet snapshot changed',
-                }],
-            }));
+            const frame = encodeWalletNotificationFrame(subscription, snapshot, reason);
+            if (frame === null) return false;
+            const frameBytes = Buffer.byteLength(frame, 'utf8');
+            if (isWalletSocketBackpressured(ws, frameBytes)) return false;
+            ws.send(frame);
             return true;
         } catch (_) {
             // Socket closed concurrently while pushing a notification.

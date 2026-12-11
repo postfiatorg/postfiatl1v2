@@ -3916,18 +3916,41 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
 
     if cfg!(feature = "new-devnet-accounts") {
         let path = requests_dir.join("large-qc.proposal.json");
+        let batch_path = requests_dir.join("large-qc.batch.json");
+        let tc_path = requests_dir.join("large-qc.timeout-certificate.json");
         std::fs::write(
             &path,
             serde_json::to_vec(&serde_json::json!({
-                "block_height": 1, "valid_qc": "x".repeat(1_400_000),
+                "block_height": 1, "valid_qc": "x".repeat(3 * 1024 * 1024),
             }))
             .unwrap(),
         )
         .unwrap();
+        std::fs::write(&batch_path, "{}").unwrap();
+        std::fs::write(&tc_path, "{}").unwrap();
+        // Non-profile sweep leaves >1 MiB proposal and its siblings untouched.
         prune_old_vote_request_artifacts(&vote_dir, 25, false);
         assert!(path.exists());
+        assert!(batch_path.exists());
+        assert!(tc_path.exists());
+        // Profile sweep aligns with the 64 MiB proposal cap and prunes >2 MiB proposals and siblings.
         prune_old_vote_request_artifacts(&vote_dir, 25, true);
         assert!(!path.exists());
+        assert!(!batch_path.exists());
+        assert!(!tc_path.exists());
+        // Recent >2 MiB profile proposals within retention window are preserved.
+        let recent_path = requests_dir.join("recent-large-qc.proposal.json");
+        std::fs::write(
+            &recent_path,
+            serde_json::to_vec(&serde_json::json!({
+                "block_height": 20, "valid_qc": "x".repeat(3 * 1024 * 1024),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        prune_old_vote_request_artifacts(&vote_dir, 25, true);
+        assert!(recent_path.exists());
+        let _ = std::fs::remove_file(&recent_path);
         write_triplet("h1", 1);
         write_triplet("h8", 8);
     }

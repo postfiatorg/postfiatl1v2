@@ -2070,6 +2070,81 @@ pub(super) mod fastpay_rule {
         let err = vote(&reopened, &order_d_other_committee).unwrap_err();
         assert!(err.contains("validator_signer_double_sign"), "{err}");
     }
+
+    #[test]
+    fn root_profile_signer_guard_allows_up_to_64_inputs_and_refuses_65() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let root_public = ValidatorPublicKey {
+            node_id: "validator-0".into(),
+            algorithm_id: types::validator_profile::ACTIVE.algorithm_id().into(),
+            public_key_hex: "cd".repeat(types::validator_profile::ACTIVE.public_key_len()),
+        };
+        let make_order = |tag: &str, count: usize| {
+            let mut o = order("unused", 1, "alice");
+            o.recovery.owner_key_epoch = Some(1);
+            o.inputs = (0..count)
+                .map(|index| types::OwnedObjectRef {
+                    id: format!("obj-{tag}-{index}"),
+                    version: 1,
+                })
+                .collect();
+            o.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&o);
+            o
+        };
+        let vote_root = |o: &types::OwnedTransferOrderV3| -> Result<(), String> {
+            let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(o);
+            let payload = serde_json::to_string(o).unwrap();
+            guard
+                .reserve_fastpay(
+                    &root_public,
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                    &bytes,
+                    Some(&payload),
+                )
+                .map_err(|error| error.to_string())
+        };
+        let attest_root = |o: &types::OwnedTransferOrderV3| -> Result<(), String> {
+            let attestation = types::FastPayCancelAttestationV1 {
+                schema: types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+                domain: o.domain.clone(),
+                committee_epoch: 1,
+                lock_id: o.recovery.lock_id.clone(),
+                inputs: o.inputs.clone(),
+                validator_id: root_public.node_id.clone(),
+                signature_hex: String::new(),
+            };
+            let bytes = attestation.signing_bytes().unwrap();
+            let payload = serde_json::to_string(&attestation).unwrap();
+            guard
+                .reserve_fastpay(
+                    &root_public,
+                    types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                    &bytes,
+                    Some(&payload),
+                )
+                .map_err(|error| error.to_string())
+        };
+
+        // 16, 17, and 64 inputs succeed for both order votes and cancel attestations.
+        for count in [16usize, 17, types::FASTPAY_COMPACT_INPUT_CAP] {
+            let order_vote = make_order(&format!("ord-{count}"), count);
+            vote_root(&order_vote).unwrap_or_else(|e| panic!("order vote {count} inputs: {e}"));
+            let order_cancel = make_order(&format!("cancel-{count}"), count);
+            attest_root(&order_cancel)
+                .unwrap_or_else(|e| panic!("cancel attestation {count} inputs: {e}"));
+        }
+
+        // 65 inputs is refused for both order votes and cancel attestations without writing WAL entries.
+        let before = guard.fastpay_entries();
+        let over_order = make_order("ord-65", types::FASTPAY_COMPACT_INPUT_CAP + 1);
+        let err = vote_root(&over_order).unwrap_err();
+        assert!(err.contains("validator_signer_message_invalid"), "{err}");
+        let over_cancel = make_order("cancel-65", types::FASTPAY_COMPACT_INPUT_CAP + 1);
+        let err = attest_root(&over_cancel).unwrap_err();
+        assert!(err.contains("validator_signer_message_invalid"), "{err}");
+        assert_eq!(guard.fastpay_entries(), before);
+    }
 }
 
 /// A key that voted on FastPay before it moved: the node's lock table is

@@ -1185,6 +1185,12 @@ export function orchardDepositBindingStateFromStatus(source) {
   }
   const nextHeight = rawNextHeight ?? (blockHeight !== null ? blockHeight + 1 : null);
 
+  const hasExplicitUnscheduledHeight = rawHeight === null;
+  const hasExplicitNextHeightInactive = rawActiveAtNext === false;
+  const hasNextHeightAttestation = rootAccountChain
+    || hasExplicitUnscheduledHeight
+    || hasExplicitNextHeightInactive;
+
   if (activationHeight === null) {
     if (rawActive === true) {
       throw new Error('orchard_deposit_binding_v1_active cannot be true when activation height is unset');
@@ -1195,12 +1201,24 @@ export function orchardDepositBindingStateFromStatus(source) {
     if (rootAccountChain && rawActiveAtNext === false) {
       throw new Error('orchard_deposit_binding_v1_active_at_next_height cannot be false when orchard_delivery_hash is set');
     }
+    if (!hasNextHeightAttestation) {
+      return {
+        specified: false,
+        activationHeight: null,
+        blockHeight,
+        nextHeight,
+        active: null,
+        activeAtNextHeight: false,
+        deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
+        rootAccountChain: false,
+      };
+    }
     return {
       specified: true,
       activationHeight: null,
       blockHeight,
       nextHeight,
-      active: null,
+      active: rawActive ?? null,
       activeAtNextHeight: rootAccountChain,
       deliveryHashAlgorithm: ASSET_ORCHARD_DELIVERY_HASH_ALGORITHM,
       rootAccountChain,

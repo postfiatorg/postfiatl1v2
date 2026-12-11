@@ -368,9 +368,20 @@ wss } = runtime;
         return text;
     }
 
-    function parseNavswapWalletAddress(value) {
-        const address = String(value || '').trim();
-        if (!/^pf[0-9a-f]{40}$/.test(address)) {
+    function parseNavswapWalletAddress(value, options = {}) {
+        if (typeof value !== 'string') {
+            const err = new Error('wallet_address must be a lowercase PostFiat account address');
+            err.code = 'invalid_navswap_wallet_address';
+            throw err;
+        }
+        const address = value.trim();
+        const rootAccountChain = options?.rootAccountChain ?? null;
+        const pattern = rootAccountChain === true
+            ? /^pf[0-9a-f]{64}$/
+            : rootAccountChain === false
+                ? /^pf[0-9a-f]{40}$/
+                : /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+        if (!pattern.test(address)) {
             const err = new Error('wallet_address must be a lowercase PostFiat account address');
             err.code = 'invalid_navswap_wallet_address';
             throw err;
