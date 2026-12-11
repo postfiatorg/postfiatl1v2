@@ -2614,3 +2614,89 @@ fn fastpay_v2_frame_without_a_readable_tip_gets_a_retryable_answer() {
     assert!(!text.contains("malformed"), "{text}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[allow(dead_code)]
+#[path = "../../tests/common/fastpay_root_fixture.rs"]
+mod fastpay_root_fixture;
+
+/// Block A-1 committed between an admission's height read and its ledger and
+/// pending snapshot does not leave a text reveal pending for block A: the
+/// admission refuses with a retryable conflict, and the retry reads A.
+#[test]
+fn admission_height_moves_with_its_snapshot() {
+    use fastpay_root_fixture::*;
+    let root = unique_test_dir("admission-height-snapshot");
+    fs::create_dir_all(&root).unwrap();
+    let activation = 8;
+    let members = make_committee_members(4);
+    let (dir, genesis, _, faucet, key, _, inputs, receiver) =
+        setup_seeded_root_chain_with(&root, "chain", 4, &members, 1, Some(activation));
+    let store = NodeStore::new(&dir);
+    let keys: ValidatorKeyFile =
+        serde_json::from_slice(&fs::read(dir.join(VALIDATOR_KEYS_FILE)).unwrap()).unwrap();
+    let members = keys
+        .validators
+        .into_iter()
+        .map(|v| {
+            (
+                v.node_id,
+                signature::SignatureKeyPair {
+                    scheme: EVERYDAY,
+                    public_key: hex_to_bytes(&v.public_key_hex).unwrap(),
+                    private_key: hex_to_bytes(&v.private_key_hex).unwrap().into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let mut ledger = store.read_ledger().unwrap();
+    ledger.fastpay_recovery_committees = ledger_vec(vec![committee.clone()]);
+    store.write_ledger(&ledger).unwrap();
+    let reveal = build_signed_reveal(
+        &key, &committee, &members, vec![inputs[0].clone()], &[], "PFT", vec![], 4, 6, 12,
+        members.len(),
+    );
+    let commit_next = |dir: &Path| {
+        let path = dir.join("race-batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: dir.to_path_buf(),
+            batch_file: path.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.to_path_buf(),
+            certificate_file: Some(batch_certificate(dir, &path)),
+            batch_file: path,
+        })
+        .unwrap();
+        assert!(receipts[0].accepted, "{receipts:?}");
+    };
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    commit_next(&dir);
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation - 1);
+    submit_ordinary_transfer(&dir, &genesis, &faucet, &key, &receiver);
+    let heights = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen, commit_dir) = (heights.clone(), dir.clone());
+    crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |height| {
+            seen.borrow_mut().push(height);
+            if seen.borrow().len() > 1 {
+                return;
+            }
+            // Another thread commits block A-1 here.
+            commit_next(&commit_dir);
+        }));
+    });
+    let raced = admit_fastlane_primary_to_mempool(&dir, reveal.clone());
+    assert!(raced.is_err(), "a text reveal admitted for block A: {:?}", raced.map(|e| e.tx_id));
+    let raced = raced.unwrap_err();
+    assert!(postfiat_storage::is_admission_version_conflict(&raced), "{raced}");
+    assert_eq!(store.read_chain_tip().unwrap().height + 1, activation);
+    let retried = admit_fastlane_primary_to_mempool(&dir, reveal).unwrap_err();
+    assert_eq!(*heights.borrow(), vec![activation - 1, activation]);
+    assert!(retried.to_string().contains("must be compact"), "{retried}");
+    assert!(store.read_mempool().unwrap().pending_fastlane_primary.is_empty());
+    crate::mempool_proposals::ADMISSION_HEIGHT_READ.with(|hook| hook.borrow_mut().take());
+    let _ = fs::remove_dir_all(&root);
+}

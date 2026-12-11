@@ -992,6 +992,12 @@ pub fn admit_fastlane_primary_to_mempool(
     let genesis = store.read_genesis()?;
     // One read of the next height for the form check and the dry run.
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    #[cfg(test)]
+    ADMISSION_HEIGHT_READ.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(block_height);
+        }
+    });
     // The cheap form check first: an inactive compact filing is refused
     // before it is decoded.
     check_fastlane_primary_filing_form_at(&genesis, &transaction, block_height)?;
@@ -1016,6 +1022,13 @@ pub fn admit_fastlane_primary_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
     let mempool = admission_snapshot(&store)?;
+    // The height must belong to the same parent as the ledger and the
+    // snapshot: a block committed since the first read is a retryable conflict.
+    if next_block_height_from_chain_tip(&store, &genesis)? != block_height {
+        return Err(postfiat_storage::admission_version_conflict(
+            "chain tip advanced during admission; retry submission",
+        ));
+    }
     if mempool.ordinary_count() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3806,6 +3819,12 @@ fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool 
         });
     reordered
 }
+
+/// Runs after a FastLane primary admission reads its next height.
+#[cfg(test)]
+type AdmissionHeightHook = Option<Box<dyn FnMut(u64)>>;
+#[cfg(test)]
+std::thread_local! { pub(super) static ADMISSION_HEIGHT_READ: std::cell::RefCell<AdmissionHeightHook> = const { std::cell::RefCell::new(None) }; }
 
 #[cfg(test)]
 std::thread_local! { pub(super) static RECEIPT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

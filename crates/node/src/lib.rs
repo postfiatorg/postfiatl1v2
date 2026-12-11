@@ -52,6 +52,9 @@ use postfiat_consensus_cobalt::{
     ValidatorRegistryUpdateRequest, VALIDATOR_REGISTRY_OP_ADMIT, VALIDATOR_REGISTRY_OP_REACTIVATE,
     VALIDATOR_REGISTRY_OP_REMOVE, VALIDATOR_REGISTRY_OP_ROTATE_KEY, VALIDATOR_REGISTRY_OP_SUSPEND,
 };
+// Lets lib tests include the integration-test fixtures written against the crate name.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+extern crate self as postfiat_node;
 #[cfg(test)]
 use postfiat_crypto_provider::MlDsa65KeyPair;
 use postfiat_crypto_provider::{
