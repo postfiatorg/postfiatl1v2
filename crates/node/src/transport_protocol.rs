@@ -221,27 +221,36 @@ fn open_link_key_file(path: &Path) -> Result<(std::fs::File, Option<LinkKeyFileI
 pub(super) static LINK_KEY_FILE_READS: Mutex<BTreeMap<PathBuf, usize>> =
     Mutex::new(BTreeMap::new());
 
-/// At most this many parsed link keys are kept; the cache is cleared when
-/// one more would be added. A node signs with one or two.
 /// Inserts of each link key file into the cache.
 #[cfg(all(test, feature = "new-devnet-accounts"))]
 pub(super) static LINK_KEY_CACHE_INSERTS: Mutex<BTreeMap<PathBuf, usize>> =
     Mutex::new(BTreeMap::new());
 
-/// Serializes the tests that observe the process-wide link key cache.
 #[cfg(all(test, feature = "new-devnet-accounts"))]
-pub(super) static LINK_KEY_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// A cache of this test thread's own, in place of the process-wide one, so
+    /// a test that observes the cache is not disturbed by other tests that sign.
+    pub(super) static TEST_LINK_KEY_CACHE: std::cell::Cell<Option<&'static Mutex<LinkKeyCache>>> =
+        const { std::cell::Cell::new(None) };
+}
 
+/// At most this many parsed link keys are kept; the cache is cleared when
+/// one more would be added. A node signs with one or two.
 #[cfg(feature = "new-devnet-accounts")]
 const LINK_KEY_CACHE_ENTRIES: usize = 8;
 
 #[cfg(feature = "new-devnet-accounts")]
-type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
+pub(super) type LinkKeyCache = BTreeMap<(PathBuf, String), (LinkKeyFileIdentity, Arc<CachedLinkKey>)>;
 
 #[cfg(feature = "new-devnet-accounts")]
 fn link_key_cache() -> std::sync::MutexGuard<'static, LinkKeyCache> {
     static CACHE: Mutex<LinkKeyCache> = Mutex::new(BTreeMap::new());
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    #[cfg(test)]
+    let cache = TEST_LINK_KEY_CACHE.with(|own| own.get()).unwrap_or(&CACHE);
+    #[cfg(not(test))]
+    let cache = &CACHE;
+    cache
+        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, feature = "new-devnet-accounts"))]

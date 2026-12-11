@@ -3878,12 +3878,12 @@ mod link_key_cache_tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
 
-    /// Every test here holds this: they share one process-wide cache, which
-    /// the cap test clears.
-    fn cache_lock() -> std::sync::MutexGuard<'static, ()> {
-        transport_protocol::LINK_KEY_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Every test here uses a cache of its own thread: other tests sign
+    /// through the process-wide cache, and the cap test clears its cache.
+    fn own_cache() {
+        let own: &'static Mutex<transport_protocol::LinkKeyCache> =
+            Box::leak(Box::new(Mutex::new(BTreeMap::new())));
+        transport_protocol::TEST_LINK_KEY_CACHE.with(|cache| cache.set(Some(own)));
     }
 
     fn inserts(path: &Path) -> usize {
@@ -3931,7 +3931,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_second_use_does_not_read_the_link_key_file_again() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-hit", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let first = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -3942,7 +3942,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_replaced_link_key_file_is_read_again() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-replaced", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -3954,7 +3954,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_key_that_no_longer_matches_the_registration_is_refused() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-unregistered", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         // Warm the cache with the registered key, then swap in another one.
@@ -4001,7 +4001,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn an_unregistered_link_key_is_not_cached() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-refused", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let refused = transport_protocol::link_signing_key(&path, "validator-0", |_| false);
@@ -4015,7 +4015,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_key_file_that_loses_its_mode_or_record_is_evicted() {
-        let _cache = cache_lock();
+        own_cache();
         use std::os::unix::fs::PermissionsExt;
         let fleet = fleet("link-cache-evicted", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
@@ -4037,7 +4037,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_private_key_that_does_not_import_fails_and_is_evicted() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-bad-private", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -4060,7 +4060,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_rewrite_that_keeps_the_mtime_is_read_again() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-same-mtime", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -4078,7 +4078,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn the_cache_is_cleared_when_it_would_hold_a_ninth_key() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-cap", 10_000, false);
         let source = fleet.dialer.join("validator_link_keys.json");
         let keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
@@ -4095,7 +4095,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_signature_made_in_the_node_verifies_with_the_provider() {
-        let _cache = cache_lock();
+        own_cache();
         let fleet = fleet("link-cache-verify", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let key = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -4669,6 +4669,8 @@ mod attendance_relay_session_tests {
     #[test]
     fn the_session_relay_setting_needs_registered_profile_links() {
         let fleet = production("relay-setting-chain");
+        transport_session::TEST_HELLO_MODE
+            .with(|m| m.set(Some(transport_session::HelloMode::V2)));
         check_attendance_relay_fits_chain(
             AttendanceRelayMode::Session,
             &fleet.listener,
@@ -4705,6 +4707,20 @@ mod attendance_relay_session_tests {
             "validator-1",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_session_relay_setting_needs_a_v2_hello() {
+        use transport_session::HelloMode;
+        let error =
+            check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V1).unwrap_err();
+        assert!(
+            error.contains(ATTENDANCE_RELAY_ENV) && error.contains(transport_session::HELLO_ENV),
+            "{error}"
+        );
+        check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V2).unwrap();
+        check_attendance_relay_hello(AttendanceRelayMode::Session, HelloMode::V2Only).unwrap();
+        check_attendance_relay_hello(AttendanceRelayMode::OneShot, HelloMode::V1).unwrap();
     }
 
     #[test]

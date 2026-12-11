@@ -2338,13 +2338,13 @@ static AFTER_RECOVERY: Mutex<BTreeMap<PathBuf, Box<dyn FnOnce() + Send>>> =
 #[cfg(test)]
 static REQUEST_LIMITS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
-/// Test hook: the next request's answer cannot be written (the write half is
-/// shut down first), as when the peer's connection breaks.
 /// Test hook: the next handler's answer starts with a partial line and then
 /// a part beyond the session's answer limit, before the handler writes its own.
 #[cfg(test)]
 static OVERSIZED_ANSWERS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// Test hook: the next request's answer cannot be written (the write half is
+/// shut down first), as when the peer's connection breaks.
 #[cfg(test)]
 static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
@@ -3362,6 +3362,8 @@ fn check_attendance_relay_fits_chain(
         return Ok(());
     }
     #[cfg(feature = "new-devnet-accounts")]
+    check_attendance_relay_hello(mode, transport_session::HelloMode::from_env()?)?;
+    #[cfg(feature = "new-devnet-accounts")]
     let usable = current_session_link(data_dir, topology, local).map(drop);
     #[cfg(not(feature = "new-devnet-accounts"))]
     let usable: Result<(), String> = {
@@ -3371,6 +3373,23 @@ fn check_attendance_relay_fits_chain(
     usable.map_err(|error| {
         format!("{ATTENDANCE_RELAY_ENV}=session cannot be used on this chain: {error}")
     })
+}
+
+/// A v1 hello and its reply are each signed with the SLH-DSA link key, which
+/// takes seconds per signature, so a relay session would not open inside
+/// `LATE_VOTE_RELAY_SESSION_DEADLINE_MS`.
+#[cfg(feature = "new-devnet-accounts")]
+fn check_attendance_relay_hello(
+    mode: AttendanceRelayMode,
+    hello: transport_session::HelloMode,
+) -> Result<(), String> {
+    if mode == AttendanceRelayMode::Session && hello == transport_session::HelloMode::V1 {
+        return Err(format!(
+            "{ATTENDANCE_RELAY_ENV}=session needs {}=v2 or v2-only, not v1",
+            transport_session::HELLO_ENV
+        ));
+    }
+    Ok(())
 }
 
 fn attendance_relay_mode() -> AttendanceRelayMode {
