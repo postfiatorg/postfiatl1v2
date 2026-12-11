@@ -2082,7 +2082,10 @@ pub(super) mod fastpay_rule {
         };
         let make_order = |tag: &str, count: usize| {
             let mut o = order("unused", 1, "alice");
-            o.recovery.owner_key_epoch = Some(1);
+            #[cfg(feature = "new-devnet-accounts")]
+            {
+                o.recovery.owner_key_epoch = Some(1);
+            }
             o.inputs = (0..count)
                 .map(|index| types::OwnedObjectRef {
                     id: format!("obj-{tag}-{index}"),
