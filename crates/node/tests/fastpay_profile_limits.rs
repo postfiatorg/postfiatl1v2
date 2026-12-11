@@ -1596,9 +1596,9 @@ fn propose_with_effects(
 
 /// Read2 F1, through the real block paths: a quorum-signed 17-input
 /// certificate valid for the parents of blocks 7 and 8 is refused when a
-/// block at 7 carries it and accepted at 8 (switch-on height 8), where the
-/// committed block replays from the archive; without the field it is
-/// refused at both. An expired certificate is refused at 8.
+/// block at 7 carries it and accepted at 8 (switch-on height 8), where a
+/// peer at 7 applies the certified block 8; without the field it is
+/// refused at both. An expired certificate is refused at 8 on both paths.
 #[test]
 fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
     let root = unique_root();
@@ -1676,6 +1676,10 @@ fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
                     assert!(proposed.contains("ResourceLimitExceeded"), "{proposed}");
                     assert!(direct.contains("resource limit exceeded"), "{direct}");
                 } else {
+                    assert!(
+                        proposed.contains("ineligible direct FastPay anchor at 8: Expired"),
+                        "{proposed}"
+                    );
                     assert!(direct.contains("Expired"), "{direct}");
                 }
             }
