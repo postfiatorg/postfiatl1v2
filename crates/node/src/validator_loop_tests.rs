@@ -5644,6 +5644,34 @@ fn fastpay_text_filing_retried_after_the_switch_gets_its_finality() {
         }
         Ok(_) => panic!("an uncommitted text reveal at A is refused"),
     }
+    // A store that cannot answer is not a conclusive miss: neither the lookup
+    // nor the form check turns its error into a form refusal.
+    let broken = root.join("no-store");
+    std::fs::create_dir_all(&broken).unwrap();
+    let parse = |filing: &postfiat_types::FastLanePrimaryTransactionV1, data_dir: &Path| {
+        let request = RpcRequest::new(
+            "retry",
+            "mempool_submit_fastlane_primary_finality",
+            serde_json::json!({ "fastlane_primary_json": serde_json::to_string(filing).unwrap() }),
+        );
+        parse_loop_submit(&request, data_dir).expect("a loop submit")
+    };
+    let refused = parse(&uncommitted, &dir).expect("parsed");
+    assert!(refused.form_refusal.is_some());
+    match committed_finality_or_form_refusal(&broken, &refused) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_finality_submit_failed", "{message}");
+            assert!(message.contains("retry"), "{message}");
+        }
+        Ok(_) => panic!("a failed lookup of a form-refused filing is answered"),
+    }
+    match parse(&uncommitted, &broken) {
+        Err((code, message)) => {
+            assert_eq!(code, "rpc_finality_submit_failed", "{message}");
+            assert!(message.contains("retry"), "{message}");
+        }
+        Ok(submit) => panic!("a store error became {:?}", submit.form_refusal),
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

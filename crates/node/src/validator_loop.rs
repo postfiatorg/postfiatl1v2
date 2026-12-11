@@ -2817,12 +2817,12 @@ fn parse_loop_submit(
                 // The form check before `tx_id`, which expands a compact filing.
                 // A text filing is refused only after its finality lookup: a
                 // retry of one committed before the switch gets its answer.
-                let form_refusal = match postfiat_node::check_fastlane_primary_filing_form(
+                let form_refusal = match postfiat_node::fastlane_primary_filing_form_refusal(
                     data_dir, &signed,
                 ) {
-                    Ok(()) => None,
-                    Err(error) => {
-                        let refusal = ("rpc_protocol_error".to_string(), error.to_string());
+                    Ok(None) => None,
+                    Ok(Some(message)) => {
+                        let refusal = ("rpc_protocol_error".to_string(), message);
                         if !matches!(
                                 signed.operation,
                                 postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
@@ -2831,6 +2831,13 @@ fn parse_loop_submit(
                                 return Err(refusal);
                             }
                         Some(refusal)
+                    }
+                    // A store error is no form refusal; the caller retries.
+                    Err(error) => {
+                        return Err((
+                            "rpc_finality_submit_failed".to_string(),
+                            format!("FastLane primary form check failed, retry: {error}"),
+                        ))
                     }
                 };
                 let tx_id = postfiat_crypto_provider::bytes_to_hex(
@@ -2934,7 +2941,15 @@ fn committed_finality_or_form_refusal(
         &submit.form_refusal,
     ) {
         (FinalityProbe::Confirmed(finality), _) => Ok(FinalityProbe::Confirmed(finality)),
-        (_, Some(refusal)) => Err(refusal.clone()),
+        (FinalityProbe::NotFound, Some(refusal)) => Err(refusal.clone()),
+        // A failed lookup is no conclusive miss: retryable, not the refusal.
+        (FinalityProbe::TransientError, Some(_)) => Err((
+            "rpc_finality_submit_failed".to_string(),
+            format!(
+                "{} finality lookup for `{}` failed, retry",
+                submit.event, submit.tx_id
+            ),
+        )),
         (probe, None) => Ok(probe),
     }
 }

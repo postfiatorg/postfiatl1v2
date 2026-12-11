@@ -969,6 +969,18 @@ pub fn check_fastlane_primary_filing_form(
     check_fastlane_primary_filing_form_at(&genesis, transaction, block_height)
 }
 
+/// The filing form check apart from its store reads: `Err` is a store error,
+/// `Ok(Some(_))` the refusal of a filing the next block does not accept.
+pub fn fastlane_primary_filing_form_refusal(
+    data_dir: &Path,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<Option<String>> {
+    match check_fastlane_primary_filing_form(data_dir, transaction) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(Some(error.to_string())),
+        other => other.map(|()| None),
+    }
+}
+
 /// The filing form check at a given next block height; an admission reads
 /// that height once and passes it here and to its dry run.
 pub(crate) fn check_fastlane_primary_filing_form_at(
