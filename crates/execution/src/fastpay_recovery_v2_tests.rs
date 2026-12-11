@@ -10,6 +10,7 @@ mod recovery_v2 {
     use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed, MlDsa65KeyPair};
 
     include!("fastpay_pruning_tests.rs");
+    include!("fastpay_recovery_receipt_pin_tests.rs");
 
     const OBJECT: &str = "recovery-v2-object";
 

@@ -108,6 +108,23 @@ fn keyed_commit_accepts_a_refused_governance_batch_alone() {
     on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RefusedPolicyAlone));
 }
 
+/// On the root-key keyed chain, an issuer account, an asset, a trustline and an
+/// issued payment are committed by transactions; ordered recovery then confirms
+/// a certified issued-asset FastPay transfer (first output issued) paying fee
+/// 1027 from a native input, through the keyed commit.
+#[test]
+fn keyed_commit_burns_a_recovery_confirmed_issued_transfer_fee() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1027), Anchor::IssuedRecovery));
+}
+
+/// On the same root-key keyed chain: the receipts of a native transfer and of
+/// an unwrap confirmed by ordered recovery, and of a direct transfer anchored
+/// by a committed block, each fee 1, pinned byte for byte (id cleared).
+#[test]
+fn recovery_and_direct_fastpay_receipts_are_pinned() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::ReceiptPins));
+}
+
 /// A council-approved storage cancellation whose target activation does not
 /// exist: execution emits one rejected receipt for the record and its
 /// authorization amendment, under the amendment id, beside the direct receipt.
@@ -146,6 +163,11 @@ enum Anchor {
     PolicyChangedReceipt,
     /// `Policy`, first certified with its last receipt id dropped.
     PolicyDroppedReceipt,
+    /// No anchor block: an issued-asset transfer confirmed by ordered recovery,
+    /// after its issuer, asset and trustline are committed.
+    IssuedRecovery,
+    /// No anchor block: recovery and direct FastPay receipts, pinned.
+    ReceiptPins,
 }
 
 impl Anchor {
@@ -342,6 +364,26 @@ fn exercise_epoch_mode(
     }
     let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx.clone());
     assert!(receipt.accepted, "{receipt:?}");
+    if anchor == Anchor::ReceiptPins {
+        exercise_receipt_pins(&genesis, &first, &old, &committee, &keys);
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
+    if anchor == Anchor::IssuedRecovery {
+        exercise_issued_recovery_commit(
+            &genesis,
+            &domain,
+            &first,
+            &root,
+            &old,
+            &deposit_tx,
+            &committee,
+            &keys,
+            keyed_fee.unwrap(),
+        );
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     if keyed_fee.is_none() {
         let mut second_deposit = deposit_tx;
         let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
@@ -1494,6 +1536,447 @@ fn exercise_independent_object(
             .any(|item| item.id == successor_obj.id),
         "cold recovery must consume the persisted SUCCESSOR ObjectKey object"
     );
+}
+
+/// Commits `tx` in one certified transparent block on `dir`, as
+/// `commit_fastlane_primary_for_test`, returning the commit error.
+fn try_commit_fastlane_primary(
+    dir: &Path,
+    label: &str,
+    tx: FastLanePrimaryTransactionV1,
+) -> io::Result<Vec<Receipt>> {
+    admit_fastlane_primary_to_mempool(dir, tx)?;
+    let batch_file = dir.join(format!("{label}.batch.json"));
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: dir.to_path_buf(),
+        batch_file: batch_file.clone(),
+        max_transactions: 1,
+    })?;
+    let certificate_file = certify(dir, &batch_file, BATCH_KIND_TRANSPARENT);
+    apply_batch(ApplyBatchOptions {
+        data_dir: dir.to_path_buf(),
+        batch_file,
+        certificate_file: Some(certificate_file),
+    })
+}
+
+/// One owned transfer order of `key`, signed by the owner and certified by a
+/// quorum of `keys`, valid at `window` (valid from, expires, closes).
+#[allow(clippy::too_many_arguments)]
+fn certified_transfer(
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    key: &signature::SignatureKeyPair,
+    inputs: Vec<OwnedObjectRef>,
+    outputs: Vec<OwnedOutputSpec>,
+    fee: u64,
+    nonce: u64,
+    window: (u64, u64, u64),
+) -> (SignedOwnedTransferOrderV3, OwnedTransferCertificateV3) {
+    let mut order = OwnedTransferOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: Some(1),
+            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: String::new(),
+            valid_from_height: window.0,
+            expires_at_height: window.1,
+            recovery_closes_at_height: window.2,
+        },
+        inputs,
+        outputs,
+        fee,
+        nonce,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+    let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&order);
+    let context = postfiat_execution::OWNED_TRANSFER_CONTEXT_V3;
+    let signed = SignedOwnedTransferOrderV3 {
+        order: order.clone(),
+        owner_pubkey_hex: bytes_to_hex(&key.public_key),
+        owner_signature_hex: bytes_to_hex(
+            &signature::sign(EVERYDAY, &key.private_key, &everyday_lane_context(context, 1), &bytes)
+                .unwrap(),
+        ),
+    };
+    let votes = keys
+        .validators
+        .iter()
+        .take(committee.quorum)
+        .map(|v| OwnedTransferVote {
+            validator_id: v.node_id.clone(),
+            signature_hex: bytes_to_hex(
+                &signature::sign(
+                    signature::SignatureScheme::from_algorithm_id(&v.algorithm_id).unwrap(),
+                    &hex_to_bytes(&v.private_key_hex).unwrap(),
+                    context,
+                    &bytes,
+                )
+                .unwrap(),
+            ),
+        })
+        .collect();
+    let mut cert = OwnedTransferCertificateV3 {
+        order,
+        owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+        owner_signature_hex: signed.owner_signature_hex.clone(),
+        votes,
+    };
+    cert.canonicalize_votes();
+    (signed, cert)
+}
+
+fn recovery_reveal(cert: OwnedTransferCertificateV3) -> FastLanePrimaryTransactionV1 {
+    FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        },
+    }
+}
+
+fn recovery_decision(signed: FastPaySignedOrderV1, height: u64) -> FastLanePrimaryTransactionV1 {
+    FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: height,
+                signed_order: signed,
+                cancel_attestations: vec![],
+            },
+        },
+    }
+}
+
+/// On the keyed root-key chain at `dir`: funds and appoints an issuer account,
+/// creates its asset, sets the holder's trustline and issues 100 to it, all by
+/// committed transactions; wraps the 100 and `fee` native atoms into owned
+/// objects; then reveals and confirms by ordered recovery, in blocks committed
+/// by the keyed engine, a certified transfer of the issued objects (first
+/// output issued) paying `fee` from the native object.
+#[allow(clippy::too_many_arguments)]
+fn exercise_issued_recovery_commit(
+    genesis: &Genesis,
+    domain: &Domain,
+    dir: &Path,
+    root: &RootBackup,
+    wallet: &EverydayBackup,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    fee: u64,
+) {
+    use postfiat_rpc_sdk::root_accounts::{
+        approve_business, approve_payment, sign_root_payment, sign_root_unsigned,
+    };
+    const TX_FEE: u64 = 5000;
+    let store = NodeStore::new(dir);
+    let holder = root.address.to_string();
+    let issuer_root = RootBackup::generate(domain).unwrap();
+    let issuer_wallet = EverydayBackup::generate().unwrap();
+    let issuer = issuer_root.address.to_string();
+    let sequence = |account: &str| store.read_ledger().unwrap().account(account).unwrap().sequence + 1;
+    // A transaction signed by the root key advances the root counter.
+    let root_sequence = |account: &str| {
+        let ledger = store.read_ledger().unwrap();
+        ledger.account(account).unwrap().root_authority.as_ref().unwrap().root_sequence() + 1
+    };
+    let business = |signer: &RootBackup, day: &EverydayBackup, source: &str, op| {
+        let mut tx = crate::storage_commit::quote_asset_for_scheme(
+            genesis,
+            EVERYDAY,
+            source.to_owned(),
+            TX_FEE,
+            root_sequence(source),
+            op,
+        )
+        .unwrap()
+        .unsigned;
+        approve_business(day, &mut tx, 1).unwrap();
+        let signed = sign_root_unsigned(signer, domain, tx).unwrap();
+        commit_control(dir, std::str::from_utf8(&signed).unwrap());
+    };
+    let seq = root_sequence(&holder);
+    let mut payment = RootPayment {
+        account: holder.clone(),
+        epoch: 1,
+        recipient: issuer.clone(),
+        amount: 1_000_000,
+        memos: vec![],
+        everyday_approval: None,
+    };
+    approve_payment(wallet, domain, &mut payment, seq, TX_FEE).unwrap();
+    let signed = sign_root_payment(root, domain, payment, seq, TX_FEE).unwrap();
+    commit_control(dir, std::str::from_utf8(&signed).unwrap());
+    let appoint = sign_control(
+        &issuer_root,
+        domain,
+        Operation::Appoint(issuer_wallet.consent(domain, issuer_root.address, 0).unwrap()),
+        1,
+        0,
+        TX_FEE,
+    )
+    .unwrap();
+    commit_control(dir, std::str::from_utf8(&appoint).unwrap());
+    business(
+        &issuer_root,
+        &issuer_wallet,
+        &issuer,
+        AssetTransactionOperation::AssetCreate(AssetCreateOperation {
+            issuer: issuer.clone(),
+            code: "WRP".into(),
+            version: 1,
+            precision: 0,
+            display_name: "Wrapped".into(),
+            max_supply: None,
+            requires_authorization: false,
+            freeze_enabled: false,
+            clawback_enabled: false,
+        }),
+    );
+    let id = store
+        .read_ledger()
+        .unwrap()
+        .asset_definitions
+        .iter()
+        .find(|a| a.issuer == issuer)
+        .unwrap()
+        .asset_id
+        .clone();
+    business(
+        root,
+        wallet,
+        &holder,
+        AssetTransactionOperation::TrustSet(TrustSetOperation {
+            account: holder.clone(),
+            issuer: issuer.clone(),
+            asset_id: id.clone(),
+            limit: 100,
+            authorized: false,
+            frozen: false,
+            reserve_paid: postfiat_execution::TRUSTLINE_STATE_EXPANSION_FEE,
+        }),
+    );
+    business(
+        &issuer_root,
+        &issuer_wallet,
+        &issuer,
+        AssetTransactionOperation::IssuedPayment(IssuedPaymentOperation {
+            from: issuer.clone(),
+            to: holder.clone(),
+            issuer: issuer.clone(),
+            asset_id: id.clone(),
+            amount: 100,
+        }),
+    );
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
+    for (asset, amount, nonce) in [(id.as_str(), 100, 50), ("PFT", fee, 51)] {
+        let mut tx = template.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.asset = asset.into();
+        signed.deposit.amount_atoms = amount;
+        signed.deposit.nonce = [nonce; 32];
+        signed.deposit.sequence = sequence(&holder);
+        signed.deposit.valid_through_height = store.read_chain_tip().unwrap().height + 5;
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        let receipt = commit_fastlane_primary_for_test(dir, &format!("wrap-{nonce}"), tx);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    let tip = store.read_chain_tip().unwrap().height;
+    let ledger = store.read_ledger().unwrap();
+    let object = |asset: &str, value: u64| {
+        let o = ledger.owned_objects.iter().find(|o| o.asset == asset && o.value == value).unwrap();
+        OwnedObjectRef { id: o.id.clone(), version: o.version }
+    };
+    let output = |value| OwnedOutputSpec { owner_pubkey_hex: public.clone(), asset: id.clone(), value };
+    let (signed, cert) = certified_transfer(
+        committee,
+        keys,
+        &key,
+        vec![object(&id, 100), object("PFT", fee)],
+        vec![output(80), output(20)],
+        fee,
+        52,
+        (tip, tip, tip + 2),
+    );
+    let receipt = commit_fastlane_primary_for_test(dir, "issued-reveal", recovery_reveal(cert));
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CERTIFICATE_REVEALED, "{receipt:?}");
+    let height = tip + 2;
+    let before = native_pft_live_total(&store.read_ledger().unwrap(), &store.read_shielded().unwrap()).unwrap();
+    let options = || NodeOptions { data_dir: dir.to_path_buf() };
+    let burned_before = metrics(options()).unwrap().execution.burned_fee_total;
+    let decision = recovery_decision(FastPaySignedOrderV1::Transfer(signed), height);
+    let receipts = try_commit_fastlane_primary(dir, "issued-confirm", decision).unwrap();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    let receipt = &receipts[0];
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!((receipt.fee_charged, receipt.fee_burned), (fee, fee), "{receipt:?}");
+    assert_eq!(store.read_chain_tip().unwrap().height, height);
+    let ledger = store.read_ledger().unwrap();
+    let after = native_pft_live_total(&ledger, &store.read_shielded().unwrap()).unwrap();
+    assert_eq!(after, before - u128::from(fee));
+    let mut issued: Vec<_> = ledger.owned_objects.iter().filter(|o| o.asset == id).map(|o| o.value).collect();
+    issued.sort_unstable();
+    assert_eq!(issued, [20, 80]);
+    assert_eq!(verify_blocks(options()).unwrap().block_count, usize::try_from(height).unwrap());
+    verify_state(options()).unwrap();
+    // The lifecycle metrics count the burn; with the live supply it accounts for genesis.
+    let burned = metrics(options()).unwrap().execution.burned_fee_total;
+    assert_eq!(burned - burned_before, fee);
+    let supply = u128::from(genesis.expected_native_supply_atoms());
+    assert_eq!(after + u128::from(burned), supply);
+    crate::keyed_ledger::forget_test_parent(dir).unwrap();
+    // A fresh copy replays every block from genesis.
+    let replay = dir.with_file_name("issued-replay");
+    copy_fastpay_node_dir(dir, &replay);
+    let replayed = verify_blocks(NodeOptions { data_dir: replay.clone() }).unwrap();
+    assert_eq!(replayed.block_count, usize::try_from(height).unwrap());
+    crate::keyed_ledger::forget_test_parent(&replay).unwrap();
+}
+
+/// A receipt encoded with its transaction id cleared: the id hashes hedged
+/// signatures and random account keys, so the caller checks it, and the rest
+/// is pinned.
+fn receipt_without_id(mut receipt: Receipt) -> String {
+    receipt.tx_id.clear();
+    serde_json::to_string(&receipt).unwrap()
+}
+
+const PINNED_NATIVE_RECOVERY: &str = r#"{"tx_id":"","accepted":true,"code":"fastpay_recovery_confirmed","message":"FastPay recovery confirmed certified payment","fee_charged":1,"fee_burned":1,"minimum_fee":0,"account_reserve":0,"state_expansion_fee":0}"#;
+const PINNED_UNWRAP_RECOVERY: &str = r#"{"tx_id":"","accepted":true,"code":"fastpay_recovery_confirmed","message":"FastPay recovery confirmed certified payment","fee_charged":1,"fee_burned":1,"minimum_fee":0,"account_reserve":0,"state_expansion_fee":0}"#;
+const PINNED_DIRECT_TRANSFER: &str = r#"{"tx_id":"","accepted":true,"code":"accepted","message":"confirmed direct account order","fee_charged":1,"fee_burned":1,"minimum_fee":0,"account_reserve":0,"state_expansion_fee":0}"#;
+
+/// On the keyed root-key chain at `dir`, after one native wrap of 100: a
+/// native transfer (fee 1) and an unwrap (fee 1), each revealed and confirmed
+/// by ordered recovery on a copy of the ledger, and a direct transfer (fee 1)
+/// applied by validator-0 and anchored by a committed transparent block.
+fn exercise_receipt_pins(
+    genesis: &Genesis,
+    dir: &Path,
+    wallet: &EverydayBackup,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+) {
+    let store = NodeStore::new(dir);
+    let tip = store.read_chain_tip().unwrap().height;
+    let ledger = store.read_ledger().unwrap();
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
+    let input = ledger.owned_objects.iter().find(|o| o.asset == "PFT" && o.value == 100).unwrap();
+    let input = OwnedObjectRef { id: input.id.clone(), version: input.version };
+    let native = |value| OwnedOutputSpec { owner_pubkey_hex: public.clone(), asset: "PFT".into(), value };
+    let run = |state: &mut LedgerState, tx: &FastLanePrimaryTransactionV1, h: u64| {
+        let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(genesis, state, tx, h);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(receipt.tx_id, bytes_to_hex(&tx.tx_id().unwrap().0));
+        receipt
+    };
+
+    let (signed, cert) = certified_transfer(
+        committee, keys, &key, vec![input.clone()], vec![native(99)], 1, 60, (tip, tip, tip + 2),
+    );
+    let mut native_ledger = ledger.clone();
+    run(&mut native_ledger, &recovery_reveal(cert), tip + 1);
+    let decision = recovery_decision(FastPaySignedOrderV1::Transfer(signed), tip + 2);
+    let receipt = run(&mut native_ledger, &decision, tip + 2);
+    assert_eq!(receipt_without_id(receipt), PINNED_NATIVE_RECOVERY);
+
+    let mut order = OwnedUnwrapOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: Some(1),
+            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: String::new(),
+            valid_from_height: tip,
+            expires_at_height: tip,
+            recovery_closes_at_height: tip + 2,
+        },
+        inputs: vec![input.clone()],
+        to_address: RootAddress([37; 32]).to_string(),
+        asset: "PFT".into(),
+        amount: 98,
+        fee: 1,
+        nonce: 62,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+    let context = postfiat_execution::OWNED_UNWRAP_CONTEXT_V3;
+    let bytes = postfiat_execution::owned_unwrap_v3_signing_bytes(&order);
+    let signed = SignedOwnedUnwrapOrderV3 {
+        order: order.clone(),
+        owner_pubkey_hex: public.clone(),
+        owner_signature_hex: bytes_to_hex(
+            &signature::sign(EVERYDAY, &key.private_key, &everyday_lane_context(context, 1), &bytes)
+                .unwrap(),
+        ),
+    };
+    let mut cert = OwnedUnwrapCertificateV3 {
+        order,
+        owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+        owner_signature_hex: signed.owner_signature_hex.clone(),
+        votes: keys
+            .validators
+            .iter()
+            .take(committee.quorum)
+            .map(|v| OwnedUnwrapVote {
+                validator_id: v.node_id.clone(),
+                signature_hex: bytes_to_hex(
+                    &signature::sign(
+                        signature::SignatureScheme::from_algorithm_id(&v.algorithm_id).unwrap(),
+                        &hex_to_bytes(&v.private_key_hex).unwrap(),
+                        context,
+                        &bytes,
+                    )
+                    .unwrap(),
+                ),
+            })
+            .collect(),
+    };
+    cert.canonicalize_votes();
+    let mut unwrap_ledger = ledger.clone();
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Unwrap(cert),
+        },
+    };
+    run(&mut unwrap_ledger, &reveal, tip + 1);
+    let decision = recovery_decision(FastPaySignedOrderV1::Unwrap(signed), tip + 2);
+    let receipt = run(&mut unwrap_ledger, &decision, tip + 2);
+    assert_eq!(receipt_without_id(receipt), PINNED_UNWRAP_RECOVERY);
+
+    let (_, cert) = certified_transfer(
+        committee, keys, &key, vec![input], vec![native(99)], 1, 61, (tip, tip + 1, tip + 3),
+    );
+    let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&cert.order);
+    owned_apply_v3_typed(NodeOptions { data_dir: dir.to_path_buf() }, cert, "validator-0").unwrap();
+    let batch = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(genesis), vec![])
+        .unwrap()
+        .batch;
+    let batch_file = dir.join("direct-transfer.batch.json");
+    atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+    let mut receipts = apply_batch(ApplyBatchOptions {
+        data_dir: dir.to_path_buf(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)),
+        batch_file,
+    })
+    .unwrap();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    let receipt = receipts.remove(0);
+    assert_eq!(receipt.tx_id, digest);
+    assert_eq!(receipt_without_id(receipt), PINNED_DIRECT_TRANSFER);
+    verify_blocks(NodeOptions { data_dir: dir.to_path_buf() }).unwrap();
+    crate::keyed_ledger::forget_test_parent(dir).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
