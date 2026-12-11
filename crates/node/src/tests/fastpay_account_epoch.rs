@@ -108,6 +108,16 @@ fn keyed_commit_accepts_a_refused_governance_batch_alone() {
     on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RefusedPolicyAlone));
 }
 
+/// Condition: on the root-key keyed chain, ordered recovery confirms a certified
+/// issued-asset FastPay transfer (first output issued) whose fee 1027 is paid
+/// from a native input. Observed: the receipt burns 0 while native supply falls
+/// by 1027, so the native supply check used by the keyed commit and by replay
+/// refuses the block.
+#[test]
+fn recovery_confirmed_issued_transfer_burns_no_fee_and_fails_native_supply_check() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1027), Anchor::IssuedRecovery));
+}
+
 /// A council-approved storage cancellation whose target activation does not
 /// exist: execution emits one rejected receipt for the record and its
 /// authorization amendment, under the amendment id, beside the direct receipt.
@@ -146,6 +156,8 @@ enum Anchor {
     PolicyChangedReceipt,
     /// `Policy`, first certified with its last receipt id dropped.
     PolicyDroppedReceipt,
+    /// No anchor block: an issued-asset transfer confirmed by ordered recovery.
+    IssuedRecovery,
 }
 
 impl Anchor {
@@ -342,6 +354,21 @@ fn exercise_epoch_mode(
     }
     let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx.clone());
     assert!(receipt.accepted, "{receipt:?}");
+    if anchor == Anchor::IssuedRecovery {
+        let store = NodeStore::new(&first);
+        exercise_issued_recovery_fee(
+            &genesis,
+            &store,
+            &root,
+            &old,
+            &deposit_tx,
+            &committee,
+            &keys,
+            keyed_fee.unwrap(),
+        );
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
     if keyed_fee.is_none() {
         let mut second_deposit = deposit_tx;
         let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
@@ -1493,6 +1520,146 @@ fn exercise_independent_object(
             .any(|item| item.id == successor_obj.id),
         "cold recovery must consume the persisted SUCCESSOR ObjectKey object"
     );
+}
+
+/// Executes, on the committed keyed root-key ledger, the reveal and the ordered
+/// recovery confirmation of an issued-asset transfer paying `fee` from a native
+/// input, then applies the block native supply check to the confirming receipt.
+/// The issued asset and its trustline are installed in memory, as in
+/// `exercise_issued_owned_custody`: the fixture chain has no issuer account.
+#[allow(clippy::too_many_arguments)]
+fn exercise_issued_recovery_fee(
+    genesis: &Genesis,
+    store: &NodeStore,
+    root: &RootBackup,
+    wallet: &EverydayBackup,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    keys: &ValidatorKeyFile,
+    fee: u64,
+) {
+    let tip = store.read_chain_tip().unwrap().height;
+    let shielded = store.read_shielded().unwrap();
+    let mut ledger = store.read_ledger().unwrap();
+    assert!(ledger.everyday_key_owners.is_some());
+    let holder = root.address.to_string();
+    let issuer = RootAddress([9; 32]).to_string();
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "WRP", 1, 0).unwrap();
+    let id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let mut line = TrustLine::new(&holder, &issuer, &id, 100, 0).unwrap();
+    line.balance = 100;
+    ledger.trustlines.push(line);
+    let run = |state: &mut LedgerState, tx: &FastLanePrimaryTransactionV1, h: u64| {
+        let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(genesis, state, tx, h);
+        assert!(receipt.accepted, "{receipt:?}");
+        receipt
+    };
+    for (asset, amount, nonce) in [(id.as_str(), 100, 50), ("PFT", fee, 51)] {
+        let mut tx = template.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.asset = asset.into();
+        signed.deposit.amount_atoms = amount;
+        signed.deposit.nonce = [nonce; 32];
+        signed.deposit.sequence = ledger.account(&holder).unwrap().sequence + 1;
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        run(&mut ledger, &tx, tip + 1);
+    }
+    let object = |asset: &str, value: u64| {
+        let o = ledger.owned_objects.iter().find(|o| o.asset == asset && o.value == value).unwrap();
+        OwnedObjectRef { id: o.id.clone(), version: o.version }
+    };
+    let output = |asset: &str, value| OwnedOutputSpec {
+        owner_pubkey_hex: public.clone(),
+        asset: asset.into(),
+        value,
+    };
+    let mut order = OwnedTransferOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: Some(1),
+            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: String::new(),
+            valid_from_height: tip + 1,
+            expires_at_height: tip + 2,
+            recovery_closes_at_height: tip + 4,
+        },
+        inputs: vec![object(&id, 100), object("PFT", fee)],
+        outputs: vec![output(&id, 80), output(&id, 20)],
+        fee,
+        nonce: 52,
+        memos: vec![],
+    };
+    order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+    let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&order);
+    let context = postfiat_execution::OWNED_TRANSFER_CONTEXT_V3;
+    let signed = SignedOwnedTransferOrderV3 {
+        order: order.clone(),
+        owner_pubkey_hex: public.clone(),
+        owner_signature_hex: bytes_to_hex(
+            &signature::sign(EVERYDAY, &key.private_key, &everyday_lane_context(context, 1), &bytes).unwrap(),
+        ),
+    };
+    let votes = keys.validators.iter().take(committee.quorum).map(|v| OwnedTransferVote {
+        validator_id: v.node_id.clone(),
+        signature_hex: bytes_to_hex(&signature::sign(
+            signature::SignatureScheme::from_algorithm_id(&v.algorithm_id).unwrap(),
+            &hex_to_bytes(&v.private_key_hex).unwrap(),
+            context,
+            &bytes,
+        ).unwrap()),
+    }).collect();
+    let mut cert = OwnedTransferCertificateV3 {
+        order,
+        owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+        owner_signature_hex: signed.owner_signature_hex.clone(),
+        votes,
+    };
+    cert.canonicalize_votes();
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        },
+    };
+    run(&mut ledger, &reveal, tip + 3);
+    let height = tip + 4;
+    let before = native_pft_live_total(&ledger, &shielded).unwrap();
+    let decision = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: height,
+                signed_order: FastPaySignedOrderV1::Transfer(signed),
+                cancel_attestations: vec![],
+            },
+        },
+    };
+    let receipt = run(&mut ledger, &decision, height);
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!(receipt.fee_burned, 0, "{receipt:?}");
+    let after = native_pft_live_total(&ledger, &shielded).unwrap();
+    assert_eq!(after, before - u128::from(fee));
+    let error = verify_native_pft_transition(height, before, after, std::slice::from_ref(&receipt))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        format!(
+            "block {height} native supply conservation failed: live before {before}, receipt fee burn 0, expected live after {before}, observed {after}"
+        )
+    );
+    eprintln!("{error}");
 }
 
 #[allow(clippy::too_many_arguments)]
