@@ -2733,3 +2733,41 @@ fn filing_form_check_reads_no_tip_on_a_chain_that_cannot_switch() {
         fs::remove_dir_all(parent).unwrap();
     }
 }
+
+/// A store read of the filing form check that fails, even with the kind of a
+/// form refusal, is a store error and not a refusal; an unopenable store is
+/// an error and not a panic.
+#[test]
+fn filing_form_refusal_keeps_store_errors_apart_from_refusals() {
+    let parent = unique_test_dir("form-refusal-store-error");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let mut genesis = Genesis::new("form-refusal-store-error");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = Some(5);
+    registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis,
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+    )
+    .unwrap();
+    let compact = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact: vec![] },
+    };
+    let refused = fastlane_primary_filing_form_refusal(&dir, &compact).unwrap();
+    assert!(refused.is_some_and(|message| message.contains("not active")));
+    crate::lifecycle_queries::NEXT_HEIGHT_READ_FAULT
+        .with(|fault| fault.set(Some(io::ErrorKind::InvalidInput)));
+    let faulted = fastlane_primary_filing_form_refusal(&dir, &compact);
+    crate::lifecycle_queries::NEXT_HEIGHT_READ_FAULT.with(|fault| fault.set(None));
+    assert_eq!(faulted.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    // A NUL byte in the data directory: the integrity key cannot be read.
+    let unopenable = parent.join("no\0de");
+    let opened = std::panic::catch_unwind(|| {
+        fastlane_primary_filing_form_refusal(&unopenable, &compact).map(|_| ())
+    });
+    assert!(opened.expect("no panic").is_err());
+    fs::remove_dir_all(parent).unwrap();
+}

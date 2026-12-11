@@ -2811,10 +2811,18 @@ pub(super) fn replicated_state_root_of_parts(
     }
 }
 
+// A store fault the next height read returns in tests.
+#[cfg(test)]
+std::thread_local! { pub(crate) static NEXT_HEIGHT_READ_FAULT: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) }; }
+
 pub(super) fn next_block_height_from_chain_tip(
     store: &NodeStore,
     genesis: &Genesis,
 ) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Some(kind) = NEXT_HEIGHT_READ_FAULT.with(std::cell::Cell::get) {
+        return Err(io::Error::new(kind, "injected next height read fault"));
+    }
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, genesis)?;
     chain_tip
         .height

@@ -963,24 +963,10 @@ pub fn check_fastlane_primary_filing_form(
     data_dir: &Path,
     transaction: &postfiat_types::FastLanePrimaryTransactionV1,
 ) -> io::Result<()> {
-    let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
-    // A genesis that cannot switch has one form at every height; no tip read,
-    // as the proposer's check.
-    if genesis
-        .root_account_hash
-        .and(genesis.fastpay_compact_recovery_activation_height)
-        .is_none()
-    {
-        return transaction
-            .check_fastpay_filing_form(
-                genesis.root_account_hash.is_some(),
-                postfiat_types::FastPayProfileRules::LEGACY,
-            )
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
+    match fastlane_primary_filing_form_refusal(data_dir, transaction)? {
+        Some(refusal) => Err(io::Error::new(io::ErrorKind::InvalidInput, refusal)),
+        None => Ok(()),
     }
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    check_fastlane_primary_filing_form_at(&genesis, transaction, block_height)
 }
 
 /// The filing form check apart from its store reads: `Err` is a store error,
@@ -989,10 +975,23 @@ pub fn fastlane_primary_filing_form_refusal(
     data_dir: &Path,
     transaction: &postfiat_types::FastLanePrimaryTransactionV1,
 ) -> io::Result<Option<String>> {
-    match check_fastlane_primary_filing_form(data_dir, transaction) {
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(Some(error.to_string())),
-        other => other.map(|()| None),
-    }
+    let store = NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    // A genesis that cannot switch has one form at every height; no tip read,
+    // as the proposer's check.
+    let rules = if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        postfiat_types::FastPayProfileRules::LEGACY
+    } else {
+        genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?)
+    };
+    Ok(transaction
+        .check_fastpay_filing_form(genesis.root_account_hash.is_some(), rules)
+        .err()
+        .map(|refusal| refusal.to_string()))
 }
 
 /// The filing form check at a given next block height; an admission reads
