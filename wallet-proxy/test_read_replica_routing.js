@@ -106,9 +106,9 @@ async function testReadRoutingAndWriteIsolation() {
 
   try {
     // Read methods round-robin across configured read replicas.
-    const t0 = await routing.resolveRpcTarget('account');
+    const t0 = await routing.resolveRpcTarget('account_lines');
     assert.strictEqual(t0.endpoint.validatorId, 'replica-0');
-    const r0 = await routing.rpcForwardLine({ id: 'acc-0', method: 'account', params: {} }, 2000, 'default', t0.endpoint);
+    const r0 = await routing.rpcForwardLine({ id: 'acc-0', method: 'account_lines', params: {} }, 2000, 'default', t0.endpoint);
     assert.strictEqual(r0.endpoint.validatorId, 'replica-0');
     assert.strictEqual(JSON.parse(r0.line).result.served_by, 'replica-0');
 
@@ -145,7 +145,7 @@ async function testReadRoutingAndWriteIsolation() {
     assert.strictEqual(validator1.requests.length, 0);
 
     // readFleetRpcMajority routes REPLICA_READ_METHODS to replicas and preserves unsafe integers.
-    const maj0 = await routing.readFleetRpcMajority('account', { address: 'pf1' });
+    const maj0 = await routing.readFleetRpcMajority('account_lines', { account: 'pf1' });
     assert.strictEqual(maj0.ok, true);
     assert.strictEqual(maj0.source.read_replica, true);
     assert.deepStrictEqual(maj0.source.validators, ['replica-0']);
@@ -154,6 +154,22 @@ async function testReadRoutingAndWriteIsolation() {
     assert.strictEqual(maj1.source.read_replica, true);
     assert.deepStrictEqual(maj1.source.validators, ['replica-1']);
     assert.strictEqual(maj1.result.balance_atoms, '100000000000000001');
+
+    // A replica can be at the same height and still lack a FastPay credit.
+    // Neither a direct account read nor the subscription path can use it.
+    const before = replica0.requests.length + replica1.requests.length;
+    const accountTarget = await routing.resolveRpcTarget('account');
+    assert.ok(accountTarget.endpoint.validatorId.startsWith('validator-'));
+    const direct = await routing.rpcForwardLine(
+      { id: 'post-unwrap', method: 'account', params: { address: 'pf1' } },
+      2000, 'default', accountTarget.endpoint,
+    );
+    assert.ok(JSON.parse(direct.line).result.served_by.startsWith('validator-'));
+    const balance = await routing.readFleetRpcMajority('account', { address: 'pf1' });
+    assert.strictEqual(balance.ok, true);
+    assert.strictEqual(balance.source.fleet_count, 2);
+    assert.strictEqual(balance.source.read_replica, undefined);
+    assert.strictEqual(replica0.requests.length + replica1.requests.length, before);
 
     // owned_objects is NOT a replica read method: it must query the validator fleet.
     const owned = await routing.readFleetRpcMajority('owned_objects', { owner_public_key_hex: 'aa'.repeat(32) });
@@ -305,10 +321,10 @@ async function testReplicaFailoverOnDeclineAndDisconnect() {
       const validatorHitsBefore = validator.requests.length;
 
       // 1) rpcForwardLine failover
-      const target = await routing.resolveRpcTarget('account');
+      const target = await routing.resolveRpcTarget('account_lines');
       assert.strictEqual(target.endpoint.validatorId, 'replica-0');
       const forwarded = await routing.rpcForwardLine(
-        { id: `fwd-${mode}`, method: 'account', params: { address: 'pf1' } },
+        { id: `fwd-${mode}`, method: 'account_lines', params: { account: 'pf1' } },
         2000,
         'default',
         target.endpoint,
@@ -317,7 +333,7 @@ async function testReplicaFailoverOnDeclineAndDisconnect() {
       assert.strictEqual(JSON.parse(forwarded.line).result.source, 'validator');
 
       // 2) readFleetRpcMajority failover
-      const majority = await routing.readFleetRpcMajority('account', { address: 'pf1' });
+      const majority = await routing.readFleetRpcMajority('account_lines', { account: 'pf1' });
       assert.strictEqual(majority.ok, true, `readFleetRpcMajority failed to fail over for ${mode}`);
       assert.strictEqual(majority.result.source, 'validator');
       assert.strictEqual(majority.source.read_replica, undefined);
@@ -329,16 +345,16 @@ async function testReplicaFailoverOnDeclineAndDisconnect() {
     // Non-decline RPC error (e.g., account_not_found) is returned directly from replica without hitting validator.
     replicaMode = 'error:account_not_found';
     const validatorHitsBefore = validator.requests.length;
-    const target = await routing.resolveRpcTarget('account');
+    const target = await routing.resolveRpcTarget('account_lines');
     const forwarded = await routing.rpcForwardLine(
-      { id: 'not-found', method: 'account', params: { address: 'pf-missing' } },
+      { id: 'not-found', method: 'account_lines', params: { account: 'pf-missing' } },
       2000,
       'default',
       target.endpoint,
     );
     assert.strictEqual(forwarded.endpoint.validatorId, 'replica-0');
     assert.strictEqual(JSON.parse(forwarded.line).error.code, 'account_not_found');
-    const majority = await routing.readFleetRpcMajority('account', { address: 'pf-missing' });
+    const majority = await routing.readFleetRpcMajority('account_lines', { account: 'pf-missing' });
     assert.strictEqual(majority.ok, false);
     assert.strictEqual(majority.source.read_replica, true);
     assert.strictEqual(validator.requests.length, validatorHitsBefore);
@@ -346,16 +362,16 @@ async function testReplicaFailoverOnDeclineAndDisconnect() {
     // Silent replica that accepts TCP and never replies times out and fails over promptly.
     replicaMode = 'silent';
     const silentStart = Date.now();
-    const silentTarget = await routing.resolveRpcTarget('account');
+    const silentTarget = await routing.resolveRpcTarget('account_lines');
     const silentForwarded = await routing.rpcForwardLine(
-      { id: 'silent-fwd', method: 'account', params: { address: 'pf1' } },
+      { id: 'silent-fwd', method: 'account_lines', params: { account: 'pf1' } },
       100,
       'default',
       silentTarget.endpoint,
     );
     assert.strictEqual(silentForwarded.endpoint.validatorId, 'validator-0');
     assert.strictEqual(JSON.parse(silentForwarded.line).result.source, 'validator');
-    const silentMajority = await routing.readFleetRpcMajority('account', { address: 'pf1' }, 100);
+    const silentMajority = await routing.readFleetRpcMajority('account_lines', { account: 'pf1' }, 100);
     assert.strictEqual(silentMajority.ok, true);
     assert.strictEqual(silentMajority.result.source, 'validator');
     assert.strictEqual(silentMajority.source.read_replica, undefined);
@@ -418,10 +434,10 @@ async function testSingleUpstreamModeFailoverAndUnsetReplicas() {
   });
 
   try {
-    const target = await routingWithReplica.resolveRpcTarget('account');
+    const target = await routingWithReplica.resolveRpcTarget('account_lines');
     assert.strictEqual(target.endpoint.validatorId, 'replica-0');
     const forwarded = await routingWithReplica.rpcForwardLine(
-      { id: 'single-upstream', method: 'account', params: {} },
+      { id: 'single-upstream', method: 'account_lines', params: {} },
       2000,
       'default',
       target.endpoint,
@@ -432,7 +448,7 @@ async function testSingleUpstreamModeFailoverAndUnsetReplicas() {
 
     // When RPC_READ_REPLICAS is unset, reads go directly to RPC_FLEET validators.
     assert.strictEqual(routingUnset.READ_REPLICAS.length, 0);
-    const unsetTarget = await routingUnset.resolveRpcTarget('account');
+    const unsetTarget = await routingUnset.resolveRpcTarget('account_lines');
     assert.strictEqual(unsetTarget.endpoint.validatorId, 'validator-0');
   } finally {
     routingWithReplica.stopUpstreamRpc();
