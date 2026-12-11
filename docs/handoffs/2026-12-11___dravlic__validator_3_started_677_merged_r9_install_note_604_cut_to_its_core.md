@@ -5,11 +5,11 @@
 
 ## BLUF
 
-`validator-3`'s validator service was stopped cleanly at 00:14 UTC and not started again; its status service kept answering height 1700. I started it at 12:04 UTC and it was level with `validator-1` at 12:15 UTC (height 2189, same tip). [#677](https://github.com/postfiatorg/postfiatl1v2/pull/677) is merged (`bdbb11942`), so `pq-testnet-1-r9` can be built from main; the install note is in block 2. [#685](https://github.com/postfiatorg/postfiatl1v2/pull/685) and [#686](https://github.com/postfiatorg/postfiatl1v2/pull/686) are merged.
+`validator-3`'s validator service was stopped cleanly at 00:14 UTC and not started again; its status service kept answering height 1700. I started it at 12:04 UTC and it was level with `validator-1` at 12:15 UTC (height 2189, same tip); at 12:55 UTC all six validators were at the same height. [#677](https://github.com/postfiatorg/postfiatl1v2/pull/677) is merged (`bdbb11942`), so `pq-testnet-1-r9` can be built from main; the install note is in block 2. [#685](https://github.com/postfiatorg/postfiatl1v2/pull/685) and [#686](https://github.com/postfiatorg/postfiatl1v2/pull/686) are merged.
 
 | # | Work | Part on the map | State | What it needs next |
 |---|---|---|---|---|
-| 1 | `validator-3`: service started, level again | `validator-service`; Network P0s | done at 12:15 UTC; nothing else changed on any validator | nothing |
+| 1 | `validator-3`: service started, level again | `validator-service`; Network P0s | done: level at 12:15 UTC, all six level at 12:55 UTC; nothing else changed on any validator | nothing |
 | 2 | Late attendance relay over the open session, kept sessions, link key in memory ([#677](https://github.com/postfiatorg/postfiatl1v2/pull/677)); install note for `pq-testnet-1-r9` | `networking`, `validator-service`; Network P0s, latency | merged (`bdbb11942`, 12:43 UTC), 18 checks passed on its last head, read again on each fix commit | you or me: build r9 from main and roll it by the note; us: a small follow-up with tests only |
 | 3 | Compact recovery filing, 25 validators and 64 inputs from a genesis switch-on height ([#604](https://github.com/postfiatorg/postfiatl1v2/pull/604)) | `fastpay`, `consensus`; Network P0s, performance | open draft; core only; main merged in; state at 13:00 UTC | us: push, checks on the new head, merge after 14:30 UTC |
 | 4 | Main's lane export identity record after #682 ([#685](https://github.com/postfiatorg/postfiatl1v2/pull/685)) | `release-and-ops`, `bridge-core` | merged (`b899c317f`); main's identity check green on it | nothing |
@@ -23,13 +23,13 @@ State at 13:00 UTC unless a time is named. Of my pull requests only #604 is open
 
 `Task:` none. No pull request: nothing in the code was changed.
 
-Found with a read-only login on `validator-3` (`149.28.63.106`): `postfiat-validator-3.service` was inactive since 2026-12-11 00:14:07 UTC. The stop was clean (stopped by the service manager, result success, exit status 0); no start followed. Its rpc service (`postfiat-validator-3-rpc.service`) and the signer service kept running, which is why its status still read height 1700. The clock was in sync, the disk 49 % used, memory free; the data folder's last validator writes were at 00:14, nothing half done. On the five other hosts I ran only `hostname`.
+Found with a read-only login on `validator-3` (`149.28.63.106`): `postfiat-validator-3.service` was inactive since 2026-12-11 00:14:07 UTC. The stop was clean (stopped by the service manager, result success, exit status 0); no start followed. Its rpc service (`postfiat-validator-3-rpc.service`) and the signer service kept running, which is why its status still read height 1700. The clock was in sync, the disk 49 % used, memory free; the data folder's last validator writes were at 00:14, nothing half done. On the five other hosts I ran only `hostname` and, at 12:55 UTC, the `status` request.
 
-Before (12:03:55 UTC): service inactive, height 1700, tip `49fbb990aa43…`; `validator-1` at height 2180 (both read from the host's local rpc port with a `status` request). Step (12:04:05 UTC): `systemctl start postfiat-validator-3.service`, exit 0, active since 12:04:06. After: height 1715 at 12:04:32, 1956 at 12:08:18 (about 64 blocks a minute), and 2189 at 12:15:47 with tip `90c58f55d48af56a` on both `validator-3` and `validator-1`. The process runs from `/opt/postfiat/releases/pq-testnet-1-r8`. Way back, not needed: `systemctl stop postfiat-validator-3.service`.
+Before (12:03:55 UTC): service inactive, height 1700, tip `49fbb990aa43…`; `validator-1` at height 2180 (both read from the host's local rpc port with a `status` request). Step (12:04:05 UTC): `systemctl start postfiat-validator-3.service`, exit 0, active since 12:04:06. After: height 1715 at 12:04:32, 1956 at 12:08:18 (about 64 blocks a minute), and 2189 at 12:15:47 with tip `90c58f55d48af56a` on both `validator-3` and `validator-1`. The process runs from `/opt/postfiat/releases/pq-testnet-1-r8`. Way back, not needed: `systemctl stop postfiat-validator-3.service`. Between 12:54:44 and 12:55:28 UTC all six answered the `status` request on their local rpc port: validators 0, 1 and 2 at height 2225 with tip `fb2241f9baed`, validators 3, 4 and 5 at 2226 with tip `46451d766f0d` (one block was committed while I read them).
 
 The copy test still stands as the reason the code is not the cause: on six validators of `84a71dad5` (r8) on one test machine, a validator held back during a burst of five FastPay wraps caught up every time, in 40 seconds or less (paused before the burst: 20 s; paused in the middle: about 40 s; stopped and started in the middle: 15 s), also on main `247b96904` (11 s after a restart, 43 blocks behind). No crash, no storage error, no endless catch-up loop. Limits of that test: all six on one machine, the recovery committee switched on at block 1, no pruning.
 
-Not checked: who or what stopped the service; whether new blocks carry six votes; the heights and services of the other four validators; the other five hosts' settings.
+Not checked: which command stopped the service; whether new blocks carry six votes; the services and settings of the other five hosts beyond their height.
 
 ### 2. `networking`, `validator-service`: Network P0s, latency: [#677](https://github.com/postfiatorg/postfiatl1v2/pull/677) and the install note for r9
 
@@ -139,7 +139,7 @@ What only your side can do:
 
 ## Not checked
 
-- `validator-3`: who or what stopped the service; whether new blocks carry six votes; the other validators' services, heights and settings (only `validator-1`'s height was read).
+- `validator-3`: which command stopped the service; whether new blocks carry six votes; the other five hosts' services and settings (their heights were read at 12:55 UTC).
 - #677: a network with r8 and r9 validators together; a return from r9 to r8 on a running network; the 5 s relay deadline on the live machines; the three test gaps in block 2.
 - #604: GitHub's checks on the new head; the node FastPay suites in debug; a 25-validator network under FastPay load with 64-input filings.
 
