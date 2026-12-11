@@ -15,7 +15,7 @@ command -v "$WASM_PACK" >/dev/null 2>&1 || {
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--remap-path-prefix=${HOME}=/build/home"
 
 cd "$REPO_ROOT"
-"$WASM_PACK" build crates/wallet_wasm --target web --out-dir pkg --release "$@"
+"$WASM_PACK" build crates/wallet_wasm --target web --out-dir pkg --release --locked --features new-devnet-accounts "$@"
 
 for destination in wallet-web/src/wasm wallet-extension/wasm; do
   install -m 0644 crates/wallet_wasm/pkg/postfiat_wallet_wasm.js "$destination/"
@@ -24,6 +24,7 @@ for destination in wallet-web/src/wasm wallet-extension/wasm; do
   install -m 0644 crates/wallet_wasm/pkg/postfiat_wallet_wasm_bg.wasm.d.ts "$destination/"
 done
 
+cmp wallet-web/src/wasm/postfiat_wallet_wasm.js wallet-extension/wasm/postfiat_wallet_wasm.js
 cmp wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm \
   wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm
 if strings wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm | grep -Fq "$HOME"; then
@@ -31,4 +32,5 @@ if strings wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm | grep -Fq "$HOME"; 
   exit 1
 fi
 
+node --test wallet-web/src/lib/wasm-fastpay-recovery.test.js
 sha256sum wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm

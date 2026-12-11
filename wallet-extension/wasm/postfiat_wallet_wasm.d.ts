@@ -40,6 +40,104 @@ export function pq_review_payment(action_json: string): string;
 export function random_master_seed(): string;
 
 /**
+ * Validate a 32-byte Option D `pf<64-hex>` address (lowercase or checksummed).
+ */
+export function root_address_is_valid(address: string): boolean;
+
+/**
+ * Sign an initial `AppointEverydayKey` control transaction (sequence 1, epoch 0 -> 1)
+ * using the SLH-DSA-SHA2-256s root key and ML-DSA-87 everyday consent.
+ */
+export function root_wallet_appoint_everyday(chain_id: string, genesis_hash_hex: string, protocol_version: number, root_backup_json: string, everyday_backup_json: string, fee: bigint): any;
+
+/**
+ * Add offline SLH-DSA-SHA2-256s root co-signature to an everyday-signed FastPay owned deposit
+ * for guarded Option D accounts. Accepts either `FastLanePrimaryTransactionV1` or `SignedOwnedDepositV1` JSON.
+ */
+export function root_wallet_cosign_owned_deposit(chain_id: string, genesis_hash_hex: string, protocol_version: number, root_backup_json: string, key_epoch: bigint, signed_deposit_json: string): any;
+
+/**
+ * Deterministically derive the 32-byte X-Wing message-key seed (64 lowercase hex) from an
+ * Option D `RootBackup` using canonical Contract C1 §4.3 HKDF-SHA256
+ * (`salt = chain_id`, `info = "postfiat-l1-v2/message-key/v1"`).
+ * Feed the returned 32-byte seed into `@noble/post-quantum` `ml_kem768_x25519.keygen(seed)`.
+ */
+export function root_wallet_derive_message_key_seed(root_backup_json: string, chain_id: string): string;
+
+/**
+ * Deterministically derive an Option D SLH-DSA-SHA2-256s root account + ML-DSA-87 everyday key
+ * from 32-byte root entropy hex and 32-byte everyday seed hex.
+ */
+export function root_wallet_keygen(chain_id: string, genesis_hash_hex: string, protocol_version: number, root_entropy_hex: string, everyday_seed_hex: string): any;
+
+/**
+ * Sign an Option D asset transaction (e.g. TrustSet, AssetTransfer, bridge exit) using the ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_asset_fields(everyday_backup_json: string, key_epoch: bigint, fields_json: string): any;
+
+/**
+ * Sign a raw `postfiat.message.v1.Envelope` (zero re-serialization) using an Option D
+ * ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`).
+ */
+export function root_wallet_sign_envelope_mldsa87(everyday_backup_json: string, key_epoch: bigint, envelope_input_json: string): any;
+
+/**
+ * Generic escape hatch: sign any Option D everyday transaction family from unsigned JSON.
+ */
+export function root_wallet_sign_everyday_tx(everyday_backup_json: string, key_epoch: bigint, family: string, unsigned_json: string): any;
+
+/**
+ * Sign an Option D FastPay v3 transfer cancellation order with the appointed ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_fastpay_cancel_transfer(everyday_backup_json: string, key_epoch: bigint, order_json: string): any;
+
+/**
+ * Sign an Option D FastPay v3 unwrap cancellation order with the appointed ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_fastpay_cancel_unwrap(everyday_backup_json: string, key_epoch: bigint, order_json: string): any;
+
+/**
+ * Sign an Option D FastPay v3 owned transfer order with the appointed ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_fastpay_transfer(everyday_backup_json: string, key_epoch: bigint, order_json: string): any;
+
+/**
+ * Sign an Option D FastPay v3 owned unwrap order with the appointed ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_fastpay_unwrap(everyday_backup_json: string, key_epoch: bigint, order_json: string): any;
+
+/**
+ * Sign a `postfiat.message.v1.MessageKeyBinding` for an Option D `pf<64-hex>` account using
+ * the appointed ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`, `sender_key_epoch >= 1`).
+ */
+export function root_wallet_sign_message_key_binding(everyday_backup_json: string, key_epoch: bigint, binding_input_json: string): any;
+
+/**
+ * Sign an Option D offer transaction using the ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_offer_fields(everyday_backup_json: string, key_epoch: bigint, fields_json: string): any;
+
+/**
+ * Sign an Option D FastPay owned deposit with the appointed ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_owned_deposit(everyday_backup_json: string, key_epoch: bigint, deposit_json: string): any;
+
+/**
+ * Sign an Option D PaymentV2 (with memos) from explicit fields using the ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_payment_v2(everyday_backup_json: string, key_epoch: bigint, fields_json: string): any;
+
+/**
+ * Sign an Option D native PFT transfer from a fee quote and reviewed intent using the ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_transfer(everyday_backup_json: string, key_epoch: bigint, quote_json: string, intent_json: string): any;
+
+/**
+ * Sign an Option D transfer from explicit fields using the ML-DSA-87 everyday key.
+ */
+export function root_wallet_sign_transfer_fields(everyday_backup_json: string, key_epoch: bigint, fields_json: string): any;
+
+/**
  * Derive only the address from a master seed (no full keygen output).
  */
 export function wallet_address_from_seed(chain_id: string, master_seed_hex: string, account_index: number): string;
@@ -85,6 +183,22 @@ export function wallet_build_credential_create_and_accept(signing_account: strin
  * Build and validate a Pillar 8 `credential_delete` operation payload.
  */
 export function wallet_build_credential_delete(caller: string, credential_id: string): any;
+
+/**
+ * Serialize a witness-free FastPay recovery confirmation decision in compact
+ * (tag 10, `compact = true`) or legacy (tag 7, `compact = false`) form.
+ */
+export function wallet_build_fastpay_recovery_confirmation(transaction_json: string, compact?: boolean | null): string;
+
+/**
+ * Verify collected witnesses and serialize the quorum filing before submission.
+ * `compact` selects compact tags 9/10 (`true`, from
+ * `fastpay_compact_recovery_activation_height`) or legacy tags 6/7 (`false`,
+ * before activation or when unset). Defaults to `false` when omitted so
+ * callers that do not supply activation status never emit compact tags on
+ * pre-activation chains.
+ */
+export function wallet_build_fastpay_recovery_filing(committee_json: string, transaction_json: string, compact?: boolean | null): string;
 
 /**
  * Build and validate a Pillar 8 `issuer_register` operation payload.
@@ -451,6 +565,8 @@ export interface InitOutput {
     readonly wallet_build_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_build_credential_create_and_accept: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_build_credential_delete: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_build_fastpay_recovery_confirmation: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wallet_build_fastpay_recovery_filing: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wallet_build_issuer_register: (a: number, b: number) => [number, number, number];
     readonly wallet_build_nav_fee_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
     readonly wallet_build_nav_fee_schedule_attach: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
@@ -509,6 +625,24 @@ export interface InitOutput {
     readonly wallet_verify_identity_set_bundle: (a: number, b: number) => [number, number, number];
     readonly wallet_verify_nft_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly wallet_verify_nostr_binding_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: bigint) => [number, number, number];
+    readonly root_address_is_valid: (a: number, b: number) => number;
+    readonly root_wallet_appoint_everyday: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: bigint) => [number, number, number];
+    readonly root_wallet_cosign_owned_deposit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number) => [number, number, number];
+    readonly root_wallet_derive_message_key_seed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly root_wallet_keygen: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly root_wallet_sign_asset_fields: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_envelope_mldsa87: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_everyday_tx: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly root_wallet_sign_fastpay_cancel_transfer: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_fastpay_cancel_unwrap: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_fastpay_transfer: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_fastpay_unwrap: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_message_key_binding: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_offer_fields: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_owned_deposit: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_payment_v2: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
+    readonly root_wallet_sign_transfer: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly root_wallet_sign_transfer_fields: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
