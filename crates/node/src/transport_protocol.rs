@@ -223,6 +223,15 @@ pub(super) static LINK_KEY_FILE_READS: Mutex<BTreeMap<PathBuf, usize>> =
 
 /// At most this many parsed link keys are kept; the cache is cleared when
 /// one more would be added. A node signs with one or two.
+/// Inserts of each link key file into the cache.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(super) static LINK_KEY_CACHE_INSERTS: Mutex<BTreeMap<PathBuf, usize>> =
+    Mutex::new(BTreeMap::new());
+
+/// Serializes the tests that observe the process-wide link key cache.
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+pub(super) static LINK_KEY_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(feature = "new-devnet-accounts")]
 const LINK_KEY_CACHE_ENTRIES: usize = 8;
 
@@ -312,7 +321,19 @@ fn load_link_signing_key(
     if !accepts(&entry) {
         return Err("link key differs from genesis registration".into());
     }
-    if let (Some(identity), true) = (identity, entry.signing_key.is_ok()) {
+    // A key that cannot sign is an unusable file: the caller evicts on Err.
+    if let Err(error) = &entry.signing_key {
+        return Err(error.clone());
+    }
+    if let Some(identity) = identity {
+        #[cfg(test)]
+        {
+            *LINK_KEY_CACHE_INSERTS
+                .lock()
+                .unwrap()
+                .entry(path.to_path_buf())
+                .or_default() += 1;
+        }
         let mut cache = link_key_cache();
         if cache.len() >= LINK_KEY_CACHE_ENTRIES && !cache.contains_key(&id) {
             cache.clear();
@@ -559,6 +580,8 @@ pub(super) fn sign_transport_envelope_auth(
         let socket = postfiat_node::registered_validator_signer_for_data_dir(data_dir);
         let (public_key_hex, signature) = if let Some(socket) = socket {
             use postfiat_node::ValidatorSigner;
+            // The socket holds the key: no parsed file key stays in memory.
+            evict_link_signing_keys(&data_dir.join("validator_link_keys.json"), None);
             let key = socket
                 .validator_key(context, Some(signer))
                 .map_err(|e| e.to_string())?;

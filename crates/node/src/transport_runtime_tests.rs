@@ -3878,6 +3878,23 @@ mod link_key_cache_tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
 
+    /// Every test here holds this: they share one process-wide cache, which
+    /// the cap test clears.
+    fn cache_lock() -> std::sync::MutexGuard<'static, ()> {
+        transport_protocol::LINK_KEY_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn inserts(path: &Path) -> usize {
+        transport_protocol::LINK_KEY_CACHE_INSERTS
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn reads(path: &Path) -> usize {
         transport_protocol::LINK_KEY_FILE_READS
             .lock()
@@ -3914,6 +3931,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_second_use_does_not_read_the_link_key_file_again() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-hit", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let first = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -3924,6 +3942,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_replaced_link_key_file_is_read_again() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-replaced", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -3935,6 +3954,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_key_that_no_longer_matches_the_registration_is_refused() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-unregistered", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         // Warm the cache with the registered key, then swap in another one.
@@ -3981,10 +4001,12 @@ mod link_key_cache_tests {
 
     #[test]
     fn an_unregistered_link_key_is_not_cached() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-refused", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let refused = transport_protocol::link_signing_key(&path, "validator-0", |_| false);
         assert!(refused.is_err());
+        assert_eq!(inserts(&path), 0, "a refused key was put into the cache");
         assert!(!cached(&path));
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
         assert_eq!(reads(&path), 2);
@@ -3993,6 +4015,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_key_file_that_loses_its_mode_or_record_is_evicted() {
+        let _cache = cache_lock();
         use std::os::unix::fs::PermissionsExt;
         let fleet = fleet("link-cache-evicted", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
@@ -4013,7 +4036,31 @@ mod link_key_cache_tests {
     }
 
     #[test]
+    fn a_private_key_that_does_not_import_fails_and_is_evicted() {
+        let _cache = cache_lock();
+        let fleet = fleet("link-cache-bad-private", 10_000, false);
+        let path = fleet.dialer.join("validator_link_keys.json");
+        transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
+        assert!(cached(&path));
+        let mut keys: ValidatorKeyFile =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let record = keys
+            .validators
+            .iter_mut()
+            .find(|record| record.node_id == "validator-0")
+            .unwrap();
+        record.private_key_hex = "00".repeat(8);
+        replace(&path, &keys);
+        let error = transport_protocol::link_signing_key(&path, "validator-0", |_| true)
+            .err()
+            .unwrap();
+        assert!(error.contains("private key bytes"), "{error}");
+        assert!(!cached(&path), "the older key stayed in memory");
+    }
+
+    #[test]
     fn a_rewrite_that_keeps_the_mtime_is_read_again() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-same-mtime", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -4031,6 +4078,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn the_cache_is_cleared_when_it_would_hold_a_ninth_key() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-cap", 10_000, false);
         let source = fleet.dialer.join("validator_link_keys.json");
         let keys: ValidatorKeyFile = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
@@ -4047,6 +4095,7 @@ mod link_key_cache_tests {
 
     #[test]
     fn a_link_signature_made_in_the_node_verifies_with_the_provider() {
+        let _cache = cache_lock();
         let fleet = fleet("link-cache-verify", 10_000, false);
         let path = fleet.dialer.join("validator_link_keys.json");
         let key = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
@@ -4229,6 +4278,33 @@ mod validator_session_refusal_tests {
             "the listener kept a session whose answer did not go out"
         );
         drop(stream);
+    }
+
+    #[test]
+    fn a_handler_answer_beyond_the_limit_closes_the_session() {
+        let fleet = production("refusal-oversized-answer");
+        let (mut stream, mut channel) = open(&fleet);
+        OVERSIZED_ANSWERS
+            .lock()
+            .unwrap()
+            .insert(fleet.listener.clone());
+        let sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{sealed}").unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        // Every frame the listener still sends, up to its close.
+        let mut reader = std::io::BufReader::new(&stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let opened = channel.open(line.trim_end(), 1 << 20).unwrap();
+            assert!(!opened.starts_with("stale"), "{opened}");
+            line.clear();
+        }
+        assert!(
+            within(|| fleet.live.load(Ordering::SeqCst) == 0),
+            "the listener kept a session whose answer was cut short"
+        );
     }
 
     #[test]
@@ -4487,6 +4563,70 @@ mod attendance_relay_session_tests {
             .collect::<Vec<_>>();
         assert!(purposes.contains(&SessionPurpose::Round), "{purposes:?}");
         assert!(purposes.contains(&SessionPurpose::Relay), "{purposes:?}");
+    }
+
+    #[test]
+    fn a_stalled_peer_holds_at_most_one_session_relay_within_the_deadline() {
+        let fleet = production("relay-stalled-peer");
+        // Accepts every dial and never answers, holding each connection.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stalled.local_addr().unwrap().port();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&dials);
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in stalled.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let mut topology = fleet.topology.clone();
+        let peer = topology
+            .peers
+            .iter_mut()
+            .find(|peer| peer.node_id == "validator-1")
+            .unwrap();
+        peer.host = "127.0.0.1".into();
+        peer.p2p_port = port;
+        let status = dialer_status(&fleet);
+        let votes = [vote("validator-0", 1)];
+        let bound = Duration::from_millis(LATE_VOTE_RELAY_SESSION_DEADLINE_MS + 3_000);
+        let results = thread::scope(|scope| {
+            let relays = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        let result = transport_late_vote_relay_exchange(
+                            &fleet.dialer,
+                            &topology,
+                            &status,
+                            "validator-1",
+                            &votes,
+                            AttendanceRelayMode::Session,
+                        );
+                        (result, started.elapsed())
+                    })
+                })
+                .collect::<Vec<_>>();
+            relays
+                .into_iter()
+                .map(|relay| relay.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (result, elapsed) in &results {
+            assert!(result.is_err(), "{result:?}");
+            assert!(*elapsed < bound, "a relay waited {elapsed:?}");
+        }
+        let skipped = results
+            .iter()
+            .filter(|(result, _)| {
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.ends_with("still in flight; skipped"))
+            })
+            .count();
+        assert_eq!(skipped, 3, "{results:?}");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "more than one relay dialled");
     }
 
     #[test]

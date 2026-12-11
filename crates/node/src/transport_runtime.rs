@@ -437,6 +437,7 @@ fn with_standalone_transport_request<T>(
             channel: Some(&mut session),
             pending: Vec::new(),
             limit,
+            failed: None,
         };
         return process(&plain, Some(&peer), &mut writer);
     }
@@ -2279,6 +2280,7 @@ fn record_cached_transport_refusal(
             channel: session,
             pending: Vec::new(),
             limit: transport_frame_limit_for_profile(true),
+            failed: None,
         };
         #[cfg(feature = "new-devnet-accounts")]
         let stream = &mut stream;
@@ -2338,6 +2340,11 @@ static REQUEST_LIMITS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new(
 
 /// Test hook: the next request's answer cannot be written (the write half is
 /// shut down first), as when the peer's connection breaks.
+/// Test hook: the next handler's answer starts with a partial line and then
+/// a part beyond the session's answer limit, before the handler writes its own.
+#[cfg(test)]
+static OVERSIZED_ANSWERS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 #[cfg(test)]
 static FAILED_REPLIES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
@@ -2369,6 +2376,11 @@ impl From<&str> for PreHandlerRefusal {
     }
 }
 
+/// The store's writer-busy error, as the RPC service's busy fallback reads it.
+fn transport_store_busy(error: &str) -> bool {
+    error.contains("storage_writer_busy")
+}
+
 fn transport_request_store_and_status(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -2386,7 +2398,7 @@ fn transport_request_store_and_status(
     #[cfg(test)]
     if let Some(error) = REQUEST_ERRORS.lock().unwrap().remove(data_dir) {
         return Err(PreHandlerRefusal {
-            busy: error.starts_with("storage_writer_busy"),
+            busy: transport_store_busy(error),
             error: error.into(),
         });
     }
@@ -2444,10 +2456,12 @@ fn transport_request_store_and_status(
     {
         None
     } else {
-        // The lease fails only when another writer holds the store
-        // (`storage_writer_busy`), which passes on its own.
-        postfiat_node::hold_transactional_store(data_dir)
-            .map_err(|error| PreHandlerRefusal { error, busy: true })?
+        // Only another writer holding the store passes on its own; any
+        // other lease failure is not known to, so it closes the session.
+        postfiat_node::hold_transactional_store(data_dir).map_err(|error| PreHandlerRefusal {
+            busy: transport_store_busy(&error),
+            error,
+        })?
     };
     #[cfg(feature = "keyed-ledger")]
     if check_publication {
@@ -2781,11 +2795,17 @@ fn handle_transport_validator_connection(
             channel: session.as_mut(),
             pending: Vec::new(),
             limit: frame_limit,
+            failed: Some(&reply_failed),
         };
         let mut writer = WriteAfterStoreRelease {
             socket,
             lease: store_lease,
         };
+        #[cfg(test)]
+        if OVERSIZED_ANSWERS.lock().unwrap().remove(&data_dir) {
+            let _ = std::io::Write::write(&mut writer, b"stale ");
+            let _ = std::io::Write::write(&mut writer, &vec![b'x'; frame_limit as usize + 1]);
+        }
         match kind.as_str() {
             TRANSPORT_BATCH_SCHEMA => {
                 match prepare_transport_batch_ack(
@@ -3123,6 +3143,10 @@ fn handle_transport_validator_connection(
                 break;
             }
         }
+        // An answer that did not go out in full leaves the peer out of step.
+        if in_session && reply_failed.get() {
+            break;
+        }
     }
     Ok(())
 }
@@ -3449,10 +3473,30 @@ fn transport_late_vote_relay_exchange(
     }
 }
 
-/// A session relay may have to open the session first (two link-key
-/// signatures); it runs on the broadcast's own thread, never on the round's.
+/// The whole session relay, dial and set-up included, ends by this deadline.
+/// It is longer than the one-shot relay's 2 s because opening the session
+/// waits for the receiver's SLH-DSA reply signature, which a one-shot relay
+/// does not need.
 #[cfg(feature = "new-devnet-accounts")]
-const LATE_VOTE_RELAY_SESSION_TIMEOUT_MS: u64 = 60_000;
+const LATE_VOTE_RELAY_SESSION_DEADLINE_MS: u64 = 5_000;
+
+/// Relays to a target still running: a stalled peer then holds one thread
+/// and one dial, not one per block.
+#[cfg(feature = "new-devnet-accounts")]
+static SESSION_RELAYS_IN_FLIGHT: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+#[cfg(feature = "new-devnet-accounts")]
+struct SessionRelayInFlight((PathBuf, String));
+
+#[cfg(feature = "new-devnet-accounts")]
+impl Drop for SessionRelayInFlight {
+    fn drop(&mut self) {
+        let mut relays = SESSION_RELAYS_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        relays.remove(&self.0);
+    }
+}
 
 #[cfg(feature = "new-devnet-accounts")]
 fn late_vote_relay_on_session(
@@ -3466,17 +3510,24 @@ fn late_vote_relay_on_session(
         .peer(target)
         .ok_or_else(|| format!("target `{target}` is not in topology"))?;
     let address = socket_address(&peer.host, peer.p2p_port);
+    let id = (data_dir.to_path_buf(), target.to_owned());
+    let inserted = SESSION_RELAYS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id.clone());
+    if !inserted {
+        return Err(format!("a relay to `{target}` is still in flight; skipped"));
+    }
+    let _in_flight = SessionRelayInFlight(id);
+    let timeout = LATE_VOTE_RELAY_SESSION_DEADLINE_MS;
     profile_session_exchange(
         SessionPurpose::Relay,
         data_dir,
         topology,
         (&local_status.node_id, target, &address),
         envelope_json,
-        (
-            LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
-            LATE_VOTE_RELAY_SESSION_TIMEOUT_MS,
-        ),
-        None,
+        (timeout, timeout),
+        Some(Instant::now() + Duration::from_millis(timeout)),
         transport_frame_limit(data_dir),
         Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
     )
