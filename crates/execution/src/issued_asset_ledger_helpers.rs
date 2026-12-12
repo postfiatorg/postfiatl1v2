@@ -1439,7 +1439,7 @@ fn issued_asset_supply_with_non_nav_spread(
 ) -> Result<u64, (&'static str, String)> {
     assert_issued_supply_ledger_inventory_complete(ledger);
     // The filter fixes the asset. Only account equality is needed for duplicates.
-    let mut trustline_keys = std::collections::HashSet::new();
+    let mut trustline_keys = std::collections::BTreeSet::new();
     let mut trustline_supply = Some(0_u64);
     for line in ledger
         .trustlines

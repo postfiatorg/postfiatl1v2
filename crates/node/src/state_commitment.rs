@@ -1143,7 +1143,7 @@ fn validate_issued_supply_custody_inventory(
         }
     }
 
-    let mut trustline_keys = std::collections::HashSet::with_capacity(trustlines.len());
+    let mut trustline_keys = std::collections::BTreeSet::new();
     for line in trustlines {
         if !known(&line.asset_id) {
             return Err(io::Error::new(
