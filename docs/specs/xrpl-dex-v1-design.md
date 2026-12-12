@@ -1,339 +1,643 @@
-# XRPL DEX V1 Design
+# Post Fiat DEX V1 — transparent central limit order book
 
-Status: design gate for controlled-testnet feature parity
-Date: 2026-05-20
-Scope: transparent PFT and issued-asset order book design before implementation
+## Document Metadata
 
-This design is the `DEX-001` gate from
-`docs/status/xrpl-feature-parity-burndown.md`. It does not authorize DEX
-execution code by itself. DEX implementation starts only after the matching
-model is benchmarked and the ordering-fairness policy is accepted.
+| Field | Value |
+| --- | --- |
+| Status | Implementation reference for the controlled, authority-validated network. Activation depends on chain configuration. |
+| Baseline Commit | `c845b0632` |
+| Scope | Signed offers, direct PFT and issued-asset books, custody, crossing, fees, admission, replay and reads. |
+| Out of Scope for Testnet-1 | AMM execution, hidden or shielded orders, payment routing through offers, synthetic books and public-market fairness guarantees. |
 
-## V1 Decision
+An `offer_create` locks the entire sell amount, trades against resting offers
+at **their current rates**, then posts the unspent budget and unmet
+target if both are positive.
+A better fill can therefore [raise the resting bid](#price-improvement-and-the-residual).
+A displayed price is no guarantee of a fill, even for a fully funded order.
 
-PostFiat DEX v1 should be a native transparent limit-order book for PFT and
-issued assets. It should not be an AMM, NFT marketplace, shielded DEX,
-cross-chain bridge market, or royalty system.
+This specification describes source behavior, without assuming live activation.
+For the controlled write policy see
+[DEX-003](xrpl-dex-order-fairness-policy.md). All source locations are relative
+to the repository root at the baseline commit.
 
-Atomic settlement templates remain a separate swap toolkit. They are useful for
-negotiated bilateral settlement, but they do not replace an order book because
-they do not provide standing liquidity, book discovery, or deterministic
-crossing.
+## 1. Read an offer from its owner's side
 
-## Non-Goals
+| Field stem | Owner's commitment | Future taker's perspective |
+| --- | --- | --- |
+| `taker_gets` | Sell this asset from locked inventory | Receive it |
+| `taker_pays` | Acquire this asset | Deliver it |
 
-- no shielded or private order flow;
-- no AMM pools;
-- no NFT bids, asks, auctions, or royalties;
-- no issuer clawback or freeze policy changes;
-- no public MEV-resistance claims beyond the concrete ordering policy below;
-- no off-ledger matching engine that can produce consensus-visible fills.
+For a maker selling X for Y, the ask is **remaining Y / remaining X**.
+An incoming buyer of X puts Y in `taker_gets` and X in `taker_pays`.
+The directional key is `{taker_gets_asset_id}->{taker_pays_asset_id}`.
+The legs must differ. Each is literal `PFT` or a 96-character lowercase hexadecimal issued
+asset ID. Two issued assets can trade directly. Symbols in examples stand for
+IDs and all quantities, fees and reserves are in atomic units.
 
-## Asset Model
+`crates/types/src/transactions_validation_helpers.rs:78-84`, `crates/types/src/core_chain.rs:331`, `crates/types/src/market_nav_asset_types.rs:2175-2185`,
+`crates/execution/src/fees_offer_planning.rs:963-969`, `crates/execution/src/fees_offer_planning.rs:1113-1128`.
 
-DEX v1 supports only these asset identifiers:
+### Ledger object
 
-- `PFT`, the native reserve and fee asset;
-- issued-asset ids already defined by the asset/trustline layer.
+| `Offer` fields | Invariant |
+| --- | --- |
+| `offer_id`, `owner`, `owner_sequence`, optional `creation_intent` | Unique 96-hex ID, validated owner text and positive creation sequence. Recompute the ID for the chain. |
+| `taker_gets_asset_id`, `taker_pays_asset_id` | Distinct. Each non-native ID must resolve to an asset definition. |
+| `original_taker_gets_amount`, `original_taker_pays_amount` | Positive `u64` inputs to create, including amounts already traded on entry. |
+| `taker_gets_amount_remaining`, `taker_pays_amount_remaining` | Each `u64` at most its original. Both positive when `open`, both zero when `filled`. |
+| `created_height`, `expiration_height` | Positive creation height. Zero expiry means unlimited, otherwise expiry must exceed creation height. |
+| `reserve_paid`, `state` | An open object requires a positive reserve. Validation recognizes `open`, `filled`, `canceled` and `unfunded`. |
 
-Every offer must trade two different assets. At least one side may be `PFT`;
-issued-asset to issued-asset books are allowed only when both assets already
-exist and the account has the required trustlines.
+`crates/types/src/market_nav_asset_types.rs:2038-2057`, `crates/types/src/market_nav_asset_types.rs:2094-2157`, `crates/types/src/market_nav_asset_types.rs:4824-4848`,
+`crates/types/src/transactions_validation_helpers.rs:94-102`, `crates/types/src/core_chain.rs:131`.
 
-Trustline authorization and freeze state are checked at offer creation and at
-every deterministic fill. A fill that would violate a trustline limit,
-authorization rule, freeze rule, reserve rule, or balance rule is skipped or
-causes the taker transaction to reject, depending on where the violation occurs:
-malformed or unauthorized taker input rejects the transaction, while a maker
-offer that became unfillable is removed with a deterministic `offer_unfunded`
-receipt.
+Terminal records remain addressable. The state commitment encodes both original
+and remaining quantities. Derived indexes group IDs by owner, directional book,
+state and nonzero expiry. The matcher selects from `ledger.offers` directly.
 
-## Offer Object
+`crates/node/src/state_commitment.rs:2795-2846`, `crates/types/src/market_nav_asset_types.rs:4450-4482`, `crates/execution/src/fees_offer_planning.rs:961-978`,
+`crates/node/src/lifecycle_queries.rs:5835-5850`.
 
-Offers are ledger objects. The deterministic id is:
+### Identity and signing
 
-```text
-offer_id = H("postfiat.offer_id.v1", chain_id, owner, owner_sequence)
-```
-
-An offer stores:
-
-- `offer_id`;
-- `owner`;
-- `owner_sequence`;
-- `taker_gets_asset_id`;
-- `taker_gets_amount_remaining`;
-- `taker_pays_asset_id`;
-- `taker_pays_amount_remaining`;
-- `original_taker_gets_amount`;
-- `original_taker_pays_amount`;
-- `created_height`;
-- optional `expiration_height`;
-- `state`: `open`, `filled`, `canceled`, or `unfunded`.
-
-The naming follows XRPL convention from the offer creator's perspective:
-`taker_gets` is what a future taker receives from the offer, and `taker_pays` is
-what a future taker pays to the offer owner.
-
-All amounts are unsigned integers. Price comparison never uses floating point.
-The canonical price is the ratio:
+The ordinary offer ID is the lowercase hex SHA3-384 digest of the following byte
+string. Replace braces with the actual text and decimal sequence. Escapes
+denote a NUL and line feeds, including the last line feed.
 
 ```text
-taker_pays_amount_remaining / taker_gets_amount_remaining
+postfiat.offer_id.v1\0chain_id={chain_id}\nowner={owner}\nowner_sequence={owner_sequence}\n
 ```
 
-Comparisons use checked cross multiplication with a widened integer type. If the
-product cannot fit the deterministic widened type, the offer is malformed and
-rejected before mempool admission.
+`crates/types/src/core_chain.rs:102`, `crates/types/src/market_nav_asset_types.rs:2165-2173`, `crates/types/src/transactions_validation_helpers.rs:496-510`.
 
-## Reserves And Locked Funds
+With a root business authorization that yields an `AccountIntent`, use
+`intent.object_id(b"postfiat.offer.v2")`. The chain hash covers `0x0e`,
+the domain and the decoded intent digest. The intent binds the business bytes
+and mode. An everyday signature alone does not select this object ID.
+Execution checks for a duplicate even if the order would fill completely.
 
-Offer creation is state expansion and must pay a PFT state-expansion fee plus
-maintain a per-offer reserve. The reserve is released when the offer reaches a
-terminal state.
+`crates/types/src/root_accounts/address.rs:13-40`, `crates/types/src/root_accounts/address.rs:114-147`, `crates/types/src/transactions_mempool_receipts.rs:6433-6440`,
+`crates/execution/src/fees_offer_planning.rs:650-661`.
 
-DEX v1 should lock the offer creator's sell-side funds at offer creation. This
-is stricter than a lazy-funded book, but it is the safer controlled-testnet
-choice because it makes replay and mempool admission deterministic:
+The **transaction ID** is separate. Its precedence is root intent ID, enabled
+everyday transaction ID, then the signed preimage hashed under
+`postfiat.offer_transaction.tx_id.v1`
+(`crates/execution/src/tx_hashing.rs:68-75`, `crates/types/src/transactions_mempool_receipts.rs:6426-6440`).
 
-- PFT sell-side funds reduce available native balance while the offer is open;
-- issued sell-side funds reduce available trustline balance while the offer is
-  open;
-- account and trustline read RPC should expose total balance, locked balance,
-  and spendable balance once offers exist.
+## 2. Signed transactions
 
-The ledger may store locked totals directly or derive them from open offers, but
-execution must have one canonical rule for spendable balance. Mempool dry-runs
-must include pending offer locks from the same sender before accepting another
-transaction.
+`SignedOfferTransaction` wraps `unsigned`, `algorithm_id`, `public_key_hex`
+and `signature_hex`. The operation is flattened into `unsigned`. Its string
+tag `operation` must equal `transaction_kind`. The fields below are in
+operation signing order.
 
-## Transactions
+| Operation | Fields | Validation |
+| --- | --- | --- |
+| `offer_create` | `owner`, `taker_gets_asset_id`, `taker_gets_amount`, `taker_pays_asset_id`, `taker_pays_amount`, `expiration_height` | Source equals owner. Minimum one atom per side, maximum `u64::MAX`. Omitted expiry signs as zero. |
+| `offer_cancel` | `offer_id`, `owner` | Source equals owner. One 96-hex ID. Execution requires the same owner and an open object. |
+| `offer_prune_ineligible` | `pruner`, `offer_ids` | Source equals pruner. Supply 1–64 distinct 96-hex IDs, signed in list order, comma-separated. No owner signature required. |
 
-DEX implementation should add versioned signed transaction envelopes for:
+`crates/types/src/transactions_mempool_receipts.rs:6183-6288`, `crates/types/src/transactions_mempool_receipts.rs:6290-6387`, `crates/types/src/core_chain.rs:276-287`,
+`crates/execution/src/fees_offer_planning.rs:843-858`.
 
-- `offer_create`;
-- `offer_cancel`.
+The business preimage starts with `postfiat.offer_transaction.v1` and a
+line feed. Newline-terminated `key=value` fields follow in this order.
 
-`offer_create` fields:
+```text
+chain_id, genesis_hash, protocol_version, address_namespace,
+transaction_kind, signature_algorithm_id, source, fee, sequence,
+operation, operation-specific fields
+```
 
-- `source`;
-- `taker_gets_asset_id`;
-- `taker_gets_amount`;
-- `taker_pays_asset_id`;
-- `taker_pays_amount`;
-- optional `expiration_height`;
-- `fee`;
-- `sequence`.
+Append any everyday intent, then the root witness when present. The signed
+preimage for weight appends `algorithm`, `public_key` and `signature` lines.
+The namespace is `postfiat.address.v1`. Execution checks the chain domain,
+allowed scheme, matching algorithm IDs, signature and signer counter plus one.
 
-`offer_cancel` fields:
+`crates/types/src/transactions_mempool_receipts.rs:6390-6471`, `crates/types/src/core_chain.rs:13`, `crates/execution/src/entrypoints.rs:2701-2822`.
 
-- `source`;
-- `offer_id`;
-- `fee`;
-- `sequence`.
+### Account profiles
 
-No legacy transparent transfer signing bytes may change. Offer signing bytes
-must be versioned, domain-separated, and include `chain_id`, `genesis_hash`,
-`protocol_version`, `address_namespace`, `transaction_kind`, algorithm id,
-source, fee, sequence, and operation fields in canonical order.
+Owner and source fields first pass text validation (nonempty, trimmed, no
+controls, at most 256 bytes). Cryptographic account binding occurs in execution.
+The offer schema itself does not enforce a single address length.
 
-## Matching Order
+| Profile | Binding and sequence |
+| --- | --- |
+| Legacy | `pf` plus 40 lowercase hex digits from the first 20 digest bytes of the signing key. Use the account sequence. |
+| Option D | With `new-devnet-accounts` and a configured root hash, the canonical root address is `pf` plus 64 lowercase hex digits. The SLH-DSA-SHA2-256s root uses the root counter for business operations. An active appointed ML-DSA-87 or SLH-DSA-SHAKE-256s key uses the ordinary counter. |
 
-Matching occurs only during `offer_create`. There is no background matcher.
-Given the taker offer, execution computes the opposing book by canonical pair
-and side, then scans offers in this order:
+`crates/types/src/transactions_validation_helpers.rs:12-28`, `crates/types/src/core_chain.rs:287`, `crates/types/src/transactions_mempool_receipts.rs:6340-6358`,
+`crates/crypto_provider/src/lib.rs:241-244`, `crates/types/src/root_accounts/address.rs:44-64`, `crates/types/src/root_accounts.rs:10-18`,
+`crates/execution/src/entrypoints.rs:271-318`, `crates/execution/src/entrypoints.rs:2118-2159`.
 
-1. best price for the taker;
-2. lower `created_height`;
-3. lower `owner_sequence`;
-4. lexicographic `offer_id` as a final tie-breaker.
+Under Option D a spending guard can require root authority for create and
+cancel. Pruning is exempt from that discretionary check. Everyday spending
+meters the fee plus the entire native sell amount, then separately meters the
+object reserve if a create rests
+(`crates/execution/src/entrypoints.rs:338-357`, `crates/execution/src/entrypoints.rs:2875-2913`).
 
-The maker list is bounded. A single taker transaction may cross at most
-`MAX_DEX_CROSSES_PER_TRANSACTION` offers. The initial value should be 64 unless
-benchmarks in `DEX-002` justify a smaller cap.
+## 3. Funding and eligibility
 
-**Shipped cross-budget and scan caps on `public/main` (`ca25d7d93`, PR `#651`):**
-`crates/types/src/core_chain.rs:276-280` pins `MAX_DEX_CROSSES_PER_TRANSACTION = 64`,
-`MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION = 64`, and
-`MAX_DEX_OFFER_SCAN_PER_TRANSACTION = 128` (`64 + 64`). In `plan_offer_matches`
-(`crates/execution/src/fees_offer_planning.rs:943-1045`), the planner iterates
-over `ledger.offers` (collecting up to `2 * SCAN_LIMIT = 256` qualifying
-crossable indices before selecting and truncating to the best
-`MAX_DEX_OFFER_SCAN_PER_TRANSACTION = 128` candidates for the matching loop),
-and caps inline cancellation of ineligible makers at
-`MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION` (`64`). Before a positive
-`dex_fill_budget_v1_activation_height` (`crates/types/src/core_chain.rs:449`,
-governance parameter `dex_fill_budget_v1_activation_height` at
-`crates/types/src/shielded_bridge_governance.rs:70`,
-`AssetExecutionCompatibility::dex_fill_budget_v1_activation_height` at
-`crates/execution/src/nft_escrow_asset_execution.rs:1496`) activates
-(`h > 0 && block_height >= h`), each eligible candidate consumes one cross
-toward `MAX_DEX_CROSSES_PER_TRANSACTION` (`64`) even if skipped due to
-integer-fill rounding (`eligible_candidates`). Once active, only completed fills
-(`fills.len()`) consume the `64`-cross fill budget, separating completed fills
-from the `128`-candidate matching window; `offer_fee_estimate_with_compatibility`
-(`crates/execution/src/fees_offer_planning.rs:403-448`) shares the same
-activation-height rule while passing `gate_active = false` (ignoring maker
-eligibility during fee estimation, whereas execution passes the active
-eligibility gate).
+The executor stages changes on a ledger clone. It charges the declared fee,
+checks participation and receive capacity, debits the full sell side, plans
+matches, refunds selected ineligible makers and applies fills. It then posts a
+residual or refunds unused inventory. Only a successful operation and final
+offer and asset validation replace the ledger. A later reserve or credit error
+discards earlier staged fills. Section 6 covers a separate block fee claim.
 
-If the taker offer is fully consumed, no new offer object is created. If it is
-partially consumed and still satisfies minimum amount and reserve rules, the
-remaining taker side becomes a new open offer. If the remaining amount rounds to
-zero or violates bounds, the transaction rejects before committing any partial
-fills.
+`crates/execution/src/entrypoints.rs:2824-2949`, `crates/execution/src/fees_offer_planning.rs:628-835`.
 
-## Partial Fills
+| Check | Native PFT | Issued asset |
+| --- | --- | --- |
+| Participation | No trustline or issuer gate | Existing definition and holder line on **each** issued side. The issuer cannot offer its own asset on either side. |
+| Authority | Account authorization and spending policy | An unfrozen line is required. `authorized` must be true when the asset `requires_authorization`. Otherwise the flag is immaterial. |
+| Sell lock | Subtract the entire amount from account balance while preserving the account floor | Subtract the entire amount from line balance. Insufficient free inventory rejects. |
+| Receipt of funds | Checked account credit | Recheck holder, line, authorization, freeze, overflow and remaining limit at credit. |
 
-Partial fills preserve the original price ratio. For each maker offer:
+`crates/execution/src/issued_asset_ledger_helpers.rs:1117-1171`, `crates/execution/src/issued_asset_ledger_helpers.rs:1234-1333`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1370-1384`.
 
-- compute the maximum executable amount from maker remaining and taker
-  remaining;
-- transfer exact integer amounts in both assets;
-- reduce maker and taker remaining amounts proportionally;
-- reject any fill that would require fractional asset units;
-- close the maker offer when either remaining side reaches zero.
+For asset A, sum only amounts denominated in A when computing reserved capacity.
 
-Rounding is deterministic and conservative. The engine must never mint value
-through division. If a proposed partial fill cannot be represented as integer
-asset units without violating the quoted ratio, execution moves to the next
-offer or rejects the taker when no deterministic fill is possible.
+```text
+R(A) = sum(open escrow amount where account is owner or recipient)
+     + sum(own open sell remainder in A)
+     + sum(own open buy remainder in A)
+```
 
-## Fee Accounting
+For an issued purchase, before locking require `balance + R(A) + full requested purchase <= limit`.
+On each issued fill credit require `balance_after + R(A) <= limit` using the
+updated maker quantities. A sell lock preserves room for a refund. A buy
+reservation preserves room for delivery. Only the locked **sell** amount counts
+as offer custody in issued supply. Adding the buy side would count future
+deliveries as existing assets.
 
-Fees are paid in PFT by the transaction source.
+`crates/execution/src/fees_offer_planning.rs:732-759`, `crates/execution/src/issued_asset_ledger_helpers.rs:1281-1296`, `crates/execution/src/issued_asset_ledger_helpers.rs:1335-1368`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1794-1875`, `crates/execution/src/issued_asset_ledger_helpers.rs:1756-1774`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1619-1627`.
 
-`offer_create` fee components:
+The account floor is **10 PFT atoms**, zero for `FEE_COLLECTOR_ADDRESS`.
+Check it after the fee, after a PFT sell lock and after debiting the additional
+**10-atom object reserve** for a residual. A fully executed taker pays no
+object reserve. For a PFT sale of 80 that rests without fills, an ordinary
+account needs at least `fee + 80 + 10 + 10` atoms at entry.
 
-- base transaction fee;
-- state-expansion fee when a residual offer is stored;
-- match-computation fee based on crossed offer count;
-- serialized-weight fee for receipt rows.
+`crates/execution/src/entrypoints.rs:139-152`, `crates/execution/src/entrypoints.rs:2844-2862`, `crates/execution/src/fees_offer_planning.rs:5-11`,
+`crates/execution/src/fees_offer_planning.rs:773-793`, `crates/types/src/core_chain.rs:283`, `crates/execution/src/issued_asset_ledger_helpers.rs:1074-1097`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1123-1141`.
 
-`offer_cancel` fee components:
+### The independent asset gate
 
-- base transaction fee;
-- serialized-weight fee.
+`asset_gate_v1_activation_height` must be set, positive and reached. When
+active, check the incoming owner's issued sale as sender and purchase as
+recipient before the ordinary participation checks. Only `Allow` passes.
+For a resting maker, test the same directions with `OfferFill`. The check
+includes freeze and gated holder eligibility. A missing permissionless line
+can also trigger refusal of unsolicited assets. The gate does not replace
+credit checks or create a trading trustline.
 
-Makers do not pay an execution fee at fill time because the maker already paid
-to create and reserve the offer. There is no protocol spread, royalty, or
-validator reward extraction from trade notional in v1.
+With the gate off, the planner omits the maker eligibility pass. It still
+filters expiry. A failing credit can reject the whole create. With the gate on,
+a failed maker screen queues cancellation instead. A PFT pair inherits the
+issued leg's restrictions. There is no separate membership list for the book.
 
-## Receipts
+`crates/execution/src/nft_escrow_asset_execution.rs:1473-1476`, `crates/execution/src/issued_asset_ledger_helpers.rs:272-284`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:334-387`, `crates/execution/src/issued_asset_ledger_helpers.rs:411-462`, `crates/execution/src/fees_offer_planning.rs:505-550`,
+`crates/execution/src/fees_offer_planning.rs:662-743`, `crates/execution/src/fees_offer_planning.rs:999-1014`.
 
-An accepted `offer_create` receipt includes:
+## 4. Matching order and fill arithmetic
 
-- taker transaction id;
-- optional created offer id;
-- taker source;
-- input pair and amounts;
-- total filled amounts by asset;
-- remaining amounts if a residual offer was created;
-- fill count;
-- deterministic fee charged;
-- receipt code: `accepted`, `filled`, or `partially_filled`.
+Let the incoming owner sell up to `S₀` Y for `T₀` X. Write `S,T` for
+the remaining budget and target. A resting maker offers `G` X and asks
+`P` Y, both measured from **remaining** fields. The following rules apply
+once per create. Only a subsequent create can cross resting liquidity.
 
-Each fill subrecord includes:
+### Select the opposing book
 
-- fill index;
-- maker offer id;
-- maker owner;
-- taker address;
-- asset ids;
-- maker amount sent;
-- taker amount sent;
-- maker offer remaining amounts after the fill;
-- terminal maker state if the offer closes.
+1. Read the entire offer vector. Keep only open, unexpired, reverse-pair
+   offers satisfying `P × T₀ ≤ S₀ × G`. The filter uses the submitted
+   limit throughout this pass. It contains no same-owner exclusion.
+2. Rank by ascending `P/G`, comparing `P₁ × G₂` with `P₂ × G₁`.
+   Both comparisons widen to `u128` and use saturating multiplication.
+   Two `u64` operands always fit, so saturation cannot change the result.
+3. Break ties by ascending `created_height`, `owner_sequence`, lexicographic
+   `offer_id`, then ledger index. Unique IDs make the last fallback redundant
+   on a valid ledger. Two owners at the same height can rank in reverse
+   submission order because their sequences are local.
+4. Whenever the candidate vector reaches 256 indices, partition and retain
+   the best 128. Continue reading. Finally sort and truncate to 128.
+   This bounds candidate storage and evaluation per pass. Discovery still
+   visits every offer, including terminal records.
 
-Rejected receipts must distinguish malformed input, unsupported asset,
-missing trustline, frozen trustline, insufficient unlocked balance,
-insufficient reserve, excessive crosses, and no deterministic integer fill.
+`crates/execution/src/fees_offer_planning.rs:943-978`, `crates/execution/src/fees_offer_planning.rs:1179-1197`, `crates/types/src/market_nav_asset_types.rs:4832-4845`.
 
-## Account History
+### Cross budget and activation
 
-`account_tx` must index DEX activity for both taker and maker accounts.
+| Constant | Value | Effect per planner pass |
+| --- | ---: | --- |
+| `MAX_DEX_CROSSES_PER_TRANSACTION` | 64 | Stop before the next candidate once the applicable counter reaches 64. |
+| `MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION` | 64 | Queue at most 64 gated cancellations. Encountering another ineligible maker breaks the loop. |
+| `MAX_DEX_OFFER_SCAN_PER_TRANSACTION` | 128 | Maximum sorted candidates considered, including integer skips and ineligible makers. |
 
-Rows should include:
+PR #651 (`bf97bbe61`) uses the **earliest present** genesis or governance
+`dex_fill_budget_v1_activation_height`, called `h` below. Governance supplies
+the earliest amendment value. Genesis rejects zero. `Genesis::for_new_chain`
+sets 1. Historical configurations may omit it.
 
-- `transaction_kind`;
-- `tx_role`: `offer_taker`, `offer_maker`, or `offer_cancel`;
-- `offer_id`;
-- `counterparty_offer_id` for maker rows produced by another taker's fill;
-- asset ids;
-- sent and received amounts;
-- fee paid by the row account, if any;
-- receipt code and message;
-- block height, transaction index, and receipt index.
+| At block height `H` | Cross counter | Integer skip |
+| --- | --- | --- |
+| No `h`, `h = 0` or `H < h` | `eligible_candidates` increments before sizing | Costs one cross |
+| `h > 0` and `H ≥ h` | `fills.len()` counts successful fill plans, including partial maker fills | Costs one window position only |
 
-Maker account rows are emitted from fill subrecords even though the maker did
-not submit the taker transaction. This is required for exchange-grade history
-and replay-visible custody reconciliation.
+In both regimes, gated ineligible makers consume window positions and their
+own cancellation budget, never a cross. Reaching 64 cancellations still
+allows a subsequent eligible maker if other budgets permit. Stop also when
+either taker remainder reaches zero. A cap ends the pass normally. It does
+not produce an excessive-crosses rejection or restart at candidate 129.
 
-## RPC And SDK Surface
+`crates/types/src/core_chain.rs:276-281`, `crates/types/src/core_chain.rs:652`, `crates/types/src/core_chain.rs:667-678`, `crates/types/src/core_chain.rs:829-830`,
+`crates/types/src/shielded_bridge_governance.rs:2051-2053`, `crates/node/src/execution_actions.rs:948-951`, `crates/execution/src/nft_escrow_asset_execution.rs:1517-1525`,
+`crates/execution/src/fees_offer_planning.rs:980-1046`.
 
-Read RPC should include:
+**Boundary case.** A 1-for-1 buyer faces 64 makers each selling 3 for 2,
+then a maker selling 1 for 1. The first 64 rank better but require three X
+per lot. Legacy counting leaves the buyer resting. After activation the last
+maker fills. With 128 such skips, the executable maker falls outside the
+window. With 65 executable one-unit makers and a 65-unit buyer, 64 fill and
+one unit remains on each side
+(`crates/execution/src/fee_replay_execution_tests.rs:318-392`, `crates/execution/src/fee_replay_execution_tests.rs:422-471`).
 
-- `offer_info(offer_id)`;
-- `account_offers(account, state?, limit?)`;
-- `book_offers(taker_gets_asset_id, taker_pays_asset_id, limit?)`;
-- DEX-aware `account_tx` rows;
-- `tx` finality with full fill summary.
+### Size one fill
 
-Write and build RPC should include:
+Reduce the maker's current quote to its smallest exact lot. All divisions
+below are integer divisions. The first two bounds on `k` both equal `d`.
 
-- `offer_fee_quote`;
-- `mempool_submit_signed_offer_transaction`;
-- SDK request/response validation for every new method;
-- Python client methods for quote, submit, and read RPC;
-- Python wallet helpers for create/cancel after protocol execution exists.
+```text
+d = gcd(G, P)
+x = G / d                 X delivered per lot
+y = P / d                 Y paid per lot
+k = min(G / x, P / y, T / x, S / y)
 
-Public write RPC remains gated by the existing controlled write-edge policy.
+maker sends a = k × x     taker sends b = k × y
+maker left    = (G − a, P − b)
+taker left    = (S − b, T − a)
+```
 
-## Mempool And Replay
+A zero divisor, zero lot component, zero lots or failed checked product
+returns `None`. Continue to the next maker. Checked subtraction failure
+rejects. There is no fractional transfer or rounding of one side to make
+a trade fit. The planner visits each selected candidate at most once.
 
-Mempool admission must run the same deterministic dry-run as block execution,
-including pending sender sequence, pending locked funds, pending offer closes,
-and max-cross limits. Admission must reject malformed, underfunded,
-under-reserved, unsupported, or over-limit offer transactions before they enter
-the pending set.
+`crates/execution/src/fees_offer_planning.rs:1199-1233`, `crates/execution/src/fees_offer_planning.rs:1009-1036`, `crates/execution/src/fees_offer_planning.rs:1086-1111`.
 
-Archived block replay must reconstruct:
+| Execution invariant | Consequence |
+| --- | --- |
+| `bG = aP` | Each fill trades at the maker rate. A partial maker retains that rate because the remainder is `(d − k) × (x,y)`. |
+| `bT₀ ≤ aS₀` | The taker receives any price improvement on this fill. Summing gives the same bound on the aggregate paid and received during entry. |
+| `0 < a ≤ min(G,T)` and `0 < b ≤ min(P,S)` | Each decrease in locked inventory has an equal counterparty credit. No fractional dust accumulates and no unit is minted by division. |
+| `gcd(G,P) = 1` | Only the whole maker quote fits. For example, 1,000 X for 997 Y cannot deliver 500 X. A worse but executable quote may fill first. |
 
-- open and terminal offer objects;
-- locked balances;
-- book indexes;
-- account history rows for makers and takers;
-- `tx` finality summaries and receipt fill subrecords.
+These follow from the lot bounds and actual paired credits
+(`crates/execution/src/fees_offer_planning.rs:1113-1128`).
+Choosing quantities with a common factor permits more subdivisions at the
+same reduced rate. It cannot subdivide a coprime lot. Even after #651,
+executable depth can be smaller than displayed depth and a crossed book
+can persist.
 
-No wall-clock time participates in offer expiry. Expiry uses ledger height.
+### Price improvement and the residual
 
-## Ordering Fairness And MEV Position
+Suppose the owner offers 1,000 Y for 100 X. A maker sells 22 X for 198 Y.
+The maker receives 9 Y/X, the incoming buyer's limit is 10, and the buyer
+saves 22 Y on this fill.
 
-Controlled-testnet DEX v1 may use deterministic transaction order within a
-finalized batch, but it must not make public fairness or MEV-resistance claims
-from that alone. The consensus rule is:
+| Quantity | Post Fiat result |
+| --- | --- |
+| Buyer after the fill | `S = 1,000 − 198 = 802` Y and `T = 100 − 22 = 78` X |
+| If no more makers fill | Rest **802 Y for 78 X**. Original fields remain 1,000 and 100. All 802 Y stay locked. |
+| Later execution as maker | The resting bid is now `802/78 ≈ 10.282` Y/X. Its smallest lot sells 401 Y for 39 X. A future taker can capture the earlier saving. |
+| If the initial maker instead sells 100 X for 900 Y | Target reached. Return 100 Y, create no object and take no object reserve. |
 
-- validators agree on an exact batch order;
-- execution processes offers in that order;
-- offer crossing inside a transaction uses only deterministic book order;
-- ties never depend on local mempool arrival time.
+The [XRPL example](https://xrpl.org/docs/concepts/tokens/decentralized-exchange)
+rescales 78 remaining units at the original rate to 780. Rust subtracts
+**actual transfers**. In general `S × T₀ − T × S₀` increases by
+`aS₀ − bT₀` per fill. For a positive residual, strict improvement therefore
+raises the resting Y/X bid. The original rate limits entry fills. A later
+residual fill **can exceed that per-unit limit**. Total committed Y
+remains bounded by the original budget.
 
-This is deterministic but not enough for public market fairness. Before public
-DEX claims, `DEX-003` must either accept this as an explicit controlled-network
-tradeoff or replace it with a stronger policy such as frequent batch auction,
-commit-reveal, encrypted order flow, or deterministic multi-validator ordering.
+`crates/execution/src/fees_offer_planning.rs:1015-1049`, `crates/execution/src/fees_offer_planning.rs:774-833`, `crates/execution/src/fees_offer_planning.rs:1183-1223`.
 
-## Implementation Gate
+## 5. Settlement and lifecycle
 
-Before any DEX execution code lands:
+| Result | State transition | Receipt code and ID |
+| --- | --- | --- |
+| No fills, both remainders positive | Store a funded open offer | `accepted`, new ID |
+| Fills, both positive | Store actual remainders and reserve | `partially_filled`, new ID |
+| Fills, either zero | Refund any unused sell amount and omit the taker object | `filled`, no offer ID |
+| Maker reaches zero on either side | Zero both fields, mark `filled`, refund and clear its reserve | Terminal maker state in the fill |
+| Owner cancel | Refund remaining inventory and reserve, mark `canceled` | `accepted`, canceled ID |
+| Successful explicit prune | Cancel and refund every listed object | `accepted`, first listed ID only |
 
-1. `DEX-002` benchmarks must estimate worst-case crossing cost, receipt size,
-   book index update cost, and replay cost for the max-cross cap.
-2. `DEX-003` must freeze the ordering-fairness/MEV policy.
-3. The implementation plan must define protocol types, execution, mempool,
-   fees, receipts, account history, read RPC, SDK, Python wallet helpers,
-   replay tests, and controlled-validator evidence paths.
+A one-atom remainder on each side is valid. There is no additional notional
+minimum, automatic dust sweep or dust rejection. An integer skip leaves the
+maker open. The type allows `unfunded`, but these paths do not emit an
+`offer_unfunded` receipt.
 
-The first implementation slice after those gates should be protocol/state
-types only: deterministic offer ids, offer objects, canonical signing bytes,
-and legacy-safe serialization.
+`crates/execution/src/fees_offer_planning.rs:770-879`, `crates/execution/src/fees_offer_planning.rs:908-939`, `crates/execution/src/fees_offer_planning.rs:1048-1050`,
+`crates/execution/src/fees_offer_planning.rs:1104-1175`.
+
+**Expiry.** Reject a create when `expiration_height != 0` and
+`expiration_height <= H`. Exclude expired makers **before** window selection.
+Expiry alone leaves the open record, lock and reserve intact. The owner may
+cancel it. Once the asset gate is active, any valid pruner can remove it. Explicit
+pruning validates the whole list before mutation and rejects a still-eligible
+unexpired offer. Inline cancellation only reaches unexpired candidates.
+
+`crates/execution/src/fees_offer_planning.rs:644-649`, `crates/execution/src/fees_offer_planning.rs:963-969`, `crates/execution/src/fees_offer_planning.rs:505-512`,
+`crates/execution/src/fees_offer_planning.rs:836-939`, `crates/execution/src/fees_offer_planning.rs:1179-1181`.
+
+**Refunds.** Legacy cancellation leaves the historical amounts on the canceled
+record and clears the reserve. Ordinary issued refunds require an existing line
+and sufficient limit after other reservations. Gated cancellation zeros both
+amounts. Its self-refund bypasses transfer eligibility, can restore a missing
+line with `authorized=false` and can raise the limit to cover the refund and
+other reservations. This exception applies to unlocking, never to a fill.
+
+`crates/execution/src/fees_offer_planning.rs:552-625`, `crates/execution/src/fees_offer_planning.rs:859-873`, `crates/execution/src/issued_asset_ledger_helpers.rs:1173-1232`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:300-306`, `crates/execution/src/issued_asset_ledger_helpers.rs:921-954`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1054-1064`.
+
+**Other custody changes.** An issuer with clawback enabled can target listed
+open sales of the specified holder and asset under the extended clawback
+rules. Drawing from a lock cancels the offer, refunds the PFT reserve and
+credits any unused issued remainder.
+This is separate from matching
+(`crates/execution/src/issued_asset_ledger_helpers.rs:323-332`, `crates/execution/src/nft_escrow_asset_execution.rs:2132-2203`,
+`crates/execution/src/nft_escrow_asset_execution.rs:2236-2307`).
+
+For each fill leg the B23 facility hook moves inventory between wallets on
+the unique opted-in route for that asset and validates the route. No matching
+route means no action. Multiple matches reject. This accounting happens after
+sizing and supplies no other price or liquidity
+(`crates/execution/src/fees_offer_planning.rs:1113-1128`, `crates/execution/src/b23_facility.rs:40-58`, `crates/execution/src/b23_facility.rs:103-120`).
+
+## 6. Fee quote, admission and final execution
+
+### Fee calculation
+
+| Component | PFT atoms |
+| --- | --- |
+| Base | `max(1, ceil(tx_id_preimage_bytes.len() / 512)) + verification` |
+| Verification | Ordinary 0, successor 128. Root business adds 128 plus 0 for no approval, 128 for a successor-length approval, or 1 for any other approval. |
+| Match | One per **estimated fill**, including a partial maker. Skips never incur this fee directly. |
+| Expansion | 10 if a residual is predicted and ordinary ID computation succeeds with no such object, otherwise 0. |
+| Minimum | Saturating sum of base, match and expansion. Cancel and prune have only the base component. |
+
+The source burns the entire signed fee on success. No fee is charged to the
+resting maker at fill. There is no receipt-byte surcharge, notional spread
+or priority tier. The refundable object reserve is separate from expansion.
+
+`crates/execution/src/entrypoints.rs:139-152`, `crates/execution/src/entrypoints.rs:2935-2949`, `crates/execution/src/fees_offer_planning.rs:1-3`,
+`crates/execution/src/fees_offer_planning.rs:381-458`, `crates/types/src/root_accounts.rs:54-78`.
+
+The estimator uses the same fill-budget height as execution but passes
+`gate_active=false`. It counts `plan.fills.len()` even under legacy counting.
+A planning error defaults to zero fills and a predicted residual. The
+expansion check uses the ordinary ID even where execution derives a root
+intent ID. Helpers without compatibility information pass no activation height
+(`crates/execution/src/fees_offer_planning.rs:403-503`).
+
+For example, a single matching maker with a newly frozen issued line can
+look like a complete fill to the estimator. Gated execution can cancel that
+maker and post the taker's entire order. The minimum still includes one
+estimated fill and no expansion, but posting now requires the 10-atom
+reserve. A quote cannot establish affordability or guarantee execution
+(`crates/execution/src/fees_offer_planning.rs:427-448`, `crates/execution/src/fees_offer_planning.rs:761-775`).
+
+### Which ledger is used?
+
+1. **Quote.** `offer_fee_quote` validates the operation, chooses an explicit
+   positive sequence or the next pending sender sequence, and uses the
+   next-height checkpoint through pending offers. It iterates a synthetic
+   signed envelope until the fee covers its own weight. The placeholder uses
+   the default non-root scheme with neither intent nor root witness. The
+   balance projection subtracts the full native sale and predicted reserve.
+   A differently signed envelope can have a different minimum.
+   `crates/node/src/lifecycle_queries.rs:3921-4053`, `crates/node/src/storage_commit.rs:1217-1249`.
+2. **Admission.** Limit signed JSON to 128 KiB. Validate the envelope and
+   domain, enforce pool limits and reject duplicate IDs or pending signer
+   sequences. Reuse or replay the pending families through `Offers`, including
+   other senders' fills, locks and cancellations. A stale entry can fail the
+   checkpoint. Precheck signer and fee, then run the compatibility-aware
+   executor on a clone at the next height. Append only after acceptance and
+   the state-growth check. Refusal burns nothing.
+   `crates/node/src/lifecycle_queries.rs:15-16`, `crates/node/src/mempool_proposals.rs:197-209`, `crates/node/src/mempool_proposals.rs:1401-1494`,
+   `crates/node/src/mempool_proposals.rs:2050-2077`, `crates/node/src/mempool_pending_view.rs:433-509`, `crates/node/src/mempool_pending_view.rs:817-832`.
+3. **Batch selection.** The local builder sorts each sender's offers by
+   sequence within that sender's slots, re-executes candidates and can defer
+   them for sender, transaction-count or byte constraints. Admission buys
+   neither a position nor a reservation in finalized state.
+   `crates/node/src/mempool_proposals.rs:3657-3707`, `crates/node/src/mempool_proposals.rs:3856-3863`, `crates/node/src/mempool_proposals.rs:4197-4204`,
+   `crates/node/src/mempool_proposals.rs:4655-4698`.
+4. **Block and replay.** Use the actual block height, prior state and
+   governance. The transparent input vector ends with offers in batch order.
+   Under the root profile a stable phase sort places key replacements
+   and qualifying guard edits first, root business offers in phase 1 and
+   ordinary offers in phase 2. Preserve
+   order within a phase. A root offer can therefore precede an earlier
+   ordinary offer. Reproduce that order when auditing fills.
+   `crates/node/src/execution_actions.rs:186-222`, `crates/node/src/execution_actions.rs:332-362`, `crates/node/src/execution_actions.rs:428-489`,
+   `crates/node/src/execution_actions.rs:1095-1127`, `crates/node/src/execution_actions.rs:1276-1292`.
+
+**Finality preview exception.** The `_finality` submit handler builds its
+pending view with store compatibility, then runs the candidate through
+`execute_offer_transaction` with `strict()`. That leaves the asset gate and
+governance fill-budget override unset. The genesis fill height still applies.
+A preview rejection can return RPC success with `confirmed=false`, mode
+`mempool-admission-preview` and no block. A passing preview still goes through
+normal admission and a certified round.
+
+`crates/node/src/b23_facility_queries.rs:300-336`, `crates/execution/src/entrypoints.rs:2668-2681`, `crates/execution/src/nft_escrow_asset_execution.rs:1017-1052`,
+`crates/node/src/b23_facility_offer_rpc.rs:63-100`, `crates/node/src/b23_facility_offer_rpc.rs:127-146`.
+
+### Rejections and fee claims
+
+These are execution codes. Malformed JSON and local pool errors can fail
+before a receipt exists. The first failing check determines the code.
+
+| Condition | Representative codes | Source |
+| --- | --- | --- |
+| Malformed fields, tag or signer relation | `bad_offer_transaction_envelope`, `offer_prune_batch_limit_exceeded` | `crates/execution/src/entrypoints.rs:2712-2723` |
+| Domain, signer or counter | `wrong_chain`, `wrong_genesis`, `wrong_protocol_version`, `wrong_address_namespace`, `signature_algorithm_mismatch`, `missing_sender`, `bad_sequence`, `sequence_overflow` | `crates/execution/src/entrypoints.rs:2725-2822` |
+| Fee or native balance | `fee_too_low`, `insufficient_funds`, `below_account_reserve`, `insufficient_reserve` | `crates/execution/src/entrypoints.rs:2824-2862`, `crates/execution/src/issued_asset_ledger_helpers.rs:1074-1096` |
+| Create and identity | `offer_expired`, `bad_offer_id`, `duplicate_offer` | `crates/execution/src/fees_offer_planning.rs:644-661` |
+| Issued participation or funding | `missing_asset`, `unsupported_issuer_offer`, `missing_trustline`, `insufficient_issued_balance` | `crates/execution/src/issued_asset_ledger_helpers.rs:1143-1168` |
+| Ordinary line checks | `trustline_limit_exceeded`, `missing_issuer_authorization`, `frozen_trustline` | `crates/execution/src/issued_asset_ledger_helpers.rs:1335-1384` |
+| Earlier asset gate | `trustline_frozen`, `asset_gate_sender_ineligible`, `asset_gate_recipient_ineligible`, `recipient_refuses_unsolicited_assets` | `crates/execution/src/issued_asset_ledger_helpers.rs:334-462` |
+| Cancel or prune | `missing_offer`, `offer_owner_mismatch`, `offer_not_open`, `asset_gate_not_active`, `offer_still_eligible` | `crates/execution/src/fees_offer_planning.rs:843-929` |
+| Settlement or validation | `offer_fill_underflow`, `balance_overflow`, `issued_balance_overflow`, `invalid_offer_state`, `invalid_asset_state` | `crates/execution/src/fees_offer_planning.rs:1086-1103`, `crates/execution/src/issued_asset_ledger_helpers.rs:1243-1296`, `crates/execution/src/entrypoints.rs:2914-2933` |
+
+Certified transparent execution separately calls `claim_rejected_offer_transaction_fee`.
+From the governed rejection-fee height, a claimable failure can burn the signed
+fee and consume sequence while leaving the trade rejected. The claim rechecks
+intent, guards, domain, signature, authority, sequence, minimum fee and reserve.
+The code gains `tec_`. In particular, `offer_expired` is absent from the
+exclusion list even though `swap_expired` is present. Check `accepted`,
+`fee_burned` and the final code before resubmitting.
+
+`crates/node/src/execution_actions.rs:621-637`, `crates/node/src/execution_actions.rs:898-907`, `crates/execution/src/nft_escrow_asset_execution.rs:1406-1409`,
+`crates/execution/src/rejected_fee_claim.rs:30-50`, `crates/execution/src/rejected_fee_claim.rs:101-109`, `crates/execution/src/rejected_fee_claim.rs:123-204`,
+`crates/execution/src/rejected_fee_claim.rs:220-251`, `crates/execution/src/rejected_fee_claim.rs:564-617`, `crates/types/src/transactions_mempool_receipts.rs:6910`.
+
+## 7. Reads and reconciliation
+
+PR #683 (`247b96904`) added **`account_offers` and `offer_info`** to the
+wallet proxy's public read list. Replica routing and anonymous access are
+separate decisions. The node HTTP read-only list is broader.
+
+| Method and parameters | Wallet proxy public read | Replica list | Result |
+| --- | --- | --- | --- |
+| `offer_info(offer_id)` | Yes | Yes | `found` and optional offer, including terminal records |
+| `account_offers(account, state?, limit?)` | Yes | Yes | All states unless filtered, ascending height, owner sequence and ID |
+| `book_offers(taker_gets_asset_id, taker_pays_asset_id, limit?)` | No | Yes | Open directional offers in price and tie order |
+| `offer_fee_quote(source, operation_json, sequence?)` | Yes | No | Fee components, predicted fills, residual, reserve and projected balances |
+| `account_tx` | Yes | Yes | Account activity including maker rows |
+| `tx` | No | Yes | Finality report with receipt and receipt index |
+
+`wallet-proxy/server.js:413-469`, `wallet-proxy/server.js:2012-2041`, `wallet-proxy/rpc-routing.js:1670-1677`, `crates/node/src/rpc_http_edge.rs:18-114`,
+`crates/node/src/lifecycle_queries.rs:5835-5931`, `crates/node/src/lifecycle_queries.rs:6247-6260`, `crates/node/src/lifecycle_queries.rs:4060-4090`,
+`crates/node/src/rpc_dispatch.rs:3465-3478`, `crates/node/src/rpc_dispatch.rs:1744-1752`.
+
+Both offer lists default to 512 and accept 1–512. Inspect `truncated`.
+`book_offers` filters on open state and pair alone. It can show expired
+or ineligible records. Neither list simulates lot sizing
+(`crates/node/src/block_finality.rs:6342-6363`, `crates/node/src/lifecycle_queries.rs:15`, `crates/node/src/lifecycle_queries.rs:5852-5929`).
+
+`mempool_submit_signed_offer_transaction` and
+`mempool_submit_signed_offer_transaction_finality` take
+`signed_offer_transaction_json` and require proxy authentication.
+Python exposes the reads and wallet helpers `create_offer` (explicit
+`max_fee_atoms`) and `cancel_offer`
+(`crates/node/src/rpc_dispatch.rs:3666-3679`, `crates/node/src/b23_facility_offer_rpc.rs:16-41`, `python/postfiat_rpc/client.py:652-675`, `python/postfiat_rpc/client.py:765-816`,
+`python/postfiat_rpc/wallet.py:3408-3444`, `python/postfiat_rpc/wallet.py:3477-3504`).
+
+### Reconstruct a trade
+
+Use the confirmed transaction's receipt. An absent `offer_fills` means an
+empty vector. Each zero-based `fill_index` identifies the maker ID and owner,
+taker, both sent asset IDs and amounts, both maker remainders and optional
+terminal state. Sum `taker_sends_amount` and `maker_sends_amount` separately.
+Subtract them from the submitted budget and target to recover the immediate
+residual. A later `offer_info` may already reflect further fills.
+
+`crates/types/src/transactions_mempool_receipts.rs:6915-6941`, `crates/types/src/transactions_mempool_receipts.rs:6958-6972`, `crates/execution/src/fees_offer_planning.rs:1162-1175`,
+`crates/node/src/node_types.rs:4072-4095`.
+
+The `offer_taker` history row carries the submitted sale quantity, declared
+fee and computed ID even if no object rested. Its asset ID prefers the issued
+sell side, falling back to the issued buy side for a PFT sale. Do not infer
+the trade price from that row. Each `offer_maker` row carries
+the same transaction ID and transaction index, maker ID, counterparty offer
+ID, fill index and maker sale quantity with fee and sequence zero. The
+cancel role is `offer_cancel`. Prune records the pruner and first ID.
+Use the receipt for both legs and the actual charge. History rows attached
+to `tx` depend on archive availability and are outside the proof ID.
+
+`crates/node/src/block_finality.rs:2596-2678`, `crates/node/src/block_finality.rs:2680-2761`, `crates/types/src/core_chain.rs:284-286`, `crates/node/src/node_types.rs:4089-4095`.
+
+## 8. Bilateral settlement and price discovery
+
+`atomic_settlement_template` builds two reciprocal escrow creates, one PFT
+leg and one issued leg. Owners differ, amounts and sequences are positive,
+and both legs share a nonempty condition, `finish_after` and a positive
+`cancel_after` later than any nonzero finish height. The node quotes each
+escrow separately and returns settlement, condition and escrow identifiers.
+The Python helper submits both creates, waits for both escrows to open, then
+submits separate finishes. The template itself neither locks funds nor
+guarantees that all four transactions commit together.
+
+`crates/types/src/market_nav_asset_types.rs:2188-2234`, `crates/types/src/market_nav_asset_types.rs:2245-2295`, `crates/node/src/lifecycle_queries.rs:4118-4199`,
+`python/postfiat_rpc/wallet.py:2804-2867`.
+
+A separate `SignedAtomicSwapTransaction` handles two reciprocal
+holder-to-holder payments in distinct issued assets. It checks activation, pause, expiry, both authorizations,
+fees and market binding. It commits both legs on one validated ledger clone
+and reports `atomic_swap_legs`. Neither bilateral path queries makers,
+consumes cross budget or produces book fills. They compete for spendable
+balances. Open escrows also consume the issued capacity in section 3.
+
+`crates/types/src/transactions_mempool_receipts.rs:5390-5404`, `crates/execution/src/entrypoints.rs:1668-1681`, `crates/execution/src/entrypoints.rs:1723-1759`, `crates/execution/src/entrypoints.rs:1790-1886`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1794-1844`.
+
+For volume analysis count each book fill once, excluding bilateral legs.
+[Zhu (2014)](https://www.mit.edu/~zhuh/Zhu_darkpool_RFS.pdf) studies trader
+selection and execution risk across lit and dark venues. A negotiated pair
+of escrows has no hidden matching queue. A shift to bilateral settlement
+could change the mix of informed flow and displayed depth. Settlement
+code alone cannot predict the effect on spreads or price discovery. Escrow
+and swap fees follow their own schedules without matching-fee parity
+(`crates/execution/src/fees_offer_planning.rs:248-332`).
+
+## 9. Market design and ordering policy
+
+The institutional rationale is auditable custody and reproducible settlement.
+Validators agree on the block. Where consensus V2 is active, the verifier
+requires a certificate with a precommit quorum artifact
+(`crates/node/src/consensus_v2_finality.rs:673-695`).
+That agreement establishes no fact about which order arrived first.
+
+| Reference | V1 decision and cost |
+| --- | --- |
+| [XRPL funding and trust](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/offers) | Lock the full sale so one balance cannot back overlapping quotes. Require existing lines and respect limits so a trade cannot silently expand an institution's exposure. This ties up capital and needs onboarding. |
+| [XRPL permissioned books](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/permissioned-dexes) | Enforce issuer policy per asset. Reuse each issuer's holder controls across pairs. Validator membership and edge authentication give no book-wide counterparty guarantee. |
+| [XRPL expiration](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/offers#offer-expiration) | Use ledger height instead of the previous ledger's close time. Replay needs only a height, while elapsed lifetime varies with block production. |
+| [XRPL DEX](https://xrpl.org/docs/concepts/tokens/decentralized-exchange) | Exact maker lots make conservation checkable in atoms. They can bypass the best price. Keeping actual residuals accounts for the whole budget but can give back price improvement. |
+| [XRPL AMMs](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/automated-market-makers) | A pure lit CLOB gives each fill a maker and a reconstructible price. It forgoes pooled depth and exposes standing inventory. There is no dark pool or shielded order flow. |
+| [Gould et al., *Limit Order Books*, pp. 2, 7](https://arxiv.org/pdf/1012.0349) | Use rational quotes and maker-specific lots. Height and deterministic tie breakers avoid local clocks but give weaker time priority than an arrival FIFO. Tiny price changes can jump the queue. |
+| [McMenamin et al., *FairTraDEX*, pp. 1, 8](https://arxiv.org/pdf/2202.06384) | Execute sequentially at maker rates without an auction or commit-reveal delay. The block has no uniform clearing price, pro-rata marginal allocation or corresponding protection against value extraction. |
+
+[DEX-003](xrpl-dex-order-fairness-policy.md) prohibits paid priority and
+profit-driven reordering. It calls for a local admission index and FIFO
+subject to validity and sequence, and requires writes to stay disabled
+across multiple edges without a deterministic merge rule. These are operator
+constraints. A proposer can influence inclusion and order, edges can observe
+flow, and latency matters. V1 makes no claim of proposer neutrality, equal
+access, front-running, sandwich or back-running resistance.
+
+`docs/specs/xrpl-dex-order-fairness-policy.md:13-45`, `docs/specs/xrpl-dex-order-fairness-policy.md:64-90`, `docs/specs/xrpl-dex-order-fairness-policy.md:127-146`.
+
+### Post-Testnet-1 gaps
+
+The IDs below are local references for open design questions. They imply
+neither scheduled work nor activation. None is a V1 execution option. See the
+[operation schema](#2-signed-transactions), [candidate filter](#select-the-opposing-book)
+and [fee and execution paths](#6-fee-quote-admission-and-final-execution).
+
+| ID | Absent capability | Consequence for an integrator |
+| --- | --- | --- |
+| DEX-G01 | Conservative fractional-lot rounding | Size against exact lots. Rounding would need a rule for which party bears each indivisible atom. |
+| DEX-G02 | Issuer tick sizes or minimum notional | Fees and reserves make posting costly but still permit one-atom orders and window exhaustion. |
+| DEX-G03 | [Atomic cancel-and-replace](https://xrpl.org/docs/references/protocol/transactions/types/offercreate) | Separate cancel and create each require a fee and sequence. Cancel first risks a gap, create first needs spare inventory. |
+| DEX-G04 | PFT auto-bridging | Direct pairs avoid two-leg execution dependencies. Better synthetic prices and pooled liquidity can be missed. |
+| DEX-G05 | Cross-currency payments consuming offers | Payments transfer the specified asset directly. Trading and paying require separate operations. `crates/execution/src/entrypoints.rs:956-979`, `crates/execution/src/issued_asset_ledger_helpers.rs:771-789` |
+| DEX-G06 | XRPL-style unpredictable ordering or concealed submission | Deterministic ordering simplifies pending simulation but leaves order flow visible to the edge. Reordering or hiding orders would change admission assumptions or disclosure timing. |
+
+## 10. Formal proof boundary
+
+The `c845b0632` tree contains **no `formal/lean/dex-orderbook` package**.
+Check with `git ls-tree -r c845b0632 -- formal/lean/dex-orderbook`.
+The relevant Lean 4 results concern the NAVCoin route inventory hook. They
+are conditional on a valid starting state and successful model transitions.
+
+| Evidence | Exact scope |
+| --- | --- |
+| `NavcoinVault.b23FacilityTransferOfferInventory_preserves_valid` | A modeled wallet debit and credit preserve `RouteState.Valid`, including the native inventory sum. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:547-559`, `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:1265-1303`, `formal/lean/navcoin-vault/NavcoinVault/RouteState.lean:444-458` |
+| `NavcoinVault.step_preserves_valid` and `NavcoinVault.steps_preserves_valid` | Extend preservation to one modeled route action and a finite successful trace. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:1304-1343` |
+| Outside the proof | The model uses `Nat` and differs on absent routes. No Rust refinement, GCD sizing, priority, residual, budget, trustline, fee or MEV theorem follows. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:6-24` |
+
+Section 4 derives the fill identities directly from the Rust operations. Rust regression cases cover
+partial fills, conservation through cancel and rejection, gated pruning, maker
+history and replay. They exercise specific histories.
+
+`crates/execution/src/fee_replay_execution_tests.rs:701-817`, `crates/execution/src/train_a_regression_tests.rs:1002-1063`, `crates/node/src/tests/asset_nft_offer_tests.rs:3100-3185`.
