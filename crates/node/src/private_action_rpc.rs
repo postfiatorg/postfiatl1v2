@@ -100,6 +100,7 @@ fn private_action_submit_request_from_params(
 }
 
 fn private_action_rpc_result(
+    peer: Option<&str>,
     data_dir: &Path,
     method: &str,
     params: &serde_json::Map<String, serde_json::Value>,
@@ -109,7 +110,7 @@ fn private_action_rpc_result(
     };
     if method == "private_action_submit" {
         let request = private_action_submit_request_from_params(params)?;
-        let report = postfiat_node::private_action_submit(data_dir, &request)
+        let report = postfiat_node::private_action_submit_from_peer(data_dir, &request, peer)
             .map_err(|error| private_action_error_parts(&error))?;
         let label = report.record.batch_id.clone();
         Ok((to_value(serde_json::to_value(report))?, label))
@@ -193,7 +194,14 @@ fn run_rpc_serve_private_action(
                 "params must be an object".to_string(),
             )
         })
-        .and_then(|params| private_action_rpc_result(&context.data_dir, &request.method, params));
+        .and_then(|params| {
+            private_action_rpc_result(
+                Some(&context.peer_addr),
+                &context.data_dir,
+                &request.method,
+                params,
+            )
+        });
     match result {
         Ok((value, label)) => success_response(
             &request.id,
@@ -402,7 +410,7 @@ fn run_rpc_private_action(
             return Err("private action request exceeded 1048576 bytes".into());
         }
     }
-    match private_action_rpc_result(data_dir, method, &params) {
+    match private_action_rpc_result(None, data_dir, method, &params) {
         Ok((value, label)) => print_rpc_success(
             id,
             &value,

@@ -69,17 +69,26 @@ impl Default for PqEpoch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PqIndexes {
     pub pairs: u64,
+    // Rebuilt from the same authenticated pages as the serial index.
+    units_by_height: OrdMap<u64, u64>,
     serials: OrdSet<Node>,
     commitments: OrdSet<Node>,
     frozen: OrdMap<(Node, u64), Arc<PqEpoch>>,
     // Completed subtrees never change. Partial right edges at any historical
     // count are obtained by padding these subtrees with the recursive empties.
     nodes: OrdMap<(Node, u64, u8, u32), Node>,
-    ordered_pages: OrdMap<u64, String>,
+    ordered_pages: OrdMap<u64, (String, u64)>,
     pages: OrdMap<(Node, u64, u32), String>,
 }
 
 impl PqIndexes {
+    pub fn accepted_units(&self, height: u64) -> u64 {
+        self.units_by_height.get(&height).copied().unwrap_or(0)
+    }
+    pub fn next_payment_height(&self, height: u64) -> Option<u64> {
+        self.units_by_height.range(height..).next().map(|(h, _)| *h)
+    }
+
     pub fn is_spent(&self, serial: &str) -> bool {
         node(serial).is_ok_and(|s| self.serials.contains(&s))
     }
@@ -87,7 +96,12 @@ impl PqIndexes {
         node(commitment).is_ok_and(|c| self.commitments.contains(&c))
     }
     pub fn page_at(&self, ordinal: u64) -> Option<&str> {
-        self.ordered_pages.get(&ordinal).map(String::as_str)
+        self.ordered_pages
+            .get(&ordinal)
+            .map(|(page, _)| page.as_str())
+    }
+    pub fn payment_height_at(&self, ordinal: u64) -> Option<u64> {
+        self.ordered_pages.get(&ordinal).map(|(_, height)| *height)
     }
     pub fn page_for_output(&self, asset: &str, epoch: u64, index: u32) -> Option<&str> {
         self.pages
@@ -257,6 +271,12 @@ impl PqPool {
         state.exits = state.exits.checked_add(pair.exit.into()).ok_or("pq_exit")?;
         state.fees = state.fees.checked_add(pair.fee.into()).ok_or("pq_fee")?;
         let mut next = self.clone();
+        let units = self
+            .indexes
+            .accepted_units(pair.height)
+            .checked_add(crate::pq_proof_quota::weights(pair.kind).0)
+            .ok_or("pq_meter_overflow")?;
+        next.indexes.units_by_height.insert(pair.height, units);
         next.head.pairs = self.head.pairs.checked_add(1).ok_or("pq_pair_count")?;
         for serial in serials {
             next.indexes.serials.insert(serial);
@@ -318,7 +338,7 @@ impl PqPool {
         head.last_page = page.clone();
         next.indexes
             .ordered_pages
-            .insert(self.head.pairs, page.clone());
+            .insert(self.head.pairs, (page.clone(), pair.height));
         next.indexes
             .pages
             .insert((asset, pair.epoch, pair.first_index / 2), page);

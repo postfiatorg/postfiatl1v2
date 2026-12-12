@@ -18,8 +18,7 @@ pub const COBALT_VALIDATOR_UPDATE_DECISION_CERTIFICATE_SCHEMA_V1: &str =
     "postfiat.cobalt_validator_update_decision_certificate.v1";
 pub const COBALT_AUTHORITY_TRANSITION_ACTIVATE: &str = "activate_cobalt";
 pub const COBALT_AUTHORITY_TRANSITION_ROLLBACK: &str = "rollback_to_foundation";
-pub const COBALT_AUTHORITY_SCOPE_VALIDATOR_TRUST_V1: &str =
-    "validator_trust_evolution_v1";
+pub const COBALT_AUTHORITY_SCOPE_VALIDATOR_TRUST_V1: &str = "validator_trust_evolution_v1";
 pub const GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT: &str =
     "bridge_verification_activation_height";
 pub const GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT: &str =
@@ -35,8 +34,7 @@ pub const VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2: &str =
     "postfiat.vault_bridge.route_profile_activation.v2";
 pub const VAULT_BRIDGE_ROUTE_PROFILE_RECORD_SCHEMA_V1: &str =
     "postfiat.vault_bridge.route_profile_record.v1";
-pub const GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT: &str =
-    "atomic_swap_activation_height";
+pub const GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT: &str = "atomic_swap_activation_height";
 /// Height from which an authenticated, correctly sequenced transaction that a
 /// certified transparent block rejects for an effect-level reason still pays
 /// its fee (burned) and consumes its sequence (`tec_` receipt codes).
@@ -44,8 +42,7 @@ pub const GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT: &str =
     "rejected_tx_fee_activation_height";
 /// Height from which the `account_set` require-memo flag, `issued_payment_v2`
 /// and the destination-memo check on covered payments are active.
-pub const GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT: &str =
-    "require_memo_activation_height";
+pub const GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT: &str = "require_memo_activation_height";
 /// Execution gates for the three rules above. Release 6.4 never applied the
 /// original kinds after the 2026-11-12 rollout, so execution reads only these
 /// v2 kinds: unset means off, and the original kinds stay parseable and stored
@@ -64,8 +61,7 @@ pub const GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_fee_v1_activation_height";
 pub const GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT: &str =
     "nft_scaling_v1_activation_height";
-pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
-    "asset_gate_v1_activation_height";
+pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str = "asset_gate_v1_activation_height";
 pub const GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT: &str =
     "dex_fill_budget_v1_activation_height";
 /// Orchard deposit binding gate (one-way, earliest committed height wins): from
@@ -268,10 +264,8 @@ pub const ASSET_ORCHARD_EGRESS_POLICY_ID_MAX_BYTES: usize = 31;
 /// default, so historical blocks replay unchanged.
 pub const GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT: &str =
     "recipient_format_activation_height";
-pub const GOVERNANCE_KIND_STORAGE_COMMITMENT_ACTIVATION: &str =
-    "storage_commitment_activation";
-pub const GOVERNANCE_KIND_STORAGE_COMMITMENT_CANCELLATION: &str =
-    "storage_commitment_cancellation";
+pub const GOVERNANCE_KIND_STORAGE_COMMITMENT_ACTIVATION: &str = "storage_commitment_activation";
+pub const GOVERNANCE_KIND_STORAGE_COMMITMENT_CANCELLATION: &str = "storage_commitment_cancellation";
 pub const STORAGE_COMMITMENT_ACTIVATION_SCHEMA_V1: &str =
     "postfiat.storage_commitment_activation.v1";
 pub const STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1: &str =
@@ -626,12 +620,20 @@ pub struct AssetOrchardIngressV2ActionPayload {
 
 /// Archive-only V1 includes the public note opening in its delivery commitment.
 pub fn historical_asset_orchard_delivery(
-    hash: root_accounts::ChainHash, pool: &str, asset: &str, amount: u64, commitment: &str,
-    ciphertext: &str, note: &AssetOrchardIngressNote,
+    hash: root_accounts::ChainHash,
+    pool: &str,
+    asset: &str,
+    amount: u64,
+    commitment: &str,
+    ciphertext: &str,
+    note: &AssetOrchardIngressNote,
 ) -> String {
     let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, note))
         .expect("serializable historical Orchard fields");
-    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.historical-delivery.v1\0", &fields]))
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[
+        b"postfiat.account.orchard.historical-delivery.v1\0",
+        &fields,
+    ]))
 }
 
 /// The signed burn commits to every note-delivery field independently of its witnesses.
@@ -646,7 +648,9 @@ pub fn asset_orchard_account_delivery(
 ) -> String {
     let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, opening))
         .expect("serializable Orchard delivery fields");
-    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &fields]))
+    postfiat_crypto_provider::bytes_to_hex(
+        &hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &fields]),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1137,7 +1141,9 @@ impl VaultBridgeRouteProfileActivationV1 {
         if self.profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
             && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2
         {
-            return Err("Arc route activation requires bootstrap-bound authorization v2".to_string());
+            return Err(
+                "Arc route activation requires bootstrap-bound authorization v2".to_string(),
+            );
         }
         self.validate_for_replay()
     }
@@ -1171,8 +1177,9 @@ impl VaultBridgeRouteProfileActivationV1 {
                     || state.token_address != self.profile.token_address
                     || state.token_runtime_code_hash != self.profile.token_runtime_code_hash
                 {
-                    return Err("Tier-4 route finality bootstrap does not match route profile"
-                        .to_string());
+                    return Err(
+                        "Tier-4 route finality bootstrap does not match route profile".to_string(),
+                    );
                 }
             }
             (
@@ -1185,7 +1192,9 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
-                if state.deposit_refunds_enabled && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
+                if state.deposit_refunds_enabled
+                    && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2
+                {
                     return Err("Arc refunds require a bootstrap-bound route amendment".into());
                 }
                 let expected_route_binding =
@@ -1209,16 +1218,15 @@ impl VaultBridgeRouteProfileActivationV1 {
                 return Err("Arc Tier-4 route activation requires a finality bootstrap".to_string());
             }
             (_, Some(_), _) | (_, _, Some(_)) => {
-                return Err("non-Tier-4 route activation cannot carry a finality bootstrap"
-                    .to_string());
+                return Err(
+                    "non-Tier-4 route activation cannot carry a finality bootstrap".to_string(),
+                );
             }
             (_, None, None) => {}
         }
         if let Some(state) = self.beacon_finality_bootstrap.as_ref() {
             if self.profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-                return Err(
-                    "beacon finality bootstrap requires an sp1-groth16 route".to_string()
-                );
+                return Err("beacon finality bootstrap requires an sp1-groth16 route".to_string());
             }
             // Decode/authenticate historical envelopes without admitting an
             // anchor missing the committee. Execution still validates the anchor
@@ -1233,17 +1241,15 @@ impl VaultBridgeRouteProfileActivationV1 {
                 || state.token_address != self.profile.token_address
                 || state.route_binding != expected_route_binding
             {
-                return Err(
-                    "beacon finality bootstrap does not match route profile".to_string()
-                );
+                return Err("beacon finality bootstrap does not match route profile".to_string());
             }
         }
         let expected_kind = if self.schema == VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
             vault_bridge_arc_route_amendment_kind_v2(
                 &self.profile,
-                self.arc_finality_bootstrap.as_ref().ok_or_else(|| {
-                    "route activation v2 requires an Arc bootstrap".to_string()
-                })?,
+                self.arc_finality_bootstrap
+                    .as_ref()
+                    .ok_or_else(|| "route activation v2 requires an Arc bootstrap".to_string())?,
             )?
         } else if let Some(state) = self.beacon_finality_bootstrap.as_ref() {
             vault_bridge_beacon_route_amendment_kind_v2(&self.profile, state)?
@@ -1304,8 +1310,14 @@ impl VaultBridgeRouteProfileRecordV1 {
             profile: activation.profile.clone(),
             governance_amendment_id: activation.amendment.amendment_id.clone(),
             authorized_height,
-            arc_bootstrap_hash: if activation.schema == VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
-                activation.arc_finality_bootstrap.as_ref().map(arc_bootstrap_hash_v2).transpose()?
+            arc_bootstrap_hash: if activation.schema
+                == VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2
+            {
+                activation
+                    .arc_finality_bootstrap
+                    .as_ref()
+                    .map(arc_bootstrap_hash_v2)
+                    .transpose()?
             } else {
                 None
             },
@@ -1565,7 +1577,9 @@ impl StorageCommitmentCancellationRecordV1 {
             ("reason", self.reason.as_str()),
         ] {
             if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
-                return Err(format!("storage commitment cancellation {label} is invalid"));
+                return Err(format!(
+                    "storage commitment cancellation {label} is invalid"
+                ));
             }
         }
         if self.protocol_version == 0 || self.cancellation_height == 0 {
@@ -1711,9 +1725,10 @@ impl GovernanceState {
             .iter()
             .rev()
             .find(|activation| {
-                !self.storage_commitment_cancellations.iter().any(|cancellation| {
-                    cancellation.activation_id == activation.activation_id
-                })
+                !self
+                    .storage_commitment_cancellations
+                    .iter()
+                    .any(|cancellation| cancellation.activation_id == activation.activation_id)
             })
     }
 
@@ -1744,8 +1759,7 @@ impl GovernanceState {
             .iter()
             .rev()
             .find(|amendment| {
-                amendment.kind
-                    == GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
+                amendment.kind == GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
             })
             .map(|amendment| u64::from(amendment.value))
     }
@@ -1766,8 +1780,7 @@ impl GovernanceState {
         self.amendments
             .iter()
             .filter(|amendment| {
-                amendment.kind
-                    == GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT
+                amendment.kind == GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT
             })
             .map(|amendment| u64::from(amendment.value))
             .min()
@@ -1896,11 +1909,9 @@ impl GovernanceState {
         let active = self.active_vault_bridge_route_profile(&profile.asset_id, current_height)?;
         let (active_policy_hash, amendment) =
             self.active_vault_bridge_route_policy_hash(&profile.asset_id, current_height)?;
-        if active.profile != *profile || active_policy_hash != profile.profile_hash()?
-        {
+        if active.profile != *profile || active_policy_hash != profile.profile_hash()? {
             return Err(
-                "vault bridge route profile does not match the active governed profile"
-                    .to_string(),
+                "vault bridge route profile does not match the active governed profile".to_string(),
             );
         }
         Ok(amendment)
@@ -1965,21 +1976,29 @@ impl GovernanceState {
     }
 
     /// The governed committee table of `genesis`'s external lanes.
-    pub fn external_lane_committees(&self, genesis: &crate::Genesis) -> crate::ExternalLaneCommittees {
+    pub fn external_lane_committees(
+        &self,
+        genesis: &crate::Genesis,
+    ) -> crate::ExternalLaneCommittees {
         crate::ExternalLaneCommittees::from_amendments(genesis.external_lanes(), |lane_id| {
             self.external_lane_committee_amendments(lane_id)
         })
     }
 
     /// The governed release cap table of `genesis`'s external lanes.
-    pub fn external_lane_release_caps(&self, genesis: &crate::Genesis) -> crate::ExternalLaneReleaseCaps {
+    pub fn external_lane_release_caps(
+        &self,
+        genesis: &crate::Genesis,
+    ) -> crate::ExternalLaneReleaseCaps {
         crate::ExternalLaneReleaseCaps::from_amendments(genesis.external_lanes(), |lane_id| {
             self.external_lane_release_cap_amendments(lane_id)
         })
     }
 
     pub fn yolo_target_activation_height(&self) -> Option<u64> {
-        self.amendments.iter().rev()
+        self.amendments
+            .iter()
+            .rev()
             .find(|a| a.kind == GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT)
             .map(|a| u64::from(a.value))
     }
@@ -2043,9 +2062,7 @@ impl GovernanceState {
         )
     }
     pub fn pfusdc_arc_recovery_v1_activation_height(&self) -> Option<u64> {
-        self.earliest_amendment_value(
-            GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
-        )
+        self.earliest_amendment_value(GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT)
     }
 
     pub fn dex_fill_budget_v1_activation_height(&self) -> Option<u64> {
@@ -2110,9 +2127,7 @@ impl GovernanceState {
     }
 
     pub fn navcoin_valuation_scale_v1_activation_height(&self) -> Option<u64> {
-        self.earliest_amendment_value(
-            GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
-        )
+        self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later
@@ -2235,7 +2250,11 @@ impl GovernanceState {
         }
         self.amendments.iter().rev().find_map(|a| {
             let fee = pq_rehearsal_fee(&a.kind)?;
-            if !a.paused && a.value != 0 && height >= a.activation_height && height >= u64::from(a.value) {
+            if !a.paused
+                && a.value != 0
+                && height >= a.activation_height
+                && height >= u64::from(a.value)
+            {
                 Some(fee)
             } else {
                 None
@@ -2244,7 +2263,11 @@ impl GovernanceState {
     }
 
     pub fn pq_rehearsal_active(
-        &self, chain: &str, genesis: &str, protocol: u32, height: u64,
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
     ) -> bool {
         self.pq_schedule_at(height).is_some_and(|a| {
             a.chain_id == chain
@@ -2259,7 +2282,11 @@ impl GovernanceState {
 
     /// True if the PQ pool was ever activated on this chain at or before `height`.
     pub fn pq_ever_activated_by(
-        &self, chain: &str, genesis: &str, protocol: u32, height: u64,
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
     ) -> bool {
         self.amendments.iter().any(|a| {
             is_pq_rehearsal_kind(&a.kind)
@@ -2277,7 +2304,11 @@ impl GovernanceState {
     /// is actively blocking `Mode::Exit` at `height`. Automatically expires once
     /// `height > value`, or immediately if superseded by a `value == 0` lift.
     pub fn pq_exit_frozen_at(
-        &self, chain: &str, genesis: &str, protocol: u32, height: u64,
+        &self,
+        chain: &str,
+        genesis: &str,
+        protocol: u32,
+        height: u64,
     ) -> bool {
         self.amendments
             .iter()
@@ -2341,7 +2372,8 @@ impl GovernanceState {
         self.amendments
             .iter()
             .filter(|amendment| {
-                amendment.kind == GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
+                amendment.kind
+                    == GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
                     && !amendment.paused
             })
             .map(|amendment| u64::from(amendment.value))
@@ -2797,7 +2829,10 @@ pub struct GovernanceActionBatch {
 impl GovernanceActionBatch {
     pub fn account_policy_action_count(&self) -> usize {
         self.root_approval.as_ref().map_or(0, |approval| {
-            usize::from(approval.lane_control.is_some()) + usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some()) + usize::from(approval.successor.is_some())
+            usize::from(approval.lane_control.is_some())
+                + usize::from(approval.next_roster.is_some())
+                + usize::from(approval.retire_everyday_at.is_some())
+                + usize::from(approval.successor.is_some())
         })
     }
 
@@ -3062,8 +3097,9 @@ impl AssetOrchardEgressPolicyRecordV1 {
     /// The record an amendment registers, if its kind is a valid version-1
     /// egress policy kind.
     pub fn from_amendment(kind: &str, value: u32) -> Option<Self> {
-        let body =
-            kind.strip_prefix(&format!("{GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_PREFIX_V1}:"))?;
+        let body = kind.strip_prefix(&format!(
+            "{GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_PREFIX_V1}:"
+        ))?;
         let mut parts = body.splitn(3, ':');
         let (asset_id, schema_hash, policy_id) = (parts.next()?, parts.next()?, parts.next()?);
         let record = Self {
@@ -3114,7 +3150,9 @@ pub fn validate_asset_orchard_egress_policy_kind_parts(
 /// Validates an `asset_orchard_egress_policy_v1:` amendment kind.
 pub fn validate_asset_orchard_egress_policy_kind(kind: &str) -> Result<(), String> {
     let body = kind
-        .strip_prefix(&format!("{GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_PREFIX_V1}:"))
+        .strip_prefix(&format!(
+            "{GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_PREFIX_V1}:"
+        ))
         .ok_or_else(|| "not an egress policy governance kind".to_string())?;
     let mut parts = body.splitn(3, ':');
     match (parts.next(), parts.next(), parts.next()) {
@@ -3138,7 +3176,11 @@ pub struct AssetOrchardEgressPolicyRegistry {
 impl AssetOrchardEgressPolicyRegistry {
     /// The record in force for `asset_id` at `height`: the latest effective
     /// height not after `height`; a later amendment wins a tie.
-    pub fn record_at(&self, asset_id: &str, height: u64) -> Option<&AssetOrchardEgressPolicyRecordV1> {
+    pub fn record_at(
+        &self,
+        asset_id: &str,
+        height: u64,
+    ) -> Option<&AssetOrchardEgressPolicyRecordV1> {
         self.records
             .iter()
             .enumerate()
@@ -3243,19 +3285,28 @@ mod shielded_bridge_governance_tests {
         governance.apply(amendment(GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH, 4));
         assert_eq!(governance.active_validator_count, 6);
         assert_eq!(governance.bridge_witness_epoch, 4);
-        assert_eq!(governance.bridge_verification_activation_height(), Some(300));
+        assert_eq!(
+            governance.bridge_verification_activation_height(),
+            Some(300)
+        );
 
         governance.apply(amendment(
             GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
             512,
         ));
-        assert_eq!(governance.bridge_verification_activation_height(), Some(512));
+        assert_eq!(
+            governance.bridge_verification_activation_height(),
+            Some(512)
+        );
     }
 
     #[test]
     fn orchard_aware_bridge_claim_activation_height_is_independent_and_latest_wins() {
         let mut governance = GovernanceState::new(6);
-        assert_eq!(governance.orchard_aware_bridge_claim_activation_height(), None);
+        assert_eq!(
+            governance.orchard_aware_bridge_claim_activation_height(),
+            None
+        );
         governance.apply(amendment(
             GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,
             901,
@@ -3295,12 +3346,21 @@ mod shielded_bridge_governance_tests {
         let mut governance = GovernanceState::new(6);
         assert_eq!(governance.rejected_tx_fee_activation_height(), None);
         assert_eq!(governance.require_memo_activation_height(), None);
-        governance.apply(amendment(GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT, 700));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
+            700,
+        ));
         assert_eq!(governance.rejected_tx_fee_activation_height(), Some(700));
         assert_eq!(governance.require_memo_activation_height(), None);
-        governance.apply(amendment(GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT, 710));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+            710,
+        ));
         governance.apply(amendment(GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, 5));
-        governance.apply(amendment(GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT, 900));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT,
+            900,
+        ));
         assert_eq!(governance.rejected_tx_fee_activation_height(), Some(900));
         assert_eq!(governance.require_memo_activation_height(), Some(710));
         assert_eq!(governance.atomic_swap_activation_height(), Some(5));
@@ -3324,14 +3384,35 @@ mod shielded_bridge_governance_tests {
         assert_eq!(governance.rejected_tx_fee_v2_activation_height(), None);
         assert_eq!(governance.require_memo_v2_activation_height(), None);
         assert_eq!(governance.recipient_format_v2_activation_height(), None);
-        governance.apply(amendment(GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT, 3000));
-        governance.apply(amendment(GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT, 3001));
-        governance.apply(amendment(GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT, 3002));
-        governance.apply(amendment(GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT, 3100));
-        governance.apply(amendment(GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT, 3200));
-        assert_eq!(governance.rejected_tx_fee_v2_activation_height(), Some(3100));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
+            3000,
+        ));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            3001,
+        ));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
+            3002,
+        ));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
+            3100,
+        ));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT,
+            3200,
+        ));
+        assert_eq!(
+            governance.rejected_tx_fee_v2_activation_height(),
+            Some(3100)
+        );
         assert_eq!(governance.require_memo_v2_activation_height(), Some(3001));
-        assert_eq!(governance.recipient_format_v2_activation_height(), Some(3002));
+        assert_eq!(
+            governance.recipient_format_v2_activation_height(),
+            Some(3002)
+        );
         assert_eq!(governance.rejected_tx_fee_activation_height(), Some(1153));
         assert_eq!(governance.recipient_format_activation_height(), Some(1153));
     }
@@ -3345,7 +3426,10 @@ mod shielded_bridge_governance_tests {
         governance.apply(amendment(GOVERNANCE_KIND_ORCHARD_POOL_PAUSE, 1));
         assert!(governance.orchard_pool_paused);
         let paused = serde_json::to_value(&governance).expect("serialize paused governance");
-        assert_eq!(paused.get("orchard_pool_paused"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            paused.get("orchard_pool_paused"),
+            Some(&serde_json::json!(true))
+        );
 
         governance.apply(amendment(GOVERNANCE_KIND_ORCHARD_POOL_PAUSE, 0));
         assert!(!governance.orchard_pool_paused);
@@ -3358,15 +3442,24 @@ mod shielded_bridge_governance_tests {
         assert!(legacy.get("atomic_swap_paused").is_none());
         assert_eq!(governance.atomic_swap_activation_height(), None);
 
-        governance.apply(amendment(GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, 300));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+            300,
+        ));
         governance.apply(amendment(GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH, 4));
-        governance.apply(amendment(GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, 512));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+            512,
+        ));
         assert_eq!(governance.atomic_swap_activation_height(), Some(512));
 
         governance.apply(amendment(GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE, 1));
         assert!(governance.atomic_swap_paused);
         let paused = serde_json::to_value(&governance).expect("serialize paused governance");
-        assert_eq!(paused.get("atomic_swap_paused"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            paused.get("atomic_swap_paused"),
+            Some(&serde_json::json!(true))
+        );
         governance.apply(amendment(GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE, 0));
         assert!(!governance.atomic_swap_paused);
     }
@@ -3398,12 +3491,16 @@ mod shielded_bridge_governance_tests {
     fn asset_orchard_egress_policy_records_round_trip_through_governance_kinds() {
         let asset = "ab".repeat(48);
         let schema = "cd".repeat(48);
-        let record = AssetOrchardEgressPolicyRecordV1::new(&asset, "a666.private-egress.v1", &schema, 900)
-            .expect("record");
+        let record =
+            AssetOrchardEgressPolicyRecordV1::new(&asset, "a666.private-egress.v1", &schema, 900)
+                .expect("record");
         let kind = record.governance_kind();
         assert!(kind.len() <= 256, "{}", kind.len());
         assert_eq!(validate_asset_orchard_egress_policy_kind(&kind), Ok(()));
-        assert_eq!(AssetOrchardEgressPolicyRecordV1::from_amendment(&kind, 900), Some(record.clone()));
+        assert_eq!(
+            AssetOrchardEgressPolicyRecordV1::from_amendment(&kind, 900),
+            Some(record.clone())
+        );
         let longest = AssetOrchardEgressPolicyRecordV1::new(&asset, "p".repeat(31), &schema, 900)
             .expect("31-byte policy id");
         assert_eq!(longest.governance_kind().len(), 256);
@@ -3422,14 +3519,23 @@ mod shielded_bridge_governance_tests {
                 "{asset_id} {schema_hash} {policy_id}"
             );
         }
-        assert_eq!(AssetOrchardEgressPolicyRecordV1::from_amendment(&kind, 0), None);
-        assert!(validate_asset_orchard_egress_policy_kind("asset_orchard_egress_policy_v1:ab").is_err());
+        assert_eq!(
+            AssetOrchardEgressPolicyRecordV1::from_amendment(&kind, 0),
+            None
+        );
+        assert!(
+            validate_asset_orchard_egress_policy_kind("asset_orchard_egress_policy_v1:ab").is_err()
+        );
 
         let mut governance = GovernanceState::new(1);
-        assert_eq!(governance.asset_orchard_egress_policy_registry(), AssetOrchardEgressPolicyRegistry::default());
+        assert_eq!(
+            governance.asset_orchard_egress_policy_registry(),
+            AssetOrchardEgressPolicyRegistry::default()
+        );
         governance.apply(amendment(&kind, 900));
-        let later = AssetOrchardEgressPolicyRecordV1::new(&asset, "a666.private-egress.v2", &schema, 950)
-            .expect("later record");
+        let later =
+            AssetOrchardEgressPolicyRecordV1::new(&asset, "a666.private-egress.v2", &schema, 950)
+                .expect("later record");
         governance.apply(amendment(&later.governance_kind(), 950));
         let mut paused = amendment(
             &AssetOrchardEgressPolicyRecordV1::new(&asset, "paused", &schema, 920)
@@ -3439,8 +3545,14 @@ mod shielded_bridge_governance_tests {
         );
         paused.paused = true;
         governance.apply(paused);
-        governance.apply(amendment(GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT, 1_000));
-        governance.apply(amendment(GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT, 1_100));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
+            1_000,
+        ));
+        governance.apply(amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_EGRESS_POLICY_ACTIVATION_HEIGHT,
+            1_100,
+        ));
         let registry = governance.asset_orchard_egress_policy_registry();
         assert_eq!(registry.records.len(), 2);
         assert_eq!(registry.activation_height, Some(1_000));
@@ -3506,7 +3618,10 @@ mod shielded_bridge_governance_tests {
             GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
             500,
         ));
-        assert_eq!(governance.replicated_state_v2_activation_height(), Some(500));
+        assert_eq!(
+            governance.replicated_state_v2_activation_height(),
+            Some(500)
+        );
 
         governance.apply(amendment(
             GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
@@ -3590,7 +3705,10 @@ mod shielded_bridge_governance_tests {
         assert!(route.validate().is_err());
     }
 
-    fn activation_record(amendment: &GovernanceAmendment, height: u64) -> GovernanceAmendmentActivationRecord {
+    fn activation_record(
+        amendment: &GovernanceAmendment,
+        height: u64,
+    ) -> GovernanceAmendmentActivationRecord {
         GovernanceAmendmentActivationRecord {
             schema: "test".to_string(),
             activation_record_id: format!("record-{}", amendment.amendment_id),
@@ -3616,7 +3734,9 @@ mod shielded_bridge_governance_tests {
         let dated = amendment(&kind, 50);
         let undated = amendment(&kind, 0);
         governance.apply(dated.clone());
-        governance.amendment_activation_records.push(activation_record(&dated, 40));
+        governance
+            .amendment_activation_records
+            .push(activation_record(&dated, 40));
         governance.apply(undated);
         assert_eq!(
             governance.external_lane_release_cap_amendments("base-erc20"),
@@ -3632,10 +3752,18 @@ mod shielded_bridge_governance_tests {
     fn committee_amendment_without_an_activation_record_is_skipped_not_dated_at_genesis() {
         let root = [7_u8; 48];
         let mut governance = GovernanceState::new(6);
-        let dated = amendment(&crate::external_lane_committee_amendment_kind("base-erc20", 2, &root), 2);
-        let undated = amendment(&crate::external_lane_committee_amendment_kind("base-erc20", 3, &root), 3);
+        let dated = amendment(
+            &crate::external_lane_committee_amendment_kind("base-erc20", 2, &root),
+            2,
+        );
+        let undated = amendment(
+            &crate::external_lane_committee_amendment_kind("base-erc20", 3, &root),
+            3,
+        );
         governance.apply(dated.clone());
-        governance.amendment_activation_records.push(activation_record(&dated, 40));
+        governance
+            .amendment_activation_records
+            .push(activation_record(&dated, 40));
         governance.apply(undated);
         assert_eq!(
             governance.external_lane_committee_amendments("base-erc20"),
@@ -3660,3 +3788,9 @@ pub fn consensus_v2_timeout_qc_merge_activation_height(
         .consensus_v2_timeout_qc_merge_activation_height
         .or_else(|| governance.consensus_v2_timeout_qc_merge_activation_height())
 }
+
+pub use pq_proof_quota::{
+    is_pq_quota_governance_kind, GOVERNANCE_KIND_PQ_CONGESTION_PRICING_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_PQ_MAX_PROOFS_PER_BLOCK_V1, GOVERNANCE_KIND_PQ_MAX_VERIFY_UNITS_PER_BLOCK_V1,
+    GOVERNANCE_KIND_PQ_QUOTA_V1_ACTIVATION_HEIGHT,
+};

@@ -6,18 +6,38 @@ use postfiat_types::pq_payment::{
     Chain, PqOutput, PqPair, PqPayment, PqPool, ENVELOPES_END, ENVELOPE_BYTES,
 };
 
+#[cfg(test)]
 pub(super) fn prepare_pair(
     pool: &PqPool,
     payment: &PqPayment,
     chain: Chain<'_>,
     height: u64,
 ) -> Result<(PqPool, Receipt), &'static str> {
+    prepare_pair_for_class(
+        pool,
+        payment,
+        chain,
+        height,
+        pq_payment_actions::PqWorkClass::Consensus,
+        None,
+    )
+    .map_err(pq_payment_actions::ApplyError::code)
+}
+
+pub(super) fn prepare_pair_for_class(
+    pool: &PqPool,
+    payment: &PqPayment,
+    chain: Chain<'_>,
+    height: u64,
+    class: pq_payment_actions::PqWorkClass,
+    quota: Option<postfiat_types::pq_proof_quota::PqBlockQuota>,
+) -> Result<(PqPool, Receipt), pq_payment_actions::ApplyError> {
     payment.parts().map_err(|_| "pq_encoding")?;
     // The pool checks read only public inputs, so they run before the proof.
     let public =
         postfiat_privacy_binius::l1_public_statement(payment).map_err(|_| "pq_invalid_proof")?;
     let next = pool.append_pair(record(pool, payment, &public, height)?)?;
-    pq_payment_actions::verify_statement(payment, chain).map_err(|_| "pq_invalid_proof")?;
+    pq_payment_actions::verify_statement(payment, chain, class, quota)?;
     let receipt = Receipt::accepted(payment.digest(), "PQ payment pair appended");
     Ok((next, receipt))
 }

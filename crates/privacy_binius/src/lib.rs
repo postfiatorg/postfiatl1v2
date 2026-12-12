@@ -72,30 +72,64 @@ pub fn verify_l1_abortable(
     chain: postfiat_types::pq_payment::Chain,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PaymentStatement, VerifyError> {
+    verify_l1_abortable_classified(payment, chain, abort).map_err(|err| match err {
+        VerifyL1Error::Aborted | VerifyL1Error::InvalidProof => VerifyError::InvalidProof,
+        VerifyL1Error::Encoding => VerifyError::Encoding,
+        VerifyL1Error::InvalidPublicFlow => VerifyError::InvalidPublicFlow,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyL1Error {
+    Encoding,
+    InvalidPublicFlow,
+    InvalidProof,
+    Aborted,
+}
+
+/// Cancellation conveys no independent verdict about the payment.
+pub fn verify_l1_abortable_classified(
+    payment: &postfiat_types::pq_payment::PqPayment,
+    chain: postfiat_types::pq_payment::Chain,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<PaymentStatement, VerifyL1Error> {
     use std::sync::atomic::Ordering;
-    if abort.is_some_and(|f| f.load(Ordering::Relaxed)) {
-        return Err(VerifyError::InvalidProof);
+    if abort.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(VerifyL1Error::Aborted);
     }
-    let (terms, signature, inner) = payment.parts().map_err(|_| VerifyError::Encoding)?;
-    let tx = ShieldedTx::from_l1_inner(inner).map_err(|_| VerifyError::Encoding)?;
+    let (terms, signature, inner) = payment.parts().map_err(|_| VerifyL1Error::Encoding)?;
+    let tx = ShieldedTx::from_l1_inner(inner).map_err(|_| VerifyL1Error::Encoding)?;
     let mut statement = tx.statement();
     if let (Some(a), Some(sig)) = (&terms.account, signature) {
         let address = postfiat_crypto_provider::address_from_public_key(a.public_key.as_ref());
         if address != format!("pf{}", postfiat_crypto_provider::bytes_to_hex(&a.id))
             || !postfiat_crypto_provider::ml_dsa_65_verify(
                 a.public_key.as_ref(),
-                &terms.signing_message(chain, statement.tx_ctx).unwrap(),
+                &terms
+                    .signing_message(chain, statement.tx_ctx)
+                    .ok_or(VerifyL1Error::Encoding)?,
                 sig,
             )
         {
-            return Err(VerifyError::InvalidPublicFlow);
+            return Err(VerifyL1Error::InvalidPublicFlow);
         }
     }
     statement.tx_ctx = terms.statement_context(chain, statement.tx_ctx);
+    if abort.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(VerifyL1Error::Aborted);
+    }
     tx.verify_spend_auth(&statement.tx_ctx)
-        .map_err(|_| VerifyError::InvalidProof)?;
-    binius_pcs::verify_abortable(&statement, &tx.proof, abort)
-        .map_err(|_| VerifyError::InvalidProof)?;
+        .map_err(|_| VerifyL1Error::InvalidProof)?;
+    if abort.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(VerifyL1Error::Aborted);
+    }
+    binius_pcs::verify_abortable(&statement, &tx.proof, abort).map_err(|_| {
+        if abort.is_some_and(|f| f.load(Ordering::Acquire)) {
+            VerifyL1Error::Aborted
+        } else {
+            VerifyL1Error::InvalidProof
+        }
+    })?;
     Ok(statement)
 }
 
@@ -151,6 +185,86 @@ pub fn sign_l1_shield(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(test)]
+    mod pq_quota_v1 {
+        use super::*;
+        use postfiat_types::pq_payment::{Chain, PqPayment};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[test]
+        fn l1_faults_and_abort() {
+            let chain = Chain {
+                id: postfiat_types::PQ_REHEARSAL_CHAIN_ID,
+                genesis: postfiat_crypto_provider::hex_to_bytes(
+                    postfiat_types::PQ_REHEARSAL_GENESIS_HASH,
+                )
+                .unwrap()
+                .try_into()
+                .unwrap(),
+                protocol: 1,
+            };
+            let pay =
+                include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-pay.bin");
+            let mut shield =
+                include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin")
+                    .to_vec();
+            let valid = PqPayment::from_bytes(pay.to_vec()).unwrap();
+            let mutated = |offset: usize| {
+                let mut bytes = pay.to_vec();
+                bytes[72 + offset] ^= 1;
+                PqPayment::from_bytes(bytes).unwrap()
+            };
+            for offset in [7_548, 74_030, pay.len() - 73] {
+                assert_eq!(
+                    verify_l1_abortable_classified(&mutated(offset), chain, None).err(),
+                    Some(VerifyL1Error::InvalidProof)
+                );
+            }
+            shield[72 + 28 + 1952] ^= 1;
+            assert_eq!(
+                verify_l1_abortable_classified(
+                    &PqPayment::from_bytes(shield).unwrap(),
+                    chain,
+                    None
+                )
+                .err(),
+                Some(VerifyL1Error::InvalidPublicFlow)
+            );
+            let mut malformed = pay.to_vec();
+            malformed[72 + 14_170..].fill(0);
+            malformed.truncate(72 + 14_171);
+            malformed[72 + 14_166..72 + 14_170].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                verify_l1_abortable_classified(
+                    &PqPayment::from_bytes(malformed).unwrap(),
+                    chain,
+                    None
+                )
+                .err(),
+                Some(VerifyL1Error::Encoding)
+            );
+            let abort = AtomicBool::new(true);
+            assert_eq!(
+                verify_l1_abortable_classified(&valid, chain, Some(&abort)).err(),
+                Some(VerifyL1Error::Aborted)
+            );
+            abort.store(false, Ordering::Release);
+            std::thread::scope(|s| {
+                let sibling =
+                    s.spawn(|| verify_l1_abortable_classified(&valid, chain, Some(&abort)));
+                let failure =
+                    verify_l1_abortable_classified(&mutated(7548), chain, Some(&abort)).err();
+                abort.store(true, Ordering::Release);
+                assert_eq!(failure, Some(VerifyL1Error::InvalidProof));
+                assert!(matches!(
+                    sibling.join().unwrap(),
+                    Ok(_) | Err(VerifyL1Error::Aborted)
+                ));
+            });
+            assert!(verify_l1_abortable_classified(&valid, chain, None).is_ok());
+        }
+    }
 
     #[test]
     fn published_statements_verify_on_this_arithmetic_backend() {

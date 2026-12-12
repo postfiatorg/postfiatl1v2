@@ -368,7 +368,8 @@ pub fn verify_cobalt_safety_witness(
         None
     };
 
-    let (intersections, rejected_counterexamples, reason) = if let Some(reason) = preflight_rejection
+    let (intersections, rejected_counterexamples, reason) = if let Some(reason) =
+        preflight_rejection
     {
         (Vec::new(), Vec::new(), reason)
     } else {
@@ -1107,6 +1108,13 @@ pub fn ratify_governance_amendment_with_lifecycle(
     lifecycle: GovernanceAmendmentLifecycle,
 ) -> Result<GovernanceAmendment, String> {
     validate_signing_kind(domain, kind, lifecycle.activation_height)?;
+    if postfiat_types::is_pq_quota_governance_kind(kind)
+        && (lifecycle.paused
+            || lifecycle.activation_height != 0
+            || lifecycle.veto_until_height != 0)
+    {
+        return Err("pq_governance_lifecycle".into());
+    }
     validate_amendment_value(kind, value)?;
     validate_amendment_lifecycle(lifecycle)?;
     let (proposal, certificate, support) = certify_governance_amendment_with_lifecycle(
@@ -1201,6 +1209,13 @@ pub fn certify_governance_amendment_with_lifecycle(
     validate_domain(domain)?;
     validate_config(config)?;
     validate_signing_kind(domain, kind, lifecycle.activation_height)?;
+    if postfiat_types::is_pq_quota_governance_kind(kind)
+        && (lifecycle.paused
+            || lifecycle.activation_height != 0
+            || lifecycle.veto_until_height != 0)
+    {
+        return Err("pq_governance_lifecycle".into());
+    }
     validate_amendment_value(kind, value)?;
     validate_amendment_lifecycle(lifecycle)?;
     let allowed: BTreeSet<&str> = config.validators.iter().map(String::as_str).collect();

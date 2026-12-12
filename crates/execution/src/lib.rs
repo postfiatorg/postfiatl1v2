@@ -9,6 +9,7 @@
 pub mod root_accounts;
 
 mod deposit_authority;
+pub mod pq_proof_quota;
 
 pub use postfiat_types::pftl_uniswap_route_state_hash;
 

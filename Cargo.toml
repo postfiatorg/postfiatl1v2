@@ -91,3 +91,20 @@ zip32 = "0.2.1"
 imbl-sized-chunks = { path = "third_party/imbl-sized-chunks" }
 fips205 = { path = "third_party/fips205" }
 halo2_proofs = { path = "third_party/halo2_proofs" }
+
+# The Binius fail-fast tests have wall-clock bounds even under cargo test.
+# Optimize only their arithmetic and signature primitives in the test profile.
+[profile.test.package.pft-binius-shielded]
+opt-level = 3
+
+[profile.test.package.fips204]
+opt-level = 3
+
+[profile.test.package.keccak]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha3]
+opt-level = 3

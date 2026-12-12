@@ -561,8 +561,6 @@ mod pq_payment_actions;
 mod pq_payment_fixture;
 mod pq_pool_state;
 mod solana_exit_governance;
-#[cfg(test)]
-use execution_actions::execute_transparent_batch;
 #[allow(unused_imports)]
 use execution_actions::{
     apply_archived_wan_devnet2_pre_pricing_swap, apply_governance_amendment_with_lifecycle_records,
@@ -586,7 +584,7 @@ use execution_actions::{
     execute_asset_orchard_ingress_v2_action, execute_asset_orchard_private_egress_action,
     execute_asset_transaction_for_archive_replay, execute_bridge_batch, execute_governance_batch,
     execute_orchard_deposit_shielded_action, execute_orchard_shielded_action,
-    execute_orchard_withdraw_shielded_action, execute_shielded_batch, execute_shielded_swap_action,
+    execute_orchard_withdraw_shielded_action, execute_shielded_swap_action,
     execute_transparent_batch_for_archive_replay,
     expected_governance_amendment_rollbacks_with_previous,
     expected_governance_amendment_supersessions_with_previous,
@@ -607,6 +605,8 @@ use execution_actions::{
     verify_governance_amendment_supersession_records, ArchivedAssetOrchardSwapReplayAction,
     AssetOrchardPricingEnforcement, ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT,
 };
+#[cfg(test)]
+use execution_actions::{execute_shielded_batch, execute_transparent_batch};
 mod storage_commit;
 pub use storage_commit::*;
 #[allow(unused_imports)]

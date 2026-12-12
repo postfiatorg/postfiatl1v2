@@ -190,22 +190,23 @@ pub fn create_shielded_swap_action_batch(
     let genesis = store.read_genesis()?;
     let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let raw_swap_json = read_bounded_json_text_file(&options.swap_file, "shielded swap action")?;
-    let swap_json = if let Ok(action) = serde_json::from_str::<AssetOrchardSwapAction>(&raw_swap_json) {
-        let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
-        verify_serialized_asset_orchard_swap_action_with_cutover(
-            &action,
-            &domain,
-            sound_circuits_active,
-        )
-        .map_err(invalid_data)?;
-        serde_json::to_string(&action).map_err(invalid_data)?
-    } else {
-        let action: ShieldedSwapAction =
-            serde_json::from_str(&raw_swap_json).map_err(invalid_data)?;
-        let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
-        verify_serialized_shielded_swap_action(&action, &domain).map_err(invalid_data)?;
-        serde_json::to_string(&action).map_err(invalid_data)?
-    };
+    let swap_json =
+        if let Ok(action) = serde_json::from_str::<AssetOrchardSwapAction>(&raw_swap_json) {
+            let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
+            verify_serialized_asset_orchard_swap_action_with_cutover(
+                &action,
+                &domain,
+                sound_circuits_active,
+            )
+            .map_err(invalid_data)?;
+            serde_json::to_string(&action).map_err(invalid_data)?
+        } else {
+            let action: ShieldedSwapAction =
+                serde_json::from_str(&raw_swap_json).map_err(invalid_data)?;
+            let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
+            verify_serialized_shielded_swap_action(&action, &domain).map_err(invalid_data)?;
+            serde_json::to_string(&action).map_err(invalid_data)?
+        };
     let actions = vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
         swap_json,
     })];
@@ -386,18 +387,23 @@ pub fn assemble_shielded_atomic_batch_for_height(
             _ => {}
         }
     }
-    build_atomic_shielded_action_batch(genesis, actions)
+    build_atomic_shielded_action_batch_for_quota(
+        genesis,
+        actions,
+        consensus_artifacts::quota_at(genesis, governance, height)?,
+    )
 }
 
 pub fn create_shielded_atomic_batch(
     options: ShieldedAtomicBatchOptions,
 ) -> io::Result<ShieldedActionBatch> {
     if options.source_batch_files.is_empty()
-        || options.source_batch_files.len() > postfiat_types::PQ_REHEARSAL_PROOFS
+        || options.source_batch_files.len()
+            > postfiat_types::pq_proof_quota::PQ_QUOTA_MAX_PROOFS as usize
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "shielded atomic batch requires one to three ordinary sources or up to four PQ sources",
+            "shielded atomic batch requires one to three ordinary sources or up to the effective PQ quota",
         ));
     }
     let store = NodeStore::new(&options.data_dir);
@@ -425,14 +431,28 @@ pub fn create_shielded_atomic_batch(
         ));
     }
 
+    let quota = consensus_artifacts::quota_at(&genesis, &governance, execution_height)?;
+    let active = governance.pq_quota_active_at(
+        &genesis.chain_id,
+        &genesis_hash(&genesis),
+        genesis.protocol_version,
+        execution_height,
+    );
+    if options.source_batch_files.len() > quota.max_pq_proofs_per_block.max(3) as usize {
+        return Err(invalid_data("pq_block_limit"));
+    }
     let priced = postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(&genesis))
         && governance.pq_fee_schedule_in_force(execution_height);
     let mut actions = Vec::with_capacity(options.source_batch_files.len());
     for source_path in &options.source_batch_files {
-        let source = read_shielded_action_batch_file(source_path)?;
+        let source = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+            &store,
+            &genesis,
+            source_path,
+        )?;
         // The priced atomic rule applies to the assembled candidate. Before
         // that era keep the base checks on each unassembled source as well.
-        if !priced {
+        if !priced && !active {
             consensus_artifacts::check_pq_block(
                 &genesis,
                 &governance,
@@ -440,7 +460,11 @@ pub fn create_shielded_atomic_batch(
                 [&source],
             )?;
         }
-        verify_shielded_action_batch_id(&genesis, &source)?;
+        if active {
+            consensus_artifacts::verify_legacy_batch_shape_and_id(&genesis, &source)?;
+        } else {
+            verify_shielded_action_batch_id(&genesis, &source)?;
+        }
         if source.atomic {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -461,7 +485,31 @@ pub fn create_shielded_atomic_batch(
         execution_height,
         actions,
     )?;
-    consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&batch])?;
+    consensus_artifacts::check_pq_candidate(
+        &genesis,
+        &governance,
+        execution_height,
+        &batch,
+        &store.read_shielded()?,
+        &[],
+    )?;
+    if active {
+        consensus_artifacts::verify_shielded_for_height(
+            &genesis,
+            &governance,
+            execution_height,
+            &batch,
+            pq_payment_actions::PqWorkClass::Admission,
+        )?;
+        if batch.actions.len() > 4 {
+            atomic_write(
+                &options.batch_file,
+                postfiat_types::pq_proof_quota::encode_binary_batch(&batch, quota)
+                    .map_err(invalid_data)?,
+            )?;
+            return Ok(batch);
+        }
+    }
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
 }
@@ -509,7 +557,11 @@ pub fn simulate_shielded_batch(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let batch = read_shielded_action_batch_file(&options.batch_file)?;
+    let batch = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+        &store,
+        &genesis,
+        &options.batch_file,
+    )?;
 
     if ordered_batches.contains(&batch.batch_id) {
         return Err(io::Error::new(
@@ -540,8 +592,26 @@ fn simulate_shielded_batch_against_state(
     execution_height: u64,
     batch: &ShieldedActionBatch,
 ) -> io::Result<ShieldedBatchSimulationReport> {
-    consensus_artifacts::check_pq_block(genesis, governance, execution_height, [batch])?;
-    verify_shielded_action_batch_id(genesis, batch)?;
+    let _clock = pq_payment_actions::begin_admission();
+    consensus_artifacts::check_pq_candidate(
+        genesis,
+        governance,
+        execution_height,
+        batch,
+        shielded,
+        &[],
+    )?;
+    if consensus_artifacts::active_pq(genesis, governance, execution_height, batch) {
+        pq_pool_state::precheck_batch(shielded.pq_pool_v1.as_ref(), batch, execution_height)
+            .map_err(invalid_data)?;
+    }
+    let _pins = consensus_artifacts::verify_shielded_for_height(
+        genesis,
+        governance,
+        execution_height,
+        batch,
+        pq_payment_actions::PqWorkClass::Admission,
+    )?;
     reject_live_legacy_cleartext_shielded_actions(batch)?;
     let pre_state_root = replicated_state_root(
         genesis,
@@ -553,7 +623,7 @@ fn simulate_shielded_batch_against_state(
     )?;
     let mut post_ledger = ledger.clone();
     let mut post_shielded = shielded.clone();
-    let receipts = execute_shielded_batch(
+    let receipts = crate::execution_actions::execute_shielded_batch_for_class(
         genesis,
         &mut post_ledger,
         &mut post_shielded,
@@ -564,7 +634,8 @@ fn simulate_shielded_batch_against_state(
         governance.shielded_atomic_batch_activation_height(),
         &governance,
         false,
-    );
+        pq_payment_actions::PqWorkClass::Admission,
+    )?;
     let all_accepted = receipts.iter().all(|receipt| receipt.accepted);
     let mut post_ordered_batches = ordered_batches.to_vec();
     if all_accepted {
@@ -620,9 +691,26 @@ pub fn conformance_shielded_batch(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     for prefix_file in &options.prefix_batch_files {
-        let prefix = read_shielded_action_batch_file(prefix_file)?;
-        consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&prefix])?;
-        verify_shielded_action_batch_id(&genesis, &prefix)?;
+        let prefix = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+            &store,
+            &genesis,
+            prefix_file,
+        )?;
+        consensus_artifacts::check_pq_candidate(
+            &genesis,
+            &governance,
+            execution_height,
+            &prefix,
+            &shielded,
+            &[],
+        )?;
+        let _pins = consensus_artifacts::verify_shielded_for_height(
+            &genesis,
+            &governance,
+            execution_height,
+            &prefix,
+            pq_payment_actions::PqWorkClass::Admission,
+        )?;
         reject_live_legacy_cleartext_shielded_actions(&prefix)?;
         reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &prefix)?;
         if ordered_batches.contains(&prefix.batch_id) {
@@ -634,7 +722,7 @@ pub fn conformance_shielded_batch(
                 ),
             ));
         }
-        let receipts = execute_shielded_batch(
+        let receipts = crate::execution_actions::execute_shielded_batch_for_class(
             &genesis,
             &mut ledger,
             &mut shielded,
@@ -645,7 +733,8 @@ pub fn conformance_shielded_batch(
             governance.shielded_atomic_batch_activation_height(),
             &governance,
             false,
-        );
+            pq_payment_actions::PqWorkClass::Admission,
+        )?;
         if !receipts.iter().all(|receipt| receipt.accepted) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -660,9 +749,26 @@ pub fn conformance_shielded_batch(
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     }
-    let source = read_shielded_action_batch_file(&options.batch_file)?;
-    consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&source])?;
-    verify_shielded_action_batch_id(&genesis, &source)?;
+    let source = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+        &store,
+        &genesis,
+        &options.batch_file,
+    )?;
+    consensus_artifacts::check_pq_candidate(
+        &genesis,
+        &governance,
+        execution_height,
+        &source,
+        &shielded,
+        &[],
+    )?;
+    let _pins = consensus_artifacts::verify_shielded_for_height(
+        &genesis,
+        &governance,
+        execution_height,
+        &source,
+        pq_payment_actions::PqWorkClass::Admission,
+    )?;
     reject_live_legacy_cleartext_shielded_actions(&source)?;
     reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &source)?;
     if !source.atomic {
@@ -678,11 +784,7 @@ pub fn conformance_shielded_batch(
         ));
     }
     let legacy_roundtrip = if source.actions.len() == 3 {
-        match (
-            &source.actions[0],
-            &source.actions[1],
-            &source.actions[2],
-        ) {
+        match (&source.actions[0], &source.actions[1], &source.actions[2]) {
             (
                 ShieldedAction::AssetOrchardIngressV2(ingress),
                 ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(issue),
@@ -828,7 +930,7 @@ pub fn conformance_shielded_batch(
     )?;
     let mut post_ingress_ledger = ledger.clone();
     let mut post_ingress_shielded = shielded.clone();
-    let ingress_receipts = execute_shielded_batch(
+    let ingress_receipts = crate::execution_actions::execute_shielded_batch_for_class(
         &genesis,
         &mut post_ingress_ledger,
         &mut post_ingress_shielded,
@@ -839,7 +941,8 @@ pub fn conformance_shielded_batch(
         governance.shielded_atomic_batch_activation_height(),
         &governance,
         false,
-    );
+        pq_payment_actions::PqWorkClass::Admission,
+    )?;
     if !ingress_receipts.iter().all(|receipt| receipt.accepted) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1051,9 +1154,7 @@ fn conformance_shielded_route_source(
     if !baseline.all_accepted {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "shielded `{route_mode}` conformance baseline is not fully accepted"
-            ),
+            format!("shielded `{route_mode}` conformance baseline is not fully accepted"),
         ));
     }
 
@@ -1380,7 +1481,9 @@ fn route_action_has_nullifier(action: &ShieldedAction) -> bool {
 fn route_action_anchor(action: &ShieldedAction) -> Option<&str> {
     match action {
         ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(action)
-        | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(action) => Some(action.anchor.as_str()),
+        | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(action) => {
+            Some(action.anchor.as_str())
+        }
         ShieldedAction::AssetOrchardPrivateEgressV1(action) => Some(action.anchor.as_str()),
         _ => None,
     }
@@ -1506,7 +1609,10 @@ fn admission_rejection_case(
 
 fn corrupt_hex_field(value: &mut String) -> io::Result<()> {
     let first = value.as_bytes().first().copied().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "cannot corrupt an empty hex field")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cannot corrupt an empty hex field",
+        )
     })?;
     if !first.is_ascii_hexdigit() {
         return Err(io::Error::new(
@@ -1543,7 +1649,7 @@ fn make_orchard_anchor_stale(shielded: &mut ShieldedState, stale_anchor: &str) -
                 io::ErrorKind::InvalidData,
                 "stale-anchor conformance commitment has no encrypted output",
             )
-    })?;
+        })?;
     encrypted.output_commitment = replacement;
     pool.root_history
         .retain(|record| record.root != stale_anchor);
@@ -1554,14 +1660,10 @@ fn private_primary_route_v2_mut<'a>(
     ledger: &'a mut LedgerState,
     route_id: &str,
 ) -> io::Result<&'a mut PftlUniswapRouteV2State> {
-    ledger.pftl_uniswap_route_mut(&route_id)
+    ledger
+        .pftl_uniswap_route_mut(&route_id)
         .and_then(|route| route.v2.as_mut())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "private-primary v2 route missing",
-            )
-        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "private-primary v2 route missing"))
 }
 
 pub fn apply_shielded_batch(options: ApplyBatchOptions) -> io::Result<Vec<Receipt>> {
@@ -1573,8 +1675,12 @@ pub fn apply_shielded_batch_with_replay(
     replay_block_file: Option<PathBuf>,
 ) -> io::Result<Vec<Receipt>> {
     let store = NodeStore::new(&options.data_dir);
-    let batch = read_shielded_action_batch_file(&options.batch_file)?;
     let genesis = store.read_genesis()?;
+    let batch = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+        &store,
+        &genesis,
+        &options.batch_file,
+    )?;
     // Bound proof work before entering the ledger writer. The locked view
     // checks the amendment and all state-dependent conditions again.
     if batch
@@ -1587,8 +1693,11 @@ pub fn apply_shielded_batch_with_replay(
             .height
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
-        consensus_artifacts::check_pq_block(&genesis, &store.read_governance()?, height, [&batch])?;
-        verify_shielded_action_batch_id(&genesis, &batch)?;
+        let gov = store.read_governance()?;
+        if !consensus_artifacts::active_pq(&genesis, &gov, height, &batch) {
+            consensus_artifacts::check_pq_block(&genesis, &gov, height, [&batch])?;
+            verify_shielded_action_batch_id(&genesis, &batch)?;
+        }
     }
     let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
@@ -1603,9 +1712,14 @@ pub fn apply_shielded_batch_with_replay(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
+    let active = consensus_artifacts::active_pq(&genesis, &governance, block_height, &batch);
+    if !active {
+        consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
+    }
     reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
-    verify_shielded_action_batch_id(&genesis, &batch)?;
+    if !active {
+        verify_shielded_action_batch_id(&genesis, &batch)?;
+    }
     let parent_hash = chain_tip.block_hash.clone();
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(&store, &genesis, &batch.batch_id, block_height)?;
@@ -1634,15 +1748,61 @@ pub fn apply_shielded_batch_with_replay(
         &options.batch_file,
         genesis.large_block_files(),
     )?;
-    let supplied_effects = certificate_material.external_certificate.as_ref()
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    if active {
+        consensus_artifacts::check_pq_candidate(
+            &genesis,
+            &governance,
+            block_height,
+            &batch,
+            &shielded,
+            supplied_effects.unwrap_or_default(),
+        )?;
+    }
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
-        &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
     )?;
+    let _pins = if active {
+        consensus_artifacts::check_pq_candidate(
+            &genesis,
+            &governance,
+            block_height,
+            &batch,
+            &shielded,
+            &fastpay_pre_state_effects,
+        )?;
+        pq_pool_state::precheck_batch(shielded.pq_pool_v1.as_ref(), &batch, block_height)
+            .map_err(invalid_data)?;
+        Some(consensus_artifacts::verify_shielded_for_height(
+            &genesis,
+            &governance,
+            block_height,
+            &batch,
+            pq_payment_actions::PqWorkClass::Consensus,
+        )?)
+    } else {
+        None
+    };
     let receipts = crate::execution_actions::execute_ordered_shielded_block(
-        &genesis, &mut ledger, &mut shielded, &batch, block_height,
+        &genesis,
+        &mut ledger,
+        &mut shielded,
+        &batch,
+        block_height,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
-        &governance, historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(), true, &fastpay_pre_state_effects,
+        &governance,
+        historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(),
+        true,
+        &fastpay_pre_state_effects,
     )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,

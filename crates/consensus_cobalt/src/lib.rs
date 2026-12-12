@@ -18,4 +18,5 @@ mod validator_entry_profile_tests;
 #[cfg(test)]
 mod tests {
     include!("tests.rs");
+    mod pq_quota_v1;
 }

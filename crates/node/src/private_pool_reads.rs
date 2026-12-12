@@ -95,6 +95,13 @@ pub struct PrivatePoolCompleteness {
     pub complete: bool,
 }
 
+// Distinguish an absent quote from an explicit null in a PQ quote.
+fn present_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivatePoolSnapshotReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +109,32 @@ pub struct PrivatePoolSnapshotReport {
     /// Exact series and decimal atoms for the requested inclusion height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_issued_fee: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_fee_multiplier_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_multiplier_bps: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_fee_epoch_height: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_blocks_remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_min_pft_fee: Option<postfiat_types::pq_proof_quota::PqModeFeeQuote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_issued_fee: Option<postfiat_types::pq_proof_quota::PqModeFeeQuote>,
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issued_series_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_fee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_issued_fees: Option<postfiat_types::pq_proof_quota::PqModeFeeQuote<Vec<String>>>,
     pub schema: String,
     pub chain_id: String,
     pub genesis_hash: String,
@@ -634,24 +667,34 @@ pub(super) fn private_pool_snapshot_from(
             }),
         };
     }
+    let pq_fee_quote = pq_read
+        .then(|| crate::lifecycle_queries::pq_snapshot_quote(snapshot))
+        .transpose()?;
     Ok(PrivatePoolSnapshotReport {
         pq_issued_fee: if quoted_pool {
-            snapshot
-                .governance
-                .pq_issued_fee_for_mode(
-                    postfiat_types::PQ_REHEARSAL_ISSUE,
-                    inclusion_height,
-                    postfiat_types::pq_payment::Mode::Exit,
-                )
-                .map(|fee| {
-                    (
-                        postfiat_types::PQ_REHEARSAL_ISSUE.to_owned(),
-                        fee.to_string(),
-                    )
-                })
+            pq_fee_quote.as_ref().and_then(|q| {
+                q.issued_series_id
+                    .clone()
+                    .zip(q.effective_issued_fee.exit.clone())
+            })
         } else {
             None
         },
+        pq_fee_multiplier_bps: pq_fee_quote.as_ref().map(|q| q.pq_fee_multiplier_bps),
+        previous_multiplier_bps: pq_fee_quote.as_ref().map(|q| q.previous_multiplier_bps),
+        next_fee_epoch_height: pq_fee_quote.as_ref().map(|q| q.next_fee_epoch_height),
+        grace_blocks_remaining: pq_fee_quote.as_ref().map(|q| q.grace_blocks_remaining),
+        effective_min_pft_fee: pq_fee_quote
+            .as_ref()
+            .map(|q| q.effective_min_pft_fee.clone()),
+        effective_issued_fee: pq_fee_quote
+            .as_ref()
+            .map(|q| q.effective_issued_fee.clone()),
+        issued_series_id: pq_fee_quote.as_ref().map(|q| q.issued_series_id.clone()),
+        creation_fee: pq_fee_quote.as_ref().map(|q| q.creation_fee.clone()),
+        accepted_issued_fees: pq_fee_quote
+            .as_ref()
+            .map(|q| q.accepted_issued_fees.clone()),
         pq_last_page: pq_read.then(|| pq_head.map_or(String::new(), |h| h.last_page.clone())),
         schema: PRIVATE_POOL_SNAPSHOT_SCHEMA.to_string(),
         chain_id: snapshot.genesis.chain_id.clone(),
