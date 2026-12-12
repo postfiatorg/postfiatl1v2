@@ -2460,9 +2460,17 @@ pub(super) fn verify_development_pq_payments_for_height(
     if payments.is_empty() {
         return Ok((pq_payment_actions::pin(vec![]), Default::default()));
     }
+    let quota_active = active_pq(genesis, governance, height, batch);
     let hash = genesis_hash(genesis);
     if !postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &hash) {
-        return Err(invalid_data(PqQuotaError::SettlementInactive));
+        return Err(if quota_active {
+            invalid_data(PqQuotaError::SettlementInactive)
+        } else {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PQ L1 profile is restricted to enabled PQ domains",
+            )
+        });
     }
     let chain = postfiat_types::pq_payment::Chain {
         id: &genesis.chain_id,
@@ -2486,8 +2494,7 @@ pub(super) fn verify_development_pq_payments_for_height(
                 &[("pq_exit", &address)],
             )
             .is_some()
-                || (address == postfiat_execution::FEE_COLLECTOR_ADDRESS
-                    && active_pq(genesis, governance, height, batch))
+                || (address == postfiat_execution::FEE_COLLECTOR_ADDRESS && quota_active)
             {
                 return Err(invalid_data(PqQuotaError::RecipientPolicy));
             }
@@ -2496,13 +2503,20 @@ pub(super) fn verify_development_pq_payments_for_height(
             .checked_add(postfiat_types::pq_proof_quota::weights(terms.mode).0)
             .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
     }
-    let policy = crate::lifecycle_queries::pq_runtime_policy(
-        quota,
-        active_pq(genesis, governance, height, batch),
+    let policy =
+        crate::lifecycle_queries::pq_runtime_policy(quota, quota_active).map_err(invalid_data)?;
+    pq_payment_actions::verify_group(&payments, chain, work_class, policy, height, units).map_err(
+        |e| {
+            if quota_active || e != PqQuotaError::InvalidProof {
+                invalid_data(e)
+            } else {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("PQ L1 verification failed: {e}"),
+                )
+            }
+        },
     )
-    .map_err(invalid_data)?;
-    pq_payment_actions::verify_group(&payments, chain, work_class, policy, height, units)
-        .map_err(invalid_data)
 }
 
 pub(super) fn check_pq_shape(
