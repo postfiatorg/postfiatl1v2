@@ -57,7 +57,9 @@ pub mod fastswap_checkpoint;
 pub mod fastswap_control;
 pub mod fastswap_decision;
 mod pftl_uniswap_ethereum_verification;
-pub use pftl_uniswap_ethereum_verification::{resolve_ethereum_authority, weighted_bridge_authority, EthereumAuthority};
+pub use pftl_uniswap_ethereum_verification::{
+    resolve_ethereum_authority, weighted_bridge_authority, EthereumAuthority,
+};
 mod solana_bridge;
 
 #[cfg(test)]

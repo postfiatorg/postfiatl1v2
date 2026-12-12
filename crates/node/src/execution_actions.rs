@@ -3702,12 +3702,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
     amendment: &GovernanceAmendment,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
-    if (amendment.kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
+    if (amendment
+        .kind
+        .starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
         || amendment.kind == "bridge_quorum_v2")
         && postfiat_types::BridgeQuorumBinding::parse(&amendment.kind, amendment.value).is_none()
     {
-        return Some((postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING,
-            "invalid bridge roster root, weights or authority epoch".into()));
+        return Some((
+            postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING,
+            "invalid bridge roster root, weights or authority epoch".into(),
+        ));
     }
     if let Some(refusal) =
         postfiat_types::external_lane_amendment_refusal(&amendment.kind, amendment.value)
@@ -4337,10 +4341,12 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .bridge_cancel_v2_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
-        postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT => governance
-            .navcoin_overlay_guardrails_v1_activation_height()
-            .and_then(|height| u32::try_from(height).ok())
-            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .navcoin_overlay_guardrails_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
             .amendments
             .iter()

@@ -484,8 +484,8 @@ impl Chain {
 #[test]
 fn n14_multi_issuance() {
     let c = Chain::traded();
-    assert_eq!(c.flow().flow_in, 5000_000_000);
-    assert_eq!(c.flow().flow_out, 2000_000_000);
+    assert_eq!(c.flow().flow_in, 5_000_000_000);
+    assert_eq!(c.flow().flow_out, 2_000_000_000);
     assert_eq!(c.l.nav_assets[0].circulating_supply, 104_000 * V);
     assert_eq!(c.l.pftl_uniswap_source_custody[0].principal_atoms, 0);
     assert_eq!(
@@ -1024,13 +1024,13 @@ fn n20_dust_slots_and_reconciliation() {
 fn n21_same_block_gross_and_exposure() {
     let mut c = Chain::epoch8();
     let f = c.l.nav_flow.get_mut(&c.id).unwrap();
-    f.counters.flow_in += 9980_000_000;
+    f.counters.flow_in += 9_980_000_000;
     c.issue(1012, 10).unwrap();
     c.release(1012, 1012);
     c.redeem(1012, 10, 1).unwrap();
     let d = c.flow();
     assert_eq!(d.flow_in + d.flow_out, 10_000_000_000);
-    assert_eq!(d.flow_in - d.flow_out, 9980_000_000);
+    assert_eq!(d.flow_in - d.flow_out, 9_980_000_000);
     let before = c.l.pftl_uniswap_source_custody[1].clone();
     assert_eq!(c.issue_order(1012, 5100, 10).unwrap_err().0, VOLUME);
     assert_eq!(c.flow(), d);

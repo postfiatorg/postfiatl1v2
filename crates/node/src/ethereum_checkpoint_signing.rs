@@ -1539,11 +1539,19 @@ mod tests {
                 v2: None,
             });
         let mut init = postfiat_types::PftlUniswapConsensusReceipt {
-            route_id: route_id.into(), transition: "route_init".into(), block_height: 1,
-            receipt_hash: String::new(), state_before_hash: "00".repeat(48),
-            state_after_hash: postfiat_types::pftl_uniswap_route_state_hash(&ledger.pftl_uniswap_routes[0]),
-            wallet: Some(operator.clone()), amount_atoms: None, packet_hash: None,
-            burn_event_hash: None, redemption_settlement: None,
+            route_id: route_id.into(),
+            transition: "route_init".into(),
+            block_height: 1,
+            receipt_hash: String::new(),
+            state_before_hash: "00".repeat(48),
+            state_after_hash: postfiat_types::pftl_uniswap_route_state_hash(
+                &ledger.pftl_uniswap_routes[0],
+            ),
+            wallet: Some(operator.clone()),
+            amount_atoms: None,
+            packet_hash: None,
+            burn_event_hash: None,
+            redemption_settlement: None,
         };
         init.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(&init);
         ledger.append_pftl_receipt(init).unwrap();
@@ -1850,7 +1858,9 @@ mod tests {
         let history = &ledger.pftl_uniswap_receipts;
         let receipt_commitment = postfiat_bridge::source_receipt_commitment(
             &history.root_at(12).unwrap(),
-            &history.debit_hash(route_id, &route.export_packets[&refunded_packet_hash]).unwrap(),
+            &history
+                .debit_hash(route_id, &route.export_packets[&refunded_packet_hash])
+                .unwrap(),
         );
         let mut cancel_data = test_abi_u64(1_800).to_vec();
         cancel_data.extend_from_slice(&test_abi_u64(1_801));
@@ -1922,19 +1932,36 @@ mod tests {
             (140, 153, 12, "pftl_uniswap_ethereum_height_mismatch"),
             (140, 152, 11, "pftl_uniswap_export_receipt_invalid"),
             (140, 152, 20, "pftl_uniswap_export_receipt_invalid"),
-            (140, 152, 13, "pftl_uniswap_ethereum_cancellation_binding_mismatch"),
+            (
+                140,
+                152,
+                13,
+                "pftl_uniswap_ethereum_cancellation_binding_mismatch",
+            ),
         ] {
             let mut op = refund.unsigned.operation.clone();
-            let AssetTransactionOperation::PftlUniswapRefundSource(fields) = &mut op else { unreachable!() };
+            let AssetTransactionOperation::PftlUniswapRefundSource(fields) = &mut op else {
+                unreachable!()
+            };
             fields.cancelled_height = Some(cancel);
             fields.finalized_height = Some(head);
             fields.source_receipt_height = Some(tree);
             let bad = signed_bridge_asset_transaction(
-                &genesis, &ledger, &operator, &operator_key.public_key, &operator_key.private_key,
-                PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND, op,
+                &genesis,
+                &ledger,
+                &operator,
+                &operator_key.public_key,
+                &operator_key.private_key,
+                PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
+                op,
             );
             let before = ledger.clone();
-            let rejected = postfiat_execution::execute_asset_transaction(&genesis, &mut ledger, &bad, refund_block_height);
+            let rejected = postfiat_execution::execute_asset_transaction(
+                &genesis,
+                &mut ledger,
+                &bad,
+                refund_block_height,
+            );
             assert_eq!(rejected.code, expected, "{rejected:?}");
             assert_eq!(ledger, before);
         }
@@ -2214,7 +2241,9 @@ mod tests {
             assert!(!resolve(&undated, 3));
             let mut foreign = governance.clone();
             foreign.amendments[0].chain_id.push_str("-other");
-            foreign.amendment_activation_records[0].chain_id.push_str("-other");
+            foreign.amendment_activation_records[0]
+                .chain_id
+                .push_str("-other");
             assert!(!resolve(&foreign, 3));
             let mut ambiguous = governance.clone();
             ambiguous.amendments.push(governance.amendments[0].clone());

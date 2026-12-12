@@ -1312,8 +1312,10 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: (genesis.ledger_engine_activation_height.is_some() || fastpay_changed || !ledger.nav_ancestors.is_empty())
-                .then_some(ledger),
+            ledger: (genesis.ledger_engine_activation_height.is_some()
+                || fastpay_changed
+                || !ledger.nav_ancestors.is_empty())
+            .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),

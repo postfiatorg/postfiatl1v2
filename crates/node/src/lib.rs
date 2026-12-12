@@ -68,8 +68,8 @@ use postfiat_crypto_provider::{
 use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
 #[cfg(test)]
 use postfiat_execution::{
-    apply_asset_orchard_private_primary_issue_route_transition, destination_address_rejection,
-    apply_asset_orchard_private_primary_redeem_route_transition,
+    apply_asset_orchard_private_primary_issue_route_transition,
+    apply_asset_orchard_private_primary_redeem_route_transition, destination_address_rejection,
     execute_asset_transaction_with_compatibility,
 };
 use postfiat_execution::{
@@ -103,8 +103,8 @@ use postfiat_execution::{
     pftl_uniswap_route_state_hash, required_vault_bridge_settlement_atoms_with_mode,
     simulate_vault_bridge_deposit_claim, transfer_destination_addresses,
     transfer_state_expansion_fee, transfer_tx_id, transfer_weight_bytes,
-    validate_atomic_swap_market_binding, AssetExecutionRules as AssetExecutionCompatibility, ACCOUNT_RESERVE,
-    FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
+    validate_atomic_swap_market_binding, AssetExecutionRules as AssetExecutionCompatibility,
+    ACCOUNT_RESERVE, FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
     TRANSFER_FEE_BYTE_QUANTUM, TRANSFER_FEE_PER_QUANTUM,
 };
 #[cfg(test)]

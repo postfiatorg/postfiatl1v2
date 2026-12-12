@@ -449,8 +449,8 @@ fn project_parent(
         ..Default::default()
     };
     for nav in &l.nav_assets {
-        if !nav_profile_for_asset(l, nav)
-            .is_some_and(|p| p.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
+        if nav_profile_for_asset(l, nav)
+            .is_none_or(|p| p.verifier_kind != NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
         {
             continue;
         }
@@ -808,6 +808,7 @@ pub(super) fn submit(
     let v = decode_nav_v2(&op.sp1_public_values).map_err(proof_err)?;
     bind_submission(l, genesis, nav, profile, op, h, gate, v)
 }
+#[allow(clippy::too_many_arguments)]
 fn bind_submission(
     l: &LedgerState,
     genesis: &Genesis,
@@ -1330,6 +1331,7 @@ fn route_guard(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_flow(
     l: &mut LedgerState,
     nav: &NavTrackedAsset,
@@ -1637,6 +1639,7 @@ pub(super) fn private_guard(
     }
     Ok(s.cloned())
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn private_redeem(
     l: &mut LedgerState,
     s: &Snapshot,
