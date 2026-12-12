@@ -6385,7 +6385,7 @@ fn apply_pftl_uniswap_primary_redeem(
             )?;
         }
     }
-    append_pftl_uniswap_consensus_receipt(
+    append_pftl_receipt_with_settlement(
         ledger,
         PftlUniswapReceiptPlan {
             transition: "primary_redeemed",
@@ -6398,19 +6398,14 @@ fn apply_pftl_uniswap_primary_redeem(
             amount_atoms: Some(operation.nav_amount_atoms),
             block_height,
         },
-    )?;
-    if let Some(recipient) = spread_recipient {
-        let receipt = ledger.pftl_uniswap_receipts.last_mut().expect("receipt just appended");
-        receipt.redemption_settlement = Some(postfiat_types::PftlUniswapRedemptionSettlement {
+        spread_recipient.map(|recipient| postfiat_types::PftlUniswapRedemptionSettlement {
             settlement_asset_id: payout_asset,
             settlement_recipient: operation.settlement_recipient.clone(),
             settlement_value_atoms: settlement_output,
             spread_recipient: recipient,
             spread_value_atoms: spread,
-        });
-        receipt.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(receipt);
-        receipt.validate().map_err(|e| ("bad_pftl_uniswap_receipt", e))?;
-    }
+        }),
+    )?;
     Ok(())
 }
 
@@ -6987,12 +6982,13 @@ fn apply_pftl_uniswap_export_debit(
 }
 
 fn apply_pftl_uniswap_refund_source(
-    _genesis: &Genesis,
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &PftlUniswapRefundSourceOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    rules: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    let compatibility = rules.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     let packet = route
@@ -7035,6 +7031,11 @@ fn apply_pftl_uniswap_refund_source(
             "pftl_uniswap_refund_before_window",
             "export packet cannot be refunded before refund window".to_string(),
         ));
+    }
+    if compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height) {
+        crate::pftl_uniswap_ethereum_verification::verify_source_refund(
+            genesis, ledger, &rules, block_height, &route, &packet, operation,
+        )?;
     }
     credit_issued_asset_balance_gated(
         ledger,
@@ -7434,20 +7435,17 @@ fn append_pftl_uniswap_consensus_receipt(
     ledger: &mut LedgerState,
     plan: PftlUniswapReceiptPlan<'_>,
 ) -> Result<(), (&'static str, String)> {
-    let receipt_hash = pftl_uniswap_consensus_receipt_hash(&plan);
-    if ledger
-        .pftl_uniswap_receipts
-        .iter()
-        .any(|receipt| receipt.receipt_hash == receipt_hash)
-    {
-        return Err((
-            "duplicate_pftl_uniswap_receipt",
-            "PFTL-Uniswap consensus receipt already exists".to_string(),
-        ));
-    }
-    let receipt = PftlUniswapConsensusReceipt {
-        redemption_settlement: None,
-        receipt_hash,
+    append_pftl_receipt_with_settlement(ledger, plan, None)
+}
+
+fn append_pftl_receipt_with_settlement(
+    ledger: &mut LedgerState,
+    plan: PftlUniswapReceiptPlan<'_>,
+    redemption_settlement: Option<postfiat_types::PftlUniswapRedemptionSettlement>,
+) -> Result<(), (&'static str, String)> {
+    let mut receipt = PftlUniswapConsensusReceipt {
+        redemption_settlement,
+        receipt_hash: String::new(),
         transition: plan.transition.to_string(),
         route_id: plan.route_id.to_string(),
         state_before_hash: plan.state_before_hash,
@@ -7458,11 +7456,14 @@ fn append_pftl_uniswap_consensus_receipt(
         amount_atoms: plan.amount_atoms,
         block_height: plan.block_height,
     };
-    receipt
-        .validate()
-        .map_err(|error| ("bad_pftl_uniswap_receipt", error))?;
-    ledger.pftl_uniswap_receipts.push(receipt);
-    Ok(())
+    receipt.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(&receipt);
+    ledger.append_pftl_receipt(receipt).map_err(|error| {
+        if error.starts_with("duplicate") {
+            ("duplicate_pftl_uniswap_receipt", error)
+        } else {
+            ("bad_pftl_uniswap_receipt", error)
+        }
+    })
 }
 
 fn pftl_uniswap_route_index(
@@ -8110,25 +8111,6 @@ fn pftl_uniswap_route_state_hash_legacy_reference(
         "postfiat.pftl_uniswap.consensus_route_state.v1"
     };
     hash_hex(domain, preimage.as_bytes())
-}
-
-fn pftl_uniswap_consensus_receipt_hash(plan: &PftlUniswapReceiptPlan<'_>) -> String {
-    let preimage = format!(
-        "transition={}\nroute_id={}\nstate_before_hash={}\nstate_after_hash={}\npacket_hash={}\nburn_event_hash={}\nwallet={}\namount_atoms={}\nblock_height={}\n",
-        plan.transition,
-        plan.route_id,
-        plan.state_before_hash,
-        plan.state_after_hash,
-        plan.packet_hash.as_deref().unwrap_or(""),
-        plan.burn_event_hash.as_deref().unwrap_or(""),
-        plan.wallet.as_deref().unwrap_or(""),
-        plan.amount_atoms.map_or_else(String::new, |amount| amount.to_string()),
-        plan.block_height,
-    );
-    hash_hex(
-        "postfiat.pftl_uniswap.consensus_receipt.v1",
-        preimage.as_bytes(),
-    )
 }
 
 fn apply_vault_bridge_burn_to_redeem(

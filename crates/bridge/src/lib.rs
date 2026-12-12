@@ -3978,6 +3978,8 @@ fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
 pub mod quorum;
 pub use quorum::*;
 mod ethereum_checkpoint;
+mod handoff_digest;
+pub use handoff_digest::pftl_uniswap_handoff_digest_v2;
 mod ethereum_receipt;
 #[cfg(test)]
 mod pftl_uniswap_tests;
@@ -3987,6 +3989,9 @@ pub use ethereum_checkpoint::{
     EthereumCheckpointVerificationError,
 };
 pub use ethereum_receipt::{
+    decode_packet_cancelled_event_v2, packet_cancelled_v1_topic, packet_cancelled_v2_topic,
+    source_receipt_commitment, verify_packet_cancelled_event_v2, PacketCancelledEventV2,
+    PACKET_CANCELLED_V1_SIGNATURE, PACKET_CANCELLED_V2_SIGNATURE,
     decode_locked_event, decode_packet_cancelled_event, decode_packet_consumed_event,
     decode_packet_consumed_event_v2, decode_return_burned_event, decode_return_burned_event_v2,
     ethereum_keccak256, locked_event_topic, verify_ethereum_receipt_log,

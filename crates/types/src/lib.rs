@@ -1,5 +1,7 @@
 #![allow(clippy::large_enum_variant, clippy::too_many_arguments)]
 
+mod refund_receipts;
+pub use refund_receipts::PftlReceiptHistory;
 mod certificate_votes;
 pub use certificate_votes::*;
 pub mod compact_vote;

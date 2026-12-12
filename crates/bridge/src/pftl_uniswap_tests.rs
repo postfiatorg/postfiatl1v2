@@ -1818,3 +1818,21 @@ fn route_authority_committee_current_compares_with_active_committee_epoch() {
         (None, reason(ROUTE_AUTHORITY_UNKNOWN_AHEAD_OF_COMMITTEE))
     );
 }
+
+#[test]
+fn handoff_v2_matches_solidity_and_only_excludes_receipt_fields() {
+    let config = pftl_uniswap_config();
+    let mut packet = pftl_uniswap_packet(&config);
+    let route = ethereum_keccak256(config.route_id.as_bytes());
+    let digest = |p: &PftlUniswapMintAndSwapPacket| pftl_uniswap_handoff_digest_v2(p, &config, 1, route).unwrap();
+    let locked = digest(&packet);
+    assert_eq!(bytes_to_hex(&locked), "0b5fe726406ebf96fa896efecd66ccf4365f407b9157790beb3b0a85f448d626");
+    packet.source_receipt_hash = "01".repeat(48);
+    packet.source_receipt_root = "02".repeat(48);
+    assert_eq!(locked, digest(&packet));
+    packet.source_wallet.push('x');
+    assert_ne!(locked, digest(&packet));
+    assert!(pftl_uniswap_handoff_digest_v2(&packet, &config, 1, [0; 32]).is_err());
+    packet.source_receipt_hash.pop();
+    assert!(pftl_uniswap_handoff_digest_v2(&packet, &config, 1, route).is_err());
+}

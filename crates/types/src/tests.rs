@@ -5001,3 +5001,42 @@ fn asset_orchard_account_delivery_matches_wallet_sha3_384_vectors() {
         "7d31faa5c249fff59ef79e271fe1cc55dc6df9dbf81ab0a495b46c4f1a0053e9ccf7985291e0c7d781fa8d6aafac5dac"
     );
 }
+
+#[test]
+fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
+    let mut op = PftlUniswapRefundSourceOperation {
+        operator: "issuer".into(), route_id: "nav".into(),
+        packet_hash: "ab".repeat(48), non_consumption_proof_hash: "cd".repeat(48),
+        external_event_proof: None, cancelled_height: None, finalized_height: None,
+        source_receipt_height: None,
+    };
+    let legacy = format!("operator=issuer\nroute_id=nav\npacket_hash={}\nnon_consumption_proof_hash={}\n",
+        "ab".repeat(48), "cd".repeat(48));
+    assert_eq!(op.signing_bytes().unwrap(), legacy.as_bytes());
+    let json = serde_json::to_string(&op).unwrap();
+    assert!(!json.contains("height"));
+    assert_eq!(serde_json::from_str::<PftlUniswapRefundSourceOperation>(&json).unwrap(), op);
+    op.cancelled_height = Some(140);
+    op.finalized_height = Some(152);
+    op.source_receipt_height = Some(12);
+    op.validate().unwrap();
+    let complete = op.signing_bytes().unwrap();
+    assert_eq!(complete, format!("{legacy}cancelled_height=140\nfinalized_height=152\nsource_receipt_height=12\n").as_bytes());
+    for field in 0..3 {
+        for change in [None, Some(0), Some(141)] {
+            let mut bad = op.clone();
+            match field {
+                0 => bad.cancelled_height = change,
+                1 => bad.finalized_height = change,
+                _ => bad.source_receipt_height = change,
+            }
+            if change == Some(141) {
+                bad.validate().unwrap();
+                assert_ne!(bad.signing_bytes().unwrap(), complete);
+            } else {
+                assert!(bad.signing_bytes().is_err());
+                assert_eq!(bad.validate().unwrap_err(), "pftl_uniswap_cancel_heights_invalid");
+            }
+        }
+    }
+}

@@ -1870,7 +1870,8 @@ fn apply_asset_operation(
     let bridge = matches!(op, Op::PftlUniswapRouteInit(_) | Op::PftlUniswapRouteInitV2(_)
         | Op::PftlUniswapExportDebit(_) | Op::PftlUniswapRefundSource(_)
         | Op::PftlUniswapDestinationConsume(_) | Op::PftlUniswapReturnImport(_));
-    if (bridge && compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
+    let hardened = compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height);
+    if (bridge && hardened
         && !compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height))
         || (nav && compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
             && !(compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height)
@@ -4328,7 +4329,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_route_init transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_initialization(
                     genesis, ledger, &bridge_rules, block_height, operation,
                 )?;
@@ -4344,7 +4345,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_route_init_v2 transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_initialization_v2(
                     genesis, ledger, &bridge_rules, block_height, operation,
                 )?;
@@ -4490,7 +4491,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_export_debit transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4518,7 +4519,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_destination_consume transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4531,6 +4532,9 @@ fn apply_asset_operation(
                         "destination consume references unknown export packet".to_string(),
                     )
                 })?;
+                if hardened && packet.status != PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED {
+                    return Err(("pftl_uniswap_packet_not_consumable", "packet already settled".into()));
+                }
                 crate::pftl_uniswap_ethereum_verification::verify_destination_consume(
                     genesis, ledger, &bridge_rules, block_height, route, packet, operation,
                 )?;
@@ -4550,7 +4554,12 @@ fn apply_asset_operation(
                     "pftl_uniswap_refund_source transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if !hardened && operation.cancellation_heights() != Ok(None) {
+                return Err(("pftl_uniswap_cancel_heights_invalid", "refund heights before activation".into()));
+            }
+            // Historical blocks verified before the local status checks. Hardened
+            // execution verifies inside the transition, after those cheap checks.
+            if !hardened && !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4567,7 +4576,7 @@ fn apply_asset_operation(
                     genesis, ledger, &bridge_rules, block_height, route, packet, operation,
                 )?;
             }
-            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height, compatibility)
+            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height, bridge_rules)
         }
         AssetTransactionOperation::PftlUniswapReturnImport(operation) => {
             if transaction.unsigned.transaction_kind != PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND {
@@ -4576,7 +4585,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_return_import transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",

@@ -1315,6 +1315,26 @@ fn execute_asset_transaction_with_checked_preimage(
             {
                 "clawback_target_limit_exceeded"
             }
+            AssetTransactionOperation::PftlUniswapRefundSource(op) if op.cancellation_heights().is_err() =>
+                "pftl_uniswap_cancel_heights_invalid",
+            AssetTransactionOperation::PftlUniswapRefundSource(op)
+                if compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
+                    && op.external_event_proof.as_ref().is_some_and(|proof|
+                        proof.checkpoint_certificate.validate_canonical_order().is_err()) =>
+                "invalid_pftl_uniswap_ethereum_checkpoint",
+            AssetTransactionOperation::PftlUniswapRefundSource(op)
+                if compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
+                    && op.external_event_proof.as_ref().is_some_and(|proof|
+                        proof.receipt_proof.validate_bounds().is_err()) =>
+                "invalid_pftl_uniswap_ethereum_receipt_proof",
+            AssetTransactionOperation::PftlUniswapExportDebit(op)
+                if op.settlement_value_atoms == Some(0)
+                    && compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
+                    && ledger.pftl_uniswap_route(&op.route_id).is_some_and(|route|
+                        route.ethereum_verification_policy.is_some()
+                        && ledger.pftl_uniswap_receipts.lineage_height(route)
+                            .is_some_and(|h| compatibility.bridge_cancel_v2_active_for_genesis(genesis, h))) =>
+                "pftl_uniswap_cancel_settlement_missing",
             _ => "bad_asset_transaction_envelope",
         };
         return Receipt::rejected(tx_id, code, error);

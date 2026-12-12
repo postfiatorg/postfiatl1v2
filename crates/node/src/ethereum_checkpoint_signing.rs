@@ -1399,7 +1399,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create bridge E2E dir");
 
-        let genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-e2e");
+        let mut genesis = Genesis::new("postfiat-ethereum-checkpoint-bridge-e2e");
+        genesis.bridge_quorum_policy_v2_activation_height = Some(1);
+        genesis.bridge_cancel_v2_activation_height = Some(15);
         let issuer_key = ml_dsa_65_keygen_from_seed(&[0x31; 32]);
         let operator_key = ml_dsa_65_keygen_from_seed(&[0x32; 32]);
         let issuer = address_from_public_key(&issuer_key.public_key);
@@ -1536,6 +1538,15 @@ mod tests {
                 paused: false,
                 v2: None,
             });
+        let mut init = postfiat_types::PftlUniswapConsensusReceipt {
+            route_id: route_id.into(), transition: "route_init".into(), block_height: 1,
+            receipt_hash: String::new(), state_before_hash: "00".repeat(48),
+            state_after_hash: postfiat_types::pftl_uniswap_route_state_hash(&ledger.pftl_uniswap_routes[0]),
+            wallet: Some(operator.clone()), amount_atoms: None, packet_hash: None,
+            burn_event_hash: None, redemption_settlement: None,
+        };
+        init.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(&init);
+        ledger.append_pftl_receipt(init).unwrap();
         ledger
             .validate_asset_state(&genesis.chain_id)
             .expect("initial E2E asset state");
@@ -1834,8 +1845,12 @@ mod tests {
         let refund_source_commitment = postfiat_bridge::ethereum_keccak256(
             &hex_to_bytes(&refunded_packet_hash).expect("refund packet hash bytes"),
         );
-        let cancel_signature = postfiat_bridge::ethereum_keccak256(
-            b"PacketCancelled(bytes32,bytes32,bytes32,uint64,uint64)",
+        let cancel_signature = postfiat_bridge::packet_cancelled_v1_topic();
+        ledger.block_pftl_receipt_root().unwrap();
+        let history = &ledger.pftl_uniswap_receipts;
+        let receipt_commitment = postfiat_bridge::source_receipt_commitment(
+            &history.root_at(12).unwrap(),
+            &history.debit_hash(route_id, &route.export_packets[&refunded_packet_hash]).unwrap(),
         );
         let mut cancel_data = test_abi_u64(1_800).to_vec();
         cancel_data.extend_from_slice(&test_abi_u64(1_801));
@@ -1853,7 +1868,7 @@ mod tests {
                 cancel_signature,
                 refunded_packet_digest,
                 refund_source_commitment,
-                [0x74; 32],
+                receipt_commitment,
             ],
             &cancel_data,
         );
@@ -1883,6 +1898,9 @@ mod tests {
             &operator_key.private_key,
             PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
             AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+                cancelled_height: Some(140),
+                finalized_height: Some(152),
+                source_receipt_height: Some(12),
                 operator: operator.clone(),
                 route_id: route_id.to_string(),
                 packet_hash: refunded_packet_hash.clone(),
@@ -1899,6 +1917,27 @@ mod tests {
                 }),
             }),
         );
+        for (cancel, head, tree, expected) in [
+            (141, 152, 12, "pftl_uniswap_ethereum_height_mismatch"),
+            (140, 153, 12, "pftl_uniswap_ethereum_height_mismatch"),
+            (140, 152, 11, "pftl_uniswap_export_receipt_invalid"),
+            (140, 152, 20, "pftl_uniswap_export_receipt_invalid"),
+            (140, 152, 13, "pftl_uniswap_ethereum_cancellation_binding_mismatch"),
+        ] {
+            let mut op = refund.unsigned.operation.clone();
+            let AssetTransactionOperation::PftlUniswapRefundSource(fields) = &mut op else { unreachable!() };
+            fields.cancelled_height = Some(cancel);
+            fields.finalized_height = Some(head);
+            fields.source_receipt_height = Some(tree);
+            let bad = signed_bridge_asset_transaction(
+                &genesis, &ledger, &operator, &operator_key.public_key, &operator_key.private_key,
+                PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND, op,
+            );
+            let before = ledger.clone();
+            let rejected = postfiat_execution::execute_asset_transaction(&genesis, &mut ledger, &bad, refund_block_height);
+            assert_eq!(rejected.code, expected, "{rejected:?}");
+            assert_eq!(ledger, before);
+        }
         let receipt = postfiat_execution::execute_asset_transaction(
             &genesis,
             &mut ledger,
@@ -1933,7 +1972,8 @@ mod tests {
         assert!(ledger.pftl_uniswap_receipts.iter().all(|receipt| {
             matches!(
                 receipt.transition.as_str(),
-                "primary_subscription"
+                "route_init"
+                    | "primary_subscription"
                     | "export_debit"
                     | "destination_consume"
                     | "return_imported"

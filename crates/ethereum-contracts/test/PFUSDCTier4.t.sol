@@ -13,6 +13,8 @@ import {PfUsdcIngressAnchorV1, IArbitrumBridgeV1, IArbitrumOutboxV1} from "../sr
 import {ArcPfUsdcDeploymentFactory} from "../src/ArcPfUsdcDeploymentFactory.sol";
 
 contract Tier4MockToken is IERC20BridgeTokenV2 {
+    bool public shortPay;
+    function setShortPay(bool value) external { shortPay = value; }
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
 
@@ -27,7 +29,7 @@ contract Tier4MockToken is IERC20BridgeTokenV2 {
 
     function transfer(address to, uint256 amount) external returns (bool) {
         balanceOf[msg.sender] -= amount;
-        balanceOf[to] += amount;
+        balanceOf[to] += shortPay ? amount - 1 : amount;
         return true;
     }
 
@@ -325,13 +327,21 @@ contract PFUSDCTier4Test {
         require(!ok && token.balanceOf(address(target)) == 42, "invalid proof paid");
         sp1.setReject(false);
         bytes memory wrong = abi.encodePacked("PFTL-ARC-REFUND-V1", route48, bytes32(uint256(1)), id, checkpoint);
-        (ok,) = caller.relay(address(target), abi.encodeCall(target.refundRejectedDeposit, (wrong, hex"4388a21c")));
-        require(!ok, "wrong route accepted");
+        bytes memory reason;
+        (ok, reason) = caller.relay(address(target), abi.encodeCall(target.refundRejectedDeposit, (wrong, hex"4388a21c")));
+        require(!ok && bytes4(reason) == ERC20BridgeVaultV2.DepositNotRefundable.selector, "wrong route accepted");
+        token.setShortPay(true);
+        (ok, reason) = caller.relay(address(target), callData);
+        require(!ok && keccak256(reason) == keccak256(abi.encodeWithSelector(
+            ERC20BridgeVaultV2.UnexpectedTokenBalanceDelta.selector, 42, 41)), "wrong delta");
+        (,bool refunded,,) = target.refundableDeposits(id);
+        require(!refunded && token.balanceOf(address(target)) == 42, "partial payment persisted");
+        token.setShortPay(false);
         target.setPaused(true);
         (ok,) = caller.relay(address(target), callData);
         require(ok && token.balanceOf(address(this)) == 42 && token.balanceOf(address(caller)) == 0, "wrong refund");
-        (ok,) = caller.relay(address(target), callData);
-        require(!ok && target.depositSeen(id), "refunded twice");
+        (ok, reason) = caller.relay(address(target), callData);
+        require(!ok && bytes4(reason) == ERC20BridgeVaultV2.DepositNotRefundable.selector && target.depositSeen(id), "refunded twice");
     }
 
     function testDepositEmitsCanonicalTier4SendAndRevertsAtomicallyWhenSendFails() public {

@@ -454,6 +454,13 @@ impl Mirror {
     }
 }
 
+// Arming the journal does not mutate any receipt, keep the projection.
+impl crate::PftlReceiptHistory {
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
+        self.rows.arm_field(epoch, tag);
+    }
+}
+
 macro_rules! schema {
     (
         certificates { $($meta:literal => $owner:ident,)* }
@@ -495,6 +502,7 @@ macro_rules! schema {
                 }
             }
             order::restore(&mut ledger,rows)?;
+            ledger.restore_pftl_receipts();
             // Each account is one unique tag-1 row. Its decoder has already checked
             // both its canonical bytes and its address against the row key.
             let accounts = std::mem::take(&mut ledger.accounts);

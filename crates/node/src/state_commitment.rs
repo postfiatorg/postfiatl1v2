@@ -1909,6 +1909,8 @@ pub(super) fn append_ledger_state(
         }
     }
 
+    // Commit only the historical rows. The refund indexes and block-end
+    // change points are derived from these and never enter the preimage.
     if commit_complete_nav_state && !ledger.pftl_uniswap_receipts.is_empty() {
         let mut pftl_uniswap_receipts = ledger.pftl_uniswap_receipts.iter().collect::<Vec<_>>();
         pftl_uniswap_receipts.sort_by(|left, right| left.receipt_hash.cmp(&right.receipt_hash));

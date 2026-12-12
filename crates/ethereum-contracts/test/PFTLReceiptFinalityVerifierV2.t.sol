@@ -14,6 +14,7 @@ import {
 import {MockReceiptFinalityVerifier} from "./PFTLUniswapPrimaryMarketV2.t.sol";
 
 interface VmExport {
+    function prank(address sender) external;
     function readFile(string calldata path) external view returns (string memory);
     function parseJsonBytes32(string calldata json, string calldata key) external pure returns (bytes32);
     function warp(uint256 timestamp) external;
@@ -82,6 +83,13 @@ contract OpenMintFixture is Market {
     constructor(IA666WrappedToken t, IPFTLReceiptFinalityVerifierV1 v, Config memory c) Market(t, v, c) {}
 
     function _requireMintOpen() internal pure override {}
+}
+
+contract WrongContextKey {
+    function cancelExpiredPacket(Market.MintPacket calldata) external view returns (bytes32) {
+        Verifier(msg.sender).activeCancellationContext(bytes32(uint256(99)));
+        return 0;
+    }
 }
 
 contract PFTLReceiptFinalityVerifierV2Test {
@@ -605,13 +613,46 @@ contract PFTLReceiptFinalityVerifierV2Test {
         verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
     }
 
-    event PacketCancelled(
+    event PacketCancelledV2(
         bytes32 indexed packetDigest,
         bytes32 indexed sourcePacketCommitment,
-        bytes32 indexed sourceReceiptCommitment,
+        bytes32 indexed routeIdCommitment,
+        bytes32 sourceReceiptCommitment,
+        bytes32 senderCommitment,
+        address ethereumRecipient,
+        bytes32 assetCommitment,
+        bytes32 settlementAssetCommitment,
+        uint64 refundAmountAtoms,
+        uint64 settlementValueAtoms,
         uint64 deadline,
-        uint64 cancelledAt
+        uint64 cancelledAt,
+        uint64 cancelledBlockHeight
     );
+
+    function _expectCancellation(Market.MintPacket memory p, Verifier.ReceiptPublicValues memory v,
+        bytes32 source, bytes32 receipt) private {
+        vm.expectEmit(true, true, true, true, address(market));
+        emit PacketCancelledV2(v.packetDigest, source, v.routeIdCommitment, receipt, v.sourceWalletCommitment,
+            p.ethereumRecipient, keccak256(p.nativeNavAssetId), keccak256(p.settlementAssetId),
+            uint64(p.mintAmountAtoms), uint64(p.settlementValueAtoms), p.deadline, uint64(block.timestamp), uint64(block.number));
+    }
+
+    function testCancellationContextIsCallbackOnly() public {
+        bytes memory err = abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("cancel_context"));
+        vm.expectRevert(err);
+        verifier.activeCancellationContext(bytes32(0));
+        vm.prank(address(market));
+        vm.expectRevert(err);
+        verifier.activeCancellationContext(bytes32(uint256(99)));
+        Market.MintPacket memory p = packet();
+        Verifier.ReceiptPublicValues memory v = values(p);
+        sp1.allow(abi.encode(v));
+        vm.etch(address(market), type(WrongContextKey).runtimeCode);
+        vm.expectRevert(err);
+        verifier.verifyAndCancelExpired(abi.encode(v), hex"01020304", p);
+        require(!verifier.consumedProofNullifier(v.proofNullifier) && !verifier.consumedReceiptIdentifier(ID));
+        require(verifier.pinnedTipCommitment() == ANCHOR);
+    }
 
     function testPausedPastDeadlineCanCancelAndNeverMint() public {
         makeMarket(true);
@@ -625,12 +666,12 @@ contract PFTLReceiptFinalityVerifierV2Test {
         vm.expectRevert(abi.encodeWithSelector(Market.CancellationBeforeDeadline.selector, p.deadline, p.deadline));
         verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
         require(!verifier.consumedProofNullifier(v.proofNullifier) && verifier.pinnedTipCommitment() == ANCHOR);
+        require(!verifier.consumedReceiptIdentifier(ID) && !market.consumedPacket(v.packetDigest));
         vm.warp(p.deadline + 1);
         bytes32 source = keccak256(abi.encode("postfiat.pftl_uniswap.source_packet.v1", p.sourcePacketHash));
         bytes32 receipt =
             keccak256(abi.encode("postfiat.pftl_uniswap.source_receipt.v1", p.sourceReceiptRoot, p.sourceReceiptHash));
-        vm.expectEmit(true, true, true, true, address(market));
-        emit PacketCancelled(v.packetDigest, source, receipt, p.deadline, p.deadline + 1);
+        _expectCancellation(p, v, source, receipt);
         require(verifier.verifyAndCancelExpired(encoded, hex"01020304", p) == ID);
         require(market.mintPaused() && market.totalMintedAtoms() == 0 && token.balanceOf(p.ethereumRecipient) == 0);
         require(
@@ -642,6 +683,17 @@ contract PFTLReceiptFinalityVerifierV2Test {
         verifier.verifyAndMint(encoded, hex"01020304", p);
         vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
         verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
+        p.sourceReceiptRoot = field(99);
+        v.sourceReceiptRootCommitment = keccak256(p.sourceReceiptRoot);
+        v.priorCheckpointCommitment = CHILD;
+        v.priorHeight = 51;
+        v.finalizedHeight = 52;
+        v.finalizedBlockCommitment = bytes32(uint256(102));
+        v.resultingCheckpointCommitment = v.finalizedBlockCommitment;
+        v.proofNullifier = bytes32(uint256(22));
+        sp1.allow(abi.encode(v));
+        vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
+        verifier.verifyAndCancelExpired(abi.encode(v), hex"01020304", p);
     }
 
     function testExpiredCancelBindsPacketAndCanRetry() public {

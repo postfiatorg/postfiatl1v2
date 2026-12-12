@@ -14,6 +14,71 @@ use postfiat_types::{
 
 type ExecutionError = (&'static str, String);
 
+fn invalid_lineage() -> ExecutionError {
+    (
+        "pftl_uniswap_cancel_lineage_invalid",
+        "missing or inconsistent controller lineage".into(),
+    )
+}
+
+fn ungoverned() -> ExecutionError {
+    (
+        "pftl_uniswap_bridge_policy_committee_not_governed",
+        "upgraded route requires committed weighted authority".into(),
+    )
+}
+
+fn invalid_heights() -> ExecutionError {
+    (
+        "pftl_uniswap_cancel_heights_invalid",
+        "expected the signed cancellation height group for this route".into(),
+    )
+}
+
+fn invalid_export() -> ExecutionError {
+    (
+        "pftl_uniswap_export_receipt_invalid",
+        "no canonical source debit and finalized all-route prefix at the signed height".into(),
+    )
+}
+
+fn initial_authority<'a>(
+    genesis: &Genesis,
+    ledger: &'a LedgerState,
+    rules: &crate::AssetExecutionRules<'_>,
+    height: u64,
+    controller: &str,
+    policy: &EthereumRouteVerificationPolicyV1,
+) -> Result<EthereumAuthority<'a>, ExecutionError> {
+    let authority = resolve_ethereum_authority(genesis, ledger, policy, rules, height);
+    if !rules.bridge_cancel_v2_active_for_genesis(genesis, height) {
+        return authority;
+    }
+    let authority = authority.map_err(|_| ungoverned())?;
+    if authority.weighted.is_none() {
+        return Err(ungoverned());
+    }
+    for prior in &ledger.pftl_uniswap_routes {
+        if prior.handoff_controller.eq_ignore_ascii_case(controller)
+            || prior
+                .ethereum_verification_policy
+                .as_ref()
+                .is_some_and(|old| {
+                    old.handoff_controller_code_hash == policy.handoff_controller_code_hash
+                })
+        {
+            let creation = ledger
+                .pftl_uniswap_receipts
+                .lineage_height(prior)
+                .ok_or_else(invalid_lineage)?;
+            if !rules.bridge_cancel_v2_active_for_genesis(genesis, creation) {
+                return Err(invalid_lineage());
+            }
+        }
+    }
+    Ok(authority)
+}
+
 pub(crate) fn verify_live_route_initialization_v2(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -42,12 +107,13 @@ pub(crate) fn verify_live_route_initialization_v2(
                 .to_string(),
         ));
     }
-    resolve_ethereum_authority(
+    initial_authority(
         genesis,
         ledger,
-        &operation.ethereum_verification_policy,
         compatibility,
         block_height,
+        &operation.handoff_controller,
+        &operation.ethereum_verification_policy,
     )
     .map(|_| ())
 }
@@ -93,8 +159,14 @@ pub(crate) fn verify_live_route_initialization(
                 .to_string(),
         ));
     }
-    let committee =
-        resolve_ethereum_authority(genesis, ledger, policy, compatibility, block_height)?;
+    let committee = initial_authority(
+        genesis,
+        ledger,
+        compatibility,
+        block_height,
+        &operation.handoff_controller,
+        policy,
+    )?;
     committee.source.validate().map_err(|error| {
         (
             "bad_pftl_uniswap_ethereum_committee",
@@ -148,7 +220,35 @@ pub(crate) fn verify_live_export(
     route: &PftlUniswapConsensusRouteState,
     operation: &postfiat_types::PftlUniswapExportDebitOperation,
 ) -> Result<(), ExecutionError> {
-    verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?;
+    let authority =
+        verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?;
+    if compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height) {
+        if let Some(authority) = authority {
+            let creation = ledger
+                .pftl_uniswap_receipts
+                .lineage_height(route)
+                .filter(|h| *h <= block_height)
+                .ok_or_else(invalid_lineage)?;
+            if compatibility.bridge_cancel_v2_active_for_genesis(genesis, creation) {
+                if authority.weighted.is_none() {
+                    return Err(ungoverned());
+                }
+                if operation.settlement_value_atoms.unwrap_or(0) == 0 {
+                    return Err((
+                        "pftl_uniswap_cancel_settlement_missing",
+                        "upgraded exports must lock positive settlement value".into(),
+                    ));
+                }
+            } else if route.v2.is_none() {
+                return Err((
+                    "pftl_uniswap_legacy_handoff_export_disabled",
+                    "full-tuple handoff only permits exits".into(),
+                ));
+            }
+        } else {
+            return Ok(());
+        }
+    }
     operation
         .ethereum_packet_digest
         .as_ref()
@@ -260,19 +360,106 @@ pub(crate) fn verify_source_refund(
     packet: &PftlUniswapConsensusExportPacket,
     operation: &PftlUniswapRefundSourceOperation,
 ) -> Result<(), ExecutionError> {
+    let hardened = compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height);
+    let heights = operation
+        .cancellation_heights()
+        .map_err(|_| invalid_heights())?;
+    let verified = route.route_trust_class != postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED;
+    if heights.is_some() != (hardened && verified) {
+        return Err(invalid_heights());
+    }
+    if hardened {
+        if route.route_id != operation.route_id
+            || operation.packet_hash != packet.packet_hash
+            || route.export_packets.get(&operation.packet_hash) != Some(packet)
+        {
+            return Err(invalid_lineage());
+        }
+        if route.outstanding_bridge_claims_atoms < packet.amount_atoms {
+            return Err((
+                "pftl_uniswap_claim_underflow",
+                "insufficient bridge claims".into(),
+            ));
+        }
+        if route
+            .pftl_spendable_supply_atoms
+            .checked_add(packet.amount_atoms)
+            .is_none()
+        {
+            return Err((
+                "pftl_uniswap_supply_overflow",
+                "native supply overflow".into(),
+            ));
+        }
+        if verified {
+            require_packet_schema(route, packet)?;
+            packet
+                .ethereum_packet_digest
+                .as_ref()
+                .ok_or_else(missing_external_verification)?;
+        }
+        route
+            .validate()
+            .map_err(|e| ("bad_pftl_uniswap_route", e))?;
+    }
     let Some(authority) =
         verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
     else {
-        // The state transition also binds the canonical non-consumption
-        // commitment; Ethereum inclusion is deliberately not claimed here.
+        // Controlled rehearsals never claim external evidence.
         return Ok(());
     };
-    let (_checkpoint, log) = verified_external_log(
+    let (checkpoint, log) = verified_external_log(
         genesis,
         &authority,
         route,
         operation.external_event_proof.as_ref(),
     )?;
+    if let Some((cancelled, finalized, tree)) = heights {
+        require_operation_heights(
+            checkpoint.block_number,
+            checkpoint.observed_head_number,
+            cancelled,
+            finalized,
+        )?;
+        if cancelled
+            .checked_add(route.return_finality_blocks)
+            .is_none_or(|n| n > finalized)
+        {
+            return Err((
+                "invalid_pftl_uniswap_ethereum_checkpoint",
+                "insufficient cancellation finality".into(),
+            ));
+        }
+        if tree < packet.source_height || tree >= block_height {
+            return Err(invalid_export());
+        }
+        let history = &ledger.pftl_uniswap_receipts;
+        if !history.has_parent_coverage(block_height) {
+            return Err(invalid_export());
+        }
+        let debit = history
+            .debit_hash(&route.route_id, packet)
+            .ok_or_else(invalid_export)?;
+        let root = history.root_at(tree).ok_or_else(invalid_export)?;
+        let creation = history
+            .lineage_height(route)
+            .filter(|h| *h <= packet.source_height)
+            .ok_or_else(invalid_lineage)?;
+        let upgraded = compatibility.bridge_cancel_v2_active_for_genesis(genesis, creation);
+        if upgraded && authority.weighted.is_none() {
+            return Err(ungoverned());
+        }
+        let receipt = postfiat_bridge::source_receipt_commitment(&root, &debit);
+        return verify_cancellation_log(
+            route,
+            packet,
+            &log,
+            receipt,
+            checkpoint.block_number,
+            upgraded,
+        );
+    }
+    // Archived V1 blocks deliberately retain their original binding checks.
     let controller = evm_address("handoff controller", &route.handoff_controller)?;
     let event = decode_packet_cancelled_event(&log, controller).map_err(external_proof_error)?;
     require_packet_schema(route, packet)?;
@@ -293,6 +480,84 @@ pub(crate) fn verify_source_refund(
             "pftl_uniswap_ethereum_cancellation_binding_mismatch",
             "PacketCancelled does not exactly bind the source packet and expired destination deadline"
                 .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_cancellation_log(
+    route: &PftlUniswapConsensusRouteState,
+    packet: &PftlUniswapConsensusExportPacket,
+    log: &postfiat_bridge::EthereumLogV1,
+    receipt: [u8; 32],
+    block: u64,
+    upgraded: bool,
+) -> Result<(), ExecutionError> {
+    let controller = evm_address("handoff controller", &route.handoff_controller)?;
+    let opposite = if upgraded {
+        postfiat_bridge::packet_cancelled_v1_topic()
+    } else {
+        postfiat_bridge::packet_cancelled_v2_topic()
+    };
+    if log.emitter == controller && log.topics.len() == 4 && log.topics[0] == opposite {
+        return Err((
+            "pftl_uniswap_cancel_version_mismatch",
+            "cancellation event contradicts controller lineage".into(),
+        ));
+    }
+    let packet_digest = hex_exact::<32>(
+        "Ethereum packet digest",
+        packet
+            .ethereum_packet_digest
+            .as_deref()
+            .ok_or_else(missing_external_verification)?,
+    )?;
+    let source = source_packet_commitment(
+        route.v2.is_some(),
+        &hex_exact::<48>("source packet hash", &packet.packet_hash)?,
+    );
+    let matches = if upgraded {
+        let e = postfiat_bridge::decode_packet_cancelled_event_v2(log, controller)
+            .map_err(external_proof_error)?;
+        if e.cancelled_block_height != block {
+            return Err((
+                "pftl_uniswap_ethereum_height_mismatch",
+                "cancellation log height differs from certificate".into(),
+            ));
+        }
+        e.packet_digest == packet_digest
+            && e.source_packet_commitment == source
+            && e.source_receipt_commitment == receipt
+            && e.deadline == packet.destination_deadline_seconds
+            && e.cancelled_at > e.deadline
+            && e.route_id_commitment == ethereum_keccak256(route.route_id.as_bytes())
+            && e.sender_commitment == ethereum_keccak256(packet.source_wallet.as_bytes())
+            && e.ethereum_recipient == evm_address("recipient", &packet.ethereum_recipient)?
+            && e.asset_commitment
+                == ethereum_keccak256(&hex_exact::<48>(
+                    "native asset",
+                    &route.native_nav_asset_id,
+                )?)
+            && e.settlement_asset_commitment
+                == ethereum_keccak256(&hex_exact::<48>(
+                    "settlement asset",
+                    &route.settlement_asset_id,
+                )?)
+            && e.refund_amount_atoms == packet.amount_atoms
+            && e.settlement_value_atoms > 0
+            && Some(e.settlement_value_atoms) == packet.settlement_value_atoms
+    } else {
+        let e = decode_packet_cancelled_event(log, controller).map_err(external_proof_error)?;
+        e.packet_digest == packet_digest
+            && e.source_packet_commitment == source
+            && e.source_receipt_commitment == receipt
+            && e.deadline == packet.destination_deadline_seconds
+            && e.cancelled_at > e.deadline
+    };
+    if !matches {
+        return Err((
+            "pftl_uniswap_ethereum_cancellation_binding_mismatch",
+            "cancellation differs from the locked debit, route, receipt or deadline".into(),
         ));
     }
     Ok(())
@@ -540,19 +805,16 @@ fn find_v1_committee<'a>(
         )
     })?;
     let expected_genesis = hex_exact::<48>("genesis hash", &crate::genesis_hash(genesis))?;
-    Ok(ledger
-        .fastswap_committees
-        .iter()
-        .find(|committee| {
-            committee.domain.committee_epoch == policy.authority_epoch
-                && committee.domain.committee_root == policy.committee_root
-                && committee.domain.chain.chain_id == genesis.chain_id
-                && committee.domain.chain.genesis_hash == FastSwapOpaqueHashV1(expected_genesis)
-                && committee.domain.chain.protocol_version == genesis.protocol_version
-                && committee
-                    .domain
-                    .matches_validator_profile(genesis.root_account_hash.is_some())
-        }))
+    Ok(ledger.fastswap_committees.iter().find(|committee| {
+        committee.domain.committee_epoch == policy.authority_epoch
+            && committee.domain.committee_root == policy.committee_root
+            && committee.domain.chain.chain_id == genesis.chain_id
+            && committee.domain.chain.genesis_hash == FastSwapOpaqueHashV1(expected_genesis)
+            && committee.domain.chain.protocol_version == genesis.protocol_version
+            && committee
+                .domain
+                .matches_validator_profile(genesis.root_account_hash.is_some())
+    }))
 }
 
 fn bind_checkpoint_to_route(

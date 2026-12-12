@@ -2176,6 +2176,25 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     let mut fits = ledger.clone();
     fits.asset_definitions[0].max_supply = None;
     assert_eq!(apply_arc_deposit_cancel(&mut fits, &cancel, 10, rules, &[]).unwrap_err().0, "arc_deposit_not_rejected");
+    let evidence = &propose.evidence;
+    let mut counted = VaultBridgeReceipt::new(
+        &genesis.chain_id, propose.asset_id.clone(), evidence.source_domain(), evidence.source_asset_ref(),
+        VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT, evidence.amount_atoms, evidence.source_tx_or_attestation(),
+        evidence.finality_ref(), evidence.vault_id(), propose.policy_hash.clone(), 8, 1000, Some(evidence.clone())
+    ).unwrap();
+    counted.counted_at_height = 9;
+    counted.finalized_at_height = 9;
+    counted.counted_value_atoms = evidence.amount_atoms;
+    counted.status = VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.into();
+    let mut used = fits.clone();
+    used.vault_bridge_receipts.push(counted);
+    let abandon = postfiat_types::ArcDepositCancelOperation {
+        submitter: evidence.pftl_recipient.clone(), ..cancel.clone()
+    };
+    assert_eq!(apply_arc_deposit_cancel(&mut used, &abandon, 10, rules, &[]).unwrap_err().0, "arc_deposit_already_used");
+    apply_arc_deposit_cancel(&mut fits, &abandon, 10, rules, &[]).unwrap();
+    assert_eq!(fits.vault_bridge_deposits[0].status, "cancelled");
+    assert!(fits.vault_bridge_allocations.is_empty() && fits.trustlines.is_empty());
     apply_arc_deposit_cancel(&mut ledger, &cancel, 10, rules, &[]).unwrap();
     ledger.vault_bridge_deposits[0].validate().unwrap();
     assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
@@ -4064,8 +4083,21 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
         .expect("valid NAV subscription vault bridge asset asset state");
 }
 
+include!("refund_guardrail_tests.rs");
+
 #[test]
 fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
+    // This fixture keeps many independent ledger snapshots for rollback and
+    // replay comparisons. Keyed-ledger's debug frames exceed libtest's stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_pftl_uniswap_consensus_scenarios)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn run_pftl_uniswap_consensus_scenarios() {
     let _historical_fixture = crate::tests::pin_historical_fixture();
     // Exercise the complete primary-market and wrapper lifecycle with the
     // independently reproducible, provider-neutral qNAV qualification
@@ -4870,6 +4902,8 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         handoff_controller_code_hash: [0x71; 32],
         wrapped_navcoin_code_hash: [0x72; 32],
     };
+    check_cancel_guardrails(&genesis, &ledger, &operator_key, &subscriber_key, &authority,
+        &authority_keys, &verified_route_init, &verified_subscription, &verified_export, &checkpoint);
     let certificate =
         p0_ethereum_checkpoint_certificate(&authority, &authority_keys, checkpoint.clone());
     let consume = signed_asset_transaction_with_minimum_fee(
@@ -5016,6 +5050,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: "verified-independent-qnav".to_string(),
             packet_hash: verified_packet_hash.clone(),
@@ -5824,6 +5861,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: route_id.clone(),
             packet_hash: packet_hash.clone(),
@@ -5849,6 +5889,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: route_id.clone(),
             packet_hash: packet_hash.clone(),
@@ -5874,6 +5917,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: route_id.clone(),
             packet_hash: packet_hash.clone(),
@@ -5881,6 +5927,28 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
             external_event_proof: None,
         }),
     );
+    // Return this fixture to its original policy-free rehearsal settings.
+    let mut rehearsal = refund_ledger.clone();
+    let local = rehearsal.pftl_uniswap_route_mut(&route_id).unwrap();
+    local.route_trust_class = "CONTROLLED".into();
+    local.live_value_enabled = false;
+    local.ethereum_verification_policy = None;
+    rehearsal.block_pftl_receipt_root().unwrap();
+    let gated = AssetExecutionCompatibility::strict()
+        .with_bridge_cancel_v2_activation_height(Some(13));
+    let before = rehearsal.clone();
+    let denied = crate::execute_asset_transaction_with_compatibility(
+        &genesis, &mut rehearsal, &refund, 13, gated,
+    );
+    assert_eq!(denied.code, "bridge_guardrail_prerequisite_missing");
+    assert_eq!(rehearsal, before);
+    let accepted = crate::execute_asset_transaction_with_compatibility(
+        &genesis, &mut rehearsal, &refund, 13,
+        gated.with_bridge_quorum_policy_v2_activation_height(Some(1)),
+    );
+    assert!(accepted.accepted, "{accepted:?}");
+    assert_eq!(rehearsal.pftl_uniswap_route(&route_id).unwrap().outstanding_bridge_claims_atoms, 0);
+
     let live_refund_receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
         &mut refund_ledger,
@@ -5930,6 +5998,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: route_id.clone(),
             packet_hash: packet_hash.clone(),
@@ -6089,6 +6160,9 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
         4,
         AssetTransactionOperation::PftlUniswapRefundSource(PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
             operator: operator.clone(),
             route_id: route_id.clone(),
             packet_hash: packet_hash.clone(),
@@ -6463,6 +6537,16 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
             },
         ),
     );
+    // A pre-activation immutable primary controller continues to admit exports.
+    let mut gated_primary = opening_inventory_ledger.clone();
+    let gate_rules = AssetExecutionCompatibility::strict()
+        .with_bridge_quorum_policy_v2_activation_height(Some(1))
+        .with_bridge_cancel_v2_activation_height(Some(25));
+    let result = crate::execute_asset_transaction_with_compatibility(
+        &genesis, &mut gated_primary, &opening_export, 25, gate_rules,
+    );
+    assert!(result.accepted, "{result:?}");
+    check_primary_cancellation_bindings(&gated_primary, &opening_operation.route_id, &opening_packet_hash);
     let receipt = execute_asset_transaction_with_unverified_pftl_uniswap_fixture(
         &genesis,
         &mut opening_inventory_ledger,
