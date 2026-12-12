@@ -868,7 +868,24 @@ impl HeldKeys {
                         }
                         signer
                             .sign(validator_id, context.as_bytes(), &message)
-                            .map(|signature| (public, signature))
+                            .map(|signature| {
+                                #[cfg(all(debug_assertions, target_os = "linux"))]
+                                if let Some((height, view)) =
+                                    crate::validator_signer_guard::decoded_prepare_round(
+                                        &public,
+                                        context.as_bytes(),
+                                        &message,
+                                    )
+                                {
+                                    crate::crash_injection::cut(
+                                        "C2a",
+                                        guard.directory(),
+                                        Some(height),
+                                        Some(view),
+                                    );
+                                }
+                                (public, signature)
+                            })
                     });
                 match signed {
                     Ok((public, signature)) => {

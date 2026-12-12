@@ -237,8 +237,17 @@ impl FastPayLedger {
     }
 
     /// Appends one encoded record and syncs it. Only then may the caller sign.
-    pub(super) fn append(&mut self, line: &[u8], entries: Entries) -> io::Result<()> {
+    pub(super) fn append(
+        &mut self,
+        guard_dir: &Path,
+        line: &[u8],
+        entries: Entries,
+    ) -> io::Result<()> {
+        if crate::crash_injection::split_append_lanes_and_kill(guard_dir, &mut self.file, line)? {
+            return Ok(());
+        }
         self.file.write_all(line)?;
+        crate::crash_injection::maybe_inject_sync_error("C8l", guard_dir)?;
         sync_file(&self.file, true)?;
         for (key, value) in entries {
             self.entries.insert(key, value);

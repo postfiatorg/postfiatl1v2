@@ -277,6 +277,12 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
         )
         .map_err(|error| invalid_data(format!("consensus v2 prepare authorization: {error}")))?;
         write_consensus_v2_safety_state(data_dir, &next)?;
+        crate::crash_injection::cut(
+            "C1a",
+            data_dir,
+            Some(proposal.round.height),
+            Some(proposal.round.view),
+        );
         after_persist(&domain, &validators, &next)
     })
 }
@@ -320,6 +326,12 @@ pub(crate) fn persist_consensus_v2_precommit_authorization_with<T>(
         // that references it (fast no-op if the identical QC is already on disk).
         write_verified_consensus_v2_qc_locked(data_dir, prepare_qc)?;
         write_consensus_v2_safety_state(data_dir, &next)?;
+        crate::crash_injection::cut(
+            "C3a",
+            data_dir,
+            Some(prepare_qc.round.height),
+            Some(prepare_qc.round.view),
+        );
         after_persist(&domain, &validators, &next)
     })
 }

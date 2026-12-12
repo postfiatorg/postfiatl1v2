@@ -325,8 +325,17 @@ pub use private_readiness_read::*;
 /// Maximum escaped batch string accepted in a fresh validator proposal or prepare vote.
 pub const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 pub const MAX_NODE_TRANSPORT_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) mod crash_injection;
 #[cfg(target_os = "linux")]
 pub mod validator_receipt_reader;
+// The validator loop and transport workers live in the binary crate.
+#[doc(hidden)]
+pub use crash_injection::{
+    barrier as crash_barrier, cut as crash_cut, initialize as crash_initialize,
+    proposal_held as crash_proposal_held, received as crash_received,
+    timeout_barrier as crash_timeout_barrier, vote_barrier as crash_vote_barrier,
+    BarrierOutcome as CrashBarrierOutcome,
+};
 mod validator_signer;
 mod validator_signer_guard;
 pub use validator_signer::*;
