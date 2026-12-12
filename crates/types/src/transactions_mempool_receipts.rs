@@ -3773,10 +3773,25 @@ pub struct PftlUniswapRefundSourceOperation {
     pub non_consumption_proof_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_event_proof: Option<EthereumExternalEventProofV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_receipt_height: Option<u64>,
 }
 
 impl PftlUniswapRefundSourceOperation {
+    pub fn cancellation_heights(&self) -> Result<Option<(u64, u64, u64)>, &'static str> {
+        match (self.cancelled_height, self.finalized_height, self.source_receipt_height) {
+            (None, None, None) => Ok(None),
+            (Some(c), Some(f), Some(h)) if c > 0 && f > 0 && h > 0 => Ok(Some((c, f, h))),
+            _ => Err("pftl_uniswap_cancel_heights_invalid"),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.cancellation_heights()?;
         validate_text_field("pftl_uniswap_refund_source.operator", &self.operator)?;
         validate_text_field("pftl_uniswap_refund_source.route_id", &self.route_id)?;
         validate_lower_hex_len(
@@ -3797,14 +3812,20 @@ impl PftlUniswapRefundSourceOperation {
         Ok(())
     }
 
-    fn signing_bytes(&self) -> Vec<u8> {
+    fn signing_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let heights = self.cancellation_heights()?;
         let mut bytes = format!(
             "operator={}\nroute_id={}\npacket_hash={}\nnon_consumption_proof_hash={}\n",
             self.operator, self.route_id, self.packet_hash, self.non_consumption_proof_hash
         )
         .into_bytes();
         append_external_event_proof_commitment(&mut bytes, self.external_event_proof.as_ref());
-        bytes
+        if let Some((cancelled, finalized, source)) = heights {
+            bytes.extend_from_slice(format!(
+                "cancelled_height={cancelled}\nfinalized_height={finalized}\nsource_receipt_height={source}\n"
+            ).as_bytes());
+        }
+        Ok(bytes)
     }
 }
 
@@ -4997,7 +5018,16 @@ impl AssetTransactionOperation {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
             Self::PftlUniswapRefundSource(operation) => {
-                bytes.extend_from_slice(&operation.signing_bytes())
+                // Invalid envelopes still need an infallible ID for rejection.
+                // Never give a malformed tuple the legacy signing preimage.
+                match operation.signing_bytes() {
+                    Ok(payload) => bytes.extend_from_slice(&payload),
+                    Err(_) => {
+                        bytes.extend_from_slice(b"invalid_refund_heights_v1\n");
+                        bytes.extend_from_slice(&serde_json::to_vec(operation)
+                            .expect("refund fields have a canonical JSON encoding"));
+                    }
+                }
             }
             Self::PftlUniswapReturnImport(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())

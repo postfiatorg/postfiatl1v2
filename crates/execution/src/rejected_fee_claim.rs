@@ -257,8 +257,9 @@ pub fn claim_rejected_transfer_fee(
     transfer: &SignedTransfer,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transfer.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transfer.unsigned.from, &transfer.algorithm_id) { return receipt; }
     if genesis.root_account_hash.is_some()
@@ -313,8 +314,9 @@ pub fn claim_rejected_payment_v2_fee(
     payment: &SignedPaymentV2,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(payment.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &payment.unsigned.from, &payment.algorithm_id) { return receipt; }
     if genesis.root_account_hash.is_some()
@@ -364,8 +366,9 @@ pub fn claim_rejected_asset_transaction_fee(
     transaction: &SignedAssetTransaction,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
 
@@ -448,8 +451,9 @@ pub fn claim_rejected_escrow_transaction_fee(
     transaction: &SignedEscrowTransaction,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
 
@@ -508,8 +512,9 @@ pub fn claim_rejected_nft_transaction_fee(
     transaction: &SignedNftTransaction,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
 
@@ -567,8 +572,9 @@ pub fn claim_rejected_offer_transaction_fee(
     transaction: &SignedOfferTransaction,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
 
@@ -627,8 +633,9 @@ pub fn claim_rejected_atomic_swap_fee(
     transaction: &SignedAtomicSwapTransaction,
     receipt: Receipt,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction.validate().is_err()
     {

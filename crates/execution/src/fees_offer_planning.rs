@@ -178,8 +178,9 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
     ledger: &LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> u64 {
+    let compatibility = compatibility.without_bridge_bindings();
     let base = asset_transaction_state_expansion_fee(ledger, transaction);
     if !compatibility.asset_gate_v1_active(block_height) {
         return base;
@@ -233,8 +234,9 @@ pub fn minimum_asset_transaction_fee_for_ledger_with_compatibility(
     ledger: &LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> u64 {
+    let compatibility = compatibility.without_bridge_bindings();
     minimum_asset_transaction_fee(transaction).saturating_add(
         asset_transaction_state_expansion_fee_with_compatibility(
             ledger,
@@ -405,8 +407,9 @@ pub fn offer_fee_estimate_with_compatibility(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> OfferFeeEstimate {
+    let compatibility = compatibility.without_bridge_bindings();
     offer_fee_estimate(
         ledger,
         transaction,

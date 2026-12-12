@@ -79,7 +79,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &FastLanePrimaryTransactionV1,
     finalized_height: u64,
-    compatibility: crate::AssetExecutionCompatibility,
+    compatibility: crate::AssetExecutionRules<'_>,
 ) -> Receipt {
     execute_fastlane_primary_transaction_with_policy(
         ledger,
@@ -108,9 +108,10 @@ pub fn execute_fastlane_primary_transaction_with_policy(
     ledger: &mut LedgerState,
     transaction: &FastLanePrimaryTransactionV1,
     finalized_height: u64,
-    compatibility: crate::AssetExecutionCompatibility,
+    compatibility: crate::AssetExecutionRules<'_>,
     policy: FastPayFilingExecutionPolicy,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     let exact_quorum = policy.exact_quorum_active && ledger.everyday_key_owners.is_some();
     let pricing = policy.pricing_v1_active;
     audit_ledger_fixture!(

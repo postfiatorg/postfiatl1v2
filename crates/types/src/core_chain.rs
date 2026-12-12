@@ -444,6 +444,12 @@ pub struct Genesis {
     /// Absent on legacy genesis files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navcoin_valuation_scale_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_quorum_policy_v2_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_cancel_v2_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navcoin_overlay_guardrails_v1_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -571,6 +577,33 @@ pub fn navcoin_valuation_scale_v1_activation_height(
         .or_else(|| governance.navcoin_valuation_scale_v1_activation_height())
 }
 
+pub fn bridge_quorum_policy_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .bridge_quorum_policy_v2_activation_height
+        .or_else(|| governance.bridge_quorum_policy_v2_activation_height())
+}
+
+pub fn bridge_cancel_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .bridge_cancel_v2_activation_height
+        .or_else(|| governance.bridge_cancel_v2_activation_height())
+}
+
+pub fn navcoin_overlay_guardrails_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .navcoin_overlay_guardrails_v1_activation_height
+        .or_else(|| governance.navcoin_overlay_guardrails_v1_activation_height())
+}
+
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
 pub fn orchard_ingress_binding_v1_activation_height(
@@ -648,6 +681,9 @@ impl Genesis {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
@@ -702,6 +738,9 @@ impl Genesis {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
@@ -790,6 +829,15 @@ impl Genesis {
         }
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
+        }
+        if self.bridge_quorum_policy_v2_activation_height == Some(0) {
+            return Err("invalid_bridge_quorum_policy_v2_activation_height".to_string());
+        }
+        if self.bridge_cancel_v2_activation_height == Some(0) {
+            return Err("invalid_bridge_cancel_v2_activation_height".to_string());
+        }
+        if self.navcoin_overlay_guardrails_v1_activation_height == Some(0) {
+            return Err("invalid_navcoin_overlay_guardrails_v1_activation_height".to_string());
         }
         if self.native_supply_atoms == Some(0) {
             return Err("genesis native_supply_atoms must be nonzero".to_string());

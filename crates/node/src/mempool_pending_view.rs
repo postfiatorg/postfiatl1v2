@@ -77,7 +77,7 @@ pub(super) enum PendingStage {
 pub(super) struct PendingExecution<'a> {
     pub(super) genesis: &'a Genesis,
     pub(super) block_height: u64,
-    pub(super) compatibility: AssetExecutionCompatibility,
+    pub(super) compatibility: AssetExecutionCompatibility<'a>,
     /// Orchard balances for the asset family. Ignored when the mempool holds
     /// no asset transaction, as no executor reads them then.
     pub(super) orchard_balances: &'a [AssetOrchardAssetBalance],
@@ -324,7 +324,7 @@ struct ViewSlot {
     genesis: Genesis,
     base: Arc<LedgerState>,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: postfiat_execution::AssetExecutionCacheKey,
     checkpoints: Arc<PendingView>,
     store_path: Option<PathBuf>,
     last_used: u64,
@@ -333,7 +333,7 @@ struct ViewSlot {
 impl ViewSlot {
     fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
         self.block_height == execution.block_height
-            && self.compatibility == execution.compatibility
+            && self.compatibility == execution.compatibility.cache_key()
             && self.genesis == *execution.genesis
             && *self.base == *base
     }
@@ -596,7 +596,7 @@ fn pending_checkpoint_inner(
                     base,
                     genesis: execution.genesis.clone(),
                     block_height: execution.block_height,
-                    compatibility: execution.compatibility,
+                    compatibility: execution.compatibility.cache_key(),
                     last_used: clock,
                 });
                 views.views.len() - 1

@@ -2555,6 +2555,14 @@ pub struct PftlUniswapSourceCustody {
     pub spread_atoms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservation_escrows: BTreeMap<String, u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "nav_overlay::principal_map"
+    )]
+    pub principal_by_height: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_principal_update_height: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3179,11 +3187,19 @@ impl PftlUniswapConsensusRouteState {
                     .to_string());
             }
         }
+        let mut claims = 0u64;
         for (packet_hash, packet) in &self.export_packets {
             packet.validate()?;
+            if packet.status == PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED {
+                claims = claims.checked_add(packet.amount_atoms)
+                    .ok_or("pftl_uniswap_route source-debited claim overflow")?;
+            }
             if packet_hash != &packet.packet_hash {
                 return Err("pftl_uniswap_route export packet key mismatch".to_string());
             }
+        }
+        if claims != self.outstanding_bridge_claims_atoms {
+            return Err("pftl_uniswap_route claims differ from source-debited exports".into());
         }
         for (nonce, packet_hash) in &self.export_nonces {
             validate_lower_hex_len("pftl_uniswap_route.export_nonce", nonce, 64)?;
@@ -3781,6 +3797,7 @@ fn pftl_uniswap_receipt_merkle_node(left: &[u8; 48], right: &[u8; 48]) -> [u8; 4
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(remote = "Self")]
 pub struct LedgerState {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3812,6 +3829,12 @@ pub struct LedgerState {
     pub nav_assets: LedgerVec<NavTrackedAsset>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nav_reserve_packets: LedgerVec<NavReservePacket>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_cutoff: LedgerMap<NavCutoffSnapshotRecordV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_flow: LedgerMap<NavAssetFlowStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_ancestors: LedgerMap<NavCutoffAncestorV1>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nav_redemptions: LedgerVec<NavRedemption>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
@@ -3847,8 +3870,8 @@ pub struct LedgerState {
     /// Public protocol custody in exact source-series atoms. Absent when empty.
     #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
     pub collected_private_fees: LedgerMap<u64>,
-    #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
-    pub pftl_uniswap_receipts: LedgerVec<PftlUniswapConsensusReceipt>,
+    #[serde(default, skip_serializing_if = "PftlReceiptHistory::is_empty")]
+    pub pftl_uniswap_receipts: PftlReceiptHistory,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub owned_objects: LedgerVec<OwnedObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4188,26 +4211,10 @@ impl LedgerState {
     }
 
     pub fn block_pftl_receipt_root(&self) -> Result<Option<String>, String> {
-        #[cfg(feature = "keyed-ledger")]
-        if let Some(count) = self.pftl_uniswap_routes.matching_count(b"v2") {
-            if count == 0 { return Ok(None); }
-            // The frozen root sorts the complete set of receipt hashes. Reuse
-            // it across validators' repeated root checks of unchanged receipts.
-            use std::sync::Mutex;
-            static RECENT: Mutex<Vec<(crate::keyed_ledger::CollectionVersion, String)>> =
-                Mutex::new(Vec::new());
-            let version = self.pftl_uniswap_receipts.version();
-            let mut recent = RECENT.lock().unwrap();
-            if let Some((_, root)) = recent.iter().find(|(v, _)| *v == version) {
-                return Ok(Some(root.clone()));
-            }
-            let root = pftl_uniswap_consensus_receipt_root(&self.pftl_uniswap_receipts)?;
-            if recent.len() == 8 { recent.remove(0); }
-            recent.push((version, root.clone()));
-            return Ok(Some(root));
-        }
-        self.pftl_uniswap_routes.iter().any(|route| route.v2.is_some())
-            .then(|| pftl_uniswap_consensus_receipt_root(&self.pftl_uniswap_receipts)).transpose()
+        let header = self.pftl_uniswap_routes.iter().any(|route| route.v2.is_some());
+        if !header && self.pftl_uniswap_receipts.is_empty() { return Ok(None); }
+        let root = self.pftl_uniswap_receipts.block_root()?;
+        Ok(header.then(|| bytes_to_hex(&root)))
     }
 
     pub fn owned_count_for(&self, owner: &str) -> usize {
@@ -4711,22 +4718,7 @@ impl LedgerState {
         if self.pftl_uniswap_receipts.len() > MAX_PFTL_UNISWAP_RECEIPTS {
             return Err("pftl_uniswap receipt count exceeds bounded consensus limit".to_string());
         }
-        let mut pftl_uniswap_receipt_hashes = BTreeSet::new();
-        for receipt in &self.pftl_uniswap_receipts {
-            receipt.validate()?;
-            if !pftl_uniswap_receipt_hashes.insert(receipt.receipt_hash.clone()) {
-                return Err(format!(
-                    "duplicate pftl_uniswap receipt hash `{}`",
-                    receipt.receipt_hash
-                ));
-            }
-            if !pftl_uniswap_route_ids.contains(&receipt.route_id) {
-                return Err(format!(
-                    "pftl_uniswap receipt `{}` references missing route `{}`",
-                    receipt.receipt_hash, receipt.route_id
-                ));
-            }
-        }
+        self.pftl_uniswap_receipts.validate_routes(&pftl_uniswap_route_ids)?;
         for (hold_key, hold) in &self.asset_bridge_holds {
             hold.validate()?;
             if hold_key != &hold.hold_key {
@@ -5042,6 +5034,7 @@ impl LedgerState {
         let mut reservations = BTreeSet::new();
         let mut totals = BTreeMap::<&str,(u64,u64)>::new();
         for row in &self.pftl_uniswap_source_custody {
+            row.validate_principal(1, u64::MAX)?;
             if !keys.insert((&row.route_id,&row.asset_id)) { return Err("duplicate source custody".to_string()); }
             let route = self.pftl_uniswap_route(&row.route_id).ok_or("source custody route missing")?;
             let v2 = route.v2.as_ref().ok_or("source custody requires v2 route")?;

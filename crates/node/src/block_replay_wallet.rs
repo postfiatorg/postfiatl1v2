@@ -2514,6 +2514,10 @@ fn verify_replayed_blocks_observing(
     let live_ledger = store.read_ledger()?;
     let tip_fastpay_effects = fastpay_pre_state_effects_for_next_block(store, &live_ledger)?;
     let mut replayed_fastpay_locks = BTreeSet::new();
+    let mut nav_parent_root = checkpoint
+        .as_ref()
+        .map(|c| c.checkpoint_state_root.clone())
+        .unwrap_or_default();
     if let Some(checkpoint) = checkpoint {
         validator_registry = checkpoint.validator_registry;
         governance = checkpoint.governance;
@@ -2579,6 +2583,26 @@ fn verify_replayed_blocks_observing(
 
     for (index, block) in blocks.blocks.iter().enumerate() {
         before_block(index, block, &governance)?;
+        // Seal the parent once before cloning any transaction trials, even
+        // when a legacy-only prefix has no header field.
+        ledger.block_pftl_receipt_root().map_err(invalid_data)?;
+        if let Some(gate) =
+            postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, &governance)
+        {
+            let parent_height = block
+                .header
+                .height
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("invalid block height"))?;
+            postfiat_execution::checkpoint_nav_cutoff(
+                &mut ledger,
+                shielded.asset_orchard_balances(),
+                parent_height,
+                &nav_parent_root,
+                gate,
+            );
+        }
+        nav_parent_root.clone_from(&block.header.state_root);
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
         validate_fastpay_anchor_height(
             &ledger,
@@ -3923,6 +3947,9 @@ pub(crate) fn scan_native_pft_supply(
         revoked_fast_lane_holder_permits: _,
         offers,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets,
         nav_redemptions: _,
         nav_proof_profiles: _,

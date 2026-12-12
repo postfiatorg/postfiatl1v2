@@ -7,28 +7,28 @@ pub const ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthereumRouteVerificationPolicyV1 {
     pub authority_epoch: u64,
-    pub committee_root: FastSwapCommitteeRootV1,
+    pub committee_root: BridgeCommitteeRoot,
     pub minimum_confirmations: u32,
     pub handoff_controller_code_hash: [u8; 32],
     pub wrapped_navcoin_code_hash: [u8; 32],
 }
 
 impl EthereumRouteVerificationPolicyV1 {
-    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
+    pub fn validate(&self) -> Result<(), BridgeCodecError> {
         if self.authority_epoch == 0
-            || self.committee_root == FastSwapCommitteeRootV1::ZERO
+            || self.committee_root == BridgeCommitteeRoot::ZERO
             || self.minimum_confirmations == 0
             || self.handoff_controller_code_hash == [0; 32]
             || self.wrapped_navcoin_code_hash == [0; 32]
         {
-            return Err(FastSwapCodecError::NonCanonical(
+            return Err(BridgeCodecError::NonCanonical(
                 "ethereum route verification policy",
             ));
         }
         Ok(())
     }
 
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, BridgeCodecError> {
         self.validate()?;
         let mut encoder = Encoder::new();
         encoder.fixed(b"PFETHROUTEPOLICY")?;
@@ -44,9 +44,9 @@ impl EthereumRouteVerificationPolicyV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthereumFinalizedCheckpointV1 {
     pub schema_version: u32,
-    pub pftl_domain: FastSwapChainDomainV1,
+    pub pftl_domain: BridgeChainDomain,
     pub route_id: String,
-    pub route_config_digest: FastSwapOpaqueHashV1,
+    pub route_config_digest: BridgeOpaqueHash48,
     pub ethereum_chain_id: u64,
     pub block_number: u64,
     pub block_hash: [u8; 32],
@@ -54,7 +54,7 @@ pub struct EthereumFinalizedCheckpointV1 {
     pub observed_head_number: u64,
     pub minimum_confirmations: u32,
     pub authority_epoch: u64,
-    pub committee_root: FastSwapCommitteeRootV1,
+    pub committee_root: BridgeCommitteeRoot,
     pub handoff_controller: [u8; 20],
     pub wrapped_navcoin_token: [u8; 20],
     pub handoff_controller_code_hash: [u8; 32],
@@ -62,16 +62,16 @@ pub struct EthereumFinalizedCheckpointV1 {
 }
 
 impl EthereumFinalizedCheckpointV1 {
-    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
+    pub fn validate(&self) -> Result<(), BridgeCodecError> {
         if self.schema_version != ETHEREUM_CHECKPOINT_SCHEMA_V1 {
-            return Err(FastSwapCodecError::InvalidSchema(self.schema_version));
+            return Err(BridgeCodecError::InvalidSchema(self.schema_version));
         }
         if self.pftl_domain.chain_id.is_empty()
-            || self.pftl_domain.chain_id.len() > FASTSWAP_MAX_STRING_BYTES
+            || self.pftl_domain.chain_id.len() > BRIDGE_MAX_STRING_BYTES
             || self.route_id.is_empty()
-            || self.route_id.len() > FASTSWAP_MAX_STRING_BYTES
+            || self.route_id.len() > BRIDGE_MAX_STRING_BYTES
         {
-            return Err(FastSwapCodecError::LengthExceeded(
+            return Err(BridgeCodecError::LengthExceeded(
                 "ethereum checkpoint domain or route",
             ));
         }
@@ -81,8 +81,8 @@ impl EthereumFinalizedCheckpointV1 {
             || self.observed_head_number == 0
             || self.minimum_confirmations == 0
             || self.authority_epoch == 0
-            || self.route_config_digest == FastSwapOpaqueHashV1::ZERO
-            || self.committee_root == FastSwapCommitteeRootV1::ZERO
+            || self.route_config_digest == BridgeOpaqueHash48::ZERO
+            || self.committee_root == BridgeCommitteeRoot::ZERO
             || self.block_hash == [0; 32]
             || self.receipts_root == [0; 32]
             || self.handoff_controller == [0; 20]
@@ -90,25 +90,25 @@ impl EthereumFinalizedCheckpointV1 {
             || self.handoff_controller_code_hash == [0; 32]
             || self.wrapped_navcoin_code_hash == [0; 32]
         {
-            return Err(FastSwapCodecError::NonCanonical(
+            return Err(BridgeCodecError::NonCanonical(
                 "ethereum checkpoint zero field",
             ));
         }
         let required_head = self
             .block_number
             .checked_add(u64::from(self.minimum_confirmations))
-            .ok_or(FastSwapCodecError::NonCanonical(
+            .ok_or(BridgeCodecError::NonCanonical(
                 "ethereum checkpoint confirmation overflow",
             ))?;
         if self.observed_head_number < required_head {
-            return Err(FastSwapCodecError::NonCanonical(
+            return Err(BridgeCodecError::NonCanonical(
                 "ethereum checkpoint below finality depth",
             ));
         }
         Ok(())
     }
 
-    pub fn signing_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, BridgeCodecError> {
         self.validate()?;
         let mut encoder = Encoder::new();
         encoder.fixed(b"PFETHCHECKPOINT")?;
@@ -133,8 +133,8 @@ impl EthereumFinalizedCheckpointV1 {
         Ok(encoder.finish())
     }
 
-    pub fn digest(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
-        Ok(FastSwapOpaqueHashV1(hash48(
+    pub fn digest(&self) -> Result<BridgeOpaqueHash48, BridgeCodecError> {
+        Ok(BridgeOpaqueHash48(hash48(
             b"postfiat.ethereum.finalized-checkpoint.v1",
             &self.signing_bytes()?,
         )))
@@ -151,9 +151,9 @@ impl EthereumCheckpointVoteV1 {
     pub fn signing_bytes(
         &self,
         checkpoint: &EthereumFinalizedCheckpointV1,
-    ) -> Result<Vec<u8>, FastSwapCodecError> {
-        if self.validator_id.is_empty() || self.validator_id.len() > FASTSWAP_MAX_STRING_BYTES {
-            return Err(FastSwapCodecError::LengthExceeded(
+    ) -> Result<Vec<u8>, BridgeCodecError> {
+        if self.validator_id.is_empty() || self.validator_id.len() > BRIDGE_MAX_STRING_BYTES {
+            return Err(BridgeCodecError::LengthExceeded(
                 "ethereum checkpoint validator id",
             ));
         }
@@ -172,10 +172,10 @@ pub struct EthereumCheckpointCertificateV1 {
 }
 
 impl EthereumCheckpointCertificateV1 {
-    pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
+    pub fn validate_canonical_order(&self) -> Result<(), BridgeCodecError> {
         self.checkpoint.validate()?;
-        if self.votes.is_empty() || self.votes.len() > FASTSWAP_MAX_VALIDATORS {
-            return Err(FastSwapCodecError::LengthExceeded(
+        if self.votes.is_empty() || self.votes.len() > BRIDGE_MAX_VALIDATORS {
+            return Err(BridgeCodecError::LengthExceeded(
                 "ethereum checkpoint votes",
             ));
         }
@@ -184,14 +184,14 @@ impl EthereumCheckpointCertificateV1 {
             .windows(2)
             .all(|pair| pair[0].validator_id < pair[1].validator_id)
         {
-            return Err(FastSwapCodecError::NonCanonical(
+            return Err(BridgeCodecError::NonCanonical(
                 "ethereum checkpoint vote order",
             ));
         }
         for vote in &self.votes {
             vote.signing_bytes(&self.checkpoint)?;
             if vote.signature.is_empty() || vote.signature.len() > 16 * 1024 {
-                return Err(FastSwapCodecError::LengthExceeded(
+                return Err(BridgeCodecError::LengthExceeded(
                     "ethereum checkpoint signature",
                 ));
             }
@@ -208,16 +208,16 @@ pub struct EthereumReceiptProofV1 {
 }
 
 impl EthereumReceiptProofV1 {
-    pub fn validate_bounds(&self) -> Result<(), FastSwapCodecError> {
+    pub fn validate_bounds(&self) -> Result<(), BridgeCodecError> {
         if self.receipt_rlp.is_empty()
             || self.receipt_rlp.len() > ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES
         {
-            return Err(FastSwapCodecError::LengthExceeded("ethereum receipt RLP"));
+            return Err(BridgeCodecError::LengthExceeded("ethereum receipt RLP"));
         }
         if self.proof_nodes_rlp.is_empty()
             || self.proof_nodes_rlp.len() > ETHEREUM_RECEIPT_PROOF_MAX_NODES
         {
-            return Err(FastSwapCodecError::LengthExceeded(
+            return Err(BridgeCodecError::LengthExceeded(
                 "ethereum receipt proof nodes",
             ));
         }
@@ -226,7 +226,7 @@ impl EthereumReceiptProofV1 {
             .iter()
             .any(|node| node.is_empty() || node.len() > ETHEREUM_RECEIPT_PROOF_MAX_NODE_BYTES)
         {
-            return Err(FastSwapCodecError::LengthExceeded(
+            return Err(BridgeCodecError::LengthExceeded(
                 "ethereum receipt proof node",
             ));
         }
@@ -242,12 +242,12 @@ pub struct EthereumExternalEventProofV1 {
 }
 
 impl EthereumExternalEventProofV1 {
-    pub fn validate_bounds(&self) -> Result<(), FastSwapCodecError> {
+    pub fn validate_bounds(&self) -> Result<(), BridgeCodecError> {
         self.checkpoint_certificate.validate_canonical_order()?;
         self.receipt_proof.validate_bounds()
     }
 
-    pub fn commitment(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
+    pub fn commitment(&self) -> Result<BridgeOpaqueHash48, BridgeCodecError> {
         self.validate_bounds()?;
         let mut encoder = Encoder::new();
         encoder.fixed(b"PFETHEVENTPROOF")?;
@@ -270,7 +270,7 @@ impl EthereumExternalEventProofV1 {
             encoder.bytes(node)?;
         }
         encoder.u32(self.log_index);
-        Ok(FastSwapOpaqueHashV1(hash48(
+        Ok(BridgeOpaqueHash48(hash48(
             b"postfiat.ethereum.external-event-proof.v1",
             &encoder.finish(),
         )))

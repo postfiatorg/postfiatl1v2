@@ -1,3 +1,11 @@
+pub use BridgeCodecError as FastSwapCodecError;
+pub use BridgeChainDomain as FastSwapChainDomainV1;
+pub use BridgeCommitteeRoot as FastSwapCommitteeRootV1;
+pub use BridgeOpaqueHash48 as FastSwapOpaqueHashV1;
+pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
+pub const FASTSWAP_MAX_VALIDATORS: usize = 64;
+pub const FASTSWAP_MAX_STRING_BYTES: usize = 4096;
+
 pub const FASTSWAP_SCHEMA_VERSION_V1: u32 = 1;
 pub const FASTSWAP_SCHEMA_VERSION_ML_DSA_87: u32 = 2;
 pub const FASTSWAP_INTENT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastswap/intent/v1";
@@ -11,87 +19,10 @@ pub const FASTLANE_ASSET_CONTROL_CONTEXT_V1: &[u8] =
 pub const FASTLANE_EXIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit/v1";
 pub const FASTLANE_EXIT_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit-vote/v1";
 pub const FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1: &str = "fastswap_v1_bootstrap:";
-pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
 pub const FASTSWAP_MAX_ASSET_INPUTS_PER_PARTY: usize = 16;
 pub const FASTSWAP_MAX_FEE_INPUTS_PER_PARTY: usize = 4;
 pub const FASTSWAP_MAX_OUTPUTS: usize = 8;
-pub const FASTSWAP_MAX_VALIDATORS: usize = 64;
-pub const FASTSWAP_MAX_STRING_BYTES: usize = 4096;
 pub const FASTSWAP_ML_DSA_65: &str = "ML-DSA-65";
-
-macro_rules! hash48_newtype {
-    ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub [u8; 48]);
-
-        impl $name {
-            pub const ZERO: Self = Self([0; 48]);
-        }
-
-        impl Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                serializer.serialize_bytes(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct Hash48Visitor;
-
-                impl<'de> serde::de::Visitor<'de> for Hash48Visitor {
-                    type Value = [u8; 48];
-
-                    fn expecting(
-                        &self,
-                        formatter: &mut std::fmt::Formatter<'_>,
-                    ) -> std::fmt::Result {
-                        formatter.write_str("exactly 48 bytes")
-                    }
-
-                    fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        value
-                            .try_into()
-                            .map_err(|_| E::custom("expected exactly 48 bytes"))
-                    }
-
-                    fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
-                    where
-                        E: serde::de::Error,
-                    {
-                        self.visit_bytes(&value)
-                    }
-
-                    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-                    where
-                        A: serde::de::SeqAccess<'de>,
-                    {
-                        let mut value = [0_u8; 48];
-                        for byte in &mut value {
-                            *byte = sequence
-                                .next_element()?
-                                .ok_or_else(|| serde::de::Error::custom("expected exactly 48 bytes"))?;
-                        }
-                        if sequence.next_element::<u8>()?.is_some() {
-                            return Err(serde::de::Error::custom("expected exactly 48 bytes"));
-                        }
-                        Ok(value)
-                    }
-                }
-
-                deserializer.deserialize_bytes(Hash48Visitor).map(Self)
-            }
-        }
-    };
-}
 
 hash48_newtype!(FastAssetIdV1);
 hash48_newtype!(FastAssetRuleHashV1);
@@ -101,13 +32,11 @@ hash48_newtype!(FastSwapIdV1);
 hash48_newtype!(FastSwapEffectsDigestV1);
 hash48_newtype!(FastSwapReceiptDigestV1);
 hash48_newtype!(FastSwapCertificateDigestV1);
-hash48_newtype!(FastSwapCommitteeRootV1);
 hash48_newtype!(FastSwapMarketEnvelopeHashV1);
 hash48_newtype!(FastSwapRfqHashV1);
 hash48_newtype!(FastSwapDepositIdV1);
 hash48_newtype!(FastSwapExitClaimIdV1);
 hash48_newtype!(FastSwapControlCertificateIdV1);
-hash48_newtype!(FastSwapOpaqueHashV1);
 hash48_newtype!(FastAssetDefinitionHashV1);
 hash48_newtype!(FastHolderPermitIdV1);
 hash48_newtype!(FastLaneCheckpointIdV1);
@@ -126,30 +55,10 @@ impl FastAssetIdV1 {
 )]
 pub struct FastObjectIdV1(pub [u8; 32]);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FastSwapCodecError {
-    UnexpectedEnd,
-    TrailingBytes,
-    InvalidSchema(u32),
-    InvalidBoolean(u8),
-    InvalidEnum(&'static str, u8),
-    InvalidUtf8,
-    LengthExceeded(&'static str),
-    NonCanonical(&'static str),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FastObjectKeyV1 {
     pub object_id: FastObjectIdV1,
     pub version: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FastSwapChainDomainV1 {
-    pub chain_id: String,
-    pub genesis_hash: FastSwapOpaqueHashV1,
-    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2284,30 +2193,6 @@ fn strictly_sorted_unique<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn hash48(domain: &[u8], bytes: &[u8]) -> [u8; 48] {
-    let mut hasher = Sha3_384::new();
-    hasher.update(domain);
-    hasher.update([0_u8]);
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
-
-fn len_u16(value: usize, field: &'static str) -> Result<u16, FastSwapCodecError> {
-    value
-        .try_into()
-        .map_err(|_| FastSwapCodecError::LengthExceeded(field))
-}
-
-fn append_len_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), FastSwapCodecError> {
-    let len: u32 = bytes
-        .len()
-        .try_into()
-        .map_err(|_| FastSwapCodecError::LengthExceeded("bytes"))?;
-    output.extend_from_slice(&len.to_be_bytes());
-    output.extend_from_slice(bytes);
-    Ok(())
-}
-
 fn encode_asset_totals(
     encoder: &mut Encoder,
     totals: &[FastLaneReserveBalanceV1],
@@ -2364,56 +2249,7 @@ fn phase_code(value: FastSwapPhaseV1) -> u8 {
     }
 }
 
-struct Encoder {
-    bytes: Vec<u8>,
-}
-
 impl Encoder {
-    fn new() -> Self {
-        Self { bytes: Vec::new() }
-    }
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
-    fn fixed(&mut self, value: &[u8]) -> Result<(), FastSwapCodecError> {
-        if self.bytes.len().saturating_add(value.len()) > FASTSWAP_MAX_INTENT_BYTES {
-            return Err(FastSwapCodecError::LengthExceeded("canonical bytes"));
-        }
-        self.bytes.extend_from_slice(value);
-        Ok(())
-    }
-    fn u8(&mut self, value: u8) {
-        self.bytes.push(value);
-    }
-    fn boolean(&mut self, value: bool) {
-        self.u8(u8::from(value));
-    }
-    fn u16(&mut self, value: u16) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
-    }
-    fn u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
-    }
-    fn u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
-    }
-    fn u128(&mut self, value: u128) {
-        self.bytes.extend_from_slice(&value.to_be_bytes());
-    }
-    fn bytes(&mut self, value: &[u8]) -> Result<(), FastSwapCodecError> {
-        let length: u32 = value
-            .len()
-            .try_into()
-            .map_err(|_| FastSwapCodecError::LengthExceeded("bytes"))?;
-        self.u32(length);
-        self.fixed(value)
-    }
-    fn string(&mut self, value: &str) -> Result<(), FastSwapCodecError> {
-        if value.len() > FASTSWAP_MAX_STRING_BYTES {
-            return Err(FastSwapCodecError::LengthExceeded("string"));
-        }
-        self.bytes(value.as_bytes())
-    }
     fn key(&mut self, key: FastObjectKeyV1) -> Result<(), FastSwapCodecError> {
         self.fixed(&key.object_id.0)?;
         self.u64(key.version);

@@ -812,8 +812,9 @@ pub fn ensure_shielded_entry_allowed_with_compatibility(
     from: &str,
     asset_id: &str,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    let compatibility = compatibility.without_bridge_bindings();
     if !compatibility.asset_gate_v1_active(block_height) {
         return Ok(());
     }
@@ -866,8 +867,9 @@ pub fn credit_issued_asset_from_shielded_pool_with_compatibility(
     asset_id: &str,
     amount: u64,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    let compatibility = compatibility.without_bridge_bindings();
     if amount == 0 {
         return Err((
             "zero_issued_credit",
@@ -1778,6 +1780,9 @@ fn assert_issued_supply_ledger_inventory_complete(ledger: &LedgerState) {
         nfts: _,
         offers: _,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets: _,
         nav_redemptions: _,
         nav_proof_profiles: _,

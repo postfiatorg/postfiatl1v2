@@ -178,7 +178,8 @@ pub fn atomic_swap_fee_quote(
             "atomic swap quote height overflow",
         )
     })?;
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     if compatibility.atomic_swap_paused {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -443,7 +444,8 @@ pub fn create_atomic_swap_mempool_batch_for_tx_id(
         ));
     }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let mut dry_run_ledger = ledger;
     let receipt = execute_atomic_swap_transaction_with_compatibility(
         &genesis,

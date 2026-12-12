@@ -92,7 +92,9 @@ pub fn submit_transfer_to_mempool(options: TransferOptions) -> io::Result<Mempoo
     // Declare the fee of the ledger this transfer executes on, as
     // `transfer_fee_quote` quotes it: after the pending plain transfers.
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let fee_ledger = mempool
         .checkpoint(
             &ledger,
@@ -284,7 +286,9 @@ fn admit_signed_transfer_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = transfer_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -412,7 +416,9 @@ fn admit_signed_payment_v2_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = payment_v2_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1106,7 +1112,8 @@ pub fn admit_fastlane_primary_to_mempool(
             ));
         }
     }
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let execution = PendingExecution {
         genesis: &genesis,
         block_height,
@@ -1195,7 +1202,9 @@ fn admit_signed_escrow_transaction_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = escrow_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1330,7 +1339,9 @@ fn admit_signed_nft_transaction_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = nft_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1419,7 +1430,9 @@ fn admit_signed_offer_transaction_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = offer_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -2172,7 +2185,25 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
 /// ledger plus the confirmed FastPay effects not yet in a block
 /// (`read_fastpay_ledger`). The pending entries of the mempool run on top of it.
 pub(super) fn admission_base_ledger(store: &NodeStore) -> io::Result<LedgerState> {
-    read_fastpay_ledger(store)
+    let mut ledger = read_fastpay_ledger(store)?;
+    if !ledger.nav_assets.is_empty() {
+        let genesis = store.read_genesis()?;
+        let governance = store.read_governance()?;
+        if postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
+            .is_some()
+        {
+            let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+            crate::state_commitment::checkpoint_nav_parent(
+                store,
+                &chain_tip,
+                &genesis,
+                &governance,
+                &mut ledger,
+                &store.read_shielded()?,
+            )?;
+        }
+    }
+    Ok(ledger)
 }
 
 /// The pending families that run before a new transfer, in admission's and
@@ -2367,10 +2398,11 @@ pub fn prepare_finality_admission(data_dir: &Path) -> io::Result<()> {
     });
     let genesis = store.read_genesis()?;
     let base = admission_base_ledger(&store)?;
+    let bridge_governance = store.read_governance()?;
     let execution = PendingExecution {
         genesis: &genesis,
         block_height: next_block_height_from_chain_tip(&store, &genesis)?,
-        compatibility: asset_execution_compatibility_from_store(&store)?,
+        compatibility: asset_execution_compatibility_from_store(&store, &bridge_governance)?,
         orchard_balances: &pending_asset_orchard_balances(&store, &pending)?,
     };
     let tx_store = if store.transactional_storage_active()? {
@@ -2477,7 +2509,9 @@ pub fn verify_mempool(options: NodeOptions) -> io::Result<MempoolVerificationRep
     let shielded = store.read_shielded()?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     verify_mempool_state(
         &genesis,
         &ledger,
@@ -3938,7 +3972,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     let genesis = store.read_genesis()?;
     let mut dry_run_ledger = admission_base_ledger(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
     let before = mempool.len();
     let reordered = sort_mempool_families_by_sender_sequence(&mut mempool);
@@ -4196,7 +4232,9 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut legacy_committed = None;
     let ledger = read_fastpay_ledger(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let read_tx_ids = mempool_state_tx_ids(&mempool);
     let finalized_state =
         crate::block_state_work::finalized_state_file_bytes(&store, Some(&genesis))?;
@@ -4927,7 +4965,9 @@ pub fn create_signed_asset_transaction_batch(
     let genesis = store.read_genesis()?;
     let ledger = read_fastpay_ledger(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility =
+        asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let mut dry_run_ledger = ledger;
     let shielded = store.read_shielded()?;
     let mut asset_transactions = Vec::new();
@@ -5511,6 +5551,15 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5520,7 +5569,6 @@ fn build_transparent_batch_proposal(
         supplied_fastpay_effects,
         false,
     )?;
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -5583,6 +5631,15 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5592,7 +5649,6 @@ fn build_governance_batch_proposal(
         supplied_fastpay_effects,
         false,
     )?;
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -5716,7 +5772,6 @@ fn build_shielded_batch_proposal_with_timings(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
     timings.chain_tip_ms = node_timing_elapsed_ms(stage_start);
-
     let stage_start = std::time::Instant::now();
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
@@ -5745,6 +5800,14 @@ fn build_shielded_batch_proposal_with_timings(
             )?;
         }
     }
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5846,6 +5909,15 @@ fn build_bridge_batch_proposal(
     let mut bridge = store.read_bridge()?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5858,7 +5930,6 @@ fn build_bridge_batch_proposal(
     let validator_registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -6502,7 +6573,9 @@ mod mempool_batch_tests {
 
         let genesis = store.read_genesis().expect("genesis");
         let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
-        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let bridge_governance = store.read_governance().expect("compat");
+        let compatibility =
+            asset_execution_compatibility_from_store(&store, &bridge_governance).expect("compat");
         let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
         let mut faucet_seq = dry_run_ledger
             .account(&faucet.address)
@@ -6708,7 +6781,9 @@ mod mempool_batch_tests {
 
         let genesis = store.read_genesis().expect("genesis");
         let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
-        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let bridge_governance = store.read_governance().expect("compat");
+        let compatibility =
+            asset_execution_compatibility_from_store(&store, &bridge_governance).expect("compat");
         let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
 
         let mut alice_entries = Vec::new();
@@ -6838,7 +6913,9 @@ mod mempool_batch_tests {
 
         let genesis = store.read_genesis().expect("genesis");
         let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
-        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let bridge_governance = store.read_governance().expect("compat");
+        let compatibility =
+            asset_execution_compatibility_from_store(&store, &bridge_governance).expect("compat");
         let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
 
         let a1 = build_signed_transfer_for_key(
@@ -6952,7 +7029,9 @@ mod mempool_batch_tests {
 
         let genesis = store.read_genesis().expect("genesis");
         let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
-        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let bridge_governance = store.read_governance().expect("compat");
+        let compatibility =
+            asset_execution_compatibility_from_store(&store, &bridge_governance).expect("compat");
         let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
 
         // Queue 2 plain transfers for alice (seq 1, 2) and 2 payment_v2 entries for
@@ -7392,7 +7471,9 @@ mod mempool_batch_tests {
             let mut post_commit_ledger = admission_base_ledger(&store).expect("post-commit ledger");
             let next_height =
                 next_block_height_from_chain_tip(&store, &genesis).expect("next height");
-            let compat = asset_execution_compatibility_from_store(&store).expect("compat");
+            let bridge_governance = store.read_governance().expect("compat");
+            let compat = asset_execution_compatibility_from_store(&store, &bridge_governance)
+                .expect("compat");
             let dry_run = execute_fastlane_primary_for_chain_with_compatibility(
                 &genesis,
                 &mut post_commit_ledger,

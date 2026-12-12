@@ -1,5 +1,9 @@
 #![allow(clippy::large_enum_variant, clippy::too_many_arguments)]
 
+mod nav_overlay;
+pub use nav_overlay::*;
+mod refund_receipts;
+pub use refund_receipts::PftlReceiptHistory;
 mod certificate_votes;
 pub use certificate_votes::*;
 pub mod compact_vote;
@@ -14,6 +18,7 @@ include!("core_chain.rs");
 include!("block_clock_types.rs");
 include!("external_lane_types.rs");
 include!("ledger_assets.rs");
+include!("bridge_quorum_types.rs");
 include!("fastswap_types.rs");
 include!("ethereum_bridge_types.rs");
 include!("consensus_v2_types.rs");

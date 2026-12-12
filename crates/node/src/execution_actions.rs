@@ -898,10 +898,10 @@ pub(super) fn atomic_swap_activation_height_for_chain(
 /// 6.4 does not apply the original kind. The shared compatibility builders
 /// above leave it unset, so mempool admission, RPC simulation and shielded or
 /// bridge workflows keep their side-effect-free rejection semantics.
-pub(super) fn transparent_block_fee_claim_compatibility(
-    compatibility: AssetExecutionCompatibility,
+pub(super) fn transparent_block_fee_claim_compatibility<'g>(
+    compatibility: AssetExecutionCompatibility<'g>,
     governance: &GovernanceState,
-) -> AssetExecutionCompatibility {
+) -> AssetExecutionCompatibility<'g> {
     compatibility
         .with_rejected_tx_fee_activation_height(governance.rejected_tx_fee_v2_activation_height())
 }
@@ -912,10 +912,10 @@ pub(super) fn bridge_exit_root_activation_height_for_chain(
     governance.bridge_exit_root_activation_height()
 }
 
-pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
+pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
     genesis: &Genesis,
-    governance: &GovernanceState,
-) -> AssetExecutionCompatibility {
+    governance: &'g GovernanceState,
+) -> AssetExecutionCompatibility<'g> {
     AssetExecutionCompatibility::strict()
         .with_bridge_verification_activation_height(
             bridge_verification_activation_height_for_chain(genesis, governance),
@@ -983,13 +983,23 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
+        .with_bridge_quorum_bindings(governance)
+        .with_bridge_quorum_policy_v2_activation_height(
+            postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
+        )
+        .with_bridge_cancel_v2_activation_height(
+            postfiat_types::bridge_cancel_v2_activation_height(genesis, governance),
+        )
+        .with_navcoin_overlay_guardrails_v1_activation_height(
+            postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, governance),
+        )
 }
 
-pub(super) fn asset_execution_compatibility_with_chain_activation(
+pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
     compatibility: AssetExecutionCompatibility,
     genesis: &Genesis,
-    governance: &GovernanceState,
-) -> AssetExecutionCompatibility {
+    governance: &'g GovernanceState,
+) -> AssetExecutionCompatibility<'g> {
     compatibility
         .with_bridge_verification_activation_height(
             bridge_verification_activation_height_for_chain(genesis, governance),
@@ -1056,6 +1066,16 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
+        )
+        .with_bridge_quorum_bindings(governance)
+        .with_bridge_quorum_policy_v2_activation_height(
+            postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
+        )
+        .with_bridge_cancel_v2_activation_height(
+            postfiat_types::bridge_cancel_v2_activation_height(genesis, governance),
+        )
+        .with_navcoin_overlay_guardrails_v1_activation_height(
+            postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, governance),
         )
 }
 
@@ -2238,8 +2258,17 @@ fn apply_governance_amendments(
             continue;
         }
         if let Some((code, message)) =
-            governance_amendment_rejection_with_genesis(amendment, block_height, genesis).or_else(
-                || {
+            governance_amendment_rejection_with_genesis(amendment, block_height, genesis)
+                .or_else(|| {
+                    bridge_amendment_rejection(
+                        governance,
+                        ledger.as_deref(),
+                        genesis,
+                        amendment,
+                        block_height,
+                    )
+                })
+                .or_else(|| {
                     external_lane_committee_amendment_rejection(
                         governance,
                         ledger.as_deref(),
@@ -2255,8 +2284,7 @@ fn apply_governance_amendments(
                             block_height,
                         )
                     })
-                },
-            )
+                })
         {
             receipts.push(Receipt::rejected(
                 amendment.amendment_id.clone(),
@@ -3644,6 +3672,115 @@ pub(super) fn pq_governance_domain_rejection(
     None
 }
 
+pub(super) fn bridge_amendment_rejection(
+    governance: &GovernanceState,
+    ledger: Option<&LedgerState>,
+    genesis: Option<&Genesis>,
+    amendment: &GovernanceAmendment,
+    block_height: u64,
+) -> Option<(&'static str, String)> {
+    use postfiat_types::{
+        BRIDGE_GUARDRAIL_PREREQUISITE_MISSING, BRIDGE_QUORUM_V2_PREFIX,
+        GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT as CANCEL,
+        GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT as QUORUM,
+        GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT as NAV,
+        INVALID_BRIDGE_QUORUM_V2_BINDING,
+    };
+    let kind = amendment.kind.as_str();
+    if !matches!(kind, QUORUM | CANCEL | NAV) && !kind.starts_with(BRIDGE_QUORUM_V2_PREFIX) {
+        return None;
+    }
+    let quorum = genesis
+        .and_then(|g| g.bridge_quorum_policy_v2_activation_height)
+        .or_else(|| governance.bridge_quorum_policy_v2_activation_height());
+    let cancel = genesis
+        .and_then(|g| g.bridge_cancel_v2_activation_height)
+        .or_else(|| governance.bridge_cancel_v2_activation_height());
+    let nav = genesis
+        .and_then(|g| g.navcoin_overlay_guardrails_v1_activation_height)
+        .or_else(|| governance.navcoin_overlay_guardrails_v1_activation_height());
+    let scale = genesis
+        .and_then(|g| g.navcoin_valuation_scale_v1_activation_height)
+        .or_else(|| governance.navcoin_valuation_scale_v1_activation_height());
+    let target = u64::from(amendment.value);
+    let scheduled = |height: Option<u64>| height.is_some_and(|h| h > 0 && h <= target);
+    let missing = || {
+        (
+            BRIDGE_GUARDRAIL_PREREQUISITE_MISSING,
+            "required bridge or valuation guardrail is not scheduled by activation".into(),
+        )
+    };
+    let (existing, code) = match kind {
+        QUORUM => (quorum, "invalid_bridge_quorum_policy_v2_activation_height"),
+        CANCEL => (cancel, "invalid_bridge_cancel_v2_activation_height"),
+        NAV => (
+            nav,
+            "invalid_navcoin_overlay_guardrails_v1_activation_height",
+        ),
+        _ => {
+            let invalid = || {
+                (
+                    INVALID_BRIDGE_QUORUM_V2_BINDING,
+                    "missing, invalid or repeated governed roster binding".into(),
+                )
+            };
+            let Some(binding) = postfiat_types::BridgeQuorumBinding::parse(kind, amendment.value)
+            else {
+                return Some(invalid());
+            };
+            if !quorum.is_some_and(|h| h > 0 && h <= block_height) {
+                return Some(missing());
+            }
+            let (Some(g), Some(ledger)) = (genesis, ledger) else {
+                return Some(invalid());
+            };
+            let weighted_root = |b: &postfiat_types::BridgeQuorumBinding| {
+                postfiat_execution::weighted_bridge_authority(g, ledger, b)
+                    .ok()?
+                    .weighted
+                    .map(|c| c.committee_root)
+            };
+            let Some(root) = weighted_root(&binding) else {
+                return Some(invalid());
+            };
+            if amendment.chain_id != g.chain_id
+                || amendment.genesis_hash != postfiat_execution::genesis_hash(g)
+                || amendment.protocol_version != g.protocol_version
+                || governance.amendments.iter().any(|a| {
+                    postfiat_types::BridgeQuorumBinding::parse(&a.kind, a.value).is_some_and(
+                        |prior| {
+                            (prior.epoch == binding.epoch
+                                && prior.source_root == binding.source_root)
+                                || weighted_root(&prior) == Some(root)
+                        },
+                    )
+                })
+            {
+                return Some(invalid());
+            }
+            return None;
+        }
+    };
+    // Drafting checks the next block before a proposal enters the lifecycle.
+    // Execution also checks the actual inclusion height in the lifecycle guard.
+    if target <= block_height {
+        return Some((code, "activation must follow the amendment block".into()));
+    }
+    if existing.is_some() || governance.amendments.iter().any(|a| a.kind == kind) {
+        return Some((code, "activation already scheduled".into()));
+    }
+    if (kind == CANCEL && !scheduled(quorum))
+        || (kind == NAV
+            && !(scheduled(cancel)
+                && scheduled(quorum)
+                && scheduled(scale)
+                && scheduled(governance.navcoin_vault_safety_v1_activation_height())))
+    {
+        return Some(missing());
+    }
+    None
+}
+
 /// The lifecycle checks, then the ones that read the genesis: every path that
 /// accepts an amendment (admission, batch building, execution, replay) runs it.
 pub(super) fn governance_amendment_rejection_with_genesis(
@@ -3690,6 +3827,17 @@ pub(super) fn governance_amendment_lifecycle_rejection(
     amendment: &GovernanceAmendment,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
+    if (amendment
+        .kind
+        .starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
+        || amendment.kind == "bridge_quorum_v2")
+        && postfiat_types::BridgeQuorumBinding::parse(&amendment.kind, amendment.value).is_none()
+    {
+        return Some((
+            postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING,
+            "invalid bridge roster root, weights or authority epoch".into(),
+        ));
+    }
     if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
         use postfiat_types::pq_proof_quota::*;
         return validate_quota_lifecycle(amendment)
@@ -3946,6 +4094,21 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
             "invalid_navcoin_valuation_scale_v1_activation_height",
             "navcoin-valuation-scale-v1",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+            "invalid_bridge_quorum_policy_v2_activation_height",
+            "bridge-quorum-policy-v2",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+            "invalid_bridge_cancel_v2_activation_height",
+            "bridge-cancel-v2",
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+            "invalid_navcoin_overlay_guardrails_v1_activation_height",
+            "navcoin-overlay-guardrails-v1",
         ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
@@ -4303,6 +4466,20 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .navcoin_valuation_scale_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT => governance
+            .bridge_quorum_policy_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT => governance
+            .bridge_cancel_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .navcoin_overlay_guardrails_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
         kind if postfiat_types::is_pq_rehearsal_kind(kind)
             || postfiat_types::is_pq_quota_governance_kind(kind) =>
         {
@@ -7566,6 +7743,159 @@ mod pfeth_reserve_replay_tests {
                 &GovernanceState::new(6)
             )
             .allow_legacy_base_only_vault_reserve_supply
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) mod bridge_governance_tests {
+    use super::*;
+    use postfiat_types::{
+        BRIDGE_GUARDRAIL_PREREQUISITE_MISSING as MISSING,
+        GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT as C,
+        GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT as Q,
+        GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT as N,
+        GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT as SCALE,
+        GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT as VAULT,
+    };
+
+    pub(crate) fn commit(
+        g: &Genesis,
+        gov: &mut GovernanceState,
+        ledger: &mut LedgerState,
+        kind: &str,
+        value: u32,
+        height: u64,
+    ) -> Receipt {
+        let a = GovernanceAmendment {
+            amendment_id: format!("bridge-{kind}-{value}-{height}"),
+            chain_id: g.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(g),
+            protocol_version: g.protocol_version,
+            instance_id: "test".into(),
+            proposal_id: "test".into(),
+            certificate_id: "test".into(),
+            proposer: "a".into(),
+            validators: vec!["a".into()],
+            quorum: 1,
+            kind: kind.into(),
+            value,
+            activation_height: height,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["a".into()],
+            votes: vec![],
+            signed_authorizations: vec![],
+        };
+        execute_governance_batch(
+            gov,
+            Some(ledger),
+            Some(g),
+            &GovernanceActionBatch::new("bridge", vec![a]),
+            height,
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn g01_gate_schedule_order_boundaries_and_precedence() {
+        let mut g = Genesis::new("bridge-test");
+        let mut ledger = LedgerState::new(vec![]);
+        let mut gov = GovernanceState::new(1);
+        let empty = AssetExecutionCompatibility::strict();
+        let zero = empty
+            .with_bridge_quorum_policy_v2_activation_height(Some(0))
+            .with_bridge_cancel_v2_activation_height(Some(0))
+            .with_navcoin_overlay_guardrails_v1_activation_height(Some(0));
+        for r in [empty, zero] {
+            assert!(!r.bridge_quorum_policy_v2_active(u64::MAX));
+            assert!(!r.bridge_cancel_v2_active(u64::MAX));
+            assert!(!r.navcoin_overlay_guardrails_v1_active(u64::MAX));
+        }
+        for kind in [Q, C, N] {
+            let code = format!("invalid_{kind}");
+            assert_eq!(commit(&g, &mut gov, &mut ledger, kind, 100, 100).code, code);
+            let mut json = serde_json::to_value(&g).unwrap();
+            assert!(json.get(kind).is_none());
+            json[kind] = serde_json::json!(0);
+            assert_eq!(
+                serde_json::from_value::<Genesis>(json)
+                    .unwrap()
+                    .validate()
+                    .unwrap_err(),
+                code
+            );
+        }
+        assert_eq!(
+            commit(&g, &mut gov, &mut ledger, C, 20100, 100).code,
+            MISSING
+        );
+        assert!(commit(&g, &mut gov, &mut ledger, Q, 10100, 100).accepted);
+        assert_eq!(
+            commit(&g, &mut gov, &mut ledger, C, 10099, 100).code,
+            MISSING
+        );
+        assert!(commit(&g, &mut gov, &mut ledger, C, 20100, 100).accepted);
+        assert_eq!(
+            commit(&g, &mut gov, &mut ledger, N, 30100, 100).code,
+            MISSING
+        );
+        assert!(commit(&g, &mut gov, &mut ledger, SCALE, 30100, 100).accepted);
+        assert_eq!(
+            commit(&g, &mut gov, &mut ledger, N, 30100, 100).code,
+            MISSING
+        );
+        assert!(commit(&g, &mut gov, &mut ledger, VAULT, 30100, 100).accepted);
+        assert_eq!(
+            commit(&g, &mut gov, &mut ledger, N, 30099, 100).code,
+            MISSING
+        );
+        assert!(commit(&g, &mut gov, &mut ledger, N, 30100, 100).accepted);
+        for (kind, h) in [(Q, 10100), (C, 20100), (N, 30100)] {
+            assert_eq!(governance_amendment_current_value(&gov, kind), h);
+            assert_eq!(
+                commit(&g, &mut gov, &mut ledger, kind, h + 1, 101).code,
+                format!("invalid_{kind}")
+            );
+        }
+        for r in [
+            asset_execution_compatibility_for_genesis_and_governance(&g, &gov),
+            asset_execution_compatibility_with_chain_activation(empty, &g, &gov),
+        ] {
+            for h in [10099, 10100, 20099, 20100, 30099, 30100] {
+                assert_eq!(
+                    r.bridge_quorum_policy_v2_active_for_genesis(&g, h),
+                    h >= 10100
+                );
+                assert_eq!(r.bridge_cancel_v2_active_for_genesis(&g, h), h >= 20100);
+                assert_eq!(
+                    r.navcoin_overlay_guardrails_v1_active_for_genesis(&g, h),
+                    h >= 30100
+                );
+            }
+        }
+        let r = asset_execution_compatibility_for_genesis_and_governance(&g, &gov);
+        g.bridge_quorum_policy_v2_activation_height = Some(40000);
+        g.bridge_cancel_v2_activation_height = Some(40000);
+        g.navcoin_overlay_guardrails_v1_activation_height = Some(40000);
+        assert!(!r.bridge_quorum_policy_v2_active_for_genesis(&g, 39999));
+        assert!(!r.bridge_cancel_v2_active_for_genesis(&g, 39999));
+        assert!(!r.navcoin_overlay_guardrails_v1_active_for_genesis(&g, 39999));
+        let mut fresh = Genesis::for_new_chain("bridge-test", 1);
+        assert_eq!(fresh.bridge_quorum_policy_v2_activation_height, None);
+        assert_eq!(fresh.bridge_cancel_v2_activation_height, None);
+        assert_eq!(fresh.navcoin_overlay_guardrails_v1_activation_height, None);
+        fresh.bridge_quorum_policy_v2_activation_height = Some(1);
+        assert!(
+            !commit(
+                &fresh,
+                &mut GovernanceState::new(1),
+                &mut ledger,
+                Q,
+                10100,
+                100
+            )
+            .accepted
         );
     }
 }

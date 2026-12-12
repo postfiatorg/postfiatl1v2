@@ -86,6 +86,8 @@ fn burn6_redeem_fixture(
         ledger
             .pftl_uniswap_source_custody
             .push(postfiat_types::PftlUniswapSourceCustody {
+                principal_by_height: Default::default(),
+                last_principal_update_height: 0,
                 route_id: route_id.clone(),
                 asset_id: id.clone(),
                 enabled_for_issue: false,

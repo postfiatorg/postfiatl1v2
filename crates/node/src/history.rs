@@ -1718,6 +1718,10 @@ fn build_history_checkpoint_state_from_sources(
     let base_height;
     let mut registry_update_ids;
     let mut native_fee_burn_total;
+    let mut nav_parent_root = existing_checkpoint
+        .as_ref()
+        .map(|c| c.checkpoint_state_root.clone())
+        .unwrap_or_default();
     if let Some(checkpoint) = existing_checkpoint {
         base_height = checkpoint.pruned_up_to_height;
         native_fee_burn_total = checkpoint.native_fee_burn_total.ok_or_else(|| {
@@ -1796,6 +1800,26 @@ fn build_history_checkpoint_state_from_sources(
     }
 
     for block in selected_blocks {
+        // Seal the parent once before cloning any transaction trials, even
+        // when a legacy-only prefix has no header field.
+        ledger.block_pftl_receipt_root().map_err(invalid_data)?;
+        if let Some(gate) =
+            postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
+        {
+            let parent_height = block
+                .header
+                .height
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("invalid block height"))?;
+            postfiat_execution::checkpoint_nav_cutoff(
+                &mut ledger,
+                shielded.asset_orchard_balances(),
+                parent_height,
+                &nav_parent_root,
+                gate,
+            );
+        }
+        nav_parent_root.clone_from(&block.header.state_root);
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         let Some(archive_entry) = archive.find(&block.header.batch_kind, &block.header.batch_id)
         else {

@@ -780,6 +780,14 @@ fn apply_batch_with_timings_inner(
         .external_certificate
         .as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store,
         &genesis,
@@ -1205,6 +1213,14 @@ pub fn apply_bridge_batch_with_replay(
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
     let fences_before = ledger.fastpay_version_fences.len();
     let reveals_before = ledger.fastpay_recovery_reveals.len();
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store,
         &genesis,
@@ -1298,8 +1314,10 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: (genesis.ledger_engine_activation_height.is_some() || fastpay_changed)
-                .then_some(ledger),
+            ledger: (genesis.ledger_engine_activation_height.is_some()
+                || fastpay_changed
+                || !ledger.nav_ancestors.is_empty())
+            .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),

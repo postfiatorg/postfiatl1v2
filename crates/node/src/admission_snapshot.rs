@@ -23,7 +23,7 @@ struct VerifiedControlPrefix {
     base: LedgerState,
     genesis: Genesis,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: postfiat_execution::AssetExecutionCacheKey,
     ledger: Arc<LedgerState>,
     ordinary: Arc<MempoolState>,
 }
@@ -39,7 +39,7 @@ impl VerifiedControlPrefix {
             base: base.clone(),
             genesis: execution.genesis.clone(),
             height: execution.block_height,
-            compatibility: execution.compatibility,
+            compatibility: execution.compatibility.cache_key(),
             ledger: Arc::new(ledger),
             ordinary: Arc::new(ordinary),
         }
@@ -47,7 +47,7 @@ impl VerifiedControlPrefix {
 
     fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
         self.height == execution.block_height
-            && self.compatibility == execution.compatibility
+            && self.compatibility == execution.compatibility.cache_key()
             && self.genesis == *execution.genesis
             && self.base == *base
     }
@@ -434,10 +434,11 @@ pub fn warm_admission_quotes(data_dir: &Path) -> io::Result<()> {
     }
     let genesis = store.read_genesis()?;
     let base = admission_base_ledger(&store)?;
+    let bridge_governance = store.read_governance()?;
     let execution = PendingExecution {
         genesis: &genesis,
         block_height: next_block_height_from_chain_tip(&store, &genesis)?,
-        compatibility: asset_execution_compatibility_from_store(&store)?,
+        compatibility: asset_execution_compatibility_from_store(&store, &bridge_governance)?,
         orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
             &store, &snapshot,
         )?,

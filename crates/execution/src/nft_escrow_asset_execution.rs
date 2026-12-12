@@ -856,8 +856,18 @@ fn refund_issued_asset_escrow_to_owner(
     Ok(())
 }
 
+/// Standalone callers do not borrow a governance snapshot.
+pub type AssetExecutionCompatibility = AssetExecutionRules<'static>;
+
+/// Admission caches own the committed records underlying the borrowed rules.
+pub type AssetExecutionCacheKey = (
+    AssetExecutionCompatibility,
+    Vec<postfiat_types::GovernanceAmendmentActivationRecord>,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AssetExecutionCompatibility {
+pub struct AssetExecutionRules<'g> {
+    bridge_governance: Option<&'g postfiat_types::GovernanceState>,
     root_accounts_active: bool,
     deposit_account_hash: Option<postfiat_types::root_accounts::ChainHash>,
     account_window_blocks: u64,
@@ -947,6 +957,9 @@ pub struct AssetExecutionCompatibility {
     /// NAVCoin strict valuation-unit scaling (`usdc`/`micro_usd` fixed at `10^6`,
     /// rejecting unknown/overflowing valuation units instead of 1:1 fallback).
     pub navcoin_valuation_scale_v1_activation_height: Option<u64>,
+    pub bridge_quorum_policy_v2_activation_height: Option<u64>,
+    pub bridge_cancel_v2_activation_height: Option<u64>,
+    pub navcoin_overlay_guardrails_v1_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -971,7 +984,33 @@ impl ExternalLaneGovernedInputs {
     };
 }
 
-impl AssetExecutionCompatibility {
+impl<'g> AssetExecutionRules<'g> {
+    pub fn with_bridge_quorum_bindings<'a>(
+        self,
+        governance: &'a postfiat_types::GovernanceState,
+    ) -> AssetExecutionRules<'a> {
+        AssetExecutionRules {
+            bridge_governance: Some(governance),
+            ..self
+        }
+    }
+
+    pub fn without_bridge_bindings(self) -> AssetExecutionCompatibility {
+        AssetExecutionRules {
+            bridge_governance: None,
+            ..self
+        }
+    }
+
+    pub fn cache_key(self) -> AssetExecutionCacheKey {
+        let records = self.bridge_governance
+            .into_iter()
+            .flat_map(|g| g.bridge_quorum_bindings())
+            .map(|(_, record)| record.clone())
+            .collect();
+        (self.without_bridge_bindings(), records)
+    }
+
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
         self.root_accounts_active = genesis.root_account_hash.is_some();
         self.deposit_account_hash = genesis.root_account_hash;
@@ -1063,6 +1102,10 @@ impl AssetExecutionCompatibility {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_governance: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
         }
     }
 
@@ -1115,6 +1158,10 @@ impl AssetExecutionCompatibility {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_governance: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
         }
     }
 
@@ -1167,6 +1214,10 @@ impl AssetExecutionCompatibility {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_governance: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
         }
     }
 
@@ -1219,6 +1270,10 @@ impl AssetExecutionCompatibility {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_governance: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
         }
     }
 
@@ -1271,6 +1326,10 @@ impl AssetExecutionCompatibility {
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
+            bridge_governance: None,
+            bridge_quorum_policy_v2_activation_height: None,
+            bridge_cancel_v2_activation_height: None,
+            navcoin_overlay_guardrails_v1_activation_height: None,
         }
     }
 
@@ -1679,6 +1738,88 @@ impl AssetExecutionCompatibility {
             .or(self.navcoin_valuation_scale_v1_activation_height)
             .is_some_and(|a| a > 0 && block_height >= a)
     }
+
+    pub const fn with_bridge_quorum_policy_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.bridge_quorum_policy_v2_activation_height = activation_height;
+        self
+    }
+
+    pub fn bridge_quorum_policy_v2_active(&self, block_height: u64) -> bool {
+        self.bridge_quorum_policy_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub fn bridge_quorum_policy_v2_active_for_genesis(
+        &self,
+        genesis: &Genesis,
+        block_height: u64,
+    ) -> bool {
+        genesis
+            .bridge_quorum_policy_v2_activation_height
+            .or(self.bridge_quorum_policy_v2_activation_height)
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_bridge_cancel_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.bridge_cancel_v2_activation_height = activation_height;
+        self
+    }
+
+    pub fn bridge_cancel_v2_active(&self, block_height: u64) -> bool {
+        self.bridge_cancel_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub fn bridge_cancel_v2_active_for_genesis(
+        &self,
+        genesis: &Genesis,
+        block_height: u64,
+    ) -> bool {
+        genesis
+            .bridge_cancel_v2_activation_height
+            .or(self.bridge_cancel_v2_activation_height)
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_navcoin_overlay_guardrails_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.navcoin_overlay_guardrails_v1_activation_height = activation_height;
+        self
+    }
+
+    /// Private primary execution also has standalone callers. Resolve the
+    /// same genesis overrides as the public asset dispatcher before use.
+    pub fn with_nav_genesis(mut self, genesis: &Genesis) -> Self {
+        self.navcoin_overlay_guardrails_v1_activation_height = genesis.navcoin_overlay_guardrails_v1_activation_height.or(self.navcoin_overlay_guardrails_v1_activation_height);
+        self.bridge_quorum_policy_v2_activation_height = genesis.bridge_quorum_policy_v2_activation_height.or(self.bridge_quorum_policy_v2_activation_height);
+        self.bridge_cancel_v2_activation_height = genesis.bridge_cancel_v2_activation_height.or(self.bridge_cancel_v2_activation_height);
+        self.navcoin_valuation_scale_v1_activation_height = genesis.navcoin_valuation_scale_v1_activation_height.or(self.navcoin_valuation_scale_v1_activation_height);
+        self
+    }
+
+    pub fn navcoin_overlay_guardrails_v1_active(&self, block_height: u64) -> bool {
+        self.navcoin_overlay_guardrails_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub fn navcoin_overlay_guardrails_v1_active_for_genesis(
+        &self,
+        genesis: &Genesis,
+        block_height: u64,
+    ) -> bool {
+        genesis
+            .navcoin_overlay_guardrails_v1_activation_height
+            .or(self.navcoin_overlay_guardrails_v1_activation_height)
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
 }
 
 /// Deterministic one-time activation migration of `ledger.nfts` into keyed maps
@@ -1687,8 +1828,9 @@ impl AssetExecutionCompatibility {
 pub fn migrate_nfts_to_keyed_state_if_needed(
     ledger: &mut LedgerState,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) {
+    let compatibility = compatibility.without_bridge_bindings();
     if !compatibility.nft_scaling_v1_active(block_height) || ledger.nfts.is_empty() {
         return;
     }
@@ -1718,15 +1860,44 @@ pub fn migrate_nfts_to_keyed_state_if_needed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_asset_operation(
     genesis: &Genesis,
+    prior: &LedgerState,
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
     bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
+    let bridge_rules = compatibility;
+    let compatibility = compatibility.without_bridge_bindings();
+    use AssetTransactionOperation as Op;
+    let op = &transaction.unsigned.operation;
+    let nav_gate = genesis
+        .navcoin_overlay_guardrails_v1_activation_height
+        .or(compatibility.navcoin_overlay_guardrails_v1_activation_height)
+        .filter(|&gate| gate != 0 && block_height >= gate);
+    let bridge = matches!(op, Op::PftlUniswapRouteInit(_) | Op::PftlUniswapRouteInitV2(_)
+        | Op::PftlUniswapExportDebit(_) | Op::PftlUniswapRefundSource(_)
+        | Op::PftlUniswapDestinationConsume(_) | Op::PftlUniswapReturnImport(_));
+    let hardened = compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height);
+    if (bridge && hardened
+        && !compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height))
+        || (nav_gate.is_some() && nav_overlay::requires_overlay(prior, op)
+            && !(compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height)
+                && compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
+                && compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height)
+                && compatibility.navcoin_vault_safety_v1_active(block_height)))
+    {
+        return Err((postfiat_types::BRIDGE_GUARDRAIL_PREREQUISITE_MISSING,
+            "dependent bridge or NAV guardrails are not active".into()));
+    }
+    let price = match nav_gate {
+        Some(gate) => nav_overlay::prepare(prior, op, block_height, gate, orchard_balances)?,
+        None => None,
+    };
     match &transaction.unsigned.operation {
         AssetTransactionOperation::SolanaBridgeProof(operation) => {
             if transaction.unsigned.transaction_kind != "solana_bridge_proof_v1" {
@@ -2569,6 +2740,7 @@ fn apply_asset_operation(
             let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
             let mut decoded_reserve_public_values = None;
             let mut reserve_overlay_value = 0_u64;
+            let mut cutoff_snapshot = None;
             if let Some(profile) = &profile {
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH
                     && operation.reserve_accounts.is_empty()
@@ -2613,7 +2785,26 @@ fn apply_asset_operation(
                         ));
                     }
                 }
-                if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
+                if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 && nav_gate.is_some() {
+                    verify_sp1_groth16(
+                        profile,
+                        operation.verified_net_assets,
+                        &operation.sp1_proof_bytes,
+                        &operation.sp1_public_values,
+                    )
+                    .map_err(|e| (e.code(), e.message()))?;
+                    if operation.source_root
+                        != hash_hex(
+                            "postfiat.nav_sp1_public_values.v1",
+                            &operation.sp1_public_values,
+                        )
+                    {
+                        return Err((
+                            "nav_subscription_source_root_mismatch",
+                            "aggregate proof root mismatch".into(),
+                        ));
+                    }
+                } else if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
                     let strict_valuation_scale = compatibility
                         .navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height);
                     let overlay = nav_subscription_reserve_overlay_with_mode(
@@ -2667,7 +2858,22 @@ fn apply_asset_operation(
                         }
                     }
                 }
-                if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
+                if let Some(gate) = nav_gate
+                    .filter(|_| profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
+                {
+                    let (values, snapshot) = nav_overlay::submit(
+                        ledger,
+                        genesis,
+                        &nav_asset,
+                        profile,
+                        operation,
+                        block_height,
+                        gate,
+                    )?;
+                    reserve_overlay_value = snapshot.overlay_value;
+                    decoded_reserve_public_values = Some(values);
+                    cutoff_snapshot = Some(snapshot);
+                } else if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
                     let strict_valuation_scale = compatibility
                         .navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height);
                     let overlay = nav_subscription_reserve_overlay_with_mode(
@@ -2759,28 +2965,14 @@ fn apply_asset_operation(
             packet.sp1_proof_bytes = operation.sp1_proof_bytes.clone();
             packet.sp1_public_values = operation.sp1_public_values.clone();
             if let Some(values) = decoded_reserve_public_values {
-                packet.public_values_schema = values.schema;
-                packet.source_manifest_hash = values.source_manifest_hash;
-                packet.valuation_unit_id = values.valuation_unit_id;
-                packet.observation_not_before = values.observation_not_before;
-                packet.observation_not_after = values.observation_not_after;
-                packet.proof_verified_net_assets = values.verified_net_assets;
-                packet.consensus_overlay_value = reserve_overlay_value;
-                packet.gross_assets = values.gross_assets;
-                packet.total_liabilities = values.total_liabilities;
-                packet.cryptographically_verified_value =
-                    values.cryptographically_verified_value;
-                packet.attested_value = values.attested_value;
-                packet.controlled_value = values.controlled_value;
-                packet.source_count = values.source_count;
-                packet.quantity_trust_counts = values.quantity_trust_counts;
-                packet.valuation_trust_counts = values.valuation_trust_counts;
-                packet.quantity_trust_root = values.quantity_trust_root;
-                packet.valuation_trust_root = values.valuation_trust_root;
-                packet.source_disclosure_root = values.source_disclosure_root;
+                nav_overlay::bind_packet(&mut packet, values, reserve_overlay_value);
                 packet
                     .validate()
                     .map_err(|error| ("bad_nav_reserve_packet", error))?;
+            }
+            if let Some(snapshot) = cutoff_snapshot {
+                packet.cutoff_snapshot_id = Some(snapshot.snapshot_id.clone());
+                ledger.nav_cutoff.insert(packet.packet_id.clone(), snapshot);
             }
             ledger.nav_reserve_packets.push(packet);
             Ok(())
@@ -2834,6 +3026,14 @@ fn apply_asset_operation(
                     return Err((
                         "nav_packet_consensus_verified",
                         "sp1-groth16 packets are cryptographically verified at submit and are not challengeable".to_string(),
+                    ));
+                }
+                if nav_gate.is_some()
+                    && profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+                {
+                    return Err((
+                        "nav_packet_consensus_verified",
+                        "reserve proof was verified at submission".into(),
                     ));
                 }
                 if operation.bond < profile.min_challenge_bond {
@@ -2941,10 +3141,20 @@ fn apply_asset_operation(
                 ));
             }
             let packet_nav_per_unit = packet.nav_per_unit;
-            let packet_circulating_supply = packet.circulating_supply;
+            let mut packet_circulating_supply = packet.circulating_supply;
+            let snapshot_id = packet.cutoff_snapshot_id.clone();
+            let packet_id = packet.packet_id.clone();
             let packet_submitted_at_height = packet.submitted_at_height;
             let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
             if let Some(profile) = &profile {
+                if nav_gate.is_some_and(|gate| packet_submitted_at_height < gate)
+                    && profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+                {
+                    return Err((
+                        "nav_overlay_resubmit_required",
+                        "pre-activation SP1 packet must be resubmitted".into(),
+                    ));
+                }
                 if packet_submitted_at_height > 0 {
                     let challenge_deadline = packet_submitted_at_height
                         .saturating_add(profile.challenge_window_blocks);
@@ -3012,6 +3222,19 @@ fn apply_asset_operation(
                     }
                 }
             }
+            if let (Some(gate), Some(profile)) = (nav_gate, profile.as_ref()) {
+                if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
+                    packet_circulating_supply = nav_overlay::finalize(
+                        ledger,
+                        &nav_asset,
+                        profile,
+                        &packet_id,
+                        block_height,
+                        gate,
+                        orchard_balances,
+                    )?;
+                }
+            }
             let packet = ledger
                 .nav_reserve_packet_mut(
                     &operation.asset_id,
@@ -3054,6 +3277,7 @@ fn apply_asset_operation(
                 nav_asset.finalized_epoch = operation.epoch;
                 nav_asset.nav_per_unit = packet_nav_per_unit;
                 nav_asset.circulating_supply = packet_circulating_supply;
+                nav_asset.active_cutoff_snapshot_id = snapshot_id;
                 nav_asset.finalized_reserve_packet_hash = operation.reserve_packet_hash.clone();
                 nav_asset.halted = false;
                 nav_asset.halt_reason.clear();
@@ -4089,7 +4313,7 @@ fn apply_asset_operation(
                     "vault_bridge_receipt_count transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_receipt_count(ledger, operation, block_height)
+            apply_vault_bridge_receipt_count(ledger, operation, block_height, nav_gate.is_some())
         }
         AssetTransactionOperation::VaultBridgeMintFromReceipts(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND {
@@ -4147,7 +4371,7 @@ fn apply_asset_operation(
                     "vault_bridge_bucket_impair transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_bucket_impair(ledger, operation, block_height)
+            apply_vault_bridge_bucket_impair(ledger, operation, block_height, nav_gate.is_some())
         }
         AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4174,9 +4398,9 @@ fn apply_asset_operation(
                     "pftl_uniswap_route_init transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_initialization(
-                    genesis, ledger, operation,
+                    genesis, ledger, &bridge_rules, block_height, operation,
                 )?;
             }
             apply_pftl_uniswap_route_init(genesis, ledger, operation, block_height)
@@ -4190,9 +4414,9 @@ fn apply_asset_operation(
                     "pftl_uniswap_route_init_v2 transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_initialization_v2(
-                    genesis, ledger, operation,
+                    genesis, ledger, &bridge_rules, block_height, operation,
                 )?;
             }
             apply_pftl_uniswap_route_init_v2(genesis, ledger, operation, block_height)
@@ -4212,7 +4436,7 @@ fn apply_asset_operation(
                     )
                 })?;
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_reference(
-                    genesis, ledger, route,
+                    genesis, ledger, &bridge_rules, block_height, route,
                 )?;
             }
             apply_pftl_uniswap_primary_subscribe(
@@ -4268,7 +4492,7 @@ fn apply_asset_operation(
             })?;
             if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 crate::pftl_uniswap_ethereum_verification::verify_live_route_reference(
-                    genesis, ledger, route,
+                    genesis, ledger, &bridge_rules, block_height, route,
                 )?;
             }
             apply_pftl_uniswap_primary_subscribe_v2(
@@ -4288,7 +4512,12 @@ fn apply_asset_operation(
                     "pftl_uniswap_redemption_fund transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_redemption_fund(ledger, operation, block_height)
+            apply_pftl_uniswap_redemption_fund(
+                ledger,
+                operation,
+                block_height,
+                price.map(|_| block_height),
+            )
         }
         AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4336,7 +4565,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_export_debit transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4344,7 +4573,7 @@ fn apply_asset_operation(
                     )
                 })?;
                 crate::pftl_uniswap_ethereum_verification::verify_live_export(
-                    genesis, ledger, route, operation,
+                    genesis, ledger, &bridge_rules, block_height, route, operation,
                 )?;
             }
             apply_pftl_uniswap_export_debit(
@@ -4364,7 +4593,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_destination_consume transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4377,8 +4606,11 @@ fn apply_asset_operation(
                         "destination consume references unknown export packet".to_string(),
                     )
                 })?;
+                if hardened && packet.status != PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED {
+                    return Err(("pftl_uniswap_packet_not_consumable", "packet already settled".into()));
+                }
                 crate::pftl_uniswap_ethereum_verification::verify_destination_consume(
-                    genesis, ledger, route, packet, operation,
+                    genesis, ledger, &bridge_rules, block_height, route, packet, operation,
                 )?;
             }
             apply_pftl_uniswap_destination_consume(
@@ -4396,7 +4628,12 @@ fn apply_asset_operation(
                     "pftl_uniswap_refund_source transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if !hardened && operation.cancellation_heights() != Ok(None) {
+                return Err(("pftl_uniswap_cancel_heights_invalid", "refund heights before activation".into()));
+            }
+            // Historical blocks verified before the local status checks. Hardened
+            // execution verifies inside the transition, after those cheap checks.
+            if !hardened && !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4410,10 +4647,10 @@ fn apply_asset_operation(
                     )
                 })?;
                 crate::pftl_uniswap_ethereum_verification::verify_source_refund(
-                    genesis, ledger, route, packet, operation,
+                    genesis, ledger, &bridge_rules, block_height, route, packet, operation,
                 )?;
             }
-            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height, compatibility)
+            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height, bridge_rules)
         }
         AssetTransactionOperation::PftlUniswapReturnImport(operation) => {
             if transaction.unsigned.transaction_kind != PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND {
@@ -4422,7 +4659,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_return_import transaction kind mismatch".to_string(),
                 ));
             }
-            if !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
+            if hardened || !compatibility.allow_unverified_pftl_uniswap_bridge_replay {
                 let route = ledger.pftl_uniswap_route(&operation.route_id).ok_or_else(|| {
                     (
                         "missing_pftl_uniswap_route",
@@ -4430,7 +4667,7 @@ fn apply_asset_operation(
                     )
                 })?;
                 crate::pftl_uniswap_ethereum_verification::verify_return_import(
-                    genesis, ledger, route, operation,
+                    genesis, ledger, &bridge_rules, block_height, route, operation,
                 )?;
             }
             apply_pftl_uniswap_return_import(
@@ -4451,7 +4688,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_route_bridge_policy_update transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_route_bridge_policy_update(genesis, ledger, operation, block_height)
+            apply_pftl_uniswap_route_bridge_policy_update(genesis, ledger, operation, block_height, &bridge_rules)
         }
         AssetTransactionOperation::ExternalLaneReleaseV1(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4685,7 +4922,11 @@ fn apply_asset_operation(
             });
             Ok(())
         }
+    }?;
+    if nav_gate.is_some() {
+        nav_overlay::account(prior, ledger, op, block_height, price, orchard_balances)?;
     }
+    Ok(())
 }
 
 fn orchard_balances_for_bridge_claim(

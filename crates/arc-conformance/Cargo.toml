@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+postfiat-bridge = { path = "../bridge" }
 alloy-sol-types = "=1.5.7"
 alloy-sol-macro = "=1.5.7"
 alloy-sol-type-parser = "=1.5.7"

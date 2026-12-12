@@ -142,6 +142,12 @@ pub const GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT: &str
 /// and explicit rejection of unknown/overflowing valuation units.
 pub const GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_valuation_scale_v1_activation_height";
+pub const GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT: &str =
+    "bridge_quorum_policy_v2_activation_height";
+pub const GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT: &str =
+    "bridge_cancel_v2_activation_height";
+pub const GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_overlay_guardrails_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -2128,6 +2134,53 @@ impl GovernanceState {
 
     pub fn navcoin_valuation_scale_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Only dated, matching commitments are eligible. Retain all candidates so
+    /// resolution can reject ambiguity instead of selecting by insertion order.
+    pub fn bridge_quorum_bindings(
+        &self,
+    ) -> impl Iterator<Item = (BridgeQuorumBinding, &GovernanceAmendmentActivationRecord)> {
+        self.amendments.iter().filter_map(|amendment| {
+            let binding = BridgeQuorumBinding::parse(&amendment.kind, amendment.value)?;
+            let mut records = self
+                .amendment_activation_records
+                .iter()
+                .filter(|record| record.amendment_id == amendment.amendment_id);
+            let record = records.next()?;
+            if records.next().is_some()
+                || record.activated_height == 0
+                || record.kind != amendment.kind
+                || record.value != amendment.value
+                || record.new_value != amendment.value
+                || record.activation_height != amendment.activation_height
+                || record.veto_until_height != amendment.veto_until_height
+                || record.chain_id != amendment.chain_id
+                || record.genesis_hash != amendment.genesis_hash
+                || record.protocol_version != amendment.protocol_version
+            {
+                return None;
+            }
+            Some((binding, record))
+        })
+    }
+
+    pub fn bridge_quorum_policy_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn bridge_cancel_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+        )
+    }
+
+    pub fn navcoin_overlay_guardrails_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+        )
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

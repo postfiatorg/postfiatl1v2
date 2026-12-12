@@ -12,6 +12,10 @@ interface IPFTLReceiptFinalityVerifierV1 {
     ) external view returns (bool);
 }
 
+interface IPFTLReceiptCancellationContext {
+    function activeCancellationContext(bytes32 receiptKey) external view returns (bytes32 routeId, bytes32 sender);
+}
+
 interface IA666WrappedToken {
     function decimals() external view returns (uint8);
     function mint(address to, uint256 amount) external;
@@ -59,6 +63,7 @@ contract PFTLUniswapPrimaryMarketV2 {
     error InvalidPftlBytes(bytes32 field);
     error PacketBindingMismatch(bytes32 field);
     error DeadlineExpired(uint64 nowTimestamp, uint64 deadline);
+    error CancelFieldInvalid(bytes32 field);
     error CancellationBeforeDeadline(uint64 nowTimestamp, uint64 deadline);
     error PacketReplay(bytes32 packetDigest);
     error SourcePacketReplay(bytes32 sourcePacketCommitment);
@@ -85,12 +90,20 @@ contract PFTLUniswapPrimaryMarketV2 {
         string pftlRecipient,
         uint256 amountAtoms
     );
-    event PacketCancelled(
+    event PacketCancelledV2(
         bytes32 indexed packetDigest,
         bytes32 indexed sourcePacketCommitment,
-        bytes32 indexed sourceReceiptCommitment,
+        bytes32 indexed routeIdCommitment,
+        bytes32 sourceReceiptCommitment,
+        bytes32 senderCommitment,
+        address ethereumRecipient,
+        bytes32 assetCommitment,
+        bytes32 settlementAssetCommitment,
+        uint64 refundAmountAtoms,
+        uint64 settlementValueAtoms,
         uint64 deadline,
-        uint64 cancelledAt
+        uint64 cancelledAt,
+        uint64 cancelledBlockHeight
     );
     event MintPauseSet(bool paused);
 
@@ -221,6 +234,7 @@ contract PFTLUniswapPrimaryMarketV2 {
     {
         cancelledDigest = _packetDigest(packet);
         _validatePacketBindings(packet, cancelledDigest);
+        _validateCancelFields(packet);
         uint64 nowTimestamp = uint64(block.timestamp);
         if (nowTimestamp <= packet.deadline) {
             revert CancellationBeforeDeadline(nowTimestamp, packet.deadline);
@@ -228,15 +242,32 @@ contract PFTLUniswapPrimaryMarketV2 {
         bytes32 sourcePacketCommitment = _sourcePacketCommitment(packet.sourcePacketHash);
         bytes32 sourceReceiptCommitment =
             _sourceReceiptCommitment(packet.sourceReceiptRoot, packet.sourceReceiptHash);
+        bytes32 receiptKey = keccak256(abi.encode(
+            keccak256(packet.sourceReceiptRoot), keccak256(packet.sourceReceiptHash),
+            keccak256(packet.routeConfigDigest), cancelledDigest
+        ));
+        (bytes32 routeId, bytes32 sender) =
+            IPFTLReceiptCancellationContext(address(receiptVerifier)).activeCancellationContext(receiptKey);
         consumedPacket[cancelledDigest] = true;
         consumedSourcePacket[sourcePacketCommitment] = true;
         consumedSourceReceipt[sourceReceiptCommitment] = true;
-        emit PacketCancelled(
-            cancelledDigest,
-            sourcePacketCommitment,
-            sourceReceiptCommitment,
-            packet.deadline,
-            nowTimestamp
+        _emitCancellation(packet, CancellationKeys(cancelledDigest, sourcePacketCommitment, routeId, sourceReceiptCommitment, sender));
+    }
+
+    struct CancellationKeys {
+        bytes32 digest;
+        bytes32 source;
+        bytes32 route;
+        bytes32 receipt;
+        bytes32 sender;
+    }
+
+    function _emitCancellation(MintPacket calldata packet, CancellationKeys memory keys) private {
+        emit PacketCancelledV2(
+            keys.digest, keys.source, keys.route, keys.receipt, keys.sender,
+            packet.ethereumRecipient, keccak256(packet.nativeNavAssetId), keccak256(packet.settlementAssetId),
+            uint64(packet.mintAmountAtoms), uint64(packet.settlementValueAtoms),
+            packet.deadline, uint64(block.timestamp), uint64(block.number)
         );
     }
 
@@ -279,16 +310,28 @@ contract PFTLUniswapPrimaryMarketV2 {
     }
 
     function _validatePacket(MintPacket calldata packet, bytes32 computedPacketDigest) private view {
+        _validateCancelFields(packet);
         uint64 nowTimestamp = uint64(block.timestamp);
         if (packet.deadline < nowTimestamp) revert DeadlineExpired(nowTimestamp, packet.deadline);
         _validatePacketBindings(packet, computedPacketDigest);
     }
 
-    function _validatePacketBindings(MintPacket calldata packet, bytes32 computedPacketDigest) private view {
-        if (packet.mintAmountAtoms == 0) revert ZeroValue("mint_amount_atoms");
+    function _validateCancelFields(MintPacket calldata packet) private view {
+        if (block.timestamp > type(uint64).max) revert CancelFieldInvalid("timestamp");
+        if (block.number == 0 || block.number > type(uint64).max) revert CancelFieldInvalid("block_number");
+        if (packet.mintAmountAtoms == 0 || packet.mintAmountAtoms > type(uint64).max) {
+            revert CancelFieldInvalid("mint_amount");
+        }
+        if (packet.settlementValueAtoms == 0 || packet.settlementValueAtoms > type(uint64).max) {
+            revert CancelFieldInvalid("settlement_value");
+        }
+        if (packet.deadline == 0) revert CancelFieldInvalid("deadline");
         if (packet.mintAmountAtoms > packetNotionalCapAtoms) {
             revert PacketNotionalCapExceeded(packet.mintAmountAtoms, packetNotionalCapAtoms);
         }
+    }
+
+    function _validatePacketBindings(MintPacket calldata packet, bytes32 computedPacketDigest) private view {
         if (packet.nonce == bytes32(0) || computedPacketDigest == bytes32(0)) {
             revert ZeroValue("packet");
         }

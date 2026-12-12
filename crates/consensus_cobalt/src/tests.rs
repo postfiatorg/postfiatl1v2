@@ -5394,3 +5394,22 @@
         );
     }
 
+
+    #[test]
+    fn bridge_quorum_ratification_recognizes_gates_and_validates_bound_weights() {
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into()]);
+        let ratify = |kind, value| ratify_governance_amendment(
+            &test_domain(), &config, kind, value, config.validators.clone(),
+        );
+        let kind = format!("bridge_quorum_v2:{}:{}", root('a'), "ff".repeat(64));
+        for k in [
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+            &kind,
+        ] {
+            assert_eq!(ratify(k, 12).unwrap().kind, k);
+        }
+        assert_eq!(ratify(&kind, 0).unwrap_err(), postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING);
+        assert!(ratify(&kind.replace("ff", "00"), 1).is_err());
+    }

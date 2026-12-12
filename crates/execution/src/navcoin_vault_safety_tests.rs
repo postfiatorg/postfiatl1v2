@@ -685,6 +685,7 @@ fn nav_reserve_overlay_respects_navcoin_valuation_scale_v1_activation() {
         expires_at_height: 1000,
     });
     ledger.vault_bridge_allocations.push(VaultBridgeAllocation {
+        last_release_height: 0,
         allocation_id: "ee".repeat(48),
         asset_id: settlement_def.asset_id.clone(),
         bucket_id: bucket_id.clone(),

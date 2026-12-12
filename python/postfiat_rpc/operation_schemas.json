@@ -126,6 +126,11 @@
    "freeze_enabled": "bool",
    "clawback_enabled": "bool"
   },
+  "BridgeChainDomain": {
+   "chain_id": "required",
+   "genesis_hash": "required",
+   "protocol_version": "required"
+  },
   "BridgeHoldClaimOperation": {
    "recipient": "required",
    "asset_id": "required",
@@ -185,7 +190,7 @@
    "schema_version": "required",
    "pftl_domain": [
     "required",
-    "FastSwapChainDomainV1"
+    "BridgeChainDomain"
    ],
    "route_id": "required",
    "route_config_digest": "required",
@@ -246,11 +251,6 @@
    "account": "required",
    "epoch": "required",
    "enabled": "required"
-  },
-  "FastSwapChainDomainV1": {
-   "chain_id": "required",
-   "genesis_hash": "required",
-   "protocol_version": "required"
   },
   "FundProtection": {
    "funder": "required",
@@ -710,7 +710,10 @@
    "external_event_proof": [
     "option",
     "EthereumExternalEventProofV1"
-   ]
+   ],
+   "cancelled_height": "option",
+   "finalized_height": "option",
+   "source_receipt_height": "option"
   },
   "PftlUniswapReturnImportOperation": {
    "operator": "required",

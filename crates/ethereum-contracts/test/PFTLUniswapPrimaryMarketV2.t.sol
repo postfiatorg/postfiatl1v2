@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pragma solidity ^0.8.24;
 
+import {CancellationLogs} from "./P0SupplyControlledDeployment.t.sol";
+
 import {
     IA666WrappedToken,
     IPFTLReceiptFinalityVerifierV1,
@@ -8,9 +10,11 @@ import {
 } from "../src/PFTLUniswapPrimaryMarketV2.sol";
 
 interface VmV2 {
+    function expectEmit(bool, bool, bool, bool, address) external;
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata revertData) external;
     function prank(address sender) external;
+    function roll(uint256 height) external;
     function warp(uint256 timestamp) external;
 }
 
@@ -36,6 +40,10 @@ contract MockReceiptFinalityVerifier is IPFTLReceiptFinalityVerifierV1 {
 
     function routeTrustClass() external pure returns (bytes32) {
         return TRUSTLESS;
+    }
+
+    function activeCancellationContext(bytes32) external pure returns (bytes32, bytes32) {
+        return (keccak256("route"), keccak256("sender"));
     }
 
     function setAccepted(bytes32 packetDigest, bool value) external {
@@ -64,6 +72,55 @@ contract PFTLUniswapPrimaryMarketV2Test {
     bytes internal settlementId = bytes.concat(bytes32(uint256(3)), bytes16(uint128(4)));
     bytes internal nativeId = bytes.concat(bytes32(uint256(5)), bytes16(uint128(6)));
     bytes internal reserveHash = bytes.concat(bytes32(uint256(7)), bytes16(uint128(8)));
+
+
+    function runtimePin() external view returns (address, bytes32) {
+        return (address(controller), address(controller).codehash);
+    }
+
+    function _invalidField(PFTLUniswapPrimaryMarketV2.MintPacket memory p, bytes32 field) private {
+        verifier.setAccepted(controller.packetDigest(p), true);
+        bytes memory reason = abi.encodeWithSelector(PFTLUniswapPrimaryMarketV2.CancelFieldInvalid.selector, field);
+        vm.expectRevert(reason);
+        controller.cancelExpiredPacket(p);
+        vm.expectRevert(reason);
+        controller.consumeMintOnly(p);
+    }
+
+    function testFirstUint64Overflow() public {
+        testFuzzCancellationFieldOrder(0);
+    }
+
+    function testFuzzCancellationFieldOrder(uint64 excess) public {
+        PFTLUniswapPrimaryMarketV2.MintPacket memory p = _packet(bytes32(uint256(88)));
+        uint256 bad = (uint256(1) << 64) + excess;
+        p.deadline = 0;
+        p.settlementValueAtoms = bad;
+        p.mintAmountAtoms = bad;
+        vm.roll(bad);
+        vm.warp(bad);
+        _invalidField(p, "timestamp");
+        vm.warp(1000);
+        _invalidField(p, "block_number");
+        vm.roll(0);
+        _invalidField(p, "block_number");
+        vm.roll(type(uint64).max);
+        _invalidField(p, "mint_amount");
+        p.mintAmountAtoms = 0;
+        _invalidField(p, "mint_amount");
+        p.mintAmountAtoms = 10;
+        _invalidField(p, "settlement_value");
+        p.settlementValueAtoms = 0;
+        _invalidField(p, "settlement_value");
+        p.settlementValueAtoms = 100;
+        _invalidField(p, "deadline");
+        p.deadline = 1500;
+        p.mintAmountAtoms = type(uint64).max;
+        verifier.setAccepted(controller.packetDigest(p), true);
+        vm.warp(type(uint64).max);
+        try controller.cancelExpiredPacket(p) { revert("cap bypass"); }
+        catch (bytes memory reason) { require(bytes4(reason) == PFTLUniswapPrimaryMarketV2.PacketNotionalCapExceeded.selector); }
+    }
 
     function setUp() public {
         token = new MockA666Token();
@@ -186,6 +243,9 @@ contract PFTLUniswapPrimaryMarketV2Test {
 
     function testExpiredPacketCancellationSharesTheMintReplayFence() public {
         PFTLUniswapPrimaryMarketV2.MintPacket memory packet = _packet(bytes32(uint256(34)));
+        packet.deadline = 500;
+        packet.sourceReceiptRoot = _filled(0x01);
+        packet.sourceReceiptHash = _filled(0x02);
         bytes32 digest = controller.packetDigest(packet);
         verifier.setAccepted(digest, true);
 
@@ -201,7 +261,23 @@ contract PFTLUniswapPrimaryMarketV2Test {
 
         controller.setMintPaused(true);
         vm.warp(uint256(packet.deadline) + 1);
+        vm.expectEmit(true, true, true, true, address(controller));
+        emit PFTLUniswapPrimaryMarketV2.PacketCancelledV2(
+            digest, keccak256(abi.encode("postfiat.pftl_uniswap.source_packet.v1", packet.sourcePacketHash)),
+            keccak256("route"), 0xfa184c36d4c02bb02950bd9b1549d928512430d73cd6d664ad4a1c151725bc7b,
+            keccak256("sender"), packet.ethereumRecipient, keccak256(packet.nativeNavAssetId),
+            keccak256(packet.settlementAssetId), uint64(packet.mintAmountAtoms),
+            uint64(packet.settlementValueAtoms), 500, 501, uint64(block.number)
+        );
+        CancellationLogs.start();
         require(controller.cancelExpiredPacket(packet) == digest, "cancel digest");
+        CancellationLogs.check(address(controller), digest, keccak256("route"),
+            0xfa184c36d4c02bb02950bd9b1549d928512430d73cd6d664ad4a1c151725bc7b);
+        require(controller.totalMintedAtoms() == 0 && token.totalSupply() == 0, "mint on cancellation");
+        controller.setMintPaused(false);
+        vm.expectRevert(abi.encodeWithSelector(PFTLUniswapPrimaryMarketV2.DeadlineExpired.selector,
+            packet.deadline + 1, packet.deadline));
+        controller.consumeMintOnly(packet);
         bytes32 sourcePacketCommitment =
             keccak256(abi.encode("postfiat.pftl_uniswap.source_packet.v1", packet.sourcePacketHash));
         bytes32 sourceReceiptCommitment = keccak256(

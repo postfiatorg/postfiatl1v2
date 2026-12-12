@@ -1762,6 +1762,14 @@ pub fn apply_shielded_batch_with_replay(
             supplied_effects.unwrap_or_default(),
         )?;
     }
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store,
         &genesis,

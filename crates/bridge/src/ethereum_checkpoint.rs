@@ -1,20 +1,23 @@
+use crate::quorum::{
+    self, BridgeAttestationCommittee, BridgeChainDomain, BridgeQuorumError, BridgeQuorumPolicy,
+};
 use postfiat_types::{
-    EthereumCheckpointCertificateV1, EthereumFinalizedCheckpointV1, FastSwapCodecError,
-    FastSwapCommitteeV1, FastSwapOpaqueHashV1, ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+    BridgeCodecError, BridgeOpaqueHash48, EthereumCheckpointCertificateV1,
+    EthereumFinalizedCheckpointV1, FastSwapCommitteeV1, ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EthereumCheckpointVerificationError {
-    Codec(FastSwapCodecError),
+    Codec(BridgeCodecError),
     CommitteeMismatch,
     BelowQuorum,
     UnknownValidator,
     InvalidVoteSignature,
 }
 
-impl From<FastSwapCodecError> for EthereumCheckpointVerificationError {
-    fn from(value: FastSwapCodecError) -> Self {
+impl From<BridgeCodecError> for EthereumCheckpointVerificationError {
+    fn from(value: BridgeCodecError) -> Self {
         Self::Codec(value)
     }
 }
@@ -23,36 +26,87 @@ pub fn verify_ethereum_checkpoint_certificate<'a>(
     committee: &FastSwapCommitteeV1,
     certificate: &'a EthereumCheckpointCertificateV1,
 ) -> Result<
-    (&'a EthereumFinalizedCheckpointV1, FastSwapOpaqueHashV1),
+    (&'a EthereumFinalizedCheckpointV1, BridgeOpaqueHash48),
     EthereumCheckpointVerificationError,
 > {
     committee.validate()?;
-    certificate.validate_canonical_order()?;
-    let checkpoint = &certificate.checkpoint;
-    if checkpoint.pftl_domain != committee.domain.chain
-        || checkpoint.authority_epoch != committee.domain.committee_epoch
-        || checkpoint.committee_root != committee.domain.committee_root
-    {
-        return Err(EthereumCheckpointVerificationError::CommitteeMismatch);
-    }
-    if certificate.votes.len() < usize::from(committee.domain.quorum) {
-        return Err(EthereumCheckpointVerificationError::BelowQuorum);
-    }
-    for vote in &certificate.votes {
-        let validator = committee
-            .validators
-            .iter()
-            .find(|validator| validator.validator_id == vote.validator_id)
-            .ok_or(EthereumCheckpointVerificationError::UnknownValidator)?;
-        if !committee.verify_member_signature(
-            &validator.public_key,
-            &vote.signing_bytes(checkpoint)?,
-            &vote.signature,
-            ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
-        ) {
-            return Err(EthereumCheckpointVerificationError::InvalidVoteSignature);
+    verify_native(
+        &committee.into(),
+        &committee.domain.chain,
+        committee.domain.committee_epoch,
+        certificate,
+    )
+}
+
+impl From<BridgeQuorumError> for EthereumCheckpointVerificationError {
+    fn from(error: BridgeQuorumError) -> Self {
+        use BridgeQuorumError as E;
+        match error {
+            E::InvalidPolicy | E::InvalidRoster | E::ConcentrationExceeded => {
+                Self::Codec(BridgeCodecError::NonCanonical("bridge committee"))
+            }
+            E::RootMismatch => Self::CommitteeMismatch,
+            E::DuplicateSigner => Self::Codec(BridgeCodecError::NonCanonical(
+                "ethereum checkpoint vote order",
+            )),
+            E::UnknownSigner => Self::UnknownValidator,
+            E::InvalidSignature => Self::InvalidVoteSignature,
+            E::PowerOverflow => {
+                Self::Codec(BridgeCodecError::NonCanonical("bridge power overflow"))
+            }
+            E::BelowQuorum => Self::BelowQuorum,
         }
     }
+}
+
+pub fn verify_weighted_ethereum_checkpoint_certificate<'a>(
+    committee: &BridgeAttestationCommittee<'_>,
+    domain: &BridgeChainDomain,
+    epoch: u64,
+    certificate: &'a EthereumCheckpointCertificateV1,
+) -> Result<
+    (&'a EthereumFinalizedCheckpointV1, BridgeOpaqueHash48),
+    EthereumCheckpointVerificationError,
+> {
+    if committee.schema_version != 2 || committee.quorum_policy != BridgeQuorumPolicy::ETHEREUM {
+        return Err(BridgeQuorumError::InvalidPolicy.into());
+    }
+    verify_native(committee, domain, epoch, certificate)
+}
+
+fn verify_native<'a>(
+    committee: &BridgeAttestationCommittee<'_>,
+    domain: &BridgeChainDomain,
+    epoch: u64,
+    certificate: &'a EthereumCheckpointCertificateV1,
+) -> Result<
+    (&'a EthereumFinalizedCheckpointV1, BridgeOpaqueHash48),
+    EthereumCheckpointVerificationError,
+> {
+    let scheme = quorum::ethereum_scheme(committee.signature_scheme_tag)?;
+    certificate.validate_canonical_order()?;
+    let checkpoint = &certificate.checkpoint;
+    if &checkpoint.pftl_domain != domain || checkpoint.authority_epoch != epoch {
+        return Err(EthereumCheckpointVerificationError::CommitteeMismatch);
+    }
+    quorum::verify_bridge_checkpoint_certificate(
+        committee,
+        checkpoint.committee_root,
+        &certificate.votes,
+        |vote| vote.validator_id.as_bytes(),
+        |vote, key| {
+            vote.signing_bytes(checkpoint).is_ok_and(|bytes| {
+                postfiat_crypto_provider::signature::verify(
+                    scheme,
+                    key,
+                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                    &bytes,
+                    &vote.signature,
+                )
+                .is_ok()
+            })
+        },
+    )?;
     Ok((checkpoint, checkpoint.digest()?))
 }
 
@@ -83,7 +137,7 @@ mod tests {
             domain: FastSwapCommitteeDomainV1 {
                 chain: FastSwapChainDomainV1 {
                     chain_id: "postfiat-checkpoint-test".to_string(),
-                    genesis_hash: FastSwapOpaqueHashV1([0x11; 48]),
+                    genesis_hash: BridgeOpaqueHash48([0x11; 48]),
                     protocol_version: 1,
                 },
                 fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
@@ -103,7 +157,7 @@ mod tests {
             schema_version: postfiat_types::ETHEREUM_CHECKPOINT_SCHEMA_V1,
             pftl_domain: committee.domain.chain.clone(),
             route_id: "pftl-uniswap-a651".to_string(),
-            route_config_digest: FastSwapOpaqueHashV1([0x22; 48]),
+            route_config_digest: BridgeOpaqueHash48([0x22; 48]),
             ethereum_chain_id: 1,
             block_number: 100,
             block_hash: [0x33; 32],
@@ -176,7 +230,7 @@ mod tests {
         assert!(matches!(
             verify_ethereum_checkpoint_certificate(&committee, &duplicate),
             Err(EthereumCheckpointVerificationError::Codec(
-                FastSwapCodecError::NonCanonical("ethereum checkpoint vote order")
+                BridgeCodecError::NonCanonical("ethereum checkpoint vote order")
             ))
         ));
 
@@ -217,5 +271,129 @@ mod tests {
             verify_ethereum_checkpoint_certificate(&committee, &unvoted_reorg),
             Err(EthereumCheckpointVerificationError::InvalidVoteSignature)
         );
+    }
+    // Frozen V1 reference for differential replay, independent of the shared verifier.
+    fn legacy_verify<'a>(
+        committee: &FastSwapCommitteeV1,
+        certificate: &'a EthereumCheckpointCertificateV1,
+    ) -> Result<
+        (&'a EthereumFinalizedCheckpointV1, BridgeOpaqueHash48),
+        EthereumCheckpointVerificationError,
+    > {
+        committee.validate()?;
+        certificate.validate_canonical_order()?;
+        let checkpoint = &certificate.checkpoint;
+        if checkpoint.pftl_domain != committee.domain.chain
+            || checkpoint.authority_epoch != committee.domain.committee_epoch
+            || checkpoint.committee_root != committee.domain.committee_root
+        {
+            return Err(EthereumCheckpointVerificationError::CommitteeMismatch);
+        }
+        if certificate.votes.len() < usize::from(committee.domain.quorum) {
+            return Err(EthereumCheckpointVerificationError::BelowQuorum);
+        }
+        for vote in &certificate.votes {
+            let validator = committee
+                .validators
+                .iter()
+                .find(|validator| validator.validator_id == vote.validator_id)
+                .ok_or(EthereumCheckpointVerificationError::UnknownValidator)?;
+            if !committee.verify_member_signature(
+                &validator.public_key,
+                &vote.signing_bytes(checkpoint)?,
+                &vote.signature,
+                ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+            ) {
+                return Err(EthereumCheckpointVerificationError::InvalidVoteSignature);
+            }
+        }
+        Ok((checkpoint, checkpoint.digest()?))
+    }
+
+    #[test]
+    fn q01_v1_differential_all_sizes_and_vote_counts() {
+        use EthereumCheckpointVerificationError as E;
+        let keys = (1..=64)
+            .map(|i| ml_dsa_65_keygen_from_seed(&[i; 32]))
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for shard in 0..8 {
+                let keys = &keys;
+                scope.spawn(move || {
+                    let (mut source, _) = committee();
+                    for n in (4 + shard..=64).step_by(8) {
+                        source.validators = keys[..n]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, key)| FastSwapValidatorV1 {
+                                validator_id: format!("validator-{i:02}"),
+                                public_key: key.public_key.clone(),
+                            })
+                            .collect();
+                        source.domain.validator_count = n as u16;
+                        let threshold = 2 * n / 3 + 1;
+                        source.domain.quorum = threshold as u16;
+                        source.domain.committee_root = source.computed_root().unwrap();
+                        let checkpoint = checkpoint(&source);
+                        let digest = checkpoint.digest().unwrap();
+                        let mut cert = EthereumCheckpointCertificateV1 {
+                            checkpoint,
+                            votes: vec![],
+                        };
+                        let verify = |cert: &EthereumCheckpointCertificateV1| {
+                            let actual = verify_ethereum_checkpoint_certificate(&source, cert);
+                            assert_eq!(
+                                actual,
+                                legacy_verify(&source, cert),
+                                "n={n} k={}",
+                                cert.votes.len()
+                            );
+                            actual.map(|(_, d)| d)
+                        };
+                        assert_eq!(
+                            verify(&cert),
+                            Err(E::Codec(BridgeCodecError::LengthExceeded(
+                                "ethereum checkpoint votes"
+                            )))
+                        );
+                        for (i, key) in keys[..n].iter().enumerate() {
+                            let mut vote = EthereumCheckpointVoteV1 {
+                                validator_id: source.validators[i].validator_id.clone(),
+                                signature: vec![],
+                            };
+                            vote.signature = ml_dsa_65_sign_with_context_seed(
+                                &key.private_key,
+                                &vote.signing_bytes(&cert.checkpoint).unwrap(),
+                                ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                                &[42; 32],
+                            )
+                            .unwrap();
+                            cert.votes.push(vote);
+                            let expected = if i + 1 < threshold {
+                                Err(E::BelowQuorum)
+                            } else {
+                                Ok(digest)
+                            };
+                            assert_eq!(verify(&cert), expected, "n={n} k={}", i + 1);
+                        }
+                        let order = Err(E::Codec(BridgeCodecError::NonCanonical(
+                            "ethereum checkpoint vote order",
+                        )));
+                        cert.votes.swap(0, 1);
+                        assert_eq!(verify(&cert), order);
+                        cert.votes.swap(0, 1);
+                        cert.votes[n - 1].signature[0] ^= 1;
+                        assert_eq!(verify(&cert), Err(E::InvalidVoteSignature));
+                        cert.votes[n - 1].validator_id = "zzz".into();
+                        assert_eq!(verify(&cert), Err(E::UnknownValidator));
+                        cert.votes[1] = cert.votes[0].clone();
+                        assert_eq!(verify(&cert), order);
+                        cert.votes.truncate(1);
+                        cert.votes[0].validator_id = "unknown".into();
+                        assert_eq!(verify(&cert), Err(E::BelowQuorum));
+                    }
+                });
+            }
+        });
     }
 }

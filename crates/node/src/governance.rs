@@ -68,6 +68,30 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
         lifecycle,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let is_binding = amendment.kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX);
+    if is_binding
+        || matches!(
+            amendment.kind.as_str(),
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT
+                | postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT
+                | postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT
+        )
+    {
+        let height = next_block_height_from_chain_tip(&store, &genesis)?;
+        let ledger = is_binding.then(|| store.read_ledger()).transpose()?;
+        if let Some((code, message)) = crate::execution_actions::bridge_amendment_rejection(
+            &store.read_governance()?,
+            ledger.as_ref(),
+            Some(&genesis),
+            &amendment,
+            height,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{code}: {message}"),
+            ));
+        }
+    }
     if postfiat_types::external_lane_release_cap_amendment_lane(&amendment.kind).is_some()
         || postfiat_types::external_lane_committee_amendment_parts(&amendment.kind).is_some()
     {
@@ -2857,6 +2881,14 @@ fn apply_governance_batch_internal(
     )?;
     let supplied_effects = certificate_material.external_certificate.as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &chain_tip,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
     )?;

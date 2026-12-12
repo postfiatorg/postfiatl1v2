@@ -5,7 +5,7 @@ use postfiat_types::*;
 
 // Synthetic ledger fixtures exercise signed public redemption admission and
 // accounting. They do not establish reserve-proof or release qualification.
-fn facility_fixture(
+pub(crate) fn facility_fixture(
     source_mode: bool,
 ) -> (
     Genesis,
@@ -103,6 +103,8 @@ fn facility_fixture_for_issuer(
         ledger
             .pftl_uniswap_source_custody
             .push(postfiat_types::PftlUniswapSourceCustody {
+                principal_by_height: Default::default(),
+                last_principal_update_height: 0,
                 route_id: route_id.clone(),
                 asset_id: id.clone(),
                 enabled_for_issue: false,
@@ -208,7 +210,7 @@ fn facility_fixture_for_issuer(
     (genesis, ledger, key, operation)
 }
 
-fn signed_asset_transaction(
+pub(crate) fn signed_asset_transaction(
     genesis: &Genesis,
     key_pair: &MlDsa65KeyPair,
     transaction_kind: &str,

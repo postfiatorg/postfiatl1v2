@@ -578,6 +578,47 @@ fn probe_asset_fixture(
             policy.policy_hash = hash;
         }
     }
+    if !trial.pftl_uniswap_receipts.is_empty() {
+        let route_hashes: std::collections::BTreeMap<String, String> = trial
+            .pftl_uniswap_routes
+            .iter()
+            .map(|route| {
+                (
+                    route.route_id.clone(),
+                    postfiat_types::pftl_uniswap_route_state_hash(route),
+                )
+            })
+            .collect();
+        let mut last_for_route: std::collections::BTreeMap<String, (u64, usize)> =
+            std::collections::BTreeMap::new();
+        for (index, receipt) in trial.pftl_uniswap_receipts.iter().enumerate() {
+            last_for_route
+                .entry(receipt.route_id.clone())
+                .and_modify(|best| {
+                    if (receipt.block_height, index) >= *best {
+                        *best = (receipt.block_height, index);
+                    }
+                })
+                .or_insert((receipt.block_height, index));
+        }
+        let mut receipts: Vec<postfiat_types::PftlUniswapConsensusReceipt> =
+            trial.pftl_uniswap_receipts.iter().cloned().collect();
+        for (index, receipt) in receipts.iter_mut().enumerate() {
+            if last_for_route
+                .get(&receipt.route_id)
+                .is_some_and(|(_, last_index)| *last_index == index)
+            {
+                if let Some(hash) = route_hashes.get(&receipt.route_id) {
+                    receipt.state_after_hash = hash.clone();
+                }
+            }
+            receipt.receipt_hash =
+                postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(receipt);
+        }
+        trial.pftl_uniswap_receipts =
+            serde_json::from_value(serde_json::to_value(receipts).unwrap()).unwrap();
+        let _ = trial.rebuild_pftl_receipt_index();
+    }
     let account = trial.account_mut(&actor.address).unwrap();
     account.public_key_hex = Some(bytes_to_hex(&actor.everyday.public_key));
     account.root_authority = Some(postfiat_types::RootAuthority {
@@ -1013,8 +1054,8 @@ fn check_seeded_lifecycle(
     state.nav_assets[0]
         .proof_profile
         .clone_from(&profile.profile_id);
-    state.nav_proof_profiles = vec![profile];
-    state.vault_bridge_deposits = vec![record];
+    state.nav_proof_profiles = postfiat_types::ledger_vec(vec![profile]);
+    state.vault_bridge_deposits = postfiat_types::ledger_vec(vec![record]);
     let mint = FastIngressMintRecordV1 {
         mint_id: "03".repeat(32),
         deposit_key: "04".repeat(32),
@@ -1059,8 +1100,8 @@ fn check_seeded_lifecycle(
         next_campaign.exposure_total_atoms,
         campaign.exposure_total_atoms
     );
-    state.fast_ingress_campaigns = vec![campaign];
-    state.ethereum_arbitrum_finality_states = vec![finality];
+    state.fast_ingress_campaigns = postfiat_types::ledger_vec(vec![campaign]);
+    state.ethereum_arbitrum_finality_states = postfiat_types::ledger_vec(vec![finality]);
     let make = |proof: Vec<u8>| {
         let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
             postfiat_types::VaultBridgeFastIngressLifecycleOperation {

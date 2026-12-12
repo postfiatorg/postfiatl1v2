@@ -47,7 +47,7 @@ fn pftl_source_reserve(ledger: &mut LedgerState, route: &PftlUniswapConsensusRou
 }
 
 fn pftl_source_subscription(ledger: &mut LedgerState, route: &PftlUniswapConsensusRouteState,
-    reservation_id: &str, base: u64, spread: u64) -> Result<String, (&'static str,String)> {
+    reservation_id: &str, base: u64, spread: u64, dated: Option<u64>) -> Result<String, (&'static str,String)> {
     let Some(index) = pftl_source_reservation_index(ledger,&route.route_id,reservation_id) else { return Ok(route.settlement_asset_id.clone()); };
     let asset = ledger.pftl_uniswap_source_custody[index].asset_id.clone();
     pftl_source_asset_check(ledger,route,&asset)?;
@@ -56,6 +56,7 @@ fn pftl_source_subscription(ledger: &mut LedgerState, route: &PftlUniswapConsens
     if base.checked_add(spread).filter(|due| *due <= held).is_none() {
         return Err(("pftl_source_escrow_underfunded", "source escrow is below the issue quote".to_string()));
     }
+    if let Some(h) = dated { nav_overlay::date_principal(row,h,base,true)?; }
     row.principal_atoms = row.principal_atoms.checked_add(base).ok_or_else(|| ("pftl_source_overflow", "source principal overflow".to_string()))?;
     row.spread_atoms = row.spread_atoms.checked_add(spread).ok_or_else(|| ("pftl_source_overflow", "source spread overflow".to_string()))?;
     Ok(asset)
@@ -72,7 +73,7 @@ fn pftl_source_release(ledger: &mut LedgerState, route: &PftlUniswapConsensusRou
 }
 
 fn pftl_source_redeem(ledger: &mut LedgerState, route: &PftlUniswapConsensusRouteState,
-    asset: Option<&str>, base: u64, spread: u64) -> Result<String, (&'static str,String)> {
+    asset: Option<&str>, base: u64, spread: u64, dated: Option<u64>) -> Result<String, (&'static str,String)> {
     let Some(asset) = asset else {
         if pftl_legacy_principal(ledger,route)? < base {
             return Err(("pftl_legacy_reserve_unavailable", "pooled settlement cannot draw source-specific reserves".to_string()));
@@ -82,6 +83,7 @@ fn pftl_source_redeem(ledger: &mut LedgerState, route: &PftlUniswapConsensusRout
     pftl_source_asset_check(ledger,route,asset)?;
     let row = ledger.pftl_uniswap_source_custody.iter_mut().find(|s| s.route_id == route.route_id && s.asset_id == asset)
         .ok_or_else(|| ("pftl_source_reserve_missing", "requested source has no route reserve".to_string()))?;
+    if let Some(h) = dated { nav_overlay::date_principal(row,h,base,false)?; }
     row.principal_atoms = row.principal_atoms.checked_sub(base).ok_or_else(|| ("pftl_source_reserve_unavailable", "requested source cannot draw another source or pooled reserves".to_string()))?;
     row.spread_atoms = row.spread_atoms.checked_add(spread).ok_or_else(|| ("pftl_source_overflow", "source spread overflow".to_string()))?;
     Ok(asset.to_string())
@@ -104,6 +106,8 @@ fn pftl_source_govern(ledger: &mut LedgerState, route: &PftlUniswapConsensusRout
                 return Err(("pftl_source_capacity", "source custody exceeds the bounded entry limit".to_string()));
             }
             ledger.pftl_uniswap_source_custody.push(postfiat_types::PftlUniswapSourceCustody {
+                principal_by_height: Default::default(),
+                last_principal_update_height: 0,
                 route_id:route.route_id.clone(),asset_id:asset.clone(),enabled_for_issue:true,
                 principal_atoms:0,spread_atoms:0,reservation_escrows:std::collections::BTreeMap::new(),
             });

@@ -355,6 +355,7 @@ fn credit_verified(
             &family.asset_id,
             height,
             true,
+            false,
             create_series,
             settlement,
         )? {

@@ -319,7 +319,8 @@ pub fn b23_facility_offer_preview(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height exhausted"))?;
-    let compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let mut candidate = ledger_after_executable_mempool(
         &genesis,
         ledger,

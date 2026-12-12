@@ -6,8 +6,8 @@
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
     "crates/privacy_orchard/src/verify.rs": "97ff87b19dc77da471a3a16b057112ddfdc50d4f820a60d127637756fbb7c075",
-    "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
-    "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
+    "crates/execution/src/nav_sp1_verifier.rs": "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac",
+    "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
     "crates/types/src/nav_reserve_public_values.rs": "ffe01da1eefffa33d1f283ba0248e5e7f572e0537b88a794435aa43e2a3c5cf6",
     "crates/ethereum-contracts/src/HyperCoreReserveReader.sol": "29eb7f908bd7fca14c1970c56835c0e77911b55f0d9ed0a15c75565b81662d26",
@@ -102,7 +102,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "165ce660c82c237c6c8cd2abc50e80d63742b2dd85dfdb8bf5e9c21522062982",
-    "crates/execution/src/nav_vault_asset_execution.rs": "0c7c86883510add91089fafe84b36e2cfd88cb708c085b720caca114693b2477",
+    "crates/execution/src/nav_vault_asset_execution.rs": "92b3f4f5c713f290a82058f52b870ef3b8c977bb990acf3d25827a40fc875aa1",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -115,11 +115,11 @@
     "programs/pfusdc-eth-mainnet-ingress/Cargo.lock": "06d5e683afcf1f0b708dacab9e43ce5a8ffac1b46dcc1ce82c933a65053c0082",
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
-    "crates/types/src/account_owned_asset_types.rs": "c9ebb760489fd0e97720d46577b8d3059288666ff8eb12b50634e458bcb28eac",
-    "crates/types/src/market_nav_asset_types.rs": "523d6eae94c670c8943193c71fe8813787503d616bd1f39d5dee97889979837c",
+    "crates/types/src/account_owned_asset_types.rs": "d5899cf3ca71c9cfb6b5a9b16789174ca9a7e2c5baf4d0bc0a28cb57f20467d7",
+    "crates/types/src/market_nav_asset_types.rs": "115ec40b7c46805fb7e72d2da5f00ef00ed0160fb62985e9028c30f1e57999cd",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "8b525149b7ffc7e0e1719b7609d8fd225872dfc7bec70079931ed01a5896df2a"
+    "crates/node/src/execution_actions.rs": "276ef38df341153edb97bcf06caa02b509fd9c9c9a9cdfb516a2ef0b8fb47c4e"
   },
   "systems": [
     {

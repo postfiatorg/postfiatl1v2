@@ -35,6 +35,11 @@ pub mod market_policy {
     include!("market_policy.rs");
 }
 include!("nav_sp1_verifier.rs");
+mod nav_overlay;
+pub use nav_overlay::{
+    checkpoint_nav_cutoff, checkpoint_nav_parent_into, install_nav_parent,
+    nav_subscription_reserve_overlay_v2, project_nav_parent,
+};
 include!("yolo_collection_verifier.rs");
 include!("yolo_target_verifier.rs");
 pub mod vault_bridge_policy {
@@ -54,6 +59,9 @@ pub mod fastswap_checkpoint;
 pub mod fastswap_control;
 pub mod fastswap_decision;
 mod pftl_uniswap_ethereum_verification;
+pub use pftl_uniswap_ethereum_verification::{
+    resolve_ethereum_authority, weighted_bridge_authority, EthereumAuthority,
+};
 mod solana_bridge;
 
 #[cfg(test)]
