@@ -21,7 +21,97 @@ pub const COMPACT_VOTE_RECORD_OVERHEAD_BYTES: usize = 2 + 1 + 2;
 pub const COMPACT_VOTE_COMMITTEE_ROOT_BYTES: usize = 48;
 pub const COMPACT_VOTE_SET_MAX_COMMITTEE: u16 = 1024;
 
-/// Which certificate a vote set belongs to (byte 1).
+pub const COMPACT_VOTE_SET_VERSION_V2: u8 = 0x02;
+pub const COMPACT_VOTE_SET_V2_PROFILE_U16_LEN: u8 = 0x01;
+pub const COMPACT_VOTE_SET_V2_HEADER_BYTES: usize =
+    1 + 1 + 1 + COMPACT_VOTE_COMMITTEE_ROOT_BYTES + 2 + 2;
+pub const COMPACT_VOTE_MIN_SIGNATURE_BYTES: usize = 3_309;
+pub const COMPACT_VOTE_MAX_SIGNATURE_BYTES: usize = 29_792;
+pub const COMPACT_VOTE_MIN_RECORD_BYTES: usize =
+    COMPACT_VOTE_RECORD_OVERHEAD_BYTES + COMPACT_VOTE_MIN_SIGNATURE_BYTES;
+pub const COMPACT_VOTE_MAX_RECORD_BYTES: usize =
+    COMPACT_VOTE_RECORD_OVERHEAD_BYTES + COMPACT_VOTE_MAX_SIGNATURE_BYTES;
+
+pub const fn compact_vote_set_v2_len(votes: usize, signature_len: usize) -> usize {
+    COMPACT_VOTE_SET_V2_HEADER_BYTES + votes * (COMPACT_VOTE_RECORD_OVERHEAD_BYTES + signature_len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactVoteDecodePolicy {
+    pub version: u8,
+    pub max_committee: u16,
+}
+
+impl CompactVoteDecodePolicy {
+    pub const fn v1_legacy() -> Self {
+        Self {
+            version: COMPACT_VOTE_SET_VERSION,
+            max_committee: COMPACT_VOTE_SET_MAX_COMMITTEE,
+        }
+    }
+    pub const fn v1_root_profile() -> Self {
+        Self {
+            max_committee: crate::validator_profile::PROFILE_EMERGENCY_SLH_CEILING as u16,
+            ..Self::v1_legacy()
+        }
+    }
+    pub const fn v2_root_profile() -> Self {
+        Self {
+            version: COMPACT_VOTE_SET_VERSION_V2,
+            ..Self::v1_root_profile()
+        }
+    }
+    pub const fn v2_legacy() -> Self {
+        Self {
+            version: COMPACT_VOTE_SET_VERSION_V2,
+            max_committee: crate::validator_profile::LEGACY_CONSENSUS_CAP as u16,
+        }
+    }
+    pub const fn for_profile(
+        root_profile: bool,
+        _unified_bounds_active: bool,
+        v2_active: bool,
+    ) -> Self {
+        match (root_profile, v2_active) {
+            (true, true) => Self::v2_root_profile(),
+            (false, true) => Self::v2_legacy(),
+            (_, false) => Self::v1_legacy(),
+        }
+    }
+    pub fn header_bytes(self) -> Result<usize, CompactVoteSetError> {
+        match self.version {
+            COMPACT_VOTE_SET_VERSION => Ok(COMPACT_VOTE_SET_HEADER_BYTES),
+            COMPACT_VOTE_SET_VERSION_V2 => Ok(COMPACT_VOTE_SET_V2_HEADER_BYTES),
+            v => Err(CompactVoteSetError::UnsupportedVersion(v)),
+        }
+    }
+    fn cap(self) -> u16 {
+        self.max_committee
+            .min(if self.version == COMPACT_VOTE_SET_VERSION_V2 {
+                Self::v2_legacy().max_committee
+            } else {
+                COMPACT_VOTE_SET_MAX_COMMITTEE
+            })
+    }
+    fn check_size(self, size: u16) -> Result<(), CompactVoteSetError> {
+        if size == 0 || size > COMPACT_VOTE_SET_MAX_COMMITTEE {
+            return Err(CompactVoteSetError::CommitteeSize(size));
+        }
+        let max = self.cap();
+        if size > max {
+            return Err(CompactVoteSetError::CommitteeCapExceeded { size, max });
+        }
+        Ok(())
+    }
+    pub fn max_encoded_bytes(self) -> Result<usize, CompactVoteSetError> {
+        Ok(self.header_bytes()? + usize::from(self.cap()) * COMPACT_VOTE_MAX_RECORD_BYTES)
+    }
+    pub fn max_base64_len(self) -> Result<usize, CompactVoteSetError> {
+        Ok(4 * self.max_encoded_bytes()?.div_ceil(3))
+    }
+}
+
+/// Which certificate a vote set belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompactVoteSetKind {
     BlockCertificate,
@@ -109,6 +199,15 @@ pub enum CompactVoteSetError {
         len: usize,
     },
     UnsupportedVersion(u8),
+    UnsupportedProfile(u8),
+    CommitteeCapExceeded {
+        size: u16,
+        max: u16,
+    },
+    Base64TooLong {
+        len: usize,
+        max: usize,
+    },
     UnknownKind(u8),
     CommitteeSize(u16),
     VoteCount {
@@ -144,6 +243,11 @@ impl std::fmt::Display for CompactVoteSetError {
             Self::UnsupportedVersion(version) => {
                 write!(f, "vote set version {version} is not supported")
             }
+            Self::UnsupportedProfile(p) => write!(f, "unsupported compact vote profile {p}"),
+            Self::CommitteeCapExceeded { size, max } => {
+                write!(f, "committee size {size} exceeds {max}")
+            }
+            Self::Base64TooLong { len, max } => write!(f, "vote base64 length {len} exceeds {max}"),
             Self::UnknownKind(kind) => write!(f, "vote set kind {kind:#04x} is unknown"),
             Self::CommitteeSize(size) => write!(
                 f,
@@ -246,9 +350,43 @@ impl CompactVoteSet {
     /// The canonical bytes. Refuses a value that breaks Section 4.3, so a
     /// written vote set always decodes.
     pub fn encode(&self) -> Result<Vec<u8>, CompactVoteSetError> {
-        self.validate()?;
-        let mut bytes = Vec::with_capacity(self.encoded_len());
-        bytes.push(COMPACT_VOTE_SET_VERSION);
+        self.encode_with_policy(CompactVoteDecodePolicy::v1_legacy())
+    }
+
+    pub fn validate_with_policy(
+        &self,
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<(), CompactVoteSetError> {
+        policy.header_bytes()?;
+        policy.check_size(self.committee_size)?;
+        self.validate()
+    }
+
+    pub fn encoded_len_for_version(&self, version: u8) -> Result<usize, CompactVoteSetError> {
+        let header = CompactVoteDecodePolicy {
+            version,
+            ..CompactVoteDecodePolicy::v1_legacy()
+        }
+        .header_bytes()?;
+        Ok(header + (self.encoded_len() - COMPACT_VOTE_SET_HEADER_BYTES))
+    }
+
+    /// Structural V2 encoding up to LEGACY_CONSENSUS_CAP (64). Chain callers
+    /// must use `encode_with_policy` to enforce their root (35) or legacy (64) cap.
+    pub fn encode_v2(&self) -> Result<Vec<u8>, CompactVoteSetError> {
+        self.encode_with_policy(CompactVoteDecodePolicy::v2_legacy())
+    }
+
+    pub fn encode_with_policy(
+        &self,
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<Vec<u8>, CompactVoteSetError> {
+        self.validate_with_policy(policy)?;
+        let mut bytes = Vec::with_capacity(self.encoded_len_for_version(policy.version)?);
+        bytes.push(policy.version);
+        if policy.version == COMPACT_VOTE_SET_VERSION_V2 {
+            bytes.push(COMPACT_VOTE_SET_V2_PROFILE_U16_LEN);
+        }
         bytes.push(self.kind.tag());
         bytes.extend_from_slice(&self.committee_root);
         bytes.extend_from_slice(&self.committee_size.to_be_bytes());
@@ -265,21 +403,33 @@ impl CompactVoteSet {
     /// Reads exactly one canonical vote set; anything else is refused before
     /// any signature is looked at.
     pub fn decode(bytes: &[u8]) -> Result<Self, CompactVoteSetError> {
-        if bytes.len() < COMPACT_VOTE_SET_HEADER_BYTES {
+        Self::decode_with_policy(bytes, CompactVoteDecodePolicy::v1_legacy())
+    }
+
+    pub fn decode_with_policy(
+        bytes: &[u8],
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<Self, CompactVoteSetError> {
+        let header = policy.header_bytes()?;
+        if bytes.len() < header {
             return Err(CompactVoteSetError::TooShort { len: bytes.len() });
         }
-        if bytes[0] != COMPACT_VOTE_SET_VERSION {
+        if bytes[0] != policy.version {
             return Err(CompactVoteSetError::UnsupportedVersion(bytes[0]));
         }
-        let kind = CompactVoteSetKind::from_tag(bytes[1])
-            .ok_or(CompactVoteSetError::UnknownKind(bytes[1]))?;
-        let mut committee_root = [0u8; COMPACT_VOTE_COMMITTEE_ROOT_BYTES];
-        committee_root.copy_from_slice(&bytes[2..50]);
-        let committee_size = u16::from_be_bytes([bytes[50], bytes[51]]);
-        let count = u16::from_be_bytes([bytes[52], bytes[53]]);
-        if committee_size == 0 || committee_size > COMPACT_VOTE_SET_MAX_COMMITTEE {
-            return Err(CompactVoteSetError::CommitteeSize(committee_size));
+        if policy.version == COMPACT_VOTE_SET_VERSION_V2
+            && bytes[1] != COMPACT_VOTE_SET_V2_PROFILE_U16_LEN
+        {
+            return Err(CompactVoteSetError::UnsupportedProfile(bytes[1]));
         }
+        let fields = &bytes[header - COMPACT_VOTE_SET_HEADER_BYTES + 1..header];
+        let kind = CompactVoteSetKind::from_tag(fields[0])
+            .ok_or(CompactVoteSetError::UnknownKind(fields[0]))?;
+        let mut committee_root = [0; COMPACT_VOTE_COMMITTEE_ROOT_BYTES];
+        committee_root.copy_from_slice(&fields[1..49]);
+        let committee_size = u16::from_be_bytes([fields[49], fields[50]]);
+        let count = u16::from_be_bytes([fields[51], fields[52]]);
+        policy.check_size(committee_size)?;
         if count == 0 || count > committee_size {
             return Err(CompactVoteSetError::VoteCount {
                 count,
@@ -289,7 +439,19 @@ impl CompactVoteSet {
         if kind == CompactVoteSetKind::ProposalSignature && count != 1 {
             return Err(CompactVoteSetError::ProposalVoteCount(count));
         }
-        let mut rest = &bytes[COMPACT_VOTE_SET_HEADER_BYTES..];
+        let mut rest = &bytes[header..];
+        let min_rem = usize::from(count)
+            .checked_mul(COMPACT_VOTE_MIN_RECORD_BYTES)
+            .ok_or(CompactVoteSetError::Truncated)?;
+        let max_rem = usize::from(count)
+            .checked_mul(COMPACT_VOTE_MAX_RECORD_BYTES)
+            .ok_or(CompactVoteSetError::Truncated)?;
+        if rest.len() < min_rem {
+            return Err(CompactVoteSetError::Truncated);
+        }
+        if rest.len() > max_rem {
+            return Err(CompactVoteSetError::TrailingBytes(rest.len() - max_rem));
+        }
         let mut votes = Vec::with_capacity(usize::from(count));
         let mut previous: Option<u16> = None;
         for _ in 0..count {
@@ -351,13 +513,32 @@ impl CompactVoteSet {
     /// the standard padded base64 of its bytes: missing padding, nonzero
     /// unused bits, whitespace or another alphabet.
     pub fn from_base64(text: &str) -> Result<Self, CompactVoteSetError> {
+        Self::from_base64_with_policy(text, CompactVoteDecodePolicy::v1_legacy())
+    }
+    pub fn to_base64_with_policy(
+        &self,
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<String, CompactVoteSetError> {
+        Ok(STANDARD.encode(self.encode_with_policy(policy)?))
+    }
+    pub fn from_base64_with_policy(
+        text: &str,
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<Self, CompactVoteSetError> {
+        let max = policy.max_base64_len()?;
+        if text.len() > max {
+            return Err(CompactVoteSetError::Base64TooLong {
+                len: text.len(),
+                max,
+            });
+        }
         let bytes = STANDARD
             .decode(text)
             .map_err(|_| CompactVoteSetError::Base64)?;
         if STANDARD.encode(&bytes) != text {
             return Err(CompactVoteSetError::Base64);
         }
-        Self::decode(&bytes)
+        Self::decode_with_policy(&bytes, policy)
     }
 }
 
@@ -450,10 +631,195 @@ impl CompactVoteSet {
     }
 
     pub fn append_id_field(&self, preimage: &mut Vec<u8>) -> Result<(), CompactVoteSetError> {
-        let raw = self.encode()?;
+        self.append_id_field_with_policy(CompactVoteDecodePolicy::v1_legacy(), preimage)
+    }
+
+    pub fn check_slot_with_policy(
+        &self,
+        kind: CompactVoteSetKind,
+        root: &str,
+        validators: &[String],
+        policy: CompactVoteDecodePolicy,
+    ) -> Result<(), String> {
+        policy
+            .header_bytes()
+            .and_then(|_| policy.check_size(self.committee_size))
+            .map_err(|e| e.to_string())?;
+        self.check_slot(kind, root, validators)
+    }
+
+    pub fn append_id_field_with_policy(
+        &self,
+        policy: CompactVoteDecodePolicy,
+        preimage: &mut Vec<u8>,
+    ) -> Result<(), CompactVoteSetError> {
+        let raw = self.encode_with_policy(policy)?;
         preimage.extend_from_slice(format!("vote_set={}:", raw.len()).as_bytes());
         preimage.extend_from_slice(&raw);
         preimage.push(b'\n');
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use CompactVoteDecodePolicy as Policy;
+    use CompactVoteSetError as Error;
+    fn set(n: u16) -> CompactVoteSet {
+        CompactVoteSet {
+            kind: CompactVoteSetKind::Prepare,
+            committee_root: [0; 48],
+            committee_size: n,
+            votes: (1..=4)
+                .map(|tag| {
+                    let scheme = compact_scheme_from_tag(tag).unwrap();
+                    CompactVote {
+                        signer_position: (tag - 1).into(),
+                        scheme,
+                        signature: vec![tag; scheme.signature_len()],
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn policies_and_ids() {
+        let set = set(4);
+        let mut golden = vec![1, 2];
+        golden.extend([0; 48]);
+        golden.extend([0, 4, 0, 4]);
+        for (tag, width) in [(1, 3309u16), (2, 4627), (3, 29792), (4, 29792)] {
+            golden.extend([0, tag - 1, tag]);
+            golden.extend(width.to_be_bytes());
+            golden.extend(vec![tag; width as usize]);
+        }
+        assert_eq!(set.encode().unwrap(), golden);
+        let mut id = vec![];
+        set.append_id_field(&mut id).unwrap();
+        assert_eq!(
+            id,
+            [
+                format!("vote_set={}:", golden.len()).into_bytes(),
+                golden,
+                vec![10]
+            ]
+            .concat()
+        );
+        for p in [
+            Policy::v1_legacy(),
+            Policy::v1_root_profile(),
+            Policy::v2_legacy(),
+            Policy::v2_root_profile(),
+        ] {
+            let raw = set.encode_with_policy(p).unwrap();
+            let text = set.to_base64_with_policy(p).unwrap();
+            assert_eq!(
+                CompactVoteSet::from_base64_with_policy(&text, p).unwrap(),
+                set
+            );
+            let mut field = vec![];
+            set.append_id_field_with_policy(p, &mut field).unwrap();
+            assert_eq!(field == id, p.version == 1);
+            let mut bad = raw.clone();
+            bad[0] = 3 - p.version;
+            assert!(matches!(
+                CompactVoteSet::decode_with_policy(&bad, p),
+                Err(Error::UnsupportedVersion(_))
+            ));
+            let mut bad = raw.clone();
+            bad.push(0);
+            assert!(matches!(
+                CompactVoteSet::decode_with_policy(&bad, p),
+                Err(Error::TrailingBytes(1))
+            ));
+            for pos in [0, 1] {
+                let mut bad = raw.clone();
+                bad[p.header_bytes().unwrap() + 3314 + 4632 + 1] = pos;
+                assert!(matches!(
+                    CompactVoteSet::decode_with_policy(&bad, p),
+                    Err(Error::SignerNotAscending { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn profile_cap_changes_only_at_v2() {
+        for root in [true, false] {
+            for unified in [true, false] {
+                let v1 = Policy::for_profile(root, unified, false);
+                assert_eq!(v1, Policy::v1_legacy());
+                set(1024).encode_with_policy(v1).unwrap();
+            }
+            let v2 = Policy::for_profile(root, true, true);
+            let cap = if root { 35 } else { 64 };
+            assert_eq!(v2.version, COMPACT_VOTE_SET_VERSION_V2);
+            set(cap).encode_with_policy(v2).unwrap();
+            assert!(set(cap + 1).encode_with_policy(v2).is_err());
+        }
+    }
+
+    #[test]
+    fn preallocation_and_slot_checks() {
+        for p in [Policy::v1_legacy(), Policy::v2_root_profile()] {
+            let mut raw = set(4).encode_with_policy(p).unwrap();
+            let h = p.header_bytes().unwrap();
+            raw.truncate(h);
+            raw[h - 4..].copy_from_slice(&p.max_committee.to_be_bytes().repeat(2));
+            assert_eq!(
+                CompactVoteSet::decode_with_policy(&raw, p),
+                Err(Error::Truncated)
+            );
+        }
+        let p = Policy::v2_root_profile();
+        let mut bad = set(4).encode_v2().unwrap();
+        bad[1] = 42;
+        assert_eq!(
+            CompactVoteSet::decode_with_policy(&bad, p),
+            Err(Error::UnsupportedProfile(42))
+        );
+        assert!(matches!(
+            CompactVoteSet::from_base64_with_policy(
+                &"!".repeat(p.max_base64_len().unwrap() + 1),
+                p
+            ),
+            Err(Error::Base64TooLong { .. })
+        ));
+        for policy in [p, Policy::v1_root_profile(), Policy::v2_legacy()] {
+            assert!(matches!(
+                set(policy.max_committee + 1).encode_with_policy(policy),
+                Err(Error::CommitteeCapExceeded { .. })
+            ));
+        }
+        let ids = ["a", "b", "c", "d"].map(String::from);
+        let mut s = set(4);
+        let check = |s: &CompactVoteSet, ids: &[String]| {
+            s.check_slot_with_policy(s.kind, &"00".repeat(48), ids, p)
+        };
+        check(&s, &ids).unwrap();
+        assert!(check(&s, &ids[..3]).is_err());
+        let mut bad = ids.clone();
+        bad.swap(0, 1);
+        assert!(check(&s, &bad).is_err());
+        s.votes.truncate(2);
+        assert!(check(&s, &ids).is_err());
+    }
+
+    #[test]
+    fn codec_size_delta() {
+        for (v, w, raw, b64, delta) in [
+            (17, 4627, 78798, 105064, 4),
+            (24, 4627, 111222, 148296, 4),
+            (17, 29792, 506603, 675472, 0),
+            (24, 29792, 715182, 953576, 4),
+            (35, 29792, 1042949, 1390600, 0),
+        ] {
+            assert_eq!(compact_vote_set_len(v, w), raw);
+            assert_eq!(compact_vote_set_v2_len(v, w), raw + 1);
+            assert_eq!(4 * raw.div_ceil(3), b64);
+            assert_eq!(4 * (raw + 1).div_ceil(3), b64 + delta);
+        }
     }
 }
