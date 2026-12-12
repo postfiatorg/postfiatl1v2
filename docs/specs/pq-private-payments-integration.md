@@ -433,8 +433,9 @@ The original 30 now consist of 20 in reserve, 3 in custody and 7 returned to a p
 
 #### 5.4 Pauses, redemption and route expiry
 
-The fee kind `pq_payment_rehearsal_v1:fee:<atoms>` requires canonical positive decimal u64 atoms. The amendment value controls
-activation. After pricing, a bare nonzero replacement is rejected. Signed fee governance and subsequent bare schedules require registry
+The fee kind `pq_payment_rehearsal_v1:fee:<atoms>` (exposed in wallet/governance tooling as `pq_issued_fee`) requires canonical positive
+decimal u64 atoms (e.g., `1` atom = `0.000001 pfUSDC` on 6-decimal pfUSDC rehearsal runs for payerless `profile 2` issued Internal and Exit
+spends). The amendment value controls activation. After pricing, a bare nonzero replacement is rejected. Signed fee governance and subsequent bare schedules require registry
 checks. See `crates/types/src/shielded_bridge_governance.rs:181-193`, `crates/types/src/shielded_bridge_governance.rs:211-215`,
 `crates/types/src/shielded_bridge_governance.rs:2184-2214`, `crates/node/src/execution_actions.rs:2384-2392` and
 `crates/node/src/consensus_artifacts.rs:3831-3843`.
@@ -450,15 +451,15 @@ The freeze quorum for positive validator count `n` is `min(n, ⌊5n/6⌋ + 1)`. 
 inclusion. See `crates/types/src/shielded_bridge_governance.rs:170-179`, `crates/types/src/shielded_bridge_governance.rs:2216-2325` and
 `crates/node/src/consensus_artifacts.rs:4151-4175`.
 
-**Wind-down constraint.** A pause can stop deposits while exits continue to accrue issued fees. Governance withdrawal via
+**Wind-down constraint.** A pause can stop deposits while exits continue to accrue issued fees during an unresolved wind-down. Governance withdrawal via
 `pq_private_fee_withdraw_v1:<recipient>` requires an active pool, usable route, collector balance and eligible line. The selector
 chooses the latest eligible route and fails at its expiry height. It has no reserve argument. A pause alone cannot finish the drain.
 See `crates/types/src/shielded_bridge_governance.rs:1839-1887`, `crates/node/src/execution_actions.rs:2466-2481` and
 `crates/node/src/pq_payment_actions.rs:259-312`.
 
 Keep the original backing usable until both balances reach zero at a finalized paused tip. If reactivation is needed for withdrawal,
-check again for intervening deposits. With fee F a single note needs at least F + 1 atoms to exit one, provided the sum fits. Lost keys
-and isolated dust can prevent closure. Treat remaining custody as an unresolved liability
+check again for intervening deposits. With fee F a single note needs at least F + 1 atoms to exit one, provided the sum fits. Lost keys,
+any unavailable holder and isolated dust can prevent closure. Treat remaining custody as an unresolved liability
 (`crates/privacy_binius_wallet/src/wallet.rs:733-783`, `crates/types/src/pq_tree.rs:248-258`).
 
 ### 6. Deliver and recover a note
@@ -552,7 +553,7 @@ See `crates/privacy_binius_wallet/src/wallet.rs:831-893`, `crates/privacy_binius
 `crates/privacy_binius_wallet/src/service.rs:88-104`, `wallet-web/src/components/PqPayments.jsx:94-117` and
 `crates/wallet_wasm/src/lib.rs:1195-1219`.
 
-After a lost reply, poll the intent or retry the saved action by hash. A replacement must share the required real inputs. Local
+After a lost reply, poll the intent or retry the saved action by hash using its stored receipt capability. A replacement must share the required real inputs, and the ledger's spent serial rule permits at most one competing attempt to settle. Local
 admission reserves the unsigned statement, serials, outputs and any payer/sequence. Expiry of the 64-block queue reservation does not
 spend a serial. See `python/postfiat_rpc/pq_wallet.py:127-147`, `crates/privacy_binius_wallet/src/wallet.rs:590-628`,
 `crates/privacy_binius_wallet/src/wallet.rs:905-915`, `crates/node/src/private_action_admission.rs:262-306` and
@@ -578,6 +579,12 @@ only. Restoring starts at the birthday with empty attempts and resets the change
 | Recipient privacy | KEM confidentiality, recipient indistinguishability under active scanning (IK-CCA), HMAC PRF and authenticated encryption | FIPS 203 alone supplies no anonymity theorem for this envelope. See `docs/security/peel-binius-shielded-pq-payments.md:1002-1013`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:92-117` |
 | Unlinkability | Independent keys and sufficient activity in the selected series | Static addresses or wrapping the change cursor can repeat public spend keys. Asset, fee, anchor and public edges remain visible. See `crates/privacy_binius_wallet/src/wallet.rs:242-255`, `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:156-171`, `crates/types/src/pq_payment.rs:78-90` |
 | Receipt access | Gateway capability binding on payerless submissions | The gateway still processes the wire and can observe timing. Protect its local records. See `wallet-proxy/private-actions.js:483-519`, `wallet-proxy/private-actions.js:667-691`, `wallet-proxy/private-actions.js:748-755` |
+
+| Observer | Directly observable fields |
+| --- | --- |
+| Chain observer | Depositor and deposit amount, exit destination and amount, asset, fee, time, tree, spent serials and output commitments. Sparse activity can link payments. |
+| Gateway operator | Authenticated login, network address, timing and exact action during the request; payerless spends bind an independent receipt capability to the saved intent hash and wire. |
+| Validator you connect to | Immediate peer address, timing, action and pool or receipt reads; direct account queries identify the account and admission RPC reads expose the node record for a known intent ID. |
 
 #### 7.1 What Lean establishes
 
