@@ -37,7 +37,7 @@ jobs:
       - name: Install Python z3-solver
         run: |
           python3 --version
-          python3 -m pip install --quiet z3-solver
+          python3 -m pip install --quiet z3-solver==5.4.1.0
           python3 -c "import z3; print('z3-solver version:', z3.get_version_string())"
 
       - name: Runner CPU info
