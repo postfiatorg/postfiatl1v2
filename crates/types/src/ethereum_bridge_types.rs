@@ -1,6 +1,5 @@
 pub const ETHEREUM_CHECKPOINT_SCHEMA_V1: u32 = 1;
-pub const ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1: &[u8] =
-    b"postfiat-l1-v2/ethereum-checkpoint/v1";
+pub const ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/ethereum-checkpoint/v1";
 pub const ETHEREUM_RECEIPT_PROOF_MAX_NODES: usize = 64;
 pub const ETHEREUM_RECEIPT_PROOF_MAX_NODE_BYTES: usize = 64 * 1024;
 pub const ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES: usize = 1024 * 1024;
@@ -213,9 +212,7 @@ impl EthereumReceiptProofV1 {
         if self.receipt_rlp.is_empty()
             || self.receipt_rlp.len() > ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES
         {
-            return Err(BridgeCodecError::LengthExceeded(
-                "ethereum receipt RLP",
-            ));
+            return Err(BridgeCodecError::LengthExceeded("ethereum receipt RLP"));
         }
         if self.proof_nodes_rlp.is_empty()
             || self.proof_nodes_rlp.len() > ETHEREUM_RECEIPT_PROOF_MAX_NODES
@@ -224,9 +221,11 @@ impl EthereumReceiptProofV1 {
                 "ethereum receipt proof nodes",
             ));
         }
-        if self.proof_nodes_rlp.iter().any(|node| {
-            node.is_empty() || node.len() > ETHEREUM_RECEIPT_PROOF_MAX_NODE_BYTES
-        }) {
+        if self
+            .proof_nodes_rlp
+            .iter()
+            .any(|node| node.is_empty() || node.len() > ETHEREUM_RECEIPT_PROOF_MAX_NODE_BYTES)
+        {
             return Err(BridgeCodecError::LengthExceeded(
                 "ethereum receipt proof node",
             ));
@@ -277,3 +276,13 @@ impl EthereumExternalEventProofV1 {
         )))
     }
 }
+
+pub const ETHEREUM_RECEIPT_PROOF_MAX_RECEIPT_BYTES_V2: usize = 524_288;
+pub const ETHEREUM_RECEIPT_PROOF_MAX_NODES_V2: usize = 24;
+pub const ETHEREUM_RECEIPT_PROOF_MAX_INTERNAL_NODE_BYTES_V2: usize = 2_048;
+pub const ETHEREUM_RECEIPT_PROOF_MAX_TOTAL_NODE_BYTES_V2: usize = 589_824;
+pub const ETHEREUM_EXTERNAL_EVENT_PROOF_MAX_RAW_BYTES_V2: usize = 1_310_720;
+pub const MAX_BRIDGE_PROOF_TX_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BRIDGE_PROOF_WRAPPER_JSON_BYTES: usize = 129_330;
+pub const MAX_BRIDGE_SINGLETON_BATCH_PAYLOAD_BYTES: usize =
+    MAX_BRIDGE_PROOF_TX_JSON_BYTES + 2 * crate::root_accounts::MAX_ROOT_RPC_BYTES;

@@ -5,7 +5,7 @@ use crate::fastswap_checkpoint::anchor_fastlane_checkpoint;
 use postfiat_crypto_provider::bytes_to_hex;
 use postfiat_types::{
     FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1, FastPayOrderRecoveryV1, LedgerState,
-    OwnedCertificateDomain, Receipt,
+    OwnedCertificateDomain, Receipt, FASTPAY_COMPACT_QUORUM_CAP,
 };
 
 pub const FASTLANE_DEPOSIT_APPLIED: &str = "fastlane_deposit_applied";
@@ -58,35 +58,8 @@ fn fastpay_recovery_context(
     ),
     &'static str,
 > {
-    let policy = ledger
-        .fastpay_recovery_policy
-        .clone()
-        .ok_or("FastPay recovery policy is not active")?;
-    policy
-        .validate()
-        .map_err(|_| "FastPay recovery policy is invalid")?;
-    if finalized_height < policy.activation_height {
-        return Err("FastPay recovery policy has not activated");
-    }
-    let committee = ledger
-        .fastpay_recovery_committees
-        .iter()
-        .find(|committee| {
-            committee.committee_epoch == recovery.committee_epoch
-                && committee.registry_root == domain.registry_id
-        })
-        .cloned()
-        .ok_or("FastPay recovery committee is unknown")?;
-    committee
-        .validate()
-        .map_err(|_| "FastPay recovery committee is invalid")?;
-    if committee.certificate_domain() != *domain
-        || recovery.valid_from_height < committee.valid_from_height
-        || recovery.valid_from_height > committee.new_orders_through_height
-    {
-        return Err("FastPay order is outside its committee domain or admission window");
-    }
-    Ok((policy, committee))
+    crate::fastpay_order_context(ledger, domain, recovery, finalized_height)
+        .map(|(policy, committee)| (policy.clone(), committee.clone()))
 }
 
 pub fn execute_fastlane_primary_transaction(
@@ -108,51 +81,90 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionRules<'_>,
 ) -> Receipt {
+    execute_fastlane_primary_transaction_with_policy(
+        ledger,
+        transaction,
+        finalized_height,
+        compatibility,
+        FastPayFilingExecutionPolicy::default(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastPayFilingExecutionPolicy {
+    pub pricing_v1_active: bool,
+    pub exact_quorum_active: bool,
+}
+
+fn untrimmed(tx_id: String) -> Receipt {
+    Receipt::rejected(
+        tx_id,
+        "fastpay_filing_untrimmed_witnesses",
+        "FastPay filing requires exactly the committee quorum",
+    )
+}
+
+pub fn execute_fastlane_primary_transaction_with_policy(
+    ledger: &mut LedgerState,
+    transaction: &FastLanePrimaryTransactionV1,
+    finalized_height: u64,
+    compatibility: crate::AssetExecutionRules<'_>,
+    policy: FastPayFilingExecutionPolicy,
+) -> Receipt {
     let compatibility = compatibility.without_bridge_bindings();
+    let exact_quorum = policy.exact_quorum_active && ledger.everyday_key_owners.is_some();
+    let pricing = policy.pricing_v1_active;
     audit_ledger_fixture!(
         ledger,
         &crate::engine_fixture_audit::operation_label(
             "fastlane",
             serde_json::to_value(&transaction.operation).unwrap()
         ),
-        execute_fastlane_primary_transaction_with_compatibility(
+        execute_fastlane_primary_transaction_with_policy(
             ledger,
             transaction,
             finalized_height,
-            compatibility
+            compatibility,
+            policy
         )
     );
-    let tx_id = match transaction.tx_id() {
-        Ok(id) => bytes_to_hex(&id.0),
-        Err(error) => {
-            return Receipt::rejected(
-                "fastlane-invalid-id",
-                "fastlane_bad_envelope",
-                format!("FastLane primary encoding failed: {error:?}"),
-            );
-        }
+    let bad_envelope = |error| {
+        Receipt::rejected(
+            "fastlane-invalid-id",
+            "fastlane_bad_envelope",
+            format!("FastLane primary encoding failed: {error:?}"),
+        )
     };
-    // Which recovery filing form this height accepts (root-key profile:
-    // tags 9 and 10 from the activation height, tags 6 and 7 before it;
-    // elsewhere tags 6 and 7 only), before any decoding of a compact filing.
-    if let Err(error) = transaction.check_fastpay_filing_form(
+    // Compact bytes are canonical after expanded() validates them. Calling
+    // tx_id() on these variants would perform that same expansion twice.
+    let tx_id = match &transaction.operation {
+        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact } => {
+            if compact.len() > postfiat_types::FASTSWAP_MAX_INTENT_BYTES {
+                return bad_envelope(postfiat_types::FastSwapCodecError::LengthExceeded(
+                    "canonical bytes",
+                ));
+            }
+            postfiat_crypto_provider::hash_hex("postfiat.fastlane.primary_transaction.v1", compact)
+        }
+        _ => match transaction.tx_id() {
+            Ok(id) => bytes_to_hex(&id.0),
+            Err(error) => return bad_envelope(error),
+        },
+    };
+    let form = transaction.check_fastpay_filing_form(
         ledger.everyday_key_owners.is_some(),
         compatibility.fastpay_profile_rules(finalized_height),
-    ) {
-        return Receipt::rejected(tx_id, "fastpay_recovery_filing_form_inactive", error);
-    }
-    // A compact FastPay filing runs as the tag 6/7 filing it expands to; the
-    // id above is already computed over its compact bytes.
+    );
+    // Historical expansion checks the complete envelope before we classify
+    // any witness count. Malformed bytes have no valid transaction id.
     let expanded = match transaction.expanded() {
         Ok(expanded) => expanded,
-        Err(error) => {
-            return Receipt::rejected(
-                tx_id,
-                "fastlane_bad_envelope",
-                format!("FastLane primary encoding failed: {error:?}"),
-            );
-        }
+        Err(error) => return bad_envelope(error),
     };
+    if let Err(error) = form {
+        return Receipt::rejected(tx_id, "fastpay_recovery_filing_form_inactive", error);
+    }
     match &expanded.operation {
         FastLanePrimaryOperationV1::Deposit { signed } => {
             let Some(rule) = ledger.fast_lane_asset_rules.iter().find(|rule| {
@@ -352,6 +364,12 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                     return Receipt::rejected(tx_id, "fastpay_recovery_reveal_rejected", error);
                 }
             };
+            if exact_quorum
+                && (certificate.vote_count() != committee.quorum
+                    || certificate.vote_count() > FASTPAY_COMPACT_QUORUM_CAP)
+            {
+                return untrimmed(tx_id);
+            }
             let mut prospective = ledger.clone();
             let validator_public_keys = committee.validator_public_keys();
             let domain = committee.certificate_domain();
@@ -366,18 +384,20 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             let recorded = if ledger.everyday_key_owners.is_some()
                 || compatibility.fastpay_recovery_v2_active(finalized_height)
             {
-                crate::record_fastpay_recovery_reveal_v2(
+                crate::record_fastpay_recovery_reveal_v2_with_pricing(
                     &mut prospective,
                     certificate.clone(),
                     context,
                     finalized_height,
+                    pricing,
                 )
             } else {
-                crate::record_fastpay_recovery_reveal_v1(
+                crate::record_fastpay_recovery_reveal_v1_with_pricing(
                     &mut prospective,
                     certificate.clone(),
                     context,
                     finalized_height,
+                    pricing,
                 )
             };
             match recorded {
@@ -414,6 +434,47 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                     return Receipt::rejected(tx_id, "fastpay_recovery_decision_rejected", error);
                 }
             };
+            if exact_quorum {
+                let count = request.cancel_attestations.len();
+                if count > FASTPAY_COMPACT_QUORUM_CAP {
+                    return untrimmed(tx_id);
+                }
+                let branch = crate::resolve_fastpay_decision_branch(
+                    ledger,
+                    request,
+                    finalized_height,
+                    compatibility.fastpay_profile_rules(finalized_height),
+                    recovery_v2,
+                );
+                let required = match branch {
+                    Ok(crate::FastPayDecisionBranch::Cancel { cancel_committee }) => {
+                        cancel_committee.map(|cm| cm.quorum)
+                    }
+                    // Confirmation uses the retained certificate. Idempotent
+                    // fence replay also needs no fresh cancel attestations.
+                    Ok(_) if count == 0 => Some(0),
+                    Ok(_) => match crate::fastpay_cancel_relevant_committees(
+                        ledger,
+                        &policy,
+                        finalized_height,
+                    )
+                    .as_slice()
+                    {
+                        [cm] => Some(cm.quorum),
+                        _ => None,
+                    },
+                    Err(err) => {
+                        return Receipt::rejected(
+                            tx_id,
+                            "fastpay_recovery_decision_rejected",
+                            format!("FastPay recovery decision rejected: {err:?}"),
+                        )
+                    }
+                };
+                if required != Some(count) {
+                    return untrimmed(tx_id);
+                }
+            }
             let mut prospective = ledger.clone();
             let validator_public_keys = committee.validator_public_keys();
             let domain = committee.certificate_domain();
@@ -1017,5 +1078,282 @@ mod tests {
         assert!(replay.accepted);
         assert_eq!(replay.code, "fastpay_recovery_confirmed");
         assert_eq!(ledger, terminal);
+    }
+
+    #[test]
+    fn fastpay_pricing_legacy_ignores_exact_quorum() {
+        let (mut ledger, certificate, signed_order) = fastpay_ordered_recovery_fixture("legacy");
+        assert_eq!(certificate.votes.len(), 4);
+        assert_eq!(ledger.fastpay_recovery_committees[0].quorum, 3);
+        let mut run = |operation, height| {
+            execute_fastlane_primary_transaction_with_policy(
+                &mut ledger,
+                &FastLanePrimaryTransactionV1 { operation },
+                height,
+                crate::AssetExecutionCompatibility::strict(),
+                FastPayFilingExecutionPolicy {
+                    pricing_v1_active: true,
+                    exact_quorum_active: true,
+                },
+            )
+        };
+        assert!(
+            run(
+                FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                    certificate: FastPayCertificateV1::Transfer(certificate),
+                },
+                106
+            )
+            .accepted
+        );
+        assert!(
+            run(
+                FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                    request: FastPayRecoveryDecisionRequestV1 {
+                        schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                        submitted_at_height: 110,
+                        signed_order: FastPaySignedOrderV1::Transfer(signed_order),
+                        cancel_attestations: Vec::new(),
+                    },
+                },
+                110
+            )
+            .accepted
+        );
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn fastpay_pricing_exact_quorum_policy() {
+        use crate::{owned_unwrap_v3_signing_bytes, OWNED_UNWRAP_CONTEXT_V3};
+        use postfiat_crypto_provider::signature;
+        use postfiat_types::{root_accounts::*, *};
+        let old = signature::keygen_from_seed(EVERYDAY, &[31; 32]).unwrap();
+
+        let owner = RootAddress::derive(ChainHash::Sha3_384, &[0x12; 64]).to_string();
+        let recipient = RootAddress::derive(ChainHash::Sha3_384, &[0x13; 64]).to_string();
+        let public = bytes_to_hex(&old.public_key);
+        let key = |guard, epoch, hex: &str, from, end| EverydayEpoch {
+            epoch,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: hex.into(),
+            guard,
+            active_from_height: from,
+            superseded_at_height: end,
+        };
+        let account = |epoch, hex: &str, epochs| {
+            let mut a = Account::new(&owner, 100, Some(hex.into()));
+            a.root_authority = Some(RootAuthority {
+                root_sequence: None,
+                spending: Default::default(),
+                root_public_key_hex: "12".repeat(64),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                epoch,
+                epochs,
+                free_edit: false,
+                protection_fees: 0,
+            });
+            a
+        };
+        let mut ledger = LedgerState::new(vec![account(
+            1u64,
+            &public,
+            vec![key(false, 1, &public, 90, None)],
+        )]);
+        crate::tests::initialize_appointment_index(&mut ledger);
+        ledger.owned_objects.push(OwnedObject {
+            id: "payment".into(),
+            version: 1,
+            owner_pubkey_hex: public.clone(),
+            owner_address: Some(owner.clone()),
+            value: 100,
+            asset: "PFT".into(),
+        });
+        let keys = (0..25)
+            .map(|i| {
+                (
+                    format!("member-{i:02}"),
+                    signature::keygen_from_seed(validator_profile::ACTIVE, &[i; 32]).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let pks = keys
+            .iter()
+            .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
+            .collect::<Vec<_>>();
+        let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+            "chain".into(),
+            "11".repeat(48),
+            3,
+            7,
+            90,
+            110,
+            pks.clone(),
+            validator_profile::ACTIVE,
+        )
+        .unwrap();
+        let domain = committee.certificate_domain();
+
+        let mut order = OwnedUnwrapOrderV3 {
+            domain: domain.clone(),
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 7,
+                lock_id: String::new(),
+                valid_from_height: 100,
+                expires_at_height: 110,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: "payment".into(),
+                version: 1,
+            }],
+            to_address: recipient.clone(),
+            amount: 98,
+            fee: 1,
+            asset: "PFT".into(),
+            nonce: 1,
+            memos: vec![],
+        };
+
+        order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+        let bytes = owned_unwrap_v3_signing_bytes(&order);
+        let signed = SignedOwnedUnwrapOrderV3 {
+            order: order.clone(),
+            owner_pubkey_hex: public.clone(),
+            owner_signature_hex: bytes_to_hex(
+                &signature::sign(
+                    EVERYDAY,
+                    &old.private_key,
+                    &everyday_lane_context(OWNED_UNWRAP_CONTEXT_V3, 1),
+                    &bytes,
+                )
+                .unwrap(),
+            ),
+        };
+        let votes = keys
+            .iter()
+            .take(18)
+            .map(|(id, k)| OwnedUnwrapVote {
+                validator_id: id.clone(),
+                signature_hex: bytes_to_hex(
+                    &signature::sign(
+                        validator_profile::ACTIVE,
+                        &k.private_key,
+                        OWNED_UNWRAP_CONTEXT_V3,
+                        &bytes,
+                    )
+                    .unwrap(),
+                ),
+            })
+            .collect();
+        let mut cert = OwnedUnwrapCertificateV3 {
+            order,
+            owner_pubkey_hex: public.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes,
+        };
+
+        ledger.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
+            schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+            activation_height: 90,
+            max_validity_blocks: 20,
+            max_recovery_blocks: 20,
+            retired_schemes: Default::default(),
+        });
+        ledger.fastpay_recovery_committees.push(committee);
+        let mut genesis = Genesis::new("chain");
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(1);
+        let compatibility =
+            crate::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+        let run = |l: &mut LedgerState, op, h, exact| {
+            execute_fastlane_primary_transaction_with_policy(
+                l,
+                &FastLanePrimaryTransactionV1 { operation: op }
+                    .compacted()
+                    .unwrap(),
+                h,
+                compatibility,
+                FastPayFilingExecutionPolicy {
+                    pricing_v1_active: exact,
+                    exact_quorum_active: exact,
+                },
+            )
+        };
+        let reveal = |c| FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Unwrap(c),
+        };
+        let decision = |cancel_attestations| FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: 120,
+                signed_order: FastPaySignedOrderV1::Unwrap(signed.clone()),
+                cancel_attestations,
+            },
+        };
+        for n in [5, 18] {
+            let mut truncated = cert.clone();
+            truncated.votes.truncate(n);
+            let mut tx = FastLanePrimaryTransactionV1 {
+                operation: reveal(truncated),
+            }
+            .compacted()
+            .unwrap();
+            let FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact } =
+                &mut tx.operation
+            else {
+                unreachable!()
+            };
+            // Keep the count but remove every encoded vote.
+            let vote_bytes = 1 + keys[0].0.len() + 1 + validator_profile::ACTIVE.signature_len();
+            compact.truncate(compact.len() - n * vote_bytes);
+            assert!(compact.ends_with(&(n as u16).to_be_bytes()));
+            let receipt = execute_fastlane_primary_transaction_with_policy(
+                &mut ledger,
+                &tx,
+                111,
+                compatibility,
+                FastPayFilingExecutionPolicy {
+                    pricing_v1_active: true,
+                    exact_quorum_active: true,
+                },
+            );
+            assert_eq!(receipt.code, "fastlane_bad_envelope");
+            assert_eq!(receipt.tx_id, "fastlane-invalid-id");
+        }
+        let code = "fastpay_filing_untrimmed_witnesses";
+        assert!(run(&mut ledger.clone(), reveal(cert.clone()), 111, false).accepted);
+        let untrimmed = run(&mut ledger, reveal(cert.clone()), 111, true);
+        assert_eq!(untrimmed.code, code);
+        let original = FastLanePrimaryTransactionV1 {
+            operation: reveal(cert.clone()),
+        }
+        .compacted()
+        .unwrap();
+        assert_eq!(untrimmed.tx_id, bytes_to_hex(&original.tx_id().unwrap().0));
+        assert_eq!(run(&mut ledger, decision(vec![]), 120, true).code, code);
+        let extra = cert
+            .votes
+            .iter()
+            .map(|v| FastPayCancelAttestationV1 {
+                schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+                domain: domain.clone(),
+                committee_epoch: 7,
+                lock_id: cert.order.recovery.lock_id.clone(),
+                inputs: cert.order.inputs.clone(),
+                validator_id: v.validator_id.clone(),
+                signature_hex: v.signature_hex.clone(),
+            })
+            .collect();
+        assert_eq!(run(&mut ledger, decision(extra), 120, true).code, code);
+        cert.votes.pop();
+        assert!(run(&mut ledger, reveal(cert.clone()), 111, true).accepted);
+        assert!(!run(&mut ledger, reveal(cert), 111, true).accepted);
+        for _ in 0..2 {
+            let receipt = run(&mut ledger, decision(vec![]), 120, true);
+            assert!(receipt.accepted, "{receipt:?}");
+        }
     }
 }

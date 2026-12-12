@@ -1,460 +1,527 @@
 # Post Fiat Message Protocol v1 Specification (Contract C1)
 
-Status: frozen Phase 0 wire contract (Contract C1)
-Scope: Pillar 2 (`postfiat.message.v1`), Pillar 4 (`postfiat.nft.v1`), and Pillar 1 (`postfiat.governance.v1`)
+Baseline Commit: c845b0632
 
-This specification freezes the canonical protobuf3 schemas, wire framing,
-cryptographic domain separation, and deterministic worked hex test vectors for
-Post Fiat L1v2 messaging, post-quantum payload encryption, x402 agent payments,
-signed NFT metadata & burn-first migration provenance, and Hive governance
-packets.
+Status: Frozen v1 wire contract · Testnet-1
 
-All downstream SDKs (JavaScript/TypeScript, Python, Rust `prost`), Task Node,
-wallets (`wallet_wasm`, `tasknode-apple`), x402 facilitators, and the block
-explorer MUST conform to these exact wire rules and pass
-[`scripts/test-message-protocol-vectors.py`](https://github.com/postfiatorg/postfiatl1v2/blob/main/scripts/test-message-protocol-vectors.py).
+Scope: `pf.msg.v1` signed artifacts and `pf.ptr` v5 payment memos
 
-## 1. Canonical `.proto` Sources
+## 1. What an anchor proves
 
-| Package | File | Primary Schemas |
+An auditor with a payment record and the referenced block can check three separate claims.
+The payment signer authorized the memo. The CID identifies the exact block. The envelope
+signer authenticated the header, encryption header and body. Only after binding the
+signing key to the claimed account and comparing it with the anchor can a reader attribute
+the artifact to the payer. A valid signature alone says nothing about payment finality.
+
+`pf.message.v1` and `pf.msg.v1` name the same `postfiat.message.v1.Envelope`.
+A publisher can prepare a task notice, protocol update, bilateral record or private
+`pf.reward.v1` receipt without a live recipient or a shared conversation history.
+A verified signature provides transferable evidence of key use (cryptographic non-repudiation). It does not prove that the other
+party read, agreed to or countersigned the record.
+
+**Do not use static-key envelopes for disappearing or forward-secret chat.**
+Anyone can keep a copy of an IPFS block. Later disclosure of a recipient's wallet-derived
+key can expose every retained artifact wrapped to that key, including SEALED artifacts.
+
+The tables specify valid wire values. **MUST** and **MUST NOT** describe the contract.
+Sections 2–7 distinguish checks performed by the named functions from checks left to callers.
+Section 8 lists open hardening work. All repository line references use the baseline above.
+The dependency references in §4.4 identify the exact package selected by its lockfile.
+
+Sources — `proto/postfiat/message/v1/message.proto:1-21`, `proto/postfiat/message/v1/message.proto:337-358`, `proto/postfiat/message/v1/message.proto:394-405`,
+`wallet-proxy/message-protocol.js:1621-1648`, `wallet-proxy/message-protocol.js:1668-1716`.
+
+## 2. Protobuf schema and canonical bytes
+
+### 2.1 Encoding
+
+Use proto3. The tables give field numbers in decimal. `u32` and `u64` mean `uint32`
+and `uint64`, `str` means UTF-8 `string`, and `[]` marks a repeated field.
+Lengths count bytes. The wire key is the minimal varint of `(field_number << 3) | wire_type`.
+
+| Wire type | Encoding | Sources |
 |---|---|---|
-| `postfiat.message.v1` | [`proto/postfiat/message/v1/message.proto`](https://github.com/postfiatorg/postfiatl1v2/blob/main/proto/postfiat/message/v1/message.proto) | `Pointer` (`pf.ptr` v5), `LegacyPointerV4`, `Envelope` (`pf.message.v1` / `pf.msg.v1`), `MessageHeader`, `XWingEncryptionHeader`, `RecipientWrap`, `MessageKeyBinding`, `FastPayPaymentRef`, `X402PaymentRequired`, `X402PaymentSignature`, `X402PaymentResponse`, `Manifest`, `TextMessage`, `RewardNotice` |
-| `postfiat.nft.v1` | [`proto/postfiat/nft/v1/metadata.proto`](https://github.com/postfiatorg/postfiatl1v2/blob/main/proto/postfiat/nft/v1/metadata.proto) | `NftMetadata` (`pf.nft.metadata.v1`), `OriginProvenance`, `MigrationClaim` (`pf.nft.claim.v1`), `PinOnlyProvenance` (`pf.nft.provenance.v1`) |
-| `postfiat.governance.v1` | [`proto/postfiat/governance/v1/packet.proto`](https://github.com/postfiatorg/postfiatl1v2/blob/main/proto/postfiat/governance/v1/packet.proto) | `ProtocolSnapshot` (`pf.governance.snapshot.v1`), `GovernancePacket` (`pf.governance.packet.v1`), `SessionTranscript` (`pf.governance.transcript.v1`), `GovernanceMinutes` (`pf.governance.minutes.v1`), `RulingAnchor` (`pf.governance.ruling.v1`) |
+| 0 | Minimal unsigned base-128 varint for integers, booleans and enums. Omit zero and false. | `wallet-proxy/message-protocol.js:185-236`, `python/postfiat_rpc/message_protocol.py:219-258` |
+| 2 | Minimal varint byte length followed by bytes, UTF-8 or an encoded submessage. Omit empty byte strings and strings. | `wallet-proxy/message-protocol.js:245-278`, `python/postfiat_rpc/message_protocol.py:261-270` |
 
-### Schema Registry Identifiers
+Emit known fields in ascending order, keeping repeated elements together and in order.
+Sort string maps by UTF-8 key bytes (NFT extensions in `proto/postfiat/nft/v1/metadata.proto:152`,
+`crates/wallet_wasm/src/nft_signing.rs:105-115`). Use the sorted wrap order in §4.5. Do not emit unknown fields or duplicate singular fields.
+The field readers reject field zero, truncation and non-minimal varints. Order checking is
+optional and tests for decreasing numbers. It does not establish uniqueness. Strict pointer
+decoding additionally compares the re-encoded pointer with the input.
+See `wallet-proxy/message-protocol.js:280-320`, `wallet-proxy/message-protocol.js:709-761`, `python/postfiat_rpc/message_protocol.py:273-308`, `python/postfiat_rpc/message_protocol.py:681-758`.
 
-Core schemas carry both a canonical `schema_name` string and a numeric
-`schema_id`. Permissionless third-party schemas MUST set `schema = 1`
-(`schema_id = 1`) and populate a reverse-DNS `schema_name` (e.g.,
-`org.example.custom.packet.v1`).
+### 2.2 Signed envelope
 
-| `schema_id` | `schema_name` | Default `ContentKind` |
-|---:|---|---|
-| `1` | *(permissionless custom `schema_name`)* | caller-selected |
-| `100` | `pf.message.text.v1` | `CONTENT_KIND_CHAT (4)` |
-| `101` | `pf.governance.packet.v1` | `CONTENT_KIND_GOVERNANCE (12)` |
-| `102` | `pf.governance.snapshot.v1` | `CONTENT_KIND_GOVERNANCE (12)` |
-| `103` | `pf.governance.transcript.v1` | `CONTENT_KIND_GOVERNANCE (12)` |
-| `104` | `pf.governance.minutes.v1` | `CONTENT_KIND_GOVERNANCE (12)` |
-| `105` | `pf.governance.ruling.v1` | `CONTENT_KIND_GOVERNANCE (12)` |
-| `201` | `pf.reward.v1` | `CONTENT_KIND_REWARD (6)` |
-| `400` | `pf.nft.metadata.v1` | `CONTENT_KIND_NFT (13)` |
-| `401` | `pf.nft.claim.v1` | `CONTENT_KIND_NFT (13)` |
-| `402` | `pf.x402.request.v1` | `CONTENT_KIND_X402 (14)` |
-| `403` | `pf.nft.provenance.v1` | `CONTENT_KIND_NFT (13)` |
-
-## 2. Canonical Serialization & Zero Re-Serialization Rules
-
-### 2.1 Deterministic Protobuf3 Producer Rules
-
-When producing new messages, encoders MUST emit deterministic protobuf3 bytes:
-
-1. **Ascending field numbers:** Fields are written in strictly ascending field
-   number order (`1, 2, 3, ...`), preserving element order for `repeated` fields.
-2. **Omit default scalar values:** Zero integers, `false` booleans, empty
-   strings, empty `bytes`, and `0` enum values are omitted on the wire.
-3. **Minimal varints:** Unsigned varints use minimal LEB128 encoding with no
-   redundant leading zero groups.
-4. **Canonical `map<string, string>` ordering:** Map entries are emitted in
-   lexicographic order of UTF-8 key bytes.
-5. **No unknown fields:** Producers emit no unknown fields.
-
-### 2.2 Zero Re-Serialization Rule for Verifiers
-
-Cross-language protobuf libraries can differ on edge cases if re-serialized.
-Therefore `postfiat.message.v1.Envelope` wraps `header_bytes`,
-`encryption_header_bytes`, and `body_bytes` as opaque `bytes` fields:
-
-- Verifiers MUST first check the IPFS CIDv1 `raw` SHA-256 digest over the exact
-  received `Envelope` bytes.
-- Verifiers MUST verify the ML-DSA-65 or Option D ML-DSA-87 signature over the
-  exact raw byte fields `header_bytes`, `encryption_header_bytes`, and
-  `body_bytes` BEFORE decoding any nested protobuf or JSON message.
-- Verifiers MUST NEVER re-serialize a decoded protobuf message in order to
-  recompute a signature preimage, CID, or on-chain `metadata_hash`.
-
-### 2.3 Canonical JSON (RFC 8785 / JCS)
-
-When `MessageHeader.body_encoding == BODY_ENCODING_CANONICAL_JSON` (used by
-Pillar 1 governance packets and optional human-readable artifacts), producers
-serialize UTF-8 JSON per RFC 8785 (keys sorted recursively, no insignificant
-whitespace, deterministic number formatting). As with protobuf bodies,
-signatures and CIDs cover the exact transmitted `body_bytes`.
-
-### 2.4 Rules for Readers and for Later Changes
-
-Readers handle unknown fields (field numbers they do not know) by where the
-message is carried:
-
-| Where the message is carried | Unknown fields | Reason |
+| Message | Numbered fields | Source |
 |---|---|---|
-| Inside the signed `Envelope.header_bytes`, `encryption_header_bytes`, or `body_bytes`, including every message nested there | **Preserved:** readers ignore them and keep and pass on the exact received bytes | The signature and CID cover those exact bytes and are never recomputed from decoded fields (section 2.2). |
-| The outer `Envelope`, the `pf.ptr` v5 `Pointer` memo, and the x402 `PAYMENT-*` HTTP header messages | **Refused** | These bytes are outside the envelope signature; an added field in the outer `Envelope` changes its CID while its signature still verifies. |
-| `MessageKeyBinding` | **Refused** | Its signature covers only the fields in `key_bind_preimage` (section 4.3), so an unknown field would be unsigned. |
+| `Envelope` | 1 `version u32` = 1, 2 `header_bytes bytes`, 3 `encryption_header_bytes bytes`, 4 `body_bytes bytes` | `proto/postfiat/message/v1/message.proto:337-351` |
+| | 5 `signature_algorithm SignatureAlgorithm`, 6 `sender_pubkey bytes`, 7 `signature bytes` | `proto/postfiat/message/v1/message.proto:352-358` |
+| `MessageHeader` | 1 `protocol_version u32` = 1, 2 `chain_id str`, 3 `schema_name str`, 4 `schema_id u32` | `proto/postfiat/message/v1/message.proto:310-318` |
+| | 5 `kind ContentKind`, 6 `visibility Visibility`, 7 `body_encoding BodyEncoding`, 8 `cipher_suite CipherSuite` | `proto/postfiat/message/v1/message.proto:319-322` |
+| | 9 `sender_account str`, 10 `created_at_unix_ms u64`, 11 `task_id str`, 12 `thread_id str`, 13 `context_id str` | `proto/postfiat/message/v1/message.proto:323-328` |
+| | 14 `reply_to_cid IpfsCidRef`, 15 `payment_ref FastPayPaymentRef`, 16 `x402_receipt X402PaymentResponse`, 17 `sender_key_epoch u64` | `proto/postfiat/message/v1/message.proto:329-335` |
+| `XWingEncryptionHeader` | 1 `cipher_suite CipherSuite`, 2 `aead_nonce bytes`, 3 `aad_context bytes`, 4 `chunk_index u32` | `proto/postfiat/message/v1/message.proto:194-204` |
+| | 5 `kdf_info str`, 6 `recipients RecipientWrap[]`, 7 `cek_commitment bytes` | `proto/postfiat/message/v1/message.proto:205-212` |
+| `RecipientWrap` | 1 `recipient_key_id bytes`, 2 `recipient_account str`, 3 `xwing_ciphertext bytes`, 4 `wrap_nonce bytes`, 5 `wrapped_cek bytes` | `proto/postfiat/message/v1/message.proto:177-192` |
+| `MessageKeyBinding` | 1 `chain_id str`, 2 `account str`, 3 `xwing_public_key bytes`, 4 `key_id bytes`, 5 `created_at_unix_ms u64`, 6 `key_epoch u32` | `proto/postfiat/message/v1/message.proto:214-225` |
+| | 7 `signature_algorithm SignatureAlgorithm`, 8 `account_pubkey bytes`, 9 `signature bytes`, 10 `sender_key_epoch u64` | `proto/postfiat/message/v1/message.proto:226-234` |
 
-1. **Enum zero means "not set":** the `0` value of every enum
-   (`*_UNSPECIFIED`) means no value. Where this document or a `.proto` comment
-   requires a value (for example `Envelope.signature_algorithm`,
-   `XWingEncryptionHeader.cipher_suite`, `MessageHeader.visibility`,
-   `MessageHeader.body_encoding`, `Pointer.target`, and
-   `FastPayPaymentRef.lane`), readers MUST refuse `0` and any value they do not
-   know. In other enum fields, readers read a value they do not know as `0`.
-2. **No reuse:** a field number or name, and an enum value number or name, once
-   published in a v1 `.proto` file is NEVER given to anything else, also not
-   after it is removed.
-3. **Removed fields are reserved:** a removed field's number and name are listed
-   in a `reserved` statement in its message (a removed enum value in its enum),
-   so `protoc` refuses any reuse. No v1 field or enum value has been removed, so
-   the `.proto` files carry no `reserved` statements.
-4. **Size or meaning changes take a new field:** a change to a field's size,
-   type, unit, or meaning NEVER reuses the field; it adds a new field with a new
-   number and name, and the old field is kept or reserved.
-   The one exception: the FastPay `order_hash` and `certificate_digest`
-   (`FastPayPaymentRef` fields 3 and 4, `X402PaymentSignature` field 7) were
-   corrected from 32 to 48 bytes in place, before any release, and this is the
-   only in-place size change. The Python and JavaScript SDKs and the x402
-   facilitator refuse a 32-byte value in these fields and use 48 bytes.
-5. **New fields are additive only:** a new field in a message whose unknown
-   fields are preserved may only add information that a reader which ignores it
-   still handles correctly. Anything an older reader must not ignore takes a new
-   `schema_name`, `MessageHeader.protocol_version`, `Envelope.version`, or
-   `memo_format` instead.
+**Zero re-serialization.** Retain the received block and the exact contents of fields 2–4.
+Verify the CID over the whole block and the signature over §4.1 before interpreting nested
+messages. Never rebuild signed fields from decoded objects for either check. An omitted
+encryption header still contributes a four-byte zero length to the signing input.
+See `proto/postfiat/message/v1/message.proto:337-350`, `wallet-proxy/message-protocol.js:1668-1696`, `python/postfiat_rpc/message_protocol.py:2175-2194`.
 
-## 3. On-Chain `pf.ptr` v5 Memo Wire Rules
+### 2.3 Registry and payloads
 
-`postfiatl1v2` supports memos on `payment_v2`, `issued_payment_v2`, and FastPay
-(`OwnedTransferOrderV3`) with consensus-enforced `PaymentMemo` limits (see
-`crates/types/src/core_chain.rs`):
+Enum values below omit the common uppercase prefix. Zero is `UNSPECIFIED`.
+For `ContentKind`, values 1–11 are TASK, TASK_UPDATE, TASK_SUBMISSION, CHAT, CONTEXT,
+REWARD, POLICY, IDENTITY, ASSET, DOCUMENT and SYSTEM in that order. GOVERNANCE = 12,
+NFT = 13, X402 = 14 and TEST = 99. See `proto/postfiat/message/v1/message.proto:19-38`.
 
-- `MAX_PAYMENT_MEMOS = 4`
-- `MAX_PAYMENT_MEMO_TYPE_BYTES = 64`
-- `MAX_PAYMENT_MEMO_FORMAT_BYTES = 64`
-- `MAX_PAYMENT_MEMO_DATA_BYTES = 256`
-- `MAX_PAYMENT_MEMO_TOTAL_BYTES = 512`
-- **Lowercase hex only:** `memo_type`, `memo_format`, and `memo_data` MUST be
-  even-length lowercase ASCII hex (`[0-9a-f]*`). Uppercase hex is rejected by
-  `postfiatl1v2`.
-
-A `pf.ptr` v5 memo encodes as:
-
-| `PaymentMemo` field | Logical value | Exact lowercase hex |
+| Registry ID | Body or use | Source |
 |---|---|---|
-| `memo_type` | `"pf.ptr"` | `70662e707472` (6 bytes) |
-| `memo_format` | `"v5"` | `7635` (2 bytes) |
-| `memo_data` | `postfiat.message.v1.Pointer` protobuf bytes | lowercase hex, decoded length `<= 256` bytes |
+| 1 | Custom. Identify the schema by name, e.g. `org.example.custom.packet.v1`. | `proto/postfiat/message/v1/message.proto:149-162`, `scripts/test-message-protocol-vectors.py:874-886` |
+| 100 | `pf.message.text.v1` · `TextMessage` has 1 `text str`, 2 `format str`, 3 `attachments IpfsCidRef[]`. | `proto/postfiat/message/v1/message.proto:386-392`, `scripts/test-message-protocol-vectors.py:830-867` |
+| 101–105 | `pf.governance.*.v1` in packet, snapshot, transcript, minutes, ruling order. | `wallet-proxy/message-protocol.js:59-63`, `proto/postfiat/governance/v1/packet.proto:3-13` |
+| 201 | `pf.reward.v1` · `RewardNotice` has 1 `reward_id str`, 2 `task_id str`, 3 `recipient_account str`, 4 `amount_atoms u64`, 5 `asset_id str`, 6 `summary str`, 7 `payment_ref FastPayPaymentRef`. | `python/postfiat_rpc/message_protocol.py:116`, `proto/postfiat/message/v1/message.proto:394-405` |
+| 400, 401, 403 | `pf.nft.metadata.v1`, `pf.nft.claim.v1`, `pf.nft.provenance.v1` respectively. | `python/postfiat_rpc/message_protocol.py:117-120`, `proto/postfiat/nft/v1/metadata.proto:3-8` |
+| 402 | x402 request hash in an INLINE pointer. | `wallet-proxy/message-protocol.js:67`, `scripts/test-message-protocol-vectors.py:888-897` |
 
-Pure messages without third-party value transfer use a **FastPay self-transfer**
-or a **`payment_v2` self-payment** (no new L1 transaction type is required).
+`BodyEncoding` selects PROTOBUF = 1, CANONICAL_JSON = 2 (RFC 8785), RAW_UTF8 = 3
+or RAW_BYTES = 4 before encryption. The JS helper sorts keys and uses `JSON.stringify`.
+Python uses compact `json.dumps(sort_keys=True, ensure_ascii=False)`. Do not assume
+byte equality for arbitrary numbers or Unicode keys. Sign the final UTF-8 bytes.
+See `proto/postfiat/message/v1/message.proto:95-106`, `wallet-proxy/message-protocol.js:446-461`, `python/postfiat_rpc/message_protocol.py:380-382`.
 
-### 3.1 IPFS CIDv1 `raw` Binary Format
+### 2.4 Visibility and reader policy
 
-Every single-block `Envelope` (up to **1 MiB = 1,048,576 bytes**) is stored as
-an IPFS **CIDv1 `raw`** block (codec `0x55`, multihash `sha2-256` `0x12 0x20`):
+A reader MUST reject omitted, zero and unknown visibility. Never infer it from a memo,
+a nonempty encryption header or a successful decryption. Compare the pointer bit to the
+signed header using this mapping. The bit values differ from the enum numbers.
 
-```text
-cid_bin (36 bytes) = 0x01 || 0x55 || 0x12 || 0x20 || SHA-256(raw_block_bytes)
-multibase_cid      = "b" || base32lower_nopad(cid_bin)
-```
+| `MessageHeader.visibility` | `Pointer.flags` visibility bit | Required `CipherSuite` | Body and recipient rules |
+|---|---|---|---|
+| `VISIBILITY_PUBLIC` = 1 | PUBLIC `0x02` | `CIPHER_SUITE_NONE` = 1 | Plaintext, empty encryption header, no wraps |
+| `VISIBILITY_PRIVATE` = 2 | PRIVATE `0x01` | `CIPHER_SUITE_XWING_XCHACHA20_POLY1305` = 2 | Ciphertext and tag, static recipient key ID, optional account |
+| `VISIBILITY_SEALED` = 3 | SEALED `0x20` | Same suite 2 | Ciphertext and tag, omit recipient account, blinded tag by default |
 
-Clients compute `cid_bin` offline before pinning to IPFS so FastPay payouts and
-on-chain anchors never block on IPFS network I/O.
+`CIPHER_SUITE_LEGACY_X25519_XCHACHA20_POLY1305` = 3 is reserved for historical
+reads. New encrypted envelopes MUST use 2 in both headers. Neither sealer writes 3.
+See `proto/postfiat/message/v1/message.proto:51-84`, `proto/postfiat/message/v1/message.proto:177-198`, `wallet-proxy/message-protocol.js:1548-1565`, `python/postfiat_rpc/message_protocol.py:2044-2066`.
 
-### 3.2 Mutually Exclusive Visibility Flags
+* **JS #460 (`85b6e7d11`)** checks the three-value allowlist after signature and
+  sender checks, before either body path. Its signed regression cases use zero and 7.
+  See `wallet-proxy/message-protocol.js:1718-1749`, `wallet-proxy/test_message_protocol.js:575-597`.
+* **Python** refuses unknown integers at `Visibility(val)`. Omission defaults to zero,
+  which is a defined enum member. The sealer refuses zero. The opener branches on PUBLIC
+  and otherwise requires an encryption header, so zero can enter encrypted processing.
+  See `python/postfiat_rpc/message_protocol.py:1430-1438`, `python/postfiat_rpc/message_protocol.py:1465-1473`, `python/postfiat_rpc/message_protocol.py:2044-2047`, `python/postfiat_rpc/message_protocol.py:2212-2239`.
+* Both openers check encryption-header presence and reject a nonempty SEALED account.
+  Neither enforces the complete suite pairing above or takes a pointer to compare.
+  Callers MUST validate those relationships and the body encoding before accepting data.
+  See `wallet-proxy/message-protocol.js:1651-1667`, `wallet-proxy/message-protocol.js:1727-1758`, `python/postfiat_rpc/message_protocol.py:2159-2173`, `python/postfiat_rpc/message_protocol.py:2212-2236`.
 
-`Pointer.flags` is a bitmask of `PointerFlag`:
+The JS and Python codecs reject unknown fields in `Pointer`, `Envelope` and `MessageKeyBinding`.
+Standalone x402 headers also reject unknown fields. A signed nested receipt allows them
+(`wallet-proxy/test_message_protocol.js:703-709`, `python/postfiat_rpc/message_protocol.py:1374-1375`,
+`python/postfiat_rpc/message_protocol.py:1497-1499`). JS header and wrap readers skip unrecognized fields. Preserve the originals
+for forwarding. Decoded objects need not retain extensions. Assign new numbers for new
+meanings and use a new version for incompatible semantics.
+See `wallet-proxy/message-protocol.js:746-761`, `wallet-proxy/message-protocol.js:802-818`, `wallet-proxy/message-protocol.js:893-906`, `wallet-proxy/message-protocol.js:1132-1152`,
+`wallet-proxy/message-protocol.js:1184-1194`, `python/postfiat_rpc/message_protocol.py:749-758`, `python/postfiat_rpc/message_protocol.py:1032-1040`, `python/postfiat_rpc/message_protocol.py:1574-1585`.
 
-| Bit | Name | Role |
-|---:|---|---|
-| `0x01` | `POINTER_FLAG_PRIVATE` | Encrypted body; explorer may show verified badge/metadata |
-| `0x02` | `POINTER_FLAG_PUBLIC` | Plaintext public body |
-| `0x04` | `POINTER_FLAG_EPHEMERAL` | Ephemeral modifier |
-| `0x08` | `POINTER_FLAG_TOMBSTONE` | Tombstone modifier |
-| `0x10` | `POINTER_FLAG_MULTIPART` | Multi-chunk `Manifest` modifier |
-| `0x20` | `POINTER_FLAG_SEALED` | Encrypted body with recipient-anonymous header |
+## 3. On-chain `pf.ptr` v5
 
-Validators and decoders MUST enforce that **exactly one** visibility bit from
-`{0x01, 0x02, 0x20}` is set and no unsupported bits outside `0x3f` are set.
-`Pointer.target == POINTER_TARGET_INLINE (3)` MUST set `inline_payload` and
-leave `cid_bin` empty; `CONTENT_BLOB (1)` and `MANIFEST (2)` MUST set a 36-byte
-`cid_bin` and leave `inline_payload` empty.
+### 3.1 PaymentMemo and consensus limits
 
-### 3.3 Legacy `pf.ptr` v4 Read-Only Compatibility
+| Field | Exact v5 value | Decoded limit |
+|---|---|---|
+| `memo_type` | `70662e707472` (ASCII `pf.ptr`) | `MAX_PAYMENT_MEMO_TYPE_BYTES` = 64 |
+| `memo_format` | `7635` (ASCII `v5`) | `MAX_PAYMENT_MEMO_FORMAT_BYTES` = 64 |
+| `memo_data` | Lowercase hex of one serialized `Pointer` | `MAX_PAYMENT_MEMO_DATA_BYTES` = 256 |
 
-Wallets and indexers decode historical old-chain memos (`memo_format = "v4"`,
-uppercase hex on the legacy XRPL fork) using `postfiat.message.v1.LegacyPointerV4`.
-`ContentKind` values `0..11` and `99` preserve exact v4 numbering, with new v5
-kinds starting at `CONTENT_KIND_GOVERNANCE = 12`, `CONTENT_KIND_NFT = 13`, and
-`CONTENT_KIND_X402 = 14`.
+Every field uses even-length lowercase hex. At least one field per memo must be nonempty.
+`MAX_PAYMENT_MEMOS` = 4 and `MAX_PAYMENT_MEMO_TOTAL_BYTES` = 512 across all fields
+of all memos. A maximum-size pointer costs 6 + 2 + 256 = 264 bytes, so two such pointers
+exceed the aggregate budget. The JS and Python memo helpers check one memo at a time.
+See `crates/types/src/core_chain.rs:308-312`, `crates/types/src/transactions_validation_helpers.rs:468-490`, `crates/types/src/transactions_mempool_receipts.rs:121-176`,
+`wallet-proxy/message-protocol.js:52-54`, `wallet-proxy/message-protocol.js:639-657`, `wallet-proxy/message-protocol.js:1327-1346`, `python/postfiat_rpc/message_protocol.py:583-607`, `python/postfiat_rpc/message_protocol.py:1813-1831`.
 
-## 4. `pf.message.v1` Envelope Signing & Post-Quantum Encryption
+| Carrier | Where the memo is committed and checked |
+|---|---|
+| `payment_v2` | Nonzero amount, memo validation and signing bytes in `crates/types/src/transactions_mempool_receipts.rs:206-263`. |
+| `issued_payment_v2` | Count, fields, aggregate and signing bytes in `crates/types/src/transactions_mempool_receipts.rs:478-522`. |
+| FastPay `OwnedTransferOrderV3` | The lock preimage includes the ordered memo strings. Owner signing covers that preimage. See `crates/types/src/fastpay_recovery_types.rs:1127-1136`, `crates/types/src/fastpay_recovery_types.rs:1989-1996`, `crates/execution/src/owned_transfer_recovery.rs:22-29`. |
+| FastPay admission | Memo copies reach the shared validator via `crates/execution/src/owned_transfer_recovery.rs:349-360`, `crates/execution/src/owned_transfer_recovery.rs:543-572`, `crates/execution/src/owned_transfer.rs:883-904`, `crates/execution/src/owned_transfer.rs:1260-1278`. |
 
-### 4.1 Raw-Byte ML-DSA-65 & Option D ML-DSA-87 Signing Preimage
+These Rust paths validate the payment container. They do not parse a `Pointer`, fetch
+IPFS data or verify an envelope. The application must do all three for CID targets.
 
-`Envelope.signature` is a FIPS 204 pure-mode (empty context `""`) ML-DSA-65
-(`SIGNATURE_ALGORITHM_ML_DSA_65 = 1`, legacy `pf<40-hex>` accounts) or
-ML-DSA-87 (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`, Option D `pf<64-hex>` accounts
-using an appointed everyday key) signature over the exact length-prefixed raw
-bytes:
+### 3.2 Pointer schema
 
-```text
-signing_preimage =
-    "postfiat-l1-v2/message-envelope/v1\x00"
- || u32_be(version)
- || u32_be(len(header_bytes))            || header_bytes
- || u32_be(len(encryption_header_bytes)) || encryption_header_bytes
- || u32_be(len(body_bytes))              || body_bytes
-```
+`Pointer` has no version field. The memo format selects v5. Each hex tag below is
+the protobuf wire key, with no length or value included. Omit default fields.
 
-Normative production cryptographic sizes:
+| Field | Tag | Type and name | Interpretation |
+|---:|---|---|---|
+| 1 | `0a` | `bytes cid_bin` | Raw binary CID for targets 1 and 2 |
+| 2 | `10` | `PointerTarget target` | 1 CONTENT_BLOB, 2 MANIFEST, 3 INLINE |
+| 3 | `18` | `ContentKind kind` | Public classification |
+| 4 | `20` | `uint32 schema` | Registry ID |
+| 5 | `2a` | `string task_id` | Optional task |
+| 6 | `32` | `string thread_id` | Optional thread or session |
+| 7 | `3a` | `string context_id` | Optional context |
+| 8 | `40` | `uint32 flags` | Visibility and modifiers |
+| 9 | `4a` | `bytes inline_payload` | Only for target 3 |
+| 10 | `52` | `string schema_name` | Custom schema name when ID = 1 |
 
-| Artifact | Algorithm | Exact byte length |
-|---|---|---:|
-| `Envelope.sender_pubkey` | ML-DSA-65 public key (legacy) | `1952` |
-| `Envelope.signature` | ML-DSA-65 signature (legacy) | `3309` |
-| `Envelope.sender_pubkey` | ML-DSA-87 public key (Option D everyday key) | `2592` |
-| `Envelope.signature` | ML-DSA-87 signature (Option D everyday key) | `4627` |
-| `MessageKeyBinding.xwing_public_key` | X-Wing (ML-KEM-768 `1184` \|\| X25519 `32`) | `1216` |
-| `RecipientWrap.xwing_ciphertext` | X-Wing (ML-KEM-768 `1088` \|\| X25519 `32`) | `1120` |
-| `XWingEncryptionHeader.aead_nonce` / `wrap_nonce` | XChaCha20-Poly1305 nonce | `24` |
-| `RecipientWrap.wrapped_cek` | 32B CEK + 16B Poly1305 tag | `48` |
+Sources — `proto/postfiat/message/v1/message.proto:40-49`, `proto/postfiat/message/v1/message.proto:139-163`, `wallet-proxy/message-protocol.js:709-726`, `python/postfiat_rpc/message_protocol.py:681-701`.
+Both SDKs reject an unsupported target, a malformed CID prefix or size, mixed CID and
+inline data, empty INLINE data and pointers over 256 bytes. JS keeps numeric kinds.
+Python constructs `ContentKind(val)`. See `wallet-proxy/message-protocol.js:689-707`, `wallet-proxy/message-protocol.js:729-761`, `python/postfiat_rpc/message_protocol.py:668-679`, `python/postfiat_rpc/message_protocol.py:704-733`.
 
-Option D (`pf<64-hex>`) sender-key binding rules:
-- When `Envelope.signature_algorithm == SIGNATURE_ALGORITHM_ML_DSA_87 (2)`,
-  `MessageHeader.sender_account` MUST be a canonical 66-character Option D root
-  address (`pf<64-lowercase-hex>`), and `MessageHeader.sender_key_epoch` carries
-  the appointed everyday-key epoch (`>= 1`; omitted / `0` for legacy ML-DSA-65).
-- Because Option D root addresses are derived from the offline SLH-DSA-SHA2-256s
-  root key rather than the everyday ML-DSA-87 key, verifiers MUST bind
-  `Envelope.sender_pubkey` (2,592 bytes) against the on-chain
-  `account.root_authority` everyday key for `(sender_account, sender_key_epoch)`
-  (or a pinned trusted everyday key) before accepting `Envelope.signature`
-  (4,627 bytes).
+Set exactly one visibility bit (`flags & 0x23`). Reject bits outside `0x3f`.
+`POINTER_FLAG_EPHEMERAL` = `0x04`, `POINTER_FLAG_TOMBSTONE` = `0x08` and
+`POINTER_FLAG_MULTIPART` = `0x10` are modifiers. The generic validators do not enforce
+PUBLIC for INLINE or MULTIPART for MANIFEST. Use PUBLIC for inline bytes, which anyone
+can read. Both envelope producers add MULTIPART for target 2 and copy the public
+classification, schema ID and task, thread and context IDs from the header.
+See `proto/postfiat/message/v1/message.proto:51-62`, `proto/postfiat/message/v1/message.proto:370-373`, `wallet-proxy/message-protocol.js:97-114`, `wallet-proxy/message-protocol.js:627-637`, `wallet-proxy/message-protocol.js:1633-1647`,
+`python/postfiat_rpc/message_protocol.py:573-580`, `python/postfiat_rpc/message_protocol.py:2134-2148`.
 
-Explorer display rules:
-- Show **Verified sender** ONLY when `Envelope.signature` is valid AND
-  `Envelope.sender_pubkey` binds to `MessageHeader.sender_account` (via direct
-  address derivation for ML-DSA-65 or via on-chain `account.root_authority` for
-  Option D ML-DSA-87) AND matches the on-chain transaction signer.
-- Show the **`"Task reward"` badge** ONLY when the verified `sender_pubkey`
-  matches the pinned official Task Node payout key (`pf.reward.v1`,
-  `VISIBILITY_PRIVATE`). Unrecognized senders claiming `pf.reward.v1` render as
-  generic *Private message*.
-
-### 4.2 X-Wing + HKDF-SHA256 + XChaCha20-Poly1305
-
-For `VISIBILITY_PRIVATE` and `VISIBILITY_SEALED` messages:
-
-1. Generate a fresh random 32-byte Content Encryption Key (`CEK`).
-2. Compute the 32-byte domain-separated AAD commitment:
-   ```text
-   aad_context = SHA-256(
-       "postfiat-l1-v2/message-aad/v1\x00"
-    || chain_id_utf8 || "\x00"
-    || SHA-256(header_bytes)
-    || u32_be(chunk_index)
-   )
-   ```
-3. Encrypt the body bytes using `XChaCha20-Poly1305(key=CEK, nonce=aead_nonce,
-   aad=aad_context, plaintext=body_plaintext)`. **No plaintext digest is ever
-   published in the header or envelope.**
-4. For each authorized recipient (sorted lexicographically by `recipient_key_id`):
-   - Compute `recipient_key_id = SHA-256(xwing_public_key)` (32 bytes).
-   - Run X-Wing encapsulation `(xwing_ciphertext, shared_secret) = XWing.Encap(xwing_public_key)`.
-   - Derive the 32-byte wrap key via RFC 5869 HKDF-SHA256:
-     ```text
-     KEK = HKDF-SHA256(
-         ikm  = shared_secret,
-         salt = aad_context,
-         info = "postfiat-l1-v2/xwing-wrap/v1\x00" || recipient_key_id,
-         L    = 32
-     )
-     ```
-   - Wrap the CEK: `wrapped_cek = XChaCha20-Poly1305(key=KEK, nonce=wrap_nonce, aad=aad_context, plaintext=CEK)`.
-   - In `VISIBILITY_SEALED` mode, `RecipientWrap.recipient_account` MUST be empty.
-5. **Strict reader policy:** Task Node is included as a reader ONLY on Task Node
-   lifecycle/reward schemas that the server must process — NEVER on
-   user-to-user messages or shielded (`PFSH03`) payments.
-
-### 4.3 Zero-Balance Wallet KEM Key Bootstrap
-
-Wallets deterministically derive their 32-byte X-Wing key-generation seed from
-master wallet entropy via HKDF-SHA256:
+### 3.3 CID and legacy reads
 
 ```text
-kem_seed = HKDF-SHA256(
-    ikm  = wallet_master_entropy,
-    salt = chain_id_utf8,
-    info = "postfiat-l1-v2/message-key/v1",
-    L    = 32
-)
+cid_bin       = hex("01551220") || SHA-256(raw_block_bytes)
+multibase_cid = "b" || base32lower_without_padding(cid_bin)
 ```
 
-Before a new zero-balance user mints a Pillar 6 on-chain identity, their wallet
-signs a `MessageKeyBinding` with its ML-DSA-65 account key (legacy) or appointed
-Option D ML-DSA-87 everyday key (`signature_algorithm = SIGNATURE_ALGORITHM_ML_DSA_87 (2)`,
-`sender_key_epoch >= 1`) over:
+Here and in §4.4, `hex` decodes pairs of hexadecimal digits to bytes.
+The 36 bytes encode CIDv1, raw codec, SHA2-256 and a 32-byte digest.
+`IpfsCidRef` carries 1 `cid_bin bytes`, 2 `byte_length u64`, 3 `multibase_cid str`.
+Check any supplied display string against the binary ID. A CONTENT_BLOB addresses the
+serialized envelope. A MANIFEST pointer addresses the envelope containing the manifest.
+The entire encoded envelope is limited to 1,048,576 bytes, including keys and signature.
+See `proto/postfiat/message/v1/message.proto:128-137`, `proto/postfiat/message/v1/message.proto:40-49`, `wallet-proxy/message-protocol.js:402-443`, `wallet-proxy/message-protocol.js:1154-1174`, `python/postfiat_rpc/message_protocol.py:385-430`, `python/postfiat_rpc/message_protocol.py:1529-1551`.
+
+For historical `v4` (`7634`), accept legacy uppercase hex. `LegacyPointerV4` has
+1 `cid str`, 2 `target u32`, then fields 3–8 as in v5. Do not emit it on this chain.
+See `proto/postfiat/message/v1/message.proto:165-175`, `wallet-proxy/message-protocol.js:1348-1359`, `python/postfiat_rpc/message_protocol.py:1834-1845`.
+
+## 4. Authentication and encryption
+
+### 4.1 Raw signing input
+
+`||` concatenates bytes. `Z` is one zero byte. Quoted labels are ASCII, strings are
+UTF-8, `U32` and `U64` are unsigned big-endian integers and `LP(x) = U32(len(x)) || x`.
+Let `H`, `E` and `B` be the original `header_bytes`, `encryption_header_bytes` and
+`body_bytes`. For encrypted messages `B` includes the authentication tag.
 
 ```text
-key_bind_preimage =
-    "postfiat-l1-v2/message-key-bind/v1\x00"
- || u32_be(len(chain_id)) || chain_id
- || u32_be(len(account))  || account
- || xwing_public_key
- || key_id
- || u64_be(created_at_unix_ms)
- || u32_be(key_epoch)
- [|| u64_be(sender_key_epoch)  // appended ONLY when sender_key_epoch > 0 (Option D)]
+signing_preimage = "postfiat-l1-v2/message-envelope/v1" || Z
+                || U32(version) || LP(H) || LP(E) || LP(B)
 ```
 
-For legacy ML-DSA-65 bindings (`sender_key_epoch == 0`, omitted on the wire),
-`key_bind_preimage` is unchanged. For Option D bindings (`sender_key_epoch >= 1`),
-`u64_be(sender_key_epoch)` is appended so the everyday-key epoch is
-cryptographically bound under `MessageKeyBinding.signature`, and verifiers bind
-`account_pubkey` against on-chain `account.root_authority` `(account, sender_key_epoch)`.
+Sign this byte sequence directly. The outer algorithm, key and signature are outside
+the preimage but inside the CID. Verify with the declared algorithm and check the key's
+authority independently. The pointer also sits outside the envelope signature.
+See `wallet-proxy/message-protocol.js:38-45`, `wallet-proxy/message-protocol.js:479-494`, `python/postfiat_rpc/message_protocol.py:433-450`, `crates/wallet_wasm/src/nft_signing.rs:228-253`, `wallet-proxy/message-protocol.js:1616-1648`.
 
-Once a Pillar 6 on-chain identity is minted, its on-chain `message_key` becomes
-authoritative and clients cross-check it.
+| `SignatureAlgorithm` | Public key | Signature | Account and signed epoch |
+|---|---:|---:|---|
+| `SIGNATURE_ALGORITHM_ML_DSA_65` = 1 | 1,952 B | 3,309 B | `pf<40-hex>`, `sender_key_epoch` zero or omitted |
+| `SIGNATURE_ALGORITHM_ML_DSA_87` = 2 | 2,592 B | 4,627 B | Option D `pf<64-hex>`, appointed everyday key, `sender_key_epoch` ≥ 1 |
 
-### 4.4 Multi-Chunk `Manifest` (Up to 16 MiB)
+Sources — `proto/postfiat/message/v1/message.proto:86-93`, `proto/postfiat/message/v1/message.proto:323-334`, `proto/postfiat/message/v1/message.proto:352-357`, `python/postfiat_rpc/message_protocol.py:45-49`.
+The generic JS ML-DSA-65 path uses Noble's default empty context. The Option D signer
+explicitly uses the empty context. Python delegates signing to the caller. The Rust
+public NFT helper uses the envelope domain **also as the ML-DSA context**. Its signature
+requires that same context for verification. Select the context by profile before verification.
+The default JS path uses a different context from the NFT verifier.
+See `wallet-proxy/message-protocol.js:1616-1628`, `wallet-proxy/message-protocol.js:1684-1689`, `crates/wallet_wasm/src/root_account_signing.rs:1057-1066`, `python/postfiat_rpc/message_protocol.py:2120-2129`,
+`crates/wallet_wasm/src/nft_signing.rs:726-731`, `crates/wallet_wasm/src/nft_signing.rs:892-895` and §4.4's `ml-dsa.js:650-665`, `utils.js:410-416`.
 
-Payloads exceeding `1,048,576` bytes (up to `16,777,216` bytes) split into
-ordered chunks `<= 1 MiB` each. Each chunk uses a distinct 24-byte `aead_nonce`
-and binds its strictly ascending 0-based `chunk_index` into `aad_context` to
-prevent chunk reordering or cross-message chunk substitution. The `Manifest` is
-stored inside a signed `Envelope` referenced by a `Pointer` with
-`target == POINTER_TARGET_MANIFEST (2)` and `POINTER_FLAG_MULTIPART (0x10)`.
+### 4.2 Bind the signer to the chain
 
-## 5. FastPay References & x402 v2 Agent Payment Headers
+For legacy accounts, derive `"pf" || lowerhex(SHA3-384("postfiat.address.v1" || Z || pk)[0:20])`
+from the ML-DSA-65 public key. Both SDKs check the key length here.
+See `wallet-proxy/message-protocol.js:47-50`, `wallet-proxy/message-protocol.js:559-566`, `python/postfiat_rpc/message_protocol.py:95-102`.
 
-### 5.1 Immutable Deduplication Keys (`order_hash` / `tx_hash`)
+For Option D, the canonical address is `pf` followed by 64 lowercase hex digits.
+The 32-byte address digest prefix comes from the configured chain hash over
+`"postfiat.address.v2" || Z || ROOT.algorithm_id() || Z || root_public_key`.
+The 64-byte SLH-DSA-SHA2-256s root appoints the everyday signer. Hashing the
+ML-DSA-87 key cannot recover this address.
+See `crates/wallet_wasm/src/root_account_signing.rs:189-214`, `crates/types/src/root_accounts.rs:10-18`, `crates/types/src/root_accounts/address.rs:6-12`, `crates/types/src/root_accounts/address.rs:23-40`, `crates/types/src/root_accounts/address.rs:44-64`, `crates/types/src/root_accounts/address.rs:83-86`.
 
-FastPay `account_tx` history indexing and x402 spent-payment deduplication
-across replicas MUST key on:
+An anchored reader MUST match the root account, signed epoch, scheme and exact key
+against trusted appointment state for the anchor. For historical records, check
+`active_from_height <= height` and, if set, `height < superseded_at_height`.
+Without that evidence, leave the account attribution unverified. The feature-gated
+execution check uses `root_authority` and `account.public_key_hex` with a transaction
+lane context. It does not authenticate IPFS bytes.
+See `proto/postfiat/message/v1/message.proto:332-334`, `crates/types/src/root_accounts.rs:80-97`, `crates/execution/src/entrypoints.rs:205-226`.
 
-- **`order_hash`** (48-byte immutable SHA3-384 digest of the signed
-  `OwnedTransferOrderV3`, computed by `fastpay_transfer_order_digest_v3`) for
-  `PAYMENT_LANE_FASTPAY`, NEVER `certificate_digest`
-  (which varies with validator signature arrival order).
-- **`tx_hash`** (48-byte SHA3-384 transaction id, computed by
-  `payment_v2_tx_id` or `asset_transaction_tx_id`) for
-  `PAYMENT_LANE_CONSENSUS_PFT` (`payment_v2`) and
-  `PAYMENT_LANE_CONSENSUS_ISSUED` (`issued_payment_v2`, e.g. PFUSDC).
+The WASM signer checks outer version 1, a nonempty header, canonical root address,
+positive signing argument and ML-DSA-87 scheme. It inspects fields 9 and 17 without
+re-encoding. It rejects a conflicting **nonzero** header epoch but accepts zero
+or omission. The returned epoch cannot repair a missing signed field. Self-verification
+checks the signature under the supplied key, leaving the appointment check to the reader. See `crates/wallet_wasm/src/root_account_signing.rs:847-898`, `crates/wallet_wasm/src/root_account_signing.rs:1004-1055`, `crates/wallet_wasm/src/root_account_signing.rs:1063-1097`.
 
-`order_hash`, `tx_hash`, and the optional `certificate_digest` (computed by
-`fastpay_transfer_certificate_digest_v3`) are all the chain hash
-(`hash_bytes` in `crates/crypto_provider/src/lib.rs`, SHA3-384). They are
-carried as the raw 48 bytes of the 96-lowercase-hex strings the L1 RPC returns.
+### 4.3 Wallet keys and signed registration
 
-### 5.2 x402 v2 HTTP Header Transport
+```text
+sk = HKDF-SHA256(ikm = wallet_master_entropy, salt = UTF8(chain_id),
+                 info = "postfiat-l1-v2/message-key/v1", L = 32)
+key_id = SHA-256(xwing_public_key)
 
-HTTP headers carry base64url-encoded (no padding) canonical protobuf bytes (or
-canonical JSON projection with identical field names):
+key_bind_preimage = "postfiat-l1-v2/message-key-bind/v1" || Z
+                 || LP(UTF8(chain_id)) || LP(UTF8(account))
+                 || xwing_public_key || key_id
+                 || U64(created_at_unix_ms) || U32(key_epoch)
+                 || (U64(sender_key_epoch) if sender_key_epoch > 0 else empty)
+```
 
-1. Server `402 Payment Required` -> `PAYMENT-REQUIRED`: `X402PaymentRequired`
-   (`x402_version = 2`, `scheme = exact | pf-fastpay-settled`, `request_hash`,
-   `nonce`, `pay_to`, `max_amount_atoms`, `expires_at_unix_ms`).
-2. Client retry -> `PAYMENT-SIGNATURE`: `X402PaymentSignature` carrying the
-   signed FastPay transfer (with `request_hash` anchored in its `pf.ptr` v5
-   `INLINE` memo) or consensus-lane `issued_payment_v2`, plus immutable
-   `order_hash` / `tx_hash`.
-3. Server `200 OK` -> `PAYMENT-RESPONSE`: `X402PaymentResponse` carrying
-   `settled = true` and `FastPayPaymentRef`.
+The wallet KDF uses no terminator on its info label and no epoch input.
+Rust takes exactly 32 entropy bytes and 1–255 chain ID bytes. The Option D root backup
+also checks profile 1, chain equality and the derived root address. The JS and Python
+seed helpers accept at least 32 entropy bytes and require a nonempty chain ID.
+Use the Rust input limits for interoperability.
+See `crates/wallet_wasm/src/unified_kdf.rs:22`, `crates/wallet_wasm/src/unified_kdf.rs:78-92`,
+`crates/rpc_sdk/src/root_accounts.rs:121-149`, `wallet-proxy/message-protocol.js:392-400`, `wallet-proxy/message-protocol.js:515-537`,
+`python/postfiat_rpc/message_protocol.py:364-377`, `python/postfiat_rpc/message_protocol.py:471-482`.
 
-## 6. Pillar 4 NFT Metadata & Burn-First Migration Rules
+`MessageKeyBinding` allows a wallet to advertise a KEM key before funding.
+`key_epoch` identifies a KEM registration. `sender_key_epoch` identifies the signing
+appointment. Verify the signature, key ID and account binding, supply the expected
+chain and account, and retain the highest trusted registration epoch. An equal epoch
+passes the minimum-epoch test. The caller supplies that minimum.
+See `proto/postfiat/message/v1/message.proto:214-234`, `wallet-proxy/message-protocol.js:568-595`, `python/postfiat_rpc/message_protocol.py:509-534`, `wallet-proxy/message-protocol.js:1480-1520`, `python/postfiat_rpc/message_protocol.py:1971-2012`.
 
-### 6.1 One Byte Stream, One Hash (`pf.nft.metadata.v1`)
+* WASM Option D requires both epochs positive, a canonical root account, a 1–255 byte
+  chain ID and a 1,216-byte key. It signs and self-verifies with ML-DSA-87.
+  See `crates/wallet_wasm/src/root_account_signing.rs:807-845`, `crates/wallet_wasm/src/root_account_signing.rs:900-950`, `crates/wallet_wasm/src/root_account_signing.rs:960-973`.
+* JS and Python provide independent random seed generation and helpers that require
+  a strictly higher positive rotation epoch. JS checks 1,216 bytes at signing and defaults to epoch 1. Its verifier hashes any
+  nonempty key. Python checks the exact width on creation and verification.
+  See `wallet-proxy/message-protocol.js:540-544`, `wallet-proxy/message-protocol.js:1487-1496`, `python/postfiat_rpc/message_protocol.py:1914-1920`, `python/postfiat_rpc/message_protocol.py:1986-1993`.
+  Neither an epoch number nor a new registration erases an old seed. Repeating the
+  wallet KDF on the same inputs reproduces the old key.
+  See `wallet-proxy/message-protocol.js:1380-1394`, `wallet-proxy/message-protocol.js:1442-1478`, `python/postfiat_rpc/message_protocol.py:90-92`, `python/postfiat_rpc/message_protocol.py:1943-1968`.
+* The wallet identity checker accepts an optional `message_key` of 2,432 lowercase
+  hex characters. This is a representation check. It supplies no automatic directory
+  lookup to either sealer. See `crates/wallet_wasm/src/identity_signing.rs:33`,
+  `crates/wallet_wasm/src/identity_signing.rs:271-285`, `wallet-proxy/message-protocol.js:1574-1585`, `python/postfiat_rpc/message_protocol.py:2076-2084`.
 
-1. Serialize `postfiat.nft.v1.NftMetadata` and wrap it in a `VISIBILITY_PUBLIC`
-   Pillar 2 `Envelope` signed by the on-chain `nft.issuer` ML-DSA-65 key.
-2. Pin the raw `Envelope` bytes to IPFS as a CIDv1 `raw` block.
-3. On-chain `nft_mint` records:
-   - `metadata_uri = "ipfs://" + multibase_cid` (`<= 256` bytes)
-   - `metadata_hash = lowercase_hex(SHA3-384(raw_envelope_bytes))` (96 lowercase
-     hex chars = 48 bytes, within `MAX_NFT_METADATA_HASH_BYTES = 64`).
-4. Verifiers MUST check ALL three invariants:
-   - `SHA3-384(raw_envelope_bytes) == nft.metadata_hash`
-   - `account(Envelope.sender_pubkey) == nft.issuer`
-   - `Envelope.signature` verifies under ML-DSA-65 over the raw-byte preimage.
+### 4.4 Cryptographic primitives and key lengths
 
-### 6.2 Burn-First Migration Claim & Partitioned Serials
+| Value | Wire or local representation | Source |
+|---|---|---|
+| X-Wing private key | 32 B seed, local only | `crates/wallet_wasm/src/root_account_signing.rs:693-705`, `wallet-proxy/message-protocol.js:526-537` |
+| X-Wing public key | 1,216 B = ML-KEM-768 encapsulation key (1,184) followed by X25519 public key (32) | `proto/postfiat/message/v1/message.proto:220-223` |
+| X-Wing ciphertext | 1,120 B = ML-KEM-768 ciphertext (1,088) followed by ephemeral X25519 public key (32) | `proto/postfiat/message/v1/message.proto:186-187` |
+| Shared secret, AAD digest, recipient tag, KEK | 32 B each, HKDF-SHA256 for KEK | `wallet-proxy/message-protocol.js:546-555`, `python/postfiat_rpc/message_protocol.py:491-506` |
+| Content encryption key (CEK), body and wrap nonces | 32 B key, 24 B per XChaCha20-Poly1305 nonce | `wallet-proxy/message-protocol.js:25-32`, `python/postfiat_rpc/message_protocol.py:537-558` |
+| Wrapped CEK, encrypted body | 48 B wrapped key, body length = plaintext length + 16 B | `proto/postfiat/message/v1/message.proto:188-191`, `proto/postfiat/message/v1/message.proto:348-351` |
+| CEK commitment | 32 B SHA-256 when present | `proto/postfiat/message/v1/message.proto:209-211`, `python/postfiat_rpc/message_protocol.py:72-78` |
 
-Before prompting any irreversible old-chain `NFTokenBurn`:
+**Provider boundary.** `wallet-proxy/message-protocol.js:164-176` selects `ml_kem768_x25519` from
+[`@noble/post-quantum` 0.7.1](https://registry.npmjs.org/@noble/post-quantum/-/post-quantum-0.7.1.tgz).
+`wallet-proxy/package-lock.json:51-62` pins the package and integrity digest.
+The following bare JS filenames refer to that package. They describe the default
+JS provider. Custom callbacks must establish their own conformance.
 
-1. Claimant signs `MigrationClaim` (`pf.nft.claim.v1`) inside a PUBLIC `Envelope`
-   with their new `postfiatl1v2` ML-DSA-65 key.
-2. Migration service durably persists and pins the signed claim envelope to IPFS,
-   yielding `claim_cid` (stored in `OriginProvenance.claim_cid` for offline
-   verification) and `claim_hash = SHA-256(raw_claim_envelope_bytes)` (placed in
-   the old-chain `NFTokenBurn` memo).
-3. Serial numbers partition cleanly between fresh native mints (`bit 63 = 0`)
-   and deterministic migrated mints (`bit 63 = 1`):
-   ```text
-   digest          = SHA3-384("postfiat.nft.migrated_serial.v1\x00"
-                              || source_chain_utf8 || "\x00"
-                              || uppercase(nftoken_id))
-   migrated_serial = (1 << 63) | (u64_be(digest[0..8]) & 0x7fff_ffff_ffff_ffff)
-   ```
-4. Optional `RETIREMENT_MODE_PIN_ONLY` uses `PinOnlyProvenance`
-   (`pf.nft.provenance.v1`) anchored via a Pillar 2 self-payment and MUST render
-   strictly as *Recorded Provenance*, never as a migrated live NFT.
+1. Expand `sk` with SHAKE256 to 96 bytes. Use the first 64 bytes for ML-KEM-768
+   and the last 32 for X25519. Return the concatenated public keys and the compact seed.
+   See `hybrid.js:295-332`, `hybrid.js:343-370`, `hybrid.js:701-713`, `ml-kem.js:326-345`, `ml-kem.js:351-366`.
+2. Encapsulation splits the public key in that order and uses fresh randomness for
+   each component. Decapsulation splits the ciphertext and regenerates the component
+   keys from the seed. Both compute the same combiner below, where `X` denotes the
+   X25519 component. See `hybrid.js:177-209`, `hybrid.js:433-448`,
+   `hybrid.js:470-516`, `hybrid.js:706-713`.
 
-## 7. Pillar 1 Hive Governance Packet & Anchor Rules
+```text
+ss = SHA3-256(ss_M || ss_X || ct_X || pk_X || hex("5c2e2f2f5e5c"))
+```
 
-1. **Authority binding:** `AuthorityBinding` pins `authorized_accounts` (1-of-1
-   founder at launch; `signer_set_id` and `threshold` support future multi-sig
-   stewards without schema changes) and embeds `founder_nostr_pubkey`. Explorers
-   MUST render `CONTENT_KIND_GOVERNANCE (12)` timelines ONLY when anchored by a
-   pinned authorized account.
-2. **Single-block snapshot:** Every `SnapshotSourceRecord` inside
-   `ProtocolSnapshot` (`pf.governance.snapshot.v1`) pins L1 reads to one
-   `finalized_block_height` and stores `raw_response_sha256` + `raw_response_cid`.
-   `finalized_block_hash` is the 48-byte SHA3-384 chain hash of that block: the
-   raw bytes of its 96-lowercase-hex `BlockHeader.block_hash`.
-3. **Carry-over accountability:** Every `GovernancePacket`
-   (`pf.governance.packet.v1`) explicitly scores every deliverable carried over
-   from the prior session (`DONE`, `IN_PROGRESS`, `NOT_DONE`, or `DROPPED`) —
-   with zero automatic PFT bounties.
-4. **Canonical transcript root:** `SessionTranscript` orders included events
-   strictly by server `receipt_seq` (preventing client timestamp backdating) and
-   commits to:
-   ```text
-   transcript_root_sha256 = SHA-256(
-       "postfiat.governance.transcript_root.v1\x00"
-    || concat_i(u64_be(receipt_seq_i) || bytes32(nostr_event_id_i) || raw_event_sha256_i)
-   )
-   ```
-5. **Two-pass prompt-injection isolation:** `GovernanceMinutes` separates Pass 1
-   (`previous_deliverables_review`, `decisions`, `next_deliverables`, citing
-   only founder/agenda events) from Pass 2 (`community_input`, quoted data).
-6. **Custody-safe deterministic rulings:** `RulingAnchor`
-   (`pf.governance.ruling.v1`) is emitted ONLY when `run_deterministic_ruling`
-   is explicitly flagged by the founder. The Google/Vast runner is read-only
-   compute and never holds a founder signing key; the founder signs
-   `approvals[]` on review.
-7. **On-chain anchoring:** Governance artifacts are wrapped in PUBLIC Pillar 2
-   `Envelope`s (`body_encoding = BODY_ENCODING_CANONICAL_JSON` or `PROTOBUF`)
-   and anchored on `postfiatl1v2` via `payment_v2` `pf.ptr` v5 memos with
-   `kind = CONTENT_KIND_GOVERNANCE (12)` and `thread_id = session_id`.
+The provider checks seed size and fixed composite input lengths before splitting.
+ML-KEM encapsulation checks the encoded public coefficients. See `hybrid.js:270-279`,
+`hybrid.js:308-310`, `utils.js:277-305`, `ml-kem.js:329-340`, `ml-kem.js:385-398`.
+The wrap decoders check protobuf wire types. They do not enforce the complete
+length table before a callback sees the data. See `wallet-proxy/message-protocol.js:802-818`, `python/postfiat_rpc/message_protocol.py:849-873`.
 
-## 8. Deterministic Worked Hex Test Vectors
+### 4.5 Encrypt once and wrap for each reader
 
-The JSON block below is the machine-verified single source of truth checked in
-CI by `python3 scripts/test-message-protocol-vectors.py` (including a
-pure-Python check that every message and enum declared in the `.proto` files
-matches the script's tables field by field and value by value, that every byte
-size a `.proto` comment states matches them, and that every vector decodes
-against them, plus `protoc`
-decode/re-encode byte-identity round-trip checks when `protoc` is present).
+For PRIVATE and SEALED, supply 1–64 recipient keys. Select only authorized readers.
+Each gets the same CEK. Use a fresh random CEK and body nonce, and a separate random
+nonce per wrap. The SDKs permit caller-supplied CEKs and body nonces. Never reuse a
+nonce with the same key. Single-block `i` defaults to zero. Reject empty and NUL-containing
+chain IDs for AAD. Both zero separators in the AAD input are significant.
 
-Fixture note: To keep the published wire vectors concise and human-inspectable,
-the `Envelope` structural vectors (`V4`, `V5`, `V8`, `V9`, `V10`) use deterministic
-32-byte placeholder `sender_pubkey` (`a1 * 32`), `signature` (`b2 * 32`), and
-compact `xwing_ciphertext` (`44 * 32`). Full normative production lengths
-(1952B ML-DSA-65 pubkey, 3309B ML-DSA-65 signature, 2592B Option D ML-DSA-87
-pubkey, 4627B Option D ML-DSA-87 signature, 1216B X-Wing pubkey, 1120B X-Wing
-ciphertext) are additionally verified in
-`scripts/test-message-protocol-vectors.py`.
+```text
+A = SHA-256("postfiat-l1-v2/message-aad/v1" || Z || UTF8(chain_id) || Z
+           || SHA-256(H) || U32(i))
+B = XChaCha20-Poly1305.Seal(CEK, aead_nonce, plaintext, A)
+cek_commitment = SHA-256("postfiat-l1-v2/cek-commit/v1" || Z || CEK || A)
+
+static_id = SHA-256(pk)
+(ct, ss) = XWing.Encapsulate(pk)
+blinded_id = SHA-256("postfiat-l1-v2/sealed-recipient-tag/v1" || Z || ss || A)
+tag = blinded_id if SEALED and blinding enabled else static_id
+kdf_info = "postfiat-l1-v2/xwing-wrap/v1"
+KEK = HKDF-SHA256(ikm = ss, salt = A, info = UTF8(kdf_info) || Z || tag, L = 32)
+wrapped_cek = XChaCha20-Poly1305.Seal(KEK, wrap_nonce, CEK, A)
+```
+
+Each Seal returns ciphertext followed by its Poly1305 tag. Write `A` as `aad_context`
+and `tag` as `recipient_key_id`. Reject duplicate **static** IDs before wrapping.
+Sort completed wraps lexicographically by **wire** tag. SEALED strips the account
+even if blinding is disabled. Both producers enable blinding and commitment by default.
+An encapsulation error propagates out of the loop before signing.
+See `wallet-proxy/message-protocol.js:38-45`, `wallet-proxy/message-protocol.js:496-513`, `wallet-proxy/message-protocol.js:597-620`, `wallet-proxy/message-protocol.js:1418-1440`, `wallet-proxy/message-protocol.js:1530-1536`, `wallet-proxy/message-protocol.js:1556-1619`,
+`python/postfiat_rpc/message_protocol.py:61-87`, `python/postfiat_rpc/message_protocol.py:453-468`, `python/postfiat_rpc/message_protocol.py:2023-2031`, `python/postfiat_rpc/message_protocol.py:2061-2121`.
+
+### 4.6 Open and authenticate
+
+1. Obtain the memo and payer from trusted settlement data. For a CID target, supply
+   the expected CID, chain ID and transaction sender. Keep sender checking enabled.
+   Without expected values the openers compute a CID but cannot establish that anchor.
+   Check §4.1, the account binding, §2.4 and the pointer's copied metadata.
+   See `wallet-proxy/message-protocol.js:1651-1725`, `python/postfiat_rpc/message_protocol.py:2159-2210`.
+2. Decode the encryption header, reject more than 64 wraps, recompute `A` from raw `H`
+   and the supplied chunk index and require equality. See `wallet-proxy/message-protocol.js:837-862`, `wallet-proxy/message-protocol.js:1740-1758`,
+   `python/postfiat_rpc/message_protocol.py:905-938`, `python/postfiat_rpc/message_protocol.py:2223-2236`.
+3. First look for a supplied recipient ID. A direct match selects one ciphertext for
+   decapsulation. PRIVATE requires a match. Otherwise SEALED trials are allowed only
+   if the entire list fits the scan budget (default 16, configurable). A blinded
+   17-recipient envelope can therefore be produced but fail default scanning.
+   Skip wrong-size tags, failed trial decapsulations and nonmatching blinded tags.
+   Fail if no match. See `wallet-proxy/message-protocol.js:18-22`, `wallet-proxy/message-protocol.js:1760-1808`, `python/postfiat_rpc/message_protocol.py:39-43`, `python/postfiat_rpc/message_protocol.py:2245-2278`.
+4. Derive the KEK using the selected wire tag and signed `kdf_info` (empty falls back
+   to §4.5). Authenticate and unwrap the CEK. Verify any nonempty commitment before
+   decrypting the body. Missing commitment passes unless `requireCekCommitment` or
+   `require_cek_commitment` is true. Release plaintext only after body authentication.
+   See `wallet-proxy/message-protocol.js:1663-1666`, `wallet-proxy/message-protocol.js:1810-1835`, `python/postfiat_rpc/message_protocol.py:2170-2173`, `python/postfiat_rpc/message_protocol.py:2241`, `python/postfiat_rpc/message_protocol.py:2280-2300`.
+
+## 5. Multipart and application records
+
+### 5.1 Manifest
+
+| Message | Fields in wire order | Source |
+|---|---|---|
+| `Manifest` | 1 `version u32`, 2 `total_plaintext_bytes u64`, 3 `chunk_size_bytes u32`, 4 `media_type str`, 5 `inner_schema_name str`, 6 `inner_body_encoding BodyEncoding`, 7 `cipher_suite CipherSuite`, 8 `chunks ManifestChunk[]` | `proto/postfiat/message/v1/message.proto:370-384` |
+| `ManifestChunk` | 1 `chunk_index u32`, 2 `cid IpfsCidRef`, 3 `aead_nonce bytes` | `proto/postfiat/message/v1/message.proto:360-368` |
+
+Use a signed manifest for up to 16,777,216 plaintext bytes. Index chunks from zero
+without gaps. Splitters cap plaintext per chunk at 1,048,576 bytes for public data or
+1,048,560 for encrypted data so the tag fits. For suite 2 pass the CEK and exact header
+bytes to the chunk helpers. Each chunk has its own nonce and index-bound AAD. Public
+chunks omit the nonce. Verify count, each stored block's CID and length, authentication
+where encrypted, and final plaintext length. Validate the suite first, since the helpers
+select encryption by equality with 2.
+See `wallet-proxy/message-protocol.js:1215-1227`, `wallet-proxy/message-protocol.js:1851-1899`, `wallet-proxy/message-protocol.js:1902-1934`,
+`python/postfiat_rpc/message_protocol.py:1639-1651`, `python/postfiat_rpc/message_protocol.py:2321-2342`, `python/postfiat_rpc/message_protocol.py:2379-2406`.
+
+### 5.2 Rewards and settlement
+
+Display **Task reward** only for a PRIVATE `pf.reward.v1` envelope verified against
+both the pinned Task Node payout key and the transaction signer. Otherwise withhold
+the badge. A public kind or schema hint alone cannot establish the issuer. See `proto/postfiat/message/v1/message.proto:394-405`.
+
+| Record | Numbered fields | Source |
+|---|---|---|
+| `FastPayPaymentRef` | 1 `lane PaymentLane`, 2 `chain_id str`, 3 `order_hash bytes`, 4 `certificate_digest bytes`, 5 `tx_hash bytes`, 6 `asset_id str`, 7 `payer_account str`, 8 `payee_account str`, 9 `amount_atoms u64`, 10 `fee_atoms u64`, 11 `finalized_height u64` | `proto/postfiat/message/v1/message.proto:236-259` |
+| `X402PaymentRequired` | 1 `x402_version u32`, 2 `scheme X402Scheme`, 3 `network str`, 4 `lane PaymentLane`, 5 `asset_id str`, 6 `max_amount_atoms u64`, 7 `pay_to str`, 8 `request_hash bytes`, 9 `nonce bytes`, 10 `expires_at_unix_ms u64`, 11 `resource_uri str`, 12 `facilitator_url str` | `proto/postfiat/message/v1/message.proto:261-279` |
+| `X402PaymentSignature` | Fields 1–4 as above, 5 `request_hash bytes`, 6 `nonce bytes`, 7 `order_hash bytes`, 8 `tx_hash bytes`, 9 `signed_payload bytes`, 10 `certificate_payload bytes` | `proto/postfiat/message/v1/message.proto:281-299` |
+| `X402PaymentResponse` | 1 `x402_version u32`, 2 `settled bool`, 3 `payment_ref FastPayPaymentRef`, 4 `settled_at_unix_ms u64`, 5 `facilitator_id str` | `proto/postfiat/message/v1/message.proto:301-308` |
+
+Deduplicate FASTPAY (lane 1) by `order_hash` and CONSENSUS_PFT (2) or
+CONSENSUS_ISSUED (3) by `tx_hash`. Each is 48 raw bytes. FastPay hashes the order's
+signing bytes. The optional 48-byte certificate digest can vary with vote arrival.
+See `proto/postfiat/message/v1/message.proto:108-117`, `proto/postfiat/message/v1/message.proto:236-250`, `crates/execution/src/owned_transfer_recovery.rs:40-45`, `crates/crypto_provider/src/lib.rs:250-256`,
+`wallet-proxy/message-protocol.js:264-272`, `wallet-proxy/message-protocol.js:909-916`, `wallet-proxy/message-protocol.js:1051-1058`.
+
+x402 v2 uses EXACT (1) or PF_FASTPAY_SETTLED (2). Encode the three protobufs in
+unpadded base64url as `PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`.
+The challenge has a 16–32 byte nonce. The facilitator builds a PUBLIC + EPHEMERAL
+INLINE pointer for the 32-byte request hash. In V2B the 43-byte pointer is
+`10 03 18 0e 20 92 03 40 06 4a 20` followed by that hash. No envelope is encrypted here.
+See `proto/postfiat/message/v1/message.proto:119-126`, `proto/postfiat/message/v1/message.proto:261-308`, `wallet-proxy/message-protocol.js:1361-1373`, `python/postfiat_rpc/message_protocol.py:1848-1862`,
+`tools/x402-facilitator/facilitator.js:93-129`, `scripts/test-message-protocol-vectors.py:888-897`.
+
+### 5.3 NFT and governance profiles
+
+* **NFT.** Check the PUBLIC issuer signature and `ipfs://` CID against the same bytes
+  used for `metadata_hash = lowerhex(SHA3-384(raw_envelope))`. Persist and pin the
+  claimant's signed migration claim before burn. The burn memo binds SHA-256 of that
+  envelope. Migrated serials set bit 63 on the first big-endian 64 bits of
+  `SHA3-384("postfiat.nft.migrated_serial.v1" || Z || source_chain || Z || uppercase(nftoken_id))`.
+  Pin-only records establish provenance only.
+  See `proto/postfiat/nft/v1/metadata.proto:3-8`, `proto/postfiat/nft/v1/metadata.proto:109-131`, `proto/postfiat/nft/v1/metadata.proto:155-158`, `crates/wallet_wasm/src/nft_signing.rs:28-42`, `crates/wallet_wasm/src/nft_signing.rs:212-225`, `crates/wallet_wasm/src/nft_signing.rs:836-932`.
+* **Governance.** Use PUBLIC protobuf or canonical JSON, `payment_v2`, kind 12 and
+  `thread_id = session_id`. Check pinned authority membership. Snapshot reads share
+  one finalized height and record response hashes and CIDs. In server receipt order,
+  hash `"postfiat.governance.transcript_root.v1" || Z` followed by each
+  `U64(receipt_seq) || event_id_bytes32 || raw_event_sha256` with SHA-256.
+  Minutes separate decisions and carry-over from quoted community input.
+  Rulings require an explicit flag and founder review.
+  See `proto/postfiat/governance/v1/packet.proto:10-13`, `proto/postfiat/governance/v1/packet.proto:82-107`, `proto/postfiat/governance/v1/packet.proto:132-141`, `proto/postfiat/governance/v1/packet.proto:205-210`, `proto/postfiat/governance/v1/packet.proto:285-302`, `scripts/test-message-protocol-vectors.py:102`, `scripts/test-message-protocol-vectors.py:326-335`.
+
+## 6. Cross-SDK implementation and verification matrix
+
+| Surface | Implemented at this baseline | Verification boundary |
+|---|---|---|
+| Rust / WASM | Seed exports, Option D binding and raw envelope signing, public NFT signing and verification. `crates/wallet_wasm/src/lib.rs:1322-1337`, `crates/wallet_wasm/src/root_account_signing.rs:693-706`, `crates/wallet_wasm/src/root_account_signing.rs:990-1002`, `crates/wallet_wasm/src/root_account_signing.rs:1099-1110`, `crates/wallet_wasm/src/nft_signing.rs:834-895` | Supplies a seed to JS and accepts prebuilt envelope fields. No general X-Wing wrap/open or v5 pointer codec in these exports. The ML-DSA-87 tests exercise local signatures and CID checks. `crates/wallet_wasm/src/root_account_signing.rs:1425-1468`, `crates/wallet_wasm/src/root_account_signing.rs:1518-1540` |
+| JS `wallet-proxy` | v5 memo codec, Noble KEM and AEAD, optional `encapFn(pk)` returning `{cipherText, sharedSecret}`, `xwingDecapFn(ct)` returning a secret. `wallet-proxy/message-protocol.js:1327-1346`, `wallet-proxy/message-protocol.js:1574-1598`, `wallet-proxy/message-protocol.js:1760-1766` | `sealEnvelope` writes algorithm 1 even with `signFn`. `openEnvelope` rejects other algorithms before `verifySignatureFn`. Binding APIs also use 65 only. `wallet-proxy/message-protocol.js:1403-1415`, `wallet-proxy/message-protocol.js:1487-1489`, `wallet-proxy/message-protocol.js:1616-1629`, `wallet-proxy/message-protocol.js:1672-1689` |
+| Python `postfiat_rpc` | v5 memo codec and PyCryptodome AEAD. Caller provides `xwing_encap_fn(pk) -> (ct, ss)` and `xwing_decap_fn(ct) -> ss`. `python/postfiat_rpc/message_protocol.py:537-570`, `python/postfiat_rpc/message_protocol.py:1813-1831`, `python/postfiat_rpc/message_protocol.py:2032-2037`, `python/postfiat_rpc/message_protocol.py:2238-2253` | `sign_fn(preimage)` and `verify_signature_fn(preimage, signature, public_key)` supply signature operations. High-level binding and envelope APIs select 65 only. `python/postfiat_rpc/message_protocol.py:1929-1939`, `python/postfiat_rpc/message_protocol.py:1986-1993`, `python/postfiat_rpc/message_protocol.py:2120-2131`, `python/postfiat_rpc/message_protocol.py:2182-2189` |
+
+Both JS and Python can encode algorithm 2 and both appointment fields. Parsing V10 does
+not establish Option D verification. See `wallet-proxy/message-protocol.js:130-134`, `wallet-proxy/message-protocol.js:865-906`, `wallet-proxy/message-protocol.js:1108-1109`, `wallet-proxy/message-protocol.js:1149-1150`,
+`python/postfiat_rpc/message_protocol.py:188-191`, `python/postfiat_rpc/message_protocol.py:986-989`, `python/postfiat_rpc/message_protocol.py:1424`, `python/postfiat_rpc/message_protocol.py:1500-1503`, `python/postfiat_rpc/message_protocol.py:1574-1576`.
+
+## 7. Threat model and intentional divergences
+
+| Threat or comparison | v1 decision and consequence |
+|---|---|
+| Substitution or replay | CID, signature and anchor checks cover different bytes (§§3–4). Reposting identical signed bytes preserves their signature. Check the payer and deduplicate by settlement ID (§5.2). |
+| Passive observer | The memo, sender, header, number of wraps and sizes remain visible. PRIVATE tags link to directory keys. Blinded SEALED tags reduce that linkage, while the sender and routing IDs remain public (§§2.2, 3.2, 4.5). |
+| Compromised recipient | Anyone holding one matching private key can recover the common CEK. Ephemeral encapsulation randomness cannot protect old wraps after that key leaks. There is no per-message forward secrecy or post-compromise security (§§4.3–4.6). |
+| [X-Wing draft-11 §§5.1–5.8](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5) | Fixed-length raw bytes fit the protobuf fields directly. The account supplies authority without X.509 or ASN.1 wrapping. X-Wing has no authenticated encapsulation. ML-DSA authenticates the complete wrap list and body. Wallet recovery uses deterministic seeds in place of fresh key generation (§4). |
+| [Signal PQXDH rev. 3 §§3–4](https://signal.org/docs/specifications/pqxdh/) | Third parties can verify attribution of an anchored reward without a prekey service or a reply. This deliberately sacrifices chat deniability. There is no one-time prekey consumption or mutually authenticated session (§§1, 4.1–4.3). |
+| [Double Ratchet rev. 4 §§2–4, 8](https://signal.org/docs/specifications/doubleratchet/) | Independent artifacts remain readable out of order without retaining chain state. No message-key deletion schedule, encrypted ratchet header or healing exchange follows a send (§§4.5–4.6). |
+| [RFC 9420 §§7–9, 12](https://www.rfc-editor.org/rfc/rfc9420.html#section-7) | One wrap per reader makes the authorized set explicit to the publisher. Cost grows linearly. There is no TreeKEM, membership commit or group epoch. Omitting someone later cannot revoke an earlier copy (§4.5). |
+
+**Out of scope for `pf.msg.v1` and Testnet-1** are interactive one-to-one sessions
+(PQXDH plus Triple Ratchet), PQ-MLS group messaging, self-destructing chat and guaranteed
+erasure from public IPFS. A CHAT kind, thread identifier or modifier grants none of these properties.
+
+## 8. Tracked v1 hardening gates before mainnet
+
+These are review criteria. They confer no additional guarantees on existing artifacts.
+
+| Gate | Baseline evidence and remaining check |
+|---|---|
+| Exact lengths before use | Require §4.4 lengths before slicing, dispatching callbacks or attempting a wrap. Check all wraps, including the 48-byte encrypted CEK. Noble checks its inputs. JS and Python generic AEAD decryption only require a 16-byte minimum ciphertext at entry. `wallet-proxy/message-protocol.js:607-620`, `wallet-proxy/message-protocol.js:802-818`, `python/postfiat_rpc/message_protocol.py:552-570`, `python/postfiat_rpc/message_protocol.py:849-873` |
+| Encapsulation key validation | Apply [FIPS 203 §7.2](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.203.pdf#page=45) across providers. Require all 12-bit coefficients in `pk[0:1152]` below 3329 and abort the send on failure. Noble performs the round trip (`ml-kem.js:29-53`, `ml-kem.js:329-340`, `ml-kem.js:393-395`). Binding length checks alone cannot do this. `crates/wallet_wasm/src/root_account_signing.rs:921-928`, `python/postfiat_rpc/message_protocol.py:1988-1992` |
+| Python backend | Require a reviewed constant-time native KEM provider and cross-language known-answer tests. The callback interface supplies no such assurance or built-in PyO3 backend. `python/postfiat_rpc/message_protocol.py:2065-2066`, `python/postfiat_rpc/message_protocol.py:2238-2269`, `python/tests/test_message_protocol.py:53-78` |
+| Key custody | Prohibit export of expanded component secrets between implementations per [X-Wing §5.5.1](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5.5.1). Audit seed storage separately. Noble returns a compact seed, which is itself secret. `hybrid.js:343-361`, `wallet-proxy/message-protocol.js:526-537` |
+| Recipient identity | Verify account-to-key bindings before wrapping. The KEK binds a tag and AAD, omitting the recipient account. Review unknown-key-share (UKS) risk when accounts share or misattribute a key. [RFC 9180 HPKE Base](https://www.rfc-editor.org/rfc/rfc9180.html#section-5.1) would require explicit identity binding and a wire change. Suite 2 uses §4.5. `wallet-proxy/message-protocol.js:546-555`, `python/postfiat_rpc/message_protocol.py:2085-2105` |
+| Retention claims | Forbid `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` on static-key envelopes. The validators still permit both. Neither deletes a ciphertext or a key. Keep the public INLINE x402 case separate (§5.2). `wallet-proxy/message-protocol.js:627-637`, `python/postfiat_rpc/message_protocol.py:573-580` |
+| Reader parity | Require signed zero/unknown visibility refusals, suite consistency, nonzero signed Option D epochs and appointment verification across readers. Retain negative cases for wrong payer, missing commitments under strict policy and oversized scans (§§2.4, 4.2, 4.6). `wallet-proxy/test_message_protocol.js:575-597`, `crates/wallet_wasm/src/root_account_signing.rs:1036-1048`, `python/postfiat_rpc/message_protocol.py:2212-2236` |
+
+## 9. Deterministic worked hex test vectors
+
+The marked block is machine input. V1 points to V4. V2A exercises a memo budget.
+V5 uses a compact ciphertext. The 32-byte stand-ins for signing keys and signatures
+and synthetic full-width size tests exercise framing only. V10 is an Option D encoding
+example (`scripts/test-message-protocol-vectors.py:1443-1494`). JS tests exercise real X-Wing
+and ML-DSA-65. Python tests use a toy KEM and HMAC to exercise the callback interface.
+See `scripts/test-message-protocol-vectors.py:825-828`, `scripts/test-message-protocol-vectors.py:858-886`, `scripts/test-message-protocol-vectors.py:954-969`, `scripts/test-message-protocol-vectors.py:2390-2422`, `scripts/test-message-protocol-vectors.py:2557-2570`,
+`wallet-proxy/test_message_protocol.js:226-292`, `wallet-proxy/test_message_protocol.js:493-516`, `python/tests/test_message_protocol.py:53-78`.
 
 <!-- BEGIN_CANONICAL_TEST_VECTORS_JSON -->
 ```json
@@ -571,12 +638,13 @@ ciphertext) are additionally verified in
 ```
 <!-- END_CANONICAL_TEST_VECTORS_JSON -->
 
-## 9. Verification
+## 10. Focused verification
 
-Run locally or in CI:
+Run from the repository root with the SDK dependencies and protoc available.
+For independent KEM checks, compare key generation, encapsulation and decapsulation with [draft-11 Appendix C](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#appendix-C).
 
 ```bash
-python3 scripts/test-message-protocol-vectors.py
-# Strict mode requiring protoc compile + decode/re-encode byte-identity round-trip:
 python3 scripts/test-message-protocol-vectors.py --require-protoc
+node wallet-proxy/test_message_protocol.js
+PYTHONPATH=python python3 -m pytest -q -p no:cacheprovider python/tests/test_message_protocol*.py
 ```

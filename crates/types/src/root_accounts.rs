@@ -131,9 +131,179 @@ impl SpendingMeter {
     }
 }
 
+pub const PROTECTED_EDIT_SLOT_UNITS: u64 = 4 * ROOT_VERIFY_FEE;
+pub const PROTECTED_EDIT_RESERVE_UNITS: u64 = 2 * PROTECTED_EDIT_SLOT_UNITS;
+pub const RECOVERY_BLOCK_SUBCAP_ML: u64 = 1_536;
+pub const MAX_REJECTED_RECOVERY_FILINGS_PER_BLOCK: usize = 2;
+const WORK_OVERFLOW: &str = "verification_units_overflow";
+
+pub fn validator_sig_units(scheme: SignatureScheme) -> u64 {
+    match scheme {
+        SignatureScheme::MlDsa65 | SignatureScheme::MlDsa87 => 1,
+        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => ROOT_VERIFY_FEE,
+    }
+}
+
+pub fn wire_validator_sig_units(signature_hex_len: usize, active_scheme: SignatureScheme) -> u64 {
+    validator_sig_units(active_scheme).max(
+        if signature_hex_len >= 2 * postfiat_crypto_provider::SLH_DSA_256S_SIGNATURE_BYTES {
+            ROOT_VERIFY_FEE
+        } else {
+            1
+        },
+    )
+}
+
+pub fn direct_owner_work(hex_len: usize) -> u64 {
+    if hex_len < 2 * ROOT.signature_len() {
+        1
+    } else if hex_len < 2 * (ROOT.signature_len() + EVERYDAY.signature_len()) {
+        ROOT_VERIFY_FEE
+    } else if hex_len < 4 * ROOT.signature_len() {
+        ROOT_VERIFY_FEE + 1
+    } else {
+        2 * ROOT_VERIFY_FEE
+    }
+}
+
+pub fn fastpay_votes_units(
+    sig_hex_lens: impl IntoIterator<Item = usize>,
+    scheme: SignatureScheme,
+) -> Result<u64> {
+    sig_hex_lens.into_iter().try_fold(0u64, |sum, len| {
+        sum.checked_add(wire_validator_sig_units(len, scheme))
+            .ok_or(WORK_OVERFLOW)
+    })
+}
+
+pub fn fastpay_certificate_owner_units(cert: &crate::FastPayCertificateV1) -> u64 {
+    direct_owner_work(match cert {
+        crate::FastPayCertificateV1::Transfer(c) => c.owner_signature_hex.len(),
+        crate::FastPayCertificateV1::Unwrap(c) => c.owner_signature_hex.len(),
+    })
+}
+
+pub fn fastpay_decision_owner_units(req: &crate::FastPayRecoveryDecisionRequestV1) -> u64 {
+    direct_owner_work(match &req.signed_order {
+        crate::FastPaySignedOrderV1::Transfer(o) => o.owner_signature_hex.len(),
+        crate::FastPaySignedOrderV1::Unwrap(o) => o.owner_signature_hex.len(),
+    })
+}
+
+pub fn fastpay_direct_effect_units(
+    cert: &crate::FastPayCertificateV1,
+    scheme: SignatureScheme,
+) -> Result<u64> {
+    let votes = match cert {
+        crate::FastPayCertificateV1::Transfer(c) => {
+            fastpay_votes_units(c.votes.iter().map(|v| v.signature_hex.len()), scheme)?
+        }
+        crate::FastPayCertificateV1::Unwrap(c) => {
+            fastpay_votes_units(c.votes.iter().map(|v| v.signature_hex.len()), scheme)?
+        }
+    };
+    fastpay_certificate_owner_units(cert)
+        .checked_add(votes)
+        .ok_or(WORK_OVERFLOW)
+}
+
+pub fn fastpay_reveal_units(
+    cert: &crate::FastPayCertificateV1,
+    scheme: SignatureScheme,
+) -> Result<u64> {
+    fastpay_direct_effect_units(cert, scheme)
+}
+
+pub fn fastpay_stateless_decision_units(
+    req: &crate::FastPayRecoveryDecisionRequestV1,
+    rules: crate::FastPayProfileRules,
+    root_profile: bool,
+    active_scheme: SignatureScheme,
+) -> Result<u64> {
+    if req.signed_order.recovery().owner_key_epoch.is_some() != root_profile {
+        return Err("fastpay_owner_profile_mismatch");
+    }
+    let n = rules.voter_limit(root_profile);
+    let m = req.cancel_attestations.len();
+    if m > n {
+        return Err("too_many_fastpay_attestations");
+    }
+    let att = fastpay_votes_units(
+        req.cancel_attestations
+            .iter()
+            .map(|a| a.signature_hex.len()),
+        active_scheme,
+    )?;
+    let roster = u64::try_from(m.max(n))
+        .map_err(|_| WORK_OVERFLOW)?
+        .checked_mul(validator_sig_units(active_scheme))
+        .ok_or(WORK_OVERFLOW)?;
+    fastpay_decision_owner_units(req)
+        .checked_mul(2)
+        .and_then(|work| work.checked_add(roster.max(att)))
+        .ok_or(WORK_OVERFLOW)
+}
+
+pub fn fastpay_recovery_block_cap(limit: u64, active_scheme: SignatureScheme) -> Result<u64> {
+    let regular = limit
+        .checked_sub(PROTECTED_EDIT_RESERVE_UNITS)
+        .ok_or("verification_limit_below_reserve")?;
+    Ok(if validator_sig_units(active_scheme) == 1 {
+        (regular / 2).min(RECOVERY_BLOCK_SUBCAP_ML)
+    } else {
+        regular
+    })
+}
+
+pub fn fastpay_max_rejected_recovery_units(
+    limit: u64,
+    voter_cap: usize,
+    active_scheme: SignatureScheme,
+) -> Result<u64> {
+    let k = fastpay_recovery_block_cap(limit, active_scheme)?;
+    if validator_sig_units(active_scheme) != 1 {
+        return Ok(k);
+    }
+    let bound = u64::try_from(voter_cap)
+        .map_err(|_| WORK_OVERFLOW)?
+        .checked_add(2)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or(WORK_OVERFLOW)?;
+    Ok(k.min(bound))
+}
+
+pub fn fastpay_stateless_filing_units(
+    tx: &crate::FastLanePrimaryTransactionV1,
+    root_profile: bool,
+    rules: crate::FastPayProfileRules,
+    active_scheme: SignatureScheme,
+) -> Result<Option<u64>> {
+    use crate::FastLanePrimaryOperationV1::*;
+    tx.check_fastpay_filing_form(root_profile, rules)?;
+    let expanded = tx.expanded().map_err(|_| "invalid_compact_filing")?;
+    match &expanded.operation {
+        FastPayRecoveryReveal { certificate } => {
+            if certificate.recovery().owner_key_epoch.is_some() != root_profile
+                || certificate.vote_count() > rules.voter_limit(root_profile)
+                || certificate.inputs().len() > rules.input_limit(root_profile)
+            {
+                return Err("fastpay_certificate_profile_mismatch");
+            }
+            fastpay_reveal_units(certificate, active_scheme).map(Some)
+        }
+        FastPayRecoveryDecision { request } => {
+            fastpay_stateless_decision_units(request, rules, root_profile, active_scheme).map(Some)
+        }
+        FastPayCompactRecoveryReveal { .. } | FastPayCompactRecoveryDecision { .. } => {
+            Err("compact_filing_did_not_expand")
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod spending_tests {
-    use super::SpendingMeter;
+    use super::*;
 
     #[test]
     fn gross_native_budget_spans_edits_and_resets_at_the_first_block_of_a_window() {
@@ -158,5 +328,43 @@ mod spending_tests {
         assert_eq!(meter.after_debit(2, 1, 1), Err("guard_limit_exceeded"));
         assert_eq!(meter.after_debit(0, 1, 1), Err("bad_guard_height"));
         assert_eq!(meter.after_debit(1, 0, 1), Err("bad_guard_height"));
+    }
+
+    #[test]
+    fn fastpay_pricing_weights_and_edges() {
+        use SignatureScheme::*;
+        for (scheme, units) in [
+            (MlDsa65, 1),
+            (MlDsa87, 1),
+            (SlhDsaSha2_256s, 128),
+            (SlhDsaShake256s, 128),
+        ] {
+            assert_eq!(validator_sig_units(scheme), units);
+            for len in [0, 6618, 9254, 59583] {
+                assert_eq!(wire_validator_sig_units(len, scheme), units);
+            }
+            for len in [59584, 59585, usize::MAX] {
+                assert_eq!(wire_validator_sig_units(len, scheme), 128);
+            }
+        }
+        for (len, units) in [
+            (0, 1),
+            (59583, 1),
+            (59584, 128),
+            (68837, 128),
+            (68838, 129),
+            (119167, 129),
+            (119168, 256),
+            (usize::MAX, 256),
+        ] {
+            assert_eq!(direct_owner_work(len), units);
+        }
+        assert_eq!(
+            crate::FastPayRecoveryCommitteeV1::expected_quorum(25),
+            Some(17)
+        );
+        let cap = fastpay_recovery_block_cap(4096, MlDsa87).unwrap();
+        assert_eq!(cap, 1536);
+        assert_eq!((cap / 26, cap / 18, cap / 27), (59, 85, 56));
     }
 }
