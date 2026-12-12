@@ -5,13 +5,11 @@
 //! - K    = K_16[Z]  / (Z^2 + Z + x^11)                    (c = 0x0800, Tr_{K_16/GF(2)}(c) = 1)
 //! - E    = K[Y]     / (Y^12 + Y^3 + Y + (Z + x))          (alpha = 0x00010002, 48 bytes per element)
 //! - Disjoint affine subspaces inside K = GF(2^32):
-//!     H = V_9  = {0..511}                                 (|H| = 512)
-//!     L = 0x00200000 + V_21                               (|L| = 2,097,152, H ∩ L = ∅)
+//!   H = V_9  = {0..511}                                 (|H| = 512)
+//!   L = 0x00200000 + V_21                               (|L| = 2,097,152, H ∩ L = ∅)
 //!
-//! Constant-time PCLMULQDQ:
-//!   All secret-dependent prover arithmetic (K_32 multiplies, H-domain inverse ANTT,
-//!   streaming 1024-point L-domain coset ANTT, and 54-PCLMULQDQ E = GF(2^384) Karatsuba)
-//!   dispatches to branchless zero-lookup x86_64 PCLMULQDQ instructions when available.
+//! Field operations use fixed schedules without secret-indexed lookups.
+//! Multiplication dispatch depends only on CPU support for PCLMULQDQ or PMULL.
 
 use std::sync::OnceLock;
 
@@ -24,10 +22,6 @@ pub const H_LOG: usize = 9;
 pub const H_SIZE: usize = 1 << H_LOG; // 512
 
 pub struct KTables {
-    /// Compact L2-cache-resident GF(2^16) antilog/log tables (portable fallback).
-    pub exp16: Box<[u16; 131072]>,
-    pub log16: Box<[u16; 65536]>,
-    pub mul_c32: Box<[u16; 65536]>,
     /// Normalized subspace vanishing polynomial basis over V_21 + shift s = 1<<21:
     /// what_basis[i][j] = \hat{W}_i(1 << j) for i in 0..21, j in 0..22.
     pub what_basis: [[u32; 22]; 21],
@@ -45,120 +39,132 @@ pub fn k_tables() -> &'static KTables {
     KTABLES.get_or_init(KTables::build)
 }
 
-fn mul16_slow(mut a: u32, mut b: u32) -> u16 {
-    let mut r: u32 = 0;
-    while b != 0 {
-        if (b & 1) != 0 {
-            r ^= a;
-        }
-        a <<= 1;
-        if (a & 0x10000) != 0 {
-            a ^= POLY16;
-        }
-        b >>= 1;
+/// Unreduced product in GF(2)[x]. Each multiplier bit selects one shifted copy.
+#[inline(always)]
+fn clmul16_ct(a: u16, b: u16) -> u32 {
+    // Process the two bytes of b in separate 32-bit lanes. Subtracting a
+    // bit from 2^16 selects either all or none of the 16 bits of a, with
+    // no borrow between lanes. Each partial product fits in 23 bits.
+    let a = u64::from(a);
+    let b = u64::from(b);
+    // Prevent strength reduction of the broadcast to integer multiplication.
+    let lanes = a | core::hint::black_box(a << 32);
+    let bits = (b & 0xff) | ((b >> 8) << 32);
+    let mut product = 0;
+    for i in 0..8 {
+        let selected = (bits >> i) & 0x0000_0001_0000_0001;
+        let mask = 0x0001_0000_0001_0000u64.wrapping_sub(selected);
+        product ^= (lanes & mask) << i;
     }
-    r as u16
+    (product as u32) ^ ((product >> 32) as u32) << 8
+}
+
+#[inline(always)]
+fn kmul16_ct(a: u16, b: u16) -> u16 {
+    reduce_poly16_31(clmul16_ct(a, b).into())
+}
+
+// Squaring in characteristic two doubles every monomial's degree.
+#[inline(always)]
+fn spread16(a: u16) -> u32 {
+    let mut x = u32::from(a);
+    x = (x | (x << 8)) & 0x00ff_00ff;
+    x = (x | (x << 4)) & 0x0f0f_0f0f;
+    x = (x | (x << 2)) & 0x3333_3333;
+    (x | (x << 1)) & 0x5555_5555
+}
+
+#[inline(always)]
+fn ksq16_ct(a: u16) -> u16 {
+    reduce_poly16_31(spread16(a).into())
+}
+
+// Fold Z² = Z + x^11 before reducing either coefficient modulo POLY16.
+#[inline(always)]
+fn reduce_k32(p00: u32, p11: u32, high: u32) -> u32 {
+    let lo = reduce_poly16_42(u64::from(p00) ^ (u64::from(p11) << 11));
+    let hi = reduce_poly16_31(high.into());
+    u32::from(lo) | (u32::from(hi) << 16)
+}
+
+#[inline(always)]
+fn ksq32_ct(a: u32) -> u32 {
+    let p11 = spread16((a >> 16) as u16);
+    reduce_k32(spread16(a as u16), p11, p11)
+}
+
+#[inline]
+fn kmul32_ct(a: u32, b: u32) -> u32 {
+    let (a0, a1) = (a as u16, (a >> 16) as u16);
+    let (b0, b1) = (b as u16, (b >> 16) as u16);
+    let p00 = clmul16_ct(a0, b0);
+    let p11 = clmul16_ct(a1, b1);
+    let sum = clmul16_ct(a0 ^ a1, b0 ^ b1);
+    // The cross term plus p11 is just sum XOR p00.
+    reduce_k32(p00, p11, sum ^ p00)
+}
+
+// Given t_n = a^(2^n - 1), form t_2n, then t_(2n+1). The final
+// square gives a^(2^m - 2), including zero for a = 0.
+#[inline(always)]
+fn inverse_chain<T: Copy, const WIDE: bool>(
+    a: T,
+    sq: impl Fn(T) -> T,
+    mul: impl Fn(T, T) -> T,
+) -> T {
+    let sq3 = |x| sq(sq(sq(x)));
+    let sq7 = |x| sq(sq3(sq3(x)));
+    let t2 = mul(sq(a), a);
+    let t3 = mul(sq(t2), a);
+    let t6 = mul(sq3(t3), t3);
+    let t7 = mul(sq(t6), a);
+    let t14 = mul(sq7(t7), t7);
+    let t15 = mul(sq(t14), a);
+    if WIDE {
+        let t30 = mul(sq(sq7(sq7(t15))), t15);
+        let t31 = mul(sq(t30), a);
+        sq(t31)
+    } else {
+        sq(t15)
+    }
+}
+
+// K_32 inversion no longer needs a K_16 norm inverse.
+#[cfg_attr(not(test), allow(dead_code))]
+fn kinv16_ct(a: u16) -> u16 {
+    inverse_chain::<_, false>(a, ksq16_ct, kmul16_ct)
+}
+
+#[inline]
+fn kinv32_ct(a: u32, mul: impl Fn(u32, u32) -> u32) -> u32 {
+    inverse_chain::<_, true>(a, ksq32_ct, mul)
 }
 
 impl KTables {
     fn build() -> Self {
-        let mut exp16: Box<[u16; 131072]> =
-            vec![0u16; 131072].into_boxed_slice().try_into().unwrap();
-        let mut log16: Box<[u16; 65536]> = vec![0u16; 65536].into_boxed_slice().try_into().unwrap();
-        let exp_ref: &mut [u16; 131072] = &mut exp16;
-        let log_ref: &mut [u16; 65536] = &mut log16;
-        let mut v: u16 = 1;
-        for i in 0..65535usize {
-            exp_ref[i] = v;
-            exp_ref[i + 65535] = v;
-            log_ref[v as usize] = i as u16;
-            v = mul16_slow(v as u32, GEN16 as u32);
-        }
-        let mut mul_c32: Box<[u16; 65536]> =
-            vec![0u16; 65536].into_boxed_slice().try_into().unwrap();
-        let lc32 = log_ref[C32 as usize] as usize;
-        for a in 1..65536usize {
-            let la = log_ref[a] as usize;
-            mul_c32[a] = exp_ref[la + lc32];
-        }
-
-        let kmul16_t = |a: u16, b: u16| -> u16 {
-            if a == 0 || b == 0 {
-                0
-            } else {
-                exp_ref[log_ref[a as usize] as usize + log_ref[b as usize] as usize]
-            }
-        };
-        let kmul32_t = |a: u32, b: u32| -> u32 {
-            let a0 = (a & 0xFFFF) as u16;
-            let a1 = (a >> 16) as u16;
-            let b0 = (b & 0xFFFF) as u16;
-            let b1 = (b >> 16) as u16;
-            let p0 = kmul16_t(a0, b0);
-            let p1 = kmul16_t(a1, b1);
-            let p2 = kmul16_t(a0 ^ a1, b0 ^ b1);
-            let lo = p0 ^ mul_c32[p1 as usize];
-            let hi = p2 ^ p0;
-            (lo as u32) | ((hi as u32) << 16)
-        };
-        let kinv32_t = |a: u32| -> u32 {
-            debug_assert!(a != 0);
-            let a0 = (a & 0xFFFF) as u16;
-            let a1 = (a >> 16) as u16;
-            let n = kmul16_t(a0, a0) ^ kmul16_t(a0, a1) ^ mul_c32[kmul16_t(a1, a1) as usize];
-            debug_assert!(n != 0);
-            let n_inv = exp_ref[65535 - log_ref[n as usize] as usize];
-            let lo = kmul16_t(a0 ^ a1, n_inv);
-            let hi = kmul16_t(a1, n_inv);
-            (lo as u32) | ((hi as u32) << 16)
-        };
-
         let mut what_basis = [[0u32; 22]; 21];
-        let mut cur = [0u32; 22];
-        for j in 0..22 {
-            cur[j] = 1u32 << j;
-        }
-        for i in 0..21 {
-            let inv_vi = kinv32_t(cur[i]);
-            for j in 0..22 {
-                what_basis[i][j] = kmul32_t(cur[j], inv_vi);
-            }
-            for j in 0..22 {
-                let y = what_basis[i][j];
-                cur[j] = kmul32_t(y, y) ^ y;
+        let mut cur: [u32; 22] = core::array::from_fn(|j| 1 << j);
+        for (i, row) in what_basis.iter_mut().enumerate() {
+            let inv_vi = kinv32_ct(cur[i], kmul32_ct);
+            for (basis, value) in row.iter_mut().zip(&mut cur) {
+                *basis = kmul32_ct(*value, inv_vi);
+                *value = ksq32_ct(*basis) ^ *basis;
             }
         }
 
-        let eval_what_t = |i: usize, x: u32| -> u32 {
-            let mut acc = 0u32;
-            for b in i..22 {
-                if ((x >> b) & 1) != 0 {
-                    acc ^= what_basis[i][b];
-                }
-            }
-            acc
-        };
-
-        let mut tw_h = Vec::with_capacity(H_LOG);
-        for i in 0..H_LOG {
-            let step = 1usize << i;
-            let blocks = H_SIZE / (2 * step);
-            let mut row = Vec::with_capacity(blocks);
-            for b in 0..blocks {
-                let off = (b * 2 * step) as u32;
-                row.push(eval_what_t(i, off));
-            }
-            tw_h.push(row);
-        }
-
-        Self {
-            exp16,
-            log16,
-            mul_c32,
+        let mut tables = Self {
             what_basis,
-            tw_h,
+            tw_h: Vec::with_capacity(H_LOG),
             tw_l: OnceLock::new(),
+        };
+        for i in 0..H_LOG {
+            let row = (0..H_SIZE)
+                .step_by(2 << i)
+                .map(|off| tables.eval_what(i, off as u32))
+                .collect();
+            tables.tw_h.push(row);
         }
+        tables
     }
 
     #[inline]
@@ -181,33 +187,12 @@ impl KTables {
 
     #[inline(always)]
     pub fn kmul16(&self, a: u16, b: u16) -> u16 {
-        if a == 0 || b == 0 {
-            0
-        } else {
-            unsafe {
-                let la = *self.log16.get_unchecked(a as usize) as usize;
-                let lb = *self.log16.get_unchecked(b as usize) as usize;
-                *self.exp16.get_unchecked(la + lb)
-            }
-        }
+        kmul16_ct(a, b)
     }
 
     #[inline(always)]
     pub fn kmul_portable(&self, a: u32, b: u32) -> u32 {
-        if a == 0 || b == 0 {
-            return 0;
-        }
-        let a0 = (a & 0xFFFF) as u16;
-        let a1 = (a >> 16) as u16;
-        let b0 = (b & 0xFFFF) as u16;
-        let b1 = (b >> 16) as u16;
-        let p0 = self.kmul16(a0, b0);
-        let p1 = self.kmul16(a1, b1);
-        let p2 = self.kmul16(a0 ^ a1, b0 ^ b1);
-        let h = (p1 >> 5) as u32;
-        let lo = p0 ^ (((p1 as u32) << 11) ^ h ^ (h << 1) ^ (h << 3) ^ (h << 5)) as u16;
-        let hi = p2 ^ p0;
-        (lo as u32) | ((hi as u32) << 16)
+        kmul32_ct(a, b)
     }
 
     /// Branchless constant-time K_32 multiply via PCLMULQDQ (x86_64) or PMULL (aarch64).
@@ -228,31 +213,20 @@ impl KTables {
         self.kmul_portable(a, b)
     }
 
+    /// Only public inputs use the nonzero assertion. The branchless `kinv16_ct` and `kinv32_ct` chains are total and map 0 to 0.
     #[inline(always)]
     pub fn kinv(&self, a: u32) -> u32 {
         assert!(a != 0, "division by zero in GF(2^32)");
-        let a0 = (a & 0xFFFF) as u16;
-        let a1 = (a >> 16) as u16;
-        let n =
-            self.kmul16(a0, a0) ^ self.kmul16(a0, a1) ^ self.mul_c32[self.kmul16(a1, a1) as usize];
-        let n_inv = self.exp16[65535 - self.log16[n as usize] as usize];
-        let lo = self.kmul16(a0 ^ a1, n_inv);
-        let hi = self.kmul16(a1, n_inv);
-        (lo as u32) | ((hi as u32) << 16)
+        kinv32_ct(a, |x, y| self.kmul(x, y))
     }
 
     #[inline(always)]
     pub fn eval_what(&self, i: usize, x: u32) -> u32 {
         let mut acc = 0u32;
-        let row = &self.what_basis[i];
-        let mut rem = x >> i;
-        let mut b = i;
-        while rem != 0 {
-            if (rem & 1) != 0 {
-                acc ^= row[b];
-            }
-            rem >>= 1;
-            b += 1;
+        for (b, &basis) in self.what_basis[i].iter().enumerate().skip(i) {
+            // Keep LLVM from turning a masked load into a conditional load.
+            let mask = 0u32.wrapping_sub((x >> b) & 1);
+            acc ^= basis & core::hint::black_box(mask);
         }
         acc
     }
@@ -500,10 +474,7 @@ impl KTables {
     /// Evaluate Novel Polynomial Basis vector X_0(x)..X_{len-1}(x) in K = GF(2^32).
     pub fn novel_basis_evals(&self, x: u32, len: usize, out: &mut [u32]) {
         debug_assert!(out.len() >= len);
-        let mut w = [0u32; 21];
-        for i in 0..21 {
-            w[i] = self.eval_what(i, x);
-        }
+        let w: [u32; 21] = core::array::from_fn(|i| self.eval_what(i, x));
         out[0] = 1;
         for j in 1..len {
             let lsb = j.trailing_zeros() as usize;
@@ -539,7 +510,7 @@ fn product3(a: &[u32], b: &[u32], kt: &KTables) -> [u32; 5] {
 }
 
 // Karatsuba in characteristic two. The two levels split 12 into 6 and 6
-// into 3, requiring 54 base-field multiplications for dense elements.
+// into 3, requiring 54 base-field multiplications for every input.
 #[inline]
 fn split_product<const HALF: usize, const PART: usize, const TOTAL: usize>(
     a: &[u32],
@@ -589,16 +560,19 @@ impl E {
 
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
-        self.c == [0u32; 12]
+        let mut bits = 0;
+        for limb in self.c {
+            bits |= limb;
+        }
+        bits == 0
     }
 
     #[inline(always)]
+    #[allow(clippy::should_implement_trait)] // Preserve the existing field API.
     pub fn add(self, rhs: E) -> E {
-        let mut out = [0u32; 12];
-        for i in 0..12 {
-            out[i] = self.c[i] ^ rhs.c[i];
+        E {
+            c: core::array::from_fn(|i| self.c[i] ^ rhs.c[i]),
         }
-        E { c: out }
     }
 
     #[inline(always)]
@@ -610,12 +584,6 @@ impl E {
 
     #[inline(always)]
     pub fn scale_k(self, k: u32, kt: &KTables) -> E {
-        if k == 0 {
-            return E::ZERO;
-        }
-        if k == 1 {
-            return self;
-        }
         #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
         {
             if std::arch::is_x86_feature_detected!("pclmulqdq") {
@@ -628,51 +596,9 @@ impl E {
                 return unsafe { self.scale_k_pmull(k) };
             }
         }
-        let b0 = (k & 0xFFFF) as u16;
-        let b1 = (k >> 16) as u16;
-        let b01 = b0 ^ b1;
-        let lb0 = unsafe { *kt.log16.get_unchecked(b0 as usize) } as usize;
-        let lb1 = unsafe { *kt.log16.get_unchecked(b1 as usize) } as usize;
-        let lb01 = unsafe { *kt.log16.get_unchecked(b01 as usize) } as usize;
-        let mut out = [0u32; 12];
-        for i in 0..12 {
-            let a = self.c[i];
-            if a == 0 {
-                continue;
-            }
-            let a0 = (a & 0xFFFF) as u16;
-            let a1 = (a >> 16) as u16;
-            let a01 = a0 ^ a1;
-            let p0 = if a0 != 0 && b0 != 0 {
-                unsafe {
-                    *kt.exp16
-                        .get_unchecked(*kt.log16.get_unchecked(a0 as usize) as usize + lb0)
-                }
-            } else {
-                0
-            };
-            let p1 = if a1 != 0 && b1 != 0 {
-                unsafe {
-                    *kt.exp16
-                        .get_unchecked(*kt.log16.get_unchecked(a1 as usize) as usize + lb1)
-                }
-            } else {
-                0
-            };
-            let p2 = if a01 != 0 && b01 != 0 {
-                unsafe {
-                    *kt.exp16
-                        .get_unchecked(*kt.log16.get_unchecked(a01 as usize) as usize + lb01)
-                }
-            } else {
-                0
-            };
-            let h = (p1 >> 5) as u32;
-            let lo = p0 ^ (((p1 as u32) << 11) ^ h ^ (h << 1) ^ (h << 3) ^ (h << 5)) as u16;
-            let hi = p2 ^ p0;
-            out[i] = (lo as u32) | ((hi as u32) << 16);
+        E {
+            c: self.c.map(|a| kt.kmul_portable(a, k)),
         }
-        E { c: out }
     }
 
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
@@ -681,8 +607,7 @@ impl E {
         let k_u64 = ((k & 0xFFFF) as u64) | (((k >> 16) as u64) << 32);
         let vk = core::arch::x86_64::_mm_cvtsi64_si128(k_u64 as i64);
         let mut out = [0u32; 12];
-        for i in 0..12 {
-            let a = self.c[i];
+        for (dst, a) in out.iter_mut().zip(self.c) {
             let a_u64 = ((a & 0xFFFF) as u64) | (((a >> 16) as u64) << 32);
             let va = core::arch::x86_64::_mm_cvtsi64_si128(a_u64 as i64);
             let p = core::arch::x86_64::_mm_clmulepi64_si128(vk, va, 0x00);
@@ -696,7 +621,7 @@ impl E {
             let p11 = pair[1];
             let r0 = reduce_poly16_42(p00 ^ (p11 << 11));
             let r1 = reduce_poly16_31(pmid ^ p11);
-            out[i] = (r0 as u32) | ((r1 as u32) << 16);
+            *dst = (r0 as u32) | ((r1 as u32) << 16);
         }
         E { c: out }
     }
@@ -724,45 +649,24 @@ impl E {
                 return unsafe { self.mul_pmull(rhs) };
             }
         }
-        // Sparse basis elements remain cheaper with the reference loop.
-        if self.c.iter().filter(|&&v| v != 0).take(3).count() < 3
-            || rhs.c.iter().filter(|&&v| v != 0).take(3).count() < 3
-        {
-            return self.mul_portable(rhs, kt);
-        }
+        self.mul_portable(rhs, kt)
+    }
+
+    /// Fixed-schedule Karatsuba multiplication in E = GF(2^384).
+    pub fn mul_portable(self, rhs: E, kt: &KTables) -> E {
         let product = split_product::<6, 11, 23>(&self.c, &rhs.c, kt, |a, b, kt| {
             split_product::<3, 5, 11>(a, b, kt, product3)
         });
         Self::reduce_product(product)
     }
 
-    /// Portable schoolbook reference multiplication in E = GF(2^384).
-    pub fn mul_portable(self, rhs: E, kt: &KTables) -> E {
-        let mut prod = [0u32; 23];
-        for i in 0..12 {
-            let a = self.c[i];
-            if a == 0 {
-                continue;
-            }
-            for j in 0..12 {
-                let b = rhs.c[j];
-                if b != 0 {
-                    prod[i + j] ^= kt.kmul_portable(a, b);
-                }
-            }
-        }
-        Self::reduce_product(prod)
-    }
-
     #[inline]
     fn reduce_product(mut prod: [u32; 23]) -> E {
         for i in (12..23).rev() {
             let v = prod[i];
-            if v != 0 {
-                prod[i - 12 + 3] ^= v;
-                prod[i - 12 + 1] ^= v;
-                prod[i - 12] ^= kmul_alpha_branchless(v);
-            }
+            prod[i - 12 + 3] ^= v;
+            prod[i - 12 + 1] ^= v;
+            prod[i - 12] ^= kmul_alpha_branchless(v);
         }
         let mut out = [0u32; 12];
         out.copy_from_slice(&prod[..12]);
@@ -776,6 +680,8 @@ impl E {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
     #[inline]
     #[target_feature(enable = "pclmulqdq,sse4.1")]
+    /// # Safety
+    /// The CPU must support PCLMULQDQ and SSE4.1.
     pub unsafe fn mul_pclmul(self, rhs: E) -> E {
         use core::arch::x86_64::{
             _mm_cvtsi128_si64, _mm_extract_epi64, _mm_setzero_si128, _mm_xor_si128,
@@ -819,20 +725,12 @@ impl E {
     }
 
     #[inline(always)]
-    pub fn sq(self, kt: &KTables) -> E {
+    pub fn sq(self, _kt: &KTables) -> E {
         let mut prod = [0u32; 23];
         for i in 0..12 {
-            prod[2 * i] = kt.kmul(self.c[i], self.c[i]);
+            prod[2 * i] = ksq32_ct(self.c[i]);
         }
-        for i in (12..23).rev() {
-            let v = prod[i];
-            prod[i - 12 + 3] ^= v;
-            prod[i - 12 + 1] ^= v;
-            prod[i - 12] ^= kmul_alpha_branchless(v);
-        }
-        let mut out = [0u32; 12];
-        out.copy_from_slice(&prod[..12]);
-        E { c: out }
+        Self::reduce_product(prod)
     }
 
     /// Frobenius map x -> x^{2^{32*steps}} in E = GF(2^384).
@@ -845,6 +743,7 @@ impl E {
     }
 
     /// Itoh-Tsujii inversion in E / K_32 (deg 12): 6 E::mul + 11 Frobenius maps + 1 K_32::inv.
+    /// Only public inputs use the nonzero assertion. The branchless `kinv16_ct` and `kinv32_ct` chains are total and map 0 to 0.
     pub fn inv(self, kt: &KTables) -> E {
         assert!(!self.is_zero(), "division by zero in GF(2^384)");
         let p2 = self.mul(self.pow_q(1, kt), kt); // exp 0,1
@@ -883,10 +782,6 @@ fn reduce_poly16_31(mut w: u64) -> u16 {
     ((w & 0xFFFF) ^ h3 ^ (h3 << 1) ^ (h3 << 3) ^ (h3 << 5)) as u16
 }
 
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(feature = "portable")
-))]
 #[inline(always)]
 fn reduce_poly16_42(mut w: u64) -> u16 {
     let h1 = w >> 32;
@@ -996,9 +891,7 @@ unsafe fn karatsuba12_pmull(a: &[u64; 12], b: &[u64; 12], out: &mut [u128; 23]) 
     karatsuba6_pmull(&a_lo, &b_lo, &mut z0);
     karatsuba6_pmull(&a_hi, &b_hi, &mut z2);
     karatsuba6_pmull(&a_sum, &b_sum, &mut z1);
-    for i in 0..6 {
-        out[i] = z0[i];
-    }
+    out[..6].copy_from_slice(&z0[..6]);
     for i in 0..5 {
         out[6 + i] = z0[6 + i] ^ z1[i] ^ z0[i] ^ z2[i];
     }
@@ -1017,21 +910,22 @@ impl E {
     unsafe fn scale_k_pmull(self, k: u32) -> E {
         let k_u64 = ((k & 0xFFFF) as u64) | (((k >> 16) as u64) << 32);
         let mut out = [0u32; 12];
-        for i in 0..12 {
-            let a = self.c[i];
+        for (dst, a) in out.iter_mut().zip(self.c) {
             let a_u64 = ((a & 0xFFFF) as u64) | (((a >> 16) as u64) << 32);
             let p = pmull64(k_u64, a_u64);
             let lo64 = p as u64;
             let hi64 = (p >> 64) as u64;
             let r0 = reduce_poly16_42((lo64 & 0x7FFF_FFFF) ^ (hi64 << 11));
             let r1 = reduce_poly16_31((lo64 >> 32) ^ hi64);
-            out[i] = (r0 as u32) | ((r1 as u32) << 16);
+            *dst = (r0 as u32) | ((r1 as u32) << 16);
         }
         E { c: out }
     }
 
     #[inline]
     #[target_feature(enable = "aes")]
+    /// # Safety
+    /// The CPU must support the ARM AES/PMULL extension.
     pub unsafe fn mul_pmull(self, rhs: E) -> E {
         let mut pa = [0u64; 12];
         let mut pb = [0u64; 12];
@@ -1204,9 +1098,7 @@ unsafe fn karatsuba12_clmul(
     karatsuba6_clmul(&a_lo, &b_lo, &mut z0);
     karatsuba6_clmul(&a_hi, &b_hi, &mut z2);
     karatsuba6_clmul(&a_sum, &b_sum, &mut z1);
-    for i in 0..6 {
-        out[i] = z0[i];
-    }
+    out[..6].copy_from_slice(&z0[..6]);
     for i in 0..5 {
         out[i + 6] = _mm_xor_si128(_mm_xor_si128(z0[i + 6], z1[i]), _mm_xor_si128(z0[i], z2[i]));
     }
@@ -1217,9 +1109,7 @@ unsafe fn karatsuba12_clmul(
             _mm_xor_si128(z0[i + 6], z2[i + 6]),
         );
     }
-    for i in 5..11 {
-        out[i + 12] = z2[i];
-    }
+    out[17..].copy_from_slice(&z2[5..]);
 }
 
 /// Evaluate eq(r, x) for all x in {0,1}^m with big-endian bit order.
@@ -1252,15 +1142,17 @@ pub fn eq_eval_point(r: &[E], bits_msb: usize, kt: &KTables) -> E {
     let mut acc = E::one();
     let one = E::one();
     let n = r.len();
-    for i in 0..n {
+    for (i, &ri) in r.iter().enumerate() {
         let bit = (bits_msb >> (n - 1 - i)) & 1;
-        let f = if bit == 1 { r[i] } else { one.add(r[i]) };
+        let f = if bit == 1 { ri } else { one.add(ri) };
         acc = acc.mul(f, kt);
     }
     acc
 }
 
 /// 4-bit nibble lookup table for Ring-Switching linear map over E = GF(2^384) (384 bits = 96 nibbles, 72 KiB).
+/// Applied only to public Fiat-Shamir verifier challenges and their public
+/// derivatives. The nibble indices are public, never witness secrets.
 pub struct RingSwitchLinearMap {
     table: Vec<[E; 16]>, // length 96
 }
@@ -1269,13 +1161,12 @@ impl RingSwitchLinearMap {
     pub fn new(w_rs: &[E]) -> Self {
         assert_eq!(w_rs.len(), 384);
         let mut table = vec![[E::ZERO; 16]; 96];
-        for nib in 0..96 {
+        for (nib, slot) in table.iter_mut().enumerate() {
             let base = nib * 4;
             let e0 = w_rs[base];
             let e1 = w_rs[base + 1];
             let e2 = w_rs[base + 2];
             let e3 = w_rs[base + 3];
-            let slot = &mut table[nib];
             slot[0] = E::ZERO;
             slot[1] = e0;
             slot[2] = e1;
@@ -1295,28 +1186,18 @@ impl RingSwitchLinearMap {
     pub fn apply(&self, z: E) -> E {
         #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
         {
-            return unsafe { self.apply_sse2(z) };
+            unsafe { self.apply_sse2(z) }
         }
         #[cfg(any(not(target_arch = "x86_64"), feature = "portable"))]
         {
-            let mut acc = [0u32; 12];
-            for v in 0..12 {
-                let w = z.c[v];
-                if w != 0 {
-                    let base = v * 8;
-                    for s in 0..8 {
-                        let nib = ((w >> (s * 4)) & 0xF) as usize;
-                        if nib != 0 {
-                            let row =
-                                unsafe { &self.table.get_unchecked(base + s).get_unchecked(nib).c };
-                            for i in 0..12 {
-                                acc[i] ^= row[i];
-                            }
-                        }
-                    }
+            let mut acc = E::ZERO;
+            for (v, w) in z.c.into_iter().enumerate() {
+                for s in 0..8 {
+                    let nib = ((w >> (s * 4)) & 0xF) as usize;
+                    acc.add_assign(self.table[v * 8 + s][nib]);
                 }
             }
-            E { c: acc }
+            acc
         }
     }
 
@@ -1332,15 +1213,13 @@ impl RingSwitchLinearMap {
         let tbl = self.table.as_ptr();
         for v in 0..12 {
             let w = z.c[v];
-            if w != 0 {
-                let base = v * 8;
-                for s in 0..8 {
-                    let nib = ((w >> (s * 4)) & 0xF) as usize;
-                    let ptr = (*tbl.add(base + s)).as_ptr().add(nib) as *const __m128i;
-                    a0 = _mm_xor_si128(a0, _mm_loadu_si128(ptr));
-                    a1 = _mm_xor_si128(a1, _mm_loadu_si128(ptr.add(1)));
-                    a2 = _mm_xor_si128(a2, _mm_loadu_si128(ptr.add(2)));
-                }
+            let base = v * 8;
+            for s in 0..8 {
+                let nib = ((w >> (s * 4)) & 0xF) as usize;
+                let ptr = (*tbl.add(base + s)).as_ptr().add(nib) as *const __m128i;
+                a0 = _mm_xor_si128(a0, _mm_loadu_si128(ptr));
+                a1 = _mm_xor_si128(a1, _mm_loadu_si128(ptr.add(1)));
+                a2 = _mm_xor_si128(a2, _mm_loadu_si128(ptr.add(2)));
             }
         }
         let mut out = E::ZERO;
@@ -1355,6 +1234,252 @@ impl RingSwitchLinearMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn random_words() -> impl FnMut() -> u32 {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u32
+        }
+    }
+
+    // Test-only schoolbook arithmetic, reducing after each shift.
+    fn mul16_slow(a: u16, mut b: u16) -> u16 {
+        let mut a = u32::from(a);
+        let mut r = 0;
+        while b != 0 {
+            if b & 1 != 0 {
+                r ^= a;
+            }
+            a <<= 1;
+            if a & 0x10000 != 0 {
+                a ^= POLY16;
+            }
+            b >>= 1;
+        }
+        r as u16
+    }
+
+    fn mul32_slow(a: u32, b: u32) -> u32 {
+        let (a0, a1) = (a as u16, (a >> 16) as u16);
+        let (b0, b1) = (b as u16, (b >> 16) as u16);
+        let z2 = mul16_slow(a1, b1);
+        let lo = mul16_slow(a0, b0) ^ mul16_slow(C32, z2);
+        let hi = mul16_slow(a0, b1) ^ mul16_slow(a1, b0) ^ z2;
+        u32::from(lo) | (u32::from(hi) << 16)
+    }
+
+    fn pow_slow<T: Copy + From<u8>>(mut a: T, mut exp: u32, mul: fn(T, T) -> T) -> T {
+        let mut result = T::from(1);
+        while exp != 0 {
+            if exp & 1 != 0 {
+                result = mul(result, a);
+            }
+            a = mul(a, a);
+            exp >>= 1;
+        }
+        result
+    }
+
+    #[test]
+    fn exhaustive_k16() {
+        let kt = k_tables();
+        let mut edges = vec![0, 1, u16::MAX, GEN16, C32];
+        edges.extend((0..16).map(|i| 1u16 << i));
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(kt.kmul16(a, b), mul16_slow(a, b));
+            }
+        }
+        let mut next = random_words();
+        for a in 0..=u16::MAX {
+            let b = next() as u16;
+            assert_eq!(kt.kmul16(a, b), mul16_slow(a, b));
+            assert_eq!(ksq16_ct(a), mul16_slow(a, a));
+            let inv = kinv16_ct(a);
+            assert_eq!(inv, pow_slow(a, 65534, mul16_slow));
+            if a == 0 {
+                assert_eq!(inv, 0);
+            } else {
+                assert_eq!(kt.kmul16(a, inv), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn differential_k32() {
+        let kt = k_tables();
+        let mut edges = vec![0, 1, 0xffff, 0xffff_0000, 0x8000_0001, E_ALPHA, u32::MAX];
+        edges.extend((0..32).map(|i| 1u32 << i));
+        let mut next = random_words();
+        let pairs = edges
+            .iter()
+            .flat_map(|&a| edges.iter().map(move |&b| (a, b)));
+        for (a, b) in pairs.chain((0..4096).map(|_| (next(), next()))) {
+            let expected = mul32_slow(a, b);
+            assert_eq!(kt.kmul_portable(a, b), expected);
+            assert_eq!(kt.kmul(a, b), expected);
+            assert_eq!(ksq32_ct(a), mul32_slow(a, a));
+            let inv = pow_slow(a, u32::MAX - 1, mul32_slow);
+            assert_eq!(kinv32_ct(a, kmul32_ct), inv);
+            if a != 0 {
+                assert_eq!(kt.kinv(a), inv);
+                assert_eq!(kt.kmul(a, kt.kinv(a)), 1);
+            } else {
+                assert_eq!(inv, 0);
+            }
+        }
+    }
+
+    // Horner evaluation in Y reduces one leading term at a time, independently
+    // of both Karatsuba and the production reduction routine.
+    fn mul_e_slow(x: E, y: E) -> E {
+        let mut r = E::ZERO;
+        for a in x.c.into_iter().rev() {
+            let top = r.c[11];
+            r.c.rotate_right(1);
+            r.c[0] = mul32_slow(E_ALPHA, top);
+            r.c[1] ^= top;
+            r.c[3] ^= top;
+            for (dst, b) in r.c.iter_mut().zip(y.c) {
+                *dst ^= mul32_slow(a, b);
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn differential_e384() {
+        let kt = k_tables();
+        let mut next = random_words();
+        let mut edges = vec![
+            E::ZERO,
+            E::one(),
+            E { c: [u32::MAX; 12] },
+            E::from_k(u32::MAX),
+            E::from_k(0xdead_beef).add(E::from_basis_vu(11, 31)),
+        ];
+        edges.extend((0..384).map(|i| E::from_basis_vu(i / 32, i % 32)));
+        let check = |x: E, y: E, k: u32| {
+            let product = mul_e_slow(x, y);
+            assert_eq!(x.mul(y, kt), product);
+            assert_eq!(x.mul_portable(y, kt), product);
+            assert_eq!(x.sq(kt), mul_e_slow(x, x));
+            assert_eq!(x.scale_k(0, kt), E::ZERO);
+            assert_eq!(x.scale_k(1, kt), x);
+            let scaled = E {
+                c: x.c.map(|a| mul32_slow(a, k)),
+            };
+            assert_eq!(x.scale_k(k, kt), scaled);
+            assert_eq!(x.is_zero(), x == E::ZERO);
+            if x != E::ZERO {
+                let inv = x.inv(kt);
+                assert_eq!(x.mul(inv, kt), E::one());
+                assert_eq!(mul_e_slow(x, inv), E::one());
+            }
+            #[cfg(all(target_arch = "x86_64", not(feature = "portable")))]
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                assert_eq!(unsafe { x.scale_k_pclmul(k) }, scaled);
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    assert_eq!(unsafe { x.mul_pclmul(y) }, product);
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", not(feature = "portable")))]
+            if std::arch::is_aarch64_feature_detected!("aes") {
+                assert_eq!(unsafe { x.scale_k_pmull(k) }, scaled);
+                assert_eq!(unsafe { x.mul_pmull(y) }, product);
+            }
+        };
+        for &x in &edges {
+            check(x, E { c: [u32::MAX; 12] }, next());
+        }
+        for _ in 0..1024 {
+            let x = E {
+                c: core::array::from_fn(|_| next()),
+            };
+            let y = E {
+                c: core::array::from_fn(|_| next()),
+            };
+            check(x, y, next());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "division by zero in GF(2^384)")]
+    fn e_inverse_rejects_zero() {
+        E::ZERO.inv(k_tables());
+    }
+
+    #[test]
+    #[should_panic(expected = "division by zero in GF(2^32)")]
+    fn k_inverse_rejects_zero() {
+        k_tables().kinv(0);
+    }
+
+    #[cfg(feature = "prover")]
+    #[test]
+    fn golden_pfsh03_proofs() {
+        use crate::{
+            binius_pcs,
+            wire::{ShieldedTx, ML_DSA_65_PK_BYTES, ML_DSA_65_SIG_BYTES},
+        };
+        use sha2::{Digest, Sha384};
+        use std::{fs, path::Path};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (dir, prefix, minimum) in [("payments", "tx_", 4), ("l1-vectors", "", 8)] {
+            let mut verified = 0;
+            for entry in fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if !name.starts_with(prefix) || !name.ends_with(".bin") {
+                    continue;
+                }
+                let bytes = fs::read(&path).unwrap();
+                let (tx, terms) = if dir == "payments" {
+                    (ShieldedTx::from_bytes(&bytes), None)
+                } else {
+                    // PqPayment::parts: only shield/top-up carry a public
+                    // account, sequence, key and outer authorization signature.
+                    assert_eq!(&bytes[..5], b"PFPQ\x01", "{name}");
+                    let auth = usize::from(bytes[71]);
+                    assert_eq!(auth, usize::from(bytes[6] == 1), "{name}");
+                    let end = 72 + auth * (20 + 8 + ML_DSA_65_PK_BYTES);
+                    let inner = &bytes[end + auth * ML_DSA_65_SIG_BYTES..];
+                    (ShieldedTx::from_l1_inner(inner), Some(&bytes[..end]))
+                };
+                let tx = tx.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut statement = tx.statement();
+                if let Some(terms) = terms {
+                    // Mirror Terms::statement_context with the disposable chain
+                    // from crates/privacy_binius/tests/l1_vectors.rs. The outer
+                    // signature is excluded from the statement digest.
+                    let id = b"postfiat-pfsh02-m1-disposable";
+                    let genesis = hex::decode(concat!(
+                        "e9c735eecfc4550f152330b52f782de84eea2aa7d59dc7e9",
+                        "e317718ed2ba28473854f0cb7c6c972f7f2825ba944b72e8"
+                    ))
+                    .unwrap();
+                    statement.tx_ctx = Sha384::new()
+                        .chain_update(b"PFT-SH-L1-CONTEXT-V1")
+                        .chain_update((id.len() as u64).to_le_bytes())
+                        .chain_update(id)
+                        .chain_update(genesis)
+                        .chain_update(1u32.to_le_bytes())
+                        .chain_update(b"PFT-PQ-SHIELDED-POOL-V1")
+                        .chain_update(terms)
+                        .chain_update(statement.tx_ctx)
+                        .finalize()
+                        .into();
+                }
+                binius_pcs::verify(&statement, &tx.proof).unwrap_or_else(|e| panic!("{name}: {e}"));
+                verified += 1;
+            }
+            assert!(verified >= minimum, "missing golden fixtures in {dir}");
+        }
+    }
 
     #[test]
     fn test_field_e384_pclmul_and_streaming_antt() {
@@ -1376,24 +1501,6 @@ mod tests {
         let a_inv = a.inv(kt);
         assert_eq!(a.mul(a_inv, kt), E::one());
 
-        // 1000 random PCLMULQDQ vs portable equivalence checks
-        let mut s = 0x1234_5678_9ABC_DEF0u64;
-        let mut next_u32 = || -> u32 {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s as u32
-        };
-        for _ in 0..1000 {
-            let x = E {
-                c: core::array::from_fn(|_| next_u32()),
-            };
-            let y = E {
-                c: core::array::from_fn(|_| next_u32()),
-            };
-            assert_eq!(x.mul(y, kt), x.mul_portable(y, kt));
-        }
-
         // Streaming 1024-point coset ANTT on H=V_9 (512 pts) + deg-565 ZK padding -> L = 0x00200000 + V_21
         let mut w_h: Vec<u32> = (0..H_SIZE)
             .map(|i| (i as u32).wrapping_mul(0x1337_BEEF) ^ 0x4242_0017)
@@ -1402,8 +1509,8 @@ mod tests {
         kt.antt_inverse_h_k(&mut w_h);
         let mut coeffs = vec![0u32; 565];
         coeffs[..H_SIZE].copy_from_slice(&w_h);
-        for j in H_SIZE..565 {
-            coeffs[j] = (j as u32).wrapping_mul(0x7331_CAFE) ^ 0x9191_0001;
+        for (j, coeff) in coeffs.iter_mut().enumerate().skip(H_SIZE) {
+            *coeff = (j as u32).wrapping_mul(0x7331_CAFE) ^ 0x9191_0001;
         }
         let mut basis = vec![0u32; 565];
         for h in [0usize, 1, 77, 255, 511] {
