@@ -1638,6 +1638,7 @@ pub fn apply_shielded_batch_with_replay(
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,

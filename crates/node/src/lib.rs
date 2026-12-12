@@ -73,7 +73,6 @@ use postfiat_execution::{
     execute_asset_transaction_with_compatibility,
 };
 use postfiat_execution::{
-    apply_asset_orchard_private_primary_issue_route_transition_with_compatibility,
     asset_transaction_destination_addresses, asset_transaction_state_expansion_fee,
     asset_transaction_state_expansion_fee_with_compatibility, asset_transaction_tx_id,
     asset_transaction_weight_bytes, atomic_swap_leg_state_expansion_fee,

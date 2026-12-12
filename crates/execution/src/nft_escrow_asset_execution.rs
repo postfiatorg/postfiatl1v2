@@ -1795,6 +1795,16 @@ impl<'g> AssetExecutionRules<'g> {
         self
     }
 
+    /// Private primary execution also has standalone callers. Resolve the
+    /// same genesis overrides as the public asset dispatcher before use.
+    pub fn with_nav_genesis(mut self, genesis: &Genesis) -> Self {
+        self.navcoin_overlay_guardrails_v1_activation_height = genesis.navcoin_overlay_guardrails_v1_activation_height.or(self.navcoin_overlay_guardrails_v1_activation_height);
+        self.bridge_quorum_policy_v2_activation_height = genesis.bridge_quorum_policy_v2_activation_height.or(self.bridge_quorum_policy_v2_activation_height);
+        self.bridge_cancel_v2_activation_height = genesis.bridge_cancel_v2_activation_height.or(self.bridge_cancel_v2_activation_height);
+        self.navcoin_valuation_scale_v1_activation_height = genesis.navcoin_valuation_scale_v1_activation_height.or(self.navcoin_valuation_scale_v1_activation_height);
+        self
+    }
+
     pub fn navcoin_overlay_guardrails_v1_active(&self, block_height: u64) -> bool {
         self.navcoin_overlay_guardrails_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
@@ -1869,17 +1879,13 @@ fn apply_asset_operation(
         .navcoin_overlay_guardrails_v1_activation_height
         .or(compatibility.navcoin_overlay_guardrails_v1_activation_height)
         .filter(|&gate| gate != 0 && block_height >= gate);
-    let nav = matches!(op, Op::PftlUniswapRedemptionFund(_) | Op::VaultBridgeNavSubscriptionAllocate(_) | Op::NavReserveSubmit(_) | Op::NavReserveAttest(_) | Op::NavReserveChallenge(_)
-        | Op::NavEpochFinalize(_) | Op::NavMintAtNav(_) | Op::NavRedeemAtNav(_)
-        | Op::PftlUniswapPrimarySubscribe(_) | Op::PftlUniswapPrimarySubscribeV2(_)
-        | Op::PftlUniswapPrimaryRedeem(_) | Op::PftlUniswapRouteEpochAdvance(_));
     let bridge = matches!(op, Op::PftlUniswapRouteInit(_) | Op::PftlUniswapRouteInitV2(_)
         | Op::PftlUniswapExportDebit(_) | Op::PftlUniswapRefundSource(_)
         | Op::PftlUniswapDestinationConsume(_) | Op::PftlUniswapReturnImport(_));
     let hardened = compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height);
     if (bridge && hardened
         && !compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height))
-        || (nav && compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+        || (nav_gate.is_some() && nav_overlay::requires_overlay(prior, op)
             && !(compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height)
                 && compatibility.bridge_cancel_v2_active_for_genesis(genesis, block_height)
                 && compatibility.navcoin_valuation_scale_v1_active_for_genesis(genesis, block_height)
@@ -2735,12 +2741,6 @@ fn apply_asset_operation(
             let mut decoded_reserve_public_values = None;
             let mut reserve_overlay_value = 0_u64;
             let mut cutoff_snapshot = None;
-            if nav_gate.is_some() && profile.is_none() {
-                return Err((
-                    "missing_nav_profile",
-                    "NAV requires a registered proof profile".into(),
-                ));
-            }
             if let Some(profile) = &profile {
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH
                     && operation.reserve_accounts.is_empty()
@@ -3148,10 +3148,7 @@ fn apply_asset_operation(
             let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
             if let Some(profile) = &profile {
                 if nav_gate.is_some_and(|gate| packet_submitted_at_height < gate)
-                    && matches!(
-                        profile.verifier_kind.as_str(),
-                        NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 | NAV_PROFILE_VERIFIER_SP1_GROTH16
-                    )
+                    && profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
                 {
                     return Err((
                         "nav_overlay_resubmit_required",
@@ -3225,11 +3222,7 @@ fn apply_asset_operation(
                     }
                 }
             }
-            if let Some(gate) = nav_gate {
-                let profile = profile.as_ref().ok_or((
-                    "missing_nav_profile",
-                    "missing registered profile".to_string(),
-                ))?;
+            if let (Some(gate), Some(profile)) = (nav_gate, profile.as_ref()) {
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 {
                     packet_circulating_supply = nav_overlay::finalize(
                         ledger,
@@ -4320,7 +4313,7 @@ fn apply_asset_operation(
                     "vault_bridge_receipt_count transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_receipt_count(ledger, operation, block_height)
+            apply_vault_bridge_receipt_count(ledger, operation, block_height, nav_gate.is_some())
         }
         AssetTransactionOperation::VaultBridgeMintFromReceipts(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND {
@@ -4378,7 +4371,7 @@ fn apply_asset_operation(
                     "vault_bridge_bucket_impair transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_bucket_impair(ledger, operation, block_height)
+            apply_vault_bridge_bucket_impair(ledger, operation, block_height, nav_gate.is_some())
         }
         AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(operation) => {
             if transaction.unsigned.transaction_kind
@@ -4523,7 +4516,7 @@ fn apply_asset_operation(
                 ledger,
                 operation,
                 block_height,
-                nav_gate.map(|_| block_height),
+                price.map(|_| block_height),
             )
         }
         AssetTransactionOperation::PftlUniswapPrimaryRedeem(operation) => {

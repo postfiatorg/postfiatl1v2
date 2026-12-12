@@ -2883,6 +2883,7 @@ fn apply_governance_batch_internal(
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,

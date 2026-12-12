@@ -2,9 +2,9 @@ pub use BridgeCodecError as FastSwapCodecError;
 pub use BridgeChainDomain as FastSwapChainDomainV1;
 pub use BridgeCommitteeRoot as FastSwapCommitteeRootV1;
 pub use BridgeOpaqueHash48 as FastSwapOpaqueHashV1;
-pub use BRIDGE_MAX_STRING_BYTES as FASTSWAP_MAX_STRING_BYTES;
-pub use BRIDGE_MAX_VALIDATORS as FASTSWAP_MAX_VALIDATORS;
-pub use BRIDGE_MAX_CANONICAL_BYTES as FASTSWAP_MAX_INTENT_BYTES;
+pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
+pub const FASTSWAP_MAX_VALIDATORS: usize = 64;
+pub const FASTSWAP_MAX_STRING_BYTES: usize = 4096;
 
 pub const FASTSWAP_SCHEMA_VERSION_V1: u32 = 1;
 pub const FASTSWAP_SCHEMA_VERSION_ML_DSA_87: u32 = 2;
@@ -1313,11 +1313,7 @@ impl FastSwapIntentV1 {
         let nonce = decoder.array()?;
         let party_0 = decode_party(&mut decoder)?;
         let party_1 = decode_party(&mut decoder)?;
-        // Only a PFA1 suffix can be an authority extension. Leave unrelated
-        // trailing bytes to finish(), including short suffixes on devnet.
-        let owner_authorities = if cfg!(feature = "new-devnet-accounts")
-            && bytes[decoder.offset..].starts_with(b"PFA1")
-        {
+        let owner_authorities = if cfg!(feature = "new-devnet-accounts") && decoder.offset < bytes.len() {
             decoder.expect_fixed(b"PFA1")?;
             let mut role = || {
                 let tag = decoder.u8()?;

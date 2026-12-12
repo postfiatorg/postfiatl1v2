@@ -2192,8 +2192,10 @@ pub(super) fn admission_base_ledger(store: &NodeStore) -> io::Result<LedgerState
         if postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
             .is_some()
         {
+            let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
             crate::state_commitment::checkpoint_nav_parent(
                 store,
+                &chain_tip,
                 &genesis,
                 &governance,
                 &mut ledger,
@@ -5549,8 +5551,10 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,
@@ -5565,7 +5569,6 @@ fn build_transparent_batch_proposal(
         supplied_fastpay_effects,
         false,
     )?;
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -5628,8 +5631,10 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,
@@ -5644,7 +5649,6 @@ fn build_governance_batch_proposal(
         supplied_fastpay_effects,
         false,
     )?;
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)
@@ -5758,8 +5762,18 @@ fn build_shielded_batch_proposal_with_timings(
     let bridge = store.read_bridge()?;
     timings.read_bridge_ms = node_timing_elapsed_ms(stage_start);
 
+    let stage_start = std::time::Instant::now();
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
+    let block_height = chain_tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let parent_hash = chain_tip.block_hash.clone();
+    timings.chain_tip_ms = node_timing_elapsed_ms(stage_start);
+
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,
@@ -5774,15 +5788,6 @@ fn build_shielded_batch_proposal_with_timings(
         supplied_fastpay_effects,
         false,
     )?;
-
-    let stage_start = std::time::Instant::now();
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
-    let block_height = chain_tip
-        .height
-        .checked_add(1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let parent_hash = chain_tip.block_hash.clone();
-    timings.chain_tip_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
     let (proposed_ordered_batches, ordered_history) =
@@ -5873,8 +5878,10 @@ fn build_bridge_batch_proposal(
     let mut bridge = store.read_bridge()?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,
@@ -5892,7 +5899,6 @@ fn build_bridge_batch_proposal(
     let validator_registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
-    let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
         .checked_add(1)

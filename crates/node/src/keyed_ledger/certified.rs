@@ -215,14 +215,21 @@ pub(super) fn execute(
         postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, &parent.governance)
             .filter(|&g| g != 0 && view.height() >= g && !ledger.nav_assets.is_empty())
     {
-        let root = crate::state_commitment::replicated_state_root_v2(
-            genesis,
-            &parent.governance,
-            &ledger,
-            &parent.history,
-            &parent.shielded,
-            &parent.bridge,
-        )?;
+        let cached = verifier.parent_root.lock().unwrap().clone();
+        let root = match cached {
+            Some((id, root)) if id == view.id() => root,
+            // First child after a checkpoint. Use the engine-authenticated
+            // component directly, without rebuilding the keyed ledger.
+            _ => crate::state_commitment::ordered_history_state_root(
+                genesis,
+                &parent.governance,
+                &ledger,
+                &parent.history,
+                &parent.shielded,
+                &parent.bridge,
+                Some(&view.wrapped()),
+            )?,
+        };
         postfiat_execution::checkpoint_nav_cutoff(
             &mut ledger,
             parent.shielded.asset_orchard_balances(),
@@ -447,6 +454,7 @@ pub(super) struct Verifier {
     checkpoint_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, u64>>,
     clock: Mutex<Vec<BlockRecord>>,
+    parent_root: Mutex<Option<(Hash, String)>>,
     origin: (Hash, Domains),
     base: Mutex<Option<(Hash, Domains)>>,
     cursor: Mutex<Option<(Hash, Domains)>>,
@@ -479,6 +487,7 @@ impl Verifier {
             replay_parent: Mutex::new(None),
             checkpoint_parent: Mutex::new(None),
             parents: Mutex::new(BTreeMap::from([(id, 0)])),
+            parent_root: Mutex::new(None),
             clock: Mutex::new(Vec::new()),
             origin: (id, initial),
             base: Mutex::new(None),
@@ -494,6 +503,7 @@ impl Verifier {
             parents: Mutex::new(self.parents.lock().unwrap().clone()),
             base: Mutex::new(self.base.lock().unwrap().clone()),
             cursor: Mutex::new(None),
+            parent_root: Mutex::new(None),
             clock: Mutex::new(self.clock()),
             prepared: Mutex::new(None),
             replay_parent: Mutex::new(self.checkpoint_parent.lock().unwrap().clone()),
@@ -716,6 +726,7 @@ impl Verifier {
             );
             (checked, execution.domains)
         };
+        *self.parent_root.lock().unwrap() = Some((block.id, evidence.block.header.state_root));
         self.parents.lock().unwrap().insert(block.id, block.height);
         *self.cursor.lock().unwrap() = Some((block.id, post));
         Ok(block)

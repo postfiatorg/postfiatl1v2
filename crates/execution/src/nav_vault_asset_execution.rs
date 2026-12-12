@@ -3154,6 +3154,7 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard_and_holds(
         &operation.asset_id,
         block_height,
         source_series_active,
+        compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height),
         source_asset_to_create,
         settlement,
     )? {
@@ -3303,6 +3304,7 @@ fn commit_bridge_receipt_credit_settled(
     family_id: &str,
     block_height: u64,
     source_series_active: bool,
+    allow_recovery: bool,
     source_asset_to_create: Option<AssetDefinition>,
     settlement: BridgeCreditSettlement,
 ) -> Result<Option<postfiat_types::AssetBridgeHoldReceiptEventV1>, (&'static str, String)> {
@@ -3438,7 +3440,8 @@ fn commit_bridge_receipt_credit_settled(
             )?;
         }
     }
-    if bucket_after.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE {
+    let recovering = allow_recovery && bucket_after.status == VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED;
+    if bucket_after.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE && !recovering {
         return Err((
             "vault_bridge_bucket_not_active",
             "vault bridge asset bridge deposit claim requires an active source bucket".to_string(),
@@ -3473,6 +3476,9 @@ fn commit_bridge_receipt_credit_settled(
                 "vault bridge asset bucket outstanding supply would overflow".to_string(),
             )
         })?;
+    if recovering {
+        update_recovery_factor(&mut bucket_after)?;
+    }
     bucket_after.last_updated_height = block_height;
     bucket_after
         .validate()
@@ -3784,6 +3790,7 @@ fn apply_vault_bridge_receipt_count(
     ledger: &mut LedgerState,
     operation: &VaultBridgeReceiptCountOperation,
     block_height: u64,
+    allow_recovery: bool,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -3932,7 +3939,9 @@ fn apply_vault_bridge_receipt_count(
                     .to_string(),
             ));
         }
-        if bucket.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE {
+        if bucket.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
+            && !(allow_recovery && bucket.status == VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED)
+        {
             return Err((
                 "vault_bridge_bucket_not_active",
                 "vault bridge asset receipt counting requires an active source bucket".to_string(),
@@ -3970,6 +3979,9 @@ fn apply_vault_bridge_receipt_count(
 
     ledger.vault_bridge_bucket_states[bucket_index].gross_receipt_atoms = gross_after;
     ledger.vault_bridge_bucket_states[bucket_index].counted_value_atoms = counted_after;
+    if allow_recovery && ledger.vault_bridge_bucket_states[bucket_index].status == VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED {
+        update_recovery_factor(&mut ledger.vault_bridge_bucket_states[bucket_index])?;
+    }
     ledger.vault_bridge_bucket_states[bucket_index].last_updated_height = block_height;
     ledger.vault_bridge_bucket_states[bucket_index]
         .validate()
@@ -5620,9 +5632,8 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
         &operation.reservation_id,
         base_value,
         spread,
-        compatibility
-            .navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
-            .then_some(block_height),
+        (compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+            && nav_overlay::governed(ledger, &nav_asset)).then_some(block_height),
     )?;
     if reservation_refund != 0 {
         credit_issued_asset_balance_from_custody_gated(
@@ -5766,11 +5777,21 @@ pub fn apply_asset_orchard_private_primary_issue_route_transition_with_compatibi
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    apply_private_primary_issue_with_genesis(None, ledger, operation, block_height, compatibility)
+}
+
+pub fn apply_private_primary_issue_with_genesis(
+    genesis: Option<&Genesis>,
+    ledger: &mut LedgerState,
+    operation: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    block_height: u64,
+    compatibility: AssetExecutionRules<'_>,
+) -> Result<(), (&'static str, String)> {
     let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
-    nav_overlay::private_guard(ledger, &route, block_height, compatibility, &[], true)?;
+    nav_overlay::private_guard(genesis, ledger, &route, block_height, compatibility, &[], true)?;
     let v2 = route.v2.as_ref().ok_or_else(|| {
         (
             "pftl_uniswap_v2_required",
@@ -5985,11 +6006,22 @@ pub fn apply_private_primary_redeem_with_inventory(
     compatibility: AssetExecutionRules<'_>,
     orchard: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
+    apply_private_primary_redeem_with_genesis(None, ledger, operation, block_height, compatibility, orchard)
+}
+
+pub fn apply_private_primary_redeem_with_genesis(
+    genesis: Option<&Genesis>,
+    ledger: &mut LedgerState,
+    operation: &AssetOrchardPrivatePrimaryRedeemActionPayload,
+    block_height: u64,
+    compatibility: AssetExecutionRules<'_>,
+    orchard: &[AssetOrchardAssetBalance],
+) -> Result<(), (&'static str, String)> {
     let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     let snapshot =
-        nav_overlay::private_guard(ledger, &route, block_height, compatibility, orchard, false)?;
+        nav_overlay::private_guard(genesis, ledger, &route, block_height, compatibility, orchard, false)?;
     if b23_facility_enabled(&route) {
         return Err(("pftl_uniswap_private_redemption_disabled", "opted-in facilities require public primary redemption with management credit".to_string()));
     }
@@ -6318,9 +6350,8 @@ fn apply_pftl_uniswap_primary_redeem(
         } else {
             spread
         },
-        compatibility
-            .navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
-            .then_some(block_height),
+        (compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+            && nav_overlay::governed(ledger, &nav_asset)).then_some(block_height),
     )?;
     debit_issued_asset_balance(
         ledger,
@@ -8888,10 +8919,24 @@ fn apply_vault_bridge_settlement_accounting(
     Ok(())
 }
 
+// Ingress changes both sides of the ratio on a claim, and only counted
+// value on a recapitalization. Reaching par does not itself clear a halt.
+fn update_recovery_factor(bucket: &mut VaultBridgeBucketState) -> Result<(), (&'static str, String)> {
+    let claims = bucket.allocated_atoms().map_err(|e| ("bad_vault_bridge_bucket", e))?;
+    bucket.impairment_factor_bps = if claims == 0 {
+        10_000
+    } else {
+        vault_bridge_policy::bucket_factor_bps(bucket.counted_value_atoms, claims)
+            .map_err(|e| (e.code(), e.message().to_string()))?
+    };
+    Ok(())
+}
+
 fn apply_vault_bridge_bucket_impair(
     ledger: &mut LedgerState,
     operation: &VaultBridgeBucketImpairOperation,
     block_height: u64,
+    allow_recovery: bool,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -8968,10 +9013,17 @@ fn apply_vault_bridge_bucket_impair(
         ));
     }
 
+    // An authorized repeat at full coverage clears an existing impairment.
+    // Never increase value, clear a pause, or implicitly unhalt NAV here.
+    let restore = allow_recovery && bucket.status == VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED
+        && expected_factor_bps == 10_000
+        && operation.updated_counted_value_atoms == bucket.counted_value_atoms;
     let mut bucket_after = bucket;
     bucket_after.counted_value_atoms = operation.updated_counted_value_atoms;
     bucket_after.impairment_factor_bps = expected_factor_bps;
-    bucket_after.status = if bucket_after.status == VAULT_BRIDGE_BUCKET_STATUS_PAUSED {
+    bucket_after.status = if restore {
+        VAULT_BRIDGE_BUCKET_STATUS_ACTIVE.to_string()
+    } else if bucket_after.status == VAULT_BRIDGE_BUCKET_STATUS_PAUSED {
         VAULT_BRIDGE_BUCKET_STATUS_PAUSED.to_string()
     } else {
         VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED.to_string()
@@ -8985,8 +9037,14 @@ fn apply_vault_bridge_bucket_impair(
     for receipt in ledger.vault_bridge_receipts.iter_mut().filter(|receipt| {
         receipt.asset_id == operation.asset_id && receipt.bucket_id == operation.bucket_id
     }) {
-        if receipt.status != VAULT_BRIDGE_RECEIPT_STATUS_REJECTED
-            && receipt.status != VAULT_BRIDGE_RECEIPT_STATUS_RETIRED
+        if restore {
+            if receipt.status == VAULT_BRIDGE_RECEIPT_STATUS_IMPAIRED && receipt.counted_at_height != 0 {
+                receipt.status = VAULT_BRIDGE_RECEIPT_STATUS_COUNTED.to_string();
+                receipt.validate().map_err(|e| ("bad_vault_bridge_receipt", e))?;
+            }
+        } else if receipt.status == VAULT_BRIDGE_RECEIPT_STATUS_COUNTED
+            || (!allow_recovery && receipt.status != VAULT_BRIDGE_RECEIPT_STATUS_REJECTED
+                && receipt.status != VAULT_BRIDGE_RECEIPT_STATUS_RETIRED)
         {
             receipt.status = VAULT_BRIDGE_RECEIPT_STATUS_IMPAIRED.to_string();
             receipt

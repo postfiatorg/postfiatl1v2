@@ -2236,6 +2236,29 @@ mod tests {
             };
             assert!(!resolve(&governance, 2));
             assert!(resolve(&governance, 3));
+            let other = committee(1, [0x91, 0x92, 0x93, 0xb4]);
+            let mut parallel = ledger.clone();
+            parallel.fastswap_committees.push(other.clone());
+            let kind = format!(
+                "bridge_quorum_v2:{}:{}",
+                bytes_to_hex(&other.domain.committee_root.0),
+                bytes_to_hex(&weights)
+            );
+            let mut both = governance.clone();
+            assert!(commit(&genesis, &mut both, &mut parallel, &kind, 1, 2).accepted);
+            for roster in [&epoch1, &other] {
+                let mut pin = policy.clone();
+                pin.committee_root = pinned(roster);
+                let compat = rules.with_bridge_quorum_bindings(&both);
+                assert_eq!(
+                    postfiat_execution::resolve_ethereum_authority(
+                        &genesis, &parallel, &pin, &compat, 3,
+                    )
+                    .unwrap()
+                    .source,
+                    roster
+                );
+            }
             let mut undated = governance.clone();
             undated.amendment_activation_records.clear();
             assert!(!resolve(&undated, 3));

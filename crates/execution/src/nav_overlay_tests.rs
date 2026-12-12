@@ -28,6 +28,9 @@ struct Chain {
 
 impl Chain {
     fn setup() -> Self {
+        Self::setup_with_allocation(None)
+    }
+    fn setup_with_allocation(retired: Option<u64>) -> Self {
         let (g, mut l, _, redeem) = facility_fixture(true);
         let owner = redeem.owner;
         let id = l.nav_assets[0].asset_id.clone();
@@ -232,8 +235,16 @@ impl Chain {
         old.submitted_at_height = 886;
         old.state = NAV_RESERVE_STATE_FINALIZED.into();
         c.l.nav_reserve_packets.push(old);
+        if let Some(t) = retired {
+            c.allocation(t);
+        }
         c.freeze(960);
-        c.submit(7, 920, 960, 964, 100_000, 101_000).unwrap();
+        let base_assets = if retired.is_some_and(|t| t > 920) {
+            99_900
+        } else {
+            100_000
+        };
+        c.submit(7, 920, 960, 964, base_assets, 101_000).unwrap();
         c.finish(969).unwrap();
         c
     }
@@ -323,6 +334,14 @@ impl Chain {
         Ok(())
     }
     fn tx(&mut self, op: Op, h: u64) -> Check<()> {
+        self.tx_with_rules(op, h, rules())
+    }
+    fn tx_with_rules(
+        &mut self,
+        op: Op,
+        h: u64,
+        compatibility: AssetExecutionCompatibility,
+    ) -> Check<()> {
         let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x63; 32]);
         let tx = signed_asset_transaction(&self.g, &key, op.transaction_kind(), 10, h, op.clone());
         let mut next = self.l.clone();
@@ -332,7 +351,7 @@ impl Chain {
             &mut next,
             &tx,
             h,
-            rules(),
+            compatibility,
             &[],
             &mut vec![],
         )?;
@@ -624,7 +643,11 @@ fn n10_shared_bucket_order_and_orchard_capacity() {
     )
     .unwrap();
     let read = |l: &LedgerState, balances: &[AssetOrchardAssetBalance]| -> Check<String> {
-        let view = project(l, &l.nav_assets[0], 1000, GATE, balances)?;
+        let view = select(
+            project(l, &l.nav_assets[0], 1000, GATE, balances)?,
+            920,
+            1000,
+        )?;
         assert_eq!(row_total(&view.allocations, &view.principals)?, 100);
         nav_overlay_source_root_v2(
             &c.id,
@@ -1118,4 +1141,392 @@ fn n22_claim_survives_refresh_settles_once() {
     let before = c.l.clone();
     assert!(c.tx(settle, 1151).is_err());
     assert_eq!(before, c.l);
+}
+
+#[test]
+fn legacy_prices_survive_overlay_activation() {
+    for kind in [
+        None,
+        Some(NAV_PROFILE_VERIFIER_LEDGER_TRANSPARENT),
+        Some(NAV_PROFILE_VERIFIER_SP1_GROTH16),
+    ] {
+        let mut c = Chain::epoch8();
+        match kind {
+            Some(kind) => c.l.nav_proof_profiles[0].verifier_kind = kind.into(),
+            None => c.l.nav_assets[0].proof_profile = "legacy".into(),
+        }
+        c.l.nav_flow.clear();
+        c.l.nav_cutoff.clear();
+        c.l.nav_assets[0].active_cutoff_snapshot_id = None;
+        let route = &c.l.pftl_uniswap_routes[0];
+        for issue in [true, false] {
+            assert!(
+                private_guard(Some(&c.g), &c.l, route, 1011, rules(), &[], issue)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        c.issue(1012, 10).unwrap();
+        assert!(c.l.pftl_uniswap_source_custody[1]
+            .principal_by_height
+            .is_empty());
+        c.release(1013, 1012);
+        c.redeem(1014, 10, 1).unwrap();
+        let nav = &c.l.nav_assets[0];
+        c.tx(
+            Op::NavRedeemAtNav(NavRedeemAtNavOperation {
+                owner: c.owner.clone(),
+                issuer: nav.issuer.clone(),
+                asset_id: c.id.clone(),
+                amount: V,
+                epoch: 8,
+                reserve_packet_hash: nav.finalized_reserve_packet_hash.clone(),
+            }),
+            1015,
+        )
+        .unwrap();
+        assert_eq!(c.l.nav_redemptions.len(), 1);
+        assert!(c.l.nav_flow.is_empty());
+    }
+}
+
+#[test]
+fn private_price_gate_uses_genesis_first() {
+    let mut c = Chain::epoch8();
+    let route = &c.l.pftl_uniswap_routes[0];
+    c.g.navcoin_overlay_guardrails_v1_activation_height = Some(1200);
+    assert!(
+        private_guard(Some(&c.g), &c.l, route, 1011, rules(), &[], true)
+            .unwrap()
+            .is_none()
+    );
+    c.g.navcoin_overlay_guardrails_v1_activation_height = Some(GATE);
+    let late = rules().with_navcoin_overlay_guardrails_v1_activation_height(Some(1200));
+    assert_eq!(
+        private_guard(Some(&c.g), &c.l, route, 1011, late, &[], true)
+            .unwrap_err()
+            .0,
+        BACKING
+    );
+}
+
+#[test]
+fn excluded_lots_do_not_require_fresh_backing() {
+    for t in [899, 930] {
+        let mut c = Chain::setup_with_allocation(Some(t));
+        c.l.vault_bridge_receipts[0].expires_at_height = 970;
+        c.freeze(1000);
+        assert_eq!(
+            c.submit(8, 920, 1000, 1004, 100_000, 101_000)
+                .unwrap_err()
+                .0,
+            STALE
+        );
+        c.submit(8, 930, 1000, 1004, 101_000, 101_000).unwrap();
+        c.finish(1010).unwrap();
+        assert_eq!(
+            c.l.nav_reserve_packets
+                .last()
+                .unwrap()
+                .consensus_overlay_value,
+            0
+        );
+        assert!(c.l.nav_flow.get(&c.id).unwrap().backing_expiry.is_empty());
+    }
+}
+
+impl Chain {
+    // Start at the finalized Arc evidence boundary, as in setup(). Exercise
+    // the actual receipt, claim and settlement operations from here on.
+    fn deposit(&mut self, amount: u64, expiry: u64, salt: u64) -> VaultBridgeDepositRecord {
+        let mut d = self.l.vault_bridge_deposits[0].clone();
+        let e = &mut d.evidence;
+        e.nonce = format!("{salt:064x}");
+        e.tx_hash = format!("{salt:064x}");
+        e.pftl_recipient = self.owner.clone();
+        e.pftl_recipient_hash = vault_bridge_pftl_recipient_hash(&self.owner).unwrap();
+        e.amount_atoms = amount;
+        e.deposit_id = vault_bridge_deposit_id(e).unwrap();
+        d.evidence_root = vault_bridge_deposit_evidence_root(e).unwrap();
+        d.submitted_at_height = 1001;
+        d.finalized_at_height = 1005;
+        d.expires_at_height = expiry;
+        d.validate().unwrap();
+        self.l.vault_bridge_deposits.push(d.clone());
+        d
+    }
+    fn count(&mut self, d: &VaultBridgeDepositRecord, h: u64) -> Check<()> {
+        let e = &d.evidence;
+        let operator = self.l.nav_assets[1].issuer.clone();
+        self.tx(
+            Op::VaultBridgeReceiptSubmit(VaultBridgeReceiptSubmitOperation {
+                operator: operator.clone(),
+                asset_id: self.family.clone(),
+                source_domain: e.source_domain(),
+                source_asset: e.source_asset_ref(),
+                claim_type: VAULT_BRIDGE_CLAIM_TYPE_BRIDGE_DEPOSIT.into(),
+                amount_atoms: e.amount_atoms,
+                source_tx_or_attestation: e.source_tx_or_attestation(),
+                finality_ref: e.finality_ref(),
+                vault_id: e.vault_id(),
+                policy_hash: d.policy_hash.clone(),
+                expires_at_height: d.expires_at_height,
+                bridge_deposit_evidence: Some(e.clone()),
+            }),
+            h,
+        )?;
+        self.tx(
+            Op::VaultBridgeReceiptCount(VaultBridgeReceiptCountOperation {
+                operator,
+                asset_id: self.family.clone(),
+                receipt_id: self
+                    .l
+                    .vault_bridge_receipts
+                    .last()
+                    .unwrap()
+                    .receipt_id
+                    .clone(),
+                haircut_bps: 0,
+                counted_value_atoms: e.amount_atoms,
+                evidence_root: d.evidence_root.clone(),
+                policy_hash: d.policy_hash.clone(),
+            }),
+            h + 1,
+        )
+    }
+    fn claim_deposit(&mut self, d: &VaultBridgeDepositRecord, h: u64) -> Check<()> {
+        self.tx(
+            Op::VaultBridgeDepositClaim(VaultBridgeDepositClaimOperation {
+                claimer: self.owner.clone(),
+                asset_id: self.family.clone(),
+                evidence_root: d.evidence_root.clone(),
+                policy_hash: d.policy_hash.clone(),
+                route_epoch: 0,
+                recipient: self.owner.clone(),
+                amount_atoms: d.evidence.amount_atoms,
+            }),
+            h,
+        )
+    }
+    fn holder_line(&mut self) {
+        let line = TrustLine::new(
+            self.owner.clone(),
+            self.l.nav_assets[1].issuer.clone(),
+            self.family.clone(),
+            200_000 * V,
+            0,
+        )
+        .unwrap();
+        self.l.trustlines.push(line);
+    }
+    fn set_factor(&mut self, h: u64, value: u64, factor: u64) -> Check<()> {
+        let b = &self.l.vault_bridge_bucket_states[0];
+        self.tx(
+            Op::VaultBridgeBucketImpair(VaultBridgeBucketImpairOperation {
+                operator: self.l.nav_assets[1].issuer.clone(),
+                asset_id: self.family.clone(),
+                bucket_id: b.bucket_id.clone(),
+                updated_counted_value_atoms: value,
+                impairment_factor_bps: factor,
+                reason_hash: "bc".repeat(48),
+                policy_hash: b.policy_hash.clone(),
+            }),
+            h,
+        )
+    }
+}
+
+#[test]
+fn contributing_bucket_recovery_and_independent_settlement() {
+    let mut c = Chain::epoch8();
+    c.holder_line();
+    // A second policy on the same family has independent claims and issuance.
+    let mut profile = c.l.nav_proof_profiles[1].clone();
+    profile.profile_id = "d1".repeat(48);
+    profile.vault_bridge_route_policy_hash = "d2".repeat(48);
+    let policy = profile.vault_bridge_route_policy_hash.clone();
+    c.l.nav_proof_profiles.push(profile);
+    let mut d = c.deposit(50_000 * V, 2200, 11);
+    d.policy_hash = policy;
+    *c.l.vault_bridge_deposits.last_mut().unwrap() = d.clone();
+    c.claim_deposit(&d, 1011).unwrap();
+    let second = c.l.vault_bridge_bucket_states[1].bucket_id.clone();
+    c.l.asset_definitions[3].source_bucket_id = second.clone();
+    let issuer = c.l.nav_assets[1].issuer.clone();
+    let nav = &mut c.l.nav_assets[1];
+    nav.finalized_epoch = 1;
+    nav.finalized_at_height = 1011;
+    nav.finalized_reserve_packet_hash = "ab".repeat(48);
+    nav.nav_per_unit = V;
+    c.tx(
+        Op::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            owner: c.owner.clone(),
+            issuer: issuer.clone(),
+            asset_id: c.family.clone(),
+            bucket_id: second,
+            amount_atoms: 10 * V,
+            epoch: 1,
+            reserve_packet_hash: "ab".repeat(48),
+            destination_ref: format!(
+                "evm-erc20:{}:0x{}",
+                d.evidence.source_chain_id,
+                "44".repeat(20)
+            ),
+        }),
+        1012,
+    )
+    .unwrap();
+    c.set_factor(1013, 25_000 * V, 5000).unwrap();
+    assert!(c.l.nav_assets[0].halted);
+    c.tx(
+        Op::VaultBridgeRedeemSettle(VaultBridgeRedeemSettleOperation {
+            issuer_or_redemption_account: issuer,
+            asset_id: c.family.clone(),
+            redemption_id: c.l.vault_bridge_redemptions[0].redemption_id.clone(),
+            settlement_receipt_hash: "88".repeat(48),
+            settled_atoms: 10 * V,
+            withdrawal_observations: vec![],
+        }),
+        1014,
+    )
+    .unwrap();
+    assert_eq!(c.l.vault_bridge_redemptions[0].settled_atoms, 10 * V);
+    let d = c.deposit(25_000 * V, 2200, 12);
+    c.count(&d, 1015).unwrap();
+    assert_eq!(
+        c.l.vault_bridge_bucket_states[0].impairment_factor_bps,
+        10_000
+    );
+    c.set_factor(1017, 50_000 * V, 10_000).unwrap();
+    assert_eq!(
+        c.l.vault_bridge_bucket_states[0].status,
+        VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
+    );
+    assert_eq!(
+        c.l.vault_bridge_receipts[0].status,
+        VAULT_BRIDGE_RECEIPT_STATUS_COUNTED
+    );
+    assert_eq!(c.l.nav_flow.get(&c.id).unwrap().impaired_at_height, 1013);
+    c.tx(
+        Op::NavHalt(NavHaltOperation {
+            issuer: c.l.nav_assets[0].issuer.clone(),
+            asset_id: c.id.clone(),
+            halted: false,
+            reason: String::new(),
+        }),
+        1018,
+    )
+    .unwrap();
+    assert_eq!(c.redeem(1019, 10, 0).unwrap_err().0, LOSS);
+    c.refresh(1040, 101_000);
+    c.issue(1050, 10).unwrap();
+    assert_eq!(c.flow().credit, u128::from(10 * V));
+}
+
+#[test]
+fn impaired_bucket_accepts_claim_and_resumes_same_series_after_reproof() {
+    let mut c = Chain::epoch8();
+    c.holder_line();
+    let bucket = c.l.vault_bridge_bucket_states[0].bucket_id.clone();
+    c.set_factor(1011, 50_000 * V, 10_000).unwrap();
+    assert!(c.l.nav_assets[0].halted);
+    let fresh = c.deposit(10 * V, 2200, 18);
+    c.claim_deposit(&fresh, 1012).unwrap();
+    assert_eq!(
+        c.l.vault_bridge_bucket_states[0].status,
+        VAULT_BRIDGE_BUCKET_STATUS_IMPAIRED
+    );
+    c.set_factor(1013, 50_010 * V, 10_000).unwrap();
+    c.tx(
+        Op::NavHalt(NavHaltOperation {
+            issuer: c.l.nav_assets[0].issuer.clone(),
+            asset_id: c.id.clone(),
+            halted: false,
+            reason: String::new(),
+        }),
+        1014,
+    )
+    .unwrap();
+    assert_eq!(c.issue(1015, 10).unwrap_err().0, LOSS);
+    c.release(1016, 1015);
+    c.refresh(1040, 101_000);
+    c.issue(1050, 10).unwrap();
+    let flow = c.l.nav_flow.get(&c.id).unwrap();
+    assert!(!flow.impaired);
+    assert!(flow.backing_expiry.contains_key(&bucket));
+    assert_eq!(c.flow().credit, u128::from(10 * V));
+}
+
+#[test]
+fn expired_receipts_admit_fresh_ingress_without_redating_old_claims() {
+    let mut c = Chain::epoch8();
+    c.holder_line();
+    let bucket = c.l.vault_bridge_bucket_states[0].bucket_id.clone();
+    let short = c.deposit(10 * V, 1015, 15);
+    let unchanged = c.l.clone();
+    assert_eq!(c.claim_deposit(&short, 1011).unwrap_err().0, BACKING);
+    assert_eq!(c.l, unchanged);
+    c.l.vault_bridge_receipts[0].expires_at_height = 1012;
+    c.l.nav_flow
+        .get_mut(&c.id)
+        .unwrap()
+        .backing_expiry
+        .insert(bucket.clone(), 1012);
+    let fresh = c.deposit(50_000 * V, 2200, 16);
+    c.count(&fresh, 1013).unwrap();
+    c.claim_deposit(&fresh, 1015).unwrap();
+    assert_eq!(c.l.vault_bridge_receipts[0].expires_at_height, 1012);
+    assert_eq!(
+        active(&c.l, &c.l.nav_assets[0], 1016, GATE, &[])
+            .unwrap_err()
+            .0,
+        STALE
+    );
+
+    // The spent claim no longer contributes once its full release and
+    // matching bucket debit are recorded. Only the fresh receipts qualify.
+    let nav = &mut c.l.nav_assets[1];
+    nav.finalized_epoch = 1;
+    nav.finalized_at_height = 1015;
+    nav.finalized_reserve_packet_hash = "ab".repeat(48);
+    nav.nav_per_unit = V;
+    let issuer = nav.issuer.clone();
+    c.tx(
+        Op::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            owner: c.owner.clone(),
+            issuer: issuer.clone(),
+            asset_id: c.family.clone(),
+            bucket_id: bucket.clone(),
+            amount_atoms: 50_000 * V,
+            epoch: 1,
+            reserve_packet_hash: "ab".repeat(48),
+            destination_ref: format!(
+                "evm-erc20:{}:0x{}",
+                fresh.evidence.source_chain_id,
+                "44".repeat(20)
+            ),
+        }),
+        1016,
+    )
+    .unwrap();
+    c.tx_with_rules(
+        Op::VaultBridgeRedeemSettle(VaultBridgeRedeemSettleOperation {
+            issuer_or_redemption_account: issuer,
+            asset_id: c.family.clone(),
+            redemption_id: c.l.vault_bridge_redemptions[0].redemption_id.clone(),
+            settlement_receipt_hash: "87".repeat(48),
+            settled_atoms: 50_000 * V,
+            withdrawal_observations: vec![],
+        }),
+        1017,
+        rules().with_pfusdc_source_series_activation_height(Some(1017)),
+    )
+    .unwrap();
+    let fresh = c.deposit(10 * V, 2400, 17);
+    c.claim_deposit(&fresh, 1018).unwrap();
+    assert_eq!(
+        c.l.nav_flow.get(&c.id).unwrap().backing_expiry[&bucket],
+        2200
+    );
+    c.issue(1019, 10).unwrap();
 }

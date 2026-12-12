@@ -754,7 +754,7 @@ pub fn resolve_ethereum_authority<'a>(
         .bridge_quorum_policy_v2_activation_height
         .or(compatibility.bridge_quorum_policy_v2_activation_height)
         .ok_or_else(invalid_binding)?;
-    let mut bindings = compatibility
+    let bindings = compatibility
         .bridge_governance
         .ok_or_else(invalid_binding)?
         .bridge_quorum_bindings()
@@ -763,19 +763,26 @@ pub fn resolve_ethereum_authority<'a>(
                 && record.activated_height >= gate
                 && record.activated_height < block_height
         });
-    let (binding, record) = bindings.next().ok_or_else(invalid_binding)?;
-    if bindings.next().is_some()
-        || record.chain_id != genesis.chain_id
-        || record.protocol_version != genesis.protocol_version
-        || record.genesis_hash != crate::genesis_hash(genesis)
-    {
-        return Err(invalid_binding());
+    let mut matched = None;
+    let mut rosters = std::collections::BTreeSet::new();
+    for (binding, record) in bindings {
+        if !rosters.insert(binding.source_root) {
+            return Err(invalid_binding());
+        }
+        let authority = weighted_bridge_authority(genesis, ledger, &binding)?;
+        if authority.weighted.as_ref().map(|c| c.committee_root) != Some(policy.committee_root) {
+            continue;
+        }
+        if matched.is_some()
+            || record.chain_id != genesis.chain_id
+            || record.protocol_version != genesis.protocol_version
+            || record.genesis_hash != crate::genesis_hash(genesis)
+        {
+            return Err(invalid_binding());
+        }
+        matched = Some(authority);
     }
-    let authority = weighted_bridge_authority(genesis, ledger, &binding)?;
-    if authority.weighted.as_ref().map(|c| c.committee_root) != Some(policy.committee_root) {
-        return Err(invalid_binding());
-    }
-    Ok(authority)
+    matched.ok_or_else(invalid_binding)
 }
 
 pub(crate) fn committee_for_policy<'a>(

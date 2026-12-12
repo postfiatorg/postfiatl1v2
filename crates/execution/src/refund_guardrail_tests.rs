@@ -227,6 +227,7 @@ fn check_cancel_guardrails(
             rules,
         );
         assert!(result.accepted, "{result:?}");
+        let mut replay_parent = ledger.clone();
         let mut other = deployment.clone();
         other.route_id = "another-route".into();
         other.handoff_controller = format!("0x{}", "ab".repeat(20));
@@ -312,20 +313,49 @@ fn check_cancel_guardrails(
             }
         };
         let good = build(&topics, &data);
-        let execute = |on: &mut LedgerState, op: PftlUniswapRefundSourceOperation, height: u64| {
+        let sign_refund = |on: &LedgerState, op: PftlUniswapRefundSourceOperation| {
             let seq = on.account(&deployment.operator).unwrap().sequence + 1;
-            let tx = signed_asset_transaction_with_minimum_fee(
+            signed_asset_transaction_with_minimum_fee(
                 genesis,
                 on,
                 operator,
                 PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
                 seq,
                 AssetTransactionOperation::PftlUniswapRefundSource(op),
-            );
-            let mut replay = rules;
-            replay.allow_unverified_pftl_uniswap_bridge_replay = true;
+            )
+        };
+        let mut replay = rules;
+        replay.allow_unverified_pftl_uniswap_bridge_replay = true;
+        let execute = |on: &mut LedgerState, op: PftlUniswapRefundSourceOperation, height: u64| {
+            let tx = sign_refund(on, op);
             crate::execute_asset_transaction_with_compatibility(genesis, on, &tx, height, replay)
         };
+        // No block-root hook or reload on the replay branch between the debit
+        // at 10 and refund at 20. Build the witness on an independent restore.
+        let mut reload: LedgerState =
+            serde_json::from_slice(&serde_json::to_vec(&replay_parent).unwrap()).unwrap();
+        let at_debit = postfiat_bridge::source_receipt_commitment(
+            &reload.pftl_uniswap_receipts.root_at(19).unwrap(), &hash);
+        let mut replay_topics = topics;
+        let mut replay_data = data.clone();
+        if upgraded {
+            replay_data[..32].copy_from_slice(&at_debit);
+        } else {
+            replay_topics[3] = at_debit;
+        }
+        let mut refund = build(&replay_topics, &replay_data);
+        refund.source_receipt_height = Some(19);
+        let mut rejected = replay_parent.clone();
+        assert!(!execute(&mut rejected, good.clone(), 20).accepted);
+        assert_eq!(rejected, replay_parent);
+        let tx = sign_refund(&replay_parent, refund);
+        let replay_same_tx = |on: &mut LedgerState| {
+            crate::execute_asset_transaction_with_compatibility(genesis, on, &tx, 20, replay)
+        };
+        let replayed = replay_same_tx(&mut replay_parent);
+        assert!(replayed.accepted, "{replayed:?}");
+        assert_eq!(replayed, replay_same_tx(&mut reload));
+        assert_eq!(replay_parent, reload);
         let reject = |op, height, expected| {
             let mut before = ledger.clone();
             let receipt = execute(&mut before, op, height);
@@ -694,7 +724,7 @@ fn fill_refund_parent(ledger: &mut LedgerState) {
         row.receipt_hash = postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(&row);
         ledger.append_pftl_receipt(row.clone()).unwrap();
     }
-    assert!(!ledger.pftl_uniswap_receipts.has_parent_coverage(20));
+    assert!(ledger.pftl_uniswap_receipts.has_parent_coverage(20));
     ledger.block_pftl_receipt_root().unwrap();
     assert!(ledger.pftl_uniswap_receipts.has_parent_coverage(20));
 }

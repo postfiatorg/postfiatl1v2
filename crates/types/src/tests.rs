@@ -5022,6 +5022,7 @@ fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
     op.validate().unwrap();
     let complete = op.signing_bytes().unwrap();
     assert_eq!(complete, format!("{legacy}cancelled_height=140\nfinalized_height=152\nsource_receipt_height=12\n").as_bytes());
+    let mut rejected = std::collections::BTreeSet::new();
     for field in 0..3 {
         for change in [None, Some(0), Some(141)] {
             let mut bad = op.clone();
@@ -5036,6 +5037,8 @@ fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
             } else {
                 assert!(bad.signing_bytes().is_err());
                 assert_eq!(bad.validate().unwrap_err(), "pftl_uniswap_cancel_heights_invalid");
+                let bytes = AssetTransactionOperation::PftlUniswapRefundSource(bad).signing_bytes();
+                assert!(!bytes.is_empty() && rejected.insert(bytes));
             }
         }
     }

@@ -140,9 +140,9 @@ struct Index {
     debits: Radix<usize>,
     roots: imbl::OrdMap<u64, Key>,
     height: u64,
-    // Shared only by snapshots of the same receipt prefix. Appending always
-    // detaches the tip, including a second write at the same height.
-    tip: Arc<OnceLock<Result<Key, String>>>,
+    // A memo of the immutable prefix, never a coverage flag. A trial clone
+    // inherits the cached value but cannot populate its parent's cell.
+    tip: OnceLock<Result<Key, String>>,
 }
 
 impl Index {
@@ -381,7 +381,7 @@ impl PftlReceiptHistory {
             }
         }
         if !hashes.is_empty() {
-            index.tip = Arc::new(OnceLock::from(Ok(root(&hashes)?)));
+            index.tip = OnceLock::from(Ok(root(&hashes)?));
         }
         self.index = index;
         Ok(())
@@ -409,13 +409,14 @@ impl PftlReceiptHistory {
             .clone()
     }
 
-    /// A finalized parent always has its last writing block sealed. An open
-    /// tip is permitted only for receipts in the block now being executed.
+    /// Appending the first row of a block saves the previous prefix. A
+    /// replay without an explicit block-end hook can seal it on demand.
     pub fn has_parent_coverage(&self, block: u64) -> bool {
         self.covered()
             && !self.index.reordered
+            && !self.is_empty()
             && (self.index.height == block
-                || (self.index.height < block && self.index.tip.get().is_some_and(Result::is_ok)))
+                || (self.index.height < block && self.block_root().is_ok()))
     }
 
     pub fn root_at(&self, height: u64) -> Option<Key> {
@@ -423,7 +424,7 @@ impl PftlReceiptHistory {
             return None;
         }
         if height >= self.index.height {
-            return self.index.tip.get()?.as_ref().ok().copied();
+            return self.block_root().ok();
         }
         self.index.roots.get_prev(&height).map(|(_, r)| *r)
     }
@@ -469,7 +470,7 @@ impl PftlReceiptHistory {
         if next.height != 0 && receipt.block_height > next.height {
             next.roots.insert(next.height, self.block_root()?);
         }
-        next.tip = Arc::default();
+        next.tip = OnceLock::new();
         next.record(&receipt, self.len(), pins)?;
         #[cfg(feature = "keyed-ledger")]
         self.rows.push(receipt);

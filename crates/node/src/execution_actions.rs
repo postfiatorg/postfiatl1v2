@@ -3623,13 +3623,27 @@ pub(super) fn bridge_amendment_rejection(
             let (Some(g), Some(ledger)) = (genesis, ledger) else {
                 return Some(invalid());
             };
+            let weighted_root = |b: &postfiat_types::BridgeQuorumBinding| {
+                postfiat_execution::weighted_bridge_authority(g, ledger, b)
+                    .ok()?
+                    .weighted
+                    .map(|c| c.committee_root)
+            };
+            let Some(root) = weighted_root(&binding) else {
+                return Some(invalid());
+            };
             if amendment.chain_id != g.chain_id
                 || amendment.genesis_hash != postfiat_execution::genesis_hash(g)
                 || amendment.protocol_version != g.protocol_version
                 || governance.amendments.iter().any(|a| {
-                    a.value == amendment.value && a.kind.starts_with(BRIDGE_QUORUM_V2_PREFIX)
+                    postfiat_types::BridgeQuorumBinding::parse(&a.kind, a.value).is_some_and(
+                        |prior| {
+                            (prior.epoch == binding.epoch
+                                && prior.source_root == binding.source_root)
+                                || weighted_root(&prior) == Some(root)
+                        },
+                    )
                 })
-                || postfiat_execution::weighted_bridge_authority(g, ledger, &binding).is_err()
             {
                 return Some(invalid());
             }

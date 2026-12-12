@@ -119,18 +119,70 @@ fn capacity(
     Ok(())
 }
 
-/// Count each receipt and each external deposit once, across all contributing
-/// buckets. A mixed bucket cannot lend its unverified portion to another lot.
-fn backing(
-    l: &LedgerState,
-    buckets: &BTreeSet<String>,
-    height: u64,
-    orchard: &[AssetOrchardAssetBalance],
-) -> Check<BTreeMap<String, u64>> {
-    let mut ids = BTreeSet::new();
-    let mut deposits = BTreeSet::new();
-    let mut expiry = BTreeMap::new();
-    for id in buckets {
+#[derive(Default)]
+struct BucketRows<'a> {
+    receipts: Vec<&'a VaultBridgeReceipt>,
+    allocations: Vec<&'a VaultBridgeAllocation>,
+}
+
+#[derive(Default)]
+struct BackingIndex<'a> {
+    deposits: BTreeMap<&'a str, Option<&'a VaultBridgeDepositRecord>>,
+    rows: BTreeMap<&'a str, BucketRows<'a>>,
+    conflicts: Vec<Vec<String>>,
+}
+
+impl<'a> BackingIndex<'a> {
+    fn new(l: &'a LedgerState) -> Self {
+        let mut index = Self::default();
+        for d in &l.vault_bridge_deposits {
+            index
+                .deposits
+                .entry(&d.evidence_root)
+                .and_modify(|d| *d = None)
+                .or_insert(Some(d));
+        }
+        for a in &l.vault_bridge_allocations {
+            index
+                .rows
+                .entry(&a.bucket_id)
+                .or_default()
+                .allocations
+                .push(a);
+        }
+        let mut identities = BTreeMap::<_, Vec<_>>::new();
+        for r in l
+            .vault_bridge_receipts
+            .iter()
+            .filter(|r| r.status == VAULT_BRIDGE_RECEIPT_STATUS_COUNTED)
+        {
+            index.rows.entry(&r.bucket_id).or_default().receipts.push(r);
+            identities
+                .entry((None, &r.receipt_id))
+                .or_default()
+                .push(&r.bucket_id);
+            if let Some(e) = &r.bridge_deposit_evidence {
+                identities
+                    .entry((Some(&e.route_binding), &e.deposit_id))
+                    .or_default()
+                    .push(&r.bucket_id);
+            }
+        }
+        for mut group in identities.into_values().filter(|g| g.len() > 1) {
+            group.sort_unstable();
+            index.conflicts.push(group.into_iter().cloned().collect());
+        }
+        index
+    }
+
+    fn bucket(
+        &self,
+        l: &LedgerState,
+        id: &str,
+        height: u64,
+        orchard: &[AssetOrchardAssetBalance],
+    ) -> Check<u64> {
+        let rows = self.rows.get(id).ok_or_else(|| err(BACKING))?;
         let b = l.vault_bridge_bucket(id).ok_or_else(|| err(BACKING))?;
         if b.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
             || b.impairment_factor_bps != 10_000
@@ -148,9 +200,22 @@ fn backing(
         let mut horizon = u64::MAX;
         let mut allocated = 0;
         let mut by_receipt = BTreeMap::new();
-        for a in l.vault_bridge_allocations.iter().filter(|a| {
-            a.bucket_id == *id && a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION
-        }) {
+        let mut claims = BTreeMap::new();
+        let mut stale = false;
+        for &a in &rows.allocations {
+            if a.asset_id != b.asset_id {
+                return Err(err(BACKING));
+            }
+            if a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY && a.created_at_height <= height
+            {
+                claims
+                    .entry((&a.receipt_id, &a.consumer_id))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(a));
+            }
+            if a.purpose != VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION {
+                continue;
+            }
             let remaining = a
                 .amount_atoms
                 .checked_sub(a.released_atoms)
@@ -165,27 +230,27 @@ fn backing(
         if allocated > b.nav_subscription_allocations_atoms {
             return Err(err(BACKING));
         }
-        for r in l
-            .vault_bridge_receipts
-            .iter()
-            .filter(|r| r.bucket_id == *id && r.status == VAULT_BRIDGE_RECEIPT_STATUS_COUNTED)
-        {
+        for &r in &rows.receipts {
             let evidence = r
                 .bridge_deposit_evidence
                 .as_ref()
                 .ok_or_else(|| err(BACKING))?;
             let root = vault_bridge_deposit_evidence_root(evidence).map_err(|_| err(BACKING))?;
-            let mut matches = l
-                .vault_bridge_deposits
-                .iter()
-                .filter(|d| d.evidence_root == root);
-            let d = matches.next().ok_or_else(|| err(BACKING))?;
+            let d = self
+                .deposits
+                .get(root.as_str())
+                .copied()
+                .flatten()
+                .ok_or_else(|| err(BACKING))?;
             let claim = format!("vault_bridge_deposit_claim:{root}");
+            let supply = claims
+                .get(&(&r.receipt_id, &claim))
+                .copied()
+                .flatten()
+                .ok_or_else(|| err(BACKING))?;
+            let subscribed = by_receipt.remove(&r.receipt_id).unwrap_or(0);
             if d.validate().is_err()
                 || r.validate().is_err()
-                || matches.next().is_some()
-                || !ids.insert(&r.receipt_id)
-                || !deposits.insert((&evidence.route_binding, &evidence.deposit_id))
                 || r.asset_id != b.asset_id
                 || r.source_domain != b.source_domain
                 || r.policy_hash != b.policy_hash
@@ -208,23 +273,24 @@ fn backing(
                 || d.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
                 || d.source_proof_hash.is_empty()
                 || d.source_public_values_hash.is_empty()
-                || by_receipt.remove(&r.receipt_id).unwrap_or(0) > r.counted_value_atoms
-                || l.vault_bridge_allocations
-                    .iter()
-                    .filter(|a| {
-                        a.receipt_id == r.receipt_id
-                            && a.bucket_id == *id
-                            && a.asset_id == b.asset_id
-                            && a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY
-                            && a.consumer_id == claim
-                            && a.created_at_height <= height
-                    })
-                    .count()
-                    != 1
+                || subscribed > r.counted_value_atoms
             {
                 return Err(err(BACKING));
             }
-            ensure_vault_bridge_receipt_fresh(profile, r, height)?;
+            if let Err(expired) = ensure_vault_bridge_receipt_fresh(profile, r, height) {
+                // A settled supply receipt can remain in history after its
+                // entire claim has left the bucket. Never refresh its date,
+                // lend its value, or ignore a still-funded subscription.
+                if subscribed != 0
+                    || supply.released_atoms != supply.amount_atoms
+                    || supply.retired_at_height == 0
+                    || supply.retired_at_height > height
+                {
+                    return Err(expired);
+                }
+                stale = true;
+                continue;
+            }
             horizon = horizon.min(r.expires_at_height);
             if profile.max_snapshot_age_blocks != 0 && r.created_at_height != 0 {
                 horizon = horizon.min(
@@ -235,13 +301,42 @@ fn backing(
             }
             counted = sum([counted, r.counted_value_atoms])?;
         }
+        if stale && (counted < b.counted_value_atoms || counted == 0) {
+            return Err(err(STALE));
+        }
         if !by_receipt.is_empty() || counted < b.counted_value_atoms || counted == 0 {
             return Err(err(BACKING));
         }
         capacity(l, b, orchard)?;
-        expiry.insert(id.clone(), horizon);
+        Ok(horizon)
     }
-    Ok(expiry)
+}
+
+fn conflict(group: &[String], buckets: &BTreeSet<String>) -> bool {
+    group
+        .iter()
+        .filter(|id| buckets.contains(*id))
+        .nth(1)
+        .is_some()
+}
+
+fn backing(
+    l: &LedgerState,
+    buckets: &BTreeSet<String>,
+    height: u64,
+    orchard: &[AssetOrchardAssetBalance],
+) -> Check<BTreeMap<String, u64>> {
+    if buckets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let index = BackingIndex::new(l);
+    if index.conflicts.iter().any(|g| conflict(g, buckets)) {
+        return Err(err(BACKING));
+    }
+    buckets
+        .iter()
+        .map(|id| Ok((id.clone(), index.bucket(l, id, height, orchard)?)))
+        .collect()
 }
 
 fn subscriptions<'a>(
@@ -271,12 +366,100 @@ fn allocation_remaining(a: &VaultBridgeAllocation, h: u64, gate: u64) -> Check<u
         .ok_or_else(|| err(ROW))
 }
 
+#[derive(Default)]
+struct RouteActivity<'a> {
+    latest: u64,
+    credits: BTreeSet<u64>,
+    sources: Vec<&'a postfiat_types::PftlUniswapSourceCustody>,
+}
+
+struct ParentIndex<'a> {
+    backing: BackingIndex<'a>,
+    checks: BTreeMap<String, Check<u64>>,
+    activity: BTreeMap<&'a str, RouteActivity<'a>>,
+    routes: BTreeMap<&'a str, Vec<&'a PftlUniswapConsensusRouteState>>,
+    allocations: BTreeMap<&'a str, Vec<&'a VaultBridgeAllocation>>,
+}
+
+impl<'a> ParentIndex<'a> {
+    fn new(l: &'a LedgerState) -> Self {
+        let mut activity = BTreeMap::<&str, RouteActivity>::new();
+        for r in &l.pftl_uniswap_receipts {
+            let credit = match r.transition.as_str() {
+                "primary_subscription" | "private_primary_subscription" | "redemption_funded" => {
+                    true
+                }
+                "primary_redeemed" | "private_primary_redeemed" => false,
+                _ => continue,
+            };
+            let entry = activity.entry(&r.route_id).or_default();
+            entry.latest = entry.latest.max(r.block_height);
+            if credit {
+                entry.credits.insert(r.block_height);
+            }
+        }
+        for s in &l.pftl_uniswap_source_custody {
+            activity.entry(&s.route_id).or_default().sources.push(s);
+        }
+        let mut routes = BTreeMap::<&str, Vec<_>>::new();
+        for r in &l.pftl_uniswap_routes {
+            routes.entry(&r.native_nav_asset_id).or_default().push(r);
+        }
+        let mut allocations = BTreeMap::<&str, Vec<_>>::new();
+        for a in &l.vault_bridge_allocations {
+            if let Some(id) = subscription_asset(a) {
+                allocations.entry(id).or_default().push(a);
+            }
+        }
+        Self {
+            backing: BackingIndex::new(l),
+            checks: BTreeMap::new(),
+            activity,
+            routes,
+            allocations,
+        }
+    }
+}
+
+fn subscription_asset(a: &VaultBridgeAllocation) -> Option<&str> {
+    if a.purpose != VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION {
+        return None;
+    }
+    let id = a
+        .consumer_id
+        .strip_prefix("nav_subscription:")?
+        .split(':')
+        .next()?;
+    nav_subscription_consumer_matches(&a.consumer_id, id).then_some(id)
+}
+
+fn eligible(route: &PftlUniswapConsensusRouteState) -> bool {
+    route
+        .v2
+        .as_ref()
+        .is_some_and(|v| v.route_schema_version == postfiat_types::PFTL_UNISWAP_ROUTE_SCHEMA_V2)
+        && !route.paused
+        && route.live_value_enabled
+}
+
+#[cfg(test)]
 fn project(
     l: &LedgerState,
     nav: &NavTrackedAsset,
     h: u64,
     gate: u64,
     orchard: &[AssetOrchardAssetBalance],
+) -> Check<View> {
+    project_indexed(l, nav, h, gate, orchard, &mut ParentIndex::new(l))
+}
+
+fn project_indexed(
+    l: &LedgerState,
+    nav: &NavTrackedAsset,
+    h: u64,
+    gate: u64,
+    orchard: &[AssetOrchardAssetBalance],
+    index: &mut ParentIndex<'_>,
 ) -> Check<View> {
     let id = &nav.asset_id;
     let mut v = View {
@@ -291,7 +474,7 @@ fn project(
     };
     let mut buckets = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    for a in subscriptions(l, id) {
+    for &a in index.allocations.get(id.as_str()).into_iter().flatten() {
         if !seen.insert(&a.allocation_id) {
             return Err(err(ROW));
         }
@@ -299,16 +482,6 @@ fn project(
         if a.retired_at_height == 0 || n == 0 {
             continue;
         }
-        let receipt = l
-            .vault_bridge_receipt(&a.receipt_id)
-            .ok_or_else(|| err(BACKING))?;
-        if receipt.asset_id != a.asset_id
-            || receipt.bucket_id != a.bucket_id
-            || receipt.status != VAULT_BRIDGE_RECEIPT_STATUS_COUNTED
-        {
-            return Err(err(BACKING));
-        }
-        buckets.insert(a.bucket_id.clone());
         if a.retired_at_height < gate
             || l.nav_flow
                 .get(id)
@@ -316,6 +489,7 @@ fn project(
         {
             continue;
         }
+        buckets.insert(a.bucket_id.clone());
         v.allocations.push(NavOverlayAllocationRowV2 {
             allocation_id: a.allocation_id.clone(),
             asset_id: a.asset_id.clone(),
@@ -328,70 +502,45 @@ fn project(
         });
     }
     let mut sources = BTreeSet::new();
-    for route in l
-        .pftl_uniswap_routes
-        .iter()
-        .filter(|r| r.native_nav_asset_id == *id)
-    {
+    for &route in index.routes.get(id.as_str()).into_iter().flatten() {
         let rid = &route.route_id;
-        if pftl_source_totals(l, rid)?.0 > route.settlement_reserve_atoms {
+        let Some(activity) = index.activity.get(rid.as_str()) else {
+            continue;
+        };
+        if sum(activity.sources.iter().map(|s| s.principal_atoms))? > route.settlement_reserve_atoms
+        {
             return Err(err(BACKING));
         }
-        let mut latest = 0;
-        let mut credits = BTreeSet::new();
-        for r in l
-            .pftl_uniswap_receipts
-            .iter()
-            .filter(|r| r.route_id == *rid)
-        {
-            match r.transition.as_str() {
-                "primary_subscription" | "private_primary_subscription" | "redemption_funded" => {
-                    credits.insert(r.block_height);
-                }
-                "primary_redeemed" | "private_primary_redeemed" => {}
-                _ => continue,
-            }
-            latest = latest.max(r.block_height);
-        }
-        if latest > h {
+        if activity.latest > h {
             return Err(err(HEIGHT));
         }
-        for s in l
-            .pftl_uniswap_source_custody
-            .iter()
-            .filter(|s| s.route_id == *rid)
-        {
+        for &s in &activity.sources {
             if !sources.insert((rid, &s.asset_id)) {
                 return Err(err(ROW));
             }
             s.validate_principal(gate, h).map_err(|_| err(HEIGHT))?;
             v.route_activity |= s.last_principal_update_height != 0;
-            if s.last_principal_update_height > latest {
+            if s.last_principal_update_height > activity.latest {
                 return Err(err(RECONCILE));
             }
-            if s.principal_atoms == 0 {
-                continue;
-            }
-            pftl_source_asset_check(l, route, &s.asset_id).map_err(|_| err(BACKING))?;
-            let bucket = &l
-                .asset_definition(&s.asset_id)
-                .ok_or_else(|| err(BACKING))?
-                .source_bucket_id;
-            buckets.insert(bucket.clone());
-            if route.v2.as_ref().is_none_or(|v| {
-                v.route_schema_version != postfiat_types::PFTL_UNISWAP_ROUTE_SCHEMA_V2
-            }) || route.paused
-                || !route.live_value_enabled
-            {
+            if s.principal_atoms == 0 || !eligible(route) {
                 continue;
             }
             for (&t, &n) in &s.principal_by_height {
-                if !credits.contains(&t) {
-                    return Err(err(RECONCILE));
-                }
-                if l.nav_flow.get(id).is_some_and(|f| t <= f.reconciled_base) {
+                if t < gate || l.nav_flow.get(id).is_some_and(|f| t <= f.reconciled_base) {
                     continue;
                 }
+                if !activity.credits.contains(&t) {
+                    return Err(err(RECONCILE));
+                }
+                let bucket = &l
+                    .asset_definition(&s.asset_id)
+                    .ok_or_else(|| err(BACKING))?
+                    .source_bucket_id;
+                if pftl_source_asset_check(l, route, &s.asset_id).is_err() {
+                    v.bucket_errors.insert(bucket.clone(), BACKING.into());
+                }
+                buckets.insert(bucket.clone());
                 v.principals.push(NavOverlayPrincipalRowV2 {
                     route_id: rid.clone(),
                     ethereum_chain_id: route.ethereum_chain_id,
@@ -407,7 +556,24 @@ fn project(
             }
         }
     }
-    backing(l, &buckets, h, orchard)?;
+    // Freeze independent results, including failures. Selecting a later
+    // base may remove every row relying on a particular bucket.
+    for id in &buckets {
+        let result = index
+            .checks
+            .entry(id.clone())
+            .or_insert_with(|| index.backing.bucket(l, id, h, orchard));
+        if let Err(e) = result {
+            v.bucket_errors.insert(id.clone(), e.0.into());
+        }
+    }
+    v.conflicting_buckets = index
+        .backing
+        .conflicts
+        .iter()
+        .filter(|g| conflict(g, &buckets))
+        .cloned()
+        .collect();
     v.allocations
         .sort_by(|a, b| a.allocation_id.cmp(&b.allocation_id));
     v.principals.sort_by(|a, b| {
@@ -432,11 +598,11 @@ pub fn checkpoint_nav_cutoff(
     if gate == 0 || height < gate {
         return;
     }
-    let ancestor = project_parent(l, orchard, height, root, gate);
-    install_parent(l, ancestor);
+    let ancestor = project_nav_parent(l, orchard, height, root, gate);
+    install_nav_parent(l, ancestor);
 }
 
-fn project_parent(
+pub fn project_nav_parent(
     l: &LedgerState,
     orchard: &[AssetOrchardAssetBalance],
     height: u64,
@@ -448,13 +614,22 @@ fn project_parent(
         ancestor_ledger_root: root.into(),
         ..Default::default()
     };
+    let mut index = None;
     for nav in &l.nav_assets {
         if nav_profile_for_asset(l, nav)
             .is_none_or(|p| p.verifier_kind != NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
         {
             continue;
         }
-        let view = project(l, nav, height, gate, orchard).unwrap_or_else(|e| View {
+        let view = project_indexed(
+            l,
+            nav,
+            height,
+            gate,
+            orchard,
+            index.get_or_insert_with(|| ParentIndex::new(l)),
+        )
+        .unwrap_or_else(|e| View {
             error: Some(e.0.into()),
             ..Default::default()
         });
@@ -476,9 +651,12 @@ pub fn checkpoint_nav_parent_into(
     if gate == 0 || height < gate {
         return;
     }
-    install_parent(trial, project_parent(parent, orchard, height, root, gate));
+    install_nav_parent(
+        trial,
+        project_nav_parent(parent, orchard, height, root, gate),
+    );
 }
-fn install_parent(l: &mut LedgerState, ancestor: NavCutoffAncestorV1) {
+pub fn install_nav_parent(l: &mut LedgerState, ancestor: NavCutoffAncestorV1) {
     let height = ancestor.height;
     // The next block cannot finalize expired candidates. Keep the last
     // finalized rows for predecessor verification until rollover.
@@ -541,6 +719,27 @@ fn select(mut view: View, base: u64, h: u64) -> Check<View> {
     }
     view.allocations.retain(|r| r.value_nav_units != 0);
     view.principals.retain(|r| r.value_nav_units != 0);
+    let buckets: BTreeSet<_> = view
+        .allocations
+        .iter()
+        .map(|r| r.bucket_id.clone())
+        .chain(view.principals.iter().map(|r| r.bucket_id.clone()))
+        .collect();
+    for id in &buckets {
+        if let Some(code) = view.bucket_errors.get(id) {
+            return Err(err([STALE, HEIGHT, ROW, OVERFLOW]
+                .into_iter()
+                .find(|s| *s == code)
+                .unwrap_or(BACKING)));
+        }
+    }
+    if view
+        .conflicting_buckets
+        .iter()
+        .any(|g| conflict(g, &buckets))
+    {
+        return Err(err(BACKING));
+    }
     Ok(view)
 }
 
@@ -1014,13 +1213,15 @@ pub(super) fn date_principal(
     Ok(())
 }
 
-fn current_lots(l: &LedgerState, id: &str) -> Check<(String, BTreeSet<String>)> {
+fn current_lots(l: &LedgerState, id: &str, flow: &Flow) -> Check<(String, BTreeSet<String>)> {
     let mut buckets = BTreeSet::new();
     let mut lots = BTreeMap::new();
     for a in subscriptions(l, id)
         .filter(|a| a.retired_at_height != 0 && a.amount_atoms != a.released_atoms)
     {
-        buckets.insert(a.bucket_id.clone());
+        if a.retired_at_height > flow.reconciled_base {
+            buckets.insert(a.bucket_id.clone());
+        }
         if lots
             .insert(
                 a.allocation_id.clone(),
@@ -1031,20 +1232,46 @@ fn current_lots(l: &LedgerState, id: &str) -> Check<(String, BTreeSet<String>)> 
             return Err(err(LOSS));
         }
     }
+    let routes: BTreeMap<_, _> = l
+        .pftl_uniswap_routes
+        .iter()
+        .filter(|r| r.native_nav_asset_id == id)
+        .map(|r| (&r.route_id, r))
+        .collect();
+    let mut totals = BTreeMap::new();
     for s in &l.pftl_uniswap_source_custody {
-        let route = l.pftl_uniswap_route(&s.route_id).ok_or_else(|| err(LOSS))?;
-        if route.native_nav_asset_id != id || s.principal_atoms == 0 {
+        let Some(&route) = routes.get(&s.route_id) else {
             continue;
+        };
+        if s.principal_atoms == 0 {
+            continue;
+        }
+        let total = totals.entry(&s.route_id).or_insert(0);
+        *total = sum([*total, s.principal_atoms])?;
+        if *total > route.settlement_reserve_atoms {
+            return Err(err(LOSS));
         }
         let bucket = &l
             .asset_definition(&s.asset_id)
             .ok_or_else(|| err(LOSS))?
             .source_bucket_id;
-        buckets.insert(bucket.clone());
-        if pftl_source_totals(l, &route.route_id)?.0 > route.settlement_reserve_atoms
-            || pftl_source_asset_check(l, route, &s.asset_id).is_err()
+        // Folding principal must not remove reliance on a still-unreconciled
+        // credit. A previously admitted lot also survives a route pause.
+        let prefix = format!("{}:{}:", s.route_id, s.asset_id);
+        let tracked = flow
+            .unreconciled
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix));
+        if tracked
+            || ((eligible(route) || flow.backing_expiry.contains_key(bucket))
+                && s.principal_by_height
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&t| t > flow.reconciled_base))
         {
-            return Err(err(LOSS));
+            pftl_source_asset_check(l, route, &s.asset_id).map_err(|_| err(LOSS))?;
+            buckets.insert(bucket.clone());
         }
         let body = serde_json::to_vec(&(
             &route.handoff_controller,
@@ -1072,6 +1299,15 @@ fn current_lots(l: &LedgerState, id: &str) -> Check<(String, BTreeSet<String>)> 
     ))
 }
 
+fn verified_expiry(
+    l: &LedgerState,
+    buckets: &BTreeSet<String>,
+    h: u64,
+    orchard: &[AssetOrchardAssetBalance],
+) -> Check<BTreeMap<String, u64>> {
+    backing(l, buckets, h, orchard).map_err(|e| if e.0 == STALE { e } else { err(LOSS) })
+}
+
 fn continuing(
     l: &LedgerState,
     id: &str,
@@ -1079,12 +1315,11 @@ fn continuing(
     h: u64,
     orchard: &[AssetOrchardAssetBalance],
 ) -> Check<(String, BTreeMap<String, u64>)> {
-    let (root, buckets) = current_lots(l, id)?;
+    let (root, buckets) = current_lots(l, id, flow)?;
     if !flow.backing_commitment.is_empty() && flow.backing_commitment != root {
         return Err(err(LOSS));
     }
-    let expiry =
-        backing(l, &buckets, h, orchard).map_err(|e| if e.0 == STALE { e } else { err(LOSS) })?;
+    let expiry = verified_expiry(l, &buckets, h, orchard)?;
     if !flow.backing_commitment.is_empty()
         && flow
             .backing_expiry
@@ -1159,19 +1394,42 @@ pub(super) fn finalize(
     let id = &nav.asset_id;
     let mut flow = l.nav_flow.get(id).cloned().unwrap_or_default();
     if flow.impaired {
-        if s.observation_not_before < flow.impaired_at_height || nav.halted {
+        if s.observation_not_before < flow.impaired_at_height
+            || nav.halted
+            || flow.backing_expiry.keys().any(|id| {
+                l.vault_bridge_bucket(id).is_none_or(|b| {
+                    b.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
+                        || b.impairment_factor_bps != 10_000
+                })
+            })
+        {
             return Err(err(LOSS));
         }
         // An authorized unhalt and a new proof covering the incident permit
         // a repaired custody projection. Recheck all evidence below.
         flow.backing_commitment.clear();
     }
-    (flow.backing_commitment, flow.backing_expiry) = continuing(l, id, &flow, h, orchard)?;
-    let live = supply(l, nav, s, flow.counters, issued(l, id, orchard)?)?;
     flow.reconciled_base = s.observation_not_before;
     flow.reconciled_cutoff = s.observation_not_after;
     flow.unreconciled
-        .retain(|_, (t, _)| *t > s.observation_not_before);
+        .retain(|_, (t, _)| *t > flow.reconciled_base);
+    // Reconcile the commitment to all custody, but require fresh evidence
+    // only for surviving lots outside this packet's authenticated base.
+    let (root, buckets) = current_lots(l, id, &flow)?;
+    if !flow.backing_commitment.is_empty() && flow.backing_commitment != root {
+        return Err(err(LOSS));
+    }
+    let expiry = verified_expiry(l, &buckets, h, orchard)?;
+    if !flow.backing_commitment.is_empty()
+        && expiry
+            .iter()
+            .any(|(k, v)| flow.backing_expiry.get(k) > Some(v))
+    {
+        return Err(err(LOSS));
+    }
+    flow.backing_expiry = expiry;
+    flow.backing_commitment = root;
+    let live = supply(l, nav, s, flow.counters, issued(l, id, orchard)?)?;
     flow.impaired = false;
     let retired: Vec<_> = l
         .nav_cutoff
@@ -1204,13 +1462,11 @@ fn active<'a>(
     orchard: &[AssetOrchardAssetBalance],
 ) -> Check<Option<&'a Snapshot>> {
     let id = &nav.asset_id;
-    let profile = nav_profile_for_asset(l, nav).ok_or_else(|| err("missing_nav_profile"))?;
-    if !matches!(
-        profile.verifier_kind.as_str(),
-        NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1 | NAV_PROFILE_VERIFIER_SP1_GROTH16
-    ) {
+    let Some(profile) = nav_profile_for_asset(l, nav)
+        .filter(|p| p.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
+    else {
         return Ok(None);
-    }
+    };
     let p = l
         .nav_reserve_packet(id, nav.finalized_epoch, &nav.finalized_reserve_packet_hash)
         .ok_or_else(|| err(RESUBMIT))?;
@@ -1230,9 +1486,6 @@ fn active<'a>(
         return Err(err(LOSS));
     }
     ensure_nav_asset_live_for_epoch(l, nav, p.epoch, &p.reserve_packet_hash, h)?;
-    if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-        return Ok(None);
-    }
     let s = frozen(l, p)?;
     if nav.active_cutoff_snapshot_id != p.cutoff_snapshot_id {
         return Err(err(INVALID));
@@ -1344,8 +1597,22 @@ fn apply_flow(
 ) -> Check<()> {
     f.counters = combine(f.counters, d, false)?;
     let live = supply(l, nav, s, f.counters, inventory)?;
-    f.backing_commitment.clear();
-    (f.backing_commitment, f.backing_expiry) = continuing(l, &nav.asset_id, &f, h, orchard)?;
+    // A priced write moves custody or retires an existing allocation. It
+    // cannot change deposit evidence or receipt terms checked by active().
+    let (root, buckets) = current_lots(l, &nav.asset_id, &f)?;
+    if buckets.iter().any(|id| !f.backing_expiry.contains_key(id)) {
+        f.backing_expiry = verified_expiry(l, &buckets, h, orchard)?;
+    } else {
+        f.backing_expiry.retain(|k, _| buckets.contains(k));
+        for id in &buckets {
+            capacity(
+                l,
+                l.vault_bridge_bucket(id).ok_or_else(|| err(LOSS))?,
+                orchard,
+            )?;
+        }
+    }
+    f.backing_commitment = root;
     l.nav_asset_mut(&nav.asset_id)
         .ok_or_else(|| err(INVALID))?
         .circulating_supply = live;
@@ -1371,6 +1638,34 @@ fn priced<'a>(
     Some((&route.native_nav_asset_id, Some(route)))
 }
 
+pub(super) fn governed(l: &LedgerState, nav: &NavTrackedAsset) -> bool {
+    nav_profile_for_asset(l, nav)
+        .is_some_and(|p| p.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
+}
+
+pub(super) fn requires_overlay(l: &LedgerState, op: &Op) -> bool {
+    let id = match op {
+        Op::VaultBridgeNavSubscriptionAllocate(o) => &o.nav_asset_id,
+        Op::NavReserveSubmit(o) => &o.asset_id,
+        Op::NavReserveAttest(o) => &o.asset_id,
+        Op::NavReserveChallenge(o) => &o.asset_id,
+        Op::NavEpochFinalize(o) => &o.asset_id,
+        Op::PftlUniswapRouteEpochAdvance(o) => {
+            let Some(r) = l.pftl_uniswap_route(&o.route_id) else {
+                return false;
+            };
+            &r.native_nav_asset_id
+        }
+        _ => {
+            let Some((id, _)) = priced(l, op) else {
+                return false;
+            };
+            id
+        }
+    };
+    l.nav_asset(id).is_some_and(|nav| governed(l, nav))
+}
+
 /// Validate the old pin before quoting, so a disabled or expired price
 /// cannot be masked by a downstream escrow, inventory or route error.
 pub(super) fn prepare<'a>(
@@ -1391,14 +1686,6 @@ pub(super) fn prepare<'a>(
         if let Some(route) = route {
             route_guard(before, route, nav, h)?;
         }
-    } else if matches!(
-        op,
-        Op::PftlUniswapPrimarySubscribe(_)
-            | Op::PftlUniswapPrimarySubscribeV2(_)
-            | Op::PftlUniswapRedemptionFund(_)
-    ) || matches!(op,Op::NavMintAtNav(o) if o.has_vault_bridge_settlement())
-    {
-        return Err(err(BACKING));
     }
     Ok(candidate)
 }
@@ -1419,12 +1706,17 @@ pub(super) fn account(
             | Op::VaultBridgeRedeemSettle(_)
             | Op::VaultBridgeDepositClaim(_)
     ) {
+        let released: BTreeMap<_, _> = before
+            .vault_bridge_allocations
+            .iter()
+            .map(|a| (&a.allocation_id, a.released_atoms))
+            .collect();
         for a in after.vault_bridge_allocations.iter_mut().filter(|a| {
             a.released_atoms != 0 && a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY
         }) {
-            if before
-                .vault_bridge_allocation(&a.allocation_id)
-                .is_none_or(|old| old.released_atoms < a.released_atoms)
+            if released
+                .get(&a.allocation_id)
+                .is_none_or(|&old| old < a.released_atoms)
             {
                 a.last_release_height = h;
             }
@@ -1465,17 +1757,21 @@ pub(super) fn account(
                 consume(&mut f, &format!("{}:{series}:", r.route_id), atoms);
             }
         } else {
+            let prior: BTreeMap<_, _> = before
+                .pftl_uniswap_source_custody
+                .iter()
+                .filter(|s| s.route_id == r.route_id)
+                .map(|s| (&s.asset_id, s.principal_atoms))
+                .collect();
             let source = after
                 .pftl_uniswap_source_custody
                 .iter()
                 .find(|a| {
                     a.route_id == r.route_id
-                        && before.pftl_uniswap_source_custody.iter().any(|b| {
-                            b.route_id == r.route_id
-                                && b.asset_id == a.asset_id
-                                && a.principal_atoms.checked_sub(b.principal_atoms) == Some(atoms)
-                                && atoms != 0
-                        })
+                        && atoms != 0
+                        && prior
+                            .get(&a.asset_id)
+                            .is_some_and(|&n| a.principal_atoms.checked_sub(n) == Some(atoms))
                 })
                 .ok_or_else(|| err(BACKING))?;
             admit(
@@ -1504,23 +1800,52 @@ pub(super) fn account(
         }
         d.flow_in = volume.into();
     } else if let Op::NavRedeemAtNav(o) = op {
+        let old: BTreeSet<_> = before
+            .nav_redemptions
+            .iter()
+            .map(|r| &r.redemption_id)
+            .collect();
         let r = after
             .nav_redemptions
             .iter()
-            .find(|r| {
-                r.asset_id == id
-                    && !before
-                        .nav_redemptions
-                        .iter()
-                        .any(|old| old.redemption_id == r.redemption_id)
-            })
+            .find(|r| r.asset_id == id && !old.contains(&r.redemption_id))
             .ok_or_else(|| err(RECONCILE))?;
         d.shares_burned_direct = o.amount.into();
         d.debit = r.redemption_claim.into();
-        d.flow_out = d.debit;
+        d.flow_out = d.debit.max(claim(before, nav, o.amount)?.into());
     }
     let n = issued(after, id, orchard)?;
     apply_flow(after, nav, s, f, d, h, orchard, n)
+}
+
+// Determine dependencies without validating custody. An impaired asset must
+// remain discoverable for recovery, and cannot veto another bucket's writes.
+fn affected_nav(l: &LedgerState, bucket: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for (id, flow) in l.nav_flow.iter() {
+        if flow.backing_expiry.contains_key(bucket) {
+            ids.insert(id.clone());
+        }
+    }
+    for (_, s) in l.nav_cutoff.iter() {
+        if s.pinned
+            && (s.allocations.iter().any(|a| a.bucket_id == bucket)
+                || s.principals.iter().any(|p| p.bucket_id == bucket))
+        {
+            ids.insert(s.asset_id.clone());
+        }
+    }
+    ids
+}
+
+fn impair(l: &mut LedgerState, id: &str, h: u64) {
+    let f = l.nav_flow.entry(id.to_owned()).or_default();
+    f.impaired = true;
+    f.impaired_at_height = h;
+    if let Some(nav) = l.nav_asset_mut(id) {
+        nav.halted = true;
+        nav.halt_reason = LOSS.into();
+    }
 }
 
 fn dispositions(
@@ -1546,55 +1871,93 @@ fn dispositions(
                 .checked_sub(old.released_atoms)
                 .ok_or_else(|| err(RECONCILE))?;
             consume(&mut f, &a.allocation_id, released);
-            if f.backing_commitment != current_lots(before, &o.asset_id)?.0 {
-                return Err(err(LOSS));
+            let valid = current_lots(before, &o.asset_id, &f)
+                .is_ok_and(|(root, _)| root == f.backing_commitment);
+            if let Ok((root, buckets)) = current_lots(after, &o.asset_id, &f) {
+                if valid {
+                    f.backing_commitment = root;
+                    f.backing_expiry.retain(|id, _| buckets.contains(id));
+                    after.nav_flow.insert(o.asset_id.clone(), f);
+                    return Ok(());
+                }
             }
-            let (root, buckets) = current_lots(after, &o.asset_id)?;
-            f.backing_commitment = root;
-            f.backing_expiry.retain(|id, _| buckets.contains(id));
-            after.nav_flow.insert(o.asset_id.clone(), f);
+            impair(after, &o.asset_id, h);
         }
         Op::VaultBridgeBucketImpair(_)
         | Op::VaultBridgeRedeemSettle(_)
         | Op::VaultBridgeDepositClaim(_)
         | Op::VaultBridgeReceiptCount(_) => {
-            for (id, flow) in before.nav_flow.iter() {
-                let buckets = current_lots(before, id)?.1;
-                if buckets.is_empty() {
-                    continue;
+            let bucket = match op {
+                Op::VaultBridgeBucketImpair(o) => o.bucket_id.clone(),
+                Op::VaultBridgeRedeemSettle(o) => after
+                    .vault_bridge_redemption(&o.redemption_id)
+                    .ok_or_else(|| err(RECONCILE))?
+                    .bucket_id
+                    .clone(),
+                Op::VaultBridgeDepositClaim(o) => {
+                    let d = after
+                        .vault_bridge_deposit(&o.asset_id, &o.evidence_root)
+                        .ok_or_else(|| err(RECONCILE))?;
+                    vault_bridge_bucket_id(&d.asset_id, &d.evidence.source_domain(), &d.policy_hash)
+                        .map_err(|_| err(RECONCILE))?
                 }
-                let changed = buckets
-                    .iter()
-                    .any(|b| before.vault_bridge_bucket(b) != after.vault_bridge_bucket(b));
-                if !changed {
-                    continue;
-                }
-                if matches!(
-                    op,
-                    Op::VaultBridgeDepositClaim(_) | Op::VaultBridgeReceiptCount(_)
-                ) {
-                    let old = backing(before, &buckets, h, orchard)?;
-                    let new = backing(after, &buckets, h, orchard)?;
-                    if old.iter().any(|(k, v)| new.get(k) < Some(v)) {
+                Op::VaultBridgeReceiptCount(o) => after
+                    .vault_bridge_receipt(&o.receipt_id)
+                    .ok_or_else(|| err(RECONCILE))?
+                    .bucket_id
+                    .clone(),
+                _ => unreachable!(),
+            };
+            let ids = affected_nav(before, &bucket);
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let Some(old) = before.vault_bridge_bucket(&bucket) else {
+                return Ok(());
+            };
+            let new = after
+                .vault_bridge_bucket(&bucket)
+                .ok_or_else(|| err(RECONCILE))?;
+            let settled = match op {
+                Op::VaultBridgeRedeemSettle(o) => o.settled_atoms,
+                _ => 0,
+            };
+            let mut adverse = new.impairment_factor_bps < old.impairment_factor_bps
+                || (old.status == VAULT_BRIDGE_BUCKET_STATUS_ACTIVE && new.status != old.status)
+                || new.counted_value_atoms < old.counted_value_atoms.saturating_sub(settled);
+            let ingress = matches!(
+                op,
+                Op::VaultBridgeDepositClaim(_) | Op::VaultBridgeReceiptCount(_)
+            );
+            if ingress || settled > 0 {
+                let buckets = BTreeSet::from([bucket.clone()]);
+                let horizon = |ledger: &LedgerState| {
+                    backing(ledger, &buckets, h, orchard)
+                        .ok()
+                        .and_then(|m| m.get(&bucket).copied())
+                };
+                let prior = horizon(before);
+                let next = horizon(after);
+                // Invalid pre-state cannot veto ingress or settlement.
+                if prior.is_some() {
+                    if ingress && (adverse || next < prior) {
                         return Err(err(BACKING));
                     }
-                    if let Some(f) = after.nav_flow.get_mut(id) {
-                        f.backing_expiry = new;
+                    adverse |= next.is_none();
+                }
+                if let Some(horizon) = next {
+                    for id in &ids {
+                        if let Some(f) = after.nav_flow.get_mut(id) {
+                            if let Some(expiry) = f.backing_expiry.get_mut(&bucket) {
+                                *expiry = horizon;
+                            }
+                        }
                     }
-                } else if buckets.iter().any(|b| {
-                    after.vault_bridge_bucket(b).is_none_or(|r| {
-                        r.impairment_factor_bps != 10_000
-                            || r.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE
-                    })
-                }) {
-                    let mut f = flow.clone();
-                    f.impaired = true;
-                    f.impaired_at_height = h;
-                    after.nav_flow.insert(id.clone(), f);
-                    if let Some(nav) = after.nav_asset_mut(id) {
-                        nav.halted = true;
-                        nav.halt_reason = LOSS.into();
-                    }
+                }
+            }
+            if adverse {
+                for id in ids {
+                    impair(after, &id, h);
                 }
             }
         }
@@ -1604,6 +1967,7 @@ fn dispositions(
 }
 
 pub(super) fn private_guard(
+    genesis: Option<&Genesis>,
     l: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     h: u64,
@@ -1611,7 +1975,14 @@ pub(super) fn private_guard(
     orchard: &[AssetOrchardAssetBalance],
     issue: bool,
 ) -> Check<Option<Snapshot>> {
+    let c = genesis.map_or(c, |g| c.with_nav_genesis(g));
     if !c.navcoin_overlay_guardrails_v1_active(h) {
+        return Ok(None);
+    }
+    let nav = l
+        .nav_asset(&route.native_nav_asset_id)
+        .ok_or_else(|| err(INVALID))?;
+    if !governed(l, nav) {
         return Ok(None);
     }
     if !c.bridge_quorum_policy_v2_active(h)
@@ -1621,9 +1992,6 @@ pub(super) fn private_guard(
     {
         return Err(err(postfiat_types::BRIDGE_GUARDRAIL_PREREQUISITE_MISSING));
     }
-    let nav = l
-        .nav_asset(&route.native_nav_asset_id)
-        .ok_or_else(|| err(INVALID))?;
     let s = active(
         l,
         nav,

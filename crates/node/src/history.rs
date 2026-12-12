@@ -1800,6 +1800,9 @@ fn build_history_checkpoint_state_from_sources(
     }
 
     for block in selected_blocks {
+        // Seal the parent once before cloning any transaction trials, even
+        // when a legacy-only prefix has no header field.
+        ledger.block_pftl_receipt_root().map_err(invalid_data)?;
         if let Some(gate) =
             postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
         {

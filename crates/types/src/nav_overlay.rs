@@ -141,6 +141,12 @@ pub struct NavCutoffProjectionV1 {
     pub route_activity: bool,
     pub allocations: Vec<NavOverlayAllocationRowV2>,
     pub principals: Vec<NavOverlayPrincipalRowV2>,
+    // Validation belongs to the frozen parent. Only the proof's base can
+    // determine which of these candidate buckets actually contributes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bucket_errors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_buckets: Vec<Vec<String>>,
     pub error: Option<String>,
 }
 

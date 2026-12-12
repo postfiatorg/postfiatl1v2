@@ -782,6 +782,7 @@ fn apply_batch_with_timings_inner(
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,
@@ -1214,6 +1215,7 @@ pub fn apply_bridge_batch_with_replay(
     let reveals_before = ledger.fastpay_recovery_reveals.len();
     crate::state_commitment::checkpoint_nav_parent(
         &store,
+        &chain_tip,
         &genesis,
         &governance,
         &mut ledger,

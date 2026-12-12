@@ -5020,8 +5020,14 @@ impl AssetTransactionOperation {
             Self::PftlUniswapRefundSource(operation) => {
                 // Invalid envelopes still need an infallible ID for rejection.
                 // Never give a malformed tuple the legacy signing preimage.
-                let Ok(payload) = operation.signing_bytes() else { return Vec::new() };
-                bytes.extend_from_slice(&payload)
+                match operation.signing_bytes() {
+                    Ok(payload) => bytes.extend_from_slice(&payload),
+                    Err(_) => {
+                        bytes.extend_from_slice(b"invalid_refund_heights_v1\n");
+                        bytes.extend_from_slice(&serde_json::to_vec(operation)
+                            .expect("refund fields have a canonical JSON encoding"));
+                    }
+                }
             }
             Self::PftlUniswapReturnImport(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())

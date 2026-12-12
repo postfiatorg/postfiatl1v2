@@ -7,6 +7,7 @@ use super::*;
 /// Its header root is committed for the first time in the child.
 pub(crate) fn checkpoint_nav_parent(
     store: &NodeStore,
+    tip: &ChainTipState,
     genesis: &Genesis,
     governance: &GovernanceState,
     ledger: &mut LedgerState,
@@ -18,17 +19,32 @@ pub(crate) fn checkpoint_nav_parent(
     else {
         return Ok(());
     };
-    let tip = read_chain_tip_or_reconstruct_for_genesis(store, genesis)?;
     if tip.height >= gate {
-        let parent = store.read_block_ledger()?;
-        postfiat_execution::checkpoint_nav_parent_into(
-            &parent,
-            ledger,
-            shielded.asset_orchard_balances(),
-            tip.height,
-            &tip.state_root,
-            gate,
-        );
+        // Admission and block construction share a finalized parent. Cache
+        // only its projection, keyed by the authenticated root and gate.
+        // A speculative FastPay ledger must never populate this cache.
+        static LAST: std::sync::Mutex<Option<(u64, postfiat_types::NavCutoffAncestorV1)>> =
+            std::sync::Mutex::new(None);
+        let cached = LAST.lock().unwrap().as_ref().and_then(|(g, a)| {
+            (*g == gate && a.height == tip.height && a.ancestor_ledger_root == tip.state_root)
+                .then(|| a.clone())
+        });
+        let ancestor = if let Some(a) = cached {
+            a
+        } else {
+            // Release the cache lock before taking any store locks.
+            let parent = store.read_block_ledger()?;
+            let a = postfiat_execution::project_nav_parent(
+                &parent,
+                shielded.asset_orchard_balances(),
+                tip.height,
+                &tip.state_root,
+                gate,
+            );
+            *LAST.lock().unwrap() = Some((gate, a.clone()));
+            a
+        };
+        postfiat_execution::install_nav_parent(ledger, ancestor);
     }
     Ok(())
 }
