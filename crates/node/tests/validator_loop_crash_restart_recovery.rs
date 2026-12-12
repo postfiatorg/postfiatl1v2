@@ -2181,8 +2181,8 @@ fn c5_mid_lanes_wal_append_and_c8_post_poison_refusal_recovery() {
             let p = dir.join("state.json");
             let mut val: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
             let d = val["digest"].as_str().unwrap().to_string();
-            let flipped = if d.starts_with('0') {
-                format!("1{}", &d[1..])
+            let flipped = if let Some(rest) = d.strip_prefix('0') {
+                format!("1{rest}")
             } else {
                 format!("0{}", &d[1..])
             };
@@ -2199,8 +2199,8 @@ fn c5_mid_lanes_wal_append_and_c8_post_poison_refusal_recovery() {
             let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
             let mut rec: Value = serde_json::from_str(&lines[0]).unwrap();
             let d = rec["digest"].as_str().unwrap().to_string();
-            let flipped = if d.starts_with('0') {
-                format!("1{}", &d[1..])
+            let flipped = if let Some(rest) = d.strip_prefix('0') {
+                format!("1{rest}")
             } else {
                 format!("0{}", &d[1..])
             };
@@ -2452,7 +2452,7 @@ fn c6_mid_storage_commit_transactional_and_c6b_history_recovery() {
             journal_path.is_file(),
             "C6b-history must leave journal on disk"
         );
-        let target_store = NodeStore::new(&cluster.data_dir(target));
+        let target_store = NodeStore::new(cluster.data_dir(target));
         let journal_raw = target_store
             .read_ordered_commit_journal_raw()
             .expect("read authenticated journal")
@@ -2528,7 +2528,7 @@ fn c6_mid_storage_commit_transactional_and_c6b_history_recovery() {
         assert_eq!(m["case"], "C6b-tip");
         let journal_h4 = cluster.data_dir(target).join("ordered_commit_journal.json");
         assert!(journal_h4.is_file());
-        let target_store_h4 = NodeStore::new(&cluster.data_dir(target));
+        let target_store_h4 = NodeStore::new(cluster.data_dir(target));
         let journal_h4_raw = target_store_h4
             .read_ordered_commit_journal_raw()
             .expect("read authenticated h4 journal")

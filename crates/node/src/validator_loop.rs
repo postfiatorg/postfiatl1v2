@@ -1984,13 +1984,14 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
             .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
     let expected_since = *state.expected_since.get_or_insert_with(Instant::now);
     let round = (state.height, state.view);
-    if leader == runtime.node_id && !state.proposed.contains(&round) {
-        if !postfiat_node::crash_proposal_held(state.height, state.view) {
-            if propose(runtime, state, heartbeat_due)? {
-                state.proposed.insert(round);
-            }
-            return Ok(());
+    if leader == runtime.node_id
+        && !state.proposed.contains(&round)
+        && !postfiat_node::crash_proposal_held(state.height, state.view)
+    {
+        if propose(runtime, state, heartbeat_due)? {
+            state.proposed.insert(round);
         }
+        return Ok(());
     }
 
     // 4. View timer. Only consensus v2 has views to move to.
