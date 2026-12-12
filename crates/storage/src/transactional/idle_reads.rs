@@ -64,7 +64,7 @@ pub(super) fn open(
                 {
                     *reads.lock().unwrap_or_else(|e| e.into_inner()) =
                         old.reads.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    return Database::builder().create_with_backend(Backend {
+                    return redb_builder().create_with_backend(Backend {
                         healthy: true.into(),
                         inner,
                         file: old.file,
@@ -83,12 +83,12 @@ pub(super) fn open(
         .truncate(false)
         .open(path)?;
     if !local_watchable_filesystem(&file) {
-        return Database::builder().create_file(file);
+        return redb_builder().create_file(file);
     }
     let inner = FileBackend::new(file.try_clone()?)?;
     let stat = file.metadata()?;
     let id = (stat.dev(), stat.ino(), key_tag);
-    Database::builder().create_with_backend(Backend {
+    redb_builder().create_with_backend(Backend {
         healthy: true.into(),
         inner,
         file,

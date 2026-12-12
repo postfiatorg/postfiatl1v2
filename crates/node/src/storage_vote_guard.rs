@@ -71,7 +71,8 @@ pub(crate) fn require_unambiguous_storage_for_vote(
         ));
     }
     let transactional = store.transactional_store().map_err(vote_blocked)?;
-    let meta = transactional.meta().map_err(vote_blocked)?;
+    let snapshot = transactional.read_snapshot().map_err(vote_blocked)?;
+    let meta = snapshot.meta().clone();
     let expected_genesis_hash = genesis_hash(&genesis);
     if meta.chain_id != genesis.chain_id
         || meta.genesis_hash != expected_genesis_hash
@@ -86,8 +87,8 @@ pub(crate) fn require_unambiguous_storage_for_vote(
         ));
     }
 
-    if expected_finalized_height > meta.history_base_height {
-        let parent = transactional
+    let parent = if expected_finalized_height > meta.history_base_height {
+        let parent = snapshot
             .block(expected_finalized_height)
             .map_err(vote_blocked)?
             .ok_or_else(|| vote_blocked("activated transactional parent block is missing"))?;
@@ -98,7 +99,7 @@ pub(crate) fn require_unambiguous_storage_for_vote(
                 "activated transactional parent block conflicts with metadata",
             ));
         }
-        let last_ordered = transactional
+        let last_ordered = snapshot
             .ordered_batch_by_ordinal(meta.ordered_batch_count)
             .map_err(vote_blocked)?
             .ok_or_else(|| vote_blocked("activated transactional ordered tip is missing"))?;
@@ -107,20 +108,47 @@ pub(crate) fn require_unambiguous_storage_for_vote(
                 "activated transactional ordered tip conflicts with the parent block",
             ));
         }
-    }
+        Some(parent)
+    } else {
+        None
+    };
+    let registry_raw = snapshot
+        .current_state_raw("validator_registry")
+        .map_err(vote_blocked)?;
+    let durable_governance: Option<GovernanceState> =
+        snapshot.current_state("governance").map_err(vote_blocked)?;
+    let shielded: Option<ShieldedState> =
+        snapshot.current_state("shielded").map_err(vote_blocked)?;
+    let bridge: Option<BridgeState> = snapshot.current_state("bridge").map_err(vote_blocked)?;
     #[cfg(feature = "keyed-ledger")]
     if genesis.ledger_engine_activation_height.is_some() {
+        drop(snapshot);
         crate::keyed_ledger::runtime::parent(&store, &genesis).map_err(vote_blocked)?;
-        if transactional
-            .current_state_raw("validator_registry")
-            .map_err(vote_blocked)?
-            .is_none()
-        {
+        if registry_raw.is_none() {
             return Err(vote_blocked("engine vote parent has no validator registry"));
+        }
+        if durable_governance.is_none() || shielded.is_none() || bridge.is_none() {
+            return Err(vote_blocked(
+                "activated transactional current state is incomplete",
+            ));
+        }
+        if transactional.conflicts_with_cached_vote_parent(
+            &meta,
+            parent.as_ref(),
+            None,
+            durable_governance.as_ref(),
+            shielded.as_ref(),
+            bridge.as_ref(),
+            registry_raw.as_deref(),
+        ) {
+            return Err(vote_blocked(
+                "cached vote parent differs from the authenticated transactional snapshot",
+            ));
         }
         return Ok(());
     }
-    let ledger = transactional.ledger().map_err(vote_blocked)?;
+    let ledger: Option<LedgerState> = snapshot.current_state("ledger").map_err(vote_blocked)?;
+    drop(snapshot);
     if ledger
         .as_ref()
         .is_some_and(|durable| transactional.conflicts_with_cached_ledger(&meta, durable))
@@ -129,18 +157,107 @@ pub(crate) fn require_unambiguous_storage_for_vote(
             "cached ledger differs from the authenticated vote parent ledger",
         ));
     }
+    if transactional.conflicts_with_cached_vote_parent(
+        &meta,
+        parent.as_ref(),
+        ledger.as_ref(),
+        durable_governance.as_ref(),
+        shielded.as_ref(),
+        bridge.as_ref(),
+        registry_raw.as_deref(),
+    ) {
+        return Err(vote_blocked(
+            "cached state differs from the authenticated vote parent snapshot",
+        ));
+    }
     if ledger.is_none()
-        || transactional.governance().map_err(vote_blocked)?.is_none()
-        || transactional.shielded().map_err(vote_blocked)?.is_none()
-        || transactional.bridge().map_err(vote_blocked)?.is_none()
-        || transactional
-            .current_state_raw("validator_registry")
-            .map_err(vote_blocked)?
-            .is_none()
+        || durable_governance.is_none()
+        || shielded.is_none()
+        || bridge.is_none()
+        || registry_raw.is_none()
     {
         return Err(vote_blocked(
             "activated transactional current state is incomplete",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vote_guard_blocks_when_governance_row_corrupted_after_warm_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: dir.path().to_path_buf(),
+            chain_id: "postfiat-vote-guard-tamper".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+            activation_height: 1,
+            storage_activation_height: Some(1),
+        })
+        .expect("init node");
+        let store = NodeStore::new(dir.path());
+        // Hold the shared transactional store open so BlockReads stays warm.
+        let held = store.transactional_store().expect("open transactional");
+        assert!(held.governance().expect("warm governance").is_some());
+        assert!(held.shielded().expect("warm shielded").is_some());
+        assert!(held.bridge().expect("warm bridge").is_some());
+        assert!(held
+            .current_state_raw("validator_registry")
+            .expect("warm registry")
+            .is_some());
+
+        require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
+            .expect("uncorrupted parent passes vote guard");
+
+        // Corrupt the on-disk governance row MAC in redb while `held` stays warm.
+        held.corrupt_current_state_for_test("governance");
+
+        let error = require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
+            .expect_err("corrupted governance row must block voting even with warm BlockReads");
+        assert!(
+            error
+                .to_string()
+                .contains(STORAGE_VOTE_BLOCKED_AMBIGUOUS_LOCAL_STATE),
+            "unexpected vote guard error: {error}"
+        );
+    }
+
+    #[cfg(feature = "keyed-ledger")]
+    #[test]
+    fn engine_vote_guard_blocks_when_governance_row_corrupted_after_warm_catch_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut genesis = Genesis::new("postfiat-engine-vote-guard-tamper");
+        genesis.ordered_history_v2_activation_height = Some(1);
+        genesis.replicated_state_v2_activation_height = Some(1);
+        genesis.ledger_engine_row_version = Some(1);
+        genesis.ledger_engine_activation_height = Some(1);
+        init_with_genesis(dir.path().to_path_buf(), "validator-0".to_string(), genesis)
+            .expect("init engine node");
+        let store = NodeStore::new(dir.path());
+        // Hold the shared transactional store open so both BlockReads and
+        // keyed_ledger::runtime::last_verified_tip stay warm across votes.
+        let held = store.transactional_store().expect("open transactional");
+        require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
+            .expect("initial engine vote guard check warms runtime");
+        require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
+            .expect("warm engine vote guard check passes before corruption");
+
+        // Corrupt the on-disk governance row MAC in redb while runtime stays warm.
+        held.corrupt_current_state_for_test("governance");
+
+        let error = require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
+            .expect_err(
+                "corrupted governance row must block engine voting even after warm catch_up",
+            );
+        assert!(
+            error
+                .to_string()
+                .contains(STORAGE_VOTE_BLOCKED_AMBIGUOUS_LOCAL_STATE),
+            "unexpected engine vote guard error: {error}"
+        );
+    }
 }

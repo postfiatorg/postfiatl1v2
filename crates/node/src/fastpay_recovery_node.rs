@@ -130,7 +130,7 @@ pub(super) fn write_chain_tip_generation_sidecar(
         db_ino: db_identity.ino,
     };
     let bytes = serde_json::to_vec(&sidecar).map_err(invalid_data)?;
-    atomic_write(data_dir.join(CHAIN_TIP_GENERATION_SIDECAR_FILE), bytes)
+    postfiat_storage::atomic_write_nosync(data_dir.join(CHAIN_TIP_GENERATION_SIDECAR_FILE), bytes)
 }
 
 fn read_chain_tip_generation_sidecar(
@@ -213,7 +213,8 @@ pub fn transactional_database_present(data_dir: &std::path::Path) -> bool {
 
 /// Reconciles `chain_tip_generation.v1` from `redb` when transactional storage
 /// is active and the sidecar is missing or behind the database tip (for example
-/// after a crash between `commit_finalized_block` and the atomic sidecar write).
+/// after a crash or power loss, since `write_chain_tip_generation_sidecar` uses
+/// an unsynced atomic rename and may lag by one or more commits until startup).
 /// Returns `Ok(Some(finalized_height))` when transactional storage is active,
 /// or `Ok(None)` in legacy JSON / pre-activation mode.
 pub fn reconcile_transactional_tip_sidecar(data_dir: &std::path::Path) -> io::Result<Option<u64>> {
