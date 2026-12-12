@@ -187,6 +187,13 @@ pub enum SpendInput {
     Dummy,
 }
 
+/// Transaction and the two output blinders retained by the sender.
+pub type CreatedPayment = (
+    ShieldedTx,
+    [u8; BLIND_SECRET_BYTES],
+    [u8; BLIND_SECRET_BYTES],
+);
+
 /// Build a 0-round non-interactive shielded payment (supports ZK-shielded mint `v_mint > 0`,
 /// 2-real, 1-real+1-dummy, and partial transparent exit `v_unshield > 0`).
 pub fn create_shielded_tx(
@@ -203,15 +210,42 @@ pub fn create_shielded_tx(
     fee: u64,
     depositor: Option<&ml_dsa_65::PrivateKey>,
     rng: &mut impl RngCore,
-) -> Result<
-    (
-        ShieldedTx,
-        [u8; BLIND_SECRET_BYTES],
-        [u8; BLIND_SECRET_BYTES],
-    ),
-    String,
-> {
+) -> Result<CreatedPayment, String> {
     create_profiled_tx(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        None,
+        rng,
+    )
+}
+
+/// Fixture generation only. Live payments use hedged signatures.
+pub fn create_shielded_tx_deterministic(
+    tree: &MerkleTree24,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    rng: &mut impl RngCore,
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_deterministic(
         tree,
         in0,
         in1,
@@ -259,14 +293,79 @@ pub fn create_profiled_tx(
     depositor: Option<&ml_dsa_65::PrivateKey>,
     l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
     rng: &mut impl RngCore,
-) -> Result<
-    (
-        ShieldedTx,
-        [u8; BLIND_SECRET_BYTES],
-        [u8; BLIND_SECRET_BYTES],
-    ),
-    String,
-> {
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_inner(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        l1_context,
+        rng,
+        false,
+    )
+}
+
+/// Fixture generation only. Live payments use hedged signatures.
+pub fn create_profiled_tx_deterministic(
+    tree: &impl PaymentTree,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
+    rng: &mut impl RngCore,
+) -> Result<CreatedPayment, String> {
+    create_profiled_tx_inner(
+        tree,
+        in0,
+        in1,
+        out0_dest,
+        out0_val,
+        out1_dest,
+        out1_val,
+        v_mint,
+        v_unshield,
+        unshield_dest,
+        fee,
+        depositor,
+        l1_context,
+        rng,
+        true,
+    )
+}
+
+fn create_profiled_tx_inner(
+    tree: &impl PaymentTree,
+    in0: SpendInput,
+    in1: SpendInput,
+    out0_dest: &StealthAddress,
+    out0_val: u64,
+    out1_dest: &StealthAddress,
+    out1_val: u64,
+    v_mint: u64,
+    v_unshield: u64,
+    unshield_dest: [u8; UNSHIELD_DEST_BYTES],
+    fee: u64,
+    depositor: Option<&ml_dsa_65::PrivateKey>,
+    l1_context: Option<&dyn Fn([u8; 48]) -> [u8; 48]>,
+    rng: &mut impl RngCore,
+    deterministic_signatures: bool,
+) -> Result<CreatedPayment, String> {
     if v_mint > 0 && v_unshield > 0 {
         return Err("Rule R5 violation: v_mint and v_unshield are mutually exclusive".into());
     }
@@ -392,11 +491,19 @@ pub fn create_profiled_tx(
     );
 
     let statement_ctx = l1_context.map_or(tx_ctx, |bind| bind(tx_ctx));
-    let spend_auth0 = SpendAuth::sign(0, &sk_in0, &statement_ctx)?;
-    let spend_auth1 = SpendAuth::sign(1, &sk_in1, &statement_ctx)?;
-    let mint_auth = depositor
-        .map(|key| MintAuth::sign(key, &tx_ctx))
-        .transpose()?;
+    let sign_spend = if deterministic_signatures {
+        SpendAuth::sign_deterministic
+    } else {
+        SpendAuth::sign
+    };
+    let sign_mint = if deterministic_signatures {
+        MintAuth::sign_deterministic
+    } else {
+        MintAuth::sign
+    };
+    let spend_auth0 = sign_spend(0, &sk_in0, &statement_ctx)?;
+    let spend_auth1 = sign_spend(1, &sk_in1, &statement_ctx)?;
+    let mint_auth = depositor.map(|key| sign_mint(key, &tx_ctx)).transpose()?;
     let stmt = PaymentStatement {
         anchor,
         sn0,
@@ -699,5 +806,60 @@ impl LedgerState {
             }
         }
         Ok(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fips204::traits::KeyGen;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn hedging_changes_only_authorizations_for_fixed_payment_randomness() {
+        let (_, key) = ml_dsa_65::KG::keygen_from_seed(&[8; 32]);
+        let ledger = LedgerState::new();
+        let build = |deterministic| {
+            let mut rng = ChaCha20Rng::from_seed([3; 32]);
+            let dest = ShieldedWallet::from_seed(&mut rng).stealth_address();
+            let create = if deterministic {
+                create_shielded_tx_deterministic
+            } else {
+                create_shielded_tx
+            };
+            create(
+                &ledger.tree,
+                SpendInput::Dummy,
+                SpendInput::Dummy,
+                &dest,
+                6,
+                &dest,
+                3,
+                10,
+                0,
+                [0; UNSHIELD_DEST_BYTES],
+                1,
+                Some(&key),
+                &mut rng,
+            )
+            .unwrap()
+            .0
+        };
+        let vector = build(true);
+        let mut live = build(false);
+        ledger.verify_tx(&vector).unwrap();
+        ledger.verify_tx(&live).unwrap();
+        assert_ne!(live.spend_auth0.signature, vector.spend_auth0.signature);
+        assert_ne!(live.spend_auth1.signature, vector.spend_auth1.signature);
+        assert_ne!(
+            live.mint_auth.as_ref().unwrap().signature,
+            vector.mint_auth.as_ref().unwrap().signature
+        );
+        let bytes = vector.to_bytes();
+        live.spend_auth0 = vector.spend_auth0;
+        live.spend_auth1 = vector.spend_auth1;
+        live.mint_auth = vector.mint_auth;
+        assert_eq!(live.to_bytes(), bytes);
     }
 }

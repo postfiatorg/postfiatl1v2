@@ -7,8 +7,8 @@ use pft_binius_shielded::circuit::{
 };
 use pft_binius_shielded::field::{k_tables, E};
 use pft_binius_shielded::payment::{
-    create_shielded_tx, LedgerJson, LedgerState, ShieldedTx, ShieldedWallet, SpendInput,
-    MAX_POOL_COINS, UNSHIELD_DEST_BYTES, W1_ARCHIVAL_BUDGET_BYTES,
+    create_shielded_tx, create_shielded_tx_deterministic, LedgerJson, LedgerState, ShieldedTx,
+    ShieldedWallet, SpendInput, MAX_POOL_COINS, UNSHIELD_DEST_BYTES, W1_ARCHIVAL_BUDGET_BYTES,
 };
 use pft_binius_shielded::shake256::{
     coin_commit, nullifier, owner_addr, BLIND_SECRET_BYTES, MERKLE_DEPTH, NODE_BYTES,
@@ -124,7 +124,7 @@ fn cmd_generate(out_dir: &str) -> Result<(), String> {
     // Public deterministic fixture signer, isolated from the shielded-note RNG.
     let (_, depositor) = ml_dsa_65::KG::keygen_from_seed(&[0x64; 32]);
     let t_mint = Instant::now();
-    let (tx_mint, r_alice_m0, r_alice_m1) = create_shielded_tx(
+    let (tx_mint, r_alice_m0, r_alice_m1) = create_shielded_tx_deterministic(
         &ledger.tree,
         SpendInput::Dummy,
         SpendInput::Dummy,
@@ -171,7 +171,7 @@ fn cmd_generate(out_dir: &str) -> Result<(), String> {
 
     // Scenario 1: 2-real-input 0-round shielded payment (Alice -> offline Bob 650 + Alice change 330, fee 10)
     let t0 = Instant::now();
-    let (tx_hop1, r_bob_note, r_alice_chg) = create_shielded_tx(
+    let (tx_hop1, r_bob_note, r_alice_chg) = create_shielded_tx_deterministic(
         &ledger.tree,
         SpendInput::Real {
             leaf_index: alice_idx0,
@@ -243,7 +243,7 @@ fn cmd_generate(out_dir: &str) -> Result<(), String> {
 
     // Scenario 2: 1-real + 1-native-dummy shielded spend (Alice spends her 330 change + dummy -> Carol 200 + Alice 125, fee 5)
     let t1 = Instant::now();
-    let (tx_dummy_1in, _r_carol1, _r_alice2) = create_shielded_tx(
+    let (tx_dummy_1in, _r_carol1, _r_alice2) = create_shielded_tx_deterministic(
         &ledger.tree,
         SpendInput::Real {
             leaf_index: alice_chg_idx,
@@ -304,7 +304,7 @@ fn cmd_generate(out_dir: &str) -> Result<(), String> {
     // Bob spends his offline-received 650 note + native dummy -> Carol 390 + Bob 150 + transparent unshield 100 + fee 10!
     let unshield_dest = [0xEEu8; UNSHIELD_DEST_BYTES];
     let t2 = Instant::now();
-    let (tx_hop2, _r_carol2, _r_bob_chg) = create_shielded_tx(
+    let (tx_hop2, _r_carol2, _r_bob_chg) = create_shielded_tx_deterministic(
         &ledger.tree,
         SpendInput::Real {
             leaf_index: bob_leaf_idx,

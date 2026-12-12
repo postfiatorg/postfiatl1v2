@@ -1,4 +1,4 @@
-//! PFSH02 settlement on the pinned disposable chain. The ordered batch owns
+//! PFSH03 settlement on the pinned disposable chain. The ordered batch owns
 //! the outer transaction; this transition prepares one proof, pair and account
 //! delta before making any of them visible to the next action.
 use super::*;

@@ -55,6 +55,7 @@ export default function PqPayments() {
   const [replacement, setReplacement] = useState('');
   const [alsoReplace, setAlsoReplace] = useState('');
   const [differentPayment, setDifferentPayment] = useState(false);
+  const [allowKeyReuse, setAllowKeyReuse] = useState(false);
   const [result, setResult] = useState(null);
   const [activity, setActivity] = useState(null);
   const [tab, setTab] = useState('payments');
@@ -76,6 +77,7 @@ export default function PqPayments() {
     return next;
   }
   useEffect(() => { work('Connecting', () => refresh()); }, []);
+  useEffect(() => { setAllowKeyReuse(false); }, [asset, mode, tab, wallet?.key_ring_exhausted]);
   useEffect(() => {
     let current = true;
     setActivity(null);
@@ -92,21 +94,27 @@ export default function PqPayments() {
 
   function change(action) { setReview(null); setResult(null); action(); }
   const governed = mode !== 'Shield' && asset !== NATIVE;
-  const paymentFee = governed ? wallet?.issued_fee : fee;
+  const issuedModeFee = wallet?.issued_fees
+    ? (wallet.issued_fees[mode] ?? null)
+    : wallet?.issued_fee;
+  const paymentFee = governed ? issuedModeFee : fee;
   async function requestReview(isMigration = false) {
     const terms = isMigration ? { mode:'Shield', asset:migration.asset_id, amount:String(migration.amount),
       recipient:null, fee, migration:true } : { mode, asset, amount, fee:paymentFee, recipient:mode === 'Shield' ? null : recipient, migration:false };
     if (replacement && !isMigration && mode !== 'Shield') terms.replace = replacement;
     if (terms.replace && alsoReplace) terms.also_replace = alsoReplace;
     if (differentPayment && !isMigration && mode !== 'Shield') terms.different_payment = true;
+    if (wallet.key_ring_exhausted && allowKeyReuse) terms.allow_key_reuse = true;
     if (terms.mode === 'Internal') (await initWasm()).pq_check_address(wallet.network.chain_id, wallet.network.genesis_hash, recipient);
     const r = await call('review', terms);
+    if (r.terms.allow_key_reuse !== terms.allow_key_reuse) throw Error('Key reuse confirmation changed.');
     for (const k of Object.keys(terms)) if (r.terms[k] !== terms[k]) throw Error('Review changed.');
     setDifferentPayment(false);
     setReview(r); setResult(null);
   }
   async function confirm() {
     const terms = review.terms;
+    setAllowKeyReuse(false);
     setReview(null);
     const wasm = await initWasm();
     const prepared = review.action_json ? review : await call('prove', review);
@@ -134,6 +142,11 @@ export default function PqPayments() {
   }
   const selectedIntent = migrating ? migration?.intent : result?.intent || wallet?.last?.intent;
   const canReview = wallet?.synced && !busy;
+  const keyReuseWarning = wallet?.key_ring_exhausted && <label className="pq-warning">
+    <input type="checkbox" disabled={!!busy} checked={allowKeyReuse}
+      onChange={e => change(() => setAllowKeyReuse(e.target.checked))}/>
+    Key ring exhausted: explicitly allow reusing a derived key (reduces spend unlinkability)
+  </label>;
   return <main className="pq-shell">
     <header><span className="pq-brand">Post Fiat <b>/ Wallet</b></span><span className="pq-status">
       {wallet ? (wallet.synced ? 'Synced' : 'Sync required') + ' · block ' + wallet.height : 'Local daemon disconnected'}</span></header>
@@ -171,6 +184,7 @@ export default function PqPayments() {
         <input value={recipient} disabled={!!busy} onChange={e => change(() => setRecipient(e.target.value))}/></label>}
       <label>Fee ({mode === 'Shield' ? 'PFT' : unit} atoms)<input value={paymentFee ?? ''} inputMode="numeric" readOnly={governed} disabled={!!busy} onChange={e => change(() => setFee(e.target.value))}/></label>
       {mode === 'Shield' && <Field label="Public deposit account">{wallet.account || 'Configure a deposit signer to shield'}</Field>}
+      {keyReuseWarning}
       <button className="pq-primary" disabled={!canReview || !amount || !paymentFee || (mode === 'Shield' && !wallet.account)} onClick={() => work('Reviewing', () => requestReview())}>Review payment</button>
     </section> : <section><h2>Orchard → Public account → PQ</h2>
       {!migration ? <p>Prepare a policy-permitted Orchard private exit with your Orchard wallet. Open its public batch using the local bridge’s Orchard exit option.</p> : <>
@@ -184,14 +198,16 @@ export default function PqPayments() {
       {migration.state === 'Review Orchard exit' && <button className="pq-primary" disabled={!!busy} onClick={() => work('Submitting exit', async () => {
         setResult(await call('exit', { intent:migration.exit_intent })); await refresh();
       })}>Authorize Orchard exit</button>}
-      {migration.state === 'Exit final — review new shield' && <button className="pq-primary" disabled={!canReview}
-        onClick={() => work('Reviewing', () => requestReview(true))}>Review new PQ shield</button>}
+      {migration.state === 'Exit final — review new shield' && <>{keyReuseWarning}
+        <button className="pq-primary" disabled={!canReview}
+          onClick={() => work('Reviewing', () => requestReview(true))}>Review new PQ shield</button></>}
       </>}
     </section>}
     {review && <section aria-label="Signer review"><h2>Signer review</h2>
       <Field label="Action">{modes[review.terms.mode]} {review.terms.amount ?? '(original private amount unknown)'} {review.terms.asset === NATIVE ? 'PFT' : 'pfUSDC'} atoms{review.terms.mode === 'Shield' && review.terms.asset === NATIVE && review.terms.amount && review.terms.fee ? ` (net ${String(BigInt(review.terms.amount) - BigInt(review.terms.fee))} shielded)` : ''}</Field>
       <Field label="Asset / issue">{review.terms.asset === NATIVE ? 'PFT' : review.terms.asset}</Field>
       {review.terms.different_payment && <p>This is a different payment from the imported unresolved spend.</p>}
+      {review.terms.allow_key_reuse && <p className="pq-warning">You allowed derived key reuse for this payment. This reduces spend unlinkability.</p>}
       {review.terms.replace && <Field label="Replaces payment">{review.terms.replace}</Field>}
       {review.terms.also_replace && <Field label="Also replaces payment">{review.terms.also_replace}</Field>}
       {review.terms.recipient && <details><summary>Destination · {review.terms.recipient.slice(0,18)}…</summary><code>{review.terms.recipient}</code></details>}
@@ -205,6 +221,7 @@ export default function PqPayments() {
       <div key={p.intent}><Field label={p.phase}>{p.intent}</Field>
         {!p.reviewed ? <button disabled={!!busy} onClick={() => work('Reviewing', async () => {
           const saved = await call('resume_review', {intent:p.intent});
+          setAllowKeyReuse(false);
           if (saved.terms.needs_original) {
             if (!amount || !recipient) throw Error('Enter the original private payment amount and recipient, then resume signer review.');
             setReview(await call('resume_review', {intent:p.intent, entered:{amount, recipient}}));

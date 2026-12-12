@@ -1,6 +1,6 @@
 //! Generates only disposable test vectors. The seeds are public.
 use pft_binius_shielded::{
-    payment::{create_profiled_tx, ShieldedWallet, SpendInput},
+    payment::{create_profiled_tx_deterministic, ShieldedWallet, SpendInput},
     shake256::MerkleTree24,
 };
 use postfiat_crypto_provider::*;
@@ -52,7 +52,7 @@ fn main() {
                 }),
             };
             value = value + mint - exit - fee;
-            let (tx, blind, _) = create_profiled_tx(
+            let (tx, blind, _) = create_profiled_tx_deterministic(
                 &tree,
                 input,
                 SpendInput::Dummy,

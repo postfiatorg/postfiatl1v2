@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
+new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
 portable = ["pft-binius-shielded/portable"]
 
 [dependencies]

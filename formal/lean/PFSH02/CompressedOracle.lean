@@ -271,11 +271,10 @@ theorem amplitude_telescoping {Q : ℕ} (amp cap : ℕ → ℝ)
     have hlast := hstep k (Nat.lt_succ_self k)
     linarith
 
-/-- **Theorem 2A (Concrete Combined Bound from Telescoping + `√(30(s+1))` + `p_max`):**
-    If at step `s = 0..Q_v - 1` the transition capacity is bounded by
-    `cap s = √(30 * (s + 1)) * 2^(-192) + √(10 * p_max)`, then the squared final bad-database
-    probability plus the readout union bound `2 * L * κ_v / |Y|` satisfies the EXACT formula
-    of Theorem 2A (with `(2/3) * √30 < 3.652`)! -/
+/-- Theorem 2A proves the algebraic bound by telescoping the per-query
+    amplitude inequality `hstep` from `h0`, applying `sum_sqrt_le_two_thirds`
+    and using `hamp_nonneg` to square the result. It assumes `hstep` and
+    non-negativity. It does not derive `hstep` from the concrete Binius/SHA-512 circuit. -/
 theorem theorem2A_telescoped_bound (Q_v : ℕ) (p_max readout : ℝ)
     (amp : ℕ → ℝ)
     (hamp_nonneg : 0 ≤ amp Q_v)
@@ -324,17 +323,12 @@ theorem theorem2A_telescoped_bound (Q_v : ℕ) (p_max readout : ℝ)
     pow_le_pow_left₀ hamp_nonneg hamp_le 2
   linarith
 
-/-! ### 3-Block Counter-Mode SHA-512 → Atomic 1,536-Bit QRO Reduction (Zero Query Blowup) -/
+/-! ### Classical query projection for three-block counter-mode SHA-512 -/
 
-/-- Exact counter-mode slice projection: given a 1,536-bit atomic oracle
-    `H : X → (Fin 3 → Slice512)`, the 512-bit block oracle is `proj H (b, x) = H x b`.
-    For any `Q`-query adversary `A` querying the 512-bit slice oracle `(Fin 3 × X) → Slice512`,
-    wrapping each query `(b, x)` in one query to `H x` followed by local projection `· b`
-    simulates `A`'s exact oracle view with **at most `Q` queries** (zero query blowup!).
-    Provided every domain-tagged input `x` has fixed length per tag (prefix-free), any
-    advantage bound proven against `Q`-query adversaries in the 1,536-bit atomic QRO
-    automatically upper-bounds `Q`-query adversaries with direct access to the 512-bit
-    counter-mode SHA-512 slices. -/
+/-- For a classical query list, this theorem checks only the definitional
+    projection identity and transcript-length preservation (`List.length_map`).
+    It does not formalize a quantum random oracle (QRO) simulator or a
+    prefix-free indifferentiability proof. -/
 theorem three_block_sha512_qro_reduction
     {X Slice512 : Type*}
     (H : X → (Fin 3 → Slice512))

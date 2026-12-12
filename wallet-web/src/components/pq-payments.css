@@ -10,6 +10,7 @@
 .pq-shell button{cursor:pointer}.pq-shell button:disabled{opacity:.48;cursor:default}
 .pq-shell button[aria-pressed=true],.pq-shell button.pq-primary{background:#c4f0d5;color:#193326;font-weight:600}
 .pq-shell label{display:block;margin:7px 0 10px;font-size:13px}.pq-shell input,.pq-shell textarea{display:block;width:100%;box-sizing:border-box;margin-top:3px}
+.pq-shell input[type=checkbox]{display:inline-block;width:auto;margin:0 6px 0 0;vertical-align:middle}
 .pq-field{margin:8px 0;display:grid;gap:2px}.pq-field span{font-size:12px}.pq-field strong,.pq-shell code{font:13px/1.35 ui-monospace,monospace;overflow-wrap:anywhere}
 .pq-shell table{width:100%;text-align:right;border-collapse:collapse;font-variant-numeric:tabular-nums}.pq-shell th,.pq-shell td{padding:7px 0;border-bottom:1px solid #384c41}.pq-shell th:first-child{text-align:left}
 .pq-warning,.pq-privacy h3{color:#ffcc84!important}.pq-shell .pq-privacy{border-color:#705b38}.pq-shell summary{cursor:pointer}

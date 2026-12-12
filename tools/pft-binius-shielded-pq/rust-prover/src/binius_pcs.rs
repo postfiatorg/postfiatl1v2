@@ -1473,20 +1473,6 @@ pub fn prove(
 
     // Fold after Round 0 -> size 2^18 = 262,144, then immediately drop full 2^19 wb_full/wc_full!
     let half0 = NUM_BITS_PER_POLY / 2;
-    let mut b_cur: [Vec<E>; 5] = core::array::from_fn(|x| {
-        let r0 = r1[0];
-        let om = r0.add(E::one());
-        (0..half0)
-            .into_par_iter()
-            .map(|i| match (wit_bits.b[x][i], wit_bits.b[x][i + half0]) {
-                (0, 0) => E::ZERO,
-                (1, 0) => om,
-                (0, 1) => r0,
-                (1, 1) => E::one(),
-                _ => unreachable!(),
-            })
-            .collect()
-    });
     let mut wb_cur: [Vec<E>; 5] = core::array::from_fn(|x| {
         let r0 = r1[0];
         (0..half0)
@@ -1511,6 +1497,20 @@ pub fn prove(
             .collect()
     });
     drop(wc_full);
+    let mut b_cur: [Vec<E>; 5] = core::array::from_fn(|x| {
+        let r0 = r1[0];
+        let om = r0.add(E::one());
+        (0..half0)
+            .into_par_iter()
+            .map(|i| match (wit_bits.b[x][i], wit_bits.b[x][i + half0]) {
+                (0, 0) => E::ZERO,
+                (1, 0) => om,
+                (0, 1) => r0,
+                (1, 1) => E::one(),
+                _ => unreachable!(),
+            })
+            .collect()
+    });
 
     // Rounds 1..18
     for d in 1..V_SC1 {
@@ -1964,26 +1964,67 @@ pub fn verify(stmt: &PaymentStatement, proof: &BiniusProof) -> Result<(), String
     verify_abortable(stmt, proof, None)
 }
 
-/// Fail-fast verifier with optional cooperative cancellation (`abort`) for parallel
-/// block validation. Runs cheap transcript replay, non-zero challenge checks, Round-34
-/// 20-bit PoW (`H_C4`), opened-column count, and Ring-Switching sum check (~0.15 ms)
-/// BEFORE expensive circuit MLE evaluation, 3D-Karatsuba ring-switch, and Merkle paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PcsVerifyError {
+    Aborted,
+    Invalid(String),
+}
+
+impl std::fmt::Display for PcsVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Aborted => f.write_str("verification aborted by sibling failure"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PcsVerifyError {}
+
+/// Compatibility entry point for callers that expect string errors.
 pub fn verify_abortable(
     stmt: &PaymentStatement,
     proof: &BiniusProof,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    let aborted = || abort.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    verify_binius_proof_abortable_typed(stmt, proof, abort).map_err(|err| match err {
+        PcsVerifyError::Aborted => err.to_string(),
+        PcsVerifyError::Invalid(message) => message,
+    })
+}
 
+/// Fail-fast verifier with optional cooperative cancellation (`abort`) for parallel
+/// block validation. Runs cheap transcript replay, non-zero challenge checks, Round-34
+/// 20-bit PoW (`H_C4`), opened-column count, and Ring-Switching sum check (~0.15 ms)
+/// BEFORE expensive circuit MLE evaluation, 3D-Karatsuba ring-switch, and Merkle paths.
+pub fn verify_binius_proof_abortable_typed(
+    stmt: &PaymentStatement,
+    proof: &BiniusProof,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), PcsVerifyError> {
+    use std::sync::atomic::Ordering;
+    verify_with_checkpoints(stmt, proof, || {
+        abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
+fn verify_with_checkpoints(
+    stmt: &PaymentStatement,
+    proof: &BiniusProof,
+    mut aborted: impl FnMut() -> bool,
+) -> Result<(), PcsVerifyError> {
     if stmt.fee.checked_add(stmt.v_unshield).is_none() || (stmt.v_mint > 0 && stmt.v_unshield > 0) {
-        return Err("Rule R5: invalid public flow (overflow or simultaneous mint+unshield)".into());
+        return Err(PcsVerifyError::Invalid(
+            "Rule R5: invalid public flow (overflow or simultaneous mint+unshield)".into(),
+        ));
     }
     if proof.v_prox_coeffs.len() != DEG_BOUND || proof.v_open_coeffs.len() != DEG_BOUND {
-        return Err("invalid v_prox/v_open degree bound".into());
+        return Err(PcsVerifyError::Invalid(
+            "invalid v_prox/v_open degree bound".into(),
+        ));
     }
     if aborted() {
-        return Err("verification aborted by sibling failure".into());
+        return Err(PcsVerifyError::Aborted);
     }
     let kt = k_tables();
     let layout = verifier_row_layout();
@@ -2007,7 +2048,7 @@ pub fn verify_abortable(
         tr.absorb_e(&sc_tag, &[c0, c2, c3]);
         let r_ch = tr.squeeze_e(&ch_tag);
         if r_ch.is_zero() {
-            return Err("zero SC1 challenge".into());
+            return Err(PcsVerifyError::Invalid("zero SC1 challenge".into()));
         }
         r1[d] = r_ch;
     }
@@ -2015,7 +2056,7 @@ pub fn verify_abortable(
     tr.absorb_e(b"DEG2C", &[proof.eval_c1, proof.eval_c2]);
     let tau = tr.squeeze_e(b"C22");
     if tau.is_zero() {
-        return Err("zero tau challenge".into());
+        return Err(PcsVerifyError::Invalid("zero tau challenge".into()));
     }
 
     tr.absorb_e(
@@ -2034,7 +2075,7 @@ pub fn verify_abortable(
     tr.absorb_e(b"RSSP", &proof.rs_s_prime);
     let rho_rs = tr.squeeze_e(b"C24");
     if rho_rs.is_zero() {
-        return Err("zero rho_rs challenge".into());
+        return Err(PcsVerifyError::Invalid("zero rho_rs challenge".into()));
     }
 
     let mut r_row_p = [E::ZERO; V_SC2];
@@ -2060,13 +2101,15 @@ pub fn verify_abortable(
     // 2. Fail-fast Round-34 PoW & opened-column count check (< 0.01 ms!)
     let (pow_ok, q_indices) = eval_h_c4(&tr_final, &proof.pow_nonce);
     if !pow_ok {
-        return Err("PoW verification failed".into());
+        return Err(PcsVerifyError::Invalid("PoW verification failed".into()));
     }
     let mut unique_cols: Vec<usize> = q_indices.to_vec();
     unique_cols.sort_unstable();
     unique_cols.dedup();
     if proof.opened_cols.len() != unique_cols.len() {
-        return Err("opened column count mismatch".into());
+        return Err(PcsVerifyError::Invalid(
+            "opened column count mismatch".into(),
+        ));
     }
 
     // 3. Cheap Ring-Switching sum check (< 0.02 ms)
@@ -2081,11 +2124,13 @@ pub fn verify_abortable(
         rs_rhs.add_assign(gammas[x].mul(proof.eval_z[x], kt));
     }
     if rs_lhs != rs_rhs {
-        return Err("Ring-Switching sum check failed".into());
+        return Err(PcsVerifyError::Invalid(
+            "Ring-Switching sum check failed".into(),
+        ));
     }
 
     if aborted() {
-        return Err("verification aborted by sibling failure".into());
+        return Err(PcsVerifyError::Aborted);
     }
 
     // 4. Circuit MLE & Sumcheck 1 + Degree-2 Evaluation Hiding check
@@ -2112,11 +2157,13 @@ pub fn verify_abortable(
             .add_assign(wc_r1[x].mul(one.add(proof.eval_z[xp1]).mul(proof.eval_z[xp2], kt), kt));
     }
     if lhs_deg2 != rhs_deg2 {
-        return Err("Degree-2 evaluation hiding check failed".into());
+        return Err(PcsVerifyError::Invalid(
+            "Degree-2 evaluation hiding check failed".into(),
+        ));
     }
 
     if aborted() {
-        return Err("verification aborted by sibling failure".into());
+        return Err(PcsVerifyError::Aborted);
     }
 
     // 5. Sumcheck 2 & H-domain Ring-Switch inner-product check
@@ -2140,11 +2187,13 @@ pub fn verify_abortable(
     );
     let ip_rhs = proof.b_eval.add(lambda_o.mul(claim2, kt));
     if ip_lhs != ip_rhs {
-        return Err("PCS H-domain inner-product check failed".into());
+        return Err(PcsVerifyError::Invalid(
+            "PCS H-domain inner-product check failed".into(),
+        ));
     }
 
     if aborted() {
-        return Err("verification aborted by sibling failure".into());
+        return Err(PcsVerifyError::Aborted);
     }
 
     // 6. Pruned 384-bit Merkle path verification (prefix of 3×SHA-512)
@@ -2168,7 +2217,7 @@ pub fn verify_abortable(
                     (lh, level_map[&right_pos])
                 } else {
                     if sib_cursor >= proof.merkle_siblings.len() {
-                        return Err("missing Merkle sibling".into());
+                        return Err(PcsVerifyError::Invalid("missing Merkle sibling".into()));
                     }
                     let rh = proof.merkle_siblings[sib_cursor];
                     sib_cursor += 1;
@@ -2177,7 +2226,7 @@ pub fn verify_abortable(
                 }
             } else {
                 if sib_cursor >= proof.merkle_siblings.len() {
-                    return Err("missing Merkle sibling".into());
+                    return Err(PcsVerifyError::Invalid("missing Merkle sibling".into()));
                 }
                 let lh = proof.merkle_siblings[sib_cursor];
                 sib_cursor += 1;
@@ -2191,10 +2240,12 @@ pub fn verify_abortable(
         level_map = next_map;
     }
     if sib_cursor != proof.merkle_siblings.len() {
-        return Err("unused trailing Merkle siblings".into());
+        return Err(PcsVerifyError::Invalid(
+            "unused trailing Merkle siblings".into(),
+        ));
     }
     if level_map.get(&0) != Some(&proof.merkle_root) {
-        return Err("Merkle root mismatch".into());
+        return Err(PcsVerifyError::Invalid("Merkle root mismatch".into()));
     }
 
     // 9. Pointwise Dual-Polynomial PCS Consistency on all <= 52 opened columns
@@ -2231,10 +2282,14 @@ pub fn verify_abortable(
             }
         }
         if v_prox_eval != col_prox {
-            return Err("v_prox consistency check failed".into());
+            return Err(PcsVerifyError::Invalid(
+                "v_prox consistency check failed".into(),
+            ));
         }
         if v_open_eval != col_open {
-            return Err("v_open consistency check failed".into());
+            return Err(PcsVerifyError::Invalid(
+                "v_open consistency check failed".into(),
+            ));
         }
     }
 
@@ -2250,6 +2305,36 @@ mod tests {
         coin_commit, nullifier, owner_addr, MerkleTree24, BLIND_SECRET_BYTES, OWNER_SECRET_BYTES,
     };
     use std::time::Instant;
+
+    #[test]
+    fn cancellation_at_each_checkpoint_is_distinct_from_invalidity() {
+        let tx = crate::wire::ShieldedTx::from_bytes(include_bytes!("../../payments/tx_hop1.bin"))
+            .unwrap();
+        let stmt = tx.statement();
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            verify_binius_proof_abortable_typed(&stmt, &tx.proof, Some(&flag)),
+            Err(PcsVerifyError::Aborted)
+        );
+        assert_eq!(
+            verify_abortable(&stmt, &tx.proof, Some(&flag)).unwrap_err(),
+            "verification aborted by sibling failure"
+        );
+        for stop in 0..=4 {
+            let mut checks = 0;
+            let result = verify_with_checkpoints(&stmt, &tx.proof, || {
+                checks += 1;
+                checks == stop
+            });
+            if stop == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(checks, 4);
+            } else {
+                assert_eq!(result, Err(PcsVerifyError::Aborted));
+                assert_eq!(checks, stop);
+            }
+        }
+    }
 
     #[test]
     fn published_hop_pins_circuit_and_initial_transcript() {
@@ -2334,6 +2419,11 @@ mod tests {
         let proof = prove(&stmt, &bits, &mut rng);
         let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let bytes = proof.to_bytes();
+        // Fixed ChaCha20 seed, captured before reordering first-fold allocations.
+        assert_eq!(
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+            "82e49a77043c53213dd0d0d05e014df543a8002ad1e36c1f3c2857cc3c467ad7"
+        );
         let parsed = BiniusProof::from_bytes(&bytes).expect("parse");
         let t1 = Instant::now();
         verify(&stmt, &parsed).expect("verify");

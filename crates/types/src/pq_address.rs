@@ -1,4 +1,4 @@
-//! Public PFSH02 receive-address encoding, shared by the native wallet and WASM.
+//! Public PFSH03 receive-address encoding, shared by the native wallet and WASM.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha384};
 

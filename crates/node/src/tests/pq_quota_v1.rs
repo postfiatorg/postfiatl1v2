@@ -455,6 +455,7 @@ fn verifier_error_mapping() {
 }
 #[test]
 fn isolated_workers_and_fifo() {
+    let _guard = workers::ADMISSION_SLOT_TEST.lock().unwrap();
     let q = PqBlockQuota::default();
     let policy = resolve_pq_operator_policy(8, q, Default::default()).unwrap();
     let slots: Vec<_> = (0..2)
@@ -1183,6 +1184,127 @@ fn pricing_cache_matches_uncached_history_and_validates_skips() {
         recover_pq_pricing(&g, &hash, &gov, &empty, 100_164),
         Err(LocalUnavailable)
     );
+}
+
+#[test]
+fn pq_snapshot_quotes_internal_and_capped_exit_outside_grace() {
+    use postfiat_types::PQ_REHEARSAL_ISSUE;
+    let dir = unique_test_dir("quota-issued-mode");
+    let g = rehearsal_genesis(&dir);
+    let mut snapshot =
+        crate::asset_orchard_pricing_reads::read_finalized_pair_snapshot(&dir).unwrap();
+    snapshot.tip.height = 107;
+    snapshot.governance = base(&g);
+    snapshot
+        .governance
+        .apply(change(&g, "pq_payment_rehearsal_v1:fee:1", 1));
+    let mut pricing = PqPricingState::initial(100);
+    pricing.current_multiplier_bps = 30_000;
+    let report = crate::private_pool_reads::snapshot_with_pq_quote(
+        PrivatePoolSnapshotOptions {
+            data_dir: dir.clone(),
+            pool_id: postfiat_types::pq_payment::POOL_ID.into(),
+            address: None,
+            base_asset_id: None,
+            quote_asset_id: None,
+            inclusion_height: None,
+        },
+        &snapshot,
+        |s| {
+            Ok(effective_pq_fee_requirements_v1(
+                &s.governance,
+                s.tip.height + 1,
+                Some(&pricing),
+                None,
+            )
+            .unwrap())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.inclusion_height, 108);
+    assert_eq!(report.grace_blocks_remaining, Some(0));
+    assert_eq!(
+        report.issued_series_id,
+        Some(Some(PQ_REHEARSAL_ISSUE.into()))
+    );
+    assert_eq!(
+        report.pq_issued_fee,
+        Some((PQ_REHEARSAL_ISSUE.into(), "2".into()))
+    );
+    let quote = report.effective_issued_fee.unwrap();
+    assert_eq!(quote.internal.as_deref(), Some("3"));
+    assert_eq!(quote.exit.as_deref(), Some("2"));
+    let mut terms = payment("pfusdc-pay").parts().unwrap().0;
+    terms.asset = hex_to_bytes(PQ_REHEARSAL_ISSUE)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let check = |terms: &postfiat_types::pq_payment::Terms, paid| {
+        check_pq_fee_terms_v1(
+            &snapshot.governance,
+            terms,
+            paid,
+            108,
+            Some(&pricing),
+            false,
+        )
+    };
+    assert_eq!(check(&terms, 3), Ok((3, 3)));
+    assert_eq!(check(&terms, 2), Err(FeeMismatch));
+    terms.mode = Mode::Exit;
+    assert_eq!(check(&terms, 2), Ok((2, 2)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pq_snapshot_gates_issued_quotes_during_exit_freeze_and_pause() {
+    let dir = unique_test_dir("quota-issued-freeze");
+    let g = rehearsal_genesis(&dir);
+    let store = NodeStore::new(&dir);
+    for (paused, frozen) in [(false, true), (true, false), (true, true)] {
+        let mut gov = base(&g);
+        gov.apply(change(&g, "pq_payment_rehearsal_v1:fee:1", 1));
+        if paused {
+            gov.apply(amendment(&g, 0));
+        }
+        if frozen {
+            gov.apply(change(&g, postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1, 1));
+        }
+        store.write_governance(&gov).unwrap();
+        let mut tip = store.read_chain_tip().unwrap();
+        tip.state_root = current_replicated_state_root(&store, &g).unwrap();
+        store.write_chain_tip(&tip).unwrap();
+        let report = private_pool_snapshot(PrivatePoolSnapshotOptions {
+            data_dir: dir.clone(),
+            pool_id: postfiat_types::pq_payment::POOL_ID.into(),
+            address: None,
+            base_asset_id: None,
+            quote_asset_id: None,
+            inclusion_height: None,
+        })
+        .unwrap();
+        assert_eq!(report.inclusion_height, 1);
+        let issue = postfiat_types::PQ_REHEARSAL_ISSUE;
+        assert_eq!(
+            report.pq_issued_fee,
+            (!frozen).then(|| (issue.into(), "1".into()))
+        );
+        assert_eq!(
+            report.issued_series_id,
+            Some((!paused || !frozen).then(|| issue.into()))
+        );
+        if paused && frozen {
+            let json = serde_json::to_value(&report).unwrap();
+            assert!(json.get("issued_series_id").unwrap().is_null());
+        }
+        let fees = report.effective_issued_fee.unwrap();
+        assert_eq!(fees.internal.as_deref(), (!paused).then_some("1"));
+        assert_eq!(fees.exit.as_deref(), (!frozen).then_some("1"));
+        let accepted = report.accepted_issued_fees.unwrap();
+        assert_eq!(accepted.internal.is_empty(), paused);
+        assert_eq!(accepted.exit.is_empty(), frozen);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

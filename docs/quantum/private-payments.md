@@ -2,9 +2,9 @@
 
 Peel-Binius-Shielded is Post Fiat L1's quantum-safe private payment system.
 Its current version, **PFSH03**, adds an ML-DSA-65 spend authorization for each
-input note. It is on `main` since #280 (`b121df606`). By the handoff of 27
+input note. It has been on `main` since #280 (`b121df606`). By the handoff of 27
 November it was activated on the controlled devnet `postfiat-wan-devnet-2` at
-block 1910 and used end to end from the signed Mac app; the read of 27 November
+block 1910 and used end to end from the signed Mac app. The read of 27 November
 shows a governance amendment at 1910 and one PQ deposit, one private payment and
 one exit at 1912 to 1914 ([Current State](../status/chain-state-current.md)).
 [#280](https://github.com/postfiatorg/postfiatl1v2/pull/280) · [Protocol specification](../security/peel-binius-shielded-pq-payments.md)
@@ -18,35 +18,56 @@ existing shielded pool does not. It uses Orchard and Halo2, which rely on ellipt
 chain today and has a large quantum computer later could decrypt those notes and learn who paid whom and how much.
 They could also forge Halo2 proofs, which would let them spend money they do not have.
 
-PFSH02 uses no elliptic curves. It is built from hash functions (SHAKE256 inside the proof, SHA-512 and SHA-384
-around it), AES-256-GCM, ML-KEM-1024 for the encrypted envelopes and ML-DSA-65 for deposit and fee signatures.
+PFSH03 uses no elliptic curves. It is built from hash functions (SHAKE256 inside the proof, SHA-512 and SHA-384
+around it), AES-256-GCM, ML-KEM-1024 for the encrypted envelopes and ML-DSA-65 for deposit and spend signatures.
 None of these has a known quantum attack that breaks it at the chosen sizes.
 
 ## What a payment hides
 
-A PFSH02 payment spends two private notes and creates two new ones. The chain sees:
+A PFSH03 payment has two input slots and two output slots. Unused slots carry dummies. The following data is public.
 
-- the exact asset, fee, inclusion time and tree anchor;
-- two nullifiers, which stop the same note being spent twice without saying which note it was;
-- two new note commitments and two encrypted envelopes, one for the recipient and one for change.
+- the exact asset, fee, inclusion time and tree anchor
+- two nullifiers, which stop the same note being spent twice without saying which note it was
+- an ML-DSA-65 spend public key and signature for each input, including dummy inputs
+- two new note commitments and two encrypted envelopes
 
-The payment carries no public sender account, key, sequence or signature. The transferred amount and recipient stay inside the notes. Each source series has its own tree. Deposits into the pool and exits out of it show their public account and
-amount, as any bridge between public and private balances must.
+An internal payment omits the sender’s public account and sequence. The amount and recipient stay inside the notes.
+Each source series has its own tree. Deposits and exits reveal the public account and amount.
+Reusing a note key can link spends through the public key. The wallet uses fresh signing randomness and
+advances through its backed-up key range for deposits and nonzero change. A restore scan advances past
+the highest key seen on a positive note, including notes later spent. Choose a sufficient range with
+`init --count` (default 16, maximum 256). A one-key wallet exhausts its range after a single deposit.
+When `key_ring_exhausted` is true, each order that needs a key requires separate consent.
+Use `--allow-key-reuse` on `shield`, `pay` or `unshield`, or check the warning in the browser
+and confirm it in signer review. Reuse can link spends. An exact exit needs no change key.
 
-Issued payments and exits use L1 profile 2. Both wallets read the exact fee for the next inclusion height from finalized pool state. The proposed starting fee is 1 atom (0.000001 pfUSDC), equal in atom count to PFT's minimum. The gateway sees the caller's network address and timing. Validators see the relay address and timing, or the wallet's network address on direct requests. The gateway uses an independent receipt capability for each payerless spend. The direct CLI uses a common admission scope. A node admission receipt is readable with the intent ID.
-
-Replaying a rehearsal archive that contains an issued payment or exit in the original public-payer format requires its original decoder.
+The gateway sees the caller's network address and timing. Validators see the relay address and timing, or the wallet's network address on direct requests. The gateway uses an independent receipt capability for each payerless spend. The direct CLI uses a common admission scope. A node admission receipt is readable with the intent ID.
 
 The recipient finds their payment by trial-decrypting envelopes with their own ML-KEM key. Nobody else should be
-able to tell which envelope is theirs; this rests on an assumption about ML-KEM-1024 that is proven for its
+able to tell which envelope is theirs. This rests on an assumption about ML-KEM-1024 that is proven for its
 predecessor Kyber but not yet for the standardized version. The sender does not need the recipient to be online.
+
+## Quota and issued fees
+
+Once activated, [quota v1 (#701)](https://github.com/postfiatorg/postfiatl1v2/pull/701) limits both
+proof count and verification units per block. Separately activated congestion pricing adjusts the fee
+multiplier every 32 blocks. For eight blocks after an increase, the previous and new fees are both accepted.
+
+Issued payments and exits use L1 profile 2. The CLI and browser match `issued_series_id` to the asset and
+read `effective_issued_fee.internal` or `effective_issued_fee.exit` from the finalized snapshot for the
+next height. With a base fee of one atom (0.000001 pfUSDC) and a 3× multiplier after grace, an internal
+payment costs three atoms. Exit is capped at 2× and costs two. The legacy `pq_issued_fee` reports the Exit
+quote. A null mode disables that spend even if a legacy quote is present. The wallet uses the
+legacy quote only when the snapshot omits `effective_issued_fee`.
+
+Replaying a rehearsal archive that contains an issued payment or exit in the original public-payer format requires its original decoder.
 
 ## What works today
 
 The protocol runs as a standalone tool in
 [`tools/pft-binius-shielded-pq`](https://github.com/postfiatorg/postfiatl1v2/tree/feat/peel-binius-shielded-pq/tools/pft-binius-shielded-pq). It has a Rust prover and verifier
 and a second verifier in Go, written by the same team from the same specification. The Go verifier uses only the standard library except for
-ML-DSA-65 deposit signatures, which come from Cloudflare's CIRCL library (Go's standard library has no ML-DSA yet).
+ML-DSA-65 signatures, which come from Cloudflare's CIRCL library (Go's standard library has no ML-DSA yet).
 Four sample transactions cover a deposit, a two-input payment, a one-input payment and a payment that spends a note created 25 deposits earlier and
 exits part of it to a public account.
 
@@ -114,13 +135,14 @@ Closed on 22 November in the standalone tool:
 
 ## What rests on assumptions
 
-The security argument is in the [PFSH02 specification](../security/peel-binius-shielded-pq-payments.md). The proof
+The [security specification](../security/peel-binius-shielded-pq-payments.md) includes the PFSH03 authorization upgrade. The proof
 system is new. Its whole security analysis was written by the project and has not been reviewed by anyone outside
-it: the classical soundness argument (Appendix A.1–A.2), the reduction for quantum attackers (A.3) and the
-zero-knowledge argument that privacy depends on (Appendix B). Protection against an attacker who reuses parts of
-other people's proofs (A.4) is stated as a conjecture. Privacy and authorization also rely on assumptions about
+it. This includes the classical soundness argument (Appendix A.1–A.2), the reduction for quantum attackers (A.3) and the
+zero-knowledge argument that privacy depends on (Appendix B). The PFSH02 argument relied on a conjecture in A.4.
+The PFSH03 authorization argument uses per-input signatures and extraction. The Lean declaration
+for Theorem 4 assumes the bound and records its terms. Privacy and authorization also rely on assumptions about
 SHAKE256 and ML-KEM-1024 that the specification marks as non-standard and gives no numbers for. M8 names an external
-review of the verifier and these proofs as a condition of activation. None is recorded; PFSH03 is active on the
+review of the verifier and these proofs as a condition of activation. None is recorded. PFSH03 is active on the
 controlled devnet from block 1910, which is not a public network.
 
 Privacy here covers the contents of payments. It does not hide network-level information such as the IP address or

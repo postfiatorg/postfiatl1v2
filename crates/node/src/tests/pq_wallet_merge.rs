@@ -444,8 +444,9 @@ fn pq_wallet_replaces_reserved_notes_across_a_fee_change() {
     };
     let mut birthday = point();
     birthday.block_hash = "genesis".into();
-    let mut wallet = Wallet::restore(Recovery::new(birthday, 0, 0, 1).unwrap()).unwrap();
+    let mut wallet = Wallet::restore(Recovery::new(birthday, 0, 0, 8).unwrap()).unwrap();
     let order = |amount, fee| Order {
+        allow_key_reuse: false,
         mode: Mode::Exit,
         amount,
         fee,
