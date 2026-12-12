@@ -772,6 +772,18 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
     ];
 
     // Pin the exact match arm count of `governance_amendment_current_value`: adding a new kind

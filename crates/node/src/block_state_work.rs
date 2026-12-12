@@ -73,29 +73,85 @@ fn validate_domain_sizes(
     Ok(())
 }
 
-pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<String> {
-    #[cfg(feature = "keyed-ledger")]
-    if plan.genesis.ledger_engine_activation_height.is_some() {
-        validate_domain_sizes(plan.governance, plan.shielded, plan.bridge)?;
-        let history = plan
-            .ordered_history
+#[cfg(feature = "keyed-ledger")]
+struct CheckedEngineState {
+    genesis: Genesis,
+    governance: GovernanceState,
+    ledger: LedgerState,
+    shielded: ShieldedState,
+    bridge: BridgeState,
+    history: postfiat_storage::OrderedHistoryCommitment,
+    height: u64,
+    parent: String,
+    wrapped: [u8; 48],
+    root: String,
+}
+
+#[cfg(feature = "keyed-ledger")]
+impl State<'_> {
+    fn engine_root(&self, height: u64, parent: &str, proposal: bool) -> io::Result<String> {
+        static LAST: std::sync::Mutex<Option<std::sync::Arc<CheckedEngineState>>> =
+            std::sync::Mutex::new(None);
+        // Never hold the cache mutex while acquiring redb or the engine.
+        let cached = LAST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|entry| {
+                entry.height == height
+                    && entry.parent == parent
+                    && Some(&entry.history) == self.history
+                    && &entry.genesis == self.genesis
+                    && &entry.governance == self.governance
+                    && &entry.bridge == self.bridge
+                    && &entry.shielded == self.shielded
+                    && &entry.ledger == self.ledger
+            });
+        if cached.is_none() {
+            validate_domain_sizes(self.governance, self.shielded, self.bridge)?;
+        }
+        let history = self
+            .history
             .ok_or_else(|| io::Error::other("engine requires ordered history"))?;
         let wrapped = crate::keyed_ledger::runtime::preview(
-            plan.genesis,
-            plan.block_height,
-            &plan.parent_hash,
-            plan.ledger,
+            self.genesis,
+            height,
+            parent,
+            self.ledger,
+            cached.as_ref().map(|entry| (&entry.ledger, entry.wrapped)),
         )?;
-        return crate::state_commitment::ordered_history_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
+        if let Some(entry) = cached.filter(|entry| entry.wrapped == wrapped) {
+            return Ok(entry.root.clone());
+        }
+        let root = crate::state_commitment::ordered_history_state_root(
+            self.genesis,
+            self.governance,
+            self.ledger,
             history,
-            plan.shielded,
-            plan.bridge,
+            self.shielded,
+            self.bridge,
             Some(&wrapped),
-        );
+        )?;
+        if proposal {
+            let checked = CheckedEngineState {
+                genesis: self.genesis.clone(),
+                governance: self.governance.clone(),
+                ledger: self.ledger.clone(),
+                shielded: self.shielded.clone(),
+                bridge: self.bridge.clone(),
+                history: history.clone(),
+                height,
+                parent: parent.to_owned(),
+                wrapped,
+                root: root.clone(),
+            };
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(checked));
+        }
+        Ok(root)
     }
+}
+
+pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<String> {
     let state = State {
         genesis: plan.genesis,
         governance: plan.governance,
@@ -105,6 +161,10 @@ pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<St
         batches: plan.ordered_batches,
         history: plan.ordered_history,
     };
+    #[cfg(feature = "keyed-ledger")]
+    if plan.genesis.ledger_engine_activation_height.is_some() {
+        return state.engine_root(plan.block_height, &plan.parent_hash, true);
+    }
     // Coalesce simultaneous rebuilds of this exact executed state.
     let mut entry = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(root) = state.cached_root(entry.as_deref()) {
@@ -131,28 +191,6 @@ pub(super) fn commit_root<T>(
     plan: &OrderedCommitPlan<'_, T>,
     ordered_batches: &[String],
 ) -> io::Result<String> {
-    #[cfg(feature = "keyed-ledger")]
-    if plan.genesis.ledger_engine_activation_height.is_some() {
-        validate_domain_sizes(plan.governance, plan.shielded, plan.bridge)?;
-        let history = plan
-            .ordered_history
-            .ok_or_else(|| io::Error::other("engine requires ordered history"))?;
-        let wrapped = crate::keyed_ledger::runtime::preview(
-            plan.genesis,
-            plan.block_height,
-            &plan.parent_hash,
-            plan.ledger,
-        )?;
-        return crate::state_commitment::ordered_history_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            history,
-            plan.shielded,
-            plan.bridge,
-            Some(&wrapped),
-        );
-    }
     let state = State {
         genesis: plan.genesis,
         governance: plan.governance,
@@ -162,6 +200,10 @@ pub(super) fn commit_root<T>(
         batches: ordered_batches,
         history: plan.ordered_history,
     };
+    #[cfg(feature = "keyed-ledger")]
+    if plan.genesis.ledger_engine_activation_height.is_some() {
+        return state.engine_root(plan.block_height, &plan.parent_hash, false);
+    }
     let entry = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     match state.cached_root(entry.as_deref()) {
         Some(root) => Ok(root),

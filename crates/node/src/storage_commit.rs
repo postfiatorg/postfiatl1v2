@@ -2844,7 +2844,7 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
             ));
         }
         let stage_start = std::time::Instant::now();
-        apply_transactional_ordered_commit_delta(
+        let (_, committed_tip) = apply_transactional_ordered_commit_delta(
             store,
             &genesis,
             &journal,
@@ -2869,7 +2869,10 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
         let stage_start = std::time::Instant::now();
         append_account_tx_index_after_durable_commit(store, &genesis, &journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-            store, &genesis, &journal,
+            store,
+            &genesis,
+            &journal,
+            Some(&committed_tip),
         );
         timings.refresh_account_tx_index_ms = apply_batch_elapsed_ms(stage_start);
         timings.total_ms = apply_batch_elapsed_ms(total_start);
@@ -2901,7 +2904,7 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
     let stage_start = std::time::Instant::now();
     append_account_tx_index_after_durable_commit(store, &genesis, &journal);
     super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-        store, &genesis, &journal,
+        store, &genesis, &journal, None,
     );
     timings.refresh_account_tx_index_ms = apply_batch_elapsed_ms(stage_start);
     timings.total_ms = apply_batch_elapsed_ms(total_start);
@@ -2954,7 +2957,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
     genesis: &Genesis,
     journal: &OrderedCommitDeltaJournal,
     scheduled_activation_height: Option<u64>,
-) -> io::Result<postfiat_storage::CommitOutcome> {
+) -> io::Result<(postfiat_storage::CommitOutcome, ChainTipState)> {
     let transactional = store.transactional_store()?;
     let meta = transactional.meta()?;
     let expected_tip = meta.chain_tip(CHAIN_TIP_SCHEMA);
@@ -3065,7 +3068,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
             &db_path,
         );
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
-        return Ok(outcome);
+        return Ok((outcome, new_tip));
     }
     if let Ok(updated_meta) = transactional.meta() {
         let snapshot_ledger = match journal.ledger.as_ref() {
@@ -3143,7 +3146,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         );
     }
     crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
-    Ok(outcome)
+    Ok((outcome, new_tip))
 }
 
 pub(super) fn ordered_commit_delta_journal(
@@ -3315,7 +3318,7 @@ pub(super) fn recover_ordered_commit_journal_locked(
         let genesis = store.read_genesis()?;
         append_account_tx_index_after_durable_commit(store, &genesis, journal);
         super::private_pool_snapshot_points::record_snapshot_point_after_durable_commit(
-            store, &genesis, journal,
+            store, &genesis, journal, None,
         );
     }
     Ok(())

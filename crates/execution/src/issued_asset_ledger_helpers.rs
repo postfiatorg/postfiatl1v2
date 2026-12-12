@@ -88,7 +88,9 @@ impl SolanaExitAccounting {
             } else {
                 SERIES.to_string()
             };
-            let mut balances = orchard.iter().filter(|balance| balance.asset_id == series_id);
+            let mut balances = orchard
+                .iter()
+                .filter(|balance| balance.asset_id == series_id);
             let orchard_supply = balances.next().map_or(0, |balance| balance.live_total);
             if balances.next().is_some() {
                 return Err((
@@ -208,15 +210,26 @@ impl SolanaExitAccounting {
             let outstanding = i128::from(later.outstanding) - i128::from(earlier.outstanding);
             let counted = i128::from(later.counted) - i128::from(earlier.counted);
             if supply != outstanding || (supply > 0 && counted < supply) {
-                return Err(("solana_exit_unmatched_supply_change", if self.second { format!(
+                return Err((
+                    "solana_exit_unmatched_supply_change",
+                    if self.second {
+                        format!(
                     "Solana series supply change {supply} in bucket {} requires matching outstanding and counted backing (outstanding change {outstanding}, counted change {counted})",
                     later.bucket_id,
-                ) } else { format!(
+                )
+                    } else {
+                        format!(
                     "revision-8 supply change {supply} requires matching outstanding and counted backing (outstanding change {outstanding}, counted change {counted})"
-                ) }));
+                )
+                    },
+                ));
             }
         }
-        if let Some(gone) = self.buckets.iter().find(|b| after.bucket(&b.bucket_id).is_none()) {
+        if let Some(gone) = self
+            .buckets
+            .iter()
+            .find(|b| after.bucket(&b.bucket_id).is_none())
+        {
             return Err((
                 "solana_exit_unmatched_supply_change",
                 format!("covered Solana bucket {} disappeared", gone.bucket_id),
@@ -772,7 +785,13 @@ fn apply_issued_payment_for_op(
         if operation.from == operation.issuer || operation.to == operation.issuer {
             return Err(("pftl_uniswap_issuer_payment_disabled", "opted-in NAV assets require NAV mint or primary redemption for issuer-sided transfers".to_string()));
         }
-        b23_facility_transfer_offer_inventory(ledger, &operation.asset_id, &operation.from, &operation.to, operation.amount)?;
+        b23_facility_transfer_offer_inventory(
+            ledger,
+            &operation.asset_id,
+            &operation.from,
+            &operation.to,
+            operation.amount,
+        )?;
     }
     if let Some(index) = from_index {
         ledger.trustlines[index].balance -= operation.amount;
@@ -905,8 +924,13 @@ pub fn credit_issued_asset_from_shielded_pool_with_compatibility(
         apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
         return Ok(());
     }
-    let to_index =
-        issued_asset_credit_recipient_line_index(ledger, &asset, to, amount, "shielded-pool credit")?;
+    let to_index = issued_asset_credit_recipient_line_index(
+        ledger,
+        &asset,
+        to,
+        amount,
+        "shielded-pool credit",
+    )?;
     let (recipient_after, required_limit) =
         prepare_issued_asset_credit(ledger, &asset, to, to_index, amount, "shielded-pool credit")?;
     apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
@@ -942,10 +966,14 @@ fn issued_asset_credit_recipient_line_index_gated(
             format!("{context} recipient `{account}` does not exist"),
         ));
     }
-    let mut line =
-        TrustLine::new(account, asset.issuer.clone(), asset.asset_id.clone(), amount, 0).map_err(
-            |message| ("invalid_implicit_issued_balance", message),
-        )?;
+    let mut line = TrustLine::new(
+        account,
+        asset.issuer.clone(),
+        asset.asset_id.clone(),
+        amount,
+        0,
+    )
+    .map_err(|message| ("invalid_implicit_issued_balance", message))?;
     // CRITICAL SECURITY INVARIANT (Pillar 8 M1): never set `authorized = true` on implicit lines.
     line.authorized = false;
     line.frozen = false;
@@ -977,10 +1005,14 @@ fn issued_asset_credit_recipient_line_index(
             format!("{context} recipient `{account}` does not exist"),
         ));
     }
-    let mut line =
-        TrustLine::new(account, asset.issuer.clone(), asset.asset_id.clone(), amount, 0).map_err(
-            |message| ("invalid_implicit_issued_balance", message),
-        )?;
+    let mut line = TrustLine::new(
+        account,
+        asset.issuer.clone(),
+        asset.asset_id.clone(),
+        amount,
+        0,
+    )
+    .map_err(|message| ("invalid_implicit_issued_balance", message))?;
     line.authorized = true;
     line.frozen = false;
     line.validate()
@@ -1408,13 +1440,15 @@ fn issued_asset_supply_with_non_nav_spread(
     include_non_nav_spread: bool,
 ) -> Result<u64, (&'static str, String)> {
     assert_issued_supply_ledger_inventory_complete(ledger);
+    // The filter fixes the asset. Only account equality is needed for duplicates.
     let mut trustline_keys = std::collections::BTreeSet::new();
+    let mut trustline_supply = Some(0_u64);
     for line in ledger
         .trustlines
         .iter()
         .filter(|line| line.asset_id == asset_id)
     {
-        if !trustline_keys.insert((line.account.as_str(), line.asset_id.as_str())) {
+        if !trustline_keys.insert(line.account.as_str()) {
             return Err((
                 "issued_supply_duplicate_custody",
                 format!(
@@ -1423,6 +1457,7 @@ fn issued_asset_supply_with_non_nav_spread(
                 ),
             ));
         }
+        trustline_supply = trustline_supply.and_then(|sum| sum.checked_add(line.balance));
     }
     let mut escrow_ids = std::collections::BTreeSet::new();
     for escrow in ledger
@@ -1455,24 +1490,26 @@ fn issued_asset_supply_with_non_nav_spread(
         let mut ids = std::collections::BTreeSet::new();
         for object in ledger.owned_objects.iter().filter(|o| o.asset == asset_id) {
             if !ids.insert(&object.id) {
-                return Err(("issued_supply_duplicate_custody", "duplicate issued FastPay object".into()));
+                return Err((
+                    "issued_supply_duplicate_custody",
+                    "duplicate issued FastPay object".into(),
+                ));
             }
-            owned_supply = owned_supply.checked_add(object.value)
-                .ok_or_else(|| ("issued_supply_overflow", "issued FastPay object supply overflow".to_string()))?;
-        }
-    }
-    let trustline_supply = ledger
-        .trustlines
-        .iter()
-        .filter(|line| line.asset_id == asset_id)
-        .try_fold(0_u64, |total, line| {
-            total.checked_add(line.balance).ok_or_else(|| {
+            owned_supply = owned_supply.checked_add(object.value).ok_or_else(|| {
                 (
                     "issued_supply_overflow",
-                    "issued asset supply total overflowed".to_string(),
+                    "issued FastPay object supply overflow".to_string(),
                 )
-            })
-        })?;
+            })?;
+        }
+    }
+    // Preserve the original error priority, even after an early overflow.
+    let trustline_supply = trustline_supply.ok_or_else(|| {
+        (
+            "issued_supply_overflow",
+            "issued asset supply total overflowed".to_string(),
+        )
+    })?;
     let open_escrow_supply = issued_asset_open_escrow_total(ledger, asset_id)?;
     let open_offer_supply = issued_asset_open_offer_locked_total(ledger, asset_id)?;
     let fast_lane_asset_id = postfiat_types::FastAssetIdV1(
@@ -1502,12 +1539,15 @@ fn issued_asset_supply_with_non_nav_spread(
                     format!("duplicate FastLane reserve for issued asset `{asset_id}`"),
                 ));
             }
-            total.checked_add(reserve.amount_atoms).ok_or_else(|| {
-                (
-                    "issued_supply_overflow",
-                    "issued asset FastLane reserve total overflowed".to_string(),
-                )
-            }).map(|total| (total, true))
+            total
+                .checked_add(reserve.amount_atoms)
+                .ok_or_else(|| {
+                    (
+                        "issued_supply_overflow",
+                        "issued asset FastLane reserve total overflowed".to_string(),
+                    )
+                })
+                .map(|total| (total, true))
         })?
         .0;
     let fast_lane_reserve_supply = u64::try_from(fast_lane_reserve_supply).map_err(|_| {
@@ -1560,12 +1600,19 @@ fn issued_asset_supply_with_non_nav_spread(
                 } else {
                     0
                 };
-                let (source_principal, source_spread) = pftl_source_totals(ledger, &route.route_id)?;
+                let (source_principal, source_spread) =
+                    pftl_source_totals(ledger, &route.route_id)?;
                 route
                     .settlement_reserve_atoms
                     .checked_sub(source_principal)
                     .and_then(|principal| principal.checked_add(spread))
-                    .and_then(|custody| custody.checked_sub(if include_non_nav_spread { source_spread } else { 0 }))
+                    .and_then(|custody| {
+                        custody.checked_sub(if include_non_nav_spread {
+                            source_spread
+                        } else {
+                            0
+                        })
+                    })
                     .ok_or_else(|| {
                         (
                             "issued_supply_overflow",
@@ -1597,14 +1644,37 @@ fn issued_asset_supply_with_non_nav_spread(
                 )
             })
         })?;
-    let source_custody = ledger.pftl_uniswap_source_custody.iter().filter(|row| row.asset_id == asset_id)
-        .try_fold(0u64, |total,row| {
-            let reserved = row.reservation_escrows.values().try_fold(0u64, |sum,v| sum.checked_add(*v))
-                .ok_or_else(|| ("issued_supply_overflow", "source reservation custody overflow".to_string()))?;
-            total.checked_add(row.principal_atoms)
-                .and_then(|n| n.checked_add(if include_non_nav_spread { row.spread_atoms } else { 0 }))
+    let source_custody = ledger
+        .pftl_uniswap_source_custody
+        .iter()
+        .filter(|row| row.asset_id == asset_id)
+        .try_fold(0u64, |total, row| {
+            let reserved = row
+                .reservation_escrows
+                .values()
+                .try_fold(0u64, |sum, v| sum.checked_add(*v))
+                .ok_or_else(|| {
+                    (
+                        "issued_supply_overflow",
+                        "source reservation custody overflow".to_string(),
+                    )
+                })?;
+            total
+                .checked_add(row.principal_atoms)
+                .and_then(|n| {
+                    n.checked_add(if include_non_nav_spread {
+                        row.spread_atoms
+                    } else {
+                        0
+                    })
+                })
                 .and_then(|n| n.checked_add(reserved))
-                .ok_or_else(|| ("issued_supply_overflow", "source custody overflow".to_string()))
+                .ok_or_else(|| {
+                    (
+                        "issued_supply_overflow",
+                        "source custody overflow".to_string(),
+                    )
+                })
         })?;
     let bridge_hold_supply = ledger
         .asset_bridge_holds
@@ -1619,7 +1689,13 @@ fn issued_asset_supply_with_non_nav_spread(
             })
         })?;
     trustline_supply
-        .checked_add(ledger.collected_private_fees.get(asset_id).copied().unwrap_or(0))
+        .checked_add(
+            ledger
+                .collected_private_fees
+                .get(asset_id)
+                .copied()
+                .unwrap_or(0),
+        )
         .and_then(|supply| supply.checked_add(owned_supply))
         .and_then(|supply| supply.checked_add(source_custody))
         .and_then(|supply| supply.checked_add(open_escrow_supply))

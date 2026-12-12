@@ -59,6 +59,12 @@ fn rpc_serve_drain(
     // commit writes one. One that cannot be removed stops start-up.
     postfiat_node::remove_rpc_read_summary_at_start_up(&options.data_dir)
         .map_err(|error| format!("rpc serve read summary removal failed: {error}"))?;
+    if let Err(error) = postfiat_node::reconcile_transactional_tip_sidecar(&options.data_dir) {
+        eprintln!(
+            "rpc serve tip sidecar reconciliation skipped for `{}`: {error}",
+            options.data_dir.display()
+        );
+    }
     let reconciled_terminal_entries = reconcile_terminal_mempool_entries(&options.data_dir)
         .map_err(|error| format!("rpc serve terminal mempool reconciliation failed: {error}"))?;
     if reconciled_terminal_entries > 0 {

@@ -137,12 +137,21 @@ pub(super) fn snapshot_point(
 
 /// Adds `point`, replacing any point at or above its height, and keeps the
 /// last `limit` heights.
+#[cfg(test)]
 pub(super) fn record_snapshot_point(
     data_dir: &Path,
     point: PrivatePoolSnapshotPoint,
     limit: usize,
 ) -> io::Result<()> {
-    let mut points = read_points(data_dir);
+    write_snapshot_points(data_dir, read_points(data_dir), point, limit)
+}
+
+fn write_snapshot_points(
+    data_dir: &Path,
+    mut points: Vec<PrivatePoolSnapshotPoint>,
+    point: PrivatePoolSnapshotPoint,
+    limit: usize,
+) -> io::Result<()> {
     points.retain(|kept| kept.height < point.height && kept.height + limit as u64 > point.height);
     points.push(point);
     let bytes = serde_json::to_vec(&SnapshotPointsFile {
@@ -150,7 +159,7 @@ pub(super) fn record_snapshot_point(
         points,
     })
     .map_err(invalid_data)?;
-    postfiat_storage::atomic_write(points_path(data_dir), bytes)
+    postfiat_storage::atomic_write_nosync(points_path(data_dir), bytes)
 }
 
 /// Records the committed tip's point. The common block that leaves the
@@ -160,19 +169,30 @@ pub(super) fn record_snapshot_point_after_durable_commit(
     store: &NodeStore,
     genesis: &Genesis,
     journal: &OrderedCommitDeltaJournal,
+    committed_tip: Option<&ChainTipState>,
 ) {
     let result = (|| -> io::Result<()> {
-        let tip = super::storage_commit::read_chain_tip_or_reconstruct_for_genesis_read_only(
-            store, genesis,
-        )?;
+        let recovered;
+        let tip = match committed_tip {
+            Some(tip) => tip,
+            None => {
+                recovered =
+                    super::storage_commit::read_chain_tip_or_reconstruct_for_genesis_read_only(
+                        store, genesis,
+                    )?;
+                &recovered
+            }
+        };
         if tip.height != journal.height {
             return Ok(());
         }
-        let previous = read_points(store.data_dir())
-            .into_iter()
-            .find(|point| point.height + 1 == tip.height);
+        let points = read_points(store.data_dir());
+        let previous = points
+            .iter()
+            .find(|point| point.height.checked_add(1) == Some(tip.height));
         let point = match (previous, journal.shielded.as_ref()) {
-            (Some(mut point), None) => {
+            (Some(previous), None) => {
+                let mut point = previous.clone();
                 if let Some(ledger) = journal.ledger.as_ref() {
                     for row in &mut point.assets {
                         *row = asset_row(
@@ -197,14 +217,15 @@ pub(super) fn record_snapshot_point_after_durable_commit(
                     )),
                 };
                 let shielded = match journal.shielded.as_ref() {
-                    Some(shielded) => shielded.clone(),
-                    None => store.read_shielded()?,
+                    Some(shielded) => std::borrow::Cow::Borrowed(shielded),
+                    None => std::borrow::Cow::Owned(store.read_shielded()?),
                 };
-                snapshot_point(&tip, &ledger, &shielded)?
+                snapshot_point(tip, &ledger, &shielded)?
             }
         };
-        record_snapshot_point(
+        write_snapshot_points(
             store.data_dir(),
+            points,
             point,
             private_pool_snapshot_points_limit(),
         )
