@@ -106,7 +106,8 @@ fn present_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 pub struct PrivatePoolSnapshotReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_last_page: Option<String>,
-    /// Exact series and decimal atoms for the requested inclusion height.
+    /// Legacy (series, Exit atoms) pair when the quoted pool is active.
+    /// Exit is capped and may understate the Internal fee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_issued_fee: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +124,8 @@ pub struct PrivatePoolSnapshotReport {
     pub grace_blocks_remaining: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_min_pft_fee: Option<postfiat_types::pq_proof_quota::PqModeFeeQuote>,
+    /// Next-height decimal atoms by mode for issued_series_id. A null mode
+    /// has no active quote. Shield fees are paid in PFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_issued_fee: Option<postfiat_types::pq_proof_quota::PqModeFeeQuote>,
     #[serde(
@@ -553,23 +556,43 @@ pub(super) fn private_pool_snapshot_from(
     options: PrivatePoolSnapshotOptions,
     snapshot: &FinalizedPairSnapshot,
 ) -> io::Result<PrivatePoolSnapshotReport> {
+    snapshot_with_pq_quote(
+        options,
+        snapshot,
+        crate::lifecycle_queries::pq_snapshot_quote,
+    )
+}
+
+pub(super) fn snapshot_with_pq_quote(
+    options: PrivatePoolSnapshotOptions,
+    snapshot: &FinalizedPairSnapshot,
+    quote: impl FnOnce(&FinalizedPairSnapshot) -> io::Result<postfiat_types::pq_proof_quota::PqFeeQuote>,
+) -> io::Result<PrivatePoolSnapshotReport> {
     let pool = snapshot_pool(&snapshot, &options.pool_id);
     let next_height = snapshot.tip.height.saturating_add(1);
     let inclusion_height = options.inclusion_height.unwrap_or(next_height);
     let genesis_digest = genesis_hash(&snapshot.genesis);
-    let quoted_pool = options.pool_id == postfiat_types::pq_payment::POOL_ID
-        && postfiat_types::pq_rehearsal_domain(&snapshot.genesis.chain_id, &genesis_digest)
-        && snapshot
-            .governance
-            .pq_rehearsal_mode_allowed(
-                &snapshot.genesis.chain_id,
-                &genesis_digest,
-                snapshot.genesis.protocol_version,
-                next_height,
-                postfiat_types::pq_payment::Mode::Exit,
-            )
-            .is_ok()
-        && snapshot.governance.pq_fee_schedule_in_force(next_height);
+    let pq_read = options.pool_id == postfiat_types::pq_payment::POOL_ID;
+    let rehearsal_domain =
+        pq_read && postfiat_types::pq_rehearsal_domain(&snapshot.genesis.chain_id, &genesis_digest);
+    let fee_in_force = pq_read && snapshot.governance.pq_fee_schedule_in_force(next_height);
+    let mode_allowed = |mode| {
+        rehearsal_domain
+            && fee_in_force
+            && snapshot
+                .governance
+                .pq_rehearsal_mode_allowed(
+                    &snapshot.genesis.chain_id,
+                    &genesis_digest,
+                    snapshot.genesis.protocol_version,
+                    next_height,
+                    mode,
+                )
+                .is_ok()
+    };
+    let internal_allowed = mode_allowed(postfiat_types::pq_payment::Mode::Internal);
+    let exit_allowed = mode_allowed(postfiat_types::pq_payment::Mode::Exit);
+    let quoted_pool = pq_read && exit_allowed;
     if quoted_pool && inclusion_height != next_height {
         return Err(invalid_input(
             "PQ fee quotes require finalized height plus one",
@@ -647,7 +670,6 @@ pub(super) fn private_pool_snapshot_from(
             assets: 0,
         },
     };
-    let pq_read = options.pool_id == postfiat_types::pq_payment::POOL_ID;
     let pq_head = snapshot.shielded.pq_pool_v1.as_ref().map(|p| &p.head);
     if pq_read {
         let outputs = pq_head.map_or(0, |h| h.pairs * 2);
@@ -667,19 +689,26 @@ pub(super) fn private_pool_snapshot_from(
             }),
         };
     }
-    let pq_fee_quote = pq_read
-        .then(|| crate::lifecycle_queries::pq_snapshot_quote(snapshot))
-        .transpose()?;
+    let mut pq_fee_quote = pq_read.then(|| quote(snapshot)).transpose()?;
+    if let Some(q) = &mut pq_fee_quote {
+        if !internal_allowed {
+            q.effective_issued_fee.internal = None;
+            q.accepted_issued_fees.internal.clear();
+        }
+        if !exit_allowed {
+            q.effective_issued_fee.exit = None;
+            q.accepted_issued_fees.exit.clear();
+        }
+        if q.effective_issued_fee.internal.is_none() && q.effective_issued_fee.exit.is_none() {
+            q.issued_series_id = None;
+        }
+    }
     Ok(PrivatePoolSnapshotReport {
-        pq_issued_fee: if quoted_pool {
-            pq_fee_quote.as_ref().and_then(|q| {
-                q.issued_series_id
-                    .clone()
-                    .zip(q.effective_issued_fee.exit.clone())
-            })
-        } else {
-            None
-        },
+        pq_issued_fee: pq_fee_quote.as_ref().and_then(|q| {
+            q.issued_series_id
+                .clone()
+                .zip(q.effective_issued_fee.exit.clone())
+        }),
         pq_fee_multiplier_bps: pq_fee_quote.as_ref().map(|q| q.pq_fee_multiplier_bps),
         previous_multiplier_bps: pq_fee_quote.as_ref().map(|q| q.previous_multiplier_bps),
         next_fee_epoch_height: pq_fee_quote.as_ref().map(|q| q.next_fee_epoch_height),

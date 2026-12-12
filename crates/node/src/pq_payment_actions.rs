@@ -10,23 +10,39 @@ use postfiat_types::{
 
 use postfiat_privacy_binius::{PaymentStatement, VerifyL1Error};
 use postfiat_types::pq_proof_quota::{PqBlockQuota, PqPricingState, PqQuotaError};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // Only cryptographic verification can be reused. The ordered-state tests run
 // on every use, including a retry on the same thread at another height.
-pub(super) type Verified = (
-    String,
-    [u8; 48],
-    u32,
-    String,
-    postfiat_privacy_binius::PaymentStatement,
-);
-static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<Verified>>> =
-    std::sync::OnceLock::new();
+type Cached<T> = (String, [u8; 48], u32, String, T);
+pub(super) type Verified = Cached<PaymentStatement>;
+const NEGATIVE_CACHE_LIMIT: usize = 1_024;
 
-fn verified_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<Verified>> {
-    VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+#[derive(Default)]
+struct VerificationCaches {
+    verified: Mutex<VecDeque<Verified>>,
+    invalid: Mutex<VecDeque<Cached<PqQuotaError>>>,
+}
+
+fn verified_cache() -> &'static VerificationCaches {
+    static CACHES: std::sync::OnceLock<VerificationCaches> = std::sync::OnceLock::new();
+    CACHES.get_or_init(VerificationCaches::default)
+}
+
+fn remember<T>(
+    cache: &Mutex<VecDeque<Cached<T>>>,
+    chain: Chain<'_>,
+    entry: Cached<T>,
+    limit: usize,
+) {
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !entries.iter().any(|e| matches_key(e, chain, &entry.3)) {
+        entries.push_back(entry);
+    }
+    trim(&mut entries, limit);
 }
 
 // Separate verification semaphores so untrusted RPC admission traffic can never
@@ -34,6 +50,10 @@ fn verified_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<Veri
 static CONSENSUS_VERIFIERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static CONSENSUS_SLOT_READY: std::sync::Condvar = std::sync::Condvar::new();
 static ADMISSION_VERIFIERS: AtomicUsize = AtomicUsize::new(0);
+
+// The saturation test intentionally holds every admission permit.
+#[cfg(test)]
+pub(super) static ADMISSION_SLOT_TEST: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PqWorkClass {
@@ -87,13 +107,13 @@ impl Drop for VerificationSlot {
     }
 }
 
-pub(super) fn matches_key(entry: &Verified, chain: Chain<'_>, digest: &str) -> bool {
+pub(super) fn matches_key<T>(entry: &Cached<T>, chain: Chain<'_>, digest: &str) -> bool {
     entry.0 == chain.id
         && entry.1 == chain.genesis
         && entry.2 == chain.protocol
         && entry.3 == digest
 }
-pub(super) fn trim(entries: &mut std::collections::VecDeque<Verified>, limit: usize) {
+pub(super) fn trim<T>(entries: &mut VecDeque<T>, limit: usize) {
     while entries.len() > limit {
         entries.pop_front();
     }
@@ -194,54 +214,106 @@ pub(super) fn verify_statement_classified(
     policy: &EffectivePqOperatorPolicy,
     deadline: Option<Instant>,
 ) -> Result<(Verified, bool), PqQuotaError> {
-    use PqQuotaError::*;
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AdmissionTimeout);
+    verified_cache().verify(payment, chain, abort, class, policy, || {
+        deadline.is_some_and(|d| Instant::now() >= d)
+    })
+}
+
+impl VerificationCaches {
+    fn verify(
+        &self,
+        payment: &PqPayment,
+        chain: Chain<'_>,
+        abort: &AtomicBool,
+        class: PqWorkClass,
+        policy: &EffectivePqOperatorPolicy,
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<(Verified, bool), PqQuotaError> {
+        use PqQuotaError::*;
+        if expired() {
+            return Err(AdmissionTimeout);
+        }
+        if class == PqWorkClass::Admission && !policy.admission_enabled {
+            return Err(AdmissionVerifierBusy);
+        }
+        if abort.load(Ordering::Acquire) {
+            return Err(LocalUnavailable);
+        }
+        let digest = payment.digest();
+        let limit = policy.cache_entries_limit as usize;
+        {
+            let mut entries = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+            trim(&mut entries, limit);
+            if let Some(entry) = entries.iter().find(|e| matches_key(e, chain, &digest)) {
+                return Ok((entry.clone(), true));
+            }
+        }
+        {
+            let entries = self.invalid.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = entries.iter().find(|e| matches_key(e, chain, &digest)) {
+                return Err(entry.4);
+            }
+        }
+        let _slot = VerificationSlot::acquire(class, policy)?;
+        if abort.load(Ordering::Acquire) {
+            return Err(LocalUnavailable);
+        }
+        #[cfg(test)]
+        PROOF_VERIFICATIONS.with(|n| n.set(n.get() + 1));
+        let result =
+            postfiat_privacy_binius::verify_l1_abortable_classified(payment, chain, Some(abort));
+        self.finish(chain, digest, limit, result, expired)
     }
-    if class == PqWorkClass::Admission && !policy.admission_enabled {
-        return Err(AdmissionVerifierBusy);
-    }
-    if abort.load(Ordering::Acquire) {
-        return Err(LocalUnavailable);
-    }
-    let digest = payment.digest();
-    let limit = policy.cache_entries_limit as usize;
-    {
-        let mut entries = verified_cache().lock().unwrap_or_else(|e| e.into_inner());
-        trim(&mut entries, limit);
-        if let Some(entry) = entries.iter().find(|e| matches_key(e, chain, &digest)) {
-            return Ok((entry.clone(), true));
+
+    fn finish(
+        &self,
+        chain: Chain<'_>,
+        digest: String,
+        limit: usize,
+        result: Result<PaymentStatement, VerifyL1Error>,
+        expired: impl FnOnce() -> bool,
+    ) -> Result<(Verified, bool), PqQuotaError> {
+        use PqQuotaError::*;
+        // Completed verdicts remain reusable even when this admission times out.
+        match result {
+            Ok(statement) => {
+                let entry = (
+                    chain.id.to_owned(),
+                    chain.genesis,
+                    chain.protocol,
+                    digest,
+                    statement,
+                );
+                remember(&self.verified, chain, entry.clone(), limit);
+                if expired() {
+                    return Err(AdmissionTimeout);
+                }
+                Ok((entry, false))
+            }
+            Err(error) => {
+                let verdict = match error {
+                    VerifyL1Error::Encoding => Encoding,
+                    VerifyL1Error::InvalidProof | VerifyL1Error::InvalidPublicFlow => InvalidProof,
+                    VerifyL1Error::Aborted => {
+                        return Err(if expired() {
+                            AdmissionTimeout
+                        } else {
+                            LocalUnavailable
+                        })
+                    }
+                };
+                let entry = (
+                    chain.id.to_owned(),
+                    chain.genesis,
+                    chain.protocol,
+                    digest,
+                    verdict,
+                );
+                remember(&self.invalid, chain, entry, NEGATIVE_CACHE_LIMIT);
+                Err(verdict)
+            }
         }
     }
-    let _slot = VerificationSlot::acquire(class, policy)?;
-    if abort.load(Ordering::Acquire) {
-        return Err(LocalUnavailable);
-    }
-    #[cfg(test)]
-    PROOF_VERIFICATIONS.with(|n| n.set(n.get() + 1));
-    let result =
-        postfiat_privacy_binius::verify_l1_abortable_classified(payment, chain, Some(abort));
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AdmissionTimeout);
-    }
-    let statement = result.map_err(|e| match e {
-        VerifyL1Error::Encoding => Encoding,
-        VerifyL1Error::InvalidProof | VerifyL1Error::InvalidPublicFlow => InvalidProof,
-        VerifyL1Error::Aborted => LocalUnavailable,
-    })?;
-    let entry = (
-        chain.id.to_owned(),
-        chain.genesis,
-        chain.protocol,
-        digest,
-        statement,
-    );
-    let mut entries = verified_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if !entries.iter().any(|e| matches_key(e, chain, &entry.3)) {
-        entries.push_back(entry.clone());
-    }
-    trim(&mut entries, limit);
-    Ok((entry, false))
 }
 
 pub(super) fn verify_group(
@@ -366,6 +438,12 @@ pub(super) fn group_failure(
 #[cfg(test)]
 pub(super) fn clear_verified() {
     verified_cache()
+        .invalid
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    verified_cache()
+        .verified
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -780,4 +858,157 @@ pub(super) fn apply_with_pricing(
     }
     shielded.pq_pool_v1 = Some(next);
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod pq_cache_tests {
+    use super::*;
+    use PqQuotaError::*;
+
+    fn chain() -> Chain<'static> {
+        Chain {
+            id: postfiat_types::PQ_REHEARSAL_CHAIN_ID,
+            genesis: hex_to_bytes(postfiat_types::PQ_REHEARSAL_GENESIS_HASH)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            protocol: 1,
+        }
+    }
+
+    fn payment() -> PqPayment {
+        PqPayment::from_bytes(
+            include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-pay.bin").to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn deadline_after_verification_preserves_retry_and_local_failures_do_not_poison_it() {
+        let _guard = ADMISSION_SLOT_TEST.lock().unwrap();
+        let before = proof_verifications();
+        let cache = VerificationCaches::default();
+        let policy =
+            resolve_pq_operator_policy(8, PqBlockQuota::default(), Default::default()).unwrap();
+        let good = payment();
+        let abort = AtomicBool::new(false);
+        let run = |expired: &mut dyn FnMut() -> bool| {
+            cache.verify(
+                &good,
+                chain(),
+                &abort,
+                PqWorkClass::Admission,
+                &policy,
+                expired,
+            )
+        };
+        assert_eq!(run(&mut || true).err(), Some(AdmissionTimeout));
+        abort.store(true, Ordering::Release);
+        assert_eq!(run(&mut || false).err(), Some(LocalUnavailable));
+        for (expired, expected) in [(true, AdmissionTimeout), (false, LocalUnavailable)] {
+            let result = postfiat_privacy_binius::verify_l1_abortable_classified(
+                &good,
+                chain(),
+                Some(&abort),
+            );
+            assert_eq!(
+                cache
+                    .finish(chain(), good.digest(), 1, result, || expired)
+                    .err(),
+                Some(expected)
+            );
+        }
+        assert!(cache.invalid.lock().unwrap().is_empty());
+        assert_eq!(proof_verifications() - before, 0);
+        abort.store(false, Ordering::Release);
+        // Advance the admission clock between the preflight and completed verdict.
+        assert_eq!(
+            run(&mut || proof_verifications() != before).err(),
+            Some(AdmissionTimeout)
+        );
+        assert_eq!(proof_verifications() - before, 1);
+        assert!(run(&mut || false).unwrap().1);
+        assert_eq!(proof_verifications() - before, 1);
+    }
+
+    #[test]
+    fn stateless_rejections_are_cached_by_domain_and_evicted_in_fifo_order() {
+        let before = proof_verifications();
+        let cache = VerificationCaches::default();
+        let policy =
+            resolve_pq_operator_policy(8, PqBlockQuota::default(), Default::default()).unwrap();
+        let run = |payment: &PqPayment, chain| {
+            cache
+                .verify(
+                    payment,
+                    chain,
+                    &AtomicBool::new(false),
+                    PqWorkClass::Consensus,
+                    &policy,
+                    || false,
+                )
+                .err()
+        };
+        let mut bytes = payment().bytes().to_vec();
+        bytes[72 + 7548] ^= 1;
+        let bad = PqPayment::from_bytes(bytes.clone()).unwrap();
+        bytes.truncate(72 + 14171);
+        bytes[72 + 14166..72 + 14170].copy_from_slice(&1u32.to_le_bytes());
+        let malformed = PqPayment::from_bytes(bytes).unwrap();
+        for (p, expected) in [(&bad, InvalidProof), (&malformed, Encoding)] {
+            let before = proof_verifications();
+            assert_eq!(run(p, chain()), Some(expected));
+            assert_eq!(run(p, chain()), Some(expected));
+            assert_eq!(proof_verifications() - before, 1);
+        }
+        for domain in [
+            Chain {
+                id: "other",
+                ..chain()
+            },
+            Chain {
+                genesis: [0; 48],
+                ..chain()
+            },
+            Chain {
+                protocol: 2,
+                ..chain()
+            },
+        ] {
+            assert_eq!(run(&malformed, domain), Some(Encoding));
+        }
+        assert_eq!(proof_verifications() - before, 5);
+        for i in 5..1024 {
+            assert_eq!(
+                cache
+                    .finish(
+                        chain(),
+                        i.to_string(),
+                        1,
+                        Err(VerifyL1Error::Encoding),
+                        || false
+                    )
+                    .err(),
+                Some(Encoding)
+            );
+        }
+        assert_eq!(cache.invalid.lock().unwrap().len(), 1024);
+        assert_eq!(run(&bad, chain()), Some(InvalidProof));
+        assert_eq!(proof_verifications() - before, 5);
+        assert_eq!(
+            run(
+                &malformed,
+                Chain {
+                    protocol: 3,
+                    ..chain()
+                }
+            ),
+            Some(Encoding)
+        );
+        assert_eq!(cache.invalid.lock().unwrap().len(), 1024);
+        assert_eq!(run(&malformed, chain()), Some(Encoding));
+        assert_eq!(proof_verifications() - before, 6);
+        assert_eq!(run(&bad, chain()), Some(InvalidProof));
+        assert_eq!(proof_verifications() - before, 7);
+    }
 }

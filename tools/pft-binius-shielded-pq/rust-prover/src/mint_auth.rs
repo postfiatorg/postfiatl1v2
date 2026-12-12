@@ -8,6 +8,7 @@ use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes, Signer, Verifier},
 };
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha384};
 use sha3::Sha3_384;
 
@@ -15,16 +16,41 @@ const CONTEXT: &[u8] = b"postfiat-l1-v2/tx/v1";
 
 pub use crate::wire::{MintAuth, SpendAuth};
 
+fn signing_randomness() -> [u8; 32] {
+    let mut rnd = [0; 32];
+    loop {
+        OsRng.fill_bytes(&mut rnd);
+        if rnd != [0; 32] {
+            return rnd;
+        }
+    }
+}
+
 impl MintAuth {
     pub fn source(&self) -> String {
         source(&self.public_key)
     }
 
     pub fn sign(key: &ml_dsa_65::PrivateKey, tx_ctx: &[u8; 48]) -> Result<Self, String> {
+        Self::sign_with_seed(key, tx_ctx, &signing_randomness())
+    }
+
+    /// Reproducible signatures for published test vectors.
+    pub fn sign_deterministic(
+        key: &ml_dsa_65::PrivateKey,
+        tx_ctx: &[u8; 48],
+    ) -> Result<Self, String> {
+        Self::sign_with_seed(key, tx_ctx, &[0; 32])
+    }
+
+    fn sign_with_seed(
+        key: &ml_dsa_65::PrivateKey,
+        tx_ctx: &[u8; 48],
+        rnd: &[u8; 32],
+    ) -> Result<Self, String> {
         let public_key = key.get_public_key().into_bytes();
-        // Deterministic FIPS-204 signing (rnd = 0^32).
         let signature = key
-            .try_sign_with_seed(&[0; 32], &digest(&public_key, tx_ctx), CONTEXT)
+            .try_sign_with_seed(rnd, &digest(&public_key, tx_ctx), CONTEXT)
             .map_err(str::to_owned)?;
         Ok(Self {
             public_key,
@@ -48,11 +74,29 @@ impl SpendAuth {
         key: &ml_dsa_65::PrivateKey,
         statement_ctx: &[u8; 48],
     ) -> Result<Self, String> {
+        Self::sign_with_seed(slot, key, statement_ctx, &signing_randomness())
+    }
+
+    /// Reproducible signatures for published test vectors.
+    pub fn sign_deterministic(
+        slot: u8,
+        key: &ml_dsa_65::PrivateKey,
+        statement_ctx: &[u8; 48],
+    ) -> Result<Self, String> {
+        Self::sign_with_seed(slot, key, statement_ctx, &[0; 32])
+    }
+
+    fn sign_with_seed(
+        slot: u8,
+        key: &ml_dsa_65::PrivateKey,
+        statement_ctx: &[u8; 48],
+        rnd: &[u8; 32],
+    ) -> Result<Self, String> {
         let public_key = key.get_public_key().into_bytes();
         let pk_h = pk_hash(&public_key);
         let msg = spend_auth_digest(slot, &pk_h, statement_ctx);
         let signature = key
-            .try_sign_with_seed(&[0; 32], &msg, CONTEXT)
+            .try_sign_with_seed(rnd, &msg, CONTEXT)
             .map_err(str::to_owned)?;
         Ok(Self {
             public_key,
@@ -126,6 +170,35 @@ fn digest(pk: &[u8; ml_dsa_65::PK_LEN], tx_ctx: &[u8; 48]) -> [u8; 48] {
 mod tests {
     use super::*;
     use crate::payment::{LedgerJson, LedgerState, ShieldedTx};
+
+    #[test]
+    fn hedged_and_vector_signatures_verify_for_the_same_context() {
+        let (_, key) = ml_dsa_65::KG::keygen_from_seed(&[7; 32]);
+        let ctx = [9; 48];
+        let mint = MintAuth::sign_deterministic(&key, &ctx).unwrap();
+        let spend = SpendAuth::sign_deterministic(1, &key, &ctx).unwrap();
+        assert!(mint.verify(&ctx) && spend.verify(1, &ctx));
+        assert_eq!(
+            mint.signature,
+            MintAuth::sign_deterministic(&key, &ctx).unwrap().signature
+        );
+        assert_eq!(
+            spend.signature,
+            SpendAuth::sign_deterministic(1, &key, &ctx)
+                .unwrap()
+                .signature
+        );
+        let live = [0, 1].map(|_| {
+            let m = MintAuth::sign(&key, &ctx).unwrap();
+            let s = SpendAuth::sign(1, &key, &ctx).unwrap();
+            assert!(m.verify(&ctx) && s.verify(1, &ctx));
+            assert_ne!(m.signature, mint.signature);
+            assert_ne!(s.signature, spend.signature);
+            (m.signature, s.signature)
+        });
+        assert_ne!(live[0].0, live[1].0);
+        assert_ne!(live[0].1, live[1].1);
+    }
 
     #[test]
     fn mint_and_spend_require_signatures_over_exact_context() {

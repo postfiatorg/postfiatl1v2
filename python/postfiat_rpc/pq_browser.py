@@ -39,6 +39,12 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def expected_issued_fee(state, mode):
+    if "issued_fees" in state:
+        return state["issued_fees"].get(mode)
+    return state["issued_fee"]
+
+
 def atomic_number(value):
     check(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value)
           and int(value) < 2**64, "Use positive integer atoms.")
@@ -279,9 +285,12 @@ class BrowserWallet:
         lines = self.validator.account_lines(self.account, asset_id=self.issue)["lines"] if public and self.account else []
         last = db.execute("SELECT intent,phase FROM payments WHERE network=? ORDER BY rowid DESC LIMIT 1",
                           (compact(self.net),)).fetchone()
-        fee = None
-        if (trusted.get("pq_issued_fee") or [None])[0] == self.issue:
-            fee = str(issued_fee(trusted, self.issue))
+        issued_fees = {}
+        for mode in ("Internal", "Exit"):
+            try:
+                issued_fees[mode] = str(issued_fee(trusted, self.issue, mode))
+            except ValueError:
+                issued_fees[mode] = None
         attempts = {a["action_hash"]:a for a in balance["attempts"]}
         payments = []
         for row in db.execute("SELECT * FROM payments WHERE network=? AND pool=? AND phase!='final' ORDER BY rowid DESC",
@@ -295,7 +304,9 @@ class BrowserWallet:
                 wire = base64.b64decode(json.loads(row["wire"])["body"])
                 payments.append(dict(reviewed=bool(row["terms"] and row["review_hash"] == self.review_hash(row)), intent=row["intent"], action_hash=action_hash, phase=phase,
                                      unresolved=attempt.get("unresolved", False), unknown_order=attempt.get("unknown_order", False), asset=wire[7:55].hex(), spend=wire[71] == 0))
-        return dict(quarantined=balance.get("quarantined"), payments=payments, issued_fee=fee, network=self.net, account=self.account, issue=self.issue,
+        return dict(quarantined=balance.get("quarantined"), payments=payments,
+                    key_ring_exhausted=bool(balance.get("key_ring_exhausted", False)),
+                    issued_fees=issued_fees, issued_fee=issued_fees["Exit"], network=self.net, account=self.account, issue=self.issue,
                     address=local(self.home, "address")["address"], sequence=str(account["sequence"] + 1) if account else None,
                     public={NATIVE:str(account["balance"]), self.issue:str(sum(l["balance"] for l in lines))} if account else {},
                     private={k:str(v) for k,v in balance["finalized"].items()},
@@ -362,7 +373,10 @@ class BrowserWallet:
                 check(any(p["action_hash"] == replacement and p["asset"] == body["asset"] and p["spend"]
                           and p["unresolved"] for p in state["payments"])
                       and body["mode"] != "Shield", "Select an unresolved payment of the same asset.")
-            check(set(body) - {"replace", "also_replace", "different_payment"} == {"mode","asset","amount","fee","recipient","migration"}, "Unexpected payment field.")
+            check(set(body) - {"replace", "also_replace", "different_payment", "allow_key_reuse"}
+                  == {"mode","asset","amount","fee","recipient","migration"}, "Unexpected payment field.")
+            if "allow_key_reuse" in body:
+                check(type(body["allow_key_reuse"]) is bool, "Invalid key reuse confirmation.")
             mode, asset = body["mode"], body["asset"]
             check(mode in MODES and asset in (NATIVE, self.issue), "Unknown payment mode or issue.")
             if mode != "Shield" and not body.get("replace") and not body.get("different_payment"):
@@ -370,7 +384,8 @@ class BrowserWallet:
                     raise ValueError("Imported spend is unresolved. Retry its bytes, replace it using a shared input, or confirm this is a different payment.")
             atomic_number(body["amount"])
             if mode != "Shield" and asset != NATIVE:
-                check(state["issued_fee"] is not None and body["fee"] == state["issued_fee"],
+                fee = expected_issued_fee(state, mode)
+                check(fee is not None and body["fee"] == fee,
                       "Issued fee changed or unavailable. Sync and review again.")
             atomic_number(body["fee"])
             recipient = body["recipient"]
@@ -399,12 +414,13 @@ class BrowserWallet:
             terms = review[1]
             current = self.overview(db, public=terms["mode"] == "Shield")
             if terms["mode"] != "Shield" and terms["asset"] != NATIVE:
-                check(terms["fee"] == current["issued_fee"], "Issued fee changed. Sync and review again.")
+                check(terms["fee"] == expected_issued_fee(current, terms["mode"]), "Issued fee changed. Sync and review again.")
             check(current["synced"], "Sync again before signing.")
             check(not terms["payer"] or terms["sequence"] == current["sequence"],
                   "Public account sequence changed. Review the payment again.")
             order = {k:v for k,v in terms.items() if k != "migration"}
             order.update(amount=int(order["amount"]), fee=int(order["fee"]),
+                         allow_key_reuse=bool(terms.get("allow_key_reuse", False)),
                          sequence=int(order["sequence"]) if order["payer"] else None,
                          account_key=self.key if order["payer"] else None)
             migration = self.exit_id() + "/shield" if terms["migration"] else None

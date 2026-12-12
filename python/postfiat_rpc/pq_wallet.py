@@ -1,4 +1,4 @@
-"""Command-line client for the owner-local PFSH02 service and a trusted finalized node."""
+"""Command-line client for the owner-local PFSH03 service and a trusted finalized node."""
 import argparse
 import base64
 import json
@@ -17,13 +17,27 @@ from .client import (Endpoint, PostFiatRpcClient, PQ_POOL_ID, PqCursorExpired,
 PRIVATE_SPEND_SCOPE = "pq-private-spend"
 
 
-def issued_fee(snap, asset):
-    terms = snap.get("pq_issued_fee")
-    if (not isinstance(terms, list) or len(terms) != 2 or terms[0] != asset
-            or not isinstance(terms[1], str) or not terms[1].isascii() or not terms[1].isdigit()
-            or not 0 < int(terms[1]) < 2**64 or str(int(terms[1])) != terms[1]):
-        raise ValueError("No active fee schedule for this issued asset.")
-    return int(terms[1])
+def issued_fee(snap, asset, mode="Exit"):
+    """Return the next-height quote in atoms for this series and spend mode."""
+    unavailable = "No active fee schedule for this issued asset."
+    mode_key = mode.lower() if isinstance(mode, str) else None
+    if mode_key not in ("internal", "exit"):
+        raise ValueError(unavailable)
+    if "effective_issued_fee" in snap:
+        effective = snap["effective_issued_fee"]
+        if not isinstance(effective, dict) or snap.get("issued_series_id") != asset:
+            raise ValueError(unavailable)
+        raw = effective.get(mode_key)
+    else:
+        # Only old nodes use one quote for both modes. New nodes cap Exit separately.
+        terms = snap.get("pq_issued_fee")
+        if not isinstance(terms, list) or len(terms) != 2 or terms[0] != asset:
+            raise ValueError(unavailable)
+        raw = terms[1]
+    if (not isinstance(raw, str) or len(raw) > 20 or not raw.isascii() or not raw.isdigit()
+            or not 0 < int(raw) < 2**64 or str(int(raw)) != raw):
+        raise ValueError(unavailable)
+    return int(raw)
 
 
 class WalletBusy(ValueError):
@@ -170,7 +184,7 @@ def parser():
     k = cmds.add_parser("keygen", help="create a new owner-only wrapping key outside the wallet")
     k.add_argument("--key-file", required=True, type=Path)
     i = cmds.add_parser("init", help="create a wallet at the current finalized birthday")
-    for name, default in (("account", 0), ("first", 0), ("count", 1)):
+    for name, default in (("account", 0), ("first", 0), ("count", 16)):
         i.add_argument(f"--{name}", default=default, type=int)
     for name in ("balance", "status", "sync", "cancel"):
         cmds.add_parser(name)
@@ -183,6 +197,8 @@ def parser():
         c = cmds.add_parser(name)
         c.add_argument("--asset", required=True, help="PFT or the exact pfUSDC issue ID")
         c.add_argument("--amount", type=int, required=True, help="integer asset atoms")
+        c.add_argument("--allow-key-reuse", action="store_true",
+                       help="explicitly permit reusing a derived change key after the backed-up key ring is exhausted (reduces unlinkability)")
         c.add_argument("--fee", type=int, required=name == "shield", help="PFT fee in atoms. Issued spends use the governed fee.")
         if name != "shield":
             c.add_argument("--to", required=True)
@@ -255,10 +271,10 @@ def run(args):
     if not issued_spend and args.fee is None:
         raise ValueError("Supply --fee in PFT atoms.")
     sync(home, client, validator)
-    fee = issued_fee(validator.private_pool_snapshot(PQ_POOL_ID), args.asset) if issued_spend else args.fee
     mode = {"shield": "Shield", "pay": "Internal", "unshield": "Exit"}[cmd]
+    fee = issued_fee(validator.private_pool_snapshot(PQ_POOL_ID), args.asset, mode=mode) if issued_spend else args.fee
     order = dict(mode=mode, asset="00"*48 if args.asset == "PFT" else args.asset,
-                 amount=args.amount, fee=fee,
+                 amount=args.amount, fee=fee, allow_key_reuse=args.allow_key_reuse,
                  also_replace=getattr(args, "also_replace", None), different_payment=getattr(args, "different_payment", False),
                  recipient=getattr(args, "to", None), replace=getattr(args, "replace", None))
     if mode == "Shield":

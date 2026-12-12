@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+new-devnet-accounts = ["postfiat-privacy-binius/new-devnet-accounts", "postfiat-rpc-sdk/new-devnet-accounts"]
+
 [dependencies]
 aes-gcm = "0.10"
 base64.workspace = true

@@ -1,4 +1,4 @@
-//! Local-only PFSH02 wallet service. A disposable subprocess owns each job so
+//! Local-only PFSH03 wallet service. A disposable subprocess owns each job so
 //! cancellation can interrupt a CPU-bound prover without publishing half a job.
 use postfiat_privacy_binius_wallet::{
     service,

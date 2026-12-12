@@ -5,7 +5,7 @@ use crate::{
     Result,
 };
 use pft_binius_shielded::{
-    payment::{create_profiled_tx, ShieldedWallet, SpendInput},
+    payment::{create_profiled_tx, ShieldedWallet, SpendInput, StealthAddress},
     shake256::nullifier,
 };
 use postfiat_crypto_provider::address_from_public_key;
@@ -144,6 +144,25 @@ impl LegacyPending {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRingExhaustedError {
+    pub first: u32,
+    pub count: u32,
+    pub next_offset: u32,
+}
+
+impl std::fmt::Display for KeyRingExhaustedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wallet change key range exhausted (first {}, count {}, next offset {})",
+            self.first, self.count, self.next_offset
+        )
+    }
+}
+
+impl std::error::Error for KeyRingExhaustedError {}
+
 #[derive(Serialize, Deserialize)]
 pub struct Wallet {
     pub recovery: Recovery,
@@ -159,8 +178,7 @@ pub struct Wallet {
     attempts: BTreeMap<String, Pending>,
     #[serde(default)]
     latest: Option<String>,
-    /// Next rotating offset within `[recovery.first .. recovery.first + recovery.count)`
-    /// for fresh per-note Shield and change outputs so spends do not reuse one static ML-DSA key.
+    /// Offset for the next Shield or change note. The count marks exhaustion.
     #[serde(default)]
     next_change_offset: u32,
 }
@@ -239,14 +257,28 @@ impl Wallet {
             next_change_offset: 0,
         })
     }
-    fn next_own_stealth_address(&mut self) -> Result<pft_binius_shielded::payment::StealthAddress> {
-        let count = self.recovery.count.max(1);
-        let offset = self.next_change_offset % count;
-        self.next_change_offset = offset.wrapping_add(1) % count;
-        Ok(self
-            .recovery
-            .key(self.recovery.first + offset)?
-            .stealth_address())
+    // Stage the cursor alongside the address. Commit only with a verified payment.
+    fn next_own_stealth_address(&self, allow_reuse: bool) -> Result<(StealthAddress, u32)> {
+        let first = self.recovery.first;
+        let count = self.recovery.count;
+        let next_offset = self.next_change_offset;
+        let (offset, next) = if next_offset < count {
+            (next_offset, next_offset + 1)
+        } else if allow_reuse && count > 0 {
+            // Cycle in the exhausted range so consent only covers this order.
+            let reuse_offset = (next_offset - count) % count;
+            (
+                reuse_offset,
+                count.saturating_add((reuse_offset + 1) % count),
+            )
+        } else {
+            return Err(Box::new(KeyRingExhaustedError {
+                first,
+                count,
+                next_offset,
+            }));
+        };
+        Ok((self.recovery.key(first + offset)?.stealth_address(), next))
     }
     pub fn address(&self, index: u32) -> Result<String> {
         Ok(keys::address(
@@ -290,7 +322,8 @@ impl Wallet {
             .map(|(id, p)| json!({"action_hash":id,"phase":p.phase,"asset":p.asset,
                 "unresolved":!p.conflict_final,"supersedes":p.supersedes,"unknown_order":!p.conflict_final && p.order_id.is_none() && p.payment.parts().is_ok_and(|parts| parts.0.mode != Mode::Shield)}))
             .collect();
-        json!({"quarantined":self.quarantined.as_ref().map(|p| json!({"asset":p.asset, "message":"Retired issued spend saved locally. Check finalized history and the original order before making another payment."})), "attempts":attempts,"finalized":totals,"pending":delta,"height":self.point.height,"pairs":self.point.pairs,"keys":self.recovery.count})
+        json!({"quarantined":self.quarantined.as_ref().map(|p| json!({"asset":p.asset, "message":"Retired issued spend saved locally. Check finalized history and the original order before making another payment."})), "attempts":attempts,"finalized":totals,"pending":delta,"height":self.point.height,"pairs":self.point.pairs,"keys":self.recovery.count,
+            "key_ring_exhausted": self.next_change_offset >= self.recovery.count.max(1)})
     }
     pub fn sync(&mut self, target: Point, rows: &Path) -> Result<Value> {
         let mut reader = BufReader::new(private_file(rows)?);
@@ -332,6 +365,16 @@ impl Wallet {
         // root must not release reservations, even for an in-memory caller.
         let mut point = self.point.clone();
         let mut appended = BTreeMap::<(String, u64), History>::new();
+        // Include older wallets and notes spent later in this same scan.
+        let after_key = |key: u32| {
+            key.checked_sub(self.recovery.first)
+                .map(|i| i.saturating_add(1))
+        };
+        let mut observed_next = self
+            .notes
+            .values()
+            .filter_map(|note| after_key(note.key))
+            .max();
         let mut note_changes = BTreeMap::new();
         let mut resolutions = BTreeMap::new();
         for pairs in page_rows {
@@ -392,6 +435,7 @@ impl Wallet {
                     for (i, k) in &keys {
                         if let Some((value, blind)) = k.try_scan_output(&coin, &envelope) {
                             if value > 0 {
+                                observed_next = observed_next.max(after_key(*i));
                                 note_changes.insert(
                                     hex::encode(nullifier(&k.r_pk, &coin)),
                                     Some(Note {
@@ -455,6 +499,7 @@ impl Wallet {
             attempt.phase = phase;
             attempt.conflict_final = true;
         }
+        self.next_change_offset = self.next_change_offset.max(observed_next.unwrap_or(0));
         self.point = target;
         Ok(
             json!({"height":self.point.height,"keys":keys.len(),"pages":pages,"outputs":scanned,"trial_seconds":trial_time.as_secs_f64(),"lag_at_snapshot":0}),
@@ -542,6 +587,9 @@ impl Wallet {
 
 #[derive(Deserialize)]
 pub struct Order {
+    /// Explicit consent to wrap an exhausted change-key range.
+    #[serde(default)]
+    pub allow_key_reuse: bool,
     #[serde(default)]
     pub replace: Option<String>,
     #[serde(default)]
@@ -664,12 +712,6 @@ impl Wallet {
         let public = o.mode == Mode::Shield;
         let public_fee = if issued && public { o.fee } else { 0 };
         let inner_fee = o.fee - public_fee;
-        let own = self.next_own_stealth_address()?;
-        let fallback_recipient = if o.mode == Mode::Internal {
-            None
-        } else {
-            Some(self.next_own_stealth_address()?)
-        };
         let net = &self.point.network;
         let chain = pq::Chain {
             id: &net.chain_id,
@@ -677,11 +719,11 @@ impl Wallet {
             protocol: net.protocol_version,
         };
         let recipient = match o.mode {
-            Mode::Internal => keys::decode(
+            Mode::Internal => Some(keys::decode(
                 net,
                 o.recipient.as_deref().ok_or("missing receive address")?,
-            )?,
-            _ => fallback_recipient.unwrap(),
+            )?),
+            _ => None,
         };
         let dest = if o.mode == Mode::Exit {
             pq::destination(o.recipient.as_deref().ok_or("missing public recipient")?)?
@@ -833,7 +875,19 @@ impl Wallet {
         if OsRng.next_u32() & 1 == 1 {
             inputs.swap(0, 1);
         }
-        let mut outs = [(recipient, value), (own, change)];
+        // A Shield has no change. An Exit has no private recipient. Neither
+        // dummy output needs to be recoverable from the backed-up keys.
+        let dummy = || ShieldedWallet::from_seed(&mut OsRng).stealth_address();
+        let (own, next_offset) = if public || change > 0 {
+            self.next_own_stealth_address(o.allow_key_reuse)?
+        } else {
+            (dummy(), self.next_change_offset)
+        };
+        let mut outs = if public {
+            [(own, value), (dummy(), 0)]
+        } else {
+            [(recipient.unwrap_or_else(dummy), value), (own, change)]
+        };
         if OsRng.next_u32() & 1 == 1 {
             outs.swap(0, 1);
         }
@@ -907,6 +961,7 @@ impl Wallet {
         if !required.iter().all(|sn| serials.contains(sn)) {
             return Err("replacement lacks a required shared input".into());
         }
+        self.next_change_offset = next_offset;
         for (id, pins) in supersedes.iter().zip(parent_inputs) {
             let parent = self.attempts.get_mut(id).expect("validated replacement");
             parent.shared_input = pins.first().cloned();
@@ -924,6 +979,9 @@ impl Wallet {
         }
         if o.different_payment {
             review_terms["different_payment"] = json!(true);
+        }
+        if o.allow_key_reuse {
+            review_terms["allow_key_reuse"] = json!(true);
         }
         self.latest = Some(hash.clone());
         self.attempts.insert(
@@ -966,7 +1024,7 @@ mod fee_tests {
             last_page: String::new(),
             assets: BTreeMap::new(),
         };
-        let mut wallet = Wallet::restore(Recovery::new(point, 0, 0, 1).unwrap()).unwrap();
+        let mut wallet = Wallet::restore(Recovery::new(point, 0, 0, 8).unwrap()).unwrap();
         let key = wallet.recovery.key(0).unwrap();
         let mut history = History::default();
         let mut tree = MerkleTree24::new();
@@ -1006,6 +1064,161 @@ mod fee_tests {
     fn exit(amount: u64, fee: u64) -> Value {
         json!({"mode":"Exit", "asset":postfiat_types::PQ_REHEARSAL_ISSUE, "amount":amount, "fee":fee,
                "recipient":format!("pf{}", "33".repeat(20))})
+    }
+
+    fn change_at(w: &Wallet, result: &Value, index: u32) -> Option<u64> {
+        let payment = &w.attempts[result["action_hash"].as_str().unwrap()].payment;
+        let tx = pft_binius_shielded::wire::ShieldedTx::from_l1_inner(payment.parts().unwrap().2)
+            .unwrap();
+        let key = w.recovery.key(index).unwrap();
+        key.try_scan_output(&tx.coin_out0, &tx.env0)
+            .or_else(|| key.try_scan_output(&tx.coin_out1, &tx.env1))
+            .map(|(v, _)| v)
+    }
+
+    #[test]
+    fn exhaustion_stays_sticky_across_explicit_reuse() {
+        let mut w = funded(postfiat_types::PQ_REHEARSAL_ISSUE, [10, 8]);
+        w.next_change_offset = 7;
+        assert!(w
+            .prove(serde_json::from_value(exit(20, 1)).unwrap())
+            .is_err());
+        assert_eq!(w.next_change_offset, 7);
+        assert_eq!(w.balance()["key_ring_exhausted"], false);
+        let result = w
+            .prove(serde_json::from_value(exit(5, 1)).unwrap())
+            .unwrap();
+        assert_eq!(change_at(&w, &result, 7), Some(4));
+        assert_eq!(w.next_change_offset, 8);
+        assert_eq!(w.balance()["key_ring_exhausted"], true);
+        let err = w
+            .prove(serde_json::from_value(exit(4, 1)).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<KeyRingExhaustedError>(),
+            Some(&KeyRingExhaustedError {
+                first: 0,
+                count: 8,
+                next_offset: 8
+            })
+        );
+        let mut order: Order = serde_json::from_value(exit(4, 1)).unwrap();
+        order.allow_key_reuse = true;
+        let result = w.prove(order).unwrap();
+        assert_eq!(change_at(&w, &result, 0), Some(3));
+        assert_eq!(w.next_change_offset, 9);
+        assert_eq!(w.balance()["key_ring_exhausted"], true);
+
+        // Both notes are reserved. Replace the second spend using the same input.
+        let mut replacement = exit(3, 1);
+        replacement["replace"] = result["action_hash"].clone();
+        let err = w
+            .prove(serde_json::from_value(replacement.clone()).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<KeyRingExhaustedError>()
+                .unwrap()
+                .next_offset,
+            9
+        );
+        assert_eq!(w.next_change_offset, 9);
+        replacement["allow_key_reuse"] = json!(true);
+        let result = w
+            .prove(serde_json::from_value(replacement).unwrap())
+            .unwrap();
+        assert_eq!(change_at(&w, &result, 1), Some(4));
+        assert_eq!(w.next_change_offset, 10);
+        assert_eq!(w.balance()["key_ring_exhausted"], true);
+    }
+
+    #[test]
+    fn exact_exit_needs_no_change_key() {
+        let mut w = funded(postfiat_types::PQ_REHEARSAL_ISSUE, [10, 8]);
+        w.next_change_offset = w.recovery.count;
+        w.prove(serde_json::from_value(exit(9, 1)).unwrap())
+            .unwrap();
+        assert_eq!(w.next_change_offset, w.recovery.count);
+    }
+
+    #[test]
+    fn restore_skips_spent_keys_and_commits_cursor_only_after_validation() {
+        use pft_binius_shielded::payment::seal_stealth_envelope;
+        let asset = postfiat_types::PQ_REHEARSAL_ISSUE;
+        let mut recovery = funded(asset, [1, 1]).recovery;
+        recovery.first = 10;
+        let mut w = Wallet::restore(recovery.clone()).unwrap();
+        let output = |index, value, byte| {
+            let key = recovery.key(index).unwrap();
+            let blind = [byte; 78];
+            let coin = coin_commit(&key.addr, value, &blind);
+            let env =
+                seal_stealth_envelope(&key.ek_bytes, &coin, value, &blind, &mut OsRng).unwrap();
+            pq::PqOutput::new(&coin, &env)
+        };
+        let first = PqPair {
+            previous: String::new(),
+            asset: asset.into(),
+            read_epoch: 0,
+            anchor: pq::PqEpoch::default().anchors.back().unwrap().clone(),
+            epoch: 0,
+            first_index: 0,
+            height: 1,
+            kind: Mode::Shield,
+            mint: 15,
+            exit: 0,
+            fee: 0,
+            serials: ["11".repeat(48), "22".repeat(48)],
+            outputs: [output(11, 10, 1), output(15, 5, 2)],
+        };
+        let mut target = w.point.clone();
+        let state = target.assets.entry(asset.into()).or_default();
+        crate::tree::advance(state, &first).unwrap();
+        let spent = nullifier(
+            &recovery.key(15).unwrap().r_pk,
+            &digest(&first.outputs[1].commitment).unwrap(),
+        );
+        let second = PqPair {
+            previous: first.digest(),
+            asset: asset.into(),
+            read_epoch: 0,
+            anchor: state.writable.anchors.back().unwrap().clone(),
+            epoch: 0,
+            first_index: 2,
+            height: 2,
+            kind: Mode::Exit,
+            mint: 0,
+            exit: 4,
+            fee: 1,
+            serials: [hex::encode(spent), "33".repeat(48)],
+            outputs: [output(17, 0, 3), output(17, 0, 4)],
+        };
+        crate::tree::advance(state, &second).unwrap();
+        target.height = 2;
+        target.pairs = 2;
+        target.block_hash = "44".repeat(48);
+        target.last_page = second.digest();
+        let pages = [vec![first, second]];
+        let mut wrong = target.clone();
+        wrong.last_page = "55".repeat(48);
+        assert!(w.sync_pages(wrong, &pages).is_err());
+        assert_eq!(w.next_change_offset, 0);
+        w.sync_pages(target, &pages).unwrap();
+        assert_eq!(w.notes.len(), 1);
+        assert_eq!(w.next_change_offset, 6);
+        let result = w
+            .prove(serde_json::from_value(exit(5, 1)).unwrap())
+            .unwrap();
+        assert_eq!(change_at(&w, &result, 16), Some(4));
+        assert_eq!(w.next_change_offset, 7);
+        // A sync must preserve an exhausted cursor, including its reuse position.
+        w.next_change_offset = w.recovery.count + 1;
+        w.sync_pages(w.point.clone(), &[]).unwrap();
+        assert_eq!(w.next_change_offset, w.recovery.count + 1);
+        assert_eq!(w.balance()["key_ring_exhausted"], true);
+        // A legacy file can lack the cursor even when the checkpoint has notes.
+        w.next_change_offset = 0;
+        w.sync_pages(w.point.clone(), &[]).unwrap();
+        assert_eq!(w.next_change_offset, 2);
     }
 
     #[test]
@@ -1170,6 +1383,7 @@ mod fee_tests {
                 format!("pf{}", "33".repeat(20))
             };
             let order = |fee| Order {
+                allow_key_reuse: false,
                 migration: None,
                 also_replace: None,
                 different_payment: false,
@@ -1224,6 +1438,7 @@ mod fee_tests {
         wallet.notes.retain(|_, note| note.value == 2);
         let metrics = wallet
             .prove(Order {
+                allow_key_reuse: false,
                 migration: None,
                 also_replace: None,
                 different_payment: false,
