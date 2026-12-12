@@ -214,7 +214,8 @@ mod tests {
             .expect("uncorrupted parent passes vote guard");
 
         // Corrupt the on-disk governance row MAC in redb while `held` stays warm.
-        held.corrupt_current_state_for_test("governance");
+        held.corrupt_current_state_for_test("governance")
+            .expect("corrupt governance row");
 
         let error = require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
             .expect_err("corrupted governance row must block voting even with warm BlockReads");
@@ -247,7 +248,8 @@ mod tests {
             .expect("warm engine vote guard check passes before corruption");
 
         // Corrupt the on-disk governance row MAC in redb while runtime stays warm.
-        held.corrupt_current_state_for_test("governance");
+        held.corrupt_current_state_for_test("governance")
+            .expect("corrupt governance row");
 
         let error = require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))
             .expect_err(

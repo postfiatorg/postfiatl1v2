@@ -1125,26 +1125,40 @@ impl TransactionalStore {
     }
 
     #[cfg(any(test, feature = "test-ledger-faults"))]
-    pub fn corrupt_current_state_for_test(&self, domain: &str) {
+    pub fn corrupt_current_state_for_test(&self, domain: &str) -> StorageResult<()> {
         let TransactionalDatabase::ReadWrite(database) = &self.database else {
-            panic!("expected read-write transactional database");
+            return Err(StorageError::new(
+                StorageErrorCode::IntegrityFailure,
+                "expected read-write transactional database",
+            ));
         };
-        let tx = database.begin_write().expect("begin test corrupt write");
+        let tx = database.begin_write().map_err(database_error)?;
         {
-            let mut table = tx.open_table(CURRENT_STATE).expect("open current_state");
+            let mut table = tx.open_table(CURRENT_STATE).map_err(database_error)?;
             let mut bytes = table
                 .get(domain.as_bytes())
-                .expect("read current_state")
-                .expect("existing current_state row")
+                .map_err(database_error)?
+                .ok_or_else(|| {
+                    StorageError::new(
+                        StorageErrorCode::IntegrityFailure,
+                        "missing current_state row",
+                    )
+                })?
                 .value()
                 .to_vec();
-            assert!(bytes.len() > 1, "expected authenticated envelope");
+            if bytes.len() <= 1 {
+                return Err(StorageError::new(
+                    StorageErrorCode::IntegrityFailure,
+                    "expected authenticated envelope",
+                ));
+            }
             bytes[1] ^= 0xff;
             table
                 .insert(domain.as_bytes(), bytes.as_slice())
-                .expect("insert corrupted row");
+                .map_err(database_error)?;
         }
-        tx.commit().expect("commit corrupted row");
+        tx.commit().map_err(database_error)?;
+        Ok(())
     }
 
     pub fn read_snapshot(&self) -> StorageResult<TransactionalReadSnapshot> {
