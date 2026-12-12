@@ -36,6 +36,19 @@ use crate::{
 
 /// Voters of a compact reveal and attestations of a compact cancel.
 const MAX_ITEMS: usize = crate::FASTPAY_COMPACT_COMMITTEE_CAP;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactFastPayDecodePolicy {
+    pub max_items: usize,
+}
+impl CompactFastPayDecodePolicy {
+    pub const HISTORICAL: Self = Self {
+        max_items: MAX_ITEMS,
+    };
+    pub const UNIFIED_V1: Self = Self {
+        max_items: crate::FASTPAY_COMPACT_QUORUM_CAP,
+    };
+}
+
 /// Inputs of a compact order (and of each explicit attestation).
 const MAX_INPUTS: usize = crate::FASTPAY_COMPACT_INPUT_CAP;
 /// The fewest bytes one encoded vote or attestation can take (flag or id
@@ -331,6 +344,25 @@ fn attestation_is_compact(
 pub fn encode_compact_fastpay_filing(
     transaction: &FastLanePrimaryTransactionV1,
 ) -> Result<Vec<u8>> {
+    encode_compact_fastpay_filing_with_policy(transaction, CompactFastPayDecodePolicy::HISTORICAL)
+}
+
+pub fn encode_compact_fastpay_filing_with_policy(
+    transaction: &FastLanePrimaryTransactionV1,
+    policy: CompactFastPayDecodePolicy,
+) -> Result<Vec<u8>> {
+    let items = match &transaction.operation {
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
+            certificate.vote_count()
+        }
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
+            request.cancel_attestations.len()
+        }
+        _ => 0,
+    };
+    if items > policy.max_items {
+        return Err(bad("compact item count"));
+    }
     let mut writer = Writer::default();
     writer.0.extend_from_slice(MAGIC);
     match &transaction.operation {
@@ -408,7 +440,7 @@ pub fn encode_compact_fastpay_filing(
     }
     // Only bytes the reader accepts (its bounds on outputs and memos too)
     // are written.
-    decode_compact_fastpay_filing(&writer.0)?;
+    decode_compact_fastpay_filing_with_policy(&writer.0, policy)?;
     Ok(writer.0)
 }
 
@@ -647,16 +679,25 @@ impl<'a> Reader<'a> {
             }))
         }
     }
-    fn votes(&mut self) -> Result<Vec<(String, String)>> {
-        (0..self.count(MAX_ITEMS, MIN_ITEM_BYTES, "compact vote count")?)
+    fn votes(&mut self, policy: CompactFastPayDecodePolicy) -> Result<Vec<(String, String)>> {
+        (0..self.count(
+            policy.max_items.min(MAX_ITEMS),
+            MIN_ITEM_BYTES,
+            "compact vote count",
+        )?)
             .map(|_| Ok((self.validator_id()?, self.hex(Some(signature_bytes()))?)))
             .collect()
     }
     fn attestations(
         &mut self,
         order: &FastPaySignedOrderV1,
+        policy: CompactFastPayDecodePolicy,
     ) -> Result<Vec<FastPayCancelAttestationV1>> {
-        let count = self.count(MAX_ITEMS, MIN_ITEM_BYTES, "compact attestation count")?;
+        let count = self.count(
+            policy.max_items.min(MAX_ITEMS),
+            MIN_ITEM_BYTES,
+            "compact attestation count",
+        )?;
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -734,6 +775,13 @@ impl<'a> Reader<'a> {
 /// non-minimal form, and every result whose tag 6/7 inner canonical bytes do
 /// not exist.
 pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTransactionV1> {
+    decode_compact_fastpay_filing_with_policy(bytes, CompactFastPayDecodePolicy::HISTORICAL)
+}
+
+pub fn decode_compact_fastpay_filing_with_policy(
+    bytes: &[u8],
+    policy: CompactFastPayDecodePolicy,
+) -> Result<FastLanePrimaryTransactionV1> {
     if bytes.len() > FASTSWAP_MAX_INTENT_BYTES {
         return Err(FastSwapCodecError::LengthExceeded("canonical bytes"));
     }
@@ -750,7 +798,7 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                         owner_pubkey_hex: signed.owner_pubkey_hex,
                         owner_signature_hex: signed.owner_signature_hex,
                         votes: reader
-                            .votes()?
+                            .votes(policy)?
                             .into_iter()
                             .map(|(validator_id, signature_hex)| OwnedTransferVote {
                                 validator_id,
@@ -765,7 +813,7 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                         owner_pubkey_hex: signed.owner_pubkey_hex,
                         owner_signature_hex: signed.owner_signature_hex,
                         votes: reader
-                            .votes()?
+                            .votes(policy)?
                             .into_iter()
                             .map(|(validator_id, signature_hex)| OwnedUnwrapVote {
                                 validator_id,
@@ -780,7 +828,7 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
         FASTLANE_PRIMARY_COMPACT_DECISION_TAG => {
             let submitted_at_height = reader.u64()?;
             let signed_order = reader.signed_order()?;
-            let cancel_attestations = reader.attestations(&signed_order)?;
+            let cancel_attestations = reader.attestations(&signed_order, policy)?;
             let request = FastPayRecoveryDecisionRequestV1 {
                 schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
                 submitted_at_height,
@@ -854,3 +902,257 @@ pub mod base64_bytes {
 #[cfg(test)]
 #[path = "fastpay_compact_filing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod count_policy_tests {
+    use super::*;
+    use CompactFastPayDecodePolicy as Policy;
+
+    fn reveal(n: usize, wide: bool) -> FastLanePrimaryTransactionV1 {
+        let mut order = OwnedTransferOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.into(),
+                chain_id: "x".repeat(64),
+                genesis_hash: "ab".repeat(48),
+                registry_id: "cd".repeat(48),
+                protocol_version: 1,
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: 1,
+                expires_at_height: 3,
+                recovery_closes_at_height: 5,
+            },
+            inputs: (0..if wide { 64 } else { 1 })
+                .map(|i| OwnedObjectRef {
+                    id: format!("{i:096x}"),
+                    version: 1,
+                })
+                .collect(),
+            outputs: vec![
+                OwnedOutputSpec {
+                    owner_pubkey_hex: "aa".repeat(2592),
+                    value: 1,
+                    asset: "P".repeat(64)
+                };
+                if wide { 8 } else { 1 }
+            ],
+            memos: vec![
+                PaymentMemo {
+                    memo_type: "aa".into(),
+                    memo_format: "bb".into(),
+                    memo_data: "cc".repeat(126),
+                };
+                4
+            ],
+            fee: 1,
+            nonce: 1,
+        };
+        order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+        let votes = (0..n)
+            .map(|i| OwnedTransferVote {
+                validator_id: if wide {
+                    format!("{i:0255}")
+                } else {
+                    format!("{i:03}")
+                },
+                signature_hex: "ac".repeat(4627),
+            })
+            .collect();
+        let certificate = FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+            order,
+            owner_pubkey_hex: "aa".repeat(2592),
+            owner_signature_hex: "bb".repeat(4627),
+            votes,
+        });
+        FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate },
+        }
+    }
+
+    #[test]
+    fn exact_wide_encoding_and_historical_counts() {
+        for (n, size) in [(17, 116078), (20, 130730)] {
+            let tx = reveal(n, true);
+            let raw = encode_compact_fastpay_filing(&tx).unwrap();
+            assert_eq!(raw.len(), size);
+            assert_eq!(
+                decode_compact_fastpay_filing_with_policy(&raw, Policy::UNIFIED_V1).is_ok(),
+                n == 17
+            );
+        }
+        for n in 21..=25 {
+            assert!(encode_compact_fastpay_filing(&reveal(n, true)).is_err());
+        }
+        for n in [17, 18, 25] {
+            let tx = reveal(n, false);
+            let raw = encode_compact_fastpay_filing(&tx).unwrap();
+            assert_eq!(decode_compact_fastpay_filing(&raw).unwrap(), tx);
+            assert_eq!(
+                encode_compact_fastpay_filing_with_policy(&tx, Policy::UNIFIED_V1).is_ok(),
+                n == 17
+            );
+            tests::EXPANSIONS.with(|c| c.set(0));
+            assert_eq!(
+                decode_compact_fastpay_filing_with_policy(&raw, Policy::UNIFIED_V1).is_ok(),
+                n == 17
+            );
+            tests::EXPANSIONS.with(|c| assert_eq!(c.get(), usize::from(n == 17)));
+        }
+    }
+    fn unwrap_filing(root: bool, reveal: bool, count: usize) -> FastLanePrimaryTransactionV1 {
+        let mut order = OwnedUnwrapOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.into(),
+                chain_id: "pf-test".into(),
+                genesis_hash: "a".repeat(96),
+                protocol_version: 1,
+                registry_id: "b".repeat(96),
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: root.then_some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: 1,
+                expires_at_height: 3,
+                recovery_closes_at_height: 5,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: "c".repeat(96),
+                version: 1,
+            }],
+            to_address: format!("pf{}", "d".repeat(40)),
+            amount: 1,
+            asset: "PFT".into(),
+            fee: 1,
+            nonce: 1,
+            memos: vec![],
+        };
+        order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+        let scheme = if root {
+            ACTIVE
+        } else {
+            postfiat_crypto_provider::SignatureScheme::MlDsa65
+        };
+        let owner_pubkey_hex = "aa".repeat(scheme.public_key_len());
+        let owner_signature_hex = "bb".repeat(scheme.signature_len());
+        let witnesses = (0..count).map(|i| OwnedUnwrapVote {
+            validator_id: format!("{i:03}"),
+            signature_hex: "cc".repeat(scheme.signature_len()),
+        });
+        let operation = if reveal {
+            let certificate = FastPayCertificateV1::Unwrap(OwnedUnwrapCertificateV3 {
+                order,
+                owner_pubkey_hex,
+                owner_signature_hex,
+                votes: witnesses.collect(),
+            });
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate }
+        } else {
+            let cancel_attestations = witnesses
+                .map(|vote| FastPayCancelAttestationV1 {
+                    schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+                    domain: order.domain.clone(),
+                    committee_epoch: 1,
+                    lock_id: order.recovery.lock_id.clone(),
+                    inputs: order.inputs.clone(),
+                    validator_id: vote.validator_id,
+                    signature_hex: vote.signature_hex,
+                })
+                .collect();
+            let request = FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: 5,
+                signed_order: FastPaySignedOrderV1::Unwrap(SignedOwnedUnwrapOrderV3 {
+                    order,
+                    owner_pubkey_hex,
+                    owner_signature_hex,
+                }),
+                cancel_attestations,
+            };
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision { request }
+        };
+        FastLanePrimaryTransactionV1 { operation }
+    }
+
+    #[test]
+    fn fastpay_pricing_wire_vectors() {
+        // W2 §5.1. Repeated entries measure serialization only.
+        // Root profile, wire tag, witnesses, canonical bytes, JSON bytes,
+        // last fitting tuple and last fitting regular batch.
+        for (root, tag, n, canonical, json, tuple_max, regular_max) in [
+            // Only the profile build serializes owner_key_epoch in tags 6/7.
+            #[cfg(feature = "new-devnet-accounts")]
+            (true, 6, 5, 61641, 61927, 16, 12),
+            #[cfg(feature = "new-devnet-accounts")]
+            (true, 6, 7, 80187, 80519, 13, 9),
+            #[cfg(feature = "new-devnet-accounts")]
+            (true, 7, 0, 15334, 15534, 67, 50),
+            #[cfg(feature = "new-devnet-accounts")]
+            (true, 7, 5, 64753, 65218, 16, 12),
+            (true, 9, 1, 12169, 16298, 64, 48),
+            (true, 9, 17, 86281, 115114, 9, 6),
+            (true, 9, 25, 123337, 164522, 6, 4),
+            (true, 10, 0, 7545, 10132, 103, 77),
+            (true, 10, 17, 86308, 115152, 9, 6),
+            (true, 10, 25, 123372, 164568, 6, 4),
+            (false, 6, 17, 124149, 124731, 8, 6),
+            (false, 6, 18, 130786, 131391, 7, 5),
+            (false, 6, 25, 177245, 178011, 0, 0),
+            (false, 6, 128, 860856, 863991, 0, 0),
+            (false, 7, 0, 11378, 11598, 90, 67),
+            (false, 7, 13, 105481, 106470, 9, 7),
+            (false, 7, 17, 134413, 135654, 0, 0),
+        ] {
+            let original = unwrap_filing(root, matches!(tag, 6 | 9), n);
+            let tx = if tag >= 9 {
+                let compact = original.compacted().unwrap();
+                assert_eq!(compact.expanded().unwrap().as_ref(), &original);
+                compact
+            } else {
+                original
+            };
+            assert_eq!(
+                serde_json::to_vec(&tx).unwrap().len(),
+                json,
+                "tag {tag}, n={n}"
+            );
+            if canonical > FASTSWAP_MAX_INTENT_BYTES {
+                assert!(tx.canonical_bytes().is_err());
+                assert_eq!((tuple_max, regular_max), (0, 0));
+                continue;
+            }
+            let bytes = tx.canonical_bytes().unwrap();
+            assert_eq!(bytes[MAGIC.len()], tag);
+            assert_eq!(bytes.len(), canonical);
+            // The Lane tuple and regular batch have 136 and 164 bytes
+            // of framing respectively, plus a comma between entries.
+            for (fixed, limit, last) in [(136, 1_048_576, tuple_max), (164, 786_432, regular_max)] {
+                let size = |k: usize| fixed + k * json + k - 1;
+                assert!(size(last) <= limit && size(last + 1) > limit);
+            }
+        }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn fastpay_pricing_confirm_batch_bytes() {
+        let old = unwrap_filing(true, false, 0);
+        let tx = old.compacted().unwrap();
+        assert_eq!(tx.expanded().unwrap().as_ref(), &old);
+        assert_eq!(old.canonical_bytes().unwrap().len(), 15_334);
+        assert_eq!(serde_json::to_vec(&old).unwrap().len(), 15_534);
+        assert_eq!(tx.canonical_bytes().unwrap().len(), 7_545);
+        assert_eq!(serde_json::to_vec(&tx).unwrap().len(), 10_132);
+        for (count, bytes) in [(77, 780_404), (78, 790_537)] {
+            let mut batch = crate::TransactionBatch::new("e".repeat(96), vec![]);
+            batch.fastlane_primary_transactions = vec![tx.clone(); count];
+            assert_eq!(serde_json::to_vec(&batch).unwrap().len(), bytes);
+            assert_eq!(bytes <= 786_432, count == 77);
+        }
+    }
+}

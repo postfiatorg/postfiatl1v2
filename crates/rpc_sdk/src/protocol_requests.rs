@@ -7,52 +7,49 @@ use std::path::Path;
 
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex as crypto_bytes_to_hex, hash_bytes as crypto_hash_bytes,
-    hex_to_bytes as crypto_hex_to_bytes,
-    ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
+    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_sign_with_context,
+    ml_dsa_65_verify_with_context,
 };
 use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, NftTransactionOperation,
     OfferTransactionOperation, OwnedCertificateDomain, OwnedTransferOrder, OwnedUnwrapOrder,
-    PaymentMemo, SignedAssetTransaction, SignedEscrowTransaction,
-    SignedNftTransaction, SignedOfferTransaction, SignedPaymentV2, SignedTransfer,
-    UnsignedAssetTransaction, UnsignedEscrowTransaction, UnsignedNftTransaction,
-    UnsignedOfferTransaction, UnsignedPaymentV2, UnsignedTransfer, ASSET_BURN_TRANSACTION_KIND,
+    PaymentMemo, SignedAssetTransaction, SignedEscrowTransaction, SignedNftTransaction,
+    SignedOfferTransaction, SignedPaymentV2, SignedTransfer, UnsignedAssetTransaction,
+    UnsignedEscrowTransaction, UnsignedNftTransaction, UnsignedOfferTransaction, UnsignedPaymentV2,
+    UnsignedTransfer, ARC_DEPOSIT_CANCEL_V1, ARC_HEADER_SYNC_V1, ASSET_BURN_TRANSACTION_KIND,
     ASSET_CLAWBACK_TRANSACTION_KIND, ASSET_CREATE_TRANSACTION_KIND,
-    ATOMIC_SWAP_TRANSACTION_KIND,
-    ATOMIC_SETTLEMENT_TEMPLATE_ID_HEX_LEN, ESCROW_CANCEL_TRANSACTION_KIND,
-    ESCROW_CONDITION_HASH_HEX_LEN, ESCROW_CREATE_TRANSACTION_KIND, ESCROW_FINISH_TRANSACTION_KIND,
-    ESCROW_ID_HEX_LEN, ESCROW_STATE_CANCELED, ESCROW_STATE_FINISHED, ESCROW_STATE_OPEN,
-    ISSUED_ASSET_ID_HEX_LEN, ISSUED_PAYMENT_TRANSACTION_KIND, NFT_BURN_TRANSACTION_KIND,
-    NFT_COLLECTION_FLAG_BURN_LOCKED, NFT_COLLECTION_FLAG_TRANSFER_LOCKED, NFT_FLAG_ISSUER_BURNABLE,
-    NFT_FLAG_TRANSFERABLE, NFT_ID_HEX_LEN, NFT_MINT_TRANSACTION_KIND,
-    NFT_TRANSFER_TRANSACTION_KIND, OFFER_CANCEL_TRANSACTION_KIND, OFFER_CREATE_TRANSACTION_KIND,
-    OFFER_ID_HEX_LEN, OFFER_STATE_CANCELED, OFFER_STATE_FILLED, OFFER_STATE_OPEN,
-    OFFER_STATE_UNFUNDED, OFFER_TX_ROLE_CANCEL, OFFER_TX_ROLE_MAKER, OFFER_TX_ROLE_TAKER,
-    PAYMENT_V2_TRANSACTION_KIND, TRUSTLINE_ID_HEX_LEN, TRUST_SET_TRANSACTION_KIND,
-    FX_FIX_PAUSE_TRANSACTION_KIND_V1, FX_FIX_REGISTER_TRANSACTION_KIND_V1,
-    FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1,
-    FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1, MARKET_OPS_FINALIZE_TRANSACTION_KIND,
-    MARKET_OPS_POLICY_REGISTER_TRANSACTION_KIND,
-    NAV_ASSET_REGISTER_TRANSACTION_KIND, NAV_EPOCH_FINALIZE_TRANSACTION_KIND,
+    ATOMIC_SETTLEMENT_TEMPLATE_ID_HEX_LEN, ATOMIC_SWAP_TRANSACTION_KIND,
+    ESCROW_CANCEL_TRANSACTION_KIND, ESCROW_CONDITION_HASH_HEX_LEN, ESCROW_CREATE_TRANSACTION_KIND,
+    ESCROW_FINISH_TRANSACTION_KIND, ESCROW_ID_HEX_LEN, ESCROW_STATE_CANCELED,
+    ESCROW_STATE_FINISHED, ESCROW_STATE_OPEN, FX_FIX_PAUSE_TRANSACTION_KIND_V1,
+    FX_FIX_REGISTER_TRANSACTION_KIND_V1, FX_FIX_RESERVATION_CREATE_TRANSACTION_KIND_V1,
+    FX_FIX_RESERVATION_RELEASE_TRANSACTION_KIND_V1, ISSUED_ASSET_ID_HEX_LEN,
+    ISSUED_PAYMENT_TRANSACTION_KIND, MARKET_OPS_FINALIZE_TRANSACTION_KIND,
+    MARKET_OPS_POLICY_REGISTER_TRANSACTION_KIND, NAV_ASSET_REGISTER_TRANSACTION_KIND,
+    NAV_ATTESTOR_REGISTER_TRANSACTION_KIND, NAV_EPOCH_FINALIZE_TRANSACTION_KIND,
     NAV_HALT_TRANSACTION_KIND, NAV_MINT_AT_NAV_TRANSACTION_KIND,
     NAV_PROFILE_REGISTER_TRANSACTION_KIND, NAV_REDEEM_AT_NAV_TRANSACTION_KIND,
-    NAV_ATTESTOR_REGISTER_TRANSACTION_KIND, NAV_RESERVE_ATTEST_TRANSACTION_KIND,
-    NAV_REDEEM_SETTLE_TRANSACTION_KIND,
+    NAV_REDEEM_SETTLE_TRANSACTION_KIND, NAV_RESERVE_ATTEST_TRANSACTION_KIND,
     NAV_RESERVE_CHALLENGE_TRANSACTION_KIND, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
-    PFTL_UNISWAP_DESTINATION_CONSUME_TRANSACTION_KIND,
-    PFTL_UNISWAP_EXPORT_DEBIT_TRANSACTION_KIND, PFTL_UNISWAP_ORDER_RELEASE_TRANSACTION_KIND,
-    PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND, PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
-    PFTL_UNISWAP_PRIMARY_SUBSCRIBE_TRANSACTION_KIND,
+    NFT_BURN_TRANSACTION_KIND, NFT_COLLECTION_FLAG_BURN_LOCKED,
+    NFT_COLLECTION_FLAG_TRANSFER_LOCKED, NFT_FLAG_ISSUER_BURNABLE, NFT_FLAG_TRANSFERABLE,
+    NFT_ID_HEX_LEN, NFT_MINT_TRANSACTION_KIND, NFT_TRANSFER_TRANSACTION_KIND,
+    OFFER_CANCEL_TRANSACTION_KIND, OFFER_CREATE_TRANSACTION_KIND, OFFER_ID_HEX_LEN,
+    OFFER_STATE_CANCELED, OFFER_STATE_FILLED, OFFER_STATE_OPEN, OFFER_STATE_UNFUNDED,
+    OFFER_TX_ROLE_CANCEL, OFFER_TX_ROLE_MAKER, OFFER_TX_ROLE_TAKER, PAYMENT_V2_TRANSACTION_KIND,
+    PFTL_UNISWAP_DESTINATION_CONSUME_TRANSACTION_KIND, PFTL_UNISWAP_EXPORT_DEBIT_TRANSACTION_KIND,
+    PFTL_UNISWAP_ORDER_RELEASE_TRANSACTION_KIND, PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
+    PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND, PFTL_UNISWAP_PRIMARY_SUBSCRIBE_TRANSACTION_KIND,
     PFTL_UNISWAP_PRIMARY_SUBSCRIBE_V2_TRANSACTION_KIND,
-    PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND,
-    PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND, PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND,
-    PFTL_UNISWAP_ROUTE_EPOCH_ADVANCE_TRANSACTION_KIND, PFTL_UNISWAP_ROUTE_INIT_TRANSACTION_KIND,
+    PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND, PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
+    PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND,
     PFTL_UNISWAP_ROUTE_BRIDGE_POLICY_UPDATE_TRANSACTION_KIND,
+    PFTL_UNISWAP_ROUTE_EPOCH_ADVANCE_TRANSACTION_KIND, PFTL_UNISWAP_ROUTE_INIT_TRANSACTION_KIND,
     PFTL_UNISWAP_ROUTE_INIT_V2_TRANSACTION_KIND, PFTL_UNISWAP_ROUTE_PAUSE_TRANSACTION_KIND,
-    VAULT_BRIDGE_BUCKET_IMPAIR_TRANSACTION_KIND, VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
-    VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND,
-    VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND,
-    ARC_HEADER_SYNC_V1, ARC_DEPOSIT_CANCEL_V1, VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
+    TRUSTLINE_ID_HEX_LEN, TRUST_SET_TRANSACTION_KIND, VAULT_BRIDGE_BUCKET_IMPAIR_TRANSACTION_KIND,
+    VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND,
+    VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND,
+    VAULT_BRIDGE_DEPOSIT_FINALIZE_TRANSACTION_KIND, VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
     VAULT_BRIDGE_FAST_INGRESS_LIFECYCLE_TRANSACTION_KIND,
     VAULT_BRIDGE_MINT_FROM_RECEIPTS_TRANSACTION_KIND,
     VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
@@ -233,6 +230,8 @@ pub const MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES: usize = 256 * 1024;
 /// public-values byte arrays. Their JSON representation is larger than the
 /// binary payload, so keep a separate bounded quote limit.
 pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
+pub const MAX_RPC_BRIDGE_PROOF_TX_JSON_BYTES: usize =
+    postfiat_types::MAX_BRIDGE_PROOF_TX_JSON_BYTES;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
@@ -244,19 +243,31 @@ pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_P
 pub const FASTPAY_RPC_JSON_FRAME_LIMIT: usize = 2 * MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES + 4096;
 
 pub fn is_fastpay_rpc_method(method: &str) -> bool {
-    method.starts_with("owned_") || method.starts_with("fastpay_")
-        || matches!(method, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY | METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY)
+    method.starts_with("owned_")
+        || method.starts_with("fastpay_")
+        || matches!(
+            method,
+            METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY
+                | METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY
+        )
 }
 
 pub fn is_committee_rpc_method(method: &str) -> bool {
-    method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
+    method.starts_with("fastswap_")
+        || method.starts_with("fastlane_asset_control_")
         || method == "fastlane_exit"
 }
 /// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
 pub fn is_large_profile_submission(method: &str) -> bool {
-    matches!(method, METHOD_ASSET_FEE_QUOTE | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
-        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality"
-        | "private_action_submit")
+    matches!(
+        method,
+        METHOD_ASSET_FEE_QUOTE
+            | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
+            | "mempool_submit_signed_asset_transaction_finality"
+            | METHOD_SHIELD_BATCH_SWAP
+            | "shield_batch_finality"
+            | "private_action_submit"
+    )
 }
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
@@ -294,10 +305,8 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
-pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3: &str =
-    "asset_orchard.swap.pricing_bound.v3";
-pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str =
-    "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3: &str = "asset_orchard.swap.pricing_bound.v3";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str = "asset_orchard.swap.pricing_bound.v4";
 pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1: &str = "asset_orchard.swap.pricing_bound.v5";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER: &str =
     "asset_orchard.private_egress.v2";
@@ -311,8 +320,7 @@ pub fn asset_orchard_sound_circuits_active_for_next_block(
     block_height: u64,
     activation_height: Option<u64>,
 ) -> bool {
-    activation_height
-        .is_some_and(|height| height > 0 && block_height.saturating_add(1) >= height)
+    activation_height.is_some_and(|height| height > 0 && block_height.saturating_add(1) >= height)
 }
 
 /// Chooses the active Asset-Orchard swap circuit id (`v4` before cutover or unset, `v5` from
@@ -406,7 +414,10 @@ impl RpcRequest {
         self.validate_for_profiles(false, false)
     }
 
-    pub fn validate_protocol_for_profile(&self, root_accounts: bool) -> Result<(), RpcProtocolError> {
+    pub fn validate_protocol_for_profile(
+        &self,
+        root_accounts: bool,
+    ) -> Result<(), RpcProtocolError> {
         self.validate_for_profiles(root_accounts, false)
     }
 
@@ -414,7 +425,20 @@ impl RpcRequest {
         self.validate_for_profiles(false, selected)
     }
 
-    pub fn validate_for_profiles(&self, root_accounts: bool, selected: bool) -> Result<(), RpcProtocolError> {
+    pub fn validate_for_profiles(
+        &self,
+        root_accounts: bool,
+        selected: bool,
+    ) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles_with_bridge_bounds(root_accounts, selected, false)
+    }
+
+    pub fn validate_for_profiles_with_bridge_bounds(
+        &self,
+        root_accounts: bool,
+        selected: bool,
+        bridge_bounds_v1_active: bool,
+    ) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -435,21 +459,106 @@ impl RpcRequest {
                 });
             }
             let committee_payload = cfg!(feature = "new-devnet-accounts")
-                && selected && is_committee_rpc_method(&self.method)
-                && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
-                    | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
-                    | "order_json" | "cert_json" | "order_json_gzip_base64");
-            let max_bytes = if cfg!(feature = "new-devnet-accounts") && selected
-                && matches!((self.method.as_str(), key.as_str()),
-                    (METHOD_ASSET_FEE_QUOTE, "operation_json") |
-                    (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
+                && selected
+                && is_committee_rpc_method(&self.method)
+                && matches!(
+                    key.as_str(),
+                    "signed_intent_json"
+                        | "lock_qc_json"
+                        | "decision_qc_json"
+                        | "precommit_qc_json"
+                        | "proposal_json"
+                        | "signed_command_json"
+                        | "signed_exit_json"
+                        | "order_json"
+                        | "cert_json"
+                        | "order_json_gzip_base64"
+                );
+            let asset_payload = matches!(
+                (self.method.as_str(), key.as_str()),
+                (METHOD_ASSET_FEE_QUOTE, "operation_json")
+                    | (
+                        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
+                            | "mempool_submit_signed_asset_transaction_finality",
+                        "signed_asset_transaction_json"
+                    )
+            );
+            let max_bytes = if bridge_bounds_v1_active && asset_payload {
+                // Enforce the absolute limit before inspecting any inner fields.
+                validate_param_value(MAX_RPC_BRIDGE_PROOF_TX_JSON_BYTES, key, value)?;
+                let fallback = profile_param_limit(&self.method, key, value, root_accounts);
+                if (cfg!(feature = "new-devnet-accounts") && selected)
+                    || value.as_str().is_some_and(|json| {
+                        json.len() > fallback
+                            && bridge_v2_carrier(json, key == "signed_asset_transaction_json")
+                    })
+                {
+                    MAX_RPC_BRIDGE_PROOF_TX_JSON_BYTES
+                } else {
+                    fallback
+                }
+            } else if cfg!(feature = "new-devnet-accounts") && selected && asset_payload {
                 MAX_PROFILE_COMMITTEE_FRAME_BYTES
-            } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
-                else { profile_param_limit(&self.method, key, value, root_accounts) };
+            } else if committee_payload {
+                MAX_PROFILE_COMMITTEE_PARAM_BYTES
+            } else {
+                profile_param_limit(&self.method, key, value, root_accounts)
+            };
             validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
     }
+}
+
+/// Inspect only the discriminator and the version at the prescribed location.
+/// Serde rejects repeated recognized fields and skips the potentially large proof body.
+fn bridge_v2_carrier(json: &str, signed: bool) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Proof {
+        version: u8,
+    }
+    #[derive(serde::Deserialize)]
+    struct Operation {
+        operation: String,
+        proof: Option<Proof>,
+        external_event_proof: Option<Proof>,
+        #[serde(default, deserialize_with = "misplaced", rename = "unsigned")]
+        _unsigned: (),
+    }
+    #[derive(serde::Deserialize)]
+    struct Signed {
+        unsigned: Operation,
+        #[serde(
+            default,
+            deserialize_with = "misplaced",
+            rename = "proof",
+            alias = "external_event_proof",
+            alias = "operation"
+        )]
+        _misplaced: (),
+    }
+    fn misplaced<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom("misplaced bridge field"))
+    }
+    let operation = if signed {
+        serde_json::from_str::<Signed>(json).map(|s| s.unsigned)
+    } else {
+        serde_json::from_str::<Operation>(json)
+    };
+    let Ok(op) = operation else {
+        return false;
+    };
+    matches!(
+        (op.operation.as_str(), op.proof, op.external_event_proof),
+        ("external_lane_release_v1", Some(Proof { version: 2 }), None)
+            | (
+                "pftl_uniswap_destination_consume"
+                    | "pftl_uniswap_refund_source"
+                    | "pftl_uniswap_return_import",
+                None,
+                Some(Proof { version: 2 })
+            )
+    )
 }
 
 fn string_value(value: impl Into<String>) -> Value {
@@ -738,11 +847,16 @@ pub fn nav_reserve_proof_status_request(
     id: impl Into<String>,
     asset_id: impl Into<String>,
 ) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_NAV_RESERVE_PROOF_STATUS).with_param_value("asset_id", string_value(asset_id))
+    RpcRequest::empty(id, METHOD_NAV_RESERVE_PROOF_STATUS)
+        .with_param_value("asset_id", string_value(asset_id))
 }
 
-pub fn vault_bridge_route_request(id: impl Into<String>, asset_id: impl Into<String>) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_VAULT_BRIDGE_ROUTE).with_param_value("asset_id", string_value(asset_id))
+pub fn vault_bridge_route_request(
+    id: impl Into<String>,
+    asset_id: impl Into<String>,
+) -> RpcRequest {
+    RpcRequest::empty(id, METHOD_VAULT_BRIDGE_ROUTE)
+        .with_param_value("asset_id", string_value(asset_id))
 }
 
 pub fn account_lines_request(
@@ -1255,10 +1369,9 @@ pub fn validate_asset_orchard_swap_action_json_for_height(
     activation_height: Option<u64>,
 ) -> Result<(), RpcRequestValidationError> {
     let parsed = validate_shielded_swap_json_request_param(swap_json)?;
-    if parsed
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys"))
-    {
+    if parsed.as_object().is_some_and(|obj| {
+        obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys")
+    }) {
         let expected_circuit_id =
             expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
         validate_json_string_eq_field(&parsed, "circuit_id", expected_circuit_id, "swap_json")?;
@@ -1450,7 +1563,10 @@ pub fn owned_certificate_selector_from_params(
 ) -> Result<OwnedCertificateSelector, RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["lock_id", "certificate_digest"])?;
-    match (params.contains_key("lock_id"), params.contains_key("certificate_digest")) {
+    match (
+        params.contains_key("lock_id"),
+        params.contains_key("certificate_digest"),
+    ) {
         (true, false) => {
             lower_hex_param(params, "lock_id", OWNED_CERTIFICATE_SELECTOR_HEX_LEN)?;
             Ok(OwnedCertificateSelector::LockId(
@@ -1458,7 +1574,11 @@ pub fn owned_certificate_selector_from_params(
             ))
         }
         (false, true) => {
-            lower_hex_param(params, "certificate_digest", OWNED_CERTIFICATE_SELECTOR_HEX_LEN)?;
+            lower_hex_param(
+                params,
+                "certificate_digest",
+                OWNED_CERTIFICATE_SELECTOR_HEX_LEN,
+            )?;
             Ok(OwnedCertificateSelector::CertificateDigest(
                 string_param(params, "certificate_digest")?.to_string(),
             ))
@@ -1665,8 +1785,7 @@ pub fn fastswap_catch_up_request(
 }
 
 pub fn fastswap_status_request(id: impl Into<String>, swap_id: impl Into<String>) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_FASTSWAP_STATUS)
-        .with_param_value("swap_id", string_value(swap_id))
+    RpcRequest::empty(id, METHOD_FASTSWAP_STATUS).with_param_value("swap_id", string_value(swap_id))
 }
 
 pub fn fastswap_effects_request(id: impl Into<String>, swap_id: impl Into<String>) -> RpcRequest {
@@ -2012,15 +2131,23 @@ pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
     read_request_file_for_profile(path, false)
 }
 
-pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool) -> io::Result<RpcRequest> {
+pub fn read_request_file_for_profile(
+    path: impl AsRef<Path>,
+    root_accounts: bool,
+) -> io::Result<RpcRequest> {
     read_request_file_for_profiles(path, |_| (root_accounts, false))
 }
 
-pub fn read_request_file_for_profiles(path: impl AsRef<Path>, profiles: impl FnOnce(&RpcRequest) -> (bool, bool)) -> io::Result<RpcRequest> {
+pub fn read_request_file_for_profiles(
+    path: impl AsRef<Path>,
+    profiles: impl FnOnce(&RpcRequest) -> (bool, bool),
+) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
     let (root, validator) = profiles(&request);
-    request.validate_for_profiles(root, validator).map_err(invalid_protocol_data)?;
+    request
+        .validate_for_profiles(root, validator)
+        .map_err(invalid_protocol_data)?;
     Ok(request)
 }
 
@@ -2806,7 +2933,10 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 }
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
-    if cfg!(feature = "new-devnet-accounts") && method == "owned_objects" && key == "owner_public_key_hex" {
+    if cfg!(feature = "new-devnet-accounts")
+        && method == "owned_objects"
+        && key == "owner_public_key_hex"
+    {
         postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
     } else if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
@@ -2898,8 +3028,10 @@ fn contains_key_material_marker(value: &str) -> bool {
 fn signed_account_param_limit(key: &str, value: &str) -> Option<usize> {
     let base = match key {
         "signed_asset_transaction_json" => MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES,
-        "signed_escrow_transaction_json" | "signed_offer_transaction_json"
-        | "signed_nft_transaction_json" | "signed_atomic_swap_transaction_json" => MAX_RPC_SIGNED_TRANSFER_JSON_BYTES,
+        "signed_escrow_transaction_json"
+        | "signed_offer_transaction_json"
+        | "signed_nft_transaction_json"
+        | "signed_atomic_swap_transaction_json" => MAX_RPC_SIGNED_TRANSFER_JSON_BYTES,
         _ => return None,
     };
     let width = 2 * postfiat_types::root_accounts::ROOT.signature_len();
@@ -2907,45 +3039,80 @@ fn signed_account_param_limit(key: &str, value: &str) -> Option<usize> {
     if value.len() <= base || value.len() > base + width * if swap { 4 } else { 2 } {
         return Some(base);
     }
-    let Ok(tx) = serde_json::from_str::<Value>(value) else { return Some(base); };
+    let Ok(tx) = serde_json::from_str::<Value>(value) else {
+        return Some(base);
+    };
     let witness = |signature: &Value| {
-        usize::from(signature.as_str().is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit()))) * width
+        usize::from(
+            signature
+                .as_str()
+                .is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        ) * width
     };
     let root = postfiat_types::root_accounts::ROOT.algorithm_id();
     let extra = if swap {
-        [("leg_0", "authorization_0"), ("leg_1", "authorization_1")].iter().map(|&(leg, slot)| {
-            let auth = &tx[slot];
-            if tx["unsigned"][leg]["root_authority"].is_object() && auth["algorithm_id"].as_str() == Some(root) {
-                witness(&auth["signature_hex"]) + witness(&auth["everyday_approval"])
-            } else { 0 }
-        }).sum()
-    } else if tx["unsigned"]["root_business"].is_object() && tx["algorithm_id"].as_str() == Some(root) {
-        witness(&tx["signature_hex"]) + witness(&tx["unsigned"]["root_business"]["everyday_approval"])
-    } else { 0 };
+        [("leg_0", "authorization_0"), ("leg_1", "authorization_1")]
+            .iter()
+            .map(|&(leg, slot)| {
+                let auth = &tx[slot];
+                if tx["unsigned"][leg]["root_authority"].is_object()
+                    && auth["algorithm_id"].as_str() == Some(root)
+                {
+                    witness(&auth["signature_hex"]) + witness(&auth["everyday_approval"])
+                } else {
+                    0
+                }
+            })
+            .sum()
+    } else if tx["unsigned"]["root_business"].is_object()
+        && tx["algorithm_id"].as_str() == Some(root)
+    {
+        witness(&tx["signature_hex"])
+            + witness(&tx["unsigned"]["root_business"]["everyday_approval"])
+    } else {
+        0
+    };
     Some(base + extra)
 }
 
 fn profile_param_limit(method: &str, key: &str, value: &Value, root_accounts: bool) -> usize {
     if let Some(limit) = (cfg!(feature = "new-devnet-accounts") && root_accounts)
-        .then(|| value.as_str().and_then(|s| signed_account_param_limit(key, s)))
+        .then(|| {
+            value
+                .as_str()
+                .and_then(|s| signed_account_param_limit(key, s))
+        })
         .flatten()
     {
         return limit;
     }
-    if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+    if root_accounts
+        && matches!(
+            key,
+            "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json"
+        )
+    {
         MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
-    } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
-        (method, key),
-        (METHOD_OWNED_OBJECTS, "owner_public_key_hex") | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
-            | ("fastpay_fee_quote", "owner_pubkey_hex")
-    ) {
+    } else if cfg!(feature = "new-devnet-accounts")
+        && root_accounts
+        && matches!(
+            (method, key),
+            (METHOD_OWNED_OBJECTS, "owner_public_key_hex")
+                | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+                | ("fastpay_fee_quote", "owner_pubkey_hex")
+        )
+    {
         postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
     } else {
         max_rpc_param_string_bytes(method, key)
     }
 }
 
-fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
+fn validate_param_value(
+    max_bytes: usize,
+    key: &str,
+    value: &Value,
+) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
             if value.len() > max_bytes {
@@ -3144,8 +3311,12 @@ fn validate_request_params(
         RpcRequestKind::AccountOffers => validate_account_offers_request_params(&request.params),
         RpcRequestKind::BookOffers => validate_book_offers_request_params(&request.params),
         RpcRequestKind::AssetInfo => validate_asset_info_request_params(&request.params),
-        RpcRequestKind::NavReserveProofStatus => validate_nav_reserve_proof_status_request_params(&request.params),
-        RpcRequestKind::VaultBridgeRoute => validate_vault_bridge_route_request_params(&request.params),
+        RpcRequestKind::NavReserveProofStatus => {
+            validate_nav_reserve_proof_status_request_params(&request.params)
+        }
+        RpcRequestKind::VaultBridgeRoute => {
+            validate_vault_bridge_route_request_params(&request.params)
+        }
         RpcRequestKind::AccountLines => validate_account_lines_request_params(&request.params),
         RpcRequestKind::AccountAssets => validate_account_assets_request_params(&request.params),
         RpcRequestKind::IssuerAssets => validate_issuer_assets_request_params(&request.params),
@@ -3242,9 +3413,15 @@ fn validate_request_params(
                 ))
             }
         }
-        RpcRequestKind::NavcoinBridgeRoutes => validate_navcoin_bridge_routes_request_params(&request.params),
-        RpcRequestKind::NavcoinBridgePacket => validate_navcoin_bridge_packet_request_params(&request.params),
-        RpcRequestKind::NavcoinBridgeClaims => validate_navcoin_bridge_claims_request_params(&request.params),
+        RpcRequestKind::NavcoinBridgeRoutes => {
+            validate_navcoin_bridge_routes_request_params(&request.params)
+        }
+        RpcRequestKind::NavcoinBridgePacket => {
+            validate_navcoin_bridge_packet_request_params(&request.params)
+        }
+        RpcRequestKind::NavcoinBridgeClaims => {
+            validate_navcoin_bridge_claims_request_params(&request.params)
+        }
         RpcRequestKind::NavcoinBridgeSupplyStatus => {
             validate_navcoin_bridge_supply_status_request_params(&request.params)
         }
@@ -3284,7 +3461,10 @@ fn validate_request_params(
             if request.params.as_object().is_some_and(Map::is_empty) {
                 Ok(())
             } else {
-                Err(invalid_request_params("params", "expected empty object params"))
+                Err(invalid_request_params(
+                    "params",
+                    "expected empty object params",
+                ))
             }
         }
         RpcRequestKind::FastSwapPreview => {
@@ -3350,7 +3530,16 @@ fn validate_request_params(
         }
         RpcRequestKind::FastSwapObjects => {
             let params = request_params(&request.params)?;
-            require_only_params(params, &["owner_pubkey", "asset_id", "cursor_object_id", "cursor_version", "limit"])?;
+            require_only_params(
+                params,
+                &[
+                    "owner_pubkey",
+                    "asset_id",
+                    "cursor_object_id",
+                    "cursor_version",
+                    "limit",
+                ],
+            )?;
             nonempty_string_param(params, "owner_pubkey")?;
             if params.contains_key("asset_id") {
                 string_param(params, "asset_id")?;
@@ -3358,7 +3547,10 @@ fn validate_request_params(
             let cursor_id = params.contains_key("cursor_object_id");
             let cursor_version = params.contains_key("cursor_version");
             if cursor_id != cursor_version {
-                return Err(invalid_request_params("params", "cursor object id/version must be supplied together"));
+                return Err(invalid_request_params(
+                    "params",
+                    "cursor object id/version must be supplied together",
+                ));
             }
             if cursor_id {
                 string_param(params, "cursor_object_id")?;
@@ -3372,8 +3564,13 @@ fn validate_request_params(
             require_only_params(params, &["policy_hash", "asset_0", "asset_1"])?;
             let by_hash = params.contains_key("policy_hash");
             let by_pair = params.contains_key("asset_0") && params.contains_key("asset_1");
-            if by_hash == by_pair || (params.contains_key("asset_0") != params.contains_key("asset_1")) {
-                return Err(invalid_request_params("params", "requires exactly policy_hash or asset_0+asset_1"));
+            if by_hash == by_pair
+                || (params.contains_key("asset_0") != params.contains_key("asset_1"))
+            {
+                return Err(invalid_request_params(
+                    "params",
+                    "requires exactly policy_hash or asset_0+asset_1",
+                ));
             }
             if by_hash {
                 string_param(params, "policy_hash")?;
@@ -3555,15 +3752,18 @@ fn validate_offer_fee_quote_request_params(
     let params = request_params(params)?;
     // The proxy parent pins are allowed here so that a caller can give the
     // offer signer the request it sent as it sent it (`validate_proxy_parent_pins`).
-    require_only_params(params, &[
-        "source",
-        "operation_json",
-        "sequence",
-        "proxy_required_current_height",
-        "proxy_required_state_root",
-        "proxy_required_parent_hash",
-        "proxy_readiness_timeout_ms",
-    ])?;
+    require_only_params(
+        params,
+        &[
+            "source",
+            "operation_json",
+            "sequence",
+            "proxy_required_current_height",
+            "proxy_required_state_root",
+            "proxy_required_parent_hash",
+            "proxy_readiness_timeout_ms",
+        ],
+    )?;
     string_param(params, "source")?;
     string_param(params, "operation_json")?;
     optional_nonzero_u64_param(params, "sequence")?;
@@ -4340,10 +4540,7 @@ fn validate_asset_orchard_swap_action_json_object(
         .get("circuit_id")
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            invalid_request_params(
-                format!("{field_prefix}.circuit_id"),
-                "expected string",
-            )
+            invalid_request_params(format!("{field_prefix}.circuit_id"), "expected string")
         })?;
     if circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
         && circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
@@ -4358,13 +4555,7 @@ fn validate_asset_orchard_swap_action_json_object(
     validate_json_lower_hex_field(parsed, "pool_domain", 64, field_prefix)?;
     validate_json_lower_hex_field(parsed, "anchor", 64, field_prefix)?;
     validate_json_hex_array(parsed, "nullifiers", 2, 64, field_prefix)?;
-    validate_json_hex_array(
-        parsed,
-        "randomized_verification_keys",
-        2,
-        64,
-        field_prefix,
-    )?;
+    validate_json_hex_array(parsed, "randomized_verification_keys", 2, 64, field_prefix)?;
     validate_json_hex_array(parsed, "output_commitments", 2, 64, field_prefix)?;
     validate_json_lower_hex_blob_array(
         parsed,
@@ -4373,26 +4564,50 @@ fn validate_asset_orchard_swap_action_json_object(
         MAX_RPC_ASSET_ORCHARD_ENCRYPTED_OUTPUT_BYTES,
         field_prefix,
     )?;
-    let pricing = parsed
-        .get("pricing_claim")
-        .ok_or_else(|| invalid_request_params(format!("{field_prefix}.pricing_claim"), "missing pricing claim"))?;
+    let pricing = parsed.get("pricing_claim").ok_or_else(|| {
+        invalid_request_params(
+            format!("{field_prefix}.pricing_claim"),
+            "missing pricing claim",
+        )
+    })?;
     let pricing_prefix = format!("{field_prefix}.pricing_claim");
     for field in ["nav_epoch", "ratio_numerator", "ratio_denominator"] {
         let value = pricing.get(field).and_then(Value::as_u64).unwrap_or(0);
         if value == 0 {
-            return Err(invalid_request_params(format!("{pricing_prefix}.{field}"), "expected nonzero u64"));
+            return Err(invalid_request_params(
+                format!("{pricing_prefix}.{field}"),
+                "expected nonzero u64",
+            ));
         }
     }
     validate_json_lower_hex_field(pricing, "reserve_packet_hash", 96, &pricing_prefix)?;
-    for tag in ["base_asset_tag_lo", "base_asset_tag_hi", "quote_asset_tag_lo", "quote_asset_tag_hi"] {
+    for tag in [
+        "base_asset_tag_lo",
+        "base_asset_tag_hi",
+        "quote_asset_tag_lo",
+        "quote_asset_tag_hi",
+    ] {
         validate_json_lower_hex_field(pricing, tag, 32, &pricing_prefix)?;
     }
-    let mode = pricing.get("mode").and_then(Value::as_str).unwrap_or_default();
+    let mode = pricing
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if !matches!(mode, "at_nav" | "at_nav_with_band" | "negotiated") {
-        return Err(invalid_request_params(format!("{pricing_prefix}.mode"), "unsupported pricing mode"));
+        return Err(invalid_request_params(
+            format!("{pricing_prefix}.mode"),
+            "unsupported pricing mode",
+        ));
     }
-    if pricing.get("band_bps").and_then(Value::as_u64).is_none_or(|band| band > 10_000) {
-        return Err(invalid_request_params(format!("{pricing_prefix}.band_bps"), "expected u64 <= 10000"));
+    if pricing
+        .get("band_bps")
+        .and_then(Value::as_u64)
+        .is_none_or(|band| band > 10_000)
+    {
+        return Err(invalid_request_params(
+            format!("{pricing_prefix}.band_bps"),
+            "expected u64 <= 10000",
+        ));
     }
     validate_json_lower_hex_field(parsed, "swap_binding_hash", 128, field_prefix)?;
     validate_json_u64_eq_field(parsed, "fee", 0, field_prefix)?;
@@ -4465,7 +4680,13 @@ fn validate_legacy_shielded_swap_action_json_object(
     validate_json_hex_array(parsed, "nullifiers", 2, 64, field_prefix)?;
     validate_json_hex_array(parsed, "input_asset_commitments", 2, 96, field_prefix)?;
     validate_json_hex_array(parsed, "input_value_commitments", 2, 96, field_prefix)?;
-    validate_json_hex_array(parsed, "input_authorization_commitments", 2, 96, field_prefix)?;
+    validate_json_hex_array(
+        parsed,
+        "input_authorization_commitments",
+        2,
+        96,
+        field_prefix,
+    )?;
     validate_json_hex_array(parsed, "output_commitments", 2, 64, field_prefix)?;
     validate_json_hex_array(parsed, "output_asset_commitments", 2, 96, field_prefix)?;
     validate_json_hex_array(parsed, "output_value_commitments", 2, 96, field_prefix)?;
@@ -4489,12 +4710,7 @@ fn validate_legacy_shielded_swap_action_json_object(
         let prefix = format!("{field_prefix}.encrypted_outputs[{index}]");
         validate_json_lower_hex_field(output, "cmx", 64, &prefix)?;
         validate_json_lower_hex_field(output, "epk", 64, &prefix)?;
-        validate_json_lower_hex_field(
-            output,
-            "enc_ciphertext",
-            1160,
-            &prefix,
-        )?;
+        validate_json_lower_hex_field(output, "enc_ciphertext", 1160, &prefix)?;
         validate_json_lower_hex_field(output, "out_ciphertext", 160, &prefix)?;
         if output
             .as_object()
@@ -4631,11 +4847,7 @@ fn validate_json_lower_hex_blob_field(
                 format!("expected nonempty lowercase hex blob up to {max_bytes} bytes"),
             )
         })?;
-    validate_lower_hex_blob(
-        found,
-        max_bytes,
-        format!("{field_prefix}.{field}"),
-    )
+    validate_lower_hex_blob(found, max_bytes, format!("{field_prefix}.{field}"))
 }
 
 fn validate_json_hex_array(
@@ -4708,11 +4920,7 @@ fn validate_json_lower_hex_blob_array(
                 format!("expected nonempty lowercase hex blob up to {max_bytes} bytes"),
             ));
         };
-        validate_lower_hex_blob(
-            found,
-            max_bytes,
-            format!("{field_prefix}.{field}[{index}]"),
-        )?;
+        validate_lower_hex_blob(found, max_bytes, format!("{field_prefix}.{field}[{index}]"))?;
     }
     Ok(())
 }
@@ -4805,16 +5013,17 @@ fn validate_market_ops_status_request_params(
 }
 
 fn owned_key_hex_width(received: usize) -> usize {
-    if received.is_multiple_of(2) && (postfiat_types::root_accounts::everyday_scheme_for_key_width(received / 2).is_some() || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(received / 2)) {
+    if received.is_multiple_of(2)
+        && (postfiat_types::root_accounts::everyday_scheme_for_key_width(received / 2).is_some()
+            || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(received / 2))
+    {
         received
     } else {
         OWNED_OWNER_PUBLIC_KEY_HEX_LEN
     }
 }
 
-fn validate_owned_objects_request_params(
-    params: &Value,
-) -> Result<(), RpcRequestValidationError> {
+fn validate_owned_objects_request_params(params: &Value) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(
         params,
@@ -4831,9 +5040,7 @@ fn validate_owned_objects_request_params(
     let owner_public_key_hex = params
         .get("owner_public_key_hex")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            invalid_request_params("owner_public_key_hex", "expected string value")
-        })?;
+        .ok_or_else(|| invalid_request_params("owner_public_key_hex", "expected string value"))?;
     if owner_public_key_hex.len() != owned_key_hex_width(owner_public_key_hex.len())
         || !owner_public_key_hex
             .bytes()
@@ -5300,4 +5507,134 @@ pub fn pq_pairs_request(id: impl Into<String>, token: &str, offset: u64) -> RpcR
             "cursor",
             string_value(format!("ppc1:{section}:{offset}:{}", &digest[..16])),
         )
+}
+
+#[cfg(test)]
+mod bridge_rpc_bounds_tests {
+    use super::*;
+    #[test]
+    fn carriers_and_byte_edges() {
+        for (method, key, legacy) in [
+            (METHOD_ASSET_FEE_QUOTE, "operation_json", 98304),
+            (
+                METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION,
+                "signed_asset_transaction_json",
+                131072,
+            ),
+            (
+                "mempool_submit_signed_asset_transaction_finality",
+                "signed_asset_transaction_json",
+                131072,
+            ),
+        ] {
+            let signed = method != METHOD_ASSET_FEE_QUOTE;
+            let request = |body: &str, n: usize| {
+                let mut json = if signed {
+                    format!(r#"{{"unsigned":{body}}}"#)
+                } else {
+                    body.into()
+                };
+                json.push_str(&" ".repeat(n - json.len()));
+                RpcRequest::empty("id", method).with_param_value(key, Value::String(json))
+            };
+            let proof = r#"{"operation":"external_lane_release_v1","proof":{"version":2}}"#;
+            for n in [2097151, 2097152, 2097153] {
+                for root in [false, true] {
+                    let req = request(proof, n);
+                    assert_eq!(
+                        req.validate_for_profiles_with_bridge_bounds(root, true, true)
+                            .is_ok(),
+                        n <= 2097152
+                    );
+                    assert_eq!(
+                        req.validate_for_profiles_with_bridge_bounds(root, false, true)
+                            .is_ok(),
+                        n <= 2097152
+                    );
+                    assert_eq!(
+                        req.validate_for_profiles_with_bridge_bounds(root, true, false),
+                        req.validate_for_profiles(root, true)
+                    );
+                    assert!(req
+                        .validate_for_profiles_with_bridge_bounds(false, false, false)
+                        .is_err());
+                }
+            }
+            for body in [
+                "{}",
+                r#"{"operation":"external_lane_release_v1","proof":{"version":1}}"#,
+                r#"{"operation":"external_lane_release_v1","proof":{"version":2,"version":2}}"#,
+                r#"{"operation":"other","operation":"external_lane_release_v1","proof":{"version":2}}"#,
+                r#"{"operation":"external_lane_release_v1","proof":{"version":1},"proof":{"version":2}}"#,
+                r#"{"operation":"other","proof":{"version":2}}"#,
+                r#"{"operation":"external_lane_release_v1","external_event_proof":{"version":2}}"#,
+            ] {
+                assert!(request(body, legacy)
+                    .validate_for_profiles_with_bridge_bounds(false, false, true)
+                    .is_ok());
+                assert!(request(body, legacy + 1)
+                    .validate_for_profiles_with_bridge_bounds(false, false, true)
+                    .is_err());
+                assert!(request(body, legacy + 1)
+                    .validate_for_profiles_with_bridge_bounds(true, false, true)
+                    .is_err());
+                assert_eq!(
+                    request(body, 2097152)
+                        .validate_for_profiles_with_bridge_bounds(true, true, true)
+                        .is_ok(),
+                    cfg!(feature = "new-devnet-accounts")
+                );
+                assert_eq!(
+                    request(body, 2097152)
+                        .validate_for_profiles_with_bridge_bounds(false, true, true)
+                        .is_ok(),
+                    cfg!(feature = "new-devnet-accounts")
+                );
+                assert!(request(body, 2097153)
+                    .validate_for_profiles_with_bridge_bounds(true, true, true)
+                    .is_err());
+            }
+            for tag in [
+                "pftl_uniswap_destination_consume",
+                "pftl_uniswap_refund_source",
+                "pftl_uniswap_return_import",
+            ] {
+                let body =
+                    format!(r#"{{"operation":"{tag}","external_event_proof":{{"version":2}}}}"#);
+                request(&body, legacy + 1)
+                    .validate_for_profiles_with_bridge_bounds(false, false, true)
+                    .unwrap();
+            }
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let root = postfiat_types::root_accounts::ROOT;
+            let signature = "a5".repeat(root.signature_len());
+            let body = serde_json::json!({
+                "unsigned": {
+                    "operation": "transfer",
+                    "root_business": {
+                        "epoch": 1,
+                        "everyday_approval": signature,
+                    }
+                },
+                "algorithm_id": root.algorithm_id(),
+                "signature_hex": signature,
+                "padding": "0".repeat(20_000),
+            })
+            .to_string();
+            assert!(body.len() > MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES);
+            assert!(body.len() <= MAX_RPC_BRIDGE_PROOF_TX_JSON_BYTES);
+            let req = RpcRequest::empty("id", METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION)
+                .with_param_value("signed_asset_transaction_json", Value::String(body));
+            // On a root chain with bridge bounds active and selected=false, the SLH root-witness
+            // allowance from profile_param_limit is preserved.
+            assert!(req
+                .validate_for_profiles_with_bridge_bounds(true, false, true)
+                .is_ok());
+            assert!(req
+                .validate_for_profiles_with_bridge_bounds(false, false, true)
+                .is_err());
+        }
+    }
 }

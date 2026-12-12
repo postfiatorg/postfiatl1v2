@@ -212,6 +212,242 @@ fn multiaddr(host: &str, port: u16) -> String {
     }
 }
 
+pub const MAX_PROFILE_NETWORK_FRAME_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_LEGACY_NETWORK_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_NETWORK_ID_BYTES: usize = 255;
+pub const MAX_NETWORK_CHAIN_ID_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkFrameProfile {
+    Root,
+    Legacy,
+}
+
+impl NetworkFrameProfile {
+    pub const fn max_frame_bytes(self) -> usize {
+        match self {
+            Self::Root => MAX_PROFILE_NETWORK_FRAME_BYTES,
+            Self::Legacy => MAX_LEGACY_NETWORK_FRAME_BYTES,
+        }
+    }
+}
+
+pub fn check_frame_limit_for_profile(
+    profile: NetworkFrameProfile,
+    limit: usize,
+) -> Result<(), NetworkError> {
+    if limit == 0 || limit > profile.max_frame_bytes() {
+        return Err(NetworkError::new("invalid network frame limit"));
+    }
+    Ok(())
+}
+
+pub fn check_complete_wire_frame(
+    wire_bytes: &[u8],
+    max_frame_bytes: usize,
+) -> Result<(), NetworkError> {
+    check_frame_limit_for_profile(NetworkFrameProfile::Root, max_frame_bytes)?;
+    if wire_bytes.len() > max_frame_bytes
+        || wire_bytes.last() != Some(&b'\n')
+        || wire_bytes[..wire_bytes.len() - 1].contains(&b'\n')
+    {
+        return Err(NetworkError::new("invalid complete network frame"));
+    }
+    Ok(())
+}
+
+pub fn check_frame_component_budget(
+    prefix_bytes: usize,
+    envelope_bytes: usize,
+    serialized_payload_bytes: usize,
+    max_frame_bytes: usize,
+) -> Result<usize, NetworkError> {
+    check_frame_limit_for_profile(NetworkFrameProfile::Root, max_frame_bytes)?;
+    prefix_bytes
+        .checked_add(envelope_bytes)
+        .and_then(|v| v.checked_add(serialized_payload_bytes))
+        .and_then(|v| v.checked_add(1))
+        .filter(|&v| v <= max_frame_bytes)
+        .ok_or_else(|| NetworkError::new("network frame exceeds byte limit"))
+}
+
+struct JsonCounter {
+    bytes: usize,
+    limit: usize,
+}
+impl std::io::Write for JsonCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit - self.bytes {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn json_len(value: &(impl Serialize + ?Sized), limit: usize) -> Result<usize, NetworkError> {
+    let mut count = JsonCounter { bytes: 0, limit };
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| NetworkError::new("serialized frame exceeds budget"))?;
+    Ok(count.bytes)
+}
+
+/// Size of the base frame and serialized payload, including the terminating LF.
+/// For transport or authentication fields use `serialized_wire_frame_len` instead.
+pub fn serialized_frame_envelope_len(
+    message: &FramedMessage,
+    serialized_payload_len: usize,
+) -> Result<usize, NetworkError> {
+    serialized_wire_frame_len(
+        message,
+        0,
+        serialized_payload_len,
+        MAX_PROFILE_NETWORK_FRAME_BYTES,
+    )
+}
+
+/// Count all wire bytes. Extra fields include their commas, names, colons and
+/// serialized values. The serialized payload length includes any quoting.
+pub fn serialized_wire_frame_len(
+    message: &FramedMessage,
+    extra_envelope_bytes: usize,
+    serialized_payload_len: usize,
+    max_frame_bytes: usize,
+) -> Result<usize, NetworkError> {
+    let wrapper = br#"{"frame":,"payload_json":}"#.len();
+    let fixed = check_frame_component_budget(
+        wrapper,
+        extra_envelope_bytes,
+        serialized_payload_len,
+        max_frame_bytes,
+    )?;
+    let metadata = json_len(message, max_frame_bytes - fixed)?;
+    Ok(fixed + metadata)
+}
+
+fn check_message_bounds(
+    domain: &NetworkDomain,
+    message: &FramedMessage,
+    payload: &[u8],
+    extra_envelope_bytes: usize,
+    limit: usize,
+) -> Result<(), NetworkError> {
+    let valid_id = |s: &str| (1..=MAX_NETWORK_ID_BYTES).contains(&s.len());
+    if payload.len() >= limit
+        || message.payload_len != payload.len() as u64
+        || domain.chain_id.len() > MAX_NETWORK_CHAIN_ID_BYTES
+        || domain.genesis_hash.len() != 96
+        || !valid_id(&message.from)
+        || !valid_id(&message.topic)
+        || message.to.as_deref().is_some_and(|id| !valid_id(id))
+        || !is_lower_hex_len(&message.message_id, 96)
+        || !is_lower_hex_len(&message.payload_hash, 96)
+    {
+        return Err(NetworkError::new("invalid network message bounds"));
+    }
+    validate_domain(domain)?;
+    let fixed = serialized_wire_frame_len(message, extra_envelope_bytes, 0, limit)?;
+    let budget = limit - fixed;
+    if let Ok(text) = std::str::from_utf8(payload) {
+        json_len(text, budget)?;
+    } else if payload.len() > budget {
+        return Err(NetworkError::new("network payload exceeds budget"));
+    }
+    Ok(())
+}
+
+pub fn frame_message_bounded(
+    domain: &NetworkDomain,
+    from: impl Into<String>,
+    to: Option<String>,
+    topic: impl Into<String>,
+    payload: &[u8],
+    max_frame_bytes: usize,
+) -> Result<FramedMessage, NetworkError> {
+    frame_message_for_profile(
+        NetworkFrameProfile::Root,
+        domain,
+        from,
+        to,
+        topic,
+        payload,
+        0,
+        max_frame_bytes,
+    )
+}
+
+/// UTF-8 is carried as a JSON string. Non-UTF-8 payloads are counted as raw bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn frame_message_for_profile(
+    profile: NetworkFrameProfile,
+    domain: &NetworkDomain,
+    from: impl Into<String>,
+    to: Option<String>,
+    topic: impl Into<String>,
+    payload: &[u8],
+    extra_envelope_bytes: usize,
+    max_frame_bytes: usize,
+) -> Result<FramedMessage, NetworkError> {
+    check_frame_limit_for_profile(profile, max_frame_bytes)?;
+    if payload.len() >= max_frame_bytes {
+        return Err(NetworkError::new("network payload exceeds limit"));
+    }
+    let message = FramedMessage {
+        message_id: "0".repeat(96),
+        from: from.into(),
+        to,
+        topic: topic.into(),
+        payload_hash: "0".repeat(96),
+        payload_len: payload.len() as u64,
+    };
+    check_message_bounds(
+        domain,
+        &message,
+        payload,
+        extra_envelope_bytes,
+        max_frame_bytes,
+    )?;
+    frame_message(domain, message.from, message.to, message.topic, payload)
+}
+
+pub fn verify_message_payload_bounded(
+    domain: &NetworkDomain,
+    message: &FramedMessage,
+    payload: &[u8],
+    max_frame_bytes: usize,
+) -> bool {
+    verify_message_payload_for_profile(
+        NetworkFrameProfile::Root,
+        domain,
+        message,
+        payload,
+        0,
+        max_frame_bytes,
+    )
+}
+
+pub fn verify_message_payload_for_profile(
+    profile: NetworkFrameProfile,
+    domain: &NetworkDomain,
+    message: &FramedMessage,
+    payload: &[u8],
+    extra_envelope_bytes: usize,
+    max_frame_bytes: usize,
+) -> bool {
+    check_frame_limit_for_profile(profile, max_frame_bytes).is_ok()
+        && check_message_bounds(
+            domain,
+            message,
+            payload,
+            extra_envelope_bytes,
+            max_frame_bytes,
+        )
+        .is_ok()
+        && verify_message_payload(domain, message, payload)
+}
+
 pub fn frame_message(
     domain: &NetworkDomain,
     from: impl Into<String>,
@@ -219,6 +455,9 @@ pub fn frame_message(
     topic: impl Into<String>,
     payload: &[u8],
 ) -> Result<FramedMessage, NetworkError> {
+    if payload.len() >= MAX_PROFILE_NETWORK_FRAME_BYTES {
+        return Err(NetworkError::new("network payload exceeds limit"));
+    }
     validate_domain(domain)?;
     let from = from.into();
     let topic = topic.into();
@@ -251,9 +490,11 @@ pub fn verify_message_payload(
     message: &FramedMessage,
     payload: &[u8],
 ) -> bool {
-    let Ok(payload_hash) = network_payload_hash(domain, payload) else {
+    if message.payload_len != payload.len() as u64
+        || payload.len() >= MAX_PROFILE_NETWORK_FRAME_BYTES
+    {
         return false;
-    };
+    }
     let Ok(expected) = frame_message(
         domain,
         message.from.clone(),
@@ -263,9 +504,7 @@ pub fn verify_message_payload(
     ) else {
         return false;
     };
-    message.payload_hash == payload_hash
-        && message.payload_len == payload.len() as u64
-        && expected.message_id == message.message_id
+    expected == *message
 }
 
 fn network_payload_hash(domain: &NetworkDomain, payload: &[u8]) -> Result<String, NetworkError> {
@@ -669,5 +908,191 @@ mod tests {
                 .expect("test frame")
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod frame_bounds_tests {
+    use super::*;
+    fn domain() -> NetworkDomain {
+        NetworkDomain {
+            chain_id: "pf".into(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+        }
+    }
+    #[test]
+    fn exact_wire_edges() {
+        for limit in [
+            512,
+            MAX_LEGACY_NETWORK_FRAME_BYTES,
+            MAX_PROFILE_NETWORK_FRAME_BYTES,
+        ] {
+            let mut wire = vec![b'a'; limit - 2];
+            wire.push(b'\n');
+            for delta in 0..=2 {
+                let body = limit - 2 + delta;
+                wire[body] = b'\n';
+                assert_eq!(check_complete_wire_frame(&wire, limit).is_ok(), delta < 2);
+                assert_eq!(
+                    check_frame_component_budget(4, 220, body - 224, limit).is_ok(),
+                    delta < 2
+                );
+                wire[body] = b'a';
+                if delta < 2 {
+                    wire.push(b'a');
+                }
+            }
+            assert!(
+                frame_message_bounded(&domain(), "a", None, "b", &wire[..limit], limit).is_err()
+            );
+        }
+        for bad in [b"".as_slice(), b"no LF", b"a\nb\n"] {
+            assert!(check_complete_wire_frame(bad, 32).is_err());
+        }
+        assert!(check_frame_component_budget(usize::MAX, 1, 1, 128).is_err());
+        for limit in [0, MAX_PROFILE_NETWORK_FRAME_BYTES + 1] {
+            assert!(check_complete_wire_frame(b"{}\n", limit).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_cannot_select_root_limit() {
+        use NetworkFrameProfile::*;
+        let d = domain();
+        let limit = Legacy.max_frame_bytes();
+        let msg = frame_message(&d, "a", None, "b", b"x").unwrap();
+        for bad in [0, limit + 1, Root.max_frame_bytes()] {
+            assert!(check_frame_limit_for_profile(Legacy, bad).is_err());
+            assert!(frame_message_for_profile(Legacy, &d, "a", None, "b", b"x", 0, bad).is_err());
+            assert!(!verify_message_payload_for_profile(
+                Legacy, &d, &msg, b"x", 0, bad
+            ));
+        }
+        let payload = vec![0xff; 5 * 1024 * 1024];
+        assert!(frame_message_for_profile(Legacy, &d, "a", None, "b", &payload, 0, limit).is_err());
+        let msg = frame_message_for_profile(
+            Root,
+            &d,
+            "a",
+            None,
+            "b",
+            &payload,
+            0,
+            Root.max_frame_bytes(),
+        )
+        .unwrap();
+        assert!(!verify_message_payload_for_profile(
+            Legacy, &d, &msg, &payload, 0, limit
+        ));
+    }
+
+    #[test]
+    fn extra_wire_fields_and_raw_payload_edges() {
+        let d = domain();
+        let profile = NetworkFrameProfile::Legacy;
+        let text = "a\n\"";
+        let msg = frame_message(&d, "a", None, "b", text.as_bytes()).unwrap();
+        let wire = serde_json::to_vec(&serde_json::json!({
+            "frame": msg, "payload_json": text, "certificate_json": "a\"b", "batch_kind": "test"
+        }))
+        .unwrap()
+        .len()
+            + 1;
+        let extra = br#","certificate_json":"a\"b","batch_kind":"test""#.len();
+        let serialized = serde_json::to_vec(text).unwrap().len();
+        for len in [extra - 1, extra, extra + 1] {
+            let expected = len <= extra;
+            assert_eq!(
+                serialized_wire_frame_len(&msg, len, serialized, wire).ok(),
+                expected.then_some(wire - extra + len)
+            );
+            assert_eq!(
+                frame_message_for_profile(profile, &d, "a", None, "b", text.as_bytes(), len, wire)
+                    .is_ok(),
+                expected
+            );
+            assert_eq!(
+                verify_message_payload_for_profile(profile, &d, &msg, text.as_bytes(), len, wire),
+                expected
+            );
+        }
+        assert!(serialized_wire_frame_len(&msg, usize::MAX, serialized, wire).is_err());
+        let raw = &[0xff, 0, b'"', b'\n'];
+        let msg = frame_message(&d, "a", None, "b", raw).unwrap();
+        let size = serialized_frame_envelope_len(&msg, raw.len()).unwrap();
+        for limit in [size - 1, size, size + 1] {
+            let fits = limit >= size;
+            assert_eq!(
+                frame_message_bounded(&d, "a", None, "b", raw, limit).is_ok(),
+                fits
+            );
+            assert_eq!(verify_message_payload_bounded(&d, &msg, raw, limit), fits);
+            assert_eq!(
+                frame_message_for_profile(profile, &d, "a", None, "b", raw, extra, limit + extra)
+                    .is_ok(),
+                fits
+            );
+            assert_eq!(
+                verify_message_payload_for_profile(profile, &d, &msg, raw, extra, limit + extra),
+                fits
+            );
+        }
+    }
+
+    #[test]
+    fn exact_escaping_and_spoofed_lengths() {
+        let d = domain();
+        let text = "a\n\t\0\\\"🦀";
+        let make =
+            |l| frame_message_bounded(&d, "a\n", Some("b".into()), "topic\"", text.as_bytes(), l);
+        let mut msg = make(512).unwrap();
+        let wire = serde_json::to_vec(&serde_json::json!({"frame":msg,"payload_json":text}))
+            .unwrap()
+            .len()
+            + 1;
+        assert_eq!(
+            serialized_frame_envelope_len(&msg, serde_json::to_vec(text).unwrap().len()).unwrap(),
+            wire
+        );
+        for l in [wire - 1, wire, wire + 1] {
+            assert_eq!(make(l).is_ok(), l >= wire);
+            assert_eq!(
+                verify_message_payload_bounded(&d, &msg, text.as_bytes(), l),
+                l >= wire
+            );
+        }
+        msg.payload_len = u64::MAX;
+        assert!(!verify_message_payload_bounded(
+            &d,
+            &msg,
+            text.as_bytes(),
+            512
+        ));
+        assert!(!verify_message_payload(&d, &msg, text.as_bytes()));
+        for size in [0, 255, 256] {
+            let id = "x".repeat(size);
+            let ok = size == 255;
+            assert_eq!(
+                frame_message_bounded(&d, &id, None, "t", b"", 1024).is_ok(),
+                ok
+            );
+            assert_eq!(
+                frame_message_bounded(&d, "a", Some(id.clone()), "t", b"", 1024).is_ok(),
+                ok
+            );
+            assert_eq!(
+                frame_message_bounded(&d, "a", None, id, b"", 1024).is_ok(),
+                ok
+            );
+        }
+        for size in [256, 257] {
+            let mut d = d.clone();
+            d.chain_id = "x".repeat(size);
+            assert_eq!(
+                frame_message_bounded(&d, "a", None, "t", b"", 1024).is_ok(),
+                size == 256
+            );
+        }
     }
 }
