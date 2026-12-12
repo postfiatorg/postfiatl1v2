@@ -2905,6 +2905,7 @@
         assert_ne!(root_for(&with_profile), root_for(&with_successor_profile));
 
         let mut base_packet = NavReservePacket {
+            cutoff_snapshot_id: None,
             packet_id: "01".repeat(48),
             asset_id: "02".repeat(48),
             issuer: "pfissuer".to_string(),

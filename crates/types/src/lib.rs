@@ -1,5 +1,7 @@
 #![allow(clippy::large_enum_variant, clippy::too_many_arguments)]
 
+mod nav_overlay;
+pub use nav_overlay::*;
 mod refund_receipts;
 pub use refund_receipts::PftlReceiptHistory;
 mod certificate_votes;

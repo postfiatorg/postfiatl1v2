@@ -34,6 +34,10 @@ pub mod market_policy {
     include!("market_policy.rs");
 }
 include!("nav_sp1_verifier.rs");
+mod nav_overlay;
+pub use nav_overlay::{
+    checkpoint_nav_cutoff, checkpoint_nav_parent_into, nav_subscription_reserve_overlay_v2,
+};
 include!("yolo_collection_verifier.rs");
 include!("yolo_target_verifier.rs");
 pub mod vault_bridge_policy {

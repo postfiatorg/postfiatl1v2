@@ -2179,7 +2179,23 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
 /// ledger plus the confirmed FastPay effects not yet in a block
 /// (`read_fastpay_ledger`). The pending entries of the mempool run on top of it.
 pub(super) fn admission_base_ledger(store: &NodeStore) -> io::Result<LedgerState> {
-    read_fastpay_ledger(store)
+    let mut ledger = read_fastpay_ledger(store)?;
+    if !ledger.nav_assets.is_empty() {
+        let genesis = store.read_genesis()?;
+        let governance = store.read_governance()?;
+        if postfiat_types::navcoin_overlay_guardrails_v1_activation_height(&genesis, &governance)
+            .is_some()
+        {
+            crate::state_commitment::checkpoint_nav_parent(
+                store,
+                &genesis,
+                &governance,
+                &mut ledger,
+                &store.read_shielded()?,
+            )?;
+        }
+    }
+    Ok(ledger)
 }
 
 /// The pending families that run before a new transfer, in admission's and
@@ -5523,6 +5539,13 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5595,6 +5618,13 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5718,6 +5748,13 @@ fn build_shielded_batch_proposal_with_timings(
     let bridge = store.read_bridge()?;
     timings.read_bridge_ms = node_timing_elapsed_ms(stage_start);
 
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,
@@ -5826,6 +5863,13 @@ fn build_bridge_batch_proposal(
     let mut bridge = store.read_bridge()?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         store,
         &genesis,

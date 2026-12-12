@@ -595,6 +595,9 @@ schema! {
         51 => nft_collection_policies,
         52 => asset_bridge_holds,
         53 => revoked_fast_lane_holder_permits,
+        61 => nav_cutoff,
+        62 => nav_flow,
+        63 => nav_ancestors,
     }
     optional_map {
         56 => everyday_key_owners,

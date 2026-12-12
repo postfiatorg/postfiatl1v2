@@ -78,6 +78,13 @@ pub enum NavSp1VerifyError {
     SourceRootMismatch,
     AttestorRootMismatch,
     ControlledValueForbidden,
+    InvalidValuationUnit,
+    OverlayZeroBase,
+    OverlayRatioExceeded,
+    OverlayAbsoluteExceeded,
+    OverlayDeltaExceeded,
+    OverlayOverflow,
+    OverlayPolicyInvalid,
 }
 
 /// Verify a bounded SP1 Groth16 proof without imposing the NAV aggregate
@@ -146,6 +153,13 @@ pub fn verify_bounded_sp1_groth16_with_config(
 impl NavSp1VerifyError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidValuationUnit => "invalid_nav_valuation_unit",
+            Self::OverlayZeroBase => "nav_overlay_zero_base",
+            Self::OverlayRatioExceeded => "nav_overlay_ratio_exceeded",
+            Self::OverlayAbsoluteExceeded => "nav_overlay_absolute_exceeded",
+            Self::OverlayDeltaExceeded => "nav_overlay_delta_exceeded",
+            Self::OverlayOverflow => "nav_subscription_overlay_overflow",
+            Self::OverlayPolicyInvalid => "nav_overlay_policy_invalid",
             Self::MissingProof => "missing_sp1_proof",
             Self::ProofTooLarge => "sp1_proof_too_large",
             Self::PublicValuesTooLarge => "sp1_public_values_too_large",
@@ -171,6 +185,13 @@ impl NavSp1VerifyError {
 
     pub fn message(&self) -> String {
         match self {
+            Self::InvalidValuationUnit
+            | Self::OverlayZeroBase
+            | Self::OverlayRatioExceeded
+            | Self::OverlayAbsoluteExceeded
+            | Self::OverlayDeltaExceeded
+            | Self::OverlayOverflow
+            | Self::OverlayPolicyInvalid => self.code().replace('_', " "),
             Self::MissingProof => {
                 "sp1-groth16 reserve submit requires sp1_proof_bytes and sp1_public_values"
                     .to_string()
@@ -213,7 +234,7 @@ impl NavSp1VerifyError {
 /// Validate the provider-neutral reserve ABI after proof verification. Kept as
 /// a separate function so every context and arithmetic binding can be tested
 /// without manufacturing a Groth16 proof for each negative case.
-pub fn validate_nav_reserve_public_values_context(
+fn validate_nav_statement(
     profile: &NavProofProfile,
     values: &NavReservePublicValuesV1,
     context: &NavReserveVerifyContext<'_>,
@@ -261,6 +282,15 @@ pub fn validate_nav_reserve_public_values_context(
     {
         return Err(NavSp1VerifyError::ObservationStale);
     }
+    Ok(())
+}
+
+pub fn validate_nav_reserve_public_values_context(
+    profile: &NavProofProfile,
+    values: &NavReservePublicValuesV1,
+    context: &NavReserveVerifyContext<'_>,
+) -> Result<(), NavSp1VerifyError> {
+    validate_nav_statement(profile, values, context)?;
     if values.verified_net_assets != context.expected_proof_net_assets {
         return Err(NavSp1VerifyError::PublicValuesMismatch);
     }
@@ -281,6 +311,14 @@ pub fn validate_nav_reserve_public_values_context(
     if expected_source_root != context.packet_source_root {
         return Err(NavSp1VerifyError::SourceRootMismatch);
     }
+    validate_nav_trust(profile, values, context)
+}
+
+fn validate_nav_trust(
+    profile: &NavProofProfile,
+    values: &NavReservePublicValuesV1,
+    context: &NavReserveVerifyContext<'_>,
+) -> Result<(), NavSp1VerifyError> {
     if values.valuation_trust_root != context.packet_attestor_root {
         return Err(NavSp1VerifyError::AttestorRootMismatch);
     }
@@ -290,6 +328,76 @@ pub fn validate_nav_reserve_public_values_context(
             || values.valuation_trust_counts.controlled != 0)
     {
         return Err(NavSp1VerifyError::ControlledValueForbidden);
+    }
+    Ok(())
+}
+
+fn decode_nav_v2(bytes: &[u8]) -> Result<NavReservePublicValuesV1, NavSp1VerifyError> {
+    NavReservePublicValuesV1::decode(bytes).map_err(|_| NavSp1VerifyError::PublicValuesDecode)
+}
+
+fn validate_nav_unit_v2(
+    profile: &NavProofProfile,
+    values: &NavReservePublicValuesV1,
+    unit: &str,
+) -> Result<(), NavSp1VerifyError> {
+    let scale = valuation_unit_scale_strict(unit)
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or(NavSp1VerifyError::InvalidValuationUnit)?;
+    if scale != values.valuation_scale
+        || postfiat_types::nav_reserve_valuation_unit_id(unit).as_ref()
+            != Ok(&values.valuation_unit_id)
+        || profile.valuation_unit_id != values.valuation_unit_id
+    {
+        return Err(NavSp1VerifyError::ValuationUnitMismatch);
+    }
+    Ok(())
+}
+
+/// The caller supplies the component digest derived from the authenticated
+/// cutoff. Statement verification precedes the first lookup by proof height.
+pub fn validate_nav_reserve_public_values_context_v2(
+    profile: &NavProofProfile,
+    values: &NavReservePublicValuesV1,
+    context: &NavReserveVerifyContext<'_>,
+    unit: &str,
+    previous: u64,
+) -> Result<(), NavSp1VerifyError> {
+    use postfiat_nav_reserve_protocol::{
+        nav_reserve_subscription_composite_source_root_v2, NavOverlayCompositeError as E,
+        NavOverlayPolicyV1,
+    };
+    use NavSp1VerifyError as V;
+    validate_nav_statement(profile, values, context)?;
+    validate_nav_trust(profile, values, context)?;
+    validate_nav_unit_v2(profile, values, unit)?;
+    if values.verified_net_assets != context.expected_proof_net_assets {
+        return Err(V::PublicValuesMismatch);
+    }
+    let policy = NavOverlayPolicyV1::live_for_scale(values.valuation_scale)
+        .map_err(|_| V::OverlayPolicyInvalid)?;
+    let (root, _) = nav_reserve_subscription_composite_source_root_v2(
+        values,
+        context
+            .subscription_overlay_source_root
+            .ok_or(V::SourceRootMismatch)?,
+        context.subscription_overlay_value,
+        &policy,
+        previous,
+    )
+    .map_err(|e| match e {
+        E::ZeroBase => V::OverlayZeroBase,
+        E::RatioExceeded => V::OverlayRatioExceeded,
+        E::AbsoluteExceeded => V::OverlayAbsoluteExceeded,
+        E::DeltaExceeded => V::OverlayDeltaExceeded,
+        E::Overflow => V::OverlayOverflow,
+        E::InvalidPolicy => V::OverlayPolicyInvalid,
+        E::InvalidRow => V::SourceRootMismatch,
+        E::InvalidValues => V::PublicValuesDecode,
+    })?;
+    if root != context.packet_source_root {
+        return Err(V::SourceRootMismatch);
     }
     Ok(())
 }
@@ -667,7 +775,7 @@ mod unit_tests {
         );
     }
 
-    fn reserve_profile() -> NavProofProfile {
+    pub(crate) fn reserve_profile() -> NavProofProfile {
         NavProofProfile::new(
             "pfissuer",
             NAV_PROFILE_VERIFIER_SP1_GROTH16,
@@ -696,7 +804,7 @@ mod unit_tests {
         .expect("reserve profile")
     }
 
-    fn reserve_values(profile: &NavProofProfile) -> NavReservePublicValuesV1 {
+    pub(crate) fn reserve_values(profile: &NavProofProfile) -> NavReservePublicValuesV1 {
         NavReservePublicValuesV1 {
             schema: postfiat_types::NAV_RESERVE_PUBLIC_VALUES_SCHEMA_V1.to_string(),
             pftl_genesis_hash: "01".repeat(48),
@@ -838,6 +946,16 @@ mod unit_tests {
             &public_values,
         )
         .expect("consensus accepts chain-bound qualified proof");
+        assert_eq!((values.observation_not_before,values.observation_not_after),(1,3));
+        for size in [583,585,632] {
+            let mut bytes=public_values.clone();
+            bytes.resize(size,0);
+            assert_eq!(decode_nav_v2(&bytes),Err(NavSp1VerifyError::PublicValuesDecode));
+        }
+        assert_eq!(
+            validate_nav_unit_v2(&profile, &values, "micro_usd"),
+            Err(NavSp1VerifyError::ValuationUnitMismatch)
+        );
         assert_eq!(verified, values);
 
         let mut tampered = proof;
@@ -934,6 +1052,58 @@ mod unit_tests {
             subscription_overlay_source_root: None,
             subscription_overlay_value: 0,
         }
+    }
+
+    #[test]
+    fn n03_g02_gated_statement_downgrades() {
+        use postfiat_nav_reserve_protocol::*;
+        let mut profile = reserve_profile();
+        profile.valuation_unit_id =
+            postfiat_types::nav_reserve_valuation_unit_id("micro_usd").unwrap();
+        let v = reserve_values(&profile);
+        let mut context = reserve_context(&profile, &v);
+        let rows = "0b".repeat(48);
+        let policy = NavOverlayPolicyV1::live_for_scale(v.valuation_scale).unwrap();
+        let root = nav_reserve_subscription_composite_source_root_v2(&v, &rows, 75, &policy, 0)
+            .unwrap()
+            .0;
+        let legacy = nav_reserve_subscription_composite_source_root_v1(&v, &rows, 75)
+            .unwrap()
+            .0;
+        context.subscription_overlay_source_root = Some(&rows);
+        context.subscription_overlay_value = 75;
+        context.packet_source_root = &root;
+        let check = |ctx: &NavReserveVerifyContext<'_>, unit: &str| {
+            validate_nav_reserve_public_values_context_v2(&profile, &v, ctx, unit, 0)
+        };
+        assert_eq!(check(&context, "micro_usd"), Ok(()));
+        assert_eq!(
+            check(&context, "usd_1e8"),
+            Err(NavSp1VerifyError::ValuationUnitMismatch)
+        );
+        assert_eq!(
+            check(&context, "unknown"),
+            Err(NavSp1VerifyError::InvalidValuationUnit)
+        );
+        for wrong in [&legacy, &v.source_observation_root] {
+            let mut c = context.clone();
+            c.packet_source_root = wrong;
+            assert_eq!(
+                check(&c, "micro_usd"),
+                Err(NavSp1VerifyError::SourceRootMismatch)
+            );
+        }
+        let mut c = context.clone();
+        c.packet_attestor_root = &v.source_observation_root;
+        assert_eq!(
+            check(&c, "micro_usd"),
+            Err(NavSp1VerifyError::AttestorRootMismatch)
+        );
+        context.expected_proof_net_assets += 1;
+        assert_eq!(
+            check(&context, "micro_usd"),
+            Err(NavSp1VerifyError::PublicValuesMismatch)
+        );
     }
 
     #[test]

@@ -3,6 +3,36 @@ pub(super) const LEDGER_ENGINE_STATE_DOMAIN: &str = "postfiat.replicated_state.v
 pub(super) use super::state_commitment_governance::*;
 use super::*;
 
+/// Project the authenticated parent before speculative or ordered writes.
+/// Its header root is committed for the first time in the child.
+pub(crate) fn checkpoint_nav_parent(
+    store: &NodeStore,
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<()> {
+    let Some(gate) =
+        postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, governance)
+            .filter(|&g| g != 0 && !ledger.nav_assets.is_empty())
+    else {
+        return Ok(());
+    };
+    let tip = read_chain_tip_or_reconstruct_for_genesis(store, genesis)?;
+    if tip.height >= gate {
+        let parent = store.read_block_ledger()?;
+        postfiat_execution::checkpoint_nav_parent_into(
+            &parent,
+            ledger,
+            shielded.asset_orchard_balances(),
+            tip.height,
+            &tip.state_root,
+            gate,
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn effective_storage_commitment_activation_height(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -982,6 +1012,9 @@ fn validate_issued_supply_custody_inventory(
         revoked_fast_lane_holder_permits: _,
         offers,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets: _,
         nav_redemptions: _,
         nav_proof_profiles: _,
@@ -1659,6 +1692,14 @@ pub(super) fn append_ledger_state(
     append_canonical_usize(bytes, "ledger.nav_asset_count", nav_assets.len());
     for nav_asset in nav_assets {
         append_nav_tracked_asset(bytes, "ledger.nav_asset", nav_asset);
+        if let Some(id) = &nav_asset.active_cutoff_snapshot_id {
+            append_canonical_str(bytes, "ledger.nav_asset.active_cutoff_snapshot_id", id);
+            append_canonical_u64(
+                bytes,
+                "ledger.nav_asset.finalized_at_height",
+                nav_asset.finalized_at_height,
+            );
+        }
     }
 
     let mut nav_reserve_packets = ledger.nav_reserve_packets.iter().collect::<Vec<_>>();
@@ -1675,8 +1716,35 @@ pub(super) fn append_ledger_state(
             packet,
             commit_complete_nav_state,
         );
+        if let Some(id) = &packet.cutoff_snapshot_id {
+            append_canonical_str(bytes, "ledger.nav_reserve_packet.cutoff_snapshot_id", id);
+        }
     }
 
+    for (id, record) in ledger.nav_cutoff.iter() {
+        append_canonical_str(bytes, "ledger.nav_cutoff.packet_id", id);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_cutoff",
+            &serde_json::to_vec(record).expect("NAV snapshot"),
+        );
+    }
+    for (height, view) in ledger.nav_ancestors.iter() {
+        append_canonical_str(bytes, "ledger.nav_cutoff.height", height);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_cutoff.ancestor",
+            &serde_json::to_vec(view).expect("NAV ancestor"),
+        );
+    }
+    for (asset, state) in ledger.nav_flow.iter() {
+        append_canonical_str(bytes, "ledger.nav_flow.asset_id", asset);
+        append_canonical_bytes_commitment(
+            bytes,
+            "ledger.nav_flow",
+            &serde_json::to_vec(state).expect("NAV counters"),
+        );
+    }
     let mut nav_redemptions = ledger.nav_redemptions.iter().collect::<Vec<_>>();
     nav_redemptions.sort_by(|left, right| left.redemption_id.cmp(&right.redemption_id));
     append_canonical_usize(bytes, "ledger.nav_redemption_count", nav_redemptions.len());
@@ -2300,6 +2368,9 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         revoked_fast_lane_holder_permits: _,
         offers: _,
         nav_assets: _,
+        nav_cutoff: _,
+        nav_flow: _,
+        nav_ancestors: _,
         nav_reserve_packets: _,
         nav_redemptions: _,
         nav_proof_profiles: _,
@@ -3900,6 +3971,18 @@ pub(super) fn append_vault_bridge_allocation(
         &format!("{prefix}.retired_at_height"),
         allocation.retired_at_height,
     );
+    if allocation.last_release_height != 0 {
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.released_atoms"),
+            allocation.released_atoms,
+        );
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.last_release_height"),
+            allocation.last_release_height,
+        );
+    }
 }
 
 pub(super) fn append_vault_bridge_redemption(
@@ -5620,6 +5703,8 @@ mod source_settlement_commitment_tests {
             .unwrap()
             .contains_key("pftl_uniswap_source_custody"));
         let row = postfiat_types::PftlUniswapSourceCustody {
+            principal_by_height: Default::default(),
+            last_principal_update_height: 0,
             route_id: "route".to_string(),
             asset_id: "11".repeat(48),
             enabled_for_issue: true,
@@ -5630,6 +5715,23 @@ mod source_settlement_commitment_tests {
         ledger.pftl_uniswap_source_custody.push(row.clone());
         let approved = encoded(&ledger);
         assert_ne!(approved, legacy);
+        let old = format!(
+            r#"{{"route_id":"route","asset_id":"{}","enabled_for_issue":true,"principal_atoms":100,"spread_atoms":2}}"#,
+            row.asset_id
+        );
+        assert_eq!(
+            serde_json::from_str::<postfiat_types::PftlUniswapSourceCustody>(&old).unwrap(),
+            row
+        );
+        assert_eq!(serde_json::to_string(&row).unwrap(), old);
+        ledger.pftl_uniswap_source_custody[0].last_principal_update_height = 960;
+        ledger.pftl_uniswap_source_custody[0]
+            .principal_by_height
+            .insert(950, 1);
+        let at_950 = encoded(&ledger);
+        ledger.pftl_uniswap_source_custody[0].principal_by_height = [(951, 1)].into();
+        assert_ne!(encoded(&ledger), at_950);
+        ledger.pftl_uniswap_source_custody[0] = row.clone();
         ledger.pftl_uniswap_source_custody[0].enabled_for_issue = false;
         assert_ne!(encoded(&ledger), approved);
         ledger.pftl_uniswap_source_custody[0] = row.clone();
@@ -5645,6 +5747,38 @@ mod source_settlement_commitment_tests {
         assert_ne!(encoded(&ledger), approved);
         ledger.pftl_uniswap_source_custody.clear();
         assert_eq!(encoded(&ledger), legacy);
+        let key = "11".repeat(48);
+        ledger.nav_flow.insert(key.clone(), Default::default());
+        let opening = encoded(&ledger);
+        assert_ne!(opening, legacy);
+        ledger.nav_flow.get_mut(&key).unwrap().counters.debit = 1u128 << 64;
+        assert_ne!(opening, encoded(&ledger));
+        ledger.nav_flow.clear();
+        ledger.nav_cutoff.insert(key.clone(), Default::default());
+        assert_ne!(legacy, encoded(&ledger));
+        ledger.nav_cutoff.clear();
+        assert_eq!(encoded(&ledger), legacy);
+        let mut allocation = VaultBridgeAllocation::new(
+            "chain",
+            &key,
+            &key,
+            &key,
+            10,
+            postfiat_types::VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION,
+            "consumer",
+            900,
+        )
+        .unwrap();
+        allocation.retired_at_height = 910;
+        ledger.vault_bridge_allocations.push(allocation);
+        let undated = encoded(&ledger);
+        ledger.vault_bridge_allocations[0].released_atoms = 2;
+        assert_eq!(encoded(&ledger), undated);
+        ledger.vault_bridge_allocations[0].last_release_height = 960;
+        let dated = encoded(&ledger);
+        assert_ne!(dated, undated);
+        ledger.vault_bridge_allocations[0].released_atoms = 3;
+        assert_ne!(dated, encoded(&ledger));
     }
 }
 

@@ -2058,7 +2058,8 @@ fn ethereum_ingress_consensus_binding_rejects_route_manifest_and_domain_mutation
 
 /// The one live Arc deposit with a real Groth16 proof, ready to propose on a
 /// ledger whose Arc finality state is the governed bootstrap.
-fn arc_real_proof_propose_fixture() -> (Genesis, LedgerState, VaultBridgeDepositProposeOperation) {
+pub(crate) fn arc_real_proof_propose_fixture(
+) -> (Genesis, LedgerState, VaultBridgeDepositProposeOperation) {
     let route: postfiat_types::VaultBridgeRouteProfileV1 = serde_json::from_slice(include_bytes!(
         "../../../docs/evidence/arc-mvp-20260828/route-profile.corrected.json"
     ))

@@ -1636,6 +1636,13 @@ pub fn apply_shielded_batch_with_replay(
     )?;
     let supplied_effects = certificate_material.external_certificate.as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    crate::state_commitment::checkpoint_nav_parent(
+        &store,
+        &genesis,
+        &governance,
+        &mut ledger,
+        &shielded,
+    )?;
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
     )?;

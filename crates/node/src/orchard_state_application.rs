@@ -2183,11 +2183,12 @@ fn apply_asset_orchard_private_primary_action_to_state(
 
     let mut trial_ledger = ledger.clone();
     let transition = if is_redeem {
-        apply_asset_orchard_private_primary_redeem_route_transition(
+        postfiat_execution::apply_private_primary_redeem_with_inventory(
             &mut trial_ledger,
             payload,
             block_height,
             compatibility,
+            shielded.asset_orchard_balances(),
         )
     } else {
         apply_asset_orchard_private_primary_issue_route_transition_with_compatibility(

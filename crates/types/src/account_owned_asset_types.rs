@@ -884,6 +884,8 @@ pub struct NavTrackedAsset {
     /// height-aware profile.
     #[serde(default)]
     pub finalized_at_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cutoff_snapshot_id: Option<String>,
 }
 
 impl NavTrackedAsset {
@@ -909,6 +911,7 @@ impl NavTrackedAsset {
             halted: false,
             halt_reason: String::new(),
             finalized_at_height: 0,
+            active_cutoff_snapshot_id: None,
         };
         asset.validate()?;
         Ok(asset)
@@ -931,6 +934,9 @@ impl NavTrackedAsset {
                 &self.finalized_reserve_packet_hash,
                 NAV_RESERVE_PACKET_ID_HEX_LEN,
             )?;
+        }
+        if let Some(id) = &self.active_cutoff_snapshot_id {
+            validate_lower_hex_len("active_cutoff_snapshot_id", id, 96)?;
         }
         validate_optional_text_field("nav_asset.halt_reason", &self.halt_reason, 128)?;
         Ok(())
@@ -1016,6 +1022,8 @@ pub struct NavReservePacket {
     pub valuation_trust_root: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_disclosure_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_snapshot_id: Option<String>,
 }
 
 /// A registered observation operator. Registration is open but
@@ -1119,6 +1127,7 @@ impl NavReservePacket {
             quantity_trust_root: String::new(),
             valuation_trust_root: String::new(),
             source_disclosure_root: String::new(),
+            cutoff_snapshot_id: None,
         };
         packet.validate()?;
         Ok(packet)
@@ -1135,6 +1144,9 @@ impl NavReservePacket {
             &self.asset_id,
             ISSUED_ASSET_ID_HEX_LEN,
         )?;
+        if let Some(id) = &self.cutoff_snapshot_id {
+            validate_lower_hex_len("cutoff_snapshot_id", id, 96)?;
+        }
         validate_text_field("nav_reserve.issuer", &self.issuer)?;
         validate_text_field("nav_reserve.submitter", &self.submitter)?;
         if self.epoch == 0 {
@@ -2417,6 +2429,8 @@ pub struct VaultBridgeAllocation {
     pub retired_at_height: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub released_atoms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_release_height: u64,
 }
 
 impl VaultBridgeAllocation {
@@ -2456,6 +2470,7 @@ impl VaultBridgeAllocation {
             created_at_height,
             retired_at_height: 0,
             released_atoms: 0,
+            last_release_height: 0,
         };
         allocation.validate_for_chain(chain_id)?;
         Ok(allocation)

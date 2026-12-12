@@ -1551,6 +1551,7 @@ fn execute_asset_transaction_with_checked_preimage(
     let mut bridge_hold_events = Vec::new();
     if let Err((code, message)) = apply_asset_operation(
         genesis,
+        ledger,
         &mut next_ledger,
         transaction,
         block_height,

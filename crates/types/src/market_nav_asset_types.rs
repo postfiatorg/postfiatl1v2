@@ -2555,6 +2555,14 @@ pub struct PftlUniswapSourceCustody {
     pub spread_atoms: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservation_escrows: BTreeMap<String, u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "nav_overlay::principal_map"
+    )]
+    pub principal_by_height: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_principal_update_height: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3821,6 +3829,12 @@ pub struct LedgerState {
     pub nav_assets: LedgerVec<NavTrackedAsset>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nav_reserve_packets: LedgerVec<NavReservePacket>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_cutoff: LedgerMap<NavCutoffSnapshotRecordV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_flow: LedgerMap<NavAssetFlowStateV1>,
+    #[serde(default, skip_serializing_if = "LedgerMap::is_empty")]
+    pub nav_ancestors: LedgerMap<NavCutoffAncestorV1>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nav_redemptions: LedgerVec<NavRedemption>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
@@ -5020,6 +5034,7 @@ impl LedgerState {
         let mut reservations = BTreeSet::new();
         let mut totals = BTreeMap::<&str,(u64,u64)>::new();
         for row in &self.pftl_uniswap_source_custody {
+            row.validate_principal(1, u64::MAX)?;
             if !keys.insert((&row.route_id,&row.asset_id)) { return Err("duplicate source custody".to_string()); }
             let route = self.pftl_uniswap_route(&row.route_id).ok_or("source custody route missing")?;
             let v2 = route.v2.as_ref().ok_or("source custody requires v2 route")?;

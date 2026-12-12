@@ -1177,6 +1177,9 @@ fn apply_nav_redeem_vault_bridge_settlement(
             )
         })?;
     ledger.vault_bridge_allocations[allocation_index].released_atoms = released_after;
+    if compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height) {
+        ledger.vault_bridge_allocations[allocation_index].last_release_height = block_height;
+    }
     ledger.vault_bridge_allocations[allocation_index]
         .validate()
         .map_err(|error| ("bad_vault_bridge_allocation", error))?;
@@ -1198,6 +1201,10 @@ fn apply_nav_redeem_vault_bridge_settlement(
         if compatibility.pfusdc_source_series_active(block_height) {
             top_up_allocation.released_atoms = top_up_allocation.amount_atoms;
             top_up_allocation.retired_at_height = block_height;
+            if compatibility.navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+            {
+                top_up_allocation.last_release_height = block_height;
+            }
             top_up_allocation
                 .validate()
                 .map_err(|error| ("bad_vault_bridge_allocation", error))?;
@@ -5607,7 +5614,16 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
                 "reservation escrow is below settlement due".to_string(),
             )
         })?;
-    let funding_asset = pftl_source_subscription(ledger, &route, &operation.reservation_id, base_value, spread)?;
+    let funding_asset = pftl_source_subscription(
+        ledger,
+        &route,
+        &operation.reservation_id,
+        base_value,
+        spread,
+        compatibility
+            .navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+            .then_some(block_height),
+    )?;
     if reservation_refund != 0 {
         credit_issued_asset_balance_from_custody_gated(
             ledger,
@@ -5754,6 +5770,7 @@ pub fn apply_asset_orchard_private_primary_issue_route_transition_with_compatibi
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
+    nav_overlay::private_guard(ledger, &route, block_height, compatibility, &[], true)?;
     let v2 = route.v2.as_ref().ok_or_else(|| {
         (
             "pftl_uniswap_v2_required",
@@ -5958,9 +5975,21 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    apply_private_primary_redeem_with_inventory(ledger, operation, block_height, compatibility, &[])
+}
+
+pub fn apply_private_primary_redeem_with_inventory(
+    ledger: &mut LedgerState,
+    operation: &AssetOrchardPrivatePrimaryRedeemActionPayload,
+    block_height: u64,
+    compatibility: AssetExecutionRules<'_>,
+    orchard: &[AssetOrchardAssetBalance],
+) -> Result<(), (&'static str, String)> {
     let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
+    let snapshot =
+        nav_overlay::private_guard(ledger, &route, block_height, compatibility, orchard, false)?;
     if b23_facility_enabled(&route) {
         return Err(("pftl_uniswap_private_redemption_disabled", "opted-in facilities require public primary redemption with management credit".to_string()));
     }
@@ -6045,7 +6074,7 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
             "private redemption output exceeds base NAV".to_string(),
         )
     })?;
-    let mut next_route = route;
+    let mut next_route = route.clone();
     let state_before_hash = pftl_uniswap_route_state_hash(&next_route);
     pftl_uniswap_debit_native_route_balance(
         &mut next_route,
@@ -6117,6 +6146,18 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
         })?
         .circulating_supply = circulating_after;
     ledger.pftl_uniswap_routes[route_index] = next_route;
+    if let Some(snapshot) = snapshot {
+        nav_overlay::private_redeem(
+            ledger,
+            &snapshot,
+            &nav_asset,
+            &route,
+            base_value,
+            operation.mint_amount_atoms,
+            block_height,
+            orchard,
+        )?;
+    }
     append_pftl_uniswap_consensus_receipt(
         ledger,
         PftlUniswapReceiptPlan {
@@ -6137,6 +6178,7 @@ fn apply_pftl_uniswap_redemption_fund(
     ledger: &mut LedgerState,
     operation: &PftlUniswapRedemptionFundOperation,
     block_height: u64,
+    dated: Option<u64>,
 ) -> Result<(), (&'static str, String)> {
     let index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let mut route = ledger.pftl_uniswap_routes[index].clone();
@@ -6157,7 +6199,7 @@ fn apply_pftl_uniswap_redemption_fund(
         return Err(("pftl_uniswap_funding_sequence_mismatch", "funding sequence must equal the next route funding sequence".to_string()));
     }
     let before = pftl_uniswap_route_state_hash(&route);
-    b23_facility_fund_source(ledger, &route, &operation.settlement_asset_id, operation.amount_atoms)?;
+    b23_facility_fund_source(ledger, &route, &operation.settlement_asset_id, operation.amount_atoms, dated)?;
     debit_issued_asset_balance(ledger, &operation.funder, &operation.settlement_asset_id,
         operation.amount_atoms, "PFTL-Uniswap reserve funding")?;
     route.settlement_reserve_atoms = route.settlement_reserve_atoms.checked_add(operation.amount_atoms)
@@ -6266,7 +6308,20 @@ fn apply_pftl_uniswap_primary_redeem(
             "redemption output exceeds base NAV".to_string(),
         )
     })?;
-    let payout_asset = pftl_source_redeem(ledger, &route, operation.settlement_source_asset_id.as_deref(), base_value, if spread_recipient.is_some() { 0 } else { spread })?;
+    let payout_asset = pftl_source_redeem(
+        ledger,
+        &route,
+        operation.settlement_source_asset_id.as_deref(),
+        base_value,
+        if spread_recipient.is_some() {
+            0
+        } else {
+            spread
+        },
+        compatibility
+            .navcoin_overlay_guardrails_v1_active_for_genesis(genesis, block_height)
+            .then_some(block_height),
+    )?;
     debit_issued_asset_balance(
         ledger,
         &operation.owner,

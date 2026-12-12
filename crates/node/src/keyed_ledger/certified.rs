@@ -211,6 +211,26 @@ pub(super) fn execute(
             "engine block does not extend the authenticated parent",
         ));
     }
+    if let Some(gate) =
+        postfiat_types::navcoin_overlay_guardrails_v1_activation_height(genesis, &parent.governance)
+            .filter(|&g| g != 0 && view.height() >= g && !ledger.nav_assets.is_empty())
+    {
+        let root = crate::state_commitment::replicated_state_root_v2(
+            genesis,
+            &parent.governance,
+            &ledger,
+            &parent.history,
+            &parent.shielded,
+            &parent.bridge,
+        )?;
+        postfiat_execution::checkpoint_nav_cutoff(
+            &mut ledger,
+            parent.shielded.asset_orchard_balances(),
+            view.height(),
+            &root,
+            gate,
+        );
+    }
     let mut post = parent.clone();
     let parent_numbered_count =
         crate::solana_exit_governance::numbered_parent_count(&post.governance);

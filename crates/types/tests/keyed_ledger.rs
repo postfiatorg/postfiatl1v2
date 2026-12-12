@@ -191,13 +191,16 @@ fn semantic_value(l: &LedgerState) -> serde_json::Value {
 proptest! {
     #[test]
     fn round_trip_every_namespace(
-        multiplicity in prop::collection::vec(0..4usize, 60),
+        multiplicity in prop::collection::vec(0..4usize, 63),
         map_key in ".{0,12}",
     ) {
         // Each seed row is a typed, synthetic storage value. Consensus validity
         // is deliberately irrelevant to the storage bijection.
         let mut doc: serde_json::Value = serde_json::from_str(include_str!("fixtures/all_ledger_fields.json")).unwrap();
         let object = doc.as_object_mut().unwrap();
+        object.insert("nav_cutoff".into(), serde_json::json!({"k":postfiat_types::NavCutoffSnapshotRecordV1::default()}));
+        object.insert("nav_flow".into(), serde_json::json!({"k":postfiat_types::NavAssetFlowStateV1::default()}));
+        object.insert("nav_ancestors".into(), serde_json::json!({"k":postfiat_types::NavCutoffAncestorV1::default()}));
         #[cfg(feature = "new-devnet-accounts")]
         {
             object.insert("everyday_key_owners".into(), serde_json::json!({"k":{"owner":"owner","epoch":1}}));
