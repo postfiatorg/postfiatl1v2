@@ -111,6 +111,63 @@ fn guard_persists_before_signing_and_refuses_conflict_after_restart() {
 }
 
 #[test]
+fn waiter_past_poison_check_refuses_after_writer_sync_failure() {
+    for lanes in [false, true] {
+        let dir = Directory::new();
+        let guard = dir.open(true);
+        std::thread::scope(|scope| {
+            let (ready, queued) = std::sync::mpsc::sync_channel(0);
+            let (release, resume) = std::sync::mpsc::sync_channel(0);
+            let shared = &guard;
+            let waiter = scope.spawn(move || {
+                faults::BEFORE_LOCK.set(Some(Box::new(move || {
+                    ready.send(()).unwrap();
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                })));
+                if lanes {
+                    shared.lanes().map(drop)
+                } else {
+                    shared.consensus().map(drop)
+                }
+            });
+            queued
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            faults::FAIL_SYNC.set(true);
+            let failure = if lanes {
+                let order = fastpay_rule::order("waiter", 1, "alice");
+                guard.reserve_fastpay(
+                    &public(),
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                    &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                    Some(&serde_json::to_string(&order).unwrap()),
+                )
+            } else {
+                guard.reserve(
+                    &public(),
+                    CONSENSUS_V2_VOTE_CONTEXT,
+                    &bytes(&vote(1, 0, ConsensusV2Phase::Prepare)),
+                )
+            };
+            faults::FAIL_SYNC.set(false);
+            assert!(failure
+                .unwrap_err()
+                .to_string()
+                .contains("injected sync failure"));
+            release.send(()).unwrap();
+            assert_eq!(
+                waiter.join().unwrap().unwrap_err().to_string(),
+                unavailable().to_string()
+            );
+            assert_eq!(guard.consensus().is_ok(), lanes);
+            assert_eq!(guard.lanes().is_ok(), !lanes);
+        });
+    }
+}
+
+#[test]
 fn guard_serializes_conflicting_concurrent_requests() {
     let d = Directory::new();
     let shared = Arc::new(Mutex::new(d.open(true)));

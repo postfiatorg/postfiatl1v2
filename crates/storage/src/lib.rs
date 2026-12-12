@@ -2342,6 +2342,25 @@ impl NodeStore {
         ))
     }
 
+    /// Repairs any uncommitted crash suffix (an extra synced record beyond its
+    /// `.head` checkpoint or an unterminated torn tail) on the four legacy
+    /// append logs so journal-recovery readers see an authenticated tail.
+    pub fn repair_jsonl_crash_tails(&self) -> io::Result<()> {
+        self.ensure_writable()?;
+        for file_name in [
+            RECEIPTS_APPEND_FILE,
+            ORDERED_BATCHES_APPEND_FILE,
+            BATCH_ARCHIVE_APPEND_FILE,
+            BLOCKS_APPEND_FILE,
+        ] {
+            let path = self.data_dir.join(file_name);
+            if path.exists() {
+                let _ = self.read_jsonl_tail(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn bind_jsonl_checkpoints_to_chain_tip(
         &self,
         tip: &ChainTipState,

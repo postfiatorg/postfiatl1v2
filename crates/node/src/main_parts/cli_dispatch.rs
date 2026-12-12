@@ -489,6 +489,10 @@ fn register_command_session_vote_key(
 }
 
 fn main() {
+    if let Err(error) = postfiat_node::crash_initialize() {
+        eprintln!("invalid crash injection configuration: {error}");
+        process::exit(2);
+    }
     #[cfg(feature = "keyed-ledger")]
     postfiat_node::keyed_ledger::install_ledger_reader();
     let args = env::args().skip(1).collect::<Vec<_>>();

@@ -60,6 +60,7 @@ fn unavailable() -> io::Error {
 pub(super) mod faults {
     use std::cell::Cell;
     thread_local! {
+        pub(crate) static BEFORE_LOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
         pub(crate) static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
         pub(crate) static SYNCS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
@@ -422,6 +423,10 @@ fn read_state(directory: &Path) -> io::Result<State> {
 
 /// Writes `state` as `state.json` atomically and syncs file and directory.
 fn write_state(directory: &Path, state: &State) -> io::Result<()> {
+    write_state_inner(directory, state, false)
+}
+
+fn write_state_inner(directory: &Path, state: &State, allow_c8_fault: bool) -> io::Result<()> {
     let encoded = serde_json::to_vec(state).map_err(malformed)?;
     let bytes = serde_json::to_vec(&SealedState {
         state: state.clone(),
@@ -448,6 +453,9 @@ fn write_state(directory: &Path, state: &State) -> io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
     file.write_all(&bytes)?;
+    if allow_c8_fault {
+        crate::crash_injection::maybe_inject_sync_error("C8c", directory)?;
+    }
     sync_file(&file, false)?;
     std::fs::rename(&temporary, directory.join("state.json"))?;
     sync_directory(directory)
@@ -461,6 +469,11 @@ pub(crate) struct ImportCount {
 }
 
 impl SignerGuard {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(super) fn available(&self) -> bool {
         !self.consensus_poisoned.load(AtomicOrdering::SeqCst)
             && !self.lanes_poisoned.load(AtomicOrdering::SeqCst)
@@ -470,14 +483,34 @@ impl SignerGuard {
         if self.consensus_poisoned.load(AtomicOrdering::SeqCst) {
             return Err(unavailable());
         }
-        self.consensus.lock().map_err(|_| unavailable())
+        crate::crash_injection::barrier("poison_waiter");
+        #[cfg(test)]
+        if let Some(wait) = faults::BEFORE_LOCK.take() {
+            wait();
+        }
+        let guard = self.consensus.lock().map_err(|_| unavailable())?;
+        // A writer can fail persistence while we are waiting for this lock.
+        if self.consensus_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        Ok(guard)
     }
 
     fn lanes(&self) -> io::Result<MutexGuard<'_, fastpay::FastPayLedger>> {
         if self.lanes_poisoned.load(AtomicOrdering::SeqCst) {
             return Err(unavailable());
         }
-        self.lanes.lock().map_err(|_| unavailable())
+        crate::crash_injection::barrier("poison_waiter");
+        #[cfg(test)]
+        if let Some(wait) = faults::BEFORE_LOCK.take() {
+            wait();
+        }
+        let guard = self.lanes.lock().map_err(|_| unavailable())?;
+        // A writer can fail persistence while we are waiting for this lock.
+        if self.lanes_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        Ok(guard)
     }
 
     /// Appends one lane record; a failure poisons the lane record.
@@ -487,7 +520,7 @@ impl SignerGuard {
         new: fastpay::Entries,
     ) -> io::Result<()> {
         let (line, entries) = fastpay::FastPayLedger::encode(new)?;
-        if let Err(error) = ledger.append(&line, entries) {
+        if let Err(error) = ledger.append(&self.directory, &line, entries) {
             self.lanes_poisoned.store(true, AtomicOrdering::SeqCst);
             return Err(refusal("validator_signer_state_unavailable", error));
         }
@@ -607,7 +640,7 @@ impl SignerGuard {
     }
 
     fn persist(&self, state: &State) -> io::Result<()> {
-        write_state(&self.directory, state)
+        write_state_inner(&self.directory, state, true)
     }
 
     /// Writes the node's recorded consensus rounds into the marks: each
@@ -829,6 +862,9 @@ impl SignerGuard {
         if let Err(error) = self.persist(&next) {
             self.consensus_poisoned.store(true, AtomicOrdering::SeqCst);
             return Err(refusal("validator_signer_state_unavailable", error));
+        }
+        if context == CONSENSUS_V2_VOTE_CONTEXT && slot.phase == "prepare" {
+            crate::crash_injection::cut("C1b", &self.directory, Some(slot.height), Some(slot.view));
         }
         *state = next;
         Ok(())
@@ -1236,6 +1272,19 @@ impl Fields<'_> {
             block: self.block()?,
         }))
     }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+pub(super) fn decoded_prepare_round(
+    public: &ValidatorPublicKey,
+    context: &[u8],
+    message: &[u8],
+) -> Option<(u64, u64)> {
+    if context != CONSENSUS_V2_VOTE_CONTEXT {
+        return None;
+    }
+    let slot = decode_slot(public, context, message).ok()?;
+    (slot.phase == "prepare").then_some((slot.height, slot.view))
 }
 
 fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> io::Result<Slot> {
