@@ -471,6 +471,27 @@ fn send_validator_loop_message(
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("validator loop envelope serialization failed: {error}"))?;
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    if schema == VALIDATOR_LOOP_TIMEOUT_SCHEMA {
+        if let Ok(parsed) = serde_json::from_str::<ValidatorLoopTimeoutBody>(body_json) {
+            let (height, view) = parsed
+                .votes
+                .first()
+                .map(|v| (v.block_height, v.view))
+                .or_else(|| {
+                    parsed
+                        .certificate
+                        .as_ref()
+                        .map(|c| (c.block_height, c.view))
+                })
+                .unwrap_or((0, 0));
+            if postfiat_node::crash_timeout_barrier(!parsed.votes.is_empty(), height, view, target)
+                == postfiat_node::CrashBarrierOutcome::Drop
+            {
+                return Err("validator loop timeout send dropped by crash barrier".to_string());
+            }
+        }
+    }
     let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
     set_stream_timeout(&stream, timeout_ms)?;
     write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
@@ -1963,7 +1984,10 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
             .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
     let expected_since = *state.expected_since.get_or_insert_with(Instant::now);
     let round = (state.height, state.view);
-    if leader == runtime.node_id && !state.proposed.contains(&round) {
+    if leader == runtime.node_id
+        && !state.proposed.contains(&round)
+        && !postfiat_node::crash_proposal_held(state.height, state.view)
+    {
         if propose(runtime, state, heartbeat_due)? {
             state.proposed.insert(round);
         }
@@ -2099,6 +2123,18 @@ fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<
                 let json = serde_json::to_vec_pretty(&certificate).map_err(|error| {
                     format!("validator loop certificate serialization failed: {error}")
                 })?;
+                if postfiat_node::crash_received(
+                    &runtime.config.data_dir,
+                    certificate.block_height,
+                    certificate.view,
+                    &path,
+                    &json,
+                )
+                .map_err(|error| {
+                    format!("validator loop certificate split write failed: {error}")
+                })? {
+                    continue;
+                }
                 std::fs::write(&path, json)
                     .map_err(|error| format!("validator loop certificate write failed: {error}"))?;
                 adopt_certificate(runtime, state, certificate, path, "received");
@@ -2217,6 +2253,13 @@ fn try_form_timeout_certificate(
             certificate_file: certificate_file.clone(),
         }) {
             Ok(certificate) => {
+                postfiat_node::crash_cut("C4c", &runtime.config.data_dir, Some(height), Some(view));
+                postfiat_node::crash_cut(
+                    "C4c-all",
+                    &runtime.config.data_dir,
+                    Some(height),
+                    Some(view),
+                );
                 runtime.report.timeout_certificates_formed += 1;
                 adopt_certificate(runtime, state, certificate, certificate_file, "formed");
                 // The new proposer may have refused something out of order.
@@ -2298,6 +2341,12 @@ fn adopt_certificate(
     state.timeout_certificate = Some((certificate, path));
     state.view_entered = Instant::now();
     state.expected_since = Some(state.view_entered);
+    postfiat_node::crash_cut(
+        "C3b",
+        &runtime.config.data_dir,
+        Some(state.height),
+        Some(next_view),
+    );
 }
 
 fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
@@ -2378,6 +2427,12 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
         .entry(round)
         .or_default()
         .insert(runtime.node_id.clone(), vote.clone());
+    postfiat_node::crash_cut(
+        "C4a",
+        &runtime.config.data_dir,
+        Some(state.height),
+        Some(state.view),
+    );
     runtime
         .workers
         .broadcast_timeout(&ValidatorLoopTimeoutBody {

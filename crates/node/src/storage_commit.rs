@@ -1940,7 +1940,29 @@ pub(super) fn write_block_timeout_certificate_file(
     certificate: &BlockTimeoutCertificateFile,
 ) -> io::Result<()> {
     let json = serde_json::to_string_pretty(certificate).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))
+    let bytes = format!("{json}\n");
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // Data directory is four levels above `validator-loop/timeouts/hH/vV/certificate.json`.
+        let marker_dir = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .unwrap_or_else(|| path.parent().unwrap_or(path));
+        let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if crate::crash_injection::split_local_timeout_cert(
+            marker_dir,
+            certificate.block_height,
+            certificate.view,
+            &temp_path,
+            bytes.as_bytes(),
+        )? {
+            return Ok(());
+        }
+    }
+    atomic_write(path, bytes)
 }
 
 pub(super) fn read_block_timeout_certificate_file(
@@ -2856,9 +2878,10 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
 
     let stage_start = std::time::Instant::now();
     store.write_ordered_commit_journal(&journal)?;
+    crate::crash_injection::cut("C6b-journal", store.data_dir(), Some(journal.height), None);
     timings.write_journal_ms = apply_batch_elapsed_ms(stage_start);
 
-    apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings)?;
+    apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings, false)?;
 
     if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let stage_start = std::time::Instant::now();
@@ -2966,6 +2989,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
             format!("the transactional database commit did not start: {error}"),
         )
     })?;
+    crate::crash_injection::cut("C6a-pre", store.data_dir(), Some(journal.height), None);
     #[cfg(all(test, feature = "keyed-ledger"))]
     if genesis.ledger_engine_activation_height.is_some() {
         crate::keyed_ledger::runtime::crash_boundary();
@@ -3010,6 +3034,13 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         }
     })
     .map_err(io::Error::from)?;
+    crate::crash_injection::cut("C6a-post", store.data_dir(), Some(journal.height), None);
+    crate::crash_injection::cut(
+        "C6a-post-missing",
+        store.data_dir(),
+        Some(journal.height),
+        None,
+    );
     #[cfg(feature = "keyed-ledger")]
     if genesis.ledger_engine_activation_height.is_some() {
         #[cfg(test)]
@@ -3366,13 +3397,78 @@ pub(super) fn apply_ordered_commit_delta_journal(
     journal: &OrderedCommitDeltaJournal,
 ) -> io::Result<()> {
     let mut timings = empty_apply_batch_write_timing_report();
-    apply_ordered_commit_delta_journal_timed(store, journal, &mut timings)
+    apply_ordered_commit_delta_journal_timed(store, journal, &mut timings, true)
+}
+
+// Only recovery can encounter durable history ahead of the published tip.
+// Check every log before writing anything so a conflict leaves the prefix intact.
+#[derive(Default)]
+struct ExistingSuffix<'a> {
+    receipts: HashSet<&'a str>,
+    ordered_batch: bool,
+    archive: bool,
+    block: bool,
+}
+
+fn existing_commit_suffix<'a>(
+    store: &NodeStore,
+    journal: &'a OrderedCommitDeltaJournal,
+) -> io::Result<ExistingSuffix<'a>> {
+    // Repair any crash suffix (synced record ahead of `.head` or torn tail)
+    // before authenticated reads inspect the logs.
+    store.repair_jsonl_crash_tails()?;
+    let mut suffix = ExistingSuffix::default();
+    let receipts = store.read_receipts()?;
+    let by_id: HashMap<_, _> = receipts.iter().map(|r| (&r.tx_id, r)).collect();
+    // If the same tx_id appears twice in one journal (e.g. rejected-then-accepted),
+    // compare against its final receipt so an already-accepted row is recognized as
+    // complete rather than conflicting with the earlier rejected entry.
+    let mut final_by_id: HashMap<&str, &Receipt> = HashMap::new();
+    for receipt in &journal.receipt_delta {
+        final_by_id.insert(receipt.tx_id.as_str(), receipt);
+    }
+    for (tx_id, final_receipt) in final_by_id {
+        if let Some(&existing) = by_id.get(&tx_id.to_string()) {
+            if existing == final_receipt {
+                suffix.receipts.insert(tx_id);
+            } else if existing.accepted || !final_receipt.accepted {
+                return Err(invalid_data(format!("conflicting journal receipt {tx_id}")));
+            }
+        }
+    }
+    let batches = store.read_ordered_batches()?;
+    suffix.ordered_batch = batches.last() == Some(&journal.ordered_batch_id);
+    if !suffix.ordered_batch && batches.contains(&journal.ordered_batch_id) {
+        return Err(invalid_data("journal batch already present out of order"));
+    }
+    let archive = store.read_batch_archive()?;
+    let entry = &journal.archive_entry;
+    if let Some(existing) = archive.find(&entry.batch_kind, &entry.batch_id) {
+        if existing != entry {
+            return Err(invalid_data("conflicting journal archive entry"));
+        }
+        suffix.archive = true;
+    }
+    for block in store.read_blocks()?.blocks {
+        if block.header.height == journal.height {
+            if block != journal.block {
+                return Err(invalid_data("conflicting journal block at same height"));
+            }
+            suffix.block = true;
+        } else if block.header.height > journal.height {
+            return Err(invalid_data(
+                "existing block log is ahead of commit journal",
+            ));
+        }
+    }
+    Ok(suffix)
 }
 
 pub(super) fn apply_ordered_commit_delta_journal_timed(
     store: &NodeStore,
     journal: &OrderedCommitDeltaJournal,
     timings: &mut ApplyBatchWriteTimingReport,
+    check_existing_suffix: bool,
 ) -> io::Result<()> {
     if journal.schema != "postfiat-ordered-commit-delta-journal-v1" {
         return Err(io::Error::new(
@@ -3469,10 +3565,17 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
         }
     }
 
+    let suffix = (check_existing_suffix && !already_committed)
+        .then(|| existing_commit_suffix(store, journal))
+        .transpose()?;
+
     if let Some(ledger) = journal.ledger.as_ref() {
         let stage_start = std::time::Instant::now();
         store.write_ledger(ledger)?;
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
+        if !check_existing_suffix {
+            crate::crash_injection::cut("C6b-state", store.data_dir(), Some(journal.height), None);
+        }
         timings.write_ledger_ms = apply_batch_elapsed_ms(stage_start);
     }
     if let Some(governance) = journal.governance.as_ref() {
@@ -3494,14 +3597,21 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
     let stage_start = std::time::Instant::now();
     if !already_committed {
         for receipt in &journal.receipt_delta {
-            store.append_receipt_record(receipt)?;
+            if !suffix
+                .as_ref()
+                .is_some_and(|s| s.receipts.contains(receipt.tx_id.as_str()))
+            {
+                store.append_receipt_record(receipt)?;
+            }
         }
     }
     timings.write_receipts_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
     if !already_committed {
-        store.append_ordered_batch_record(&journal.ordered_batch_id)?;
+        if !suffix.as_ref().is_some_and(|s| s.ordered_batch) {
+            store.append_ordered_batch_record(&journal.ordered_batch_id)?;
+        }
         if bounded_index_active {
             let commitment =
                 store.append_ordered_history_index_record(&journal.ordered_batch_id)?;
@@ -3522,16 +3632,29 @@ pub(super) fn apply_ordered_commit_delta_journal_timed(
     timings.write_ordered_batches_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    if !already_committed {
+    if !already_committed && !suffix.as_ref().is_some_and(|s| s.archive) {
         store.append_batch_archive_entry(journal.archive_entry.clone())?;
+        if !check_existing_suffix {
+            crate::crash_injection::cut(
+                "C6b-history",
+                store.data_dir(),
+                Some(journal.height),
+                None,
+            );
+        }
     }
     timings.write_batch_archive_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
     let committed_tip = if !already_committed {
-        store.append_block_record(&journal.block)?;
+        if !suffix.as_ref().is_some_and(|s| s.block) {
+            store.append_block_record(&journal.block)?;
+        }
         let next_tip = chain_tip_after_delta(&chain_tip, journal)?;
         store.write_chain_tip(&next_tip)?;
+        if !check_existing_suffix {
+            crate::crash_injection::cut("C6b-tip", store.data_dir(), Some(journal.height), None);
+        }
         next_tip
     } else {
         chain_tip.clone()

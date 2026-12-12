@@ -1787,9 +1787,26 @@ pub fn verify_finalized_checkpoint(
             "finalized checkpoint archived payload hash mismatch",
         ));
     }
-    verify_archived_payload(&genesis, checkpoint, archive_entry)?;
-
     let governance = store.read_governance()?;
+    if checkpoint.header.batch_kind == "shielded"
+        && governance.pq_quota_active_at(
+            &genesis.chain_id,
+            &genesis_hash(&genesis),
+            genesis.protocol_version,
+            checkpoint.header.height,
+        )
+    {
+        block_replay_wallet::verify_archived_payload_with_state(
+            &genesis,
+            checkpoint,
+            archive_entry,
+            &governance,
+            &store.read_shielded()?,
+        )?;
+    } else {
+        verify_archived_payload(&genesis, checkpoint, archive_entry)?;
+    }
+
     let next_height = checkpoint
         .header
         .height

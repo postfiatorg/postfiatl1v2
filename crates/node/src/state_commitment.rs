@@ -144,6 +144,34 @@ pub(crate) fn ordered_history_state_root(
     bridge: &BridgeState,
     ledger_engine_root: Option<&[u8; 48]>,
 ) -> io::Result<String> {
+    let inner = ordered_history_inner_root(
+        genesis,
+        governance,
+        ledger,
+        ordered_history,
+        shielded,
+        bridge,
+        ledger_engine_root,
+    )?;
+    pq_post_root(
+        genesis,
+        &genesis_hash(genesis),
+        governance,
+        shielded,
+        ordered_history.count,
+        inner,
+    )
+}
+
+fn ordered_history_inner_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_history: &postfiat_storage::OrderedHistoryCommitment,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    ledger_engine_root: Option<&[u8; 48]>,
+) -> io::Result<String> {
     #[cfg(test)]
     BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
@@ -778,6 +806,48 @@ fn replicated_state_root_with_options(
     include_non_nav_spread_in_supply_check: bool,
     enforce_issued_asset_supply_caps: bool,
 ) -> io::Result<String> {
+    let inner = replicated_inner_root_with_options(
+        genesis,
+        governance,
+        ledger,
+        ordered_batches,
+        shielded,
+        bridge,
+        commit_complete_nav_state,
+        commit_nav_profile_sp1_fields,
+        legacy_vault_bridge_domainless_withdrawal_packets,
+        legacy_vault_bridge_deposit_attestation_fields,
+        pre_age_release_finality_commitments,
+        pre_age_release_campaign_commitments,
+        include_non_nav_spread_in_supply_check,
+        enforce_issued_asset_supply_caps,
+    )?;
+    pq_post_root(
+        genesis,
+        &genesis_hash(genesis),
+        governance,
+        shielded,
+        ordered_batches.len() as u64,
+        inner,
+    )
+}
+
+fn replicated_inner_root_with_options(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_batches: &[String],
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    commit_complete_nav_state: bool,
+    commit_nav_profile_sp1_fields: bool,
+    legacy_vault_bridge_domainless_withdrawal_packets: bool,
+    legacy_vault_bridge_deposit_attestation_fields: bool,
+    pre_age_release_finality_commitments: bool,
+    pre_age_release_campaign_commitments: bool,
+    include_non_nav_spread_in_supply_check: bool,
+    enforce_issued_asset_supply_caps: bool,
+) -> io::Result<String> {
     assert_genesis_commitment_inventory_complete(genesis);
     if enforce_issued_asset_supply_caps {
         verify_global_issued_asset_supply_caps_with_non_nav_spread(
@@ -823,6 +893,78 @@ fn replicated_state_root_with_options(
     append_shielded_state(&mut state_bytes, shielded);
     append_bridge_state(&mut state_bytes, bridge);
     Ok(hash_hex("postfiat.replicated_state.v1", &state_bytes))
+}
+
+/// Recompute the unwrapped commitment independently for checkpoint checks
+/// and for diagnosing an omitted pricing wrapper during replay.
+pub(super) fn replicated_inner_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered: &[String],
+    history: Option<&postfiat_storage::OrderedHistoryCommitment>,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+) -> io::Result<String> {
+    if let Some(history) = history {
+        #[cfg(feature = "keyed-ledger")]
+        if genesis.ledger_engine_activation_height.is_some() {
+            let root = crate::keyed_ledger::wrapped_ledger_root(genesis, ledger)?;
+            return ordered_history_inner_root(
+                genesis,
+                governance,
+                ledger,
+                history,
+                shielded,
+                bridge,
+                Some(&root),
+            );
+        }
+        return ordered_history_inner_root(
+            genesis, governance, ledger, history, shielded, bridge, None,
+        );
+    }
+    replicated_inner_root_with_options(
+        genesis, governance, ledger, ordered, shielded, bridge, true, true, false, false, false,
+        false, true, true,
+    )
+}
+
+fn pq_post_root(
+    genesis: &Genesis,
+    hash: &str,
+    governance: &GovernanceState,
+    shielded: &ShieldedState,
+    height: u64,
+    inner: String,
+) -> io::Result<String> {
+    use postfiat_execution::pq_proof_quota::{
+        advance_pq_pricing_for_accepted_block, recover_pq_pricing,
+    };
+    use postfiat_types::pq_proof_quota::PqBlockMeter;
+    if !governance.pq_pricing_active_at(&genesis.chain_id, hash, genesis.protocol_version, height) {
+        return Ok(inner);
+    }
+    let parent =
+        recover_pq_pricing(genesis, hash, governance, shielded, height).map_err(invalid_data)?;
+    let meter = PqBlockMeter {
+        pq_verify_units: shielded
+            .pq_pool_v1
+            .as_ref()
+            .map_or(0, |p| p.indexes.accepted_units(height)),
+        ..Default::default()
+    };
+    advance_pq_pricing_for_accepted_block(
+        parent.as_ref(),
+        genesis,
+        hash,
+        governance,
+        height,
+        &meter,
+        &inner,
+    )
+    .map(|(_, root)| root)
+    .map_err(invalid_data)
 }
 
 pub(super) fn verify_global_issued_asset_supply_caps(

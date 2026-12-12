@@ -559,8 +559,17 @@ fn validate_rbc_signature_hex(signature_hex: &str) -> Result<(), String> {
     if signature_hex.is_empty() {
         return Err("Cobalt message signature must be nonempty".to_string());
     }
-    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN && ![postfiat_types::validator_profile::ACTIVE, postfiat_types::validator_profile::EMERGENCY].into_iter().any(|s|
-        signature_hex.len() == 2*s.signature_len() && postfiat_types::validator_profile::signer_scheme(s.algorithm_id()).is_ok()) {
+    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN
+        && ![
+            postfiat_types::validator_profile::ACTIVE,
+            postfiat_types::validator_profile::EMERGENCY,
+        ]
+        .into_iter()
+        .any(|s| {
+            signature_hex.len() == 2 * s.signature_len()
+                && postfiat_types::validator_profile::signer_scheme(s.algorithm_id()).is_ok()
+        })
+    {
         return Err("Cobalt signature exceeds maximum hex length".to_string());
     }
     if !signature_hex.len().is_multiple_of(2) || !is_lower_hex(signature_hex) {
@@ -1177,10 +1186,7 @@ fn validate_dabc_ratified_amendment_anchor(
         return Err("DABC ratified amendment domain mismatch".to_string());
     }
     validate_hash_hex("DABC ratified registry root", &ratified.registry_root)?;
-    validate_hash_hex(
-        "DABC ratified trust graph root",
-        &ratified.trust_graph_root,
-    )?;
+    validate_hash_hex("DABC ratified trust graph root", &ratified.trust_graph_root)?;
     if ratified.sequence == 0 {
         return Err("DABC ratified amendment sequence must be nonzero".to_string());
     }
@@ -1457,6 +1463,17 @@ pub fn verify_governance_amendment(
     domain: &CobaltDomain,
     amendment: &GovernanceAmendment,
 ) -> Result<(), String> {
+    if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
+        validate_domain_amendment_kind(domain, &amendment.kind)?;
+        if amendment.chain_id != domain.chain_id
+            || amendment.genesis_hash != domain.genesis_hash
+            || amendment.protocol_version != domain.protocol_version
+        {
+            return Err("pq_governance_domain".into());
+        }
+        postfiat_types::pq_proof_quota::validate_quota_lifecycle(amendment)
+            .map_err(|e| e.to_string())?;
+    }
     validate_domain(domain)?;
     if amendment.chain_id != domain.chain_id
         || amendment.genesis_hash != domain.genesis_hash
@@ -1494,16 +1511,24 @@ pub fn verify_governance_amendment(
         .into());
     }
     // The minimum-withdrawal kind exists from the second release only.
-    if second && amendment.kind.starts_with(postfiat_types::solana_exit::MIN_WITHDRAWAL) {
+    if second
+        && amendment
+            .kind
+            .starts_with(postfiat_types::solana_exit::MIN_WITHDRAWAL)
+    {
         postfiat_types::solana_exit::minimum_withdrawal(&amendment.kind)?;
-    } else if second && amendment.kind.starts_with(postfiat_types::solana_exit::REFUND) {
+    } else if second
+        && amendment
+            .kind
+            .starts_with(postfiat_types::solana_exit::REFUND)
+    {
         postfiat_types::solana_exit::refund_fields(&amendment.kind)?;
     } else if postfiat_types::pq_rehearsal_domain(&domain.chain_id, &domain.genesis_hash)
         && postfiat_types::pq_fee_governance_kind(&amendment.kind)
     {
         // Allowed on the PQ rehearsal domain.
     } else {
-        validate_amendment_kind(&amendment.kind)?;
+        validate_domain_amendment_kind(domain, &amendment.kind)?;
     }
     validate_amendment_value(&amendment.kind, amendment.value)?;
     let lifecycle = GovernanceAmendmentLifecycle {
@@ -1708,7 +1733,8 @@ fn safety_witness_intersections(
 
 fn sorted_intersection(left: &[String], right: &[String]) -> Vec<String> {
     let left: BTreeSet<&str> = left.iter().map(String::as_str).collect();
-    right.iter()
+    right
+        .iter()
         .filter(|validator| left.contains(validator.as_str()))
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -1748,6 +1774,13 @@ fn build_cobalt_safety_witness_report(
 }
 
 fn validate_domain_amendment_kind(domain: &CobaltDomain, kind: &str) -> Result<(), String> {
+    if postfiat_types::is_pq_quota_governance_kind(kind) {
+        return if postfiat_types::pq_rehearsal_domain(&domain.chain_id, &domain.genesis_hash) {
+            Ok(())
+        } else {
+            Err("pq_governance_domain".into())
+        };
+    }
     if postfiat_types::pq_rehearsal_domain(&domain.chain_id, &domain.genesis_hash)
         && postfiat_types::pq_fee_governance_kind(kind)
     {
@@ -1792,7 +1825,12 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
             .map(|_| ())
             .ok_or_else(|| postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING.to_string());
     }
-    if matches!(kind, postfiat_types::solana_exit::OPEN | postfiat_types::solana_exit::CLOSE | postfiat_types::solana_exit::RETIRE) {
+    if matches!(
+        kind,
+        postfiat_types::solana_exit::OPEN
+            | postfiat_types::solana_exit::CLOSE
+            | postfiat_types::solana_exit::RETIRE
+    ) {
         return Ok(());
     }
     if kind.starts_with(postfiat_types::solana_exit::PAID) {
@@ -1839,7 +1877,10 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         {
             return Ok(());
         }
-        return Err("FastPay recovery governance kind must bind one lowercase 48-byte payload hash".to_string());
+        return Err(
+            "FastPay recovery governance kind must bind one lowercase 48-byte payload hash"
+                .to_string(),
+        );
     }
     if let Some(payload_hash) = kind.strip_prefix(FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1) {
         if payload_hash.len() == 96
@@ -1849,7 +1890,10 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         {
             return Ok(());
         }
-        return Err("FastSwap bootstrap governance kind must bind one lowercase 48-byte payload hash".to_string());
+        return Err(
+            "FastSwap bootstrap governance kind must bind one lowercase 48-byte payload hash"
+                .to_string(),
+        );
     }
     if kind.starts_with(&format!(
         "{}:",
@@ -1857,9 +1901,9 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
     )) {
         return postfiat_types::validate_asset_orchard_egress_policy_kind(kind);
     }
-    if let Some(route) = kind.strip_prefix(&format!(
-        "{GOVERNANCE_VAULT_BRIDGE_ROUTE_KIND_PREFIX_V1}:"
-    )) {
+    if let Some(route) =
+        kind.strip_prefix(&format!("{GOVERNANCE_VAULT_BRIDGE_ROUTE_KIND_PREFIX_V1}:"))
+    {
         let Some((asset_id, manifest_hash)) = route.split_once(':') else {
             return Err(
                 "vault bridge route governance kind must bind an asset and manifest hash"
@@ -1876,11 +1920,12 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
             manifest_hash.split_once(":arc-bootstrap-v2:")
         {
             if !canonical_hash(bootstrap) {
-                return Err("Arc route governance kind must bind a lowercase bootstrap hash".to_string());
+                return Err(
+                    "Arc route governance kind must bind a lowercase bootstrap hash".to_string(),
+                );
             }
             profile
-        } else if let Some((profile, bootstrap)) =
-            manifest_hash.split_once(":beacon-bootstrap-v2:")
+        } else if let Some((profile, bootstrap)) = manifest_hash.split_once(":beacon-bootstrap-v2:")
         {
             // An Ethereum beacon anchor is bound into the kind the same way the
             // Arc bootstrap is, so the validators sign over the anchor rather
@@ -1959,6 +2004,10 @@ fn validate_amendment_value(kind: &str, value: u32) -> Result<(), String> {
     if kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX) && value == 0 {
         return Err(postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING.to_string());
     }
+    if postfiat_types::is_pq_quota_governance_kind(kind) {
+        return postfiat_types::pq_proof_quota::validate_quota_value(kind, value)
+            .map_err(|e| e.to_string());
+    }
     if let Some((code, message)) = postfiat_types::external_lane_amendment_refusal(kind, value) {
         return Err(format!("{code}: {message}"));
     }
@@ -1994,9 +2043,7 @@ fn validate_amendment_value(kind: &str, value: u32) -> Result<(), String> {
     ) {
         return match value {
             0 | 1 => Ok(()),
-            _ => Err(format!(
-                "{kind} amendment value must be 0 or 1"
-            )),
+            _ => Err(format!("{kind} amendment value must be 0 or 1")),
         };
     }
     if value == 0

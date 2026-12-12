@@ -176,6 +176,12 @@ pub fn create_consensus_v2_proposal_for_block(
     let mut signature = signature_shell(&key);
     signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_PROPOSAL_CONTEXT, &message)?);
+    crate::crash_injection::cut(
+        "C2c",
+        data_dir,
+        Some(proposal.round.height),
+        Some(proposal.round.view),
+    );
     validators
         .set_proposal_signature(&mut proposal, signature)
         .map_err(ordering_error)?;
@@ -322,6 +328,7 @@ pub fn create_consensus_v2_prepare_vote(
         &graph,
         |authorized_domain, authorized_validators, _| {
             sign_consensus_v2_vote(
+                data_dir,
                 key_file,
                 validator_id,
                 authorized_domain.clone(),
@@ -367,6 +374,7 @@ pub fn create_consensus_v2_precommit_vote(
         prepare_qc,
         |authorized_domain, authorized_validators, _| {
             sign_consensus_v2_vote(
+                data_dir,
                 key_file,
                 validator_id,
                 authorized_domain.clone(),
@@ -728,6 +736,7 @@ fn check_signer_key(
 }
 
 fn sign_consensus_v2_vote(
+    data_dir: &Path,
     key_file: &Path,
     validator_id: &str,
     domain: postfiat_types::ConsensusV2Domain,
@@ -751,6 +760,9 @@ fn sign_consensus_v2_vote(
     let message = consensus_v2_vote_signing_bytes(&vote).map_err(ordering_error)?;
     vote.signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_VOTE_CONTEXT, &message)?);
+    if phase == ConsensusV2Phase::Prepare {
+        crate::crash_injection::cut("C2b", data_dir, Some(round.height), Some(round.view));
+    }
     verify_consensus_v2_vote(&vote.domain, validators, &vote).map_err(ordering_error)?;
     Ok(vote)
 }

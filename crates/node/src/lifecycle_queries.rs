@@ -230,6 +230,8 @@ pub(super) struct LocalProofLatencyMetrics {
     schema: String,
     last_verify_micros: u64,
     last_observed_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<PqProofLatencyMetrics>,
 }
 
 pub(super) fn record_local_proof_verify_latency(
@@ -262,16 +264,10 @@ pub(super) fn record_local_proof_verify_latency(
             .as_millis(),
     )
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "system clock overflow"))?;
-    let report = LocalProofLatencyMetrics {
-        schema: PROOF_LATENCY_METRICS_SCHEMA.to_string(),
-        last_verify_micros,
-        last_observed_unix_ms,
-    };
-    let json = serde_json::to_string_pretty(&report).map_err(invalid_data)?;
-    atomic_write(
-        store.data_dir().join(PROOF_LATENCY_METRICS_FILE),
-        format!("{json}\n"),
-    )
+    update_proof_metrics(store, |v| {
+        v["last_verify_micros"] = last_verify_micros.into();
+        v["last_observed_unix_ms"] = last_observed_unix_ms.into();
+    })
 }
 
 fn read_local_proof_latency_metrics(store: &NodeStore) -> io::Result<ProofMetrics> {
@@ -6734,3 +6730,329 @@ pub fn fastpay_admission_export(data_dir: &Path) -> io::Result<FastPayAdmissionF
 // Keep the included history test module after every production item in this
 // module so strict Clippy can enforce the same module layout as ordinary files.
 include!("history.rs");
+
+use postfiat_types::pq_proof_quota::{PqBlockQuota, PqFeeQuote, PqQuotaError};
+pub const PQ_OPERATOR_POLICY_REPORT_SCHEMA: &str = "postfiat-pq-operator-policy-v1";
+pub const PQ_FEE_RESOURCE_POLICY_REPORT_SCHEMA: &str = "postfiat-pq-fee-resource-policy-v1";
+pub const DEFAULT_PQ_ADMISSION_VERIFIER_TIMEOUT_MS: u64 = 5000;
+pub const MIN_PQ_ADMISSION_VERIFIER_TIMEOUT_MS: u64 = 500;
+pub const MAX_PQ_ADMISSION_VERIFIER_TIMEOUT_MS: u64 = 30000;
+pub const DEFAULT_PQ_CONSENSUS_WATCHDOG_WARN_MS: u64 = 1500;
+pub const MIN_PQ_CONSENSUS_WATCHDOG_WARN_MS: u64 = 1;
+pub const MAX_PQ_CONSENSUS_WATCHDOG_WARN_MS: u64 = 15000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PqOperatorPolicyOverrides {
+    pub consensus_max_verifiers: Option<u64>,
+    pub admission_max_verifiers: Option<u64>,
+    pub admission_verifier_timeout_ms: Option<u64>,
+    pub consensus_watchdog_warn_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EffectivePqOperatorPolicy {
+    pub available_parallelism: u64,
+    pub consensus_max_verifiers: u64,
+    pub admission_max_verifiers: u64,
+    pub admission_verifier_timeout_ms: u64,
+    pub consensus_watchdog_warn_ms: u64,
+    pub cache_entries_limit: u64,
+    pub admission_enabled: bool,
+    #[serde(skip)]
+    overrides: PqOperatorPolicyOverrides,
+}
+impl EffectivePqOperatorPolicy {
+    /// Keep the original validated settings across a decrease and later increase.
+    pub fn for_quota(self, quota: PqBlockQuota) -> Result<Self, PqQuotaError> {
+        let mut o = self.overrides;
+        let p = quota.max_pq_proofs_per_block;
+        o.consensus_max_verifiers = o.consensus_max_verifiers.map(|n| n.min(p));
+        o.admission_max_verifiers = o.admission_max_verifiers.map(|n| n.min((p / 2).max(1)));
+        let mut policy = resolve_pq_operator_policy(self.available_parallelism, quota, o)?;
+        policy.overrides = self.overrides;
+        Ok(policy)
+    }
+}
+pub fn resolve_pq_operator_policy(
+    available_parallelism: u64,
+    quota: PqBlockQuota,
+    overrides: PqOperatorPolicyOverrides,
+) -> Result<EffectivePqOperatorPolicy, PqQuotaError> {
+    let cpu = available_parallelism.max(1);
+    let p = quota.max_pq_proofs_per_block;
+    let a = (p / 2).max(1);
+    let consensus = overrides
+        .consensus_max_verifiers
+        .unwrap_or((cpu / 2).max(1).min(p));
+    let admission = overrides
+        .admission_max_verifiers
+        .unwrap_or((cpu / 4).clamp(1, 2).min(a));
+    let timeout = overrides
+        .admission_verifier_timeout_ms
+        .unwrap_or(DEFAULT_PQ_ADMISSION_VERIFIER_TIMEOUT_MS);
+    let watchdog = overrides
+        .consensus_watchdog_warn_ms
+        .unwrap_or(DEFAULT_PQ_CONSENSUS_WATCHDOG_WARN_MS);
+    if !(1..=16).contains(&p)
+        || !(1..=p).contains(&consensus)
+        || !(1..=a).contains(&admission)
+        || !(MIN_PQ_ADMISSION_VERIFIER_TIMEOUT_MS..=MAX_PQ_ADMISSION_VERIFIER_TIMEOUT_MS)
+            .contains(&timeout)
+        || !(MIN_PQ_CONSENSUS_WATCHDOG_WARN_MS..=MAX_PQ_CONSENSUS_WATCHDOG_WARN_MS)
+            .contains(&watchdog)
+    {
+        return Err(PqQuotaError::PolicyInvalid);
+    }
+    Ok(EffectivePqOperatorPolicy {
+        available_parallelism: cpu,
+        consensus_max_verifiers: consensus,
+        admission_max_verifiers: admission,
+        admission_verifier_timeout_ms: timeout,
+        consensus_watchdog_warn_ms: watchdog,
+        cache_entries_limit: 4 * p,
+        admission_enabled: cpu > 1,
+        overrides,
+    })
+}
+
+static PQ_POLICY: std::sync::OnceLock<EffectivePqOperatorPolicy> = std::sync::OnceLock::new();
+pub(super) fn pq_runtime_policy(
+    q: PqBlockQuota,
+    quota_active: bool,
+) -> Result<EffectivePqOperatorPolicy, PqQuotaError> {
+    if let Some(policy) = PQ_POLICY.get() {
+        return policy.for_quota(q);
+    }
+    let mut policy = resolve_pq_operator_policy(pq_cpus(), q, Default::default())?;
+    // Local legacy simulation has no validator worker to reserve a CPU for.
+    policy.admission_enabled |= !quota_active;
+    Ok(policy)
+}
+fn pq_cpus() -> u64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PqPolicySnapshot {
+    pub chain_id: String,
+    pub genesis_hash: String,
+    pub protocol: u32,
+    pub finalized_height: u64,
+    pub candidate_height: u64,
+    #[serde(flatten)]
+    pub quota: PqBlockQuota,
+    pub quota_active: bool,
+    pub pricing_active: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct PqOperatorPolicyReport {
+    pub schema: &'static str,
+    #[serde(flatten)]
+    pub snapshot: PqPolicySnapshot,
+    #[serde(flatten)]
+    pub policy: EffectivePqOperatorPolicy,
+    pub max_pending_bytes: u64,
+    pub max_pending_bytes_per_peer: u64,
+    pub queue_lifetime_blocks: u64,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct PqFeeResourcePolicyReport {
+    pub schema: &'static str,
+    #[serde(flatten)]
+    pub snapshot: PqPolicySnapshot,
+    pub internal_units: u64,
+    pub shield_units: u64,
+    pub exit_units: u64,
+    pub account_limit: u64,
+    pub frame_limit_bytes: u64,
+    pub batch_limit_bytes: u64,
+    pub epoch_blocks: u64,
+    pub grace_blocks: u64,
+    pub reserved_exit_proofs: u64,
+    #[serde(flatten)]
+    pub quote: PqFeeQuote,
+}
+fn pq_policy_snapshot(
+    s: &crate::asset_orchard_pricing_reads::FinalizedPairSnapshot,
+) -> io::Result<PqPolicySnapshot> {
+    let chain_id = s.genesis.chain_id.clone();
+    let genesis_hash = genesis_hash(&s.genesis);
+    let protocol = s.genesis.protocol_version;
+    let candidate_height = s
+        .tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
+    let quota_active =
+        s.governance
+            .pq_quota_active_at(&chain_id, &genesis_hash, protocol, candidate_height);
+    let pricing_active =
+        s.governance
+            .pq_pricing_active_at(&chain_id, &genesis_hash, protocol, candidate_height);
+    let quota = s
+        .governance
+        .pq_block_quota_at(&chain_id, &genesis_hash, protocol, candidate_height)
+        .map_err(invalid_data)?;
+    Ok(PqPolicySnapshot {
+        chain_id,
+        genesis_hash,
+        protocol,
+        finalized_height: s.tip.height,
+        candidate_height,
+        quota,
+        quota_active,
+        pricing_active,
+    })
+}
+pub fn build_pq_operator_policy_report(
+    path: &Path,
+    overrides: PqOperatorPolicyOverrides,
+) -> io::Result<PqOperatorPolicyReport> {
+    let snapshot = pq_policy_snapshot(
+        &crate::asset_orchard_pricing_reads::read_finalized_pair_snapshot(path)?,
+    )?;
+    let mut policy =
+        resolve_pq_operator_policy(pq_cpus(), snapshot.quota, overrides).map_err(invalid_data)?;
+    policy.admission_enabled |= !snapshot.quota_active && PQ_POLICY.get().is_none();
+    Ok(PqOperatorPolicyReport {
+        schema: PQ_OPERATOR_POLICY_REPORT_SCHEMA,
+        snapshot,
+        policy,
+        max_pending_bytes: crate::private_action_admission::MAX_PENDING_BYTES as u64,
+        max_pending_bytes_per_peer: crate::private_action_admission::MAX_PENDING_BYTES_PER_PEER
+            as u64,
+        queue_lifetime_blocks: 64,
+    })
+}
+pub(super) fn pq_snapshot_quote(
+    s: &crate::asset_orchard_pricing_reads::FinalizedPairSnapshot,
+) -> io::Result<PqFeeQuote> {
+    use postfiat_execution::pq_proof_quota::*;
+    let snapshot = pq_policy_snapshot(s)?;
+    let h = snapshot.candidate_height;
+    let pricing = recover_pq_pricing(
+        &s.genesis,
+        &snapshot.genesis_hash,
+        &s.governance,
+        &s.shielded,
+        h,
+    )
+    .map_err(invalid_data)?;
+    effective_pq_fee_requirements_v1(
+        &s.governance,
+        h,
+        pricing.as_ref(),
+        s.governance.pq_congestion_pricing_v1_activation_height(
+            &snapshot.chain_id,
+            &snapshot.genesis_hash,
+            snapshot.protocol,
+        ),
+    )
+    .map_err(invalid_data)
+}
+pub fn build_pq_fee_resource_policy_report(path: &Path) -> io::Result<PqFeeResourcePolicyReport> {
+    use postfiat_types::pq_proof_quota::*;
+    let s = crate::asset_orchard_pricing_reads::read_finalized_pair_snapshot(path)?;
+    let snapshot = pq_policy_snapshot(&s)?;
+    Ok(PqFeeResourcePolicyReport {
+        schema: PQ_FEE_RESOURCE_POLICY_REPORT_SCHEMA,
+        reserved_exit_proofs: u64::from(snapshot.quota.max_pq_proofs_per_block >= 2),
+        snapshot,
+        internal_units: PQ_VERIFY_UNITS_INTERNAL,
+        shield_units: PQ_VERIFY_UNITS_SHIELD,
+        exit_units: PQ_VERIFY_UNITS_EXIT,
+        account_limit: consensus_artifacts::pq_account_limit(&s.genesis),
+        frame_limit_bytes: PQ_FRAME_LIMIT_BYTES,
+        batch_limit_bytes: PQ_BATCH_LIMIT_BYTES,
+        epoch_blocks: PQ_FEE_EPOCH_BLOCKS,
+        grace_blocks: PQ_FEE_GRACE_BLOCKS,
+        quote: pq_snapshot_quote(&s)?,
+    })
+}
+pub fn configure_pq_policy(
+    path: &Path,
+    flags: &[String],
+    install: bool,
+) -> Result<PqOperatorPolicyReport, String> {
+    let mut o = PqOperatorPolicyOverrides::default();
+    for (i, flag) in flags.iter().enumerate() {
+        let slot = match flag.as_str() {
+            "--pq-consensus-max-verifiers" => &mut o.consensus_max_verifiers,
+            "--pq-admission-max-verifiers" => &mut o.admission_max_verifiers,
+            "--pq-admission-verifier-timeout-ms" => &mut o.admission_verifier_timeout_ms,
+            "--pq-consensus-watchdog-warn-ms" => &mut o.consensus_watchdog_warn_ms,
+            _ => continue,
+        };
+        let value = flags
+            .get(i + 1)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .ok_or("pq_policy_invalid")?;
+        if slot.replace(value).is_some() {
+            return Err("pq_policy_invalid".into());
+        }
+    }
+    let report = build_pq_operator_policy_report(path, o).map_err(|e| e.to_string())?;
+    if install {
+        PQ_POLICY
+            .set(
+                report
+                    .policy
+                    .for_quota(report.snapshot.quota)
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|_| "pq_policy_invalid")?;
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqProofLatencyMetrics {
+    pub height: u64,
+    pub view: u64,
+    pub proofs: u64,
+    pub units: u64,
+    pub elapsed_ms: u64,
+    pub workers: u64,
+    pub cache_hits: u64,
+}
+pub fn pq_consensus_watchdog_alert(
+    policy: &EffectivePqOperatorPolicy,
+    metrics: PqProofLatencyMetrics,
+) -> Option<PqProofLatencyMetrics> {
+    (metrics.elapsed_ms >= policy.consensus_watchdog_warn_ms).then_some(metrics)
+}
+pub(super) fn record_local_pq_proof_verify_latency(
+    store: &NodeStore,
+    pq: PqProofLatencyMetrics,
+) -> io::Result<()> {
+    update_proof_metrics(store, |v| v["pq"] = serde_json::json!(pq))
+}
+fn update_proof_metrics(
+    store: &NodeStore,
+    update: impl FnOnce(&mut serde_json::Value),
+) -> io::Result<()> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| invalid_data(PqQuotaError::LocalUnavailable))?;
+    let path = store.data_dir().join(PROOF_LATENCY_METRICS_FILE);
+    let mut value: serde_json::Value = match read_json_file(&path, "proof latency metrics") {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            serde_json::json!({"schema":PROOF_LATENCY_METRICS_SCHEMA,"last_verify_micros":0,"last_observed_unix_ms":0})
+        }
+        Err(e) => return Err(e),
+    };
+    if value["schema"] != PROOF_LATENCY_METRICS_SCHEMA {
+        return Err(invalid_data("unsupported proof latency metrics schema"));
+    }
+    update(&mut value);
+    atomic_write(
+        path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&value).map_err(invalid_data)?
+        ),
+    )
+}

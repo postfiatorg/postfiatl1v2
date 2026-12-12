@@ -5750,7 +5750,9 @@ fn build_shielded_batch_proposal_with_timings(
     timings.read_shielded_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let batch = read_shielded_action_batch_file(batch_file)?;
+    let batch = consensus_artifacts::read_shielded_action_batch_file_for_chain(
+        store, &genesis, batch_file,
+    )?;
     timings.read_batch_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -5770,7 +5772,34 @@ fn build_shielded_batch_proposal_with_timings(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
     timings.chain_tip_ms = node_timing_elapsed_ms(stage_start);
+    let stage_start = std::time::Instant::now();
+    let (proposed_ordered_batches, ordered_history) =
+        proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
+    timings.read_ordered_batches_ms = node_timing_elapsed_ms(stage_start);
+    timings.duplicate_check_ms = 0.0;
 
+    let stage_start = std::time::Instant::now();
+    let _ = activate_due_validator_registry_updates_for_commit(
+        store,
+        &genesis,
+        &mut governance,
+        block_height,
+    )?;
+    timings.activation_ms = node_timing_elapsed_ms(stage_start);
+
+    consensus_artifacts::check_pq_shape(&genesis, &governance, block_height, &batch)?;
+    if let Some(effects) = supplied_fastpay_effects {
+        if consensus_artifacts::active_pq(&genesis, &governance, block_height, &batch) {
+            consensus_artifacts::check_pq_candidate(
+                &genesis,
+                &governance,
+                block_height,
+                &batch,
+                &shielded,
+                effects,
+            )?;
+        }
+    }
     crate::state_commitment::checkpoint_nav_parent(
         &store,
         &chain_tip,
@@ -5789,26 +5818,28 @@ fn build_shielded_batch_proposal_with_timings(
         false,
     )?;
 
-    let stage_start = std::time::Instant::now();
-    let (proposed_ordered_batches, ordered_history) =
-        proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
-    timings.read_ordered_batches_ms = node_timing_elapsed_ms(stage_start);
-    timings.duplicate_check_ms = 0.0;
-
-    let stage_start = std::time::Instant::now();
-    let _ = activate_due_validator_registry_updates_for_commit(
-        store,
+    consensus_artifacts::check_pq_candidate(
         &genesis,
-        &mut governance,
+        &governance,
         block_height,
+        &batch,
+        &shielded,
+        &fastpay_pre_state_effects,
     )?;
-    timings.activation_ms = node_timing_elapsed_ms(stage_start);
-
-    consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
     reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     pq_pool_state::precheck_batch(shielded.pq_pool_v1.as_ref(), &batch, block_height)
         .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, code))?;
-    verify_shielded_action_batch_id(&genesis, &batch)?;
+    let (_pins, mut metrics) = consensus_artifacts::verify_shielded_for_height(
+        &genesis,
+        &governance,
+        block_height,
+        &batch,
+        pq_payment_actions::PqWorkClass::Consensus,
+    )?;
+    if metrics.proofs > 0 {
+        metrics.view = view.unwrap_or(0);
+        let _ = crate::lifecycle_queries::record_local_pq_proof_verify_latency(store, metrics);
+    }
     reset_asset_orchard_private_egress_timings();
     reset_asset_orchard_private_egress_node_timings();
     let stage_start = std::time::Instant::now();

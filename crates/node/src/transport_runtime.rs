@@ -507,6 +507,12 @@ fn prepare_transport_batch_ack(
             .ok_or("certified delivery requires a certificate")?,
     )
     .map_err(|e| e.to_string())?;
+    let _ = postfiat_node::crash_vote_barrier(
+        "certified_delivery",
+        certificate.block_height,
+        0,
+        Some(&local_status.node_id),
+    );
     let store = postfiat_storage::NodeStore::new(data_dir);
     if store
         .read_chain_tip()
@@ -2418,10 +2424,7 @@ fn transport_request_store_and_status(
                 | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
         )
     {
-        return Err(format!(
-            "transport validator service schema `{kind}` is not supported"
-        )
-        .into());
+        return Err(format!("transport validator service schema `{kind}` is not supported").into());
     }
     #[cfg(feature = "keyed-ledger")]
     let check_publication = !skip_upfront_store_lease
@@ -2718,8 +2721,7 @@ fn handle_transport_validator_connection(
                 )?;
                 // A busy store passes; the session survives it once its sealed
                 // refusal went out in full.
-                if refusal.busy && in_session && written && stream.set_nonblocking(false).is_ok()
-                {
+                if refusal.busy && in_session && written && stream.set_nonblocking(false).is_ok() {
                     continue;
                 }
                 break;
@@ -4528,18 +4530,19 @@ fn handle_transport_block_vote_line(
             Ok::<_, String>(block_proposal)
         })
         .transpose()?;
-    let write_request_files = |timings: &mut TransportBlockVoteHandlingTimingReport| -> Result<(), String> {
-        let stage_start = Instant::now();
-        std::fs::write(&batch_file, envelope.batch_json.as_bytes())
-            .map_err(|error| format!("transport block vote batch write failed: {error}"))?;
-        timings.batch_file_write_ms = monotonic_elapsed_ms(stage_start);
+    let write_request_files =
+        |timings: &mut TransportBlockVoteHandlingTimingReport| -> Result<(), String> {
+            let stage_start = Instant::now();
+            std::fs::write(&batch_file, envelope.batch_json.as_bytes())
+                .map_err(|error| format!("transport block vote batch write failed: {error}"))?;
+            timings.batch_file_write_ms = monotonic_elapsed_ms(stage_start);
 
-        let stage_start = Instant::now();
-        std::fs::write(&proposal_file, envelope.proposal_json.as_bytes())
-            .map_err(|error| format!("transport block vote proposal write failed: {error}"))?;
-        timings.proposal_file_write_ms = monotonic_elapsed_ms(stage_start);
-        Ok(())
-    };
+            let stage_start = Instant::now();
+            std::fs::write(&proposal_file, envelope.proposal_json.as_bytes())
+                .map_err(|error| format!("transport block vote proposal write failed: {error}"))?;
+            timings.proposal_file_write_ms = monotonic_elapsed_ms(stage_start);
+            Ok(())
+        };
     let stage_start = Instant::now();
     let profile = postfiat_storage::NodeStore::try_new_read_only(data_dir)
         .and_then(|s| s.read_genesis())
@@ -4751,6 +4754,23 @@ fn handle_transport_block_vote_line(
     }
 
     let stage_start = Instant::now();
+    if let Some(ref v2_vote) = response.consensus_v2_vote {
+        let barrier_id = match v2_vote.phase {
+            postfiat_types::ConsensusV2Phase::Prepare => "prepare_reply",
+            postfiat_types::ConsensusV2Phase::Precommit => "precommit_reply",
+        };
+        if postfiat_node::crash_vote_barrier(
+            barrier_id,
+            v2_vote.round.height,
+            v2_vote.round.view,
+            Some(&v2_vote.validator),
+        ) == postfiat_node::CrashBarrierOutcome::Drop
+        {
+            return Err(format!(
+                "transport block vote response dropped by {barrier_id} crash barrier"
+            ));
+        }
+    }
     write_transport_frame(stream, &response_json)?;
     stream
         .flush()
@@ -6058,6 +6078,23 @@ fn transport_block_vote_request_with_retries(
     local_status: Option<&StatusReport>,
     phase: Option<&PeerVotePhase>,
 ) -> Result<TransportBlockVoteRequestReport, String> {
+    if let Some(ref v2) = consensus_v2 {
+        let barrier_id = match v2.phase {
+            postfiat_types::ConsensusV2Phase::Prepare => "prepare_request",
+            postfiat_types::ConsensusV2Phase::Precommit => "precommit_request",
+        };
+        if postfiat_node::crash_vote_barrier(
+            barrier_id,
+            v2.proposal.round.height,
+            v2.proposal.round.view,
+            Some(&to),
+        ) == postfiat_node::CrashBarrierOutcome::Drop
+        {
+            return Err(format!(
+                "transport block vote request to `{to}` dropped by {barrier_id} crash barrier"
+            ));
+        }
+    }
     if send_retries > MAX_TRANSPORT_SEND_RETRIES {
         return Err(format!(
             "--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
@@ -6397,6 +6434,12 @@ fn collect_consensus_v2_precommit_votes(
     let local_key_file = options.key_file.clone();
     let local_validator_id = local_status.node_id.clone();
     let local_vote_handle = std::thread::spawn(move || {
+        let _ = postfiat_node::crash_vote_barrier(
+            "local_precommit",
+            local_prepare_qc.round.height,
+            local_prepare_qc.round.view,
+            Some(&local_validator_id),
+        );
         create_consensus_v2_precommit_vote(
             &local_data_dir,
             &local_prepare_qc,
@@ -6405,13 +6448,12 @@ fn collect_consensus_v2_precommit_votes(
         )
         .map_err(|error| format!("local consensus v2 precommit failed: {error}"))
     });
-    let join_local_vote = |handle: std::thread::JoinHandle<
-        Result<postfiat_types::ConsensusV2Vote, String>,
-    >| {
-        handle
-            .join()
-            .map_err(|_| "local consensus v2 precommit thread panicked".to_string())?
-    };
+    let join_local_vote =
+        |handle: std::thread::JoinHandle<Result<postfiat_types::ConsensusV2Vote, String>>| {
+            handle
+                .join()
+                .map_err(|_| "local consensus v2 precommit thread panicked".to_string())?
+        };
     let quorum_early = options.allow_peer_failures || options.quorum_early_full_propagation;
     let phase = quorum_early.then(|| PeerVotePhase::start(options.vote_phase_deadline_ms));
     let precommit_request = |target: &str| {
@@ -6684,7 +6726,8 @@ fn committed_engine_heartbeat(
         chain_id: certification.chain_id.clone(),
         genesis_hash: certification.genesis_hash.clone(),
         protocol_version: certification.protocol_version,
-        fastpay_compact_filings: genesis.root_account_hash.is_some() && genesis.fastpay_compact_recovery_activation_height.is_some(),
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let heartbeat =
         postfiat_mempool_dag::build_heartbeat_batch(&domain, certification.block_height)

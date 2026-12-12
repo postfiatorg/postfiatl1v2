@@ -1,4 +1,8 @@
+#[path = "pq_transport.rs"]
+pub mod pq_transport;
 use super::*;
+use crate::pq_payment_actions::{PqPins, PqWorkClass};
+use postfiat_types::pq_proof_quota::{PqBlockMeter, PqBlockQuota, PqPricingState, PqQuotaError};
 #[path = "consensus_artifacts_compact.rs"]
 mod compact;
 pub(crate) use compact::check_transport_certificate_file;
@@ -2111,16 +2115,32 @@ pub fn build_atomic_shielded_action_batch(
     genesis: &Genesis,
     actions: Vec<ShieldedAction>,
 ) -> io::Result<ShieldedActionBatch> {
+    build_atomic_shielded_action_batch_for_quota(genesis, actions, PqBlockQuota::default())
+}
+
+pub fn build_atomic_shielded_action_batch_for_quota(
+    genesis: &Genesis,
+    actions: Vec<ShieldedAction>,
+    quota: PqBlockQuota,
+) -> io::Result<ShieldedActionBatch> {
     if actions.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "atomic shielded batch requires at least one action",
         ));
     }
-    if actions.len() > atomic_action_limit(&actions) {
+    let limit = if actions
+        .iter()
+        .all(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+    {
+        quota.max_pq_proofs_per_block.min(16) as usize
+    } else {
+        3
+    };
+    if actions.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "atomic shielded batch exceeds action limit (three ordinary or four PQ actions)",
+            "atomic shielded batch exceeds action limit (three ordinary or the effective PQ quota)",
         ));
     }
     for action in &actions {
@@ -2135,9 +2155,211 @@ pub fn build_atomic_shielded_action_batch(
     Ok(ShieldedActionBatch::new_atomic(batch_id, actions))
 }
 
-/// The current block header certifies one batch. Account across the complete
-/// iterator so additional batch framing cannot reset either consensus meter.
+pub(super) fn pq_account_limit(genesis: &Genesis) -> u64 {
+    u64::from(genesis.account_verification_units.map_or(
+        postfiat_types::root_accounts::DEFAULT_VERIFICATION_UNITS,
+        |n| n.get(),
+    ))
+}
+pub(super) fn quota_at(g: &Genesis, gov: &GovernanceState, h: u64) -> io::Result<PqBlockQuota> {
+    let hash = genesis_hash(g);
+    if gov.pq_quota_active_at(&g.chain_id, &hash, g.protocol_version, h) {
+        gov.pq_block_quota_at(&g.chain_id, &hash, g.protocol_version, h)
+            .map_err(invalid_data)
+    } else {
+        Ok(Default::default())
+    }
+}
+pub(super) fn active_pq(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> bool {
+    b.actions
+        .iter()
+        .any(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+        && gov.pq_quota_active_at(&g.chain_id, &genesis_hash(g), g.protocol_version, h)
+}
+
+pub(super) fn check_pq_block_with_pricing(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+    batches: &[ShieldedActionBatch],
+    pricing_state: Option<&PqPricingState>,
+    effects_encoded_bytes: u64,
+    anchored_effects_work: u64,
+    active_validator_count: u64,
+) -> io::Result<PqBlockMeter> {
+    use postfiat_execution::pq_proof_quota::*;
+    let hash = genesis_hash(genesis);
+    if !governance.pq_quota_active_at(&genesis.chain_id, &hash, genesis.protocol_version, height) {
+        check_legacy_pq_block(genesis, governance, height, batches)?;
+        return Ok(Default::default());
+    }
+    let view = PqValidationView {
+        genesis,
+        genesis_hash: &hash,
+        governance,
+        candidate_height: height,
+        active_validator_count,
+        effects_encoded_bytes,
+        anchored_effects_work,
+        account_work_limit: pq_account_limit(genesis),
+        pricing_state,
+    };
+    let meter = check_pq_block_v1(&view, batches).map_err(invalid_data)?;
+    if meter.proofs == 0 {
+        for a in batches.iter().flat_map(|b| &b.actions) {
+            check_pq_pool_owner(a)?
+        }
+    }
+    Ok(meter)
+}
+/// Compatibility path for legacy batches and the pricing activation block.
+/// Later priced PQ payments require authenticated parent pages. Call
+/// check_pq_candidate with the actual ShieldedState for those blocks.
 pub(super) fn check_pq_block<'a>(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    batches: impl IntoIterator<Item = &'a ShieldedActionBatch>,
+) -> io::Result<()> {
+    if !gov.pq_quota_active_at(&g.chain_id, &genesis_hash(g), g.protocol_version, h) {
+        return check_legacy_pq_block(g, gov, h, batches);
+    }
+    let mut iter = batches.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(());
+    };
+    if let Some(other) = iter.next() {
+        if [first, other]
+            .into_iter()
+            .chain(iter)
+            .any(|b| active_pq(g, gov, h, b))
+        {
+            return Err(invalid_data(PqQuotaError::MultipleBatches));
+        }
+        return Ok(());
+    }
+    if active_pq(g, gov, h, first)
+        && gov
+            .pq_congestion_pricing_v1_activation_height(
+                &g.chain_id,
+                &genesis_hash(g),
+                g.protocol_version,
+            )
+            .is_some_and(|start| h > start)
+    {
+        return Err(invalid_data(
+            "priced PQ block requires parent shielded state via check_pq_candidate",
+        ));
+    }
+    check_pq_block_with_pricing(
+        g,
+        gov,
+        h,
+        std::slice::from_ref(first),
+        None,
+        0,
+        0,
+        gov.active_validator_count.into(),
+    )
+    .map(|_| ())
+}
+
+pub(super) fn shielded_account_work_for_height(
+    gov: &GovernanceState,
+    g: &Genesis,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> Result<u64, PqQuotaError> {
+    let base = shielded_account_work(b);
+    if !active_pq(g, gov, h, b) {
+        return Ok(base);
+    }
+    b.actions.iter().try_fold(base, |sum, a| {
+        let ShieldedAction::PqPaymentV1(p) = a else {
+            return Ok(sum);
+        };
+        let mode = p.parts().map_err(|_| PqQuotaError::Encoding)?.0.mode;
+        sum.checked_add(postfiat_types::pq_proof_quota::weights(mode).1)
+            .ok_or(PqQuotaError::MeterOverflow)
+    })
+}
+
+pub(super) fn check_pq_candidate(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<PqBlockMeter> {
+    if !active_pq(g, gov, h, b) {
+        check_pq_block(g, gov, h, [b])?;
+        return Ok(Default::default());
+    }
+    let pricing = postfiat_execution::pq_proof_quota::recover_pq_pricing(
+        g,
+        &genesis_hash(g),
+        gov,
+        shielded,
+        h,
+    )
+    .map_err(invalid_data)?;
+    check_pq_effects(g, gov, h, b, pricing.as_ref(), effects)
+}
+
+pub(super) fn check_pq_effects(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    pricing: Option<&PqPricingState>,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<PqBlockMeter> {
+    use postfiat_types::FastPayCertificateV1;
+    let bytes = if effects.is_empty() {
+        0
+    } else {
+        u64::try_from(serde_json::to_vec(effects).map_err(invalid_data)?.len())
+            .map_err(invalid_data)?
+    };
+    let mut work = 0u64;
+    for effect in effects {
+        let (owner, votes) = match effect
+            .certificate
+            .as_ref()
+            .ok_or_else(|| invalid_data(PqQuotaError::StateRejected))?
+        {
+            FastPayCertificateV1::Transfer(c) => (c.owner_signature_hex.len(), c.votes.len()),
+            FastPayCertificateV1::Unwrap(c) => (c.owner_signature_hex.len(), c.votes.len()),
+        };
+        work = work
+            .checked_add(postfiat_mempool_dag::direct_owner_work(owner))
+            .and_then(|w| w.checked_add(u64::try_from(votes).ok()?))
+            .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
+    }
+    let meter = check_pq_block_with_pricing(
+        g,
+        gov,
+        h,
+        std::slice::from_ref(b),
+        pricing,
+        bytes,
+        work,
+        gov.active_validator_count.into(),
+    )?;
+    if meter.proofs > 0 {
+        let payload = shielded_account_work_for_height(gov, g, h, b).map_err(invalid_data)?;
+        crate::account_block_budget::check_total(g, work, payload)
+            .map_err(|_| invalid_data(PqQuotaError::AccountBudget))?;
+    }
+    Ok(meter)
+}
+pub(super) fn check_legacy_pq_block<'a>(
     genesis: &Genesis,
     governance: &GovernanceState,
     height: u64,
@@ -2216,105 +2438,128 @@ pub(super) fn check_pq_block<'a>(
     Ok(())
 }
 
-pub(super) fn verify_development_pq_payments(
+pub(super) fn verify_development_pq_payments_for_height(
     genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
     batch: &ShieldedActionBatch,
-) -> io::Result<()> {
-    let payments: Vec<&postfiat_types::pq_payment::PqPayment> = batch
+    work_class: PqWorkClass,
+) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
+    let quota = quota_at(genesis, governance, height)?;
+    let payments: Vec<_> = batch
         .actions
         .iter()
         .filter_map(|a| match a {
-            ShieldedAction::PqPaymentV1(payment) => Some(payment),
+            ShieldedAction::PqPaymentV1(p) => Some(p),
             _ => None,
         })
         .collect();
-    if payments.len() > postfiat_types::PQ_REHEARSAL_PROOFS {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "pq_block_limit"));
+    if payments.len() > quota.max_pq_proofs_per_block as usize {
+        return Err(invalid_data(PqQuotaError::BlockLimit));
     }
     if payments.is_empty() {
-        return Ok(());
+        return Ok((pq_payment_actions::pin(vec![]), Default::default()));
     }
+    let quota_active = active_pq(genesis, governance, height, batch);
     let hash = genesis_hash(genesis);
     if !postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &hash) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PQ L1 profile is restricted to enabled PQ domains",
-        ));
+        return Err(if quota_active {
+            invalid_data(PqQuotaError::SettlementInactive)
+        } else {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PQ L1 profile is restricted to enabled PQ domains",
+            )
+        });
     }
-    let genesis_bytes: [u8; 48] = hex_to_bytes(&hash)
-        .map_err(invalid_data)?
-        .try_into()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid genesis hash length"))?;
     let chain = postfiat_types::pq_payment::Chain {
         id: &genesis.chain_id,
-        genesis: genesis_bytes,
+        genesis: hex_to_bytes(&hash)
+            .map_err(invalid_data)?
+            .try_into()
+            .map_err(|_| invalid_data(PqQuotaError::LocalUnavailable))?,
         protocol: genesis.protocol_version,
     };
-    // Run cheap encoding and exit-policy checks on every payment before proof verification.
+    let mut units = 0u64;
     for payment in &payments {
-        let (_, _, inner) = payment
+        let (terms, _, inner) = payment
             .parts()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if inner[64..72] != [0; 8] {
+            .map_err(|_| invalid_data(PqQuotaError::Encoding))?;
+        postfiat_privacy_binius::l1_public_statement(payment)
+            .map_err(|_| invalid_data(PqQuotaError::Encoding))?;
+        if terms.mode == postfiat_types::pq_payment::Mode::Exit {
             let address = format!("pf{}", bytes_to_hex(&inner[84..104]));
-            if let Some((_, reason)) = postfiat_execution::destination_address_rejection_for_genesis(
+            if postfiat_execution::destination_address_rejection_for_genesis(
                 genesis,
                 &[("pq_exit", &address)],
-            ) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            )
+            .is_some()
+                || (address == postfiat_execution::FEE_COLLECTOR_ADDRESS && quota_active)
+            {
+                return Err(invalid_data(PqQuotaError::RecipientPolicy));
             }
         }
+        units = units
+            .checked_add(postfiat_types::pq_proof_quota::weights(terms.mode).0)
+            .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
     }
-    if payments.len() == 1 {
-        pq_payment_actions::verify_statement(payments[0], chain).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("PQ L1 verification failed: {e:?}"),
-            )
-        })?;
-        return Ok(());
-    }
-    // Verify up to PQ_REHEARSAL_PROOFS (4) proofs in parallel across scoped OS threads
-    // with cooperative early-abort: if any proof fails, siblings abort before heavy work.
-    let abort = std::sync::atomic::AtomicBool::new(false);
-    let results: Vec<Result<_, _>> = std::thread::scope(|scope| {
-        let abort_ref = &abort;
-        let handles: Vec<_> = payments
+    let policy =
+        crate::lifecycle_queries::pq_runtime_policy(quota, quota_active).map_err(invalid_data)?;
+    pq_payment_actions::verify_group(&payments, chain, work_class, policy, height, units).map_err(
+        |e| {
+            if quota_active || e != PqQuotaError::InvalidProof {
+                invalid_data(e)
+            } else {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("PQ L1 verification failed: {e}"),
+                )
+            }
+        },
+    )
+}
+
+pub(super) fn check_pq_shape(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if active_pq(g, gov, h, b) {
+        if !b.atomic {
+            return Err(invalid_data(PqQuotaError::AtomicBatchRequired));
+        }
+        if !b
+            .actions
             .iter()
-            .map(|payment| {
-                scope.spawn(move || {
-                    let res = pq_payment_actions::verify_statement_abortable(
-                        payment,
-                        chain,
-                        Some(abort_ref),
-                    );
-                    if res.is_err() {
-                        abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    res
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().map_err(|_| {
-                    io::Error::new(io::ErrorKind::Other, "PQ verifier worker thread panicked")
-                })
-            })
-            .collect()
-    });
-    for result in results {
-        result?.map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("PQ L1 verification failed: {e:?}"),
-            )
-        })?;
+            .all(|a| matches!(a, ShieldedAction::PqPaymentV1(_)))
+        {
+            return Err(invalid_data(PqQuotaError::MixedBatch));
+        }
     }
     Ok(())
 }
 
+/// The v1 caller has already checked the complete logical batch ID in the
+/// height-aware meter. Preserve legacy shape, ID and domain rules otherwise.
+pub(super) fn verify_shielded_for_height(
+    g: &Genesis,
+    gov: &GovernanceState,
+    h: u64,
+    b: &ShieldedActionBatch,
+    class: PqWorkClass,
+) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
+    pq_payment_fixture::check_batch_domain(g, b)?;
+    check_pq_shape(g, gov, h, b)?;
+    if !active_pq(g, gov, h, b) && g.root_account_hash.is_some() {
+        crate::account_block_budget::check_total(g, 0, shielded_account_work(b))?;
+    }
+    let pins = verify_development_pq_payments_for_height(g, gov, h, b, class)?;
+    if !active_pq(g, gov, h, b) {
+        verify_legacy_batch_shape_and_id(g, b)?;
+    }
+    Ok(pins)
+}
 /// Charge transparent account signatures embedded in a shielded batch before proof verification.
 pub(super) fn shielded_account_work(batch: &ShieldedActionBatch) -> u64 {
     use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
@@ -2347,11 +2592,20 @@ pub fn verify_shielded_action_batch_id(
     genesis: &Genesis,
     batch: &ShieldedActionBatch,
 ) -> io::Result<()> {
-    pq_payment_fixture::check_batch_domain(genesis, batch)?;
-    if genesis.root_account_hash.is_some() {
-        crate::account_block_budget::check_total(genesis, 0, shielded_account_work(batch))?;
-    }
-    verify_development_pq_payments(genesis, batch)?;
+    verify_shielded_for_height(
+        genesis,
+        &genesis.initial_governance(),
+        0,
+        batch,
+        PqWorkClass::Consensus,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn verify_legacy_batch_shape_and_id(
+    genesis: &Genesis,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
     if batch.atomic
         && (batch.actions.is_empty() || batch.actions.len() > atomic_action_limit(&batch.actions))
     {
@@ -2432,6 +2686,44 @@ pub(super) fn write_shielded_action_batch_file(
 ) -> io::Result<()> {
     let json = serde_json::to_string_pretty(batch).map_err(invalid_data)?;
     atomic_write(path, format!("{json}\n"))
+}
+
+pub(super) fn read_shielded_action_batch_file_for_chain(
+    store: &NodeStore,
+    g: &Genesis,
+    path: &Path,
+) -> io::Result<ShieldedActionBatch> {
+    use postfiat_types::pq_proof_quota::*;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != *PQ_BINARY_BATCH_MAGIC {
+        return read_shielded_action_batch_file(path);
+    }
+    let gov = store.read_governance()?;
+    let h = read_chain_tip_or_reconstruct_for_genesis_read_only(store, g)?
+        .height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data(PqQuotaError::MeterOverflow))?;
+    let hash = genesis_hash(g);
+    if !gov.pq_quota_active_at(&g.chain_id, &hash, g.protocol_version, h) {
+        return Err(invalid_data(PqQuotaError::SettlementInactive));
+    }
+    let mut bytes = magic.to_vec();
+    file.take(PQ_BATCH_LIMIT_BYTES - 3)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PQ_BATCH_LIMIT_BYTES {
+        return Err(invalid_data(PqQuotaError::TransportBudget));
+    }
+    decode_binary_batch(
+        &bytes,
+        quota_at(g, &gov, h)?,
+        &g.chain_id,
+        &hash,
+        g.protocol_version,
+        None,
+    )
+    .map_err(invalid_data)
 }
 
 pub(super) fn read_shielded_action_batch_file(path: &Path) -> io::Result<ShieldedActionBatch> {
@@ -2893,6 +3185,7 @@ pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    check_quota_domains(genesis, batch)?;
     postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
         .map_err(invalid_data)?;
     if batch.validator_change.is_some() {
@@ -3830,6 +4123,7 @@ pub(super) fn verify_external_lane_amendment_admission(
 
 pub(super) fn requires_signed_pq_governance(amendment: &GovernanceAmendment) -> bool {
     postfiat_types::pq_fee_governance_kind(&amendment.kind)
+        || postfiat_types::is_pq_quota_governance_kind(&amendment.kind)
 }
 
 pub(super) fn requires_pq_registry(
@@ -4013,6 +4307,16 @@ fn verify_one_pending_validator_registry_update(
     Ok(())
 }
 
+fn check_quota_domains(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::Result<()> {
+    if batch.amendments.iter().any(|a| {
+        postfiat_types::is_pq_quota_governance_kind(&a.kind)
+            && crate::execution_actions::pq_governance_domain_rejection(a, Some(genesis)).is_some()
+    }) {
+        return Err(invalid_data(PqQuotaError::GovernanceDomain));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -4020,6 +4324,7 @@ pub(super) fn verify_signed_governance_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    check_quota_domains(genesis, batch)?;
     if let Some(change) = &batch.validator_change {
         if batch.root_approval.is_some() {
             return Err(invalid_data(
@@ -4107,6 +4412,44 @@ pub(super) fn verify_governance_action_authorizations(
         .count() as u64;
     let bft_quorum_v1 =
         postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot);
+    let subset: Vec<_> = batch
+        .amendments
+        .iter()
+        .filter(|a| postfiat_types::is_pq_quota_governance_kind(&a.kind))
+        .collect();
+    if !subset.is_empty() {
+        if !bft_quorum_v1 || batch.profile_approval.is_some() {
+            return Err(invalid_data(PqQuotaError::GovernanceQuorum));
+        }
+        for a in &subset {
+            verify_signed_governance_authorization_set(
+                false,
+                "PQ quota",
+                &validators,
+                a.quorum,
+                &a.support,
+                &a.votes,
+                &a.signed_authorizations,
+                registry,
+                &registry_root,
+                committee_epoch,
+                proposal_slot,
+                |auth| governance_amendment_authorization_signing_bytes(a, auth),
+            )
+            .map_err(|_| invalid_data(PqQuotaError::GovernanceQuorum))?;
+        }
+        governance
+            .validate_pq_quota_governance_subset(
+                &genesis.chain_id,
+                &genesis_hash(genesis),
+                genesis.protocol_version,
+                proposal_slot,
+                &validators,
+                bft_quorum_v1,
+                &subset,
+            )
+            .map_err(invalid_data)?;
+    }
     let bft_required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
     // With the governance BFT quorum v1 every signed action needs a declared
     // quorum of at least the BFT quorum of the active validators. The
@@ -4193,6 +4536,10 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
+        // The complete quota subset was authenticated before lifecycle checks.
+        if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
+            continue;
+        }
         verify_signed_governance_authorization_set(
             batch.profile_approval.is_some(),
             "governance amendment",

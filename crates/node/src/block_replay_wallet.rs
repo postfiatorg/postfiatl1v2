@@ -219,6 +219,20 @@ pub(super) fn verify_blocks_from_store(
     // replayed with (decision D5): recorded below, block by block.
     let mut attendance_committees = crate::block_clock::Committees::replayed();
     let mut block_archive_keys = HashSet::new();
+    let mut certificate_pricing = if let Some(c) = &history_checkpoint {
+        postfiat_execution::pq_proof_quota::recover_pq_pricing(
+            &genesis,
+            &genesis_hash(&genesis),
+            &certificate_governance,
+            &c.shielded,
+            history_base_height
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("height overflow"))?,
+        )
+        .map_err(invalid_data)?
+    } else {
+        None
+    };
     let mut verify_certificate = |index: usize,
                                   block: &BlockRecord,
                                   parent: Option<&GovernanceState>|
@@ -381,6 +395,8 @@ pub(super) fn verify_blocks_from_store(
             signing_registry,
             certificate_validators,
         )?;
+        let h = block.header.height;
+        let mut meter = postfiat_types::pq_proof_quota::PqBlockMeter::default();
         if block.header.batch_kind == "shielded" {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
             reject_unset_orchard_ingress_binding_openings(
@@ -392,15 +408,52 @@ pub(super) fn verify_blocks_from_store(
                 &block.header.batch_kind,
                 &archive_entry.payload_json,
             ) {
-                consensus_artifacts::check_pq_block(
-                    &genesis,
-                    &certificate_governance,
-                    block.header.height,
-                    [&batch],
-                )?;
+                if consensus_artifacts::active_pq(&genesis, &certificate_governance, h, &batch) {
+                    meter = consensus_artifacts::check_pq_effects(
+                        &genesis,
+                        &certificate_governance,
+                        h,
+                        &batch,
+                        certificate_pricing.as_ref(),
+                        &block.fastpay_pre_state_effects,
+                    )?;
+                } else {
+                    consensus_artifacts::check_pq_block(
+                        &genesis,
+                        &certificate_governance,
+                        h,
+                        [&batch],
+                    )?;
+                }
             }
         }
-        verify_archived_payload(&genesis, block, archive_entry)?;
+        verify_archived_payload_at(
+            &genesis,
+            block,
+            archive_entry,
+            Some(&certificate_governance),
+        )?;
+        let hash = genesis_hash(&genesis);
+        if let Some(start) = certificate_governance
+            .pq_congestion_pricing_v1_activation_height(
+                &genesis.chain_id,
+                &hash,
+                genesis.protocol_version,
+            )
+            .filter(|a| *a <= h)
+        {
+            if h == start {
+                certificate_pricing = Some(
+                    postfiat_types::pq_proof_quota::PqPricingState::initial(start),
+                );
+            }
+            let quota = consensus_artifacts::quota_at(&genesis, &certificate_governance, h)?;
+            certificate_pricing
+                .as_mut()
+                .ok_or_else(|| invalid_data("pq_local_unavailable"))?
+                .apply_accepted_block(h, quota, meter.pq_verify_units)
+                .map_err(invalid_data)?;
+        }
         if parent.is_none() {
             update_governance_for_certificate_replay(
                 &mut certificate_governance,
@@ -622,6 +675,46 @@ pub(super) fn verify_archived_payload(
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
 ) -> io::Result<()> {
+    verify_archived_payload_at(genesis, block, archive_entry, None)
+}
+/// Checkpoint verification can recover the parent fee tuple even when the
+/// snapshot contains the checkpoint's own pages. Recovery stops before h.
+pub(super) fn verify_archived_payload_with_state(
+    genesis: &Genesis,
+    block: &BlockRecord,
+    entry: &BatchArchiveEntry,
+    governance: &GovernanceState,
+    shielded: &ShieldedState,
+) -> io::Result<()> {
+    let height = block.header.height;
+    if block.header.batch_kind == "shielded"
+        && governance.pq_quota_active_at(
+            &genesis.chain_id,
+            &genesis_hash(genesis),
+            genesis.protocol_version,
+            height,
+        )
+    {
+        let batch: ShieldedActionBatch = parse_archived_payload(block, entry)?;
+        consensus_artifacts::check_pq_candidate(
+            genesis,
+            governance,
+            height,
+            &batch,
+            shielded,
+            &block.fastpay_pre_state_effects,
+        )?;
+        return verify_archived_payload_at(genesis, block, entry, Some(governance));
+    }
+    verify_archived_payload(genesis, block, entry)
+}
+
+fn verify_archived_payload_at(
+    genesis: &Genesis,
+    block: &BlockRecord,
+    archive_entry: &BatchArchiveEntry,
+    governance: Option<&GovernanceState>,
+) -> io::Result<()> {
     if archive_entry.batch_kind != block.header.batch_kind
         || archive_entry.batch_id != block.header.batch_id
     {
@@ -687,7 +780,17 @@ pub(super) fn verify_archived_payload(
                 &batch,
                 &block.fastpay_pre_state_effects,
             )?;
-            verify_shielded_action_batch_id(genesis, &batch)?;
+            if let Some(gov) = governance {
+                consensus_artifacts::verify_shielded_for_height(
+                    genesis,
+                    gov,
+                    block.header.height,
+                    &batch,
+                    pq_payment_actions::PqWorkClass::Consensus,
+                )?;
+            } else {
+                verify_shielded_action_batch_id(genesis, &batch)?;
+            }
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
@@ -2861,6 +2964,28 @@ fn verify_replayed_blocks_observing(
             }
         }
         if replay_state_root != block.header.state_root {
+            if governance.pq_pricing_active_at(
+                &genesis.chain_id,
+                &genesis_hash(genesis),
+                genesis.protocol_version,
+                block.header.height,
+            ) && block.header.state_root
+                == crate::state_commitment::replicated_inner_root(
+                    genesis,
+                    &governance,
+                    &ledger,
+                    &ordered_batches,
+                    ordered_history
+                        .as_ref()
+                        .filter(|_| ordered_history_v2_active),
+                    &shielded,
+                    &bridge,
+                )?
+            {
+                // A header carries only one digest. An unwrapped inner root
+                // proves wrapper omission. Other mismatches are ambiguous.
+                return Err(invalid_data("pq_pricing_root"));
+            }
             if ordered_history_v2_active {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -4295,14 +4420,35 @@ pub(super) fn execute_block_payload(
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
             reject_unset_orchard_ingress_binding_openings(genesis, state.governance, &batch)?;
-            consensus_artifacts::check_pq_block(
+            consensus_artifacts::check_pq_candidate(
                 genesis,
                 state.governance,
                 block.header.height,
-                [&batch],
+                &batch,
+                state.shielded,
+                &block.fastpay_pre_state_effects,
             )?;
             pq_payment_fixture::check_batch_domain(genesis, &batch)?;
-            consensus_artifacts::verify_development_pq_payments(genesis, &batch)?;
+            if consensus_artifacts::active_pq(
+                genesis,
+                state.governance,
+                block.header.height,
+                &batch,
+            ) {
+                pq_pool_state::precheck_batch(
+                    state.shielded.pq_pool_v1.as_ref(),
+                    &batch,
+                    block.header.height,
+                )
+                .map_err(invalid_data)?;
+            }
+            let _pins = consensus_artifacts::verify_development_pq_payments_for_height(
+                genesis,
+                state.governance,
+                block.header.height,
+                &batch,
+                pq_payment_actions::PqWorkClass::Consensus,
+            )?;
             let compatibility = if historical {
                 let base = if archived_wan_devnet_legacy_strict_domain_validation_allowed(
                     genesis, block,

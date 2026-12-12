@@ -427,6 +427,174 @@ fn backend_equivalence_transfer_journal(
 }
 
 #[test]
+fn crash_injection_journal_recovery_preserves_physical_history_and_parity() {
+    use postfiat_storage::{
+        BATCH_ARCHIVE_APPEND_FILE, BLOCKS_APPEND_FILE, ORDERED_BATCHES_APPEND_FILE,
+        RECEIPTS_APPEND_FILE,
+    };
+    for block_written in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("node");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-journal-history".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&data_dir);
+        let journal = backend_equivalence_transfer_journal(&store, &store.read_genesis().unwrap());
+        let r = journal.receipt_delta.len();
+        assert!(r > 0);
+        store.write_ordered_commit_journal(&journal).unwrap();
+        store
+            .write_ledger(journal.ledger.as_ref().unwrap())
+            .unwrap();
+        for receipt in &journal.receipt_delta {
+            store.append_receipt_record(receipt).unwrap();
+        }
+        store
+            .append_ordered_batch_record(&journal.ordered_batch_id)
+            .unwrap();
+        store
+            .append_batch_archive_entry(journal.archive_entry.clone())
+            .unwrap();
+        if block_written {
+            store.append_block_record(&journal.block).unwrap();
+        }
+        let rows = || {
+            [
+                RECEIPTS_APPEND_FILE,
+                ORDERED_BATCHES_APPEND_FILE,
+                BATCH_ARCHIVE_APPEND_FILE,
+                BLOCKS_APPEND_FILE,
+            ]
+            .map(|name| {
+                let path = data_dir.join(name);
+                if !path.exists() {
+                    return 0;
+                }
+                let bytes = std::fs::read(path).unwrap();
+                assert!(bytes.ends_with(b"\n"));
+                bytes.iter().filter(|&&b| b == b'\n').count()
+            })
+        };
+        assert_eq!(rows(), [r, 1, 1, usize::from(block_written)]);
+        assert_eq!(store.read_chain_tip().unwrap().height, journal.height - 1);
+        let options = || NodeOptions {
+            data_dir: data_dir.clone(),
+        };
+        for _ in 0..2 {
+            status(options()).unwrap();
+            assert_eq!(rows(), [r, 1, 1, 1]);
+            assert!(store.read_ordered_commit_journal_raw().unwrap().is_none());
+        }
+        let blocks = verify_blocks(options()).unwrap();
+        let state = verify_state(options()).unwrap();
+        assert!(blocks.verified && state.verified);
+        assert_eq!(blocks, state.block_log);
+        assert_eq!(blocks.tip_hash, journal.block.header.block_hash);
+        assert_eq!(blocks.state_root, journal.block.header.state_root);
+    }
+}
+
+#[test]
+fn crash_injection_journal_recovery_repairs_mid_append_head_lag_and_torn_tail() {
+    use postfiat_storage::{
+        BATCH_ARCHIVE_APPEND_FILE, BLOCKS_APPEND_FILE, ORDERED_BATCHES_APPEND_FILE,
+        RECEIPTS_APPEND_FILE,
+    };
+    use std::io::Write;
+    for torn_tail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("node");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-journal-tail-repair".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&data_dir);
+        let journal = backend_equivalence_transfer_journal(&store, &store.read_genesis().unwrap());
+        let r = journal.receipt_delta.len();
+        assert!(r > 0);
+        // First append a baseline height or simulate crash right inside height 1's append:
+        // Commit height 1 cleanly so receipts.append.jsonl + .head exist, then simulate a
+        // crash during height 2's append!
+        store.write_ordered_commit_journal(&journal).unwrap();
+        status(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        assert_eq!(store.read_chain_tip().unwrap().height, 1);
+
+        let journal2 = backend_equivalence_transfer_journal(&store, &store.read_genesis().unwrap());
+        let r2 = journal2.receipt_delta.len();
+        assert!(r2 > 0);
+        let receipts_path = data_dir.join(RECEIPTS_APPEND_FILE);
+        let head_path = data_dir.join(format!("{RECEIPTS_APPEND_FILE}.head"));
+        let prior_head = std::fs::read(&head_path).unwrap();
+        let prior_rows = std::fs::read(&receipts_path)
+            .unwrap()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+
+        store.write_ordered_commit_journal(&journal2).unwrap();
+        store
+            .write_ledger(journal2.ledger.as_ref().unwrap())
+            .unwrap();
+        if torn_tail {
+            // Simulate power/process loss mid-write: partial unterminated JSON beyond .head.
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&receipts_path)
+                .unwrap();
+            file.write_all(b"{\"schema\":\"truncated-partial-envelope")
+                .unwrap();
+            file.sync_all().unwrap();
+        } else {
+            // Simulate SIGKILL right after appending & syncing the first receipt envelope,
+            // BEFORE write_jsonl_head advanced `.head`!
+            store
+                .append_receipt_record(&journal2.receipt_delta[0])
+                .unwrap();
+            std::fs::write(&head_path, &prior_head).unwrap();
+        }
+
+        // Recovery must repair the tail first, then replay with zero duplicate rows!
+        let options = || NodeOptions {
+            data_dir: data_dir.clone(),
+        };
+        status(options()).unwrap();
+        assert!(store.read_ordered_commit_journal_raw().unwrap().is_none());
+        let final_rows = [
+            RECEIPTS_APPEND_FILE,
+            ORDERED_BATCHES_APPEND_FILE,
+            BATCH_ARCHIVE_APPEND_FILE,
+            BLOCKS_APPEND_FILE,
+        ]
+        .map(|name| {
+            let bytes = std::fs::read(data_dir.join(name)).unwrap();
+            assert!(bytes.ends_with(b"\n"));
+            bytes.iter().filter(|&&b| b == b'\n').count()
+        });
+        assert_eq!(final_rows[0], prior_rows + r2);
+        assert_eq!(final_rows[1], 2);
+        assert_eq!(final_rows[2], 2);
+        assert_eq!(final_rows[3], 2);
+
+        let blocks = verify_blocks(options()).unwrap();
+        let state = verify_state(options()).unwrap();
+        assert!(blocks.verified && state.verified);
+        assert_eq!(blocks, state.block_log);
+        assert_eq!(blocks.block_count, 2);
+        assert_eq!(blocks.tip_hash, journal2.block.header.block_hash);
+    }
+}
+
+#[test]
 fn ordered_commit_journal_disagreement_rejects_without_durable_mutation() {
     let data_dir = unique_test_dir("postfiat-ordered-journal-disagreement");
     init(InitOptions {
@@ -3820,14 +3988,14 @@ fn block_commit_checkpoint_install_and_fence_read_child() -> io::Result<()> {
     });
     apply()?;
     assert!(free.try_recv().expect("the install hook ran"));
-    assert!(read.recv_timeout(Duration::from_secs(10)).expect("the reader finished"));
+    assert!(read
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the reader finished"));
     assert_eq!(store.read_chain_tip()?.height, 4);
     // The committing install ran in this process: the cut is installed and
     // its publication is the durable one.
     assert_eq!(installed(&store, &genesis)?, 4);
-    assert!(crate::keyed_ledger::runtime::publication_is_durable_for_test(
-        &store, &genesis
-    )?);
+    assert!(crate::keyed_ledger::runtime::publication_is_durable_for_test(&store, &genesis)?);
     crate::keyed_ledger::forget_test_parent(path)
 }
 
@@ -4174,7 +4342,10 @@ fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
             // Let a background cut land, as it does between live blocks.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while crate::keyed_ledger::runtime::has_active_cut_for_test(dir.path())? {
-                assert!(std::time::Instant::now() < deadline, "cut stuck at {height}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "cut stuck at {height}"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             let installed = installed_height_for_test(&store, &genesis)?;
@@ -4212,7 +4383,10 @@ fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
     );
     let replayed = crate::keyed_ledger::trace_executions(|| parent(&store, &genesis).map(|_| ()))?;
     assert_eq!(reopen_count_for_test() - reopens, 1);
-    assert!(replayed.is_empty(), "reopen at the cut replayed {replayed:?}");
+    assert!(
+        replayed.is_empty(),
+        "reopen at the cut replayed {replayed:?}"
+    );
     assert_eq!(installed_height_for_test(&store, &genesis)?, BLOCKS);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(
