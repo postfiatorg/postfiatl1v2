@@ -302,7 +302,8 @@ fn pending(state: PrivateActionState) -> bool {
     )
 }
 
-const MAX_PENDING_BYTES: usize = 8 * PRIVATE_ACTION_MAX_JSON_BYTES;
+pub(super) const MAX_PENDING_BYTES_PER_PEER: usize = PRIVATE_ACTION_MAX_JSON_BYTES;
+pub(super) const MAX_PENDING_BYTES: usize = 8 * PRIVATE_ACTION_MAX_JSON_BYTES;
 const PQ_QUEUE_LIFETIME_BLOCKS: u64 = 64;
 
 /// The append-only, fsync'd admission log. The last line for an intent is its
@@ -323,6 +324,8 @@ struct AdmissionIndex {
     conflicts: BTreeMap<String, String>,
     pq_reservations: BTreeMap<String, PqReservation>,
     pending_bytes: usize,
+    pq_pending_by_peer: BTreeMap<String, usize>,
+    peer_by_intent: BTreeMap<String, String>,
 }
 
 // Keep one process-local index. The file lock protects both the durable append
@@ -421,6 +424,24 @@ impl PrivateActionAdmissionStore {
                             format!("private action admission log is corrupt: {error}"),
                         )
                     })?;
+                // The bucket is journal-local metadata, never part of a public receipt.
+                if record.domain.pool_id == postfiat_types::pq_payment::POOL_ID
+                    && pending(record.state)
+                {
+                    #[derive(Deserialize)]
+                    struct Bucket {
+                        peer_bucket: Option<String>,
+                    }
+                    let bucket: Bucket = serde_json::from_slice(&line).map_err(invalid_data)?;
+                    store.index.peer_by_intent.insert(
+                        record.intent_id.clone(),
+                        bucket
+                            .peer_bucket
+                            .unwrap_or_else(|| record.domain.session_scope.clone()),
+                    );
+                } else {
+                    store.index.peer_by_intent.remove(&record.intent_id);
+                }
                 latest.insert(record.intent_id.clone(), (good_len, record));
                 good_len += n as u64;
             }
@@ -555,13 +576,53 @@ impl PrivateActionAdmissionStore {
         Ok(None)
     }
 
+    fn check_pending_capacity(&self, bytes: usize, peer: Option<&str>) -> io::Result<()> {
+        if self.index.pending_bytes.saturating_add(bytes) > MAX_PENDING_BYTES {
+            return Err(refused("private_action_queue_full", "pending byte limit"));
+        }
+        if let Some(peer) = peer {
+            let pending = self
+                .index
+                .pq_pending_by_peer
+                .get(peer)
+                .copied()
+                .unwrap_or_default();
+            if pending.saturating_add(bytes) > MAX_PENDING_BYTES_PER_PEER {
+                return Err(refused(
+                    "private_action_queue_full",
+                    "per-peer pending byte limit",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn index(&mut self, record: PrivateActionRecord) {
         let intent = &record.intent_id;
         if let Some(old) = self.index.records.get(intent).filter(|r| pending(r.state)) {
-            self.index.pending_bytes -= old.action_json.len() + old.batch_json.len();
+            let size = old.action_json.len() + old.batch_json.len();
+            self.index.pending_bytes -= size;
+            if let Some(peer) = self.index.peer_by_intent.get(intent) {
+                let buckets = &mut self.index.pq_pending_by_peer;
+                let count = buckets.get_mut(peer).expect("indexed pending peer");
+                *count -= size;
+                if *count == 0 {
+                    buckets.remove(peer);
+                }
+            }
         }
         if pending(record.state) {
-            self.index.pending_bytes += record.action_json.len() + record.batch_json.len();
+            let size = record.action_json.len() + record.batch_json.len();
+            self.index.pending_bytes += size;
+            if let Some(peer) = self.index.peer_by_intent.get(intent) {
+                *self
+                    .index
+                    .pq_pending_by_peer
+                    .entry(peer.to_owned())
+                    .or_default() += size;
+            }
+        } else {
+            self.index.peer_by_intent.remove(intent);
         }
         if let Some(old) = self.index.pq_reservations.remove(intent) {
             self.index.statements.remove(&old.statement);
@@ -639,8 +700,46 @@ impl PrivateActionAdmissionStore {
 
     /// Appends the record and fsyncs before returning.
     pub fn write(&mut self, record: PrivateActionRecord) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&record)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.write_from_peer(record, None)
+    }
+
+    pub(super) fn write_from_peer(
+        &mut self,
+        record: PrivateActionRecord,
+        peer: Option<&str>,
+    ) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct JournalRow<'a> {
+            #[serde(flatten)]
+            record: &'a PrivateActionRecord,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            peer_bucket: Option<&'a str>,
+        }
+        let bucket = (record.domain.pool_id == postfiat_types::pq_payment::POOL_ID
+            && pending(record.state))
+        .then(|| {
+            self.index
+                .peer_by_intent
+                .get(&record.intent_id)
+                .cloned()
+                .or_else(|| peer.map(peer_bucket))
+                .unwrap_or_else(|| record.domain.session_scope.clone())
+        });
+        if pending(record.state)
+            && !self
+                .get(&record.intent_id)
+                .is_some_and(|old| pending(old.state))
+        {
+            self.check_pending_capacity(
+                record.action_json.len() + record.batch_json.len(),
+                bucket.as_deref(),
+            )?;
+        }
+        let mut line = serde_json::to_vec(&JournalRow {
+            record: &record,
+            peer_bucket: bucket.as_deref(),
+        })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         line.push(b'\n');
         let path = self.dir.join(ADMISSION_LOG);
         let created = !path.exists();
@@ -650,6 +749,11 @@ impl PrivateActionAdmissionStore {
         file.sync_data()?;
         if created {
             File::open(&self.dir)?.sync_all()?;
+        }
+        if let Some(bucket) = bucket {
+            self.index
+                .peer_by_intent
+                .insert(record.intent_id.clone(), bucket);
         }
         self.index(record);
         self.cacheable = true;
@@ -774,10 +878,30 @@ fn verify_private_batch(
     Ok(Err(rejection))
 }
 
+fn peer_bucket(addr: &str) -> String {
+    let ip = addr
+        .parse::<std::net::SocketAddr>()
+        .map(|s| s.ip())
+        .or_else(|_| addr.parse::<std::net::IpAddr>());
+    let normalized = ip
+        .map(|ip| ip.to_canonical().to_string())
+        .unwrap_or_else(|_| addr.to_owned());
+    hash_hex("postfiat.private.queue.peer.v1", normalized.as_bytes())
+}
+
 pub fn private_action_submit(
     data_dir: &Path,
     request: &PrivateActionSubmitRequest,
 ) -> io::Result<PrivateActionSubmitReport> {
+    private_action_submit_from_peer(data_dir, request, None)
+}
+
+pub fn private_action_submit_from_peer(
+    data_dir: &Path,
+    request: &PrivateActionSubmitRequest,
+    peer: Option<&str>,
+) -> io::Result<PrivateActionSubmitReport> {
+    let _clock = crate::pq_payment_actions::begin_admission();
     if !is_lower_hex(&request.intent_id, 96) || !is_lower_hex(&request.action_hash, 96) {
         return Err(refused(
             "private_action_request_invalid",
@@ -875,11 +999,13 @@ pub fn private_action_submit(
                 .tip_height
                 .checked_add(1)
                 .ok_or_else(|| refused("height_overflow", "candidate height overflow"))?;
-            consensus_artifacts::check_pq_block(
+            consensus_artifacts::check_pq_candidate(
                 &state.genesis,
                 &state.governance,
                 height,
-                [&batch],
+                &batch,
+                &state.shielded,
+                &[],
             )?;
         }
         if let Some(existing) =
@@ -950,14 +1076,30 @@ pub fn private_action_submit(
             ));
         }
     }
-    let bytes = store
-        .index
-        .pending_bytes
-        .saturating_add(record.action_json.len() + record.batch_json.len());
-    if bytes > MAX_PENDING_BYTES {
-        return Err(refused("private_action_queue_full", "pending byte limit"));
+    if reservation.is_some() {
+        let quota = consensus_artifacts::quota_at(
+            &state.genesis,
+            &state.governance,
+            state.tip_height.saturating_add(1),
+        )?;
+        let policy = crate::lifecycle_queries::pq_runtime_policy(
+            quota,
+            consensus_artifacts::active_pq(
+                &state.genesis,
+                &state.governance,
+                state.tip_height.saturating_add(1),
+                &batch,
+            ),
+        )
+        .map_err(crate::consensus_artifacts::invalid_data)?;
+        if std::time::Instant::now() >= crate::pq_payment_actions::admission_deadline(&policy) {
+            return Err(refused(
+                "pq_admission_timeout",
+                "admission deadline elapsed",
+            ));
+        }
     }
-    store.write(record.clone())?;
+    store.write_from_peer(record.clone(), peer)?;
     Ok(PrivateActionSubmitReport {
         schema: PRIVATE_ACTION_RECORD_SCHEMA.to_string(),
         existing: false,

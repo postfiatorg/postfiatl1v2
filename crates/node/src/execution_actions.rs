@@ -2199,127 +2199,27 @@ pub(super) fn execute_governance_batch_with_replay(
     )
 }
 
-fn execute_governance_actions(
+fn apply_governance_amendments(
     governance: &mut GovernanceState,
     mut ledger: Option<&mut LedgerState>,
     genesis: Option<&Genesis>,
     batch: &GovernanceActionBatch,
     block_height: u64,
-    historical_replay: bool,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
-    registry: Option<&ValidatorRegistry>,
-) -> Vec<Receipt> {
-    #[cfg(all(test, feature = "keyed-ledger"))]
-    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
-        use crate::keyed_ledger::fixture_audit as audit;
-        let mut other = ledger.as_deref().map(audit::reload);
-        let mut other_governance = governance.clone();
-        let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
-            execute_governance_batch_with_replay(
-                g,
-                l,
-                genesis,
-                batch,
-                block_height,
-                historical_replay,
-                orchard_balances,
-                registry,
-            )
-        };
-        let receipts = run(governance, ledger.as_deref_mut());
-        assert_eq!(receipts, run(&mut other_governance, other.as_mut()));
-        assert_eq!(*governance, other_governance);
-        if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) {
-            audit::equal(a, b);
-        }
-        crate::keyed_ledger::fixture_audit::record_kinds(batch);
-        return receipts;
-    }
-
-    if let Some(change) = &batch.validator_change {
-        let result = genesis
-            .ok_or_else(|| invalid_data("missing validator change genesis"))
-            .and_then(|genesis| {
-                verify_governance_action_batch_id(genesis, batch)?;
-                change
-                    .check_with_nonce(
-                        genesis,
-                        &genesis_hash(genesis),
-                        &governance.validator_changes,
-                        block_height,
-                        governance.profile_governance_nonce,
-                    )
-                    .map_err(invalid_data)
-            });
-        let receipt = match result {
-            Ok(()) => {
-                governance.profile_governance_nonce = change.nonce;
-                governance.validator_changes.push(change.clone());
-                Receipt::accepted(batch.batch_id.clone(), "validator change scheduled")
-            }
-            Err(error) => Receipt::rejected(
-                batch.batch_id.clone(),
-                "validator_change_refused",
-                error.to_string(),
-            ),
-        };
-        return vec![receipt];
-    }
-    if let Some(genesis) = genesis.filter(|g| {
-        (g.validator_profile.is_some() && batch.root_approval.is_none())
-            || batch.profile_approval.is_some()
-    }) {
-        if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
-            genesis,
-            &genesis_hash(genesis),
-            governance,
-            batch,
-            block_height,
-        ) {
-            return vec![Receipt::rejected(
-                batch.batch_id.clone(),
-                "governance_approval_refused",
-                error,
-            )];
-        }
-        if let Some(approval) = &batch.profile_approval {
-            governance.profile_governance_nonce = approval.nonce;
-        }
-    }
+    receipts: &mut Vec<Receipt>,
+    reject_quota: Option<&'static str>,
+) -> Result<(), postfiat_types::pq_proof_quota::PqQuotaError> {
     let genesis_lanes = genesis.map(Genesis::external_lanes);
-    // Fixed before any action executes, as the batch verification sees it.
-    let one_pending_registry_update = genesis.is_some_and(|genesis| {
-        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
-    });
-    let mut receipts = Vec::with_capacity(
-        batch.amendments.len()
-            + batch.validator_registry_updates.len()
-            + batch.cobalt_authority_transitions.len()
-            + batch.governance_agent_dry_runs.len()
-            + batch.fastswap_bootstraps.len()
-            + batch.fastpay_recovery_bootstraps.len()
-            + batch.vault_bridge_route_profile_activations.len()
-            + batch.storage_commitment_activations.len()
-            + batch.storage_commitment_cancellations.len(),
-    );
-    for transition in &batch.cobalt_authority_transitions {
-        match crate::cobalt_handoff::apply_cobalt_authority_transition(
-            governance,
-            transition,
-            block_height,
-        ) {
-            Ok(()) => receipts.push(Receipt::accepted(
-                transition.transition_id.clone(),
-                "Cobalt governance authority transition applied",
-            )),
-            Err(error) => receipts.push(Receipt::rejected(
-                transition.transition_id.clone(),
-                "cobalt_authority_transition_rejected",
-                error,
-            )),
-        }
-    }
     for amendment in &batch.amendments {
+        let quota = postfiat_types::is_pq_quota_governance_kind(&amendment.kind);
+        if let Some(code) = reject_quota.filter(|_| quota) {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                code,
+                code,
+            ));
+            continue;
+        }
         if batch
             .storage_commitment_activations
             .iter()
@@ -2329,6 +2229,9 @@ fn execute_governance_actions(
                 .iter()
                 .any(|record| record.authorization_amendment_id == amendment.amendment_id)
         {
+            if quota {
+                return Err(postfiat_types::pq_proof_quota::PqQuotaError::GovernanceOrder);
+            }
             // Storage activation/cancellation is atomic with its authorization
             // amendment. The dedicated loop below either applies both state
             // changes or neither one and emits one literal receipt.
@@ -2497,6 +2400,204 @@ fn execute_governance_actions(
                 "governance amendment applied",
             ));
         }
+        if quota && receipts.last().is_none_or(|r| !r.accepted) {
+            return Err(postfiat_types::pq_proof_quota::PqQuotaError::GovernanceOrder);
+        }
+    }
+    Ok(())
+}
+
+fn execute_governance_actions(
+    governance: &mut GovernanceState,
+    mut ledger: Option<&mut LedgerState>,
+    genesis: Option<&Genesis>,
+    batch: &GovernanceActionBatch,
+    block_height: u64,
+    historical_replay: bool,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
+) -> Vec<Receipt> {
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
+        use crate::keyed_ledger::fixture_audit as audit;
+        let mut other = ledger.as_deref().map(audit::reload);
+        let mut other_governance = governance.clone();
+        let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
+            execute_governance_batch_with_replay(
+                g,
+                l,
+                genesis,
+                batch,
+                block_height,
+                historical_replay,
+                orchard_balances,
+                registry,
+            )
+        };
+        let receipts = run(governance, ledger.as_deref_mut());
+        assert_eq!(receipts, run(&mut other_governance, other.as_mut()));
+        assert_eq!(*governance, other_governance);
+        if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) {
+            audit::equal(a, b);
+        }
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
+        return receipts;
+    }
+
+    if let Some(change) = &batch.validator_change {
+        let result = genesis
+            .ok_or_else(|| invalid_data("missing validator change genesis"))
+            .and_then(|genesis| {
+                verify_governance_action_batch_id(genesis, batch)?;
+                change
+                    .check_with_nonce(
+                        genesis,
+                        &genesis_hash(genesis),
+                        &governance.validator_changes,
+                        block_height,
+                        governance.profile_governance_nonce,
+                    )
+                    .map_err(invalid_data)
+            });
+        let receipt = match result {
+            Ok(()) => {
+                governance.profile_governance_nonce = change.nonce;
+                governance.validator_changes.push(change.clone());
+                Receipt::accepted(batch.batch_id.clone(), "validator change scheduled")
+            }
+            Err(error) => Receipt::rejected(
+                batch.batch_id.clone(),
+                "validator_change_refused",
+                error.to_string(),
+            ),
+        };
+        return vec![receipt];
+    }
+    if let Some(genesis) = genesis.filter(|g| {
+        (g.validator_profile.is_some() && batch.root_approval.is_none())
+            || batch.profile_approval.is_some()
+    }) {
+        if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
+            genesis,
+            &genesis_hash(genesis),
+            governance,
+            batch,
+            block_height,
+        ) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "governance_approval_refused",
+                error,
+            )];
+        }
+        if let Some(approval) = &batch.profile_approval {
+            governance.profile_governance_nonce = approval.nonce;
+        }
+    }
+    // Fixed before any action executes, as the batch verification sees it.
+    let one_pending_registry_update = genesis.is_some_and(|genesis| {
+        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
+    });
+    let mut receipts = Vec::with_capacity(
+        batch.amendments.len()
+            + batch.validator_registry_updates.len()
+            + batch.cobalt_authority_transitions.len()
+            + batch.governance_agent_dry_runs.len()
+            + batch.fastswap_bootstraps.len()
+            + batch.fastpay_recovery_bootstraps.len()
+            + batch.vault_bridge_route_profile_activations.len()
+            + batch.storage_commitment_activations.len()
+            + batch.storage_commitment_cancellations.len(),
+    );
+    for transition in &batch.cobalt_authority_transitions {
+        match crate::cobalt_handoff::apply_cobalt_authority_transition(
+            governance,
+            transition,
+            block_height,
+        ) {
+            Ok(()) => receipts.push(Receipt::accepted(
+                transition.transition_id.clone(),
+                "Cobalt governance authority transition applied",
+            )),
+            Err(error) => receipts.push(Receipt::rejected(
+                transition.transition_id.clone(),
+                "cobalt_authority_transition_rejected",
+                error,
+            )),
+        }
+    }
+    let group: Vec<_> = batch
+        .amendments
+        .iter()
+        .filter(|a| postfiat_types::is_pq_quota_governance_kind(&a.kind))
+        .collect();
+
+    // Preserve action and receipt order, even for interleaved amendments.
+    // Only the trial may contain quota writes. On failure run the ordinary
+    // amendments once against the original state, filling quota refusal rows.
+    let mut rejection = None;
+    if !group.is_empty() {
+        use postfiat_types::pq_proof_quota::PqQuotaError::*;
+        let trial = || {
+            let g = genesis.ok_or(GovernanceDomain)?;
+            if group
+                .iter()
+                .any(|a| pq_governance_domain_rejection(a, Some(g)).is_some())
+            {
+                return Err(GovernanceDomain);
+            }
+            let validators = active_validator_ids(governance).map_err(|_| GovernanceQuorum)?;
+            governance.validate_pq_quota_governance_subset(
+                &g.chain_id,
+                &genesis_hash(g),
+                g.protocol_version,
+                block_height,
+                &validators,
+                one_pending_registry_update,
+                &group,
+            )?;
+            let mut shadow = governance.clone();
+            // Only mixed batches can also have ledger side effects.
+            let mut accounts = ledger
+                .as_deref()
+                .filter(|_| group.len() != batch.amendments.len())
+                .cloned();
+            let mut rows = Vec::new();
+            apply_governance_amendments(
+                &mut shadow,
+                accounts.as_mut(),
+                genesis,
+                batch,
+                block_height,
+                orchard_balances,
+                &mut rows,
+                None,
+            )?;
+            Ok((shadow, accounts, rows))
+        };
+        match trial() {
+            Ok((shadow, accounts, rows)) => {
+                *governance = shadow;
+                if let (Some(dest), Some(src)) = (ledger.as_deref_mut(), accounts) {
+                    *dest = src;
+                }
+                receipts.extend(rows);
+            }
+            Err(e) => rejection = Some(e.code()),
+        }
+    }
+    if group.is_empty() || rejection.is_some() {
+        apply_governance_amendments(
+            governance,
+            ledger.as_deref_mut(),
+            genesis,
+            batch,
+            block_height,
+            orchard_balances,
+            &mut receipts,
+            rejection,
+        )
+        .expect("no quota amendments execute outside the trial");
     }
     for activation in &batch.storage_commitment_activations {
         let applied = (|| -> Result<(), String> {
@@ -3519,6 +3620,16 @@ pub(super) fn pq_governance_domain_rejection(
     amendment: &GovernanceAmendment,
     genesis: Option<&Genesis>,
 ) -> Option<(&'static str, String)> {
+    if postfiat_types::is_pq_quota_governance_kind(&amendment.kind)
+        && (!postfiat_types::pq_rehearsal_domain(&amendment.chain_id, &amendment.genesis_hash)
+            || genesis.is_none_or(|g| {
+                g.chain_id != amendment.chain_id
+                    || genesis_hash(g) != amendment.genesis_hash
+                    || g.protocol_version != amendment.protocol_version
+            }))
+    {
+        return Some(("pq_governance_domain", "pq_governance_domain".into()));
+    }
     if postfiat_types::pq_fee_governance_kind(&amendment.kind)
         && !(postfiat_types::pq_rehearsal_domain(&amendment.chain_id, &amendment.genesis_hash)
             && genesis.is_some_and(|g| {
@@ -3579,6 +3690,14 @@ pub(super) fn governance_amendment_lifecycle_rejection(
     amendment: &GovernanceAmendment,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
+    if postfiat_types::is_pq_quota_governance_kind(&amendment.kind) {
+        use postfiat_types::pq_proof_quota::*;
+        return validate_quota_lifecycle(amendment)
+            .and_then(|_| validate_quota_value(&amendment.kind, amendment.value))
+            .and_then(|_| validate_quota_lead(amendment, block_height))
+            .err()
+            .map(|e| (e.code(), e.to_string()));
+    }
     if let Some(refusal) =
         postfiat_types::external_lane_amendment_refusal(&amendment.kind, amendment.value)
     {
@@ -4184,12 +4303,16 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .navcoin_valuation_scale_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
-        kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
-            .amendments
-            .iter()
-            .rev()
-            .find(|a| same_amendment_family(&a.kind, kind))
-            .map_or(0, |a| a.value),
+        kind if postfiat_types::is_pq_rehearsal_kind(kind)
+            || postfiat_types::is_pq_quota_governance_kind(kind) =>
+        {
+            governance
+                .amendments
+                .iter()
+                .rev()
+                .find(|a| same_amendment_family(&a.kind, kind))
+                .map_or(0, |a| a.value)
+        }
         GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT => governance
             .shielded_atomic_batch_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -5159,6 +5282,7 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previo
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn execute_shielded_batch(
     genesis: &Genesis,
     ledger: &mut LedgerState,
@@ -5171,13 +5295,42 @@ pub(super) fn execute_shielded_batch(
     governance: &GovernanceState,
     archive_replay: bool,
 ) -> Vec<Receipt> {
+    execute_shielded_batch_for_class(
+        genesis,
+        ledger,
+        shielded,
+        batch,
+        block_height,
+        asset_execution_compatibility,
+        orchard_pool_paused,
+        shielded_atomic_batch_activation_height,
+        governance,
+        archive_replay,
+        pq_payment_actions::PqWorkClass::Consensus,
+    )
+    .unwrap()
+}
+
+pub(super) fn execute_shielded_batch_for_class(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    shielded: &mut ShieldedState,
+    batch: &ShieldedActionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    orchard_pool_paused: bool,
+    shielded_atomic_batch_activation_height: Option<u64>,
+    governance: &GovernanceState,
+    archive_replay: bool,
+    class: pq_payment_actions::PqWorkClass,
+) -> io::Result<Vec<Receipt>> {
     #[cfg(all(test, feature = "keyed-ledger"))]
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         use crate::keyed_ledger::fixture_audit as audit;
         let mut other = audit::reload(ledger);
         let mut other_shielded = shielded.clone();
         let run = |l: &mut LedgerState, s: &mut ShieldedState| {
-            execute_shielded_batch(
+            execute_shielded_batch_for_class(
                 genesis,
                 l,
                 s,
@@ -5188,14 +5341,15 @@ pub(super) fn execute_shielded_batch(
                 shielded_atomic_batch_activation_height,
                 governance,
                 archive_replay,
+                class,
             )
         };
-        let receipts = run(ledger, shielded);
-        assert_eq!(receipts, run(&mut other, &mut other_shielded));
+        let receipts = run(ledger, shielded)?;
+        assert_eq!(receipts, run(&mut other, &mut other_shielded)?);
         audit::equal(ledger, &other);
         assert_eq!(*shielded, other_shielded);
         crate::keyed_ledger::fixture_audit::record_kinds(batch);
-        return receipts;
+        return Ok(receipts);
     }
 
     if !batch.atomic {
@@ -5210,13 +5364,14 @@ pub(super) fn execute_shielded_batch(
             governance,
             archive_replay,
             0..batch.actions.len(),
+            class,
         );
     }
 
     let atomic_active = shielded_atomic_batch_activation_height
         .is_some_and(|activation_height| block_height >= activation_height);
     if !atomic_active {
-        return batch
+        return Ok(batch
             .actions
             .iter()
             .enumerate()
@@ -5231,7 +5386,7 @@ pub(super) fn execute_shielded_batch(
                     "shielded atomic batch execution is not active at this block height",
                 )
             })
-            .collect();
+            .collect());
     }
 
     let mut trial_ledger = ledger.clone();
@@ -5247,14 +5402,15 @@ pub(super) fn execute_shielded_batch(
         governance,
         archive_replay,
         0..batch.actions.len(),
-    );
+        class,
+    )?;
     if receipts.iter().all(|receipt| receipt.accepted) {
         *ledger = trial_ledger;
         *shielded = trial_shielded;
-        return receipts;
+        return Ok(receipts);
     }
 
-    receipts
+    Ok(receipts
         .into_iter()
         .enumerate()
         .map(|(index, receipt)| {
@@ -5268,7 +5424,7 @@ pub(super) fn execute_shielded_batch(
                 receipt
             }
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn execute_ordered_shielded_block(
@@ -5283,6 +5439,13 @@ pub(super) fn execute_ordered_shielded_block(
     check_atomic: bool,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    let active = consensus_artifacts::active_pq(genesis, governance, height, batch);
+    if active {
+        consensus_artifacts::check_pq_candidate(
+            genesis, governance, height, batch, shielded, effects,
+        )?;
+    }
+    let check_atomic = check_atomic || active;
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
@@ -5320,7 +5483,13 @@ fn execute_ordered_shielded_block_inner(
     let validate = |receipts: &[Receipt]| {
         pq_payment_fixture::ensure_valid(batch, receipts)?;
         if check_atomic {
-            ensure_atomic_shielded_batch_accepted(batch, receipts)?;
+            ensure_atomic_shielded_batch_accepted(batch, receipts).map_err(|e| {
+                if consensus_artifacts::active_pq(genesis, governance, height, batch) {
+                    io::Error::new(e.kind(), format!("pq_state_rejected: {e}"))
+                } else {
+                    e
+                }
+            })?;
         }
         Ok::<(), io::Error>(())
     };
@@ -5347,7 +5516,7 @@ fn execute_ordered_shielded_block_inner(
     };
     let atomic_height = governance.shielded_atomic_batch_activation_height();
     if genesis.root_account_hash.is_none() || effects.is_empty() {
-        let receipts = execute_shielded_batch(
+        let receipts = execute_shielded_batch_for_class(
             genesis,
             ledger,
             shielded,
@@ -5358,7 +5527,8 @@ fn execute_ordered_shielded_block_inner(
             atomic_height,
             governance,
             archive,
-        );
+            pq_payment_actions::PqWorkClass::Consensus,
+        )?;
         validate(&receipts)?;
         return Ok(receipts);
     }
@@ -5400,7 +5570,8 @@ fn execute_ordered_shielded_block_inner(
                 governance,
                 archive,
                 range,
-            );
+                pq_payment_actions::PqWorkClass::Consensus,
+            )?;
             payload.extend(rows.iter().cloned());
             receipts.extend(rows);
         }
@@ -5457,14 +5628,15 @@ fn execute_shielded_batch_actions(
     governance: &GovernanceState,
     archive_replay: bool,
     range: std::ops::Range<usize>,
-) -> Vec<Receipt> {
+    class: pq_payment_actions::PqWorkClass,
+) -> io::Result<Vec<Receipt>> {
     let isolated_pq_batch = batch.atomic
         && batch
             .actions
             .iter()
             .all(|action| matches!(action, ShieldedAction::PqPaymentV1(_)));
     if orchard_pool_paused && !isolated_pq_batch {
-        return batch
+        return Ok(batch
             .actions
             .iter()
             .enumerate()
@@ -5477,7 +5649,7 @@ fn execute_shielded_batch_actions(
                     "shielded actions are disabled by the active governance pause",
                 )
             })
-            .collect();
+            .collect());
     }
     let mut receipts = Vec::with_capacity(range.len());
     let genesis_hash_hex = genesis_hash(genesis);
@@ -5487,24 +5659,28 @@ fn execute_shielded_batch_actions(
     for index in range {
         let action = &batch.actions[index];
         let receipt = match action {
-            ShieldedAction::PqPaymentV1(payment) if batch.atomic => pq_payment_actions::apply(
-                genesis,
-                &genesis_hash_hex,
-                ledger,
-                shielded,
-                payment,
-                block_height,
-                asset_execution_compatibility,
-                governance,
-                &egress_policies,
-            )
-            .unwrap_or_else(|code| {
-                Receipt::rejected(
-                    shielded_action_rejection_id(&batch.batch_id, index, code),
-                    code,
-                    code,
-                )
-            }),
+            ShieldedAction::PqPaymentV1(payment) if batch.atomic => {
+                match pq_payment_actions::apply_for_class(
+                    genesis,
+                    &genesis_hash_hex,
+                    ledger,
+                    shielded,
+                    payment,
+                    block_height,
+                    asset_execution_compatibility,
+                    governance,
+                    &egress_policies,
+                    class,
+                ) {
+                    Ok(receipt) => receipt,
+                    Err(pq_payment_actions::ApplyError::Local(e)) => return Err(invalid_data(e)),
+                    Err(pq_payment_actions::ApplyError::Rejected(code)) => Receipt::rejected(
+                        shielded_action_rejection_id(&batch.batch_id, index, code),
+                        code,
+                        code,
+                    ),
+                }
+            }
             ShieldedAction::PqPaymentV1(_) => Receipt::rejected(
                 shielded_action_rejection_id(&batch.batch_id, index, "pq_settlement_inactive"),
                 "pq_settlement_inactive",
@@ -5740,7 +5916,7 @@ fn execute_shielded_batch_actions(
         };
         receipts.push(receipt);
     }
-    receipts
+    Ok(receipts)
 }
 
 pub(super) fn debug_shielded_pool_disabled_receipt(

@@ -250,7 +250,13 @@ pub(super) fn execute(
         &committee,
     )?;
     verifier.check_clock(block, &post, &committee, &registry)?;
-    replay::verify_archived_payload(genesis, block, archive)?;
+    replay::verify_archived_payload_with_state(
+        genesis,
+        block,
+        archive,
+        &post.governance,
+        &post.shielded,
+    )?;
     replay::validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
     replay::validate_fastpay_anchor_height(&ledger, &block.fastpay_pre_state_effects, height)?;
     for fence in &block.fastpay_pre_state_effects {

@@ -6,6 +6,7 @@ pub mod compact_vote;
 pub mod fastpay_compact_filing;
 pub mod pq_address;
 pub mod pq_payment;
+pub mod pq_proof_quota;
 pub mod root_accounts;
 pub mod validator_profile;
 

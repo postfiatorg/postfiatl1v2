@@ -404,3 +404,120 @@ impl PqPool {
             .map(|(id, state)| (id.as_str(), state))
     }
 }
+
+#[cfg(test)]
+mod pq_quota_v1 {
+    use super::*;
+    use crate::pq_proof_quota::*;
+    use crate::{ShieldedAction, ShieldedActionBatch};
+
+    fn maximum_shield() -> PqPayment {
+        let mut b =
+            include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin")
+                .to_vec();
+        let start = PREFIX + ACCOUNT_FIELDS + SIGNATURE_BYTES;
+        b.resize(start + INNER_LIMIT, 0);
+        b[start + INNER_PREFIX - 4..start + INNER_PREFIX]
+            .copy_from_slice(&((INNER_LIMIT - INNER_PREFIX) as u32).to_le_bytes());
+        PqPayment::from_bytes(b).unwrap()
+    }
+
+    #[test]
+    fn weights_and_limits() {
+        assert_eq!(weights(Mode::Exit), (250, 2));
+        assert_eq!(weights(Mode::Internal), (250, 2));
+        assert_eq!(weights(Mode::Shield), (255, 3));
+        for p in 1..=16 {
+            let q = PqBlockQuota::new(p, 256 * p).unwrap();
+            assert_eq!(q.max_pq_proof_bytes_per_block, p * 160_000);
+            for k in 1..=p {
+                for shields in 0..=k {
+                    for exits in 0..=k - shields {
+                        let mut meter = PqBlockMeter::default();
+                        for i in 0..k {
+                            meter
+                                .charge(
+                                    if i < shields {
+                                        Mode::Shield
+                                    } else if i < shields + exits {
+                                        Mode::Exit
+                                    } else {
+                                        Mode::Internal
+                                    },
+                                    160_000,
+                                    q,
+                                )
+                                .unwrap();
+                        }
+                        assert_eq!(
+                            (meter.pq_verify_units, meter.account_units),
+                            (250 * k + 5 * shields, 2 * k + shields)
+                        );
+                    }
+                }
+            }
+        }
+        let mut b = encode_binary_batch(
+            &ShieldedActionBatch::new_atomic(
+                "0".repeat(96),
+                vec![ShieldedAction::PqPaymentV1(maximum_shield())],
+            ),
+            PqBlockQuota::default(),
+        )
+        .unwrap();
+        b[12 + 5] = 3;
+        assert_eq!(
+            decode_binary_batch(&b, PqBlockQuota::default(), "", "", 1, None),
+            Err(PqQuotaError::Encoding)
+        );
+    }
+    #[test]
+    fn canonical_lengths() {
+        let p = maximum_shield();
+        let batch = |n| {
+            ShieldedActionBatch::new_atomic(
+                "0".repeat(96),
+                vec![ShieldedAction::PqPaymentV1(p.clone()); n],
+            )
+        };
+        assert_eq!(crate::PQ_REHEARSAL_ARCHIVE_OVERHEAD, 334);
+        for (n, overhead) in [(1, 408), (2, 409)] {
+            assert_eq!(
+                archive_charge(&batch(n), &p).unwrap(),
+                156_359 + overhead + 334
+            );
+        }
+        assert_eq!(serde_json::to_vec(&batch(5)).unwrap().len(), 1_042_712);
+        assert_eq!(
+            encode_binary_batch(&batch(16), PqBlockQuota::new(16, 4096).unwrap())
+                .unwrap()
+                .len(),
+            2_501_816
+        );
+        let charge = |len| checked_archive_size(len, 334).map_err(|_| PqQuotaError::ArchiveLimit);
+        assert_eq!(charge(159_666), Ok(160_000));
+        assert_eq!(charge(159_667), Err(PqQuotaError::ArchiveLimit));
+    }
+    #[test]
+    fn meter_injected_boundaries() {
+        let q = PqBlockQuota::default();
+        let mut m = PqBlockMeter {
+            archived_bytes: 639_999,
+            pq_verify_units: 774,
+            ..Default::default()
+        };
+        m.charge(Mode::Exit, 1, q).unwrap();
+        assert_eq!((m.archived_bytes, m.pq_verify_units), (640_000, 1024));
+        assert_eq!(
+            m.charge(Mode::Exit, 1, q),
+            Err(PqQuotaError::BlockByteLimit)
+        );
+        m.pq_verify_units = 775;
+        assert_eq!(
+            m.charge(Mode::Exit, 0, q),
+            Err(PqQuotaError::BlockUnitLimit)
+        );
+        m.archived_bytes = u64::MAX;
+        assert_eq!(m.charge(Mode::Exit, 1, q), Err(PqQuotaError::MeterOverflow));
+    }
+}
