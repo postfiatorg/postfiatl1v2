@@ -7705,10 +7705,11 @@ pub(super) mod bridge_governance_tests {
         assert!(!r.bridge_quorum_policy_v2_active_for_genesis(&g, 39999));
         assert!(!r.bridge_cancel_v2_active_for_genesis(&g, 39999));
         assert!(!r.navcoin_overlay_guardrails_v1_active_for_genesis(&g, 39999));
-        let fresh = Genesis::for_new_chain("bridge-test", 1);
-        assert_eq!(fresh.bridge_quorum_policy_v2_activation_height, Some(1));
-        assert_eq!(fresh.bridge_cancel_v2_activation_height, Some(1));
+        let mut fresh = Genesis::for_new_chain("bridge-test", 1);
+        assert_eq!(fresh.bridge_quorum_policy_v2_activation_height, None);
+        assert_eq!(fresh.bridge_cancel_v2_activation_height, None);
         assert_eq!(fresh.navcoin_overlay_guardrails_v1_activation_height, None);
+        fresh.bridge_quorum_policy_v2_activation_height = Some(1);
         assert!(
             !commit(
                 &fresh,

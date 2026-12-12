@@ -710,9 +710,6 @@ impl Genesis {
             escrow_security_v2_activation_height: Some(1),
             solana_epoch_history_bounds_v1_activation_height: Some(1),
             navcoin_valuation_scale_v1_activation_height: Some(1),
-            bridge_quorum_policy_v2_activation_height: Some(1),
-            bridge_cancel_v2_activation_height: Some(1),
-            navcoin_overlay_guardrails_v1_activation_height: None,
             ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }

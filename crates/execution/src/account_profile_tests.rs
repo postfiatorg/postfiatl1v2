@@ -578,6 +578,47 @@ fn probe_asset_fixture(
             policy.policy_hash = hash;
         }
     }
+    if !trial.pftl_uniswap_receipts.is_empty() {
+        let route_hashes: std::collections::BTreeMap<String, String> = trial
+            .pftl_uniswap_routes
+            .iter()
+            .map(|route| {
+                (
+                    route.route_id.clone(),
+                    postfiat_types::pftl_uniswap_route_state_hash(route),
+                )
+            })
+            .collect();
+        let mut last_for_route: std::collections::BTreeMap<String, (u64, usize)> =
+            std::collections::BTreeMap::new();
+        for (index, receipt) in trial.pftl_uniswap_receipts.iter().enumerate() {
+            last_for_route
+                .entry(receipt.route_id.clone())
+                .and_modify(|best| {
+                    if (receipt.block_height, index) >= *best {
+                        *best = (receipt.block_height, index);
+                    }
+                })
+                .or_insert((receipt.block_height, index));
+        }
+        let mut receipts: Vec<postfiat_types::PftlUniswapConsensusReceipt> =
+            trial.pftl_uniswap_receipts.iter().cloned().collect();
+        for (index, receipt) in receipts.iter_mut().enumerate() {
+            if last_for_route
+                .get(&receipt.route_id)
+                .is_some_and(|(_, last_index)| *last_index == index)
+            {
+                if let Some(hash) = route_hashes.get(&receipt.route_id) {
+                    receipt.state_after_hash = hash.clone();
+                }
+            }
+            receipt.receipt_hash =
+                postfiat_types::pftl_uniswap_consensus_receipt_computed_hash(receipt);
+        }
+        trial.pftl_uniswap_receipts =
+            serde_json::from_value(serde_json::to_value(receipts).unwrap()).unwrap();
+        let _ = trial.rebuild_pftl_receipt_index();
+    }
     let account = trial.account_mut(&actor.address).unwrap();
     account.public_key_hex = Some(bytes_to_hex(&actor.everyday.public_key));
     account.root_authority = Some(postfiat_types::RootAuthority {
