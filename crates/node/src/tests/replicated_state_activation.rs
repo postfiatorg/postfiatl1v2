@@ -4315,3 +4315,157 @@ fn keyed_ledger_overdue_cut_joins_active_background_cut() -> io::Result<()> {
     );
     crate::keyed_ledger::forget_test_parent(dir.path())
 }
+
+#[test]
+fn history_prune_after_storage_activation_keeps_the_checkpoint_readable() {
+    let data_dir = unique_test_dir("postfiat-prune-after-storage-activation");
+    let mut genesis =
+        Genesis::try_new_with_validator_count("postfiat-prune-after-storage-activation", 1)
+            .expect("create storage-activation genesis");
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.validate().expect("validate storage-activation genesis");
+    lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".to_owned(), genesis)
+        .expect("initialize storage-activation node");
+    let store = NodeStore::new(&data_dir);
+    for index in 0..3 {
+        let batch_file = data_dir.join(format!("prune-after-activation-{index}.batch.json"));
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: format!("pfpruneafteractivation{index}0000000000000"),
+            amount: ACCOUNT_RESERVE + 15,
+            batch_file: batch_file.clone(),
+        })
+        .expect("create storage-activation transfer batch");
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply storage-activation transfer batch");
+        assert!(receipts[0].accepted, "{receipts:?}");
+    }
+    let tip_before = store.read_chain_tip().expect("tip before prune");
+    assert_eq!(tip_before.height, 3);
+    assert!(store
+        .transactional_storage_active()
+        .expect("storage-activation transactional status"));
+
+    let archive_handoff_file = data_dir.join("prune-after-activation-handoff.json");
+    create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+        data_dir: data_dir.clone(),
+        from_height: 1,
+        to_height: 2,
+        archive_uri: None,
+        output_file: archive_handoff_file.clone(),
+        overwrite: false,
+    })
+    .expect("create storage-activation archive handoff");
+    let mut prune_options = HistoryOptions::with_defaults(data_dir.clone());
+    prune_options.retain_recent_blocks = 0;
+    prune_options.minimum_replay_window_blocks = 0;
+    prune_options.prune_up_to_height = Some(2);
+    prune_options.archive_handoff_file = Some(archive_handoff_file);
+    // Height 2 is above the activation at 1: the checkpoint block carries the
+    // ordered-history v2 root, and the prune validates the checkpoint it wrote.
+    let prune = history_prune(prune_options).expect("prune after storage activation");
+    assert!(prune.pruned);
+    let checkpoint = read_history_checkpoint_state_optional(&store)
+        .expect("read checkpoint after storage activation")
+        .expect("checkpoint written by the prune");
+    assert_eq!(checkpoint.pruned_up_to_height, 2);
+    let verified = verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("verify blocks after prune");
+    assert!(verified.verified);
+    let status_report = status(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("status after prune");
+    assert_eq!(status_report.block_height, 3);
+    assert_eq!(status_report.state_root, tip_before.state_root);
+    metrics(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("metrics after prune");
+
+    // A snapshot of the pruned node seeds a new node.
+    let snapshot_dir = unique_test_dir("postfiat-prune-after-activation-snapshot");
+    let restored_dir = unique_test_dir("postfiat-prune-after-activation-restore");
+    let snapshot = export_snapshot(SnapshotExportOptions {
+        data_dir: data_dir.clone(),
+        snapshot_dir: snapshot_dir.clone(),
+    })
+    .expect("export pruned snapshot");
+    let restored = import_snapshot(SnapshotImportOptions {
+        data_dir: restored_dir.clone(),
+        snapshot_dir: snapshot_dir.clone(),
+        node_id: Some("validator-restored".to_owned()),
+    })
+    .expect("import pruned snapshot");
+    assert_eq!(restored.block_height, 3);
+    assert_eq!(restored.block_tip_hash, snapshot.block_tip_hash);
+    assert_eq!(restored.state_root, tip_before.state_root);
+    verify_blocks(NodeOptions {
+        data_dir: restored_dir.clone(),
+    })
+    .expect("verify blocks of the restored node");
+
+    // The root is still checked: a checkpoint that carries the v1 root (what
+    // the validator expected before this fix) is refused after the activation.
+    let genesis = store.read_genesis().expect("read storage-activation genesis");
+    let mut tampered = checkpoint.clone();
+    tampered.checkpoint_state_root = replicated_state_root(
+        &genesis,
+        &tampered.governance,
+        &tampered.ledger,
+        &tampered.ordered_batches,
+        &tampered.shielded,
+        &tampered.bridge,
+    )
+    .expect("v1 root of the checkpoint");
+    assert_ne!(tampered.checkpoint_state_root, checkpoint.checkpoint_state_root);
+    tampered.checkpoint_hash.clear();
+    tampered.checkpoint_hash = hash_hex(
+        "postfiat.history_checkpoint.v2",
+        &serde_json::to_vec(&tampered).expect("encode tampered checkpoint"),
+    );
+    let tampered_bytes =
+        serde_json::to_vec_pretty(&Some(tampered)).expect("encode tampered checkpoint file");
+    let manifest_path = snapshot_dir.join(SNAPSHOT_MANIFEST_FILE);
+    let mut manifest: postfiat_types::SnapshotManifest = serde_json::from_slice(
+        &std::fs::read(&manifest_path).expect("read snapshot manifest"),
+    )
+    .expect("parse snapshot manifest");
+    let entry = manifest
+        .files
+        .iter_mut()
+        .find(|file| file.name == HISTORY_CHECKPOINT_FILE)
+        .expect("snapshot lists the history checkpoint");
+    entry.hash_hex = hash_hex("postfiat.snapshot.file.v1", &tampered_bytes);
+    entry.bytes = tampered_bytes.len() as u64;
+    std::fs::write(snapshot_dir.join(HISTORY_CHECKPOINT_FILE), tampered_bytes)
+        .expect("write tampered checkpoint");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("encode snapshot manifest"),
+    )
+    .expect("write snapshot manifest");
+    let tampered_dir = unique_test_dir("postfiat-prune-after-activation-tampered");
+    let error = import_snapshot(SnapshotImportOptions {
+        data_dir: tampered_dir.clone(),
+        snapshot_dir: snapshot_dir.clone(),
+        node_id: None,
+    })
+    .expect_err("a checkpoint with the v1 root after the activation is refused")
+    .to_string();
+    assert!(
+        error.contains("history checkpoint state root mismatch"),
+        "{error}"
+    );
+
+    for dir in [data_dir, snapshot_dir, restored_dir, tampered_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
