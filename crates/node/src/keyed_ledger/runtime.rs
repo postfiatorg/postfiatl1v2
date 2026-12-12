@@ -102,6 +102,13 @@ fn host_bytes(row_bytes: usize, domain_bytes: usize) -> usize {
     row_bytes.saturating_mul(2).saturating_add(domain_bytes)
 }
 
+struct VerifiedTip {
+    height: u64,
+    block_hash: String,
+    state_root: String,
+    read_epoch: Arc<()>,
+}
+
 struct Runtime {
     db: Engine,
     verifier: Arc<Verifier>,
@@ -112,6 +119,7 @@ struct Runtime {
     job: Option<Arc<CutJob>>,
     needs_restart_anchor: bool,
     check_publication_on_open: bool,
+    last_verified_tip: Option<VerifiedTip>,
     prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
 }
@@ -171,7 +179,7 @@ impl CutJob {
             .job
             .as_deref()
             .is_some_and(|job| std::ptr::eq(job, self))
-            || !runtime.db.resume_writer()?
+            || !runtime.resume_writer()?
         {
             return Ok(None);
         }
@@ -245,6 +253,14 @@ impl CapturedCut {
 }
 
 impl Runtime {
+    fn resume_writer(&mut self) -> io::Result<bool> {
+        let resumed = self.db.resume_writer();
+        if !matches!(resumed, Ok(true)) {
+            self.last_verified_tip = None;
+        }
+        resumed
+    }
+
     fn run_and_park<T>(&mut self, run: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         let result = run(self);
         if result.is_err() {
@@ -452,6 +468,7 @@ impl Runtime {
             job: None,
             needs_restart_anchor,
             check_publication_on_open: true,
+            last_verified_tip: None,
             signed_tip,
             prepared: None,
         };
@@ -462,9 +479,13 @@ impl Runtime {
     /// Report the state this runtime holds for the engine, so that the
     /// engine's memory budget follows engine-owned bytes and nothing else.
     fn account_state(&self) -> io::Result<()> {
-        self.db
-            .set_host_state_bytes(host_state_bytes(&self.mirror, &self.domains)?);
+        self.account_state_with_domain_bytes(self.domains.encoded_bytes()?);
         Ok(())
+    }
+
+    fn account_state_with_domain_bytes(&self, domain_bytes: usize) {
+        self.db
+            .set_host_state_bytes(host_bytes(self.mirror.row_bytes(), domain_bytes));
     }
 
     fn capture(&mut self, store: &NodeStore) -> io::Result<CapturedCut> {
@@ -637,6 +658,21 @@ impl Runtime {
         {
             return Err(invalid("redb and ledger engine have conflicting tips"));
         }
+        // A same-height replacement of redb invalidates the read epoch even
+        // if the engine itself resumed and the tip identifiers still match.
+        let read_epoch = writer.block_read_epoch(&redb);
+        let domains_verified = height == meta.finalized_height
+            && !pending
+            && !self.check_publication_on_open
+            && self.last_verified_tip.as_ref().is_some_and(|tip| {
+                tip.height == meta.finalized_height
+                    && tip.block_hash == meta.finalized_block_hash
+                    && tip.state_root == meta.finalized_state_root
+                    && Arc::ptr_eq(&tip.read_epoch, &read_epoch)
+            });
+        if !domains_verified {
+            self.last_verified_tip = None;
+        }
         if height < meta.finalized_height {
             store.require_engine_writer()?;
         }
@@ -715,36 +751,38 @@ impl Runtime {
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
-            self.account_state()?;
+            self.account_state_with_domain_bytes(domain_bytes);
         }
-        for (agrees, field) in [
-            (
-                redb.current_state_raw("validator_registry")?.as_deref()
-                    == Some(serde_json::to_vec(&self.domains.registry)?.as_slice()),
-                "registry",
-            ),
-            (
-                self.domains.history == meta.ordered_history_commitment(),
-                "history",
-            ),
-            (
-                redb.current_state("governance")?.as_ref() == Some(&self.domains.governance),
-                "governance",
-            ),
-            (
-                redb.current_state("shielded")?.as_ref() == Some(&self.domains.shielded),
-                "shielded",
-            ),
-            (
-                redb.current_state("bridge")?.as_ref() == Some(&self.domains.bridge),
-                "bridge",
-            ),
-        ] {
-            if !agrees {
-                return Err(invalid(format!(
-                    "restart recovery at height {} differs in {field}",
-                    meta.finalized_height
-                )));
+        if !domains_verified {
+            for (agrees, field) in [
+                (
+                    redb.current_state_raw("validator_registry")?.as_deref()
+                        == Some(serde_json::to_vec(&self.domains.registry)?.as_slice()),
+                    "registry",
+                ),
+                (
+                    self.domains.history == meta.ordered_history_commitment(),
+                    "history",
+                ),
+                (
+                    redb.current_state("governance")?.as_ref() == Some(&self.domains.governance),
+                    "governance",
+                ),
+                (
+                    redb.current_state("shielded")?.as_ref() == Some(&self.domains.shielded),
+                    "shielded",
+                ),
+                (
+                    redb.current_state("bridge")?.as_ref() == Some(&self.domains.bridge),
+                    "bridge",
+                ),
+            ] {
+                if !agrees {
+                    return Err(invalid(format!(
+                        "restart recovery at height {} differs in {field}",
+                        meta.finalized_height
+                    )));
+                }
             }
         }
         if meta.finalized_height == 0
@@ -777,6 +815,14 @@ impl Runtime {
                 writer.publish_engine_tip(&publication, pending)?;
             }
             self.check_publication_on_open = false;
+        }
+        if !domains_verified {
+            self.last_verified_tip = Some(VerifiedTip {
+                height: meta.finalized_height,
+                block_hash: meta.finalized_block_hash.clone(),
+                state_root: meta.finalized_state_root.clone(),
+                read_epoch,
+            });
         }
         Ok(())
     }
@@ -816,7 +862,7 @@ fn with_runtime_inner<T>(
             // this runtime parked it, and the engine then resumes in place. A
             // full open authenticates every packed row, so it is kept for a
             // store that another writer changed.
-            if !cached.db.resume_writer()? {
+            if !cached.resume_writer()? {
                 #[cfg(test)]
                 REOPENS.with(|count| count.set(count.get() + 1));
                 let mut reopened = Runtime::open(store, genesis, false)?;
@@ -874,7 +920,7 @@ fn finish_overdue_cut(store: &NodeStore, path: &Path, job: &CutJob) -> io::Resul
         return Ok(());
     };
     // A store that another writer changed is reopened by the next operation.
-    if !runtime.db.resume_writer()? {
+    if !runtime.resume_writer()? {
         return Ok(());
     }
     runtime.run_and_park(|runtime| runtime.schedule_cut(store, path).map(drop))
@@ -1082,6 +1128,7 @@ pub(crate) fn preview(
     height: u64,
     parent: &str,
     ledger: &LedgerState,
+    cached: Option<(&LedgerState, Hash)>,
 ) -> io::Result<Hash> {
     let path = STORES
         .lock()
@@ -1108,6 +1155,13 @@ pub(crate) fn preview(
             return Err(invalid(
                 "candidate ledger is attached to another engine parent",
             ));
+        }
+        // Value equality alone does not prove the proposal was attached
+        // to this mirror. Reuse only within the authenticated parent epoch.
+        if let Some((candidate, wrapped)) = cached {
+            if runtime.mirror.is_attached(candidate) {
+                return Ok(wrapped);
+            }
         }
         runtime.db.preview_wrapped_root(
             genesis.protocol_version,

@@ -1,8 +1,9 @@
 //! Canonical governance record encodings, shared by state commitment formats.
+use super::state_commitment::CanonicalSink;
 use super::*;
 
 pub(super) fn append_governance_amendment(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     amendment: &GovernanceAmendment,
 ) {
@@ -64,14 +65,18 @@ pub(super) fn append_governance_amendment(
     }
 }
 
-pub(super) fn append_governance_vote(bytes: &mut Vec<u8>, prefix: &str, vote: &GovernanceVote) {
+pub(super) fn append_governance_vote(
+    bytes: &mut impl CanonicalSink,
+    prefix: &str,
+    vote: &GovernanceVote,
+) {
     append_canonical_str(bytes, &format!("{prefix}.vote_id"), &vote.vote_id);
     append_canonical_str(bytes, &format!("{prefix}.validator"), &vote.validator);
     append_canonical_bool(bytes, &format!("{prefix}.accept"), vote.accept);
 }
 
 pub(super) fn append_governance_activation_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &GovernanceAmendmentActivationRecord,
 ) {
@@ -124,7 +129,7 @@ pub(super) fn append_governance_activation_record(
 }
 
 pub(super) fn append_governance_supersession_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &GovernanceAmendmentSupersessionRecord,
 ) {
@@ -171,7 +176,7 @@ pub(super) fn append_governance_supersession_record(
 }
 
 pub(super) fn append_governance_rollback_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &GovernanceAmendmentRollbackRecord,
 ) {
@@ -227,7 +232,7 @@ pub(super) fn append_governance_rollback_record(
 }
 
 pub(super) fn append_governance_agent_dry_run_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &GovernanceAgentDryRunRecord,
 ) {
@@ -308,7 +313,7 @@ pub(super) fn append_governance_agent_dry_run_record(
 }
 
 pub(super) fn append_vault_bridge_route_profile_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &postfiat_types::VaultBridgeRouteProfileRecordV1,
 ) {
@@ -457,7 +462,7 @@ pub(super) fn append_vault_bridge_route_profile_record(
 }
 
 pub(super) fn append_storage_commitment_activation_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &postfiat_types::StorageCommitmentActivationRecordV1,
 ) {
@@ -542,7 +547,7 @@ pub(super) fn append_storage_commitment_activation_record(
 }
 
 pub(super) fn append_storage_commitment_cancellation_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &postfiat_types::StorageCommitmentCancellationRecordV1,
 ) {
@@ -582,7 +587,7 @@ pub(super) fn append_storage_commitment_cancellation_record(
 }
 
 pub(super) fn append_validator_registry_update_record(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     record: &ValidatorRegistryUpdateRecord,
 ) {
@@ -687,7 +692,7 @@ pub(super) fn append_validator_registry_update_record(
 }
 
 pub(super) fn append_signed_cobalt_validator_update_authorization(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     authorization: &postfiat_types::SignedCobaltValidatorUpdateAuthorizationV1,
 ) {
@@ -735,7 +740,7 @@ pub(super) fn append_signed_cobalt_validator_update_authorization(
 }
 
 pub(super) fn append_cobalt_authority_transition(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     transition: &postfiat_types::CobaltGovernanceAuthorityTransitionV1,
 ) {
@@ -854,7 +859,7 @@ pub(super) fn append_cobalt_authority_transition(
 }
 
 pub(super) fn append_option_validator_registry_entry(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     entry: Option<&ValidatorRegistryEntry>,
 ) {
@@ -865,7 +870,7 @@ pub(super) fn append_option_validator_registry_entry(
 }
 
 pub(super) fn append_validator_registry_entry(
-    bytes: &mut Vec<u8>,
+    bytes: &mut impl CanonicalSink,
     prefix: &str,
     entry: &ValidatorRegistryEntry,
 ) {

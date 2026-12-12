@@ -1095,13 +1095,15 @@ impl NodeStore {
             .mac(file_mac_domain(label).as_bytes(), body)
     }
 
-    fn jsonl_mac(&self, payload: &[u8]) -> [u8; MAC_BYTES] {
+    fn jsonl_mac(&self, chain: &str, payload: &[u8]) -> [u8; MAC_BYTES] {
         // Single fixed domain: the chain input (previous MAC || 0x00 ||
         // canonical payload) already binds every record to its position and
         // contents, so a per-label domain is unnecessary — and keeping the
         // label out of the MAC removes any write/read label drift.
-        self.integrity_key
-            .mac(b"postfiat.storage.jsonl-record.v1", payload)
+        self.integrity_key.mac_slices(
+            b"postfiat.storage.jsonl-record.v1",
+            &[chain.as_bytes(), &[0], payload],
+        )
     }
 
     /// Serialize `value` and append the keyed integrity trailer; see the
@@ -1116,20 +1118,24 @@ impl NodeStore {
         body: &[u8],
         max_bytes: u64,
     ) -> io::Result<Vec<u8>> {
+        self.seal_json(label, body.to_vec(), max_bytes)
+    }
+
+    // Retain the serialization buffer for large state files such as the ordered-history bitmap.
+    fn seal_json(&self, label: &str, mut bytes: Vec<u8>, max_bytes: u64) -> io::Result<Vec<u8>> {
         // Canonical form: exactly one newline between body and trailer, and
         // the MAC always covers the body *without* that trailing newline so
         // the verify side can be unambiguous.
-        let stripped_body = strip_trailing_newlines(body);
+        let stripped_body = strip_trailing_newlines(&bytes);
         validate_state_file_lengths(
             "state",
-            body.len() as u64,
+            bytes.len() as u64,
             stripped_body.len() as u64,
             max_bytes,
         )?;
         let mac = self.file_mac(label, stripped_body);
-        let mut bytes =
-            Vec::with_capacity(stripped_body.len() + 1 + FILE_MAC_MARKER.len() + MAC_BYTES * 2 + 1);
-        bytes.extend_from_slice(stripped_body);
+        bytes.truncate(stripped_body.len());
+        bytes.reserve(2 + FILE_MAC_MARKER.len() + MAC_BYTES * 2);
         bytes.push(b'\n');
         bytes.extend_from_slice(FILE_MAC_MARKER.as_bytes());
         bytes.extend_from_slice(to_hex(&mac).as_bytes());
@@ -1145,7 +1151,7 @@ impl NodeStore {
         self.verify_file_body(path, label, raw)
     }
 
-    fn verify_file_body(&self, path: &Path, label: &str, raw: String) -> io::Result<String> {
+    fn verify_file_body(&self, path: &Path, label: &str, mut raw: String) -> io::Result<String> {
         match split_mac_trailer(&raw) {
             Some((body, tag_hex)) => {
                 let tag = from_hex(tag_hex).ok_or_else(|| {
@@ -1164,7 +1170,8 @@ impl NodeStore {
                         ),
                     ));
                 }
-                Ok(body.to_owned())
+                raw.truncate(body.len());
+                Ok(raw)
             }
             None => {
                 if !self.allow_legacy_migration {
@@ -1203,12 +1210,8 @@ impl NodeStore {
         check: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         self.ensure_writable()?;
-        let json = serde_json::to_string_pretty(value).map_err(invalid_data)?;
-        let bytes = self.write_bounded_json_with_mac(
-            "state file",
-            json.as_bytes(),
-            state_file_max_bytes(&path),
-        )?;
+        let json = serde_json::to_vec_pretty(value).map_err(invalid_data)?;
+        let bytes = self.seal_json("state file", json, state_file_max_bytes(&path))?;
         atomic_write_checked(path, bytes, check)
     }
 
@@ -1301,15 +1304,11 @@ impl NodeStore {
         // field order of whatever type was appended.
         let record: serde_json::Value = serde_json::from_slice(&payload).map_err(invalid_data)?;
         let canonical = serde_json::to_vec(&record).map_err(invalid_data)?;
-        let mut mac_input = Vec::with_capacity(chain.len() + 1 + canonical.len());
-        mac_input.extend_from_slice(chain.as_bytes());
-        mac_input.push(0);
-        mac_input.extend_from_slice(&canonical);
         Ok(JsonlEnvelope {
             pftmac: JSONL_ENVELOPE_KIND.to_owned(),
             chain: chain.to_owned(),
             record,
-            mac: to_hex(&self.jsonl_mac(&mac_input)),
+            mac: to_hex(&self.jsonl_mac(chain, &canonical)),
         })
     }
 
@@ -1693,10 +1692,6 @@ impl NodeStore {
             ));
         }
         let payload = serde_json::to_vec(&envelope.record).map_err(invalid_data)?;
-        let mut mac_input = Vec::with_capacity(expected_chain.len() + 1 + payload.len());
-        mac_input.extend_from_slice(expected_chain.as_bytes());
-        mac_input.push(0);
-        mac_input.extend_from_slice(&payload);
         let tag = from_hex(&envelope.mac).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1707,7 +1702,7 @@ impl NodeStore {
                 ),
             )
         })?;
-        if !macs_equal(&self.jsonl_mac(&mac_input), &tag) {
+        if !macs_equal(&self.jsonl_mac(expected_chain, &payload), &tag) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -3094,6 +3089,25 @@ fn parse_error(
 
 pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     atomic_write_checked(path, contents, |_| Ok(()))
+}
+
+/// Atomic replacement for rebuildable caches only. Neither the contents
+/// nor the directory entry is guaranteed to survive a crash.
+pub fn atomic_write_nosync(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp, mut file) = create_atomic_temp_file(path)?;
+    let result = file
+        .write_all(contents.as_ref())
+        .and_then(|()| file.flush());
+    drop(file);
+    result
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 pub fn atomic_write_checked(

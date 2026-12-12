@@ -12,12 +12,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const COMPLETED_INDEX_SCHEMA: &str = "postfiat.certified_send_completed_index.v1";
-const COMPLETED_INDEX_INTENT_SCHEMA: &str =
-    "postfiat.certified_send_completed_index_intent.v1";
+const COMPLETED_INDEX_INTENT_SCHEMA: &str = "postfiat.certified_send_completed_index_intent.v1";
 const COMPLETED_INDEX_FILE: &str = ".certified-send-completed-index-state.v1";
 const COMPLETED_INDEX_INTENT_FILE: &str = ".certified-send-completed-index-intent.v1";
-const COMPLETED_INDEX_MUTATION_LOCK_FILE: &str =
-    ".certified-send-completed-index-mutation.lock";
+const COMPLETED_INDEX_MUTATION_LOCK_FILE: &str = ".certified-send-completed-index-mutation.lock";
 const COMPLETED_INDEX_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const COMPLETED_INDEX_INTENT_MAX_BYTES: u64 = 64 * 1024;
 const COMPLETED_INDEX_INTENT_BATCH_SCHEMA: &str =
@@ -207,7 +205,7 @@ struct ValidatedCompletedJob {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    postfiat_crypto_provider::bytes_to_hex(&digest)
 }
 
 fn canonical_hash(value: &str) -> bool {
@@ -217,10 +215,7 @@ fn canonical_hash(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn entry_cmp(
-    left: &CompletedIndexEntryV1,
-    right: &CompletedIndexEntryV1,
-) -> std::cmp::Ordering {
+fn entry_cmp(left: &CompletedIndexEntryV1, right: &CompletedIndexEntryV1) -> std::cmp::Ordering {
     left.block_height
         .cmp(&right.block_height)
         .then_with(|| left.job_id.cmp(&right.job_id))
@@ -245,8 +240,9 @@ fn validate_entry(entry: &CompletedIndexEntryV1) -> Result<(), String> {
 }
 
 fn entries_checksum(entries: &[CompletedIndexEntryV1]) -> Result<String, String> {
-    let encoded = serde_json::to_vec(entries)
-        .map_err(|error| format!("certified send completed index checksum encoding failed: {error}"))?;
+    let encoded = serde_json::to_vec(entries).map_err(|error| {
+        format!("certified send completed index checksum encoding failed: {error}")
+    })?;
     Ok(sha256_hex(&encoded))
 }
 
@@ -456,7 +452,11 @@ fn is_no_follow_symlink_error(_error: &io::Error) -> bool {
 /// check cannot deliver substituted symlink-target bytes, a non-regular file,
 /// or more than the cap. On non-Unix targets symlink substitution between the
 /// pathname check and the open is not excluded.
-fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
     let not_regular = || {
         format!(
             "certified send {label} `{}` must be a non-symlink regular file",
@@ -497,16 +497,24 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result
             ));
         }
     };
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("certified send {label} metadata `{}` failed: {error}", path.display()))?;
+    let opened = file.metadata().map_err(|error| {
+        format!(
+            "certified send {label} metadata `{}` failed: {error}",
+            path.display()
+        )
+    })?;
     if !opened.is_file() {
         return Err(not_regular());
     }
     let mut bytes = Vec::with_capacity(opened.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("certified send {label} read `{}` failed: {error}", path.display()))?;
+        .map_err(|error| {
+            format!(
+                "certified send {label} read `{}` failed: {error}",
+                path.display()
+            )
+        })?;
     if bytes.len() as u64 > max_bytes {
         return Err(format!(
             "certified send {label} `{}` exceeds {max_bytes} bytes",
@@ -521,7 +529,8 @@ fn read_index(
     work: &mut DurableCertifiedSendWorkReport,
 ) -> Result<Option<CompletedIndexV1>, String> {
     let path = completed_index_path(data_dir);
-    let Some(bytes) = read_bounded_regular_file(&path, COMPLETED_INDEX_MAX_BYTES, "completed index")?
+    let Some(bytes) =
+        read_bounded_regular_file(&path, COMPLETED_INDEX_MAX_BYTES, "completed index")?
     else {
         return Ok(None);
     };
@@ -536,7 +545,10 @@ fn read_index(
     Ok(Some(index))
 }
 
-fn write_index(data_dir: &Path, entries: &mut Vec<CompletedIndexEntryV1>) -> Result<(), String> {
+fn write_index(
+    data_dir: &Path,
+    entries: &mut Vec<CompletedIndexEntryV1>,
+) -> Result<String, String> {
     entries.sort_by(entry_cmp);
     let completed_directory_stamp = completed_directory_stamp(data_dir)?;
     let index = CompletedIndexV1 {
@@ -545,9 +557,7 @@ fn write_index(data_dir: &Path, entries: &mut Vec<CompletedIndexEntryV1>) -> Res
             .map_err(|_| "certified send completed index entry count overflow".to_string())?,
         entries: entries.clone(),
         entries_checksum: entries_checksum(entries)?,
-        completed_directory_stamp_checksum: directory_stamp_checksum(
-            &completed_directory_stamp,
-        )?,
+        completed_directory_stamp_checksum: directory_stamp_checksum(&completed_directory_stamp)?,
         completed_directory_stamp,
     };
     validate_index(&index)?;
@@ -562,7 +572,8 @@ fn write_index(data_dir: &Path, entries: &mut Vec<CompletedIndexEntryV1>) -> Res
         ));
     }
     postfiat_storage::atomic_write(completed_index_path(data_dir), bytes)
-        .map_err(|error| format!("certified send completed index atomic write failed: {error}"))
+        .map_err(|error| format!("certified send completed index atomic write failed: {error}"))?;
+    Ok(index.entries_checksum)
 }
 
 fn intent_checksum(
@@ -570,8 +581,9 @@ fn intent_checksum(
     operation: &str,
     entry: &CompletedIndexEntryV1,
 ) -> Result<String, String> {
-    let encoded = serde_json::to_vec(&(schema, operation, entry))
-        .map_err(|error| format!("certified send completed intent checksum encoding failed: {error}"))?;
+    let encoded = serde_json::to_vec(&(schema, operation, entry)).map_err(|error| {
+        format!("certified send completed intent checksum encoding failed: {error}")
+    })?;
     Ok(sha256_hex(&encoded))
 }
 
@@ -591,8 +603,9 @@ fn write_intent(
         entry: entry.clone(),
         intent_checksum: intent_checksum(COMPLETED_INDEX_INTENT_SCHEMA, operation, entry)?,
     };
-    let bytes = serde_json::to_vec_pretty(&intent)
-        .map_err(|error| format!("certified send completed intent serialization failed: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(&intent).map_err(|error| {
+        format!("certified send completed intent serialization failed: {error}")
+    })?;
     if bytes.len() as u64 > COMPLETED_INDEX_INTENT_MAX_BYTES {
         return Err(format!(
             "certified send completed intent exceeds {COMPLETED_INDEX_INTENT_MAX_BYTES} bytes"
@@ -640,9 +653,9 @@ fn write_batch_intent(
             "certified send completed batch intent exceeds {COMPLETED_INDEX_INTENT_MAX_BYTES} bytes"
         ));
     }
-    postfiat_storage::atomic_write(completed_index_intent_path(data_dir), bytes).map_err(
-        |error| format!("certified send completed batch intent atomic write failed: {error}"),
-    )
+    postfiat_storage::atomic_write(completed_index_intent_path(data_dir), bytes).map_err(|error| {
+        format!("certified send completed batch intent atomic write failed: {error}")
+    })
 }
 
 fn read_intent(data_dir: &Path) -> Result<Option<CompletedIndexIntent>, String> {
@@ -682,9 +695,7 @@ fn read_intent(data_dir: &Path) -> Result<Option<CompletedIndexIntent>, String> 
         }
         for op in &intent.operations {
             if !matches!(op.operation.as_str(), "append" | "prune") {
-                return Err(
-                    "certified send completed intent operation is invalid".to_string()
-                );
+                return Err("certified send completed intent operation is invalid".to_string());
             }
             validate_entry(&op.entry)?;
         }
@@ -883,11 +894,7 @@ fn validate_job_directory(
     let (batch_bytes, certificate_bytes) =
         read_validated_durable_certified_send_payloads(&job_file, &job)?;
     work.validation_ms += monotonic_elapsed_ms(validation_start);
-    work.record_tombstone_validation(
-        job_bytes.len(),
-        batch_bytes.len(),
-        certificate_bytes.len(),
-    )?;
+    work.record_tombstone_validation(job_bytes.len(), batch_bytes.len(), certificate_bytes.len())?;
     let entry = entry_from_validated_job(&job, &job_bytes, &batch_bytes, &certificate_bytes);
     Ok(ValidatedCompletedJob {
         #[cfg(test)]
@@ -912,12 +919,7 @@ fn validate_job_directory_and_quarantine(
                 "certified send completed job `{expected_job_id}` is invalid during {context}: {detail}"
             );
             let job_file = directory.join("job.json");
-            quarantine_durable_certified_send_job(
-                data_dir,
-                expected_job_id,
-                &job_file,
-                &error,
-            )?;
+            quarantine_durable_certified_send_job(data_dir, expected_job_id, &job_file, &error)?;
             Err(error)
         }
     }
@@ -964,13 +966,15 @@ fn ensure_index(
         .collect::<Vec<_>>();
     write_index(data_dir, &mut entries)?;
     work.index_migration_performed = true;
-    read_index(data_dir, work)?.ok_or_else(|| {
-        "certified send completed index disappeared after migration".to_string()
-    })
+    read_index(data_dir, work)?
+        .ok_or_else(|| "certified send completed index disappeared after migration".to_string())
 }
 
 fn index_entry_position(index: &CompletedIndexV1, job_id: &str) -> Option<usize> {
-    index.entries.iter().position(|entry| entry.job_id == job_id)
+    index
+        .entries
+        .iter()
+        .position(|entry| entry.job_id == job_id)
 }
 
 fn require_validated_matches_entry(
@@ -1206,9 +1210,8 @@ fn reconcile_intent(
                 .to_string(),
         );
     }
-    write_index(data_dir, &mut index.entries)?;
+    index.entries_checksum = write_index(data_dir, &mut index.entries)?;
     index.entry_count = index.entries.len() as u64;
-    index.entries_checksum = entries_checksum(&index.entries)?;
     for op in &operations {
         if op.operation == "prune" {
             finish_prune_retention(data_dir, &op.entry)?;
@@ -1299,12 +1302,7 @@ fn validate_active_completed_job(
                 "certified send completed job `{}` is invalid before compaction: {detail}",
                 job.job_id
             );
-            quarantine_durable_certified_send_job(
-                data_dir,
-                &job.job_id,
-                &job_file,
-                &error,
-            )?;
+            quarantine_durable_certified_send_job(data_dir, &job.job_id, &job_file, &error)?;
             Err(error)
         }
     }
@@ -1426,9 +1424,7 @@ fn apply_completed_index_batch(
                     })?;
                 }
                 _ => {
-                    return Err(
-                        "certified send completed intent operation is invalid".to_string()
-                    );
+                    return Err("certified send completed intent operation is invalid".to_string());
                 }
             }
         }
@@ -1468,9 +1464,8 @@ fn apply_completed_index_batch(
                 _ => {}
             }
         }
-        write_index(data_dir, &mut index.entries)?;
+        index.entries_checksum = write_index(data_dir, &mut index.entries)?;
         index.entry_count = index.entries.len() as u64;
-        index.entries_checksum = entries_checksum(&index.entries)?;
         // Dispose all pruned retention payloads, then make the disposals
         // durable with one retention-directory sync. A crash mid-disposal
         // leaves retention directories that the next resume's retention
@@ -1588,10 +1583,7 @@ pub(super) fn compact_completed_with_index(
     data_dir: &Path,
 ) -> Result<CompletedIndexCompactionReport, String> {
     let _guard = acquire_mutation_guard(data_dir)?;
-    compact_completed_with_index_locked(
-        data_dir,
-        CERTIFIED_SEND_COMPLETED_TOMBSTONE_MAX_JOBS,
-    )
+    compact_completed_with_index_locked(data_dir, CERTIFIED_SEND_COMPLETED_TOMBSTONE_MAX_JOBS)
 }
 
 #[cfg(test)]
@@ -1651,9 +1643,10 @@ pub(super) fn validated_completed_jobs_for_legacy_callers(
     data_dir: &Path,
 ) -> Result<Vec<(PathBuf, DurableCertifiedSendJob)>, String> {
     let mut work = DurableCertifiedSendWorkReport::default();
-    fully_validate_completed_jobs(data_dir, &mut work, "full validation")?.into_iter().map(
-        |validated| Ok((validated.directory, validated.job)),
-    ).collect()
+    fully_validate_completed_jobs(data_dir, &mut work, "full validation")?
+        .into_iter()
+        .map(|validated| Ok((validated.directory, validated.job)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1755,8 +1748,7 @@ mod completed_index_tests {
         let batch_bytes = format!("{{\"batch\":{height}}}\n").into_bytes();
         let certificate_bytes = format!("{{\"certificate\":{height}}}\n").into_bytes();
         std::fs::write(&batch_file, &batch_bytes).expect("write seeded batch");
-        std::fs::write(&certificate_file, &certificate_bytes)
-            .expect("write seeded certificate");
+        std::fs::write(&certificate_file, &certificate_bytes).expect("write seeded certificate");
         let job = DurableCertifiedSendJob {
             schema: CERTIFIED_SEND_JOB_SCHEMA.to_string(),
             job_id: job_id.clone(),
@@ -1809,22 +1801,14 @@ mod completed_index_tests {
             .collect()
     }
 
-    fn enqueue_active_job(
-        root: &Path,
-        topology: &NetworkTopology,
-        height: u64,
-    ) -> PathBuf {
+    fn enqueue_active_job(root: &Path, topology: &NetworkTopology, height: u64) -> PathBuf {
         let input = root.join("input");
         std::fs::create_dir_all(&input).expect("create enqueue input");
         let batch = input.join("batch.json");
         let certificate = input.join("certificate.json");
-        std::fs::write(&batch, format!("{{\"batch\":{height}}}\n"))
-            .expect("write enqueue batch");
-        std::fs::write(
-            &certificate,
-            format!("{{\"certificate\":{height}}}\n"),
-        )
-        .expect("write enqueue certificate");
+        std::fs::write(&batch, format!("{{\"batch\":{height}}}\n")).expect("write enqueue batch");
+        std::fs::write(&certificate, format!("{{\"certificate\":{height}}}\n"))
+            .expect("write enqueue certificate");
         enqueue_durable_certified_send_job(
             root,
             topology,
@@ -1867,13 +1851,19 @@ mod completed_index_tests {
         let error = read_bounded_regular_file(&path, 16, "probe").expect_err("over the cap");
         assert!(error.contains("exceeds 16 bytes"), "{error}");
         let error = read_bounded_regular_file(&root, 16, "probe").expect_err("directory");
-        assert!(error.contains("must be a non-symlink regular file"), "{error}");
+        assert!(
+            error.contains("must be a non-symlink regular file"),
+            "{error}"
+        );
         #[cfg(unix)]
         {
             let link = root.join("probe-link.json");
             std::os::unix::fs::symlink(&path, &link).expect("create symlink");
             let error = read_bounded_regular_file(&link, 64, "probe").expect_err("symlink");
-            assert!(error.contains("must be a non-symlink regular file"), "{error}");
+            assert!(
+                error.contains("must be a non-symlink regular file"),
+                "{error}"
+            );
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1911,7 +1901,10 @@ mod completed_index_tests {
             "the hook must have swapped the path for a symlink"
         );
         let error = result.expect_err("symlink swapped in after the check must be rejected");
-        assert!(error.contains("must be a non-symlink regular file"), "{error}");
+        assert!(
+            error.contains("must be a non-symlink regular file"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1928,15 +1921,17 @@ mod completed_index_tests {
         set_bounded_read_before_open_hook(move || {
             std::fs::remove_file(&swap_path).expect("remove checked file");
             use std::os::unix::ffi::OsStrExt as _;
-            let fifo = std::ffi::CString::new(swap_path.as_os_str().as_bytes())
-                .expect("fifo path");
+            let fifo = std::ffi::CString::new(swap_path.as_os_str().as_bytes()).expect("fifo path");
             // SAFETY: `fifo` is a valid NUL-terminated path for this call.
             let status = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
             assert_eq!(status, 0, "mkfifo failed: {}", io::Error::last_os_error());
         });
         let error = read_bounded_regular_file(&path, 64, "probe")
             .expect_err("FIFO swapped in after the check must be rejected");
-        assert!(error.contains("must be a non-symlink regular file"), "{error}");
+        assert!(
+            error.contains("must be a non-symlink regular file"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2235,10 +2230,8 @@ mod completed_index_tests {
         let added_root = test_root("divergence-add");
         seed_completed(&added_root, &topology, 1);
         verify_and_rebuild_completed_index(&added_root).expect("build add index");
-        std::fs::create_dir_all(
-            certified_send_completed_dir(&added_root).join("ab".repeat(48)),
-        )
-        .expect("add canonical directory behind index");
+        std::fs::create_dir_all(certified_send_completed_dir(&added_root).join("ab".repeat(48)))
+            .expect("add canonical directory behind index");
         let add_error = prune_completed_with_index(&added_root, 0)
             .expect_err("added directory must fail closed on the next mutation");
         assert!(add_error.contains("divergence"), "{add_error}");
@@ -2287,8 +2280,7 @@ mod completed_index_tests {
             0,
             "retention payloads must be disposed after the batch"
         );
-        let verified =
-            verify_and_rebuild_completed_index(&root).expect("verify at-cap index");
+        let verified = verify_and_rebuild_completed_index(&root).expect("verify at-cap index");
         assert_eq!(
             verified.entry_count,
             CERTIFIED_SEND_COMPLETED_TOMBSTONE_MAX_JOBS
@@ -2311,8 +2303,7 @@ mod completed_index_tests {
         let second = compact_completed_with_index(&root).expect("second bounded sweep");
         assert_eq!(second.compacted, 3, "remainder compacts on the next pass");
         assert!(!second.work.index_migration_performed);
-        let verified =
-            verify_and_rebuild_completed_index(&root).expect("verify swept index");
+        let verified = verify_and_rebuild_completed_index(&root).expect("verify swept index");
         assert_eq!(verified.entry_count, 8);
         std::fs::remove_dir_all(root).expect("cleanup sweep-cap test");
     }
@@ -2334,7 +2325,10 @@ mod completed_index_tests {
         .expect("pending-only scan");
         assert!(scan.all_completed);
         assert_eq!(scan.pending, 0);
-        assert!(!scan.work.index_migration_performed, "maintenance must be deferred");
+        assert!(
+            !scan.work.index_migration_performed,
+            "maintenance must be deferred"
+        );
         assert_eq!(scan.work.jobs_compacted, 0);
         assert!(!completed_index_path_for_test(&root).exists());
 
@@ -2378,10 +2372,15 @@ mod completed_index_tests {
         let report = compact_completed_with_index(&root).expect("recover batch intent");
         assert_eq!(report.compacted, 0);
         assert!(!completed_index_intent_path_for_test(&root).exists());
-        assert!(destination.exists(), "append must be reconciled into completed");
-        assert!(!seeded[0].1.exists(), "prune must be reconciled out of completed");
-        let verified =
-            verify_and_rebuild_completed_index(&root).expect("verify recovered index");
+        assert!(
+            destination.exists(),
+            "append must be reconciled into completed"
+        );
+        assert!(
+            !seeded[0].1.exists(),
+            "prune must be reconciled out of completed"
+        );
+        let verified = verify_and_rebuild_completed_index(&root).expect("verify recovered index");
         assert_eq!(verified.entry_count, 8);
         std::fs::remove_dir_all(root).expect("cleanup batch crash test");
     }
@@ -2637,7 +2636,7 @@ mod completed_index_tests {
             state_root: job.expected_state_root.clone(),
         };
         complete_durable_certified_send_job(&root, &first, &mut job, ack)
-        .expect("complete duplicate test job");
+            .expect("complete duplicate test job");
         compact_completed_with_index(&root).expect("compact duplicate test job");
         let completed = certified_send_completed_dir(&root)
             .join(&job.job_id)

@@ -109,7 +109,7 @@ pub(super) fn write_rpc_read_summary(
                 "read summary over the size limit",
             ));
         }
-        postfiat_storage::atomic_write(&path, bytes)
+        postfiat_storage::atomic_write_nosync(&path, bytes)
     });
     if written.is_err() {
         let _ = std::fs::remove_file(&path);

@@ -54,6 +54,27 @@ pub use lease::{
     transactional_open_counts_for, with_writer_lease_deadline, TransactionalOpenCounts,
 };
 
+fn redb_builder() -> redb::Builder {
+    static WARN_INVALID_CACHE_MIB: std::sync::Once = std::sync::Once::new();
+    let mib = match std::env::var("POSTFIAT_REDB_CACHE_MIB") {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(parsed) => parsed.clamp(1, 4096),
+            Err(_) => {
+                WARN_INVALID_CACHE_MIB.call_once(|| {
+                    eprintln!(
+                        "warning: invalid POSTFIAT_REDB_CACHE_MIB=`{value}`; falling back to 8 MiB"
+                    );
+                });
+                8
+            }
+        },
+        Err(_) => 8,
+    };
+    let mut builder = Database::builder();
+    builder.set_cache_size(mib.saturating_mul(1024 * 1024));
+    builder
+}
+
 pub const TRANSACTIONAL_BACKEND: &str = "redb";
 pub const TRANSACTIONAL_BACKEND_VERSION: &str = "4.2.0";
 pub const TRANSACTIONAL_STORE_SCHEMA: &str = "postfiat-transactional-store-v1";
@@ -591,10 +612,10 @@ impl TransactionalStore {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                Database::create(&database_path)
+                redb_builder().create(&database_path)
             }
         } else {
-            Database::open(&database_path)
+            redb_builder().open(&database_path)
         }
         .map_err(database_error)?;
         let _open_record = lease::record_open(&database_path);
@@ -734,7 +755,9 @@ impl TransactionalStore {
             ));
         }
         let database_path = data_dir.join(TRANSACTIONAL_DATABASE_FILE);
-        let database = ReadOnlyDatabase::open(&database_path).map_err(database_error)?;
+        let database = redb_builder()
+            .open_read_only(&database_path)
+            .map_err(database_error)?;
         let _open_record = lease::record_open(&database_path);
         Ok(Self {
             database_path,
@@ -1101,6 +1124,43 @@ impl TransactionalStore {
         Ok(table.get(ENGINE_PENDING).map_err(database_error)?.is_some())
     }
 
+    #[cfg(any(test, feature = "test-ledger-faults"))]
+    pub fn corrupt_current_state_for_test(&self, domain: &str) -> StorageResult<()> {
+        let TransactionalDatabase::ReadWrite(database) = &self.database else {
+            return Err(StorageError::new(
+                StorageErrorCode::IntegrityFailure,
+                "expected read-write transactional database",
+            ));
+        };
+        let tx = database.begin_write().map_err(database_error)?;
+        {
+            let mut table = tx.open_table(CURRENT_STATE).map_err(database_error)?;
+            let mut bytes = table
+                .get(domain.as_bytes())
+                .map_err(database_error)?
+                .ok_or_else(|| {
+                    StorageError::new(
+                        StorageErrorCode::IntegrityFailure,
+                        "missing current_state row",
+                    )
+                })?
+                .value()
+                .to_vec();
+            if bytes.len() <= 1 {
+                return Err(StorageError::new(
+                    StorageErrorCode::IntegrityFailure,
+                    "expected authenticated envelope",
+                ));
+            }
+            bytes[1] ^= 0xff;
+            table
+                .insert(domain.as_bytes(), bytes.as_slice())
+                .map_err(database_error)?;
+        }
+        tx.commit().map_err(database_error)?;
+        Ok(())
+    }
+
     pub fn read_snapshot(&self) -> StorageResult<TransactionalReadSnapshot> {
         self.snapshot_from(self.published_read()?)
     }
@@ -1274,11 +1334,6 @@ impl TransactionalStore {
             })
     }
 
-    pub fn block(&self, height: u64) -> StorageResult<Option<BlockRecord>> {
-        let key = ordered_u64_key(height);
-        self.read_json_record(BLOCKS_BY_HEIGHT, BLOCKS_BY_HEIGHT_TABLE, &key)
-    }
-
     pub fn block_height_by_hash(&self, block_hash: &str) -> StorageResult<Option<u64>> {
         validate_identifier("block hash", block_hash)?;
         let record: Option<StoredBlockHeightV1> = self.read_json_record(
@@ -1426,7 +1481,7 @@ impl TransactionalStore {
         Ok(output)
     }
 
-    pub fn current_state_raw(&self, domain: &str) -> StorageResult<Option<Vec<u8>>> {
+    pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
         validate_state_domain(domain, false)?;
         self.counters
             .read_transactions
@@ -1435,42 +1490,25 @@ impl TransactionalStore {
         let table = transaction
             .open_table(CURRENT_STATE)
             .map_err(database_error)?;
-        read_authenticated(
+        read_authenticated_with(
             &table,
             CURRENT_STATE_TABLE,
             domain.as_bytes(),
             MAX_CURRENT_STATE_BYTES,
             &self.integrity_key,
             &self.counters,
-        )
-    }
-
-    pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
-        self.current_state_raw(domain)?
-            .map(|bytes| {
+            |bytes| {
                 #[cfg(feature = "block-work-counts")]
                 if domain == STATE_LEDGER {
                     block_work_counts::increment(|c| &mut c.decodes);
                 }
-                decode_json(&bytes)
-            })
-            .transpose()
+                decode_json(bytes)
+            },
+        )
     }
 
     pub fn ledger(&self) -> StorageResult<Option<LedgerState>> {
         self.current_state(STATE_LEDGER)
-    }
-
-    pub fn governance(&self) -> StorageResult<Option<GovernanceState>> {
-        self.current_state(STATE_GOVERNANCE)
-    }
-
-    pub fn shielded(&self) -> StorageResult<Option<ShieldedState>> {
-        self.current_state(STATE_SHIELDED)
-    }
-
-    pub fn bridge(&self) -> StorageResult<Option<BridgeState>> {
-        self.current_state(STATE_BRIDGE)
     }
 
     pub fn node_state(&self) -> StorageResult<Option<NodeState>> {
@@ -3211,16 +3249,14 @@ impl TransactionalStore {
             .fetch_add(1, Ordering::Relaxed);
         let transaction = self.published_read()?;
         let table = transaction.open_table(definition).map_err(database_error)?;
-        read_authenticated(
+        read_authenticated_json(
             &table,
             table_name,
             key,
             MAX_RECORD_BYTES,
             &self.integrity_key,
             &self.counters,
-        )?
-        .map(|raw| decode_json(&raw))
-        .transpose()
+        )
     }
 
     fn begin_durable_write(&self) -> StorageResult<redb::WriteTransaction> {
@@ -3528,15 +3564,26 @@ impl TransactionalReadSnapshot {
     }
 
     pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
-        self.current_state_raw(domain)?
-            .map(|bytes| {
+        validate_state_domain(domain, false)?;
+        let table = self
+            .transaction
+            .open_table(CURRENT_STATE)
+            .map_err(database_error)?;
+        read_authenticated_with(
+            &table,
+            CURRENT_STATE_TABLE,
+            domain.as_bytes(),
+            MAX_CURRENT_STATE_BYTES,
+            &self.integrity_key,
+            &self.counters,
+            |bytes| {
                 #[cfg(feature = "block-work-counts")]
                 if domain == STATE_LEDGER {
                     block_work_counts::increment(|c| &mut c.decodes);
                 }
-                decode_json(&bytes)
-            })
-            .transpose()
+                decode_json(bytes)
+            },
+        )
     }
 
     fn read_json_record<T: DeserializeOwned>(
@@ -3549,16 +3596,14 @@ impl TransactionalReadSnapshot {
             .transaction
             .open_table(definition)
             .map_err(database_error)?;
-        read_authenticated(
+        read_authenticated_json(
             &table,
             table_name,
             key,
             MAX_RECORD_BYTES,
             &self.integrity_key,
             &self.counters,
-        )?
-        .map(|raw| decode_json(&raw))
-        .transpose()
+        )
     }
 }
 
@@ -4596,7 +4641,7 @@ fn read_meta<T: ReadableTable<&'static [u8], &'static [u8]>>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<TransactionalStoreMetaV1> {
-    let raw = read_authenticated(
+    let meta: TransactionalStoreMetaV1 = read_authenticated_json(
         table,
         META_TABLE,
         META_KEY,
@@ -4605,7 +4650,6 @@ fn read_meta<T: ReadableTable<&'static [u8], &'static [u8]>>(
         counters,
     )?
     .ok_or_else(|| StorageError::new(StorageErrorCode::Uninitialized, "metadata is missing"))?;
-    let meta: TransactionalStoreMetaV1 = decode_json(&raw)?;
     meta.validate()?;
     Ok(meta)
 }
@@ -4666,7 +4710,7 @@ fn required_json_record<T: DeserializeOwned>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<T> {
-    let raw = read_authenticated(
+    read_authenticated_json(
         table,
         table_name,
         key,
@@ -4674,8 +4718,7 @@ fn required_json_record<T: DeserializeOwned>(
         integrity_key,
         counters,
     )?
-    .ok_or_else(|| idempotent_conflict(table_name))?;
-    decode_json(&raw)
+    .ok_or_else(|| idempotent_conflict(table_name))
 }
 
 fn insert_authenticated(
@@ -4718,6 +4761,45 @@ fn read_authenticated<T: ReadableTable<&'static [u8], &'static [u8]>>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<Option<Vec<u8>>> {
+    read_authenticated_with(
+        table,
+        table_name,
+        key,
+        max_payload,
+        integrity_key,
+        counters,
+        |payload| Ok(payload.to_vec()),
+    )
+}
+
+fn read_authenticated_json<T: DeserializeOwned>(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    table_name: &str,
+    key: &[u8],
+    max_payload: usize,
+    integrity_key: &IntegrityKey,
+    counters: &WorkCounterState,
+) -> StorageResult<Option<T>> {
+    read_authenticated_with(
+        table,
+        table_name,
+        key,
+        max_payload,
+        integrity_key,
+        counters,
+        decode_json,
+    )
+}
+
+fn read_authenticated_with<R, T: ReadableTable<&'static [u8], &'static [u8]>>(
+    table: &T,
+    table_name: &str,
+    key: &[u8],
+    max_payload: usize,
+    integrity_key: &IntegrityKey,
+    counters: &WorkCounterState,
+    decode: impl FnOnce(&[u8]) -> StorageResult<R>,
+) -> StorageResult<Option<R>> {
     #[cfg(feature = "block-work-counts")]
     if table_name == CURRENT_STATE_TABLE && key == STATE_LEDGER.as_bytes() {
         block_work_counts::increment(|c| &mut c.ledger_reads);
@@ -4736,7 +4818,14 @@ fn read_authenticated<T: ReadableTable<&'static [u8], &'static [u8]>>(
     counters
         .bytes_read
         .fetch_add(encoded.len() as u64, Ordering::Relaxed);
-    decode_authenticated_value(table_name, key, encoded, max_payload, integrity_key).map(Some)
+    decode(verify_authenticated_slice(
+        table_name,
+        key,
+        encoded,
+        max_payload,
+        integrity_key,
+    )?)
+    .map(Some)
 }
 
 fn authenticated_value(
@@ -4745,8 +4834,7 @@ fn authenticated_value(
     payload: &[u8],
     integrity_key: &IntegrityKey,
 ) -> StorageResult<Vec<u8>> {
-    let binding = value_mac_payload(table_name, key, payload)?;
-    let tag = integrity_key.mac(VALUE_MAC_DOMAIN, &binding);
+    let tag = value_mac(table_name, key, payload, integrity_key)?;
     let mut encoded = Vec::with_capacity(1 + MAC_BYTES + payload.len());
     encoded.push(VALUE_SCHEMA_VERSION);
     encoded.extend_from_slice(&tag);
@@ -4761,6 +4849,17 @@ fn decode_authenticated_value(
     max_payload: usize,
     integrity_key: &IntegrityKey,
 ) -> StorageResult<Vec<u8>> {
+    verify_authenticated_slice(table_name, key, encoded, max_payload, integrity_key)
+        .map(<[u8]>::to_vec)
+}
+
+fn verify_authenticated_slice<'a>(
+    table_name: &str,
+    key: &[u8],
+    encoded: &'a [u8],
+    max_payload: usize,
+    integrity_key: &IntegrityKey,
+) -> StorageResult<&'a [u8]> {
     // Only authenticated block rows can have the larger profile encoding.
     let max_payload =
         if cfg!(feature = "new-devnet-accounts") && table_name == BLOCKS_BY_HEIGHT_TABLE {
@@ -4787,32 +4886,39 @@ fn decode_authenticated_value(
             format!("value in `{table_name}` exceeds its closed size bound"),
         ));
     }
-    let binding = value_mac_payload(table_name, key, payload)?;
-    let expected = integrity_key.mac(VALUE_MAC_DOMAIN, &binding);
+    let expected = value_mac(table_name, key, payload, integrity_key)?;
     if !macs_equal(&expected, &encoded[1..1 + MAC_BYTES]) {
         return Err(StorageError::new(
             StorageErrorCode::IntegrityFailure,
             format!("value in `{table_name}` fails its table-and-key integrity binding"),
         ));
     }
-    Ok(payload.to_vec())
+    Ok(payload)
 }
 
-fn value_mac_payload(table_name: &str, key: &[u8], payload: &[u8]) -> StorageResult<Vec<u8>> {
+fn value_mac(
+    table_name: &str,
+    key: &[u8],
+    payload: &[u8],
+    integrity_key: &IntegrityKey,
+) -> StorageResult<[u8; MAC_BYTES]> {
     let table_len = u16::try_from(table_name.len())
         .map_err(|_| StorageError::new(StorageErrorCode::SizeLimit, "table domain is too large"))?;
     let key_len = u32::try_from(key.len())
         .map_err(|_| StorageError::new(StorageErrorCode::SizeLimit, "key is too large"))?;
     let payload_len = u64::try_from(payload.len())
         .map_err(|_| StorageError::new(StorageErrorCode::SizeLimit, "value is too large"))?;
-    let mut binding = Vec::with_capacity(2 + table_name.len() + 4 + key.len() + 8 + payload.len());
-    binding.extend_from_slice(&table_len.to_be_bytes());
-    binding.extend_from_slice(table_name.as_bytes());
-    binding.extend_from_slice(&key_len.to_be_bytes());
-    binding.extend_from_slice(key);
-    binding.extend_from_slice(&payload_len.to_be_bytes());
-    binding.extend_from_slice(payload);
-    Ok(binding)
+    Ok(integrity_key.mac_slices(
+        VALUE_MAC_DOMAIN,
+        &[
+            &table_len.to_be_bytes(),
+            table_name.as_bytes(),
+            &key_len.to_be_bytes(),
+            key,
+            &payload_len.to_be_bytes(),
+            payload,
+        ],
+    ))
 }
 
 fn verify_every_record<T: ReadableTable<&'static [u8], &'static [u8]>>(
@@ -4832,7 +4938,7 @@ fn verify_every_record<T: ReadableTable<&'static [u8], &'static [u8]>>(
         counters
             .bytes_read
             .fetch_add(encoded.len() as u64, Ordering::Relaxed);
-        decode_authenticated_value(table_name, key, encoded, max_payload, integrity_key)?;
+        verify_authenticated_slice(table_name, key, encoded, max_payload, integrity_key)?;
     }
     Ok(())
 }
@@ -5603,6 +5709,102 @@ mod tests {
         node.write_genesis(&genesis).unwrap();
         assert!(verify_existing_generation(&empty.0, "chain", &hash).is_err());
         assert!(!empty.0.join(TRANSACTIONAL_DATABASE_FILE).exists());
+    }
+
+    #[test]
+    fn block_reads_follow_partial_commits_and_cold_reopen() {
+        fn compare(store: &TransactionalStore) {
+            let cold = store.read_snapshot().unwrap();
+            assert_eq!(
+                store.governance().unwrap(),
+                cold.current_state(STATE_GOVERNANCE).unwrap()
+            );
+            assert_eq!(
+                store.shielded().unwrap(),
+                cold.current_state(STATE_SHIELDED).unwrap()
+            );
+            assert_eq!(
+                store.bridge().unwrap(),
+                cold.current_state(STATE_BRIDGE).unwrap()
+            );
+            assert_eq!(
+                store.current_state_raw("validator_registry").unwrap(),
+                cold.current_state_raw("validator_registry").unwrap()
+            );
+            for h in 1..=cold.meta().finalized_height {
+                assert_eq!(store.block(h).unwrap(), cold.block(h).unwrap());
+            }
+        }
+        let dir = TestDir::new("block-reads-partial");
+        let store = TransactionalStore::open(&dir.0).unwrap();
+        let mut parent = genesis_tip();
+        let mut history = OrderedHistoryCommitment::genesis(
+            &parent.chain_id,
+            &parent.genesis_hash,
+            parent.protocol_version,
+        )
+        .unwrap();
+        store
+            .initialize(&parent, &history, CurrentStateUpdate::default())
+            .unwrap();
+        compare(&store);
+        for h in 1..=3 {
+            let mut block = block(vec![]);
+            block.header.height = h;
+            block.header.parent_hash = parent.block_hash.clone();
+            block.header.batch_id = format!("batch-{h}");
+            block.header.block_hash = format!("block-{h}");
+            block.header.state_root = format!("state-{h}");
+            let mut archive = archive();
+            archive.batch_id = block.header.batch_id.clone();
+            history = history.append(&archive.batch_id).unwrap();
+            let next = ChainTipState {
+                height: h,
+                ordered_batch_count: h,
+                block_hash: block.header.block_hash.clone(),
+                state_root: block.header.state_root.clone(),
+                ..parent.clone()
+            };
+            let mut shielded = ShieldedState::empty();
+            shielded.next_note_position = h;
+            let mut bridge = BridgeState::empty();
+            bridge.replay_cache.push(format!("item-{h}"));
+            let governance = GovernanceState::new(h as u32);
+            let registry = [NamedStateValue {
+                domain: "validator_registry".into(),
+                canonical_bytes: vec![h as u8],
+            }];
+            store
+                .commit_finalized_block(CommitFinalizedBlock {
+                    expected_tip: &parent,
+                    new_tip: &next,
+                    block: &block,
+                    receipts: &[],
+                    archive_entry: &archive,
+                    batch_id: &archive.batch_id,
+                    ordered_history: &history,
+                    scheduled_activation_height: None,
+                    allow_legacy_receipt_id_mismatch: false,
+                    current_state: CurrentStateUpdate {
+                        governance: (h != 2).then_some(&governance),
+                        shielded: (h != 3).then_some(&shielded),
+                        bridge: (h != 2).then_some(&bridge),
+                        additional: if h == 2 { &[] } else { &registry },
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            compare(&store);
+            parent = next;
+        }
+        drop(store);
+        let cold = TransactionalStore::open_writable(
+            &dir.0,
+            IntegrityKey::load_existing(&dir.0).unwrap(),
+            false,
+        )
+        .unwrap();
+        compare(&cold);
     }
 
     fn committed_two_blocks(label: &str) -> (TestDir, TransactionalStore) {
