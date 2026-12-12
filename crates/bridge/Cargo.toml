@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+ed25519-dalek = "2.2"
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-types = { path = "../types" }
 serde = { workspace = true }

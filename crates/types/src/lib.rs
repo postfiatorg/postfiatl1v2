@@ -13,6 +13,7 @@ include!("core_chain.rs");
 include!("block_clock_types.rs");
 include!("external_lane_types.rs");
 include!("ledger_assets.rs");
+include!("bridge_quorum_types.rs");
 include!("fastswap_types.rs");
 include!("ethereum_bridge_types.rs");
 include!("consensus_v2_types.rs");

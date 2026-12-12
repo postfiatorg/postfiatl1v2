@@ -1786,6 +1786,12 @@ pub(crate) fn validate_signing_kind(
 }
 
 fn validate_amendment_kind(kind: &str) -> Result<(), String> {
+    if kind == "bridge_quorum_v2" || kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX) {
+        // Validate just the kind here. The epoch is checked with the amendment value.
+        return postfiat_types::BridgeQuorumBinding::parse(kind, 1)
+            .map(|_| ())
+            .ok_or_else(|| postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING.to_string());
+    }
     if matches!(kind, postfiat_types::solana_exit::OPEN | postfiat_types::solana_exit::CLOSE | postfiat_types::solana_exit::RETIRE) {
         return Ok(());
     }
@@ -1926,6 +1932,9 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
         | postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT
+        | postfiat_types::GOVERNANCE_KIND_NAVCOIN_OVERLAY_GUARDRAILS_V1_ACTIVATION_HEIGHT
         | postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT
         | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
         | postfiat_types::PQ_REHEARSAL_V1
@@ -1947,6 +1956,9 @@ fn validate_amendment_kind(kind: &str) -> Result<(), String> {
 }
 
 fn validate_amendment_value(kind: &str, value: u32) -> Result<(), String> {
+    if kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX) && value == 0 {
+        return Err(postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING.to_string());
+    }
     if let Some((code, message)) = postfiat_types::external_lane_amendment_refusal(kind, value) {
         return Err(format!("{code}: {message}"));
     }

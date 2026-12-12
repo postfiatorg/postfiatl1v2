@@ -162,8 +162,9 @@ pub fn execute_escrow_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedEscrowTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
             destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction))
@@ -180,8 +181,9 @@ pub fn execute_nft_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedNftTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
             destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction))

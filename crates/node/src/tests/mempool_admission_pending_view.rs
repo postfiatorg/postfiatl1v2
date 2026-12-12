@@ -1054,7 +1054,8 @@ fn admission_read_and_rebuild_cost() {
             let mut base = net.store.read_ledger().unwrap();
             let current = net.store.read_mempool().unwrap();
             let height = next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap();
-            let compat = asset_execution_compatibility_from_store(&net.store).unwrap();
+            let bridge_governance = net.store.read_governance().unwrap();
+            let compat = asset_execution_compatibility_from_store(&net.store, &bridge_governance).unwrap();
             view_test::take_executor_runs();
             let start = Instant::now();
             apply_pending_before_new_transfer(
@@ -1314,10 +1315,11 @@ fn concurrent_prefix_readers_keep_completed_escrow_checkpoint() {
     submit_escrow(&net, &escrow).unwrap();
     view_test::drop_view(&base);
     let snapshot = admission_snapshot(&net.store).unwrap();
+    let bridge_governance = net.store.read_governance().unwrap();
     let execution = PendingExecution {
         genesis: &net.genesis,
         block_height: next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap(),
-        compatibility: asset_execution_compatibility_from_store(&net.store).unwrap(),
+        compatibility: asset_execution_compatibility_from_store(&net.store, &bridge_governance).unwrap(),
         orchard_balances: &[],
     };
     let read = |stage| snapshot.checkpoint(&base, &execution, stage).unwrap();
@@ -1943,7 +1945,7 @@ fn exercise_root_admission(member_count: usize) {
 #[cfg(feature = "new-devnet-accounts")]
 fn fixture_fee_claim(kind: &str, genesis: &Genesis, ledger: &mut LedgerState,
                      transaction: &serde_json::Value, height: u64,
-                     compatibility: postfiat_execution::AssetExecutionCompatibility, code: &str) -> Receipt {
+                     compatibility: postfiat_execution::AssetExecutionRules<'_>, code: &str) -> Receipt {
     let receipt = Receipt::rejected("fee-fixture", code, "local fee eligibility fixture");
     macro_rules! claim {
         ($entry:ident) => { postfiat_execution::$entry(genesis, ledger,
@@ -2323,7 +2325,8 @@ fn guarded_fastlane_issuer_admission() {
         let mut tip = reconstruct_chain_tip_for_genesis(&store, &genesis).unwrap();
         tip.height = height - 1;
         store.write_chain_tip(&tip).unwrap();
-        let rules = asset_execution_compatibility_from_store(&store).unwrap();
+        let bridge_governance = store.read_governance().unwrap();
+        let rules = asset_execution_compatibility_from_store(&store, &bridge_governance).unwrap();
         for (candidate, expected) in [(bare, false), (everyday, false), (approved, true)] {
             let mut overlay = ledger.clone();
             let receipt =

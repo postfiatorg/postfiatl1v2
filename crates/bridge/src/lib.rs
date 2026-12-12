@@ -3975,13 +3975,16 @@ fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
+pub mod quorum;
+pub use quorum::*;
 mod ethereum_checkpoint;
 mod ethereum_receipt;
 #[cfg(test)]
 mod pftl_uniswap_tests;
 
 pub use ethereum_checkpoint::{
-    verify_ethereum_checkpoint_certificate, EthereumCheckpointVerificationError,
+    verify_ethereum_checkpoint_certificate, verify_weighted_ethereum_checkpoint_certificate,
+    EthereumCheckpointVerificationError,
 };
 pub use ethereum_receipt::{
     decode_locked_event, decode_packet_cancelled_event, decode_packet_consumed_event,

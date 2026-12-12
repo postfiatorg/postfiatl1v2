@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
+use postfiat_bridge::{
+    verify_bridge_checkpoint_certificate, BridgeAttestationCommittee, BridgeMember,
+    BridgeQuorumError, BridgeQuorumPolicy, BRIDGE_ARC_ED25519,
+};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
@@ -145,7 +149,6 @@ pub fn verify_fixture(fixture: &GoldenFixture) -> Result<VerificationReport, Con
         decode_fixed_hex::<32>(&fixture.block.receipts_root, "block.receipts_root")?;
 
     let mut validators = BTreeMap::new();
-    let mut total_voting_power = 0u128;
     for validator in &fixture.validator_set.validators {
         let address = decode_fixed_hex::<20>(&validator.address, "validator.address")?;
         let public_key = decode_fixed_hex::<32>(&validator.public_key, "validator.public_key")?;
@@ -163,24 +166,29 @@ pub fn verify_fixture(fixture: &GoldenFixture) -> Result<VerificationReport, Con
                 validator.address.clone(),
             ));
         }
-        total_voting_power = total_voting_power
-            .checked_add(u128::from(validator.voting_power))
-            .ok_or(ConformanceError::VotingPowerOverflow)?;
+        VerifyingKey::from_bytes(&public_key).map_err(|_| ConformanceError::InvalidField {
+            field: "validator.public_key",
+            reason: "invalid Ed25519 point",
+        })?;
     }
 
-    let mut seen_signers = BTreeMap::new();
-    let mut signed_voting_power = 0u128;
+    let members = validators
+        .iter()
+        .map(|(address, (public_key, power))| BridgeMember {
+            member_id: address,
+            public_key,
+            voting_power: *power,
+        })
+        .collect();
+    let committee = BridgeAttestationCommittee::new_v2(
+        BRIDGE_ARC_ED25519,
+        BridgeQuorumPolicy::arc(validators.len()),
+        members,
+    )
+    .map_err(|_| ConformanceError::Bounds)?;
+    let mut votes = Vec::with_capacity(fixture.certificate.signatures.len());
     for signed in &fixture.certificate.signatures {
         let address = decode_fixed_hex::<20>(&signed.address, "signature.address")?;
-        if seen_signers.insert(address, ()).is_some() {
-            return Err(ConformanceError::DuplicateSigner(signed.address.clone()));
-        }
-        let Some((public_key, voting_power)) = validators.get(&address) else {
-            return Err(ConformanceError::UnknownSigner(signed.address.clone()));
-        };
-        if *voting_power == 0 {
-            return Err(ConformanceError::UnknownSigner(signed.address.clone()));
-        }
         let signature_bytes = base64::engine::general_purpose::STANDARD
             .decode(&signed.signature)
             .map_err(|_| ConformanceError::InvalidField {
@@ -193,42 +201,61 @@ pub fn verify_fixture(fixture: &GoldenFixture) -> Result<VerificationReport, Con
                 reason: "expected 64-byte Ed25519 signature",
             }
         })?;
-        let verifying_key =
-            VerifyingKey::from_bytes(public_key).map_err(|_| ConformanceError::InvalidField {
-                field: "validator.public_key",
-                reason: "invalid Ed25519 point",
-            })?;
-        let preimage = commit_preimage(
-            fixture.certificate.height,
-            fixture.certificate.round,
-            block_hash,
-            address,
-        );
-        verifying_key
-            .verify_strict(&preimage, &signature)
-            .map_err(|_| ConformanceError::InvalidSignature(signed.address.clone()))?;
-        signed_voting_power = signed_voting_power
-            .checked_add(u128::from(*voting_power))
-            .ok_or(ConformanceError::VotingPowerOverflow)?;
+        votes.push((address, signature, &signed.address));
     }
 
-    let signed_times_three = signed_voting_power
-        .checked_mul(3)
-        .ok_or(ConformanceError::VotingPowerOverflow)?;
-    let total_times_two = total_voting_power
-        .checked_mul(2)
-        .ok_or(ConformanceError::VotingPowerOverflow)?;
-    if signed_times_three <= total_times_two {
-        return Err(ConformanceError::SubQuorum);
-    }
+    // The queried set supplies the root for internal consistency only. Arc signs SSZ.
+    let mut current = "";
+    let report = verify_bridge_checkpoint_certificate(
+        &committee,
+        committee.committee_root,
+        &votes,
+        |(address, _, original)| {
+            current = original;
+            address
+        },
+        |(address, signature, _), key| {
+            let Ok(bytes) = key.try_into() else {
+                return false;
+            };
+            let preimage = commit_preimage(
+                fixture.certificate.height,
+                fixture.certificate.round,
+                block_hash,
+                *address,
+            );
+            VerifyingKey::from_bytes(bytes)
+                .is_ok_and(|key| key.verify_strict(&preimage, signature).is_ok())
+        },
+    )
+    .map_err(|error| {
+        use BridgeQuorumError as E;
+        match error {
+            E::InvalidRoster | E::InvalidPolicy | E::ConcentrationExceeded => {
+                ConformanceError::InvalidField {
+                    field: "validator_set",
+                    reason: "invalid bridge committee",
+                }
+            }
+            E::RootMismatch => ConformanceError::InvalidField {
+                field: "validator_set",
+                reason: "root mismatch",
+            },
+            E::DuplicateSigner => ConformanceError::DuplicateSigner(current.to_owned()),
+            E::UnknownSigner => ConformanceError::UnknownSigner(current.to_owned()),
+            E::InvalidSignature => ConformanceError::InvalidSignature(current.to_owned()),
+            E::PowerOverflow => ConformanceError::VotingPowerOverflow,
+            E::BelowQuorum => ConformanceError::SubQuorum,
+        }
+    })?;
 
     Ok(VerificationReport {
         height: fixture.certificate.height,
         block_hash,
         receipts_root,
-        signed_voting_power,
-        total_voting_power,
-        signatures_verified: fixture.certificate.signatures.len(),
+        signed_voting_power: report.signed_power,
+        total_voting_power: report.total_power,
+        signatures_verified: usize::from(report.verified_signers),
     })
 }
 
@@ -305,7 +332,8 @@ mod tests {
         for raw in [FIXTURE_A, FIXTURE_B] {
             let fixture = parse_fixture(raw).expect("fixture JSON must be canonical");
             let report = verify_fixture(&fixture).expect("golden Arc commit must verify");
-            assert!(report.signatures_verified > 0);
+            assert_eq!(report.signatures_verified, 20);
+            assert_eq!(report.total_voting_power, 29_002);
             assert!(report.signed_voting_power * 3 > report.total_voting_power * 2);
         }
     }
@@ -364,5 +392,69 @@ mod tests {
             verify_fixture(&sub_quorum),
             Err(ConformanceError::SubQuorum)
         );
+    }
+
+    #[test]
+    fn q05_duplicate_and_unsigned_zero_power() {
+        let mut f = parse_fixture(FIXTURE_A).unwrap();
+        let vote = f.certificate.signatures[0].clone();
+        f.certificate.signatures.push(vote.clone());
+        assert_eq!(
+            verify_fixture(&f),
+            Err(ConformanceError::DuplicateSigner(vote.address.clone()))
+        );
+        f.certificate.signatures.truncate(1);
+        f.validator_set
+            .validators
+            .iter_mut()
+            .find(|v| v.address != vote.address)
+            .unwrap()
+            .voting_power = 0;
+        assert_eq!(
+            verify_fixture(&f),
+            Err(ConformanceError::InvalidField {
+                field: "validator_set",
+                reason: "invalid bridge committee"
+            })
+        );
+    }
+
+    #[test]
+    fn q09_small_arc_sets_require_every_signature() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let mut f = parse_fixture(FIXTURE_B).unwrap();
+        f.validator_set.validators.clear();
+        f.certificate.signatures.clear();
+        let hash = decode_fixed_hex(&f.block.hash, "block.hash").unwrap();
+        for i in 1..=3 {
+            let key = SigningKey::from_bytes(&[i; 32]);
+            let public = key.verifying_key().to_bytes();
+            let address = address_from_public_key(&public);
+            let message = commit_preimage(f.certificate.height, f.certificate.round, hash, address);
+            let signature =
+                base64::engine::general_purpose::STANDARD.encode(key.sign(&message).to_bytes());
+            f.validator_set.validators.push(Validator {
+                address: encode_hex(address),
+                public_key: encode_hex(public),
+                voting_power: 1,
+            });
+            let signed = CommitSignature {
+                address: encode_hex(address),
+                signature,
+            };
+            assert_eq!(
+                verify_fixture(&f),
+                Err(if i == 1 {
+                    ConformanceError::Bounds
+                } else {
+                    ConformanceError::SubQuorum
+                })
+            );
+            f.certificate.signatures.push(signed);
+            assert_eq!(
+                verify_fixture(&f).unwrap().signed_voting_power,
+                u128::from(i)
+            );
+        }
     }
 }

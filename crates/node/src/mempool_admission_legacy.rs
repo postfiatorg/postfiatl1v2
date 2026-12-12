@@ -36,7 +36,8 @@ pub(super) fn admit_signed_transfer_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
     let tx_id = transfer_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {
@@ -198,7 +199,8 @@ pub(super) fn admit_signed_payment_v2_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.from)?;
     let tx_id = payment_v2_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {
@@ -354,7 +356,8 @@ pub(super) fn admit_signed_escrow_transaction_to_mempool_legacy(
     let ledger = admission_base_ledger(&store)?;
     let mempool = store.read_mempool()?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     enforce_mempool_admission_limits(&mempool, &signed.unsigned.source)?;
     let tx_id = escrow_transaction_tx_id(&signed);
     if mempool_has_tx_id(&mempool, &tx_id) {

@@ -1013,8 +1013,8 @@ fn check_seeded_lifecycle(
     state.nav_assets[0]
         .proof_profile
         .clone_from(&profile.profile_id);
-    state.nav_proof_profiles = vec![profile];
-    state.vault_bridge_deposits = vec![record];
+    state.nav_proof_profiles = postfiat_types::ledger_vec(vec![profile]);
+    state.vault_bridge_deposits = postfiat_types::ledger_vec(vec![record]);
     let mint = FastIngressMintRecordV1 {
         mint_id: "03".repeat(32),
         deposit_key: "04".repeat(32),
@@ -1059,8 +1059,8 @@ fn check_seeded_lifecycle(
         next_campaign.exposure_total_atoms,
         campaign.exposure_total_atoms
     );
-    state.fast_ingress_campaigns = vec![campaign];
-    state.ethereum_arbitrum_finality_states = vec![finality];
+    state.fast_ingress_campaigns = postfiat_types::ledger_vec(vec![campaign]);
+    state.ethereum_arbitrum_finality_states = postfiat_types::ledger_vec(vec![finality]);
     let make = |proof: Vec<u8>| {
         let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
             postfiat_types::VaultBridgeFastIngressLifecycleOperation {

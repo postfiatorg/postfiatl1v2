@@ -592,10 +592,11 @@ fn mixed_admission_work_by_pending_count() {
         let snapshot = admission_snapshot(&net.store).unwrap();
         assert_eq!(snapshot.pending_escrow_transactions.len(), 1);
         view_test::ENTRY_COMPARISONS.with(|n| n.set(0));
+        let bridge_governance = net.store.read_governance().unwrap();
         let execution = crate::mempool_pending_view::PendingExecution {
             genesis: &net.genesis,
             block_height: next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap(),
-            compatibility: asset_execution_compatibility_from_store(&net.store).unwrap(),
+            compatibility: asset_execution_compatibility_from_store(&net.store, &bridge_governance).unwrap(),
             orchard_balances: &[],
         };
         snapshot

@@ -758,7 +758,8 @@ pub fn create_orchard_deposit_action(
         orchard_deposit_payload_values(options.policy_id.clone(), options.disclosure_hash.clone())?;
     // Attach the signed funding binding only when the next block is at or past
     // the `orchard_deposit_binding_v1` height; validators refuse it below that.
-    let bind_funding = asset_execution_compatibility_from_store(&store)?
+    let bridge_governance = store.read_governance()?;
+    let bind_funding = asset_execution_compatibility_from_store(&store, &bridge_governance)?
         .orchard_deposit_binding_v1_active(
             &genesis,
             next_block_height_from_chain_tip(&store, &genesis)?,
@@ -1036,7 +1037,8 @@ pub fn create_asset_orchard_ingress(
         Some((source, sequence))
     } else { None };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let quote_ledger = ledger_after_executable_mempool(
         &genesis,
         ledger,

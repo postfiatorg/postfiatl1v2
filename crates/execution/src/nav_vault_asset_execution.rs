@@ -3548,9 +3548,10 @@ pub fn simulate_vault_bridge_deposit_claim(
     ledger: &LedgerState,
     operation: &VaultBridgeDepositClaimOperation,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<LedgerState, (&'static str, String)> {
+    let compatibility = compatibility.without_bridge_bindings();
     let mut simulated = ledger.clone();
     let orchard_balances =
         orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances);
@@ -5747,8 +5748,9 @@ pub fn apply_asset_orchard_private_primary_issue_route_transition_with_compatibi
     ledger: &mut LedgerState,
     operation: &AssetOrchardPrivatePrimaryIssueActionPayload,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     ensure_pftl_uniswap_route_live(&route, false)?;
@@ -5954,8 +5956,9 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
     ledger: &mut LedgerState,
     operation: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
+    let compatibility = compatibility.without_bridge_bindings();
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
     if b23_facility_enabled(&route) {
@@ -6579,6 +6582,7 @@ fn apply_pftl_uniswap_route_bridge_policy_update(
     ledger: &mut LedgerState,
     operation: &PftlUniswapRouteBridgePolicyUpdateOperation,
     block_height: u64,
+    compatibility: &AssetExecutionRules<'_>,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let mut next_route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -6629,8 +6633,8 @@ fn apply_pftl_uniswap_route_bridge_policy_update(
     // The committee must already be governed state: validators admit it only
     // through FastLane ActivateCommittee, which recomputes the roster root and
     // requires the previous committee's final drained checkpoint.
-    let committee = crate::pftl_uniswap_ethereum_verification::committee_for_policy(
-        genesis, ledger, &next,
+    let authority = crate::resolve_ethereum_authority(
+        genesis, ledger, &next, compatibility, block_height,
     )
     .map_err(|_| {
         (
@@ -6639,6 +6643,14 @@ fn apply_pftl_uniswap_route_bridge_policy_update(
                 .to_string(),
         )
     })?;
+    if compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height)
+        && authority.weighted.is_none()
+        && crate::pftl_uniswap_ethereum_verification::committee_for_policy(genesis, ledger, &current).is_err()
+    {
+        return Err((postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING,
+            "a weighted route cannot return to a V1 committee".into()));
+    }
+    let committee = authority.source;
     let committee_is_current = committee.validate().is_ok()
         && ledger.fastswap_committees.last() == Some(committee)
         && !ledger
@@ -8594,8 +8606,9 @@ pub fn settle_governed_solana_payout_with_compatibility(
     amendment_id: &str,
     block_height: u64,
     second: bool,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), String> {
+    let compatibility = compatibility.without_bridge_bindings();
     use postfiat_types::solana_exit;
     // First release: the revision-8 bucket only, found before the redemption, as released.
     let first_bucket = if second {

@@ -103,7 +103,7 @@ use postfiat_execution::{
     pftl_uniswap_route_state_hash, required_vault_bridge_settlement_atoms_with_mode,
     simulate_vault_bridge_deposit_claim, transfer_destination_addresses,
     transfer_state_expansion_fee, transfer_tx_id, transfer_weight_bytes,
-    validate_atomic_swap_market_binding, AssetExecutionCompatibility, ACCOUNT_RESERVE,
+    validate_atomic_swap_market_binding, AssetExecutionRules as AssetExecutionCompatibility, ACCOUNT_RESERVE,
     FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
     TRANSFER_FEE_BYTE_QUANTUM, TRANSFER_FEE_PER_QUANTUM,
 };

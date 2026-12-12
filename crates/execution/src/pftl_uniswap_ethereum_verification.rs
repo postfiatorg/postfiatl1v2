@@ -17,6 +17,8 @@ type ExecutionError = (&'static str, String);
 pub(crate) fn verify_live_route_initialization_v2(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     operation: &PftlUniswapRouteInitV2Operation,
 ) -> Result<(), ExecutionError> {
     if operation.outbound_verification_class
@@ -40,12 +42,21 @@ pub(crate) fn verify_live_route_initialization_v2(
                 .to_string(),
         ));
     }
-    committee_for_policy(genesis, ledger, &operation.ethereum_verification_policy).map(|_| ())
+    resolve_ethereum_authority(
+        genesis,
+        ledger,
+        &operation.ethereum_verification_policy,
+        compatibility,
+        block_height,
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn verify_live_route_initialization(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     operation: &PftlUniswapRouteInitOperation,
 ) -> Result<(), ExecutionError> {
     if operation.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED {
@@ -82,8 +93,9 @@ pub(crate) fn verify_live_route_initialization(
                 .to_string(),
         ));
     }
-    let committee = committee_for_policy(genesis, ledger, policy)?;
-    committee.validate().map_err(|error| {
+    let committee =
+        resolve_ethereum_authority(genesis, ledger, policy, compatibility, block_height)?;
+    committee.source.validate().map_err(|error| {
         (
             "bad_pftl_uniswap_ethereum_committee",
             format!("Ethereum checkpoint committee is invalid: {error:?}"),
@@ -91,11 +103,13 @@ pub(crate) fn verify_live_route_initialization(
     })
 }
 
-pub(crate) fn verify_live_route_reference(
+pub(crate) fn verify_live_route_reference<'a>(
     genesis: &Genesis,
-    ledger: &LedgerState,
+    ledger: &'a LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     route: &PftlUniswapConsensusRouteState,
-) -> Result<(), ExecutionError> {
+) -> Result<Option<EthereumAuthority<'a>>, ExecutionError> {
     if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED {
         if route.live_value_enabled || route.ethereum_verification_policy.is_some() {
             return Err((
@@ -104,7 +118,7 @@ pub(crate) fn verify_live_route_reference(
                     .to_string(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     if route.route_trust_class != postfiat_bridge::ROUTE_TRUST_CLASS_BFT_CHECKPOINT {
         return Err((
@@ -123,16 +137,18 @@ pub(crate) fn verify_live_route_reference(
                 .to_string(),
         ));
     }
-    committee_for_policy(genesis, ledger, policy).map(|_| ())
+    resolve_ethereum_authority(genesis, ledger, policy, compatibility, block_height).map(Some)
 }
 
 pub(crate) fn verify_live_export(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     route: &PftlUniswapConsensusRouteState,
     operation: &postfiat_types::PftlUniswapExportDebitOperation,
 ) -> Result<(), ExecutionError> {
-    verify_live_route_reference(genesis, ledger, route)?;
+    verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?;
     operation
         .ethereum_packet_digest
         .as_ref()
@@ -162,19 +178,22 @@ pub(crate) fn verify_live_export(
 pub(crate) fn verify_destination_consume(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     route: &PftlUniswapConsensusRouteState,
     packet: &PftlUniswapConsensusExportPacket,
     operation: &PftlUniswapDestinationConsumeOperation,
 ) -> Result<(), ExecutionError> {
-    verify_live_route_reference(genesis, ledger, route)?;
-    if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED {
+    let Some(authority) =
+        verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
+    else {
         // Operator authorization, finality-depth arithmetic, packet status,
         // replay protection, and supply movement remain consensus enforced.
         return Ok(());
-    }
+    };
     let (checkpoint, log) = verified_external_log(
         genesis,
-        ledger,
+        &authority,
         route,
         operation.external_event_proof.as_ref(),
     )?;
@@ -235,19 +254,22 @@ pub(crate) fn verify_destination_consume(
 pub(crate) fn verify_source_refund(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     route: &PftlUniswapConsensusRouteState,
     packet: &PftlUniswapConsensusExportPacket,
     operation: &PftlUniswapRefundSourceOperation,
 ) -> Result<(), ExecutionError> {
-    verify_live_route_reference(genesis, ledger, route)?;
-    if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED {
+    let Some(authority) =
+        verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
+    else {
         // The state transition also binds the canonical non-consumption
         // commitment; Ethereum inclusion is deliberately not claimed here.
         return Ok(());
-    }
+    };
     let (_checkpoint, log) = verified_external_log(
         genesis,
-        ledger,
+        &authority,
         route,
         operation.external_event_proof.as_ref(),
     )?;
@@ -279,17 +301,20 @@ pub(crate) fn verify_source_refund(
 pub(crate) fn verify_return_import(
     genesis: &Genesis,
     ledger: &LedgerState,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
     route: &PftlUniswapConsensusRouteState,
     operation: &PftlUniswapReturnImportOperation,
 ) -> Result<(), ExecutionError> {
-    verify_live_route_reference(genesis, ledger, route)?;
-    if route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED {
+    let Some(authority) =
+        verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
+    else {
         // Controlled return imports are issuer/reserve-operator attested.
         return Ok(());
-    }
+    };
     let (checkpoint, log) = verified_external_log(
         genesis,
-        ledger,
+        &authority,
         route,
         operation.external_event_proof.as_ref(),
     )?;
@@ -339,7 +364,7 @@ pub(crate) fn verify_return_import(
 
 fn verified_external_log(
     genesis: &Genesis,
-    ledger: &LedgerState,
+    committee: &EthereumAuthority<'_>,
     route: &PftlUniswapConsensusRouteState,
     proof: Option<&EthereumExternalEventProofV1>,
 ) -> Result<
@@ -354,16 +379,14 @@ fn verified_external_log(
         .as_ref()
         .ok_or_else(missing_external_verification)?;
     let proof = proof.ok_or_else(missing_external_verification)?;
-    let committee = committee_for_policy(genesis, ledger, policy)?;
-    let (checkpoint, _) =
-        verify_ethereum_checkpoint_certificate(committee, &proof.checkpoint_certificate).map_err(
-            |error| {
-                (
-                    "invalid_pftl_uniswap_ethereum_checkpoint",
-                    format!("Ethereum checkpoint certificate is invalid: {error:?}"),
-                )
-            },
-        )?;
+    let (checkpoint, _) = committee
+        .verify(&proof.checkpoint_certificate)
+        .map_err(|error| {
+            (
+                "invalid_pftl_uniswap_ethereum_checkpoint",
+                format!("Ethereum checkpoint certificate is invalid: {error:?}"),
+            )
+        })?;
     bind_checkpoint_to_route(genesis, route, policy, checkpoint)?;
     let log_index = usize::try_from(proof.log_index).map_err(|_| {
         (
@@ -377,11 +400,139 @@ fn verified_external_log(
     Ok((checkpoint.clone(), log))
 }
 
+/// The source remains the FastLane roster for rotation and prepare-fence checks.
+/// Weights can only come from the dated governance projection.
+pub struct EthereumAuthority<'a> {
+    pub source: &'a FastSwapCommitteeV1,
+    pub weighted: Option<postfiat_bridge::BridgeAttestationCommittee<'a>>,
+}
+
+impl EthereumAuthority<'_> {
+    pub fn verify<'c>(
+        &self,
+        certificate: &'c postfiat_types::EthereumCheckpointCertificateV1,
+    ) -> Result<
+        (
+            &'c postfiat_types::EthereumFinalizedCheckpointV1,
+            FastSwapOpaqueHashV1,
+        ),
+        postfiat_bridge::EthereumCheckpointVerificationError,
+    > {
+        match &self.weighted {
+            Some(c) => postfiat_bridge::verify_weighted_ethereum_checkpoint_certificate(
+                c,
+                &self.source.domain.chain,
+                self.source.domain.committee_epoch,
+                certificate,
+            ),
+            None => verify_ethereum_checkpoint_certificate(self.source, certificate),
+        }
+    }
+}
+
+fn invalid_binding() -> ExecutionError {
+    (
+        postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING,
+        "expected a unique governed weighted bridge committee".into(),
+    )
+}
+
+pub fn weighted_bridge_authority<'a>(
+    genesis: &Genesis,
+    ledger: &'a LedgerState,
+    binding: &postfiat_types::BridgeQuorumBinding,
+) -> Result<EthereumAuthority<'a>, ExecutionError> {
+    let profile = genesis.validator_profile.is_some();
+    if profile != genesis.root_account_hash.is_some() {
+        return Err(invalid_binding());
+    }
+    let mut sources = ledger.fastswap_committees.iter().filter(|c| {
+        c.domain.committee_epoch == binding.epoch && c.domain.committee_root == binding.source_root
+    });
+    let source = sources.next().ok_or_else(invalid_binding)?;
+    if sources.next().is_some()
+        || !source.domain.matches_validator_profile(profile)
+        || source.domain.chain.chain_id != genesis.chain_id
+        || source.domain.chain.protocol_version != genesis.protocol_version
+        || source.domain.chain.genesis_hash.0
+            != hex_exact::<48>("genesis hash", &crate::genesis_hash(genesis))?
+    {
+        return Err(invalid_binding());
+    }
+    let weighted =
+        postfiat_bridge::BridgeAttestationCommittee::weighted_ethereum(source, &binding.weights)
+            .map_err(|_| invalid_binding())?;
+    postfiat_bridge::validate_bridge_committee(&weighted).map_err(|_| invalid_binding())?;
+    Ok(EthereumAuthority {
+        source,
+        weighted: Some(weighted),
+    })
+}
+
+pub fn resolve_ethereum_authority<'a>(
+    genesis: &Genesis,
+    ledger: &'a LedgerState,
+    policy: &EthereumRouteVerificationPolicyV1,
+    compatibility: &crate::AssetExecutionRules<'_>,
+    block_height: u64,
+) -> Result<EthereumAuthority<'a>, ExecutionError> {
+    if let Some(source) = find_v1_committee(genesis, ledger, policy)? {
+        return Ok(EthereumAuthority {
+            source,
+            weighted: None,
+        });
+    }
+    if !compatibility.bridge_quorum_policy_v2_active_for_genesis(genesis, block_height) {
+        return Err(missing_committee());
+    }
+    let gate = genesis
+        .bridge_quorum_policy_v2_activation_height
+        .or(compatibility.bridge_quorum_policy_v2_activation_height)
+        .ok_or_else(invalid_binding)?;
+    let mut bindings = compatibility
+        .bridge_governance
+        .ok_or_else(invalid_binding)?
+        .bridge_quorum_bindings()
+        .filter(|(binding, record)| {
+            binding.epoch == policy.authority_epoch
+                && record.activated_height >= gate
+                && record.activated_height < block_height
+        });
+    let (binding, record) = bindings.next().ok_or_else(invalid_binding)?;
+    if bindings.next().is_some()
+        || record.chain_id != genesis.chain_id
+        || record.protocol_version != genesis.protocol_version
+        || record.genesis_hash != crate::genesis_hash(genesis)
+    {
+        return Err(invalid_binding());
+    }
+    let authority = weighted_bridge_authority(genesis, ledger, &binding)?;
+    if authority.weighted.as_ref().map(|c| c.committee_root) != Some(policy.committee_root) {
+        return Err(invalid_binding());
+    }
+    Ok(authority)
+}
+
 pub(crate) fn committee_for_policy<'a>(
     genesis: &Genesis,
     ledger: &'a LedgerState,
     policy: &EthereumRouteVerificationPolicyV1,
 ) -> Result<&'a FastSwapCommitteeV1, ExecutionError> {
+    find_v1_committee(genesis, ledger, policy)?.ok_or_else(missing_committee)
+}
+
+fn missing_committee() -> ExecutionError {
+    (
+        "missing_pftl_uniswap_ethereum_committee",
+        "no governed committee exactly matches the route's Ethereum verification authority".into(),
+    )
+}
+
+fn find_v1_committee<'a>(
+    genesis: &Genesis,
+    ledger: &'a LedgerState,
+    policy: &EthereumRouteVerificationPolicyV1,
+) -> Result<Option<&'a FastSwapCommitteeV1>, ExecutionError> {
     policy.validate().map_err(|error| {
         (
             "bad_pftl_uniswap_ethereum_policy",
@@ -389,7 +540,7 @@ pub(crate) fn committee_for_policy<'a>(
         )
     })?;
     let expected_genesis = hex_exact::<48>("genesis hash", &crate::genesis_hash(genesis))?;
-    ledger
+    Ok(ledger
         .fastswap_committees
         .iter()
         .find(|committee| {
@@ -401,14 +552,7 @@ pub(crate) fn committee_for_policy<'a>(
                 && committee
                     .domain
                     .matches_validator_profile(genesis.root_account_hash.is_some())
-        })
-        .ok_or_else(|| {
-            (
-                "missing_pftl_uniswap_ethereum_committee",
-                "no governed committee exactly matches the route's Ethereum verification authority"
-                    .to_string(),
-            )
-        })
+        }))
 }
 
 fn bind_checkpoint_to_route(

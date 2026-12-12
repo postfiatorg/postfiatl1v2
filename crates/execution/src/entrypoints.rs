@@ -413,8 +413,9 @@ pub fn execute_transfer_with_compatibility(
     ledger: &mut LedgerState,
     transfer: &SignedTransfer,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     let allowed_schemes = account_schemes(genesis, false);
     if compatibility.recipient_format_active(block_height)
         && transfer.validate_with_allowed_schemes(&allowed_schemes).is_ok()
@@ -759,8 +760,9 @@ pub fn execute_payment_v2_with_compatibility(
     ledger: &mut LedgerState,
     payment: &SignedPaymentV2,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     if compatibility.recipient_format_active(block_height) && payment.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
             destination_address_rejection_for_genesis(genesis, &payment_v2_destination_addresses(payment))
@@ -1099,7 +1101,7 @@ pub fn execute_asset_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     execute_asset_transaction_with_compatibility_and_orchard(
         genesis,
@@ -1116,7 +1118,7 @@ pub fn execute_asset_transaction_with_compatibility_and_orchard(
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Receipt {
     let tx_id = asset_transaction_tx_id(transaction);
@@ -1164,7 +1166,7 @@ pub fn execute_asset_transaction_with_replay_preimage_and_compatibility(
     block_height: u64,
     tx_id: String,
     signing_bytes: &[u8],
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     execute_asset_transaction_with_checked_preimage(
         genesis,
@@ -1185,7 +1187,7 @@ pub fn execute_asset_transaction_with_replay_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     let tx_id = asset_transaction_tx_id(transaction);
     let signing_bytes = transaction.unsigned.signing_bytes();
@@ -1210,7 +1212,7 @@ pub fn execute_asset_orchard_ingress_burn(
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
     execute_asset_orchard_ingress_burn_with_delivery(genesis, ledger, transaction, height, compatibility, None)
 }
@@ -1220,7 +1222,7 @@ pub fn execute_asset_orchard_ingress_burn_with_delivery(
     ledger: &mut LedgerState,
     transaction: &SignedAssetTransaction,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     delivery: Option<&str>,
 ) -> Receipt {
     let paired_credit = match &transaction.unsigned.operation {
@@ -1253,11 +1255,13 @@ fn execute_asset_transaction_with_checked_preimage(
     block_height: u64,
     tx_id: String,
     signing_bytes: &[u8],
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
     paired_orchard_credit: u64,
     orchard_delivery: Option<&str>,
 ) -> Receipt {
+    let bridge_rules = compatibility;
+    let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
         ledger,
         transaction.unsigned.operation.transaction_kind(),
@@ -1268,7 +1272,7 @@ fn execute_asset_transaction_with_checked_preimage(
             block_height,
             tx_id.clone(),
             signing_bytes,
-            compatibility,
+            bridge_rules,
             orchard_balances,
             paired_orchard_credit,
             orchard_delivery
@@ -1530,7 +1534,7 @@ fn execute_asset_transaction_with_checked_preimage(
         &mut next_ledger,
         transaction,
         block_height,
-        compatibility,
+        bridge_rules,
         orchard_balances,
         &mut bridge_hold_events,
     )
@@ -1652,8 +1656,9 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedAtomicSwapTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
         ledger,
         "execute_atomic_swap_transaction_with_compatibility",
@@ -2685,8 +2690,9 @@ pub fn execute_offer_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
         ledger,
         transaction.unsigned.operation.transaction_kind(),
@@ -3001,8 +3007,9 @@ pub fn check_pq_recipient(
     ledger: &LedgerState,
     address: &str,
     height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<(), &'static str> {
+    let compatibility = compatibility.without_bridge_bindings();
     if destination_address_rejection_for_genesis(genesis, &[("pq_exit", address)]).is_some()
         || address == FEE_COLLECTOR_ADDRESS
     {

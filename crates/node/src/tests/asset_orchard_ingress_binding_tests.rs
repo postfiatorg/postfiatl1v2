@@ -3041,8 +3041,9 @@ fn setup_two_asset_ingress_fixture(
             .orchard_ingress_binding
             .active_at_next_height);
         let protected_store = NodeStore::new(&genesis_dir);
+        let bridge_governance = protected_store.read_governance().expect("compat");
         let protected_compat =
-            asset_execution_compatibility_from_store(&protected_store).expect("compat");
+            asset_execution_compatibility_from_store(&protected_store, &bridge_governance).expect("compat");
         assert_eq!(
             protected_compat.orchard_ingress_binding_v1_activation_height,
             Some(1)

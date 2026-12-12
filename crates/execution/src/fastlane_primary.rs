@@ -106,8 +106,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &FastLanePrimaryTransactionV1,
     finalized_height: u64,
-    compatibility: crate::AssetExecutionCompatibility,
+    compatibility: crate::AssetExecutionRules<'_>,
 ) -> Receipt {
+    let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
         ledger,
         &crate::engine_fixture_audit::operation_label(

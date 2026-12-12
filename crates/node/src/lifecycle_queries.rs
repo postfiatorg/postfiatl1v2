@@ -2830,15 +2830,12 @@ pub(super) fn next_block_height_from_chain_tip(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))
 }
 
-pub(super) fn asset_execution_compatibility_from_store(
+pub(super) fn asset_execution_compatibility_from_store<'g>(
     store: &NodeStore,
-) -> io::Result<AssetExecutionCompatibility> {
+    governance: &'g GovernanceState,
+) -> io::Result<AssetExecutionCompatibility<'g>> {
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    Ok(asset_execution_compatibility_for_genesis_and_governance(
-        &genesis,
-        &governance,
-    ))
+    Ok(asset_execution_compatibility_for_genesis_and_governance(&genesis, governance))
 }
 
 pub fn block_proposer(options: BlockProposerOptions) -> io::Result<BlockProposerReport> {
@@ -3155,7 +3152,8 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     // ledger plus the pending entries that run before it (plain transfers, and
     // for a memo payment the pending `payment_v2` entries as well).
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let stage = if memos.is_empty() {
         PendingStage::Transfers
     } else {
@@ -3380,7 +3378,8 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         )
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     // An export, and every kind once `asset_gate_v1` is active, is quoted on
     // the ledger asset admission executes it on
     // through the asset checkpoint. The later families
@@ -3563,7 +3562,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                         sequence,
                         minimum_fee,
                         block_height,
-                        asset_execution_compatibility,
+                        asset_execution_compatibility.without_bridge_bindings(),
                     )
                     .err()
                     .map(|(code, message)| AssetOperationRefusal {
@@ -3663,7 +3662,8 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
         None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let quote_ledger = mempool
         .checkpoint(
             &ledger,
@@ -3795,7 +3795,8 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
         None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let quote_ledger = mempool
         .checkpoint(
             &ledger,
@@ -3952,7 +3953,8 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
         None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let bridge_governance = store.read_governance()?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let quote_ledger = mempool
         .checkpoint(
             &ledger,
