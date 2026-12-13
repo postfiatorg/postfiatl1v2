@@ -520,6 +520,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             3,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: nav_asset_id.clone(),

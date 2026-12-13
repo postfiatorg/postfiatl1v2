@@ -271,6 +271,32 @@ impl Chain {
     fn freeze(&mut self, h: u64) {
         checkpoint_nav_cutoff(&mut self.l, &[], h, &format!("{h:096x}"), GATE);
     }
+    fn proposal(
+        &self,
+        v: &NavReservePublicValuesV1,
+        sub: u64,
+        supply: u64,
+    ) -> Check<NavReserveSubmitOperation> {
+        let proposal = nav_subscription_reserve_overlay_v2(&self.l, v, GATE, sub)?;
+        let nav = &self.l.nav_assets[0];
+        Ok(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
+            issuer: nav.issuer.clone(),
+            submitter: nav.issuer.clone(),
+            asset_id: self.id.clone(),
+            epoch: v.observation_epoch,
+            nav_per_unit: V,
+            circulating_supply: supply * V,
+            verified_net_assets: proposal.total_assets,
+            proof_profile: nav.proof_profile.clone(),
+            source_root: proposal.composite_source_root,
+            attestor_root: v.valuation_trust_root.clone(),
+            reserve_packet_hash: format!("{:096x}", v.observation_epoch),
+            reserve_accounts: vec![],
+            sp1_proof_bytes: vec![1],
+            sp1_public_values: v.encode().unwrap(),
+        })
+    }
     fn submit(
         &mut self,
         epoch: u64,
@@ -281,28 +307,11 @@ impl Chain {
         supply: u64,
     ) -> Check<()> {
         let v = self.values(epoch, base, h, r);
-        let proposal = nav_subscription_reserve_overlay_v2(&self.l, &v, GATE, sub)?;
-        let nav = &self.l.nav_assets[0];
-        let op = NavReserveSubmitOperation {
-            issuer: nav.issuer.clone(),
-            submitter: nav.issuer.clone(),
-            asset_id: self.id.clone(),
-            epoch,
-            nav_per_unit: V,
-            circulating_supply: supply * V,
-            verified_net_assets: proposal.total_assets,
-            proof_profile: nav.proof_profile.clone(),
-            source_root: proposal.composite_source_root,
-            attestor_root: v.valuation_trust_root.clone(),
-            reserve_packet_hash: format!("{epoch:096x}"),
-            reserve_accounts: vec![],
-            sp1_proof_bytes: vec![1],
-            sp1_public_values: v.encode().unwrap(),
-        };
+        let op = self.proposal(&v, sub, supply)?;
         let (v, s) = bind_submission(
             &self.l,
             &self.g,
-            nav,
+            &self.l.nav_assets[0],
             &self.l.nav_proof_profiles[0],
             &op,
             sub,
@@ -1530,3 +1539,6 @@ fn expired_receipts_admit_fresh_ingress_without_redating_old_claims() {
     );
     c.issue(1019, 10).unwrap();
 }
+
+#[path = "nav_provenance_tests.rs"]
+mod source_tests;

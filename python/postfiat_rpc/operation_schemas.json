@@ -550,7 +550,27 @@
    "reserve_packet_hash": "required",
    "reserve_accounts": "vec",
    "sp1_proof_bytes": "vec",
-   "sp1_public_values": "vec"
+   "sp1_public_values": "vec",
+   "source_provenance": [
+    "vec",
+    "NavSourceEvidenceV1"
+   ]
+  },
+  "NavSourceEvidenceV1": {
+   "tls_server_name": "required",
+   "query_template_hash": "required",
+   "response_context": "required",
+   "timestamp": "required",
+   "reserve_value": "required",
+   "signatures": [
+    "required",
+    "NavSourceSignatureV1"
+   ]
+  },
+  "NavSourceSignatureV1": {
+   "key_index": "required",
+   "transcript_hash": "option",
+   "signature": "required"
   },
   "NftBurnOperation": {
    "nft_id": "required",

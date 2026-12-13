@@ -2611,6 +2611,11 @@ fn apply_asset_operation(
                     "nav_asset_register issuer does not match issued asset issuer".to_string(),
                 ));
             }
+            if genesis.nav_reserve_route(&operation.asset_id)
+                .is_some_and(|route| route.proof_profile != operation.proof_profile)
+            {
+                return Err(("nav_source_policy_mismatch", "NAV reserve route fixes the proof profile".into()));
+            }
             if compatibility.bridge_verification_rules_active(block_height)
                 && is_nav_profile_id_shaped(&operation.proof_profile)
             {
@@ -2752,6 +2757,18 @@ fn apply_asset_operation(
                 ));
             }
             let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
+            // Registration is issuer-controlled. A genesis route pins the actual
+            // profile and cannot be bypassed by switching to a legacy verifier.
+            let route = genesis.nav_reserve_route(&operation.asset_id);
+            let reserve_v1 = profile.as_ref().is_some_and(|p| {
+                p.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+            });
+            if route.is_some_and(|r| r.proof_profile != operation.proof_profile || !reserve_v1)
+                || (!genesis.nav_reserve_routes.is_empty() && reserve_v1 && (route.is_none() || nav_gate.is_none()))
+                || (route.is_none() && !operation.source_provenance.is_empty())
+            {
+                return Err(("nav_source_policy_mismatch", "NAV reserve route or overlay gate mismatch".into()));
+            }
             let mut decoded_reserve_public_values = None;
             let mut reserve_overlay_value = 0_u64;
             let mut cutoff_snapshot = None;

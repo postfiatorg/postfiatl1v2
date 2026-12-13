@@ -850,6 +850,9 @@ pub struct NavReserveSubmitOperation {
     /// SP1 public-values blob committed by the Groth16 proof.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sp1_public_values: Vec<u8>,
+    /// In genesis route order. Empty retains the historical wire and signing bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_provenance: Vec<NavSourceEvidenceV1>,
 }
 
 impl NavReserveSubmitOperation {
@@ -894,11 +897,17 @@ impl NavReserveSubmitOperation {
                 "nav_reserve_submit.sp1_public_values exceeds maximum of {DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES}"
             ));
         }
+        if self.source_provenance.len() > NAV_RESERVE_MAX_SOURCES_V1 as usize {
+            return Err("too many NAV source statements".into());
+        }
+        for evidence in &self.source_provenance {
+            evidence.validate()?;
+        }
         Ok(())
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "issuer={}\nsubmitter={}\nasset_id={}\nepoch={}\nnav_per_unit={}\ncirculating_supply={}\nverified_net_assets={}\nproof_profile={}\nsource_root={}\nattestor_root={}\nreserve_packet_hash={}\nreserve_accounts={}\nsp1_proof_bytes={}\nsp1_public_values={}\n",
             self.issuer,
             self.submitter,
@@ -915,7 +924,13 @@ impl NavReserveSubmitOperation {
             bytes_to_lower_hex(&self.sp1_proof_bytes),
             bytes_to_lower_hex(&self.sp1_public_values),
         )
-        .into_bytes()
+        .into_bytes();
+        if !self.source_provenance.is_empty() {
+            bytes.extend_from_slice(b"source_provenance_v1=");
+            bytes.extend(serde_json::to_vec(&self.source_provenance).expect("NAV evidence"));
+            bytes.push(b'\n');
+        }
+        bytes
     }
 }
 

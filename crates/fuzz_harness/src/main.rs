@@ -3145,6 +3145,7 @@ fn fuzz_nav_reserve_submit_operation(
     iterations: usize,
 ) -> Result<FuzzTargetReport, Box<dyn Error>> {
     let valid = NavReserveSubmitOperation {
+        source_provenance: Vec::new(),
         issuer: "pfissuer".to_string(),
         submitter: "pfsubmitter".to_string(),
         asset_id: "11".repeat(48),
