@@ -86,7 +86,8 @@
   "ArcDepositCancelOperation": {
    "submitter": "required",
    "asset_id": "required",
-   "evidence_root": "required"
+   "evidence_root": "required",
+   "unadmitted": "option"
   },
   "ArcHeaderSyncOperation": {
    "submitter": "required",

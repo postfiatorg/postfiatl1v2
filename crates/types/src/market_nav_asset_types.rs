@@ -1335,7 +1335,8 @@ fn validate_vault_bridge_receipt_status(status: &str) -> Result<(), String> {
 fn validate_vault_bridge_deposit_status(status: &str) -> Result<(), String> {
     validate_text_field("vault_bridge_deposit.status", status)?;
     match status {
-        VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
+        ARC_EXCLUSION_REQUESTED | ARC_EXCLUDED
+        | VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
         | VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED
         | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => Ok(()),
         _ => Err(
