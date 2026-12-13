@@ -3,12 +3,12 @@
 | Field | Value |
 |---|---|
 | Protocol ID | `PFSH04` (inner magic `"PFSH04" ‖ auth_kind_0 ‖ auth_kind_1`, outer `PFPQ` version `2`) |
-| Baseline | `postfiatl1v2@630af73f9` (PFSH03 as shipped on `main`) |
-| Status | Normative Draft — Locked Architecture, Pre-Activation |
+| Baseline | `postfiatl1v2@630af73f9` (historical PFSH03 comparison) |
+| Status | **SPEC ONLY / NOT YET IMPLEMENTED** at `db159c4e1`. All requirements below describe a proposed successor unless explicitly identified as PFSH03 behavior. |
 | Compatibility | Wire-breaking against PFSH03. New pool domain and genesis-frozen parameters. PFSH03 bodies stay decodable and replayable; Phase 1 changes (§7.3) are wire-compatible and replay-identical. |
 | Authors | Claude Fable 5.2 × GPT Astra 6.3, PM-adjudicated (Appendix A) |
 
-Conventions: `‖` is byte concatenation; `LE64(x)` is 8-byte little-endian; `byte(i)` is the single byte `0x00` or `0x01`; `SHAKE256(m, 48)` is 48 output bytes. All line citations are to the baseline commit. MUST/SHOULD are RFC 2119 keywords. Every figure labelled *projected* is arithmetic from code constants or a scaling model, not a benchmark.
+Conventions: `‖` is byte concatenation; `LE64(x)` is 8-byte little-endian; `byte(i)` is the single byte `0x00` or `0x01`; `SHAKE256(m, 48)` is 48 output bytes. Historical line citations refer to the comparison commit. The implementation boundary and literature appendix refer to `db159c4e1`. MUST/SHOULD are RFC 2119 keywords. Every figure labelled *projected* is arithmetic from code constants or a scaling model, not a benchmark.
 
 ## 1. Executive Summary
 
@@ -23,7 +23,7 @@ PFSH04 keeps the PFSH03 settlement machinery and proof family (binary-tower Bini
 
 ### 1.1 PFSH03 (`630af73f9`) vs PFSH04
 
-| Dimension | PFSH03 @ `630af73f9` | PFSH04 (locked baseline) |
+| Dimension | PFSH03 @ `630af73f9` | PFSH04 (proposal) |
 |---|---|---|
 | Max proof | `136,828 B` structural (`135,340 B` measured fixture) | `137,868 B` structural |
 | Payment (Internal/Exit) | `149,582 B` measured; `151,070 B` structural max | `141,732 B` structural max (`auth_kind = 0`) |
@@ -244,7 +244,7 @@ LE64(pos) = LE24(leaf_index) ‖ LE32(epoch_i) ‖ 0x00         (56-bit represen
 Public Shield deposits keep an account-level ML-DSA-65 signature (`5,289 B` with account fields).
 
 - **Hedged signing.** Three baseline signing paths exist: live L1 Shield signing (`crates/privacy_binius/src/lib.rs:145-182` via `crates/crypto_provider/src/lib.rs:87-103` `.try_sign(message, context)` over `Terms::signing_message` at `pq_payment.rs:111-122`), standalone `MintAuth::sign` (`mint_auth.rs:25-28`, digest `:116-123`), and standalone `SpendAuth::sign` (`mint_auth.rs:54-56`, digest `:94-106`). Every live ML-DSA-65 signer MUST supply fresh OS randomness for the FIPS-204 `rnd` input (`rnd != 0`); deterministic `rnd = 0^32` is reserved exclusively for golden-vector generation. Verifier vectors are unaffected.
-- **First-debit key pinning.** Settlement MUST use `prepare_pq_account_debit_pinned` (`crates/execution/src/entrypoints.rs:3013-3024`) in place of the unpinned call at `crates/node/src/pq_payment_actions.rs:687`. This removes the 160-bit unpinned-address window on a fresh account. It is a consensus rule change and activates only behind a height gate (Phase 1-C), because an ungated swap would break replay of historical Shields from unpinned accounts.
+- **First-debit key pinning.** Settlement MUST use `prepare_pq_account_debit_pinned` (`crates/execution/src/entrypoints.rs:3013-3024`) in place of the unpinned call at `crates/node/src/pq_payment_actions.rs:765` (`db159c4e1`). This removes the 160-bit unpinned-address window on a fresh account. It is a consensus rule change and activates only behind a height gate (Phase 1-C), because an ungated swap would break replay of historical Shields from unpinned accounts.
 
 ### 3.6 Canonical `ctx`
 
@@ -526,20 +526,20 @@ A rejected body pays no fee, and one grind (about `2^20` SHA-512 calls) can be r
 
 ### 7.3 Phased rollout
 
-**Phase 1-A — wire-compatible, replay-identical.**
+**Phase 1-A and 1-B at `db159c4e1`**. These changes already exist on the
+PFSH03 path. Their presence does not establish PFSH04 activation or historical
+byte-for-byte replay across every client.
 
-- [ ] Typed `PcsVerifyError::{Aborted, Invalid(String)}` at all four abort points of `verify_abortable` (`binius_pcs.rs:1985`, `:2087`, `:2118`, `:2146`). All four cooperative cancellation checks MUST use the shared `Ordering::Acquire` load at `binius_pcs.rs:1977`; `privacy_binius` maps by variant instead of re-reading the flag (`crates/privacy_binius/src/lib.rs:126-132`); the lossy `verify_l1_abortable` mapping (`lib.rs:70-80`) is deprecated. An invalid proof is never reported `Aborted`, and `Aborted` never becomes `InvalidProof`.
-- [ ] Positive cache insert before the admission deadline check (today the completed result is dropped at `pq_payment_actions.rs:224-226`, before the insert at `:239-243`), plus the negative cache of §7.2.
-- [ ] Mode-specific `effective_issued_fee[mode]` (`crates/node/src/private_pool_reads.rs:690-693`). The legacy `pq_issued_fee` quotes the Exit price (`private_pool_reads.rs:674-682`) and clients use it for every non-Shield mode (`python/postfiat_rpc/pq_wallet.py:20-26`, `python/postfiat_rpc/pq_browser.py:283`, `wallet-web/src/components/PqPayments.jsx:94-95`). The legacy field stays. Test: base 1, 3× multiplier, outside grace gives Internal `3`, Exit `2`.
-- [ ] Prover fold RAM reorder (`wb_cur`, drop `wb_full`, `wc_cur`, drop `wc_full`, then `b_cur`).
-- [ ] Wallet change-cursor exhaustion returns a typed error with explicit override; restore advances the cursor past the highest index seen (today reset to `0` at `wallet.rs:239` and wrapped at `:242-245`).
-- [ ] Hedged ML-DSA-65 signing for live signers (§3.5).
-- [ ] Documentation and Lean honesty fixes (§6.1), including quota v1 as merged.
+| Change | Code and check |
+| --- | --- |
+| Typed abort and completed verdict cache | `crates/privacy_binius/src/lib.rs` · `classify_pcs_error` and `crates/node/src/pq_payment_actions.rs` · `finish`. A completed success is cached before the deadline check. Aborts bypass the negative cache. |
+| Mode-specific fees | `crates/execution/src/pq_proof_quota.rs` · `effective_pq_fee_requirements_v1`, `scaled_fees_and_epoch_bounds`. Exit has its own multiplier ceiling. |
+| Prover memory | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `prove` drops `wb_full` and `wc_full` after their respective folds. |
+| Change-key exhaustion | `crates/privacy_binius_wallet/src/wallet.rs` · `exhaustion_stays_sticky_across_explicit_reuse`, `restore_skips_spent_keys_and_commits_cursor_only_after_validation`. Consent to reuse is scoped to the order. |
+| Signing and portable arithmetic | See the [implementation boundary](#implementation-boundary-at-db159c4e1). End-to-end timing review remains open. |
+| Pool checkpoints | `crates/storage/src/pq_pool.rs` · `PQ_POOL_CHECKPOINT_INTERVAL` is 4,096 pairs. `rebuild` can fall back to history. A checkpoint interval is no unconditional bound on restart work. |
 
-**Phase 1-B — wire-compatible, replay-identical.**
-
-- [ ] Constant-time portable `field.rs` (fixed-schedule carry-less multiplication, branchless reduction, fixed addition-chain inversion; tables remain only on verifier paths) and branchless `binius_pcs.rs` prover paths. Tests: exhaustive 16-bit differential; bit-identical golden proofs across accelerated and portable builds.
-- [ ] Local `pq_pool` checkpoints with `O(1)` bounded tail replay (≤ 4,096 pairs) and `O(|snapshot|)` hydration: a digest-checked index snapshot every 4,096 pairs with automatic fallback to the full `O(history)` walk of `rebuild` (`crates/storage/src/pq_pool.rs:88-133`). `audit()` stays `O(history)` (`:144-149`). No new consensus roots. Test: `hydrate(checkpoint) == rebuild(full)` on every prefix, and corrupted-checkpoint fallback.
+**SPEC ONLY / NOT YET IMPLEMENTED**
 
 **Phase 1-C — height-gated governance wave (default off; replay byte-identical below the gate).**
 
@@ -591,3 +591,37 @@ Two rounds of position papers and cross-examination, followed by PM Adjudication
 - `pq_batch_v2` is cut; standalone browser proving is withheld rather than targeted at `< 10 s`.
 
 **Corrections that carried into the lock.** Astra's exact arithmetic replaced Fable's estimates: `462,528` rows (not `≈ 462,374`), 81 queries (not 80) for a 100-bit unique-decoding floor at `n = 2^21`, and the 72-query sampler limit. Astra's slot-separation requirement and five-obligation list define the MAC gate. The PM fixed the tag byte order (`byte(i)` before `ask_i`), set the limiter at 5% per `14,400` blocks (Fable proposed 10% per window; Astra 1% of the reserve ceiling per `86,400` blocks), kept `n = 2^21, t = 52` as the baseline, and recorded Astra's `n = 2^16, t = 82` set as the single pre-freeze evaluation option.
+
+## Implementation boundary at `db159c4e1`
+
+**SPEC ONLY / NOT YET IMPLEMENTED** applies to the PFSH04 wire, circuit,
+pool and migration throughout this proposal. No v2 activation follows from
+the design decisions above. The historical comparisons use `630af73f9`.
+For the current [PFSH03 integration](pq-private-payments-integration.md),
+the following checks take precedence over historical descriptions of Phase 1.
+
+| Question | Current Rust behavior | What would establish a new protocol |
+| --- | --- | --- |
+| Can a wallet submit a PFSH04 body? | `PqPayment::parts` in `crates/types/src/pq_payment.rs` requires outer v1 and the PFSH03 magic. `canonical_lengths` tests the supported layout. `verify_spend_auth` in `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs` checks both spend slots. | A distinct decoder, transcript, versioned authorization relation and historical replay vectors are still needed. |
+| Does Phase 1 require new consensus bytes? | `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs` separates `sign` and `sign_deterministic`. See `hedged_and_vector_signatures_verify_for_the_same_context`. `tools/pft-binius-shielded-pq/rust-prover/src/field.rs` uses `kmul32_ct` and fixed-schedule `mul_portable`. | Neither implementation change adds a MAC authorization mode or proves end-to-end timing safety. |
+| What limits a batch? | `crates/execution/src/pq_proof_quota.rs` · `check_pq_block_v1` meters individual actions when activated. `crates/node/src/tests/pq_quota_v1.rs` · `reject_split_mixed_and_nonatomic_before_crypto` tests shape rejection. | A quota is no aggregate proof. A new transcript would need independent negative vectors and isolation of mixed invalid inputs. |
+| Can a checkpoint replace verification? | `crates/storage/src/pq_pool.rs` · `read_checkpoint` authenticates local recovery data. See `missing_tampered_truncated_checkpoints_fall_back_and_heal`. | A local checkpoint confers no authority to migrate notes between pools. |
+
+The soundness estimates above remain conditional. The published proof systems
+do not validate this particular proximity test, grinding procedure, masking
+simulator or quantum extraction argument. A model of the statement also leaves
+the optimized prover, parser, abort handling and key lifecycle outside its scope.
+
+## Appendix: Academic Literature & Standards
+
+1. [Succinct Arguments over Towers of Binary Fields (Binius)](https://eprint.iacr.org/2023/1784) — Benjamin E. Diamond, Jim Posen (2023).
+2. [FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) — National Institute of Standards and Technology (NIST) (2024).
+3. [Scalable, Transparent, and Post-Quantum Secure Computational Integrity (zk-STARKs)](https://eprint.iacr.org/2018/046) — Eli Ben-Sasson, Iddo Bentov, Yinon Horesh, Michael Riabzev (2018).
+4. [Lean Ethereum Post-Quantum Roadmap (leanVM & Hash-Based Aggregation)](https://leanroadmap.org/) — Ethereum Consensus Research (2025).
+
+| Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| 1. Binary tower commitments need a checked reduction from the actual relation. | PFSH03 encodes its own statement and verifies the Peel construction. | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `encode_statement`, `verify_binius_proof_abortable_typed` | The proposed larger statement and authorizations require new vectors and analysis. No inherited proximity bound. |
+| 2. Encapsulation requires checked inputs and a defined randomness interface. | The address validator checks coefficients. The current sender calls seeded encapsulation and derives separate key and nonce material. | `crates/types/src/pq_address.rs` · `validate_ml_kem_1024_ek` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs` · `seal_stealth_envelope` | A versioned KDF is a separate proposal. Recipient anonymity, module validation and backup import checks need separate evidence. |
+| 3. Transparent arguments require a concrete low-degree or proximity bound and transcript analysis. | The PFSH03 verifier checks a custom statement with individual proofs. | `crates/privacy_binius/src/lib.rs` · `verify_l1_abortable_classified` | No equivalence to FRI or automatic quantum random-oracle extraction bound for this proposal. |
+| 4. Hash-based aggregation aims to amortize verification across participants. | The current meter accounts for proofs and both authorizations per spend. | `crates/types/src/pq_proof_quota.rs` · `PQ_VERIFY_UNITS_INTERNAL`, `PqBlockMeter::charge` | No leanVM integration, independent second verifier or recursive batch acceptance rule. |

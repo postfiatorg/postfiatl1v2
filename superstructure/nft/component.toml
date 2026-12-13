@@ -12,6 +12,9 @@ tasks = []
 
 # No spec is declared: none exists in this repository yet. The plan is big_milestone/pillars/04-nft-system.md.
 
+[spec]
+path = "docs/specs/nft-v1.md"
+
 [code]
 # These files sit inside crates other components claim as a whole. They are claimed here, file by file. The most specific claim wins.
 paths = [

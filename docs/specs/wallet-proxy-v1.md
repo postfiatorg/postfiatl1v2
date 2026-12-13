@@ -1,152 +1,144 @@
-# Wallet Proxy Specification v1
+# Wallet proxy v1
 
-**Status:** Active wallet edge gateway (`wallet-proxy/` behind `wallet-caddy/`). Legacy HTTP-side shielded certification routes are retired (`410`) by default. Gaps G-H1, G-M1, G-M3, and G-M4 are closed on `public/main` (`ca25d7d93`, PRs `#650` and `#665`).
-**Baseline:** `public/main` (`ca25d7d93`, including PRs `#650` and `#665`); manifest on `superstructure/manifests`.
-**Component:** `wallet-proxy` (`superstructure/wallet-proxy/component.toml`)
-**Code:** `wallet-proxy/`, `wallet-caddy/`
-**Lean model:** `formal/lean/wallet-proxy-safety` (hand-written model of `wallet-proxy/server.js` and `wallet-proxy/fastpay-certificate-outbox.js`; 33 pinned theorems [24 public, 9 private helpers], 67 pinned definitions; not a verification of JavaScript code)
+**Source scope at `db159c4e1`.** The wallet edge translates browser requests
+to validator RPC, coordinates multi-validator calls and keeps selected recovery
+records. HTTP and WebSocket behavior below comes from `wallet-proxy/server.js`.
+`wallet-caddy/Caddyfile.production` describes a possible front end. Neither
+file proves what a particular host serves.
 
-## 1. Problem, goals, and safety rules
+The wallet signs locally. A proxy admission decision allows dispatch. It
+cannot establish asset ownership, transaction validity, finality or the
+accuracy of a validator's response. A compromised serving origin can also
+replace client code. Local signing alone cannot defend against that origin.
 
-Browsers cannot speak Post Fiat Layer 1's raw newline-delimited TCP JSON-RPC protocol (`crates/node` `rpc-serve`). A single browser request also cannot fan out FastPay votes across validators, coalesce expensive private-pool reads, or track multi-step cross-chain relay jobs across restarts. `wallet-proxy` solves this by providing one authenticated HTTP, WebSocket, and static-asset gateway (`wallet-proxy/`) behind a TLS reverse proxy (`wallet-caddy/`).
+## 1. Connection admission
 
-### Goals and non-goals
+| Step | Implemented rule | Operational consequence |
+| --- | --- | --- |
+| Origin | `websocketOriginAllowed` accepts an absent Origin, an explicit allowlist match or an HTTP(S) origin whose host and port match the request authority. `requestHostForOriginCheck` considers forwarded host only from a trusted peer. | Origin constrains browsers. It cannot authenticate an install or user. The host comparison alone does not enforce HTTPS. |
+| Address | `resolveWsClientIp` starts at the socket peer. For a trusted peer it walks forwarded hops from the right, skips trusted hops and checks the first remaining address. | Configure the direct proxy explicitly and sanitize forwarded fields at the edge. Without a usable chain, multiple clients can share the peer's budget. |
+| Capacity | The upgrade handler (1794–1841) checks `MAX_WS_CONNECTIONS` and `MAX_WS_CONNECTIONS_PER_IP` before `handleUpgrade`. Defaults are 256 and 32. Both socket and WebSocket close handlers share an idempotent slot release. | Request authentication occurs later. The global pool has no reserved capacity for authenticated traffic. |
+| Framing | `WebSocketServer` runs with `noServer` and `MAX_WS_MESSAGE_BYTES` of 1 MiB. `safeWsSend` checks backpressure against a default 4 MiB outbound threshold. | Frame parsing is delegated to the WebSocket library. The payload bound is per message, independent of the cost of the requested operation. |
 
-- **Goals:** bridge browser and native `/rpc` WebSockets to one validator (`RPC_HOST:RPC_PORT`) or a validator fleet (`RPC_FLEET`); enforce fail-closed authentication and bounded resource limits on mutations and sensitive reads; serve static browser-wallet bundles safely; persist FastPay certificate delivery, private-action reservations, and bridge/swap job state atomically across restarts.
-- **Non-goals (key-custody boundary):** `wallet-proxy` **never holds user private keys and never signs user transactions**. Legacy server-side signing RPCs (`wallet_sign_owned_transfer` and `wallet_sign_owned_unwrap` in `REMOVED_PUBLIC_RPC_METHODS`) are intercepted in `wallet-proxy/server.js` **before** authentication and unconditionally rejected with `proxy_method_removed` (`"remote wallet custody signing is not available; sign locally in the wallet"`) for every caller, anonymous or authenticated.
-- **Operator key surfaces:** External operator-configured job drivers (`trustless-bridge-jobs.js`, `pfusdc-withdrawal-jobs.js`, `navcoin-export-jobs.js`, `navcoin-return-jobs.js`, `pnok-fix-jobs.js`) validate external scripts/configs via `safeFile`/`secureFile` or SHA-256 pinned validators (`validatePinnedFile`/`securePinnedFile`) and may use operator gas or relay keys, never user wallet keys. Legacy HTTP-side shielded certification routes (`/api/shielded-nav-swap/{ingress,swap,egress}`) return HTTP `410` (`legacy_shielded_certification_retired`) by default (`WALLET_PROXY_LEGACY_SHIELDED_CERTIFICATION=off`) and read no validator key file or data directory; only setting that switch to `on` re-enables invoking `postfiat-node transport-peer-certified-batch-round --key-file` and local Asset-Orchard `/asset-orchard/swap-batch` (`wallet-proxy/legacy-shielded-certification.js`).
+Clients use `/rpc`. The upgrade handler itself does not restrict the pathname
+or require an application subprotocol. A deployment promising a single route
+needs an explicit path check at the listener or a verified upstream rule.
+Use a protected transport on both hops. Browser TLS termination gives no
+assurance about the separate validator connection.
 
-### Key terms
+## 2. Application protocol and dispatch
 
-- **Principal:** an authenticated caller identity, either a configured API-token name or a native-session install ID, used for per-caller mutation rate limiting.
-- **Install:** a single client wallet installation identified by a SHA-256 hash (`iid`) of its ML-DSA-65 public key when opening a native session.
-- **FastPay:** consensusless quorum-certified owned-object transfer and unwrap protocol (`v2`/`v3`) settled across validators.
-- **`owned_fence_status`:** an anonymous WebSocket read RPC that queries validator-fleet FastPay fencing state for an owned object; it fans out across validators and therefore carries its own per-IP request budget.
-- **Asset-Orchard:** the Orchard shielded asset pool served through `/api/private/v1/`, distinct from the post-quantum shielded pool (`PFT-PQ-SHIELDED-POOL-V1`) served through `/api/private/v1/pq/`.
-- **NAVSwap & PNOK:** primary-market and atomic-swap orchestration routes (`/api/navswap/*`, `/api/shielded-nav-swap/*`) for NAVCoin reserves, and fixed-rate private FX swap jobs (`pnok-fix-jobs.js`).
+One WebSocket message carries one object. `parseJsonWithBigInts` preserves
+large integer values. The required fields are a nonempty string `version`,
+`id` and `method`. `PROXY_MAX_CLIENT_ID_BYTES` is 192 UTF-8 bytes. The
+presence check at lines 1982–1996 does not compare the version against an
+exact allowlist. Send `postfiat-local-rpc-v1`. This is a custom protocol.
+Standard JSON-RPC 2.0 batch, notification, numeric ID and error conventions
+do not apply.
 
-### Safety rules
+| Input | Result at the gateway |
+| --- | --- |
+| Invalid JSON | `proxy_invalid_json`, placeholder ID `proxy-error` |
+| Array or missing required field | `proxy_invalid_request` |
+| Numeric ID or overlong string | `proxy_request_id_not_string` or `proxy_request_id_too_long` |
+| Retired signing method | `proxy_method_removed` before dispatch |
+| Protected method without Origin | `proxy_origin_required` |
+| Missing or rejected credential | `proxy_auth_required` or the specific authentication error |
 
-1. **Fail-closed authentication on mutations and sensitive reads.** Only two pre-bearer bootstrap routes exist: `POST /api/native-session/v1/open` (authenticated by an ML-DSA-65 installation signature and per-source rate limit) and `GET /api/bridge/local-session` (gated by Rule 2). Every other mutation or sensitive endpoint MUST require a valid bearer credential (configured proxy API token or valid native-session HMAC token): all `handleNavswapHttp` `POST` paths outside the 7 allowlisted `PUBLIC_READ_ONLY_POST_PATHS`, sensitive job-listing `GET` routes in `httpRequestRequiresAuth`, both `/api/private/v1/` and `/api/private/v1/pq/` handlers, and every WebSocket JSON-RPC method outside `PUBLIC_READ_RPC_METHODS`. Removed signing methods MUST always return `proxy_method_removed` before auth.
-2. **No unauthenticated non-loopback exposure or cross-origin local session leakage.** Binding `LISTEN_HOST` to any non-loopback IP MUST fail startup unless at least one 32+ byte API token and a non-empty `ALLOWED_ORIGINS` list are configured (`validateProxyExposureConfig`). Automatic local session bootstrap (`GET /api/bridge/local-session`) MUST fail closed unless `WALLET_PROXY_LOCAL_SESSION_PRINCIPAL` is configured, both `LISTEN_HOST` and socket `remoteAddress` are loopback, no reverse-proxy forwarding header in `LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS` (`x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `forwarded`, `x-real-ip`, `via`) is present (`requestHasProxyHeaders`, `wallet-proxy/server.js:272-307`, PR `#665`), `Host` passes `localSessionAuthorityAllowed`, and `Sec-Fetch-Site` equals `"same-origin"`. `wallet-caddy/Caddyfile.production:35` additionally blocks `/api/bridge/local-session*` with HTTP `403` at the edge (PR `#665`).
-3. **Bounded mutation admission and transport resource limits.** Routed authenticated mutations (excluding authenticated subscription commands, which return before mutation admission, and `POST /api/native-session/v1/open`, which uses its own rate limiter) MUST acquire an admission slot (`acquireMutationAdmission`) enforcing configurable per-principal rate limits (default `120` per `60s`), bounded fail-closed principal tracking (`mutationAdmissionByPrincipal` default cap `MUTATION_RATE_MAX_PRINCIPALS = 4096` via `WALLET_PROXY_MUTATION_MAX_PRINCIPALS`, pruning only expired windows and failing closed with `proxy_mutation_rate_limited` when full, `wallet-proxy/server.js:724-728,785-849`, PR `#665`), and global concurrency caps (default `16`). Transport handlers enforce HTTP body caps (default `MAX_HTTP_BODY_BYTES = 16 MiB`), WebSocket message caps (`MAX_WS_MESSAGE_BYTES = 1 MiB`), configurable global and per-IP WebSocket connection caps (defaults `MAX_WS_CONNECTIONS = 256`, `MAX_WS_CONNECTIONS_PER_IP = 32` at `wallet-proxy/server.js:703-704,1774-1784`, PR `#650`), configurable per-WebSocket and global wallet-subscription caps (defaults `MAX_WALLET_SUBSCRIPTIONS_PER_WS = 4`, `MAX_WALLET_SUBSCRIPTIONS_GLOBAL = 256` at `wallet-proxy/server.js:1003-1004,2030-2055`, PR `#650`), per-WebSocket routed-request cap (default `MAX_TCP_PER_WS = 32`, incremented on single-target routed requests; FastPay broadcast branches check the counter without incrementing it and may fan out across validators), and anonymous-surface guards (`public-read-cache.js`, per-client-IP `owned_fence_status` budget, and per-client-IP open rate limit on `/api/native-session/v1/open`, both resolving client IP via fail-closed `resolveWsClientIp` under `TRUST_PROXY`/`TRUST_PROXY_IPS`, PRs `#650` and `#665`).
-4. **Durable, conflict-free FastPay certificate outbox.** `FastpayCertificateOutbox` (`wallet-proxy/fastpay-certificate-outbox.js`) MUST keep pending and completed certificate IDs unique and disjoint, reject conflicting `(method, operation_digest)` re-enqueues or conflicting `terminal_digest` overwrites, refuse to complete a certificate before a validated terminal result is recorded, and persist changes atomically (`0600` temp file + `fsync` + `rename` + directory `fsync`).
-5. **No path traversal or source-map leakage on static serving.** `serveWalletStatic` MUST resolve `fs.promises.realpath` inside `WALLET_STATIC_DIR`, reject dot-segments, `@vite/`, `@fs/`, `src/`, `node_modules/`, and `.map` files, and attach strict CSP and anti-clickjacking headers (`setWalletSecurityHeaders`).
-6. **Durable, idempotent private-action reservation and job stores.** Private-action gateways (`private-actions.js`) MUST durably reserve validated action bytes once under their canonical intent ID before relaying to at least two distinct validator sources and only mark a reservation terminally `rejected` when every source returns the same final refusal code. Bridge, withdrawal, NAVCoin, PNOK, and NAVSwap job stores MUST persist state atomically (`0600` temp file + `fsync` + `rename`), deduplicate retries by canonical key, and mark interrupted NAVSwap runs rather than silently re-running side effects on restart. *(See Gap G-L2 for missing parent-directory `fsync` in `pfusdc-withdrawal-jobs.js`.)*
+Responses carry `version`, `id`, `ok`, `result`, `error` and `events`.
+Do not correlate a placeholder error with a successful transaction. The
+request may have failed before a usable ID existed.
 
-### Rule-to-evidence traceability
+`rpcRequestRequiresAuth` permits listed `PUBLIC_READ_RPC_METHODS` without
+a credential. Protected methods use `rpcRequestAuthentication` and
+`credentialAuthentication`. The handler removes the proxy credential before
+forwarding. A connection is reusable, but authorization is per message.
+Possession of a bearer credential identifies a principal for admission.
+It does not bind every requested object to that principal.
 
-| Rule | Enforcing code | Regression test(s) (`wallet-proxy/`) | Lean theorem(s) (`formal/lean/wallet-proxy-safety`) | Residual gap(s) |
-| --- | --- | --- | --- | --- |
-| Rule 1 (Fail-closed auth) | `server.js` (`httpRequestRequiresAuth`, `rpcRequestRequiresAuth`, `REMOVED_PUBLIC_RPC_METHODS`, `authenticateProxyToken`), `native-session.js`, `private-actions.js` | `test_http_route_auth_inventory.js`, `test_public_auth_boundary_regression.js`, `test_security.js`, `test_authenticated_edge_profile.js`, `test_native_session.js`, `test_private_actions.js` | `named_mutating_post_paths_require_auth`, `named_mutating_rpc_methods_require_auth`, `removed_rpc_methods_require_auth` *(models `rpcRequestRequiresAuth`; see Section 6)*, `post_unclassified_requires_auth`, `rpc_nonpublic_requires_auth` | G-M2 (regex GET route, `native-session.js`, `private-actions.js`, and pre-auth `proxy_method_removed` check omitted from Lean) |
-| Rule 2 (Exposure & local sessions) | `server.js` (`validateProxyExposureConfig`, `validateLocalSessionConfig`, `localSessionRequestAllowed`, `requestHasProxyHeaders`, `requestHostForOriginCheck`, `websocketOriginAllowed`), `wallet-caddy/Caddyfile.production:35` | `test_security.js`, `test_authenticated_edge_profile.js`, `test_wave2_security_hardening.js` | `nonloopback_requires_tokens_and_origins`, `validLocalSessionConfig_requires_loopback_and_known`, `local_session_forbidden_nonloopback_host`, `local_session_forbidden_nonloopback_remote`, `local_session_requires_same_origin` | G-M2 (authority host parsing omitted from Lean); G-M1 and G-M4 closed in `#665` |
-| Rule 3 (Admission & resource caps) | `server.js` (`acquireMutationAdmission`, `mutationAdmissionByPrincipal`, `MUTATION_RATE_MAX_PRINCIPALS`, `MAX_WS_MESSAGE_BYTES`, `MAX_WS_CONNECTIONS`, `MAX_WS_CONNECTIONS_PER_IP`, `MAX_WALLET_SUBSCRIPTIONS_PER_WS`, `MAX_WALLET_SUBSCRIPTIONS_GLOBAL`, `resolveWsClientIp`, `MAX_HTTP_BODY_BYTES`, `MAX_TCP_PER_WS`), `native-session.js` (`resolveClientIp`), `public-read-cache.js` | `test_websocket_mutation_concurrency.js`, `test_security.js`, `test_rpc_connection_lifecycle.js`, `test_public_read_cache.js`, `test_fastpay_fence_status_budget.js`, `test_p0_crash_and_resource_caps.js`, `test_wave2_security_hardening.js` | `admission_rejects_empty_principal`, `admission_rejects_rate_exceeded`, `admission_rejects_concurrency_exceeded`, `admission_preserves_valid`, `release_preserves_valid` | G-H1 closed in `#650`/`#665`; G-M3 closed in `#665` |
-| Rule 4 (FastPay outbox) | `fastpay-certificate-outbox.js` (`enqueue`, `markApplied`, `markTerminal`, `complete`, `persist`) | `test_fastpay_certificate_outbox.js`, `test_fastpay_certificate_finality.js`, `test_fastpay_v3_certificate_finality.js`, `test_fastpay_v3_held_effect_delivery.js` | `initOutbox_valid`, `enqueue_rejects_pending_conflict`, `enqueue_idempotent_pending`, `enqueue_rejects_when_full`, `enqueue_preserves_valid`, `markTerminal_rejects_digest_conflict`, `markTerminal_preserves_valid`, `complete_requires_terminal`, `complete_preserves_valid` *(in JS, completed-ID conflict rejection holds only within the 7-day / 1024-entry retention window before `complete()` calls `compact()`)* | G-M2 (disk fsync, TTL/cap compaction evicting completed IDs, and v3 ack quorum checks omitted from Lean) |
-| Rule 5 (Static serving) | `server.js` (`serveWalletStatic`, `walletStaticPathAllowed`, `setWalletSecurityHeaders`) | `test_wallet_static_security.js` | None (filesystem/HTTP headers) | None recorded |
-| Rule 6 (Private actions & job stores) | `private-actions.js`, `trustless-bridge-jobs.js`, `pfusdc-withdrawal-jobs.js`, `navcoin-{export,return}-jobs.js`, `pnok-fix-jobs.js`, `navswap-persistence-http.js` (`loadNavswapRunStore`, `loadNavswapIdempotencyStore`) | `test_private_actions.js`, `test_trustless_bridge_jobs_v2.js`, `test_trustless_bridge_http_v2.js`, `test_pfusdc_withdrawal_jobs.js`, `test_navcoin_export_jobs.js`, `test_navcoin_return_jobs.js`, `test_pnok_fix_jobs.js`, `test_navswap_policy_persistence.js` | None (multi-process worker and JSONL stores) | G-L2 (`pfusdc-withdrawal-jobs.js` skips parent-directory `fsync`) |
+### HTTP and sessions
 
-## 2. Threat model, proxy header trust, and assumptions
+The HTTP listener (1678–1717) parses the URL and rejects recognized credentials
+in the query. It dispatches native session open/info, local session, PQ and
+other private actions, retired legacy routes, NAVSwap, static assets and
+health in that order. An unmatched request receives 404. The health response
+only proves that the handler responded.
 
-An untrusted browser page or network peer can connect to Caddy or `wallet-proxy`, send oversized or malformed JSON/WebSocket frames, send WebSocket ping floods, attempt cross-origin requests or DNS rebinding against loopback sessions, replay requests, probe unauthenticated endpoints, flood anonymous reads, or attempt static path traversal.
+`httpRequestRequiresAuth` protects the enumerated job discovery and status
+reads and defaults POST to protected except `PUBLIC_READ_ONLY_POST_PATHS`.
+Check the individual handler as well. This classifier cannot prove the
+authorization policy of earlier dispatch branches. Some single-job lookups
+use possession of the job identifier. Treat these references as confidential.
+The production Caddy configuration denies the local session path.
+`localSessionRequestAllowed` checks the direct request separately.
 
-- **WebSocket frame and ping-flood control:** `server.js` caps inbound WebSocket messages at `MAX_WS_MESSAGE_BYTES = 1 MiB` (`maxPayload`). WebSocket control-frame ping/pong memory safety relies on the patched `ws` library (`ws@8.23.1`, clearing `GHSA-37g9-w4hg-h9qr`), gated in CI by `npm audit --audit-level=moderate`.
-- **Client-IP derivation (fail-closed trusted-proxy extraction, PRs `#650` & `#665`):** `resolveWsClientIp` (`wallet-proxy/server.js:707-708,1589-1634`) consults `X-Forwarded-For` **only** when the direct TCP peer is explicitly trusted (`127.0.0.1`/`::1` when `TRUST_PROXY=true`, or an IP listed in `TRUST_PROXY_IPS`), normalizing entries, dropping empty entries, and walking from the rightmost surviving hop to take the rightmost non-trusted valid IP (falling back immediately to the normalized direct peer IP if that surviving non-trusted entry is invalid or none exists). `docker-compose.wallet-public.yml:13,106-116` configures `WALLET_EDGE_BACKEND_IP` (default `172.30.240.10`) and passes `TRUST_PROXY_IPS`. `resolveWsClientIp` keys per-IP WebSocket connection caps (`server.js:1774`), `fenceStatusSource` (`server.js:1832`), and `/api/native-session/v1/open` rate limiting (`server.js:757`, `wallet-proxy/native-session.js:184,384-416`), closing Gap G-H1.
-- **Forwarded host headers (PR `#665`):** On the host-based origin-check path (`requestHostForOriginCheck` at `wallet-proxy/server.js:111-131`, used by `websocketOriginAllowed` at `:133-151` and `wallet-proxy/navswap-persistence-http.js:1421-1423`), `X-Forwarded-Host` is honored **only** when `isTrustedProxyPeer(req)` is true, and array or comma-separated `X-Forwarded-Host` headers are rejected; untrusted peers fall back strictly to `Host`, closing Gap G-M1.
-- **Local-session bootstrap in production (PR `#665`):** `GET /api/bridge/local-session` stays disabled whenever `WALLET_PROXY_LOCAL_SESSION_PRINCIPAL` is unset, fails startup if paired with a non-loopback `LISTEN_HOST` or unknown principal (`validateLocalSessionConfig`), rejects any request carrying reverse-proxy forwarding headers (`LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS` via `requestHasProxyHeaders` at `wallet-proxy/server.js:272-307`), and is explicitly blocked at the edge by `respond /api/bridge/local-session* 403` in `wallet-caddy/Caddyfile.production:35` (which also sets `X-Frame-Options: DENY` and `Permissions-Policy` at `:18-20`), closing Gap G-M4.
+`wallet-proxy/native-session.js` · `createNativeSessions` verifies the signed
+install request in `openSession`, checks time and tracks nonces with
+`rememberNonce`. A repeated nonce returns 409 and a full nonce cache returns
+503. `DEFAULT_MAX_ACTIVE_INSTALLS` is 256. Installation slots, socket slots
+and request slots are separate. Install authentication cannot substitute
+for an account signature. In-memory admission history is process-local.
 
-### Trust assumptions outside `wallet-proxy`
+## 3. Work limits and overload
 
-1. **Validator consensus and execution authority:** `wallet-proxy` is a relay and orchestrator, never a source of ledger truth. Upstream validators verify every transaction signature, balance, sequence, FastPay quorum, and private action (`crates/node`, `crates/execution`).
-2. **Trusted reverse proxy and private upstream RPC link:** `wallet-caddy/Caddyfile.production` terminates TLS (`admin off`, 16 MB request body cap—just under `wallet-proxy`'s 16 MiB cap—HSTS, and `Authorization`/`Cookie` log redaction). Traffic from `wallet-proxy` to upstream validator `rpc-serve` runs over plaintext TCP (`RPC_HOST:RPC_PORT` or `RPC_FLEET`), which assumes a loopback, private VPC, or encrypted tunnel.
-3. **Host OS isolation for secrets and state:** API token files (`WALLET_PROXY_API_TOKENS_FILE`, max 64 KiB), `WALLET_PROXY_NATIVE_SESSION_SECRET` (`>= 32` bytes), operator allowlists and denylists (`readOperatorFile`: `O_NOFOLLOW`, owner UID check, non-group/world-writable, max 4 MiB), and state directories rely on OS user permissions.
-4. **Node runtime and npm dependencies:** `ws` and `@noble/post-quantum` are gated for known moderate+ advisories by `npm audit --audit-level=moderate` in CI.
+`mutationRateRefusal`, `acquireMutationAdmission`, `queueMutationAdmission`
+and `admitWaitingMutations` implement admission for covered operations. The
+defaults are 120 per 60 seconds per principal, 16 concurrent mutations,
+64 queued waiters and a 10-second wait. `MUTATION_QUEUE_LIMIT_PER_PRINCIPAL`
+caps a principal's waiting share. `cancelMutationAdmissionWaiters` removes
+work for a departing owner. Restarting a process is not a durable rate reset
+protocol. Separate replicas cannot infer each other's outstanding demand.
 
-*(Scope note: `formal/lean/wallet-proxy-safety` is a hand-written model with no mechanical link to JavaScript; see Gap G-M2.)*
+One accepted operation may trigger many upstream requests. A mutation count
+does not bound aggregate validator work, public read cost, subscriptions or
+connection churn. Before treating the edge as tenant-isolated, require a
+method and resource policy per principal, separate connection reservations,
+bounded upstream fan-out, read budgets and per-tenant overload measurements.
+Verify denial across principals and recovery after a worker restart. These
+are open controls.
 
-## 3. Interfaces, dispatch order, and authentication
+## 4. Persistence, restart and reconciliation
 
-### 3.1 Startup validation and bearer tokens (`wallet-proxy/server.js`)
+`wallet-proxy/fastpay-certificate-outbox.js` · `FastpayCertificateOutbox`
+tracks pending and completed records. `enqueue` and `assertMatchingOperation`
+associate the certificate with its operation. `markApplied` records validator
+progress. `markTerminal` and `complete` handle terminal evidence. `persist`
+writes a temporary file, syncs it, renames it and syncs the parent directory.
+`MAX_OUTBOX_BYTES` is 16 MiB. The pending and completed count ceilings are
+1,024 each. This is bounded local recovery state. It does not replicate a
+ledger or preserve an indefinite audit history.
 
-- `LISTEN_HOST` (default `127.0.0.1`) must be a literal IPv4 or IPv6 address (`parseListenHost`); `LISTEN_PORT` defaults to `8080`.
-- Boolean env flags (`parseBooleanEnv`) accept only `true`, `false`, `1`, or `0` (case-insensitive); invalid tokens abort startup.
-- API tokens come from exactly one of `WALLET_PROXY_API_TOKEN`, `WALLET_PROXY_API_TOKENS_JSON`, or `WALLET_PROXY_API_TOKENS_FILE` (`parseProxyApiTokens`). Principal IDs match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Each token must be at least 32 UTF-8 bytes and unique across principals. Comparisons use `crypto.timingSafeEqual` (`constantTimeTokenEqual`), and `authenticateProxyToken` caps presented tokens at 4096 bytes.
+On uncertain delivery, retrieve the signed transaction or certificate ID,
+reconcile it with validator state and resume the same operation if permitted.
+Do not create a second payment merely because the socket closed. A cached
+read, successful enqueue or partial acknowledgement cannot establish
+settlement. The outbox procedure does not describe every bridge job store.
 
-### 3.2 Native sessions (`wallet-proxy/native-session.js`)
+`sweepZombieWsClients` checks liveness with ping and pong. The default
+`WS_HEARTBEAT_INTERVAL_MS` is 30,000. `closeWebSocketClientsGracefully`
+allows `WS_SHUTDOWN_GRACE_MS` of 500 by default. On reconnect, refresh
+subscriptions and state, use bounded randomized backoff and reconcile pending
+IDs. The server timeout does not guarantee that a final response reached
+the wallet.
 
-- `GET /api/native-session/v1/info` returns public session parameters.
-- `POST /api/native-session/v1/open` applies a per-client-IP rate limit (resolved via `resolveWsClientIp`; `10` opens per `60s`, table capped at `100_000` addresses, failing closed when full) before reading the request body. It then verifies an ML-DSA-65 signed open request via `@noble/post-quantum/ml-dsa.js` (`SIGNATURE_CONTEXT = "postfiat-l1-v2/native-session/v1"`, 3904-hex public key, 6618-hex signature, max body `16 KiB`, max clock skew `5 min`, bound to origin and chain, with a 100,000-entry nonce replay cache).
-- **Token lifecycle, `bootId` rationale, and revocation:** Issued tokens (`pfns1.<b64url-payload>.<b64url-hmac>`, max `1024` bytes) are HMAC-SHA256 signed with `WALLET_PROXY_NATIVE_SESSION_SECRET` (`>= 32` bytes) under `TOKEN_MAC_DOMAIN = "postfiat-l1-v2/native-session-token/v1"`. Payloads bind `iid`, `org`, `cid`, `gen`, `iat`, `exp` (default TTL `15 min`, configurable `1..60 min`), `jti`, and a per-process 16-byte random `bootId`. Rotating `bootId` on restart invalidates prior tokens so the in-memory `activeInstalls` cap (`DEFAULT_MAX_ACTIVE_INSTALLS = 256`) stays exact without persisting ephemeral session tables to disk. Operator allowlist and denylist files are polled at most every `1_000 ms` (retaining the last valid list on read or parse error); removing an install from the allowlist or adding it to the denylist revokes its tokens (`native_session_install_revoked`) and frees its slot.
+## 5. Focused evidence
 
-### 3.3 Exact HTTP dispatch order and WebSocket `/rpc`
+Run the following files with Node from `wallet-proxy/` after installing the
+locked dependencies. These checks exercise local behavior only.
 
-```text
-  HTTP Request -> wallet-proxy (:8080)
-    1. queryCarriesCredential(url)                  -> 400 proxy_token_in_query
-    2. /api/native-session/v1/{open,info}           -> ML-DSA-65 open (rate-limited) / public info
-    3. GET /api/bridge/local-session                -> loopback + Sec-Fetch-Site: same-origin bootstrap
-    4. /api/private/v1/pq/* & /api/private/v1/*     -> bearer auth + admission + 2-validator relay
-    5. /api/shielded-nav-swap/{ingress,swap,egress} -> 410 retired unless legacy switch is on
-    6. handleNavswapHttp (httpRequestRequiresAuth)  -> bearer auth on sensitive GET & non-public POST
-    7. serveWalletStatic (GET/HEAD)                 -> realpath-checked bundle + CSP headers
-    8. GET /healthz -> 200 { status: "ok" }         -> else 404
-```
+| File | Boundary |
+| --- | --- |
+| `test_wave2_security_hardening.js` | `testTrustedProxyForwardedHostGate`, `testLocalSessionProxyHeaderRejection`, `testGracefulWsShutdownAndZombieSweep`, `testCaddyProductionHardening` |
+| `test_http_route_auth_inventory.js`, `test_native_session.js` | Route classification and install session acceptance or refusal |
+| `test_websocket_mutation_concurrency.js`, `test_mutation_admission_queue.js` | Concurrent dispatch, waiting limits and slot reclamation |
+| `test_fastpay_certificate_outbox.js` | Persistence, conflict and replay handling |
 
-*Dispatch rationale:* Step 1 runs first so bearer credentials leaked into query strings are always rejected before reaching any handler or log. Step 7 runs before `/healthz` because `serveWalletStatic` only serves existing files inside `WALLET_STATIC_DIR` and falls through when no `/healthz` file exists (keeping static lookup on the common browser path).
+## Appendix: Academic Literature & Standards
 
-- **Public read-only HTTP `POST` allowlist (`PUBLIC_READ_ONLY_POST_PATHS`, 7 paths, checked by `test_http_route_auth_inventory.js`):** `/api/shielded-nav-swap/quote`, `/api/shielded-nav-swap/preflight`, `/api/navswap/planner-inputs`, `/api/navswap/quotes`, `/api/navswap/readiness`, `/api/navswap/actions/prepare`, and `/api/navswap/actions/prepare-batch`. The two `prepare` routes are side-effect-free builders returning unsigned transaction payloads for client-side signing without mutating server or chain state.
-- **Authenticated sensitive `GET` routes:** `/api/bridge/jobs`, `/api/bridge/withdrawals`, `/api/navcoin/<route>/(export-jobs|return-jobs)`, `/api/a666-roundtrip/status` (live PFTL-to-Ethereum NAVCoin roundtrip route), `/api/pftl-private-swap/readiness`, and `/api/pftl-private-swap/jobs/*`. Individual bridge job lookups (`GET /api/bridge/jobs/<id>`) remain unauthenticated; because `job_id` is derived deterministically from public deposit fields (`canonicalJobKey` = `0x` + `keccak256(route_id || 0x00 || source_chain_id || 0x00 || deposit_tx_hash || deposit_id)`), safety relies on returning only public `WORKER_STATE_PUBLIC_FIELDS` status metadata rather than treating `job_id` as a secret.
-- **Crash-resilient HTTP/WS handling and WebSocket `/rpc` (PRs `#650` & `#665`):** HTTP dispatch parses request URLs via `parseHttpRequestUrl` (`wallet-proxy/server.js:1559`, returning `null` on malformed input so the caller emits `400 proxy_invalid_url`) and wraps the async request handler in a top-level `try/catch` (`:1646-1684`, emitting `500 proxy_internal_error` when headers have not yet been sent). WebSocket writes route through `safeWsSend` (`:1636-1644`) and `sendWalletNotification` `try/catch` (`wallet-proxy/rpc-routing.js:2062-2080`) so concurrent socket closes do not raise uncaught exceptions. At upgrade (`server.js:1762-1809`, serving the documented `/rpc` endpoint without pathname filtering), the server enforces `websocketOriginAllowed` and configurable global/per-IP connection caps (defaults `MAX_WS_CONNECTIONS = 256` and `MAX_WS_CONNECTIONS_PER_IP = 32`, returning `429` before upgrade at `:1774-1784`). During message handling, `/rpc` enforces `MAX_WS_MESSAGE_BYTES = 1 MiB`, configurable wallet-subscription caps (defaults `MAX_WALLET_SUBSCRIPTIONS_PER_WS = 4` and `MAX_WALLET_SUBSCRIPTIONS_GLOBAL = 256` at `:1003-1004,2030-2055`), `MAX_TCP_PER_WS` (default `32`; checked before routing and incremented for single-target routed requests, whereas FastPay broadcast branches at `:2165` check the counter without incrementing it and may fan out across validators), `TCP_TIMEOUT_MS = 30s`, `FINALITY_TCP_TIMEOUT_MS = 120s`, `FASTPAY_ROUTE_TIMEOUT_MS = 10s`, string request IDs (`<= 192` bytes), unconditional pre-auth refusal of `REMOVED_PUBLIC_RPC_METHODS`, and `rpcRequestRequiresAuth` (40 unique public read methods in `PUBLIC_READ_RPC_METHODS`; all other methods require `proxy_auth_token`). Note that `/rpc` uses Post Fiat's custom `postfiat-local-rpc-v1` envelope (`ok`, `error.code`, `events`, string IDs), not JSON-RPC 2.0.
-- **Auxiliary RPC helpers and bundled SDK:** `compactFastpayVoteRequest` gzip-compresses large FastPay `order_json` payloads with fallback if an older validator rejects `order_json_gzip_base64`. `INJECT_RPC_CAPS` (default `true`) injects `RPC_CAPS` into `server_info`. `json-exact.js` preserves 64-bit integer precision (`test_large_supply_json_exactness.js`). `message-protocol.js` exposes the Post Fiat Message Protocol v1 JS SDK (`test_message_protocol.js`).
+1. [RFC 6455: The WebSocket Protocol](https://datatracker.ietf.org/doc/html/rfc6455) — Ian Fette, Alexey Melnikov (2011).
+2. [OWASP API Security Top 10](https://owasp.org/API-Security/) — OWASP Foundation (2023).
 
-## 4. Durable state and invariants
-
-### 4.1 FastPay certificate outbox (`wallet-proxy/fastpay-certificate-outbox.js`)
-
-Schema `postfiat-fastpay-certificate-outbox-v2` caps pending certificates at `1024`, completed certificates at `1024` (retained for `7 days`), and serialized file size at `16 MiB`—preventing unbounded disk or memory growth from stalled deliveries. Pending and completed IDs remain unique and disjoint. `operation_digest` (`SHA-256("postfiat.fastpay.certificate-outbox-operation.v2\0" || method || "\0" || cert_json)`) is verified on load and re-enqueue. `validateTerminalResult` binds `schema`, `certificate_id`, `method`, and `certificate_final === true`, and for `v3` requires a distinct quorum of `apply_acknowledgements` matching stored acks. `complete` requires a non-null `terminal_result`. `persist` writes a `0600` temp file with `wx`, calls `fsync`, renames atomically, `fsync`s the parent directory, and rolls back in-memory maps on write failure.
-
-### 4.2 Public read cache (`wallet-proxy/public-read-cache.js`)
-
-Caches only 4 expensive anonymous private-pool read methods (`private_readiness`, `private_pool_snapshot`, `private_pool_page`, `asset_orchard_private_egress_binding`) for `2_000 ms`, capped at `256` entries, keyed by SHA-256 of `(endpoint_scope, method, canonicalJson(params))`. Only `ok: true` responses are retained so transient upstream errors are never amplified, and each caller's JSON-RPC `id` is restored on every reply.
-
-### 4.3 Private action reservation (`wallet-proxy/private-actions.js`)
-
-Two independent instances serve Asset-Orchard (`/api/private/v1/`) and `PFT-PQ-SHIELDED-POOL-V1` (`/api/private/v1/pq/`) with isolated reservation journals. Each decodes user-proven actions (`pq_payment_v1`, `asset_orchard_ingress_v2`, `shielded_swap_v1`, `asset_orchard_private_egress_v1`; max action `1 MiB`, max request `2 MiB`, max response `4 MiB`), recomputes the canonical intent ID, reserves durably once, and relays the exact bytes to **at least two** distinct configured validator sources (defaulting to `RPC_FLEET`) via `private_action_submit` and `private_action_receipt`. Relaying across multiple independent validators ensures a single offline or restarting validator cannot drop a user's reserved proof. A record transitions to terminal `rejected` only when every source returns the same final refusal code (`private_action_rejected`, `private_action_wrong_domain`, `private_action_hash_mismatch`); partial or transient failures leave the reserved bytes eligible for retry without mutating the payload.
-
-### 4.4 Bridge, withdrawal, NAVSwap, and PNOK job stores
-
-- **Atomic persistence and file hygiene:** `trustless-bridge-jobs.js`, `pfusdc-withdrawal-jobs.js`, `navcoin-export-jobs.js`, `navcoin-return-jobs.js`, and `pnok-fix-jobs.js` write job JSON atomically (`0600` temp file with `wx` + `fsync` + `rename`). `trustless-bridge-jobs.js`, `navcoin-export-jobs.js`, `navcoin-return-jobs.js`, and `pnok-fix-jobs.js` also `fsync` the parent directory; `pfusdc-withdrawal-jobs.js` omits the parent-directory `fsync` (Gap G-L2). External worker scripts and configs are validated by `safeFile` (`pfusdc-withdrawal-jobs.js`), `secureFile` (`pnok-fix-jobs.js`), `validatePinnedFile` (`trustless-bridge-jobs.js`), or `securePinnedFile` (`navcoin-export-jobs.js`, `navcoin-return-jobs.js`).
-- **Stage machine and deduplication:** Each job store tracks explicit stages terminating in `{accepted, failed}`. Jobs are keyed by canonical keys (`canonicalJobKey` for trustless bridge jobs, `burn_tx_id` for withdrawals) to deduplicate retries and prevent duplicate concurrent worker spawns.
-- **NAVSwap JSONL stores:** `navswap-runs.jsonl` (`loadNavswapRunStore`) and `navswap-idempotency.jsonl` (`loadNavswapIdempotencyStore`) reload durable history on startup, pruning expired idempotency records and marking previously in-flight runs as interrupted (`markStoredNavswapRunInterrupted`) rather than silently re-running side effects.
-
-## 5. Failure, recovery, and shutdown behaviour
-
-- **Fail-closed startup:** Startup aborts before listening on any of the following: invalid `LISTEN_HOST`, invalid boolean or integer env vars, invalid `WALLET_PROXY_LEGACY_SHIELDED_CERTIFICATION`, multiple API token sources, API tokens shorter than 32 bytes, non-loopback `LISTEN_HOST` without both tokens and `ALLOWED_ORIGINS`, or a configured `WALLET_PROXY_LOCAL_SESSION_PRINCIPAL` that is absent from `WALLET_PROXY_API_TOKENS` or paired with a non-loopback `LISTEN_HOST`. (Leaving `WALLET_PROXY_LOCAL_SESSION_PRINCIPAL` unset is valid and disables local-session bootstrap.)
-- **Generic upstream errors:** WebSocket upstream connection errors return `proxy_connection_error` (`"could not connect to RPC server"`) without leaking internal hostnames or stack traces (`server.js`).
-- **Crash recovery:** On restart, `startFastpayCertificateRecovery()` resumes pending outbox certificates, `loadNavswapRunStore` marks interrupted NAVSwap runs, and `native-session.js` rotates `bootId` so clients re-authenticate with their ML-DSA-65 installation keys.
-- **Graceful shutdown and zombie WebSocket sweep (PR `#665`):** A periodic ping/pong heartbeat (`startWsHeartbeat` / `sweepZombieWsClients`, `WS_HEARTBEAT_INTERVAL_MS` defaulting to `30_000` ms from `WALLET_PROXY_WS_HEARTBEAT_INTERVAL_MS`, disabled when `0`, at `wallet-proxy/server.js:705,1696-1729,1822-1825`) terminates unresponsive zombie sockets. On `SIGTERM`/`SIGINT`, `closeWebSocketClientsGracefully` (`:706,1731-1757`, added in PR `#665`) sends RFC 6455 close frame `1001` (`"proxy shutting down"`) to open clients with a `WS_SHUTDOWN_GRACE_MS` (default `500` ms) fallback termination timer; the existing shutdown handler also signals relay workers (`closeNavcoinExportRelayJobs`, `closeNavcoinReturnRelayJobs`, `closePnokFixWalletJobs`, `closeTrustlessBridgeJobs`) without awaiting child exit, closes upstream TCP pools and idle HTTP connections, and exits within a 3-second bounded drain timer.
-
-## 6. How it is tested today and deployment status
-
-- **Proxy regression suite:** `cd wallet-proxy && npm test` runs `node run_tests.js` (64 `test_*.js` scripts on `public/main` `ca25d7d93`, including `test_p0_crash_and_resource_caps.js` from PR `#650` and `test_wave2_security_hardening.js` from PR `#665`, covering HTTP/RPC auth boundaries, static security, WebSocket concurrency, per-IP/global caps, trusted-proxy extraction, zombie sweeps, `1001` shutdown, FastPay outbox/quorum/finality/v3, native sessions, private actions, legacy 410 retirement, proposer routing, public read cache, message protocol, NAVSwap, and bridge/withdrawal/PNOK pipelines). CI (`.github/workflows/product-security-ci.yml::wallet-and-proxy`) runs `npm audit --audit-level=moderate` (clean on `ws@8.23.1`, updated in `#431` to clear `GHSA-37g9-w4hg-h9qr`), `npm test`, `scripts/check-provider-neutral-wallet-boundary`, and `scripts/test-a666-wallet-tunnels.sh`.
-- **Lean 4 formal model (CI `.github/workflows/lean-formal-verification.yml`):** `formal/lean/wallet-proxy-safety` proves 33 pinned theorems (24 public theorems plus 9 private helper lemmas) over `AuthPolicy.lean` and `CertificateOutbox.lean`, verified by `python3 scripts/check-lean-formal-proofs` (`lake build --wfail`, axiom audit, `lean4checker` kernel replay, SHA-256 manifest pins for 33 theorems and 67 definitions, and executable `wallet_proxy_safety_check`). Note: `removed_rpc_methods_require_auth` models `rpcRequestRequiresAuth` returning `true` for removed methods; in `server.js`, removed methods are actually intercepted earlier and unconditionally rejected with `proxy_method_removed` before auth runs.
-- **Deployment status:** packaged by `wallet-proxy/Dockerfile` (pinned `node:20-trixie-slim@sha256:abfbe12cc943141a0c9e8c0a57d710df1dadd95d35e8662cc02958b284d1f35b`, non-root `USER node`, `/state` directory; CI pins Node.js `20.20.2` in `.github/workflows/product-security-ci.yml`) and fronted in production by `wallet-caddy/Caddyfile.production`. `superstructure/wallet-proxy/component.toml` also lists `deployments/wallet-bridge-mainnet-20260730`, a historical July 2026 record (Gap G-L1).
-
-## 7. Known gaps and risk triage
-
-**Severity rubric (by impact):** **High** = exploitable unauthenticated DoS, auth bypass, or normal-operation availability throttle on an exposed production endpoint without operator misconfiguration; **Medium** = weakened defense-in-depth under reverse-proxy or env-var misconfiguration, unbounded secondary maps, or unverified model/code drift; **Low** = partial crash-durability asymmetry or stale metadata. Owner is currently `unassigned` (`owner = ""` in `superstructure/wallet-proxy/component.toml`; no target dates are recorded in the repository).
-
-### Closed in PRs `#650` and `#665` (`public/main` `ca25d7d93`)
-
-- **G-H1 (Closed in `#650` & `#665`) — Shared reverse-proxy socket-IP rate bucket behind `wallet-caddy`.** `resolveWsClientIp` (`wallet-proxy/server.js:1616-1634`) extracts the rightmost non-trusted `X-Forwarded-For` hop when the direct peer is in `TRUSTED_PROXY_IPS` (failing closed otherwise), pinned to `wallet-edge` in `docker-compose.wallet-public.yml:13,106-116`, and wired into WebSocket per-IP caps (`server.js:1774`), `owned_fence_status` (`server.js:1832`), and `/api/native-session/v1/open` (`server.js:757`, `wallet-proxy/native-session.js:184,384-416`).
-- **G-M1 (Closed in `#665`) — Unconditional `X-Forwarded-Host` trust in `websocketOriginAllowed`.** `requestHostForOriginCheck` (`wallet-proxy/server.js:111-131`, `wallet-proxy/navswap-persistence-http.js:1421-1423`) trusts `X-Forwarded-Host` only from `isTrustedProxyPeer(req)` and rejects array or comma-separated values.
-- **G-M3 (Closed in `#665`) — Unbounded `mutationAdmissionByPrincipal` map.** Bounded by `MUTATION_RATE_MAX_PRINCIPALS` (default `4096`, configurable `1..=1_000_000` via `WALLET_PROXY_MUTATION_MAX_PRINCIPALS`, `wallet-proxy/server.js:724-728`), periodically pruning expired windows (`pruneMutationAdmissionByPrincipal` at `:785-813`) and failing closed with `proxy_mutation_rate_limited` when full (`:815-849`).
-- **G-M4 (Closed in `#665`) — Loopback-behind-Caddy local-session exposure.** `localSessionRequestAllowed` rejects requests carrying any header in `LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS` (`wallet-proxy/server.js:272-307`), and `wallet-caddy/Caddyfile.production:35` blocks `/api/bridge/local-session*` with HTTP `403`.
-
-### Open Medium severity
-
-- **G-M2 — Hand-written Lean model is unlinked from JavaScript and omits persistence, regex GET routes, authority parsing, v3 acks, and native/private routes.** `formal/lean/wallet-proxy-safety` models `server.js` auth/admission rules and `fastpay-certificate-outbox.js` core state transitions by hand; it does not cover disk fsync/TTL compaction, v3 signed acknowledgement quorum checks, regex-matched `/api/navcoin/*/export-jobs`, `localSessionAuthorityAllowed`, `native-session.js`, `private-actions.js`, or the pre-auth `proxy_method_removed` intercept, and JS edits do not break Lean CI. *Closure:* add a differential vector test comparing `wallet_proxy_safety_check` cases against `wallet-proxy/server.js` and `fastpay-certificate-outbox.js`, and extend `CertificateOutbox.lean` to model v3 ack quorum verification.
-
-### Low severity
-
-- **G-L1 — Stale deployment record in `superstructure/wallet-proxy/component.toml`.** `deployments/wallet-bridge-mainnet-20260730` contains July 2026 local-path driver configs predating current `v0.5.0-devnet2` routes and `Caddyfile.production`. *Closure:* archive or replace with the current live `wallet-proxy` deployment manifest.
-- **G-L2 — Missing parent-directory `fsync` in `pfusdc-withdrawal-jobs.js`.** `pfusdc-withdrawal-jobs.js` calls `fsync` on the temp file before `rename`, but unlike `fastpay-certificate-outbox.js`, `trustless-bridge-jobs.js`, `navcoin-*-jobs.js`, and `pnok-fix-jobs.js`, it does not `fsync` the parent directory after `rename`, leaving a small power-loss window where the renamed file entry might not be durable. *Closure:* add parent-directory `fsync` after `rename` in `pfusdc-withdrawal-jobs.js` and cover it in `test_pfusdc_withdrawal_jobs.js`.
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] HTTP upgrade establishes a framed channel with control and close semantics | Delegate framing to the library and bound messages, queues and shutdown | `wallet-proxy/server.js` · `WebSocketServer`, `safeWsSend`, `sweepZombieWsClients` | No mandatory path or subprotocol check. Upgrade alone grants no application identity |
+| [2] Authorize each object and function and bound resource consumption | Classify protected calls and meter mutations by principal | `httpRequestRequiresAuth`, `rpcRequestRequiresAuth`, `queueMutationAdmission` | No general object-level policy or end-to-end work budget for all public and fan-out routes |
