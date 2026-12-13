@@ -106,13 +106,13 @@ path = "crates/bench_harness"
 kind = "benchmark harness"
 
 [[research]]
-title = "Accountable Safety in BFT Consensus (Forensic Support / Tendermint Accountability)"
-url = "https://arxiv.org/pdf/2009.04987"
+title = "BFT Protocol Forensics"
+url = "https://arxiv.org/pdf/2010.06785"
 authors = "Peiyao Sheng, Gerui Wang, Kartik Nayak, Sreeram Kannan, Pramod Viswanath"
 year = 2021
 kind = "paper"
 venue = "ACM CCS '21"
-note = "Formalizes equivocation detection and accountable double-sign evidence underpinning isolated persist-before-sign validator signers."
+note = "Accountable safety after a BFT violation depends on which signed messages can be recovered and attributed to faulty replicas."
 
 [[research]]
 title = "HotStuff: BFT Consensus with Linearity and Responsiveness"
@@ -124,10 +124,10 @@ venue = "ACM PODC '19"
 note = "View-change pacemaker and locked-QC safety invariants enforced by Post Fiat's validator block loop and isolated signer."
 
 [[research]]
-title = "Horcrux: Threshold Signing for Tendermint/CometBFT Validators"
-url = "https://github.com/strangelove-ventures/horcrux"
-authors = "Strangelove Ventures"
-year = 2024
-kind = "website"
-venue = "GitHub / CometBFT Ecosystem"
-note = "Production reference for process-isolated high-watermark double-sign protection and threshold validator key custody."
+title = "Validator Signing"
+url = "https://raw.githubusercontent.com/tendermint/tendermint/v0.34.24/spec/consensus/signing.md"
+authors = "Tendermint Core contributors"
+year = 2022
+kind = "spec"
+venue = "Tendermint Core v0.34.24 consensus specification"
+note = "Compare height, round and message-type checks for double signing with the local signer’s durable per-phase reservations."

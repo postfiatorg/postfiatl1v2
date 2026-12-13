@@ -201,8 +201,8 @@ Paths are under `crates/`. Run `cargo test -p postfiat-execution --lib -- nav_ov
 
 1. [Provisions: Privacy-Preserving Proofs of Solvency for Bitcoin Exchanges](https://eprint.iacr.org/2015/1008) — Gaby G. Dagher, Benedikt Bunz, Joseph Bonneau, Jeremy Clark, Dan Boneh (2015).
 2. [DECO: Liberating Web Data Using Decentralized Oracles for TLS](https://arxiv.org/pdf/1909.00938) — Fan Zhang, Deepak Maram, Harjasleen Malvai, Steven Goldfeder, Ari Juels (2020).
-3. [Regulation (EU) 2022/858 — Pilot Regime for Market Infrastructures Based on DLT](https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=CELEX:32022R0858) — European Parliament and Council (2022).
-4. [The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response](https://academic.oup.com/qje/article/130/4/1547/2337651) — Eric Budish, Peter Cramton, John Shim (2015).
+3. [Regulation (EU) 2022/858 — Pilot Regime for Market Infrastructures Based on DLT](https://www.kdpw.pl/uploads/attachments/tresc-rozporzadzenia-dlt-pilot-regime-wersja-angielska.pdf) — European Parliament and Council (2022).
+4. [The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response](https://ericbudish.org/files/high_frequency_trading_arms_race.pdf) — Eric Budish, Peter Cramton, John Shim (2015).
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |

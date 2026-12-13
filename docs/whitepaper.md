@@ -226,7 +226,7 @@ For the byte counts see `crypto_provider/src/signature/tests.rs` · `scheme_meta
 2. [Cobalt: BFT Governance in Open Networks](https://arxiv.org/pdf/1802.07240) — Ethan MacBrough (2018).
 3. [Provisions: Privacy-Preserving Proofs of Solvency for Bitcoin Exchanges](https://eprint.iacr.org/2015/1008) — Gaby G. Dagher, Benedikt Bunz, Joseph Bonneau, Jeremy Clark, Dan Boneh (2015).
 4. [Ethereum Foundation Post-Quantum Roadmap](https://pq.ethereum.org/) — Ethereum Foundation Post-Quantum Research (2025).
-5. [Continuous Auctions and Insider Trading](https://www.jstor.org/stable/1913210) — Albert S. Kyle (1985).
+5. [Continuous Auctions and Insider Trading](https://www.edegan.com/pdfs/Kyle%20%281985%29%20-%20Continuous%20Auctions%20and%20Insider%20Trader.pdf) — Albert S. Kyle (1985).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |

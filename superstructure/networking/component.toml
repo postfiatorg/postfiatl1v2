@@ -119,13 +119,13 @@ venue = "arXiv:2007.02754"
 note = "Peer scoring, mesh topology resilience, and eclipse/flood attack resistance for validator gossip layers."
 
 [[research]]
-title = "Kademlia: A Peer-to-Peer Information System Based on the XOR Metric"
-url = "https://pdos.csail.mit.edu/~petar/papers/maymounkov-kademlia-lncs.pdf"
-authors = "Petar Maymounkov, David Mazieres"
-year = 2002
-kind = "paper"
-venue = "IPTPS '02"
-note = "Canonical distributed peer-discovery topology baseline contrasted with deterministic validator mesh topologies."
+title = "The Transport Layer Security (TLS) Protocol Version 1.3"
+url = "https://www.rfc-editor.org/rfc/rfc8446.html"
+authors = "Eric Rescorla"
+year = 2018
+kind = "standard"
+venue = "IETF RFC 8446"
+note = "Compare handshake transcript authentication, directional traffic keys and record counters in §§4.4, 5.3 and 7.1 with the custom validator session."
 
 [[research]]
 title = "FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)"

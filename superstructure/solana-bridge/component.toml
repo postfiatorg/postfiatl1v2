@@ -102,13 +102,13 @@ venue = "Anza Research"
 note = "Normative Votor/Rotor finality specification underlying Post Fiat's Alpenglow-finality Solana pfUSDC deposit route."
 
 [[research]]
-title = "Anza Alpenglow v1.1 Architecture & Release Overview"
-url = "https://www.anza.xyz/alpenglow-1-1"
-authors = "Anza Engineering"
+title = "BLS Signatures"
+url = "https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html"
+authors = "D. Boneh, J. Bradley, S. Gorbunov, R. Wahby, H. Wee, C. Wood, Z. Zhang"
 year = 2025
-kind = "roadmap"
-venue = "Anza"
-note = "Official implementation overview of Solana's Alpenglow finality certificates and validator voting changes."
+kind = "spec"
+venue = "CFRG Internet-Draft draft-irtf-cfrg-bls-signature-06"
+note = "Section 3.3 defines the proof of possession required for each BLS public key before fast aggregate verification of a common message."
 
 [[research]]
 title = "SoK: Communication Across Distributed Ledgers"

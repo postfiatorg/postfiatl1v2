@@ -73,7 +73,7 @@ note = "Major L1 post-quantum migration roadmap providing architectural context 
 
 [[research]]
 title = "Continuous Auctions and Insider Trading"
-url = "https://www.jstor.org/stable/1913210"
+url = "https://www.edegan.com/pdfs/Kyle%20%281985%29%20-%20Continuous%20Auctions%20and%20Insider%20Trader.pdf"
 authors = "Albert S. Kyle"
 year = 1985
 kind = "paper"

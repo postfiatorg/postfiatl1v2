@@ -255,7 +255,7 @@ note = "Authenticated TLS oracle model for proving off-chain brokerage/custodian
 
 [[research]]
 title = "Regulation (EU) 2022/858 — Pilot Regime for Market Infrastructures Based on DLT"
-url = "https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=CELEX:32022R0858"
+url = "https://www.kdpw.pl/uploads/attachments/tresc-rozporzadzenia-dlt-pilot-regime-wersja-angielska.pdf"
 authors = "European Parliament and Council"
 year = 2022
 kind = "standard"
@@ -264,9 +264,9 @@ note = "Primary EU regulatory framework governing tokenized transferable securit
 
 [[research]]
 title = "The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response"
-url = "https://academic.oup.com/qje/article/130/4/1547/2337651"
+url = "https://ericbudish.org/files/high_frequency_trading_arms_race.pdf"
 authors = "Eric Budish, Peter Cramton, John Shim"
 year = 2015
 kind = "paper"
 venue = "Quarterly Journal of Economics"
-note = "Market-design basis for sealed uniform-price batch crossing of NAVCoin secondary flow."
+note = "Compare ordering incentives under uniform-price batch clearing with sequential allocation of remaining vault capacity at an epoch price."

@@ -45,10 +45,10 @@ venue = "ACM PLDI '15"
 note = "Foundational methodology for machine-checked consensus safety proofs across network faults and node restarts."
 
 [[research]]
-title = "IronFleet: Proving Practical Distributed Systems Correct"
-url = "https://www.microsoft.com/en-us/research/publication/ironfleet-proving-practical-distributed-systems-correct/"
-authors = "Chris Hawblitzel, Jon Howell, Manos Kapritsos, Jacob R. Lorch, Bryan Parno, Michael L. Roberts, Srinath Setty, Brian Zill"
-year = 2015
+title = "Formal Model Guided Conformance Testing for Blockchains"
+url = "https://arxiv.org/pdf/2501.08550"
+authors = "Filip Drobnjaković, Matija Kuprešanin, Pavle Subotić, Amir Kashapov, Bernhard Scholz"
+year = 2025
 kind = "paper"
-venue = "ACM SOSP '15"
-note = "Reference methodology bridging abstract TLA-style safety/liveness models down to concrete state-machine code."
+venue = "arXiv:2501.08550"
+note = "Bidirectional trace generation and checking between a consensus implementation and a formal model tests the scope of executable conformance."

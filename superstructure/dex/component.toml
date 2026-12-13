@@ -100,10 +100,10 @@ venue = "Quantitative Finance (arXiv:1012.0349)"
 note = "Open-access survey of continuous limit-order book microstructure, matching priority, and liquidity dynamics."
 
 [[research]]
-title = "FairTraDEX: A Decentralised Exchange Preventing Value Extraction"
-url = "https://arxiv.org/pdf/2202.06384"
-authors = "Conor McMenamin, Vanesa Daza, Matthias Fitzi, Padraic O'Donoghue"
+title = "The Design and Regulation of Exchanges: A Formal Approach"
+url = "https://arxiv.org/pdf/2210.05447"
+authors = "Mohit Garg, Suneel Sarswat"
 year = 2022
 kind = "paper"
-venue = "arXiv:2202.06384"
-note = "Open-access frequent-batch-auction DEX protocol analysis contrasted with continuous on-chain limit-order books."
+venue = "arXiv:2210.05447"
+note = "Section 3 specifies price-time priority, positive bid-ask spread and order conservation after each continuous matching step."
