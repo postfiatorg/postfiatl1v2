@@ -96,7 +96,8 @@ def beaconRows := rows beaconState beaconStep ⟨10, 20, 10, []⟩ [
 
 def arcState (s : Arc.Table) : String :=
   let showHeader := fun h : Arc.Header => s!"{h.height}.{h.hash}.{h.signer}.{h.successor}"
-  s!"{s.floor}:{showHeader s.tip}:{String.intercalate "," (s.rotations.map showHeader)}"
+  let pins := s.pinned.map fun (height, hash) => s!"{height}.{hash}"
+  s!"{s.floor}:{showHeader s.tip}:{String.intercalate "," (s.rotations.map showHeader)}:{String.intercalate "," pins}"
 
 def arcStep (s : Arc.Table) (a : String × Arc.Header) : String × String × Arc.Table :=
   let (op, h) := a
@@ -106,13 +107,24 @@ def arcStep (s : Arc.Table) (a : String × Arc.Header) : String × String × Arc
 def arcRows : List String :=
   let rotations := (List.range 65).map fun i =>
     ("sync", Arc.Header.mk (2*(i+1)) (i+1) i ((i+1)%65))
-  rows arcState arcStep ⟨0, ⟨0,0,0,0⟩, []⟩ (rotations ++ [
+  rows arcState arcStep ⟨0, ⟨0,0,0,0⟩, [], []⟩ (rotations ++ [
     ("sync",⟨130,65,64,0⟩), ("sync",⟨132,66,64,1⟩),
     ("proof",⟨1,1,0,0⟩), ("proof",⟨2,1,0,1⟩),
     ("proof",⟨3,3,1,1⟩), ("proof",⟨3,3,0,0⟩),
     ("proof",⟨4,2,1,2⟩), ("proof",⟨4,9,1,2⟩),
     ("proof",⟨130,65,64,0⟩), ("proof",⟨130,65,0,0⟩),
-    ("proof",⟨131,66,0,0⟩), ("proof",⟨131,67,0,0⟩)])
+    ("proof",⟨131,66,0,0⟩), ("proof",⟨131,67,0,0⟩),
+    ("sync",⟨132,67,0,1⟩),
+    ("proof",⟨131,66,0,0⟩),
+    ("proof",⟨131,67,0,0⟩),
+    ("proof",⟨131,66,1,1⟩),
+    ("sync",⟨387,68,1,1⟩),
+    ("proof",⟨131,66,0,0⟩),
+    ("sync",⟨388,69,1,1⟩),
+    ("proof",⟨131,66,0,0⟩),
+    ("proof",⟨132,67,0,1⟩),
+    ("sync",⟨389,70,1,1⟩),
+    ("proof",⟨132,67,0,1⟩)])
 
 open ExportRefund
 

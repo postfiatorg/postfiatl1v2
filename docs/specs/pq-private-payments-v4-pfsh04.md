@@ -536,7 +536,7 @@ byte-for-byte replay across every client.
 | Mode-specific fees | `crates/execution/src/pq_proof_quota.rs` · `effective_pq_fee_requirements_v1`, `scaled_fees_and_epoch_bounds`. Exit has its own multiplier ceiling. |
 | Prover memory | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `prove` drops `wb_full` and `wc_full` after their respective folds. |
 | Change-key exhaustion | `crates/privacy_binius_wallet/src/wallet.rs` · `exhaustion_stays_sticky_across_explicit_reuse`, `restore_skips_spent_keys_and_commits_cursor_only_after_validation`. Consent to reuse is scoped to the order. |
-| Signing and portable arithmetic | See the [implementation boundary](#implementation-boundary-at-db159c4e1). End-to-end timing review remains open. |
+| Signing and portable arithmetic | See the [implementation boundary](#implementation-boundary). End-to-end timing review remains open. |
 | Pool checkpoints | `crates/storage/src/pq_pool.rs` · `PQ_POOL_CHECKPOINT_INTERVAL` is 4,096 pairs. `rebuild` can fall back to history. A checkpoint interval is no unconditional bound on restart work. |
 
 **SPEC ONLY / NOT YET IMPLEMENTED**

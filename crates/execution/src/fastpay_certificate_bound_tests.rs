@@ -20,16 +20,32 @@ fn certificate_at_bound(
         .iter()
         .map(|(id, key)| (id.clone(), bytes_to_hex(&key.public_key)))
         .collect::<Vec<_>>();
-    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+    // New text committees stop at the launch cap. Historical certificates
+    // still exercise the full 128-vote decoder and execution boundary.
+    let register = |keys| FastPayRecoveryCommitteeV1::from_public_keys(
         "fastpay-bound-test".into(),
         "11".repeat(48),
         3,
         7,
         90,
         110,
-        public_keys.clone(),
-    )
-    .unwrap();
+        keys,
+    );
+    register(public_keys[..FASTPAY_LAUNCH_COMMITTEE_CAP].to_vec()).unwrap();
+    for count in [FASTPAY_LAUNCH_COMMITTEE_CAP + 1, public_keys.len()] {
+        assert_eq!(
+            register(public_keys[..count].to_vec()).unwrap_err(),
+            "FastPay text quorum exceeds launch cap"
+        );
+    }
+    // V2 registry root of the deterministic roster above at 117110071.
+    let domain = OwnedCertificateDomain {
+        schema: OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.into(),
+        chain_id: "fastpay-bound-test".into(),
+        genesis_hash: "11".repeat(48),
+        protocol_version: 3,
+        registry_id: "815244a0a64d8f5959bc09ea9658ad7ee7facd0a855552146124bb64221032176648a6c4dc9ac5712b7278180045a8fe".into(),
+    };
     let recovery = FastPayOrderRecoveryV1 {
         owner_key_epoch: None,
         schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
@@ -48,7 +64,7 @@ fn certificate_at_bound(
     };
     let certificate = if unwrap {
         let mut order = OwnedUnwrapOrderV3 {
-            domain: committee.certificate_domain(),
+            domain,
             recovery,
             inputs,
             to_address: "recipient".into(),
@@ -74,7 +90,7 @@ fn certificate_at_bound(
         })
     } else {
         let mut order = OwnedTransferOrderV3 {
-            domain: committee.certificate_domain(),
+            domain,
             recovery,
             inputs,
             outputs: vec![OwnedOutputSpec {

@@ -50,6 +50,6 @@ node wallet-proxy/test_message_protocol.js
 python3 scripts/test-message-protocol-vectors.py
 ```
 
-The canonical genesis vector, registry golden vectors and deployed WAN devnet 2 genesis hash passed without changing fixtures. All 49 Lean source entries matched across six suites after refreshing the digests of eight changed Rust files. Theorem, definition, executable and allow lists are unchanged. The [account model](../../formal/lean/account-gov-v1/README.md) excludes the two new transitions. The source check does not extend its proof coverage.
+The canonical genesis vector, registry golden vectors and deployed WAN devnet 2 genesis hash passed without changing fixtures. All 49 Lean source entries matched across six suites after refreshing the digests of eight changed Rust files. Theorem, definition, executable and allow lists are unchanged. The [account model](https://github.com/postfiatorg/postfiatl1v2/blob/ff1c7061c14e0b550fad64c29814cf410e4656ae/formal/lean/account-gov-v1/README.md) excludes the two new transitions. The source check does not extend its proof coverage.
 
 Deployment requires coordinated protocol upgrades, a one-time change to membership-based topology files and PRIVATE v2 readers before writers. Offline rescue requires a preconfigured independent council and separately reviewed migration. The tests do not establish production availability or provider certification.

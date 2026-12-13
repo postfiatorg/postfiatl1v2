@@ -9,7 +9,7 @@ executables = []
 # column equations and counts, with no refinement claim for the full verifier.
 [sources]
 "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs" = "b3bf2f37d8f14f0ae17b2f0474d3916fd8b4ce4944db62c03aed4dade5b8836d"
-"docs/specs/pq-private-payments-v4-pfsh04.md" = "5725efd58a5852497c0f881d0a88bcce553a09a04ae22c76da3be91e54152722"
+"docs/specs/pq-private-payments-v4-pfsh04.md" = "478220da4296b47defdaa73b62cfb699c53deb588ed37a625e4901ee954ad152"
 "docs/specs/pq-private-payments-integration.md" = "ed1ba57c6fd7b32d803c5236b286f4d89a42140578e0ccd7cfb82e73a8a56c81"
 "docs/security/peel-binius-shielded-pq-payments.md" = "386f63ff0d9242a3c07377d65cd1a1a53b0c3f29aa4cca97309b4bdb3084a96e"
 

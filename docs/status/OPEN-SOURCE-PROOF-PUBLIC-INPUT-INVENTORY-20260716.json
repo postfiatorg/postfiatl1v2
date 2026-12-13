@@ -7,6 +7,7 @@
     "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
     "crates/privacy_orchard/src/asset_orchard.rs": "b64d8cb54cf31f453e81ebbce6e439c068acaf088694f96abc5bc90e9e807fc8",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "bbbf37a4f84102597f36270fe226c4163585b62eea92719988f92b7b7cda14ba",
+    "crates/privacy_orchard/src/split_swap.rs": "ede1673bc1859f87ef345cc2ea928529aa145bd084ac18ed866d16b6b90cdd0b",
     "crates/privacy_orchard/src/verify.rs": "8ed219d75bcb5115cabb688ccd97aba13847c42ee972f5a6081dd5a23a4f1d26",
     "crates/execution/src/nav_sp1_verifier.rs": "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac",
     "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",
@@ -299,7 +300,18 @@
         "RedPallas spend signatures over the action sighash",
         "nullifier uniqueness and replicated-state availability"
       ],
-      "compatibility_note": "H_action retains the v3 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v4, v3 is archive-replay-only, and v5 is refused on every path; at and after H, every path including archive replay requires v5. Circuit selection, not H_action alone, prevents cross-version acceptance."
+      "split_proof_pair": {
+        "circuit_id": "asset_orchard.swap.split.v1",
+        "public_instance_length_per_proof": 29,
+        "shared_instances": "Both legs use the 28 swap instances above and the same additional instance at index 28.",
+        "additional_instance": {
+          "index": 28,
+          "name": "shared_swap_values",
+          "binding": "Poseidon commitment to a private blind and both input and output legs under postfiat.asset_orchard.split.values.v1. Each proof carries the same canonical 32-byte field prefix."
+        },
+        "verification": "Each leg proves its own input and output note openings with its position-specific verification key. Both proofs must verify and consume their full transcripts."
+      },
+      "compatibility_note": "H_action retains the v3 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v4, v3 is archive-replay-only, and both v5 and the split pair are refused. At and after H, live verification and archive replay require v5 or the split proof pair. Circuit selection, not H_action alone, prevents cross-version acceptance."
     },
     {
       "name": "AssetOrchard private egress",
@@ -1321,8 +1333,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x0045c9e9628e9bdee69f81870dfb72b095741f82dca50aef0f09400dcb741956",
-      "elf_sha256": "d1b3e09ee41f9808ea796809bce206d887ca891dc8916c3b7e27fac693dfbccc",
+      "program_vkey": "0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7",
+      "elf_sha256": "1e661b09ed325e28dda1ab1fe777ac1962b9916e07bb1c8f73cf0275623a91d7",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",

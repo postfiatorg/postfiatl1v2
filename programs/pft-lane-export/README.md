@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `d1b3e09ee41f9808ea796809bce206d887ca891dc8916c3b7e27fac693dfbccc`
-- Verifying key: `0x0045c9e9628e9bdee69f81870dfb72b095741f82dca50aef0f09400dcb741956`
+- ELF sha256: `1e661b09ed325e28dda1ab1fe777ac1962b9916e07bb1c8f73cf0275623a91d7`
+- Verifying key: `0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **13 December 2026 (`133bfde72`)**. Wave C changed linked types and Cobalt identity handling. [Run 49159351681](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49159351681) and [run 49159354392](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49159354392) produced four identical clean-tree builds and the same verifying key. No proof was generated. No verifier pins this key.
 
 - **13 December 2026 (`247a788fe`)**. The Wave A+B train changed linked types, ordering, Cobalt and pfUSDC proofs and synchronized the Cobalt dependency on chrono. [Run 49128219667](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49128219667) and [run 49128222735](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49128222735) produced four byte-identical ELFs and the same verifying key. Two local builds in the pinned image and the locked host prover reproduced that identity.
 - **13 December 2026 (`545b5e74c`)**. [Push 49075362964](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49075362964) and [dispatch 49109654270](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49109654270) produced four byte-identical ELFs and the same key after #723 and #726 changed linked crates. A local build in the pinned Docker image matched the hosted ELF.

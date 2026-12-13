@@ -16,16 +16,24 @@ structure Table where
   floor : Nat
   tip : Header
   rotations : List Header
+  -- Ordinary headers observed while their signing set was active.
+  pinned : List (Nat × Nat)
+
+def retain (t : Table) (floor height : Nat) : List (Nat × Nat) :=
+  t.pinned.filter fun p => floor < p.1 && height - p.1 ≤ 256
 
 -- The oldest retained interval is open at floor and closed at its rotation.
 def advance (t : Table) (h : Header) : Option Table :=
   if h.height ≤ t.tip.height ∨ h.signer ≠ t.tip.successor then none
-  else if h.signer = h.successor then some { t with tip := h }
-  else if t.rotations.length < 64 then some ⟨t.floor, h, t.rotations ++ [h]⟩
-  else some ⟨(t.rotations.headD t.tip).height, h, t.rotations.tail ++ [h]⟩
+  else if h.signer = h.successor then
+    some { t with tip := h, pinned := retain t t.floor h.height ++ [(h.height, h.hash)] }
+  else if t.rotations.length < 64 then some ⟨t.floor, h, t.rotations ++ [h], retain t t.floor h.height⟩
+  else some ⟨(t.rotations.headD t.tip).height, h, t.rotations.tail ++ [h],
+    retain t (t.rotations.headD t.tip).height h.height⟩
 
 def verifyAndAdmit (t : Table) (h : Header) : Option Table :=
   if h.height ≤ t.floor then none
+  else if t.tip.height - h.height > 256 then none
   else if h.height > t.tip.height then advance t h
   else if h.height = t.tip.height then if h = t.tip then some t else none
   else
@@ -33,7 +41,7 @@ def verifyAndAdmit (t : Table) (h : Header) : Option Table :=
     let signer := (stop.map Header.signer).getD t.tip.successor
     if stop.any (·.height == h.height) then
       if stop = some h then some t else none
-    else if h.signer = signer ∧ h.successor = signer then some t else none
+    else if (h.height, h.hash) ∈ t.pinned ∧ h.signer = signer ∧ h.successor = signer then some t else none
 
 theorem rotation_bound {t u h} (bound : t.rotations.length ≤ 64)
     (ok : advance t h = some u) :
@@ -46,11 +54,22 @@ theorem rotation_bound {t u h} (bound : t.rotations.length ≤ 64)
 theorem evicted_interval_rejected {t : Table} {h : Header} (stale : h.height ≤ t.floor) :
     verifyAndAdmit t h = none := by simp [verifyAndAdmit, stale]
 
+theorem stale_header_rejected {t : Table} {h : Header} (stale : 256 < t.tip.height - h.height) :
+    verifyAndAdmit t h = none := by simp [verifyAndAdmit, stale]
+
+theorem historical_hash_pinned {t u : Table} {h : Header}
+    (old : h.height < t.tip.height)
+    (ordinary : (t.rotations.find? (·.height ≥ h.height)).any (·.height == h.height) = false)
+    (ok : verifyAndAdmit t h = some u) :
+    (h.height, h.hash) ∈ t.pinned := by
+  simp [verifyAndAdmit, Nat.not_lt.mpr (Nat.le_of_lt old), Nat.ne_of_lt old, ordinary] at ok
+  exact ok.2.2.1.1
+
 theorem eviction_moves_floor {t : Table} {h oldest : Header} {rest : List Header}
     (full : t.rotations = oldest :: rest) (size : rest.length = 63)
     (newer : t.tip.height < h.height) (linked : h.signer = t.tip.successor)
     (rotates : h.signer ≠ h.successor) :
-    advance t h = some ⟨oldest.height, h, rest ++ [h]⟩ := by
+    advance t h = some ⟨oldest.height, h, rest ++ [h], retain t oldest.height h.height⟩ := by
   simp [advance, Nat.not_le.mpr newer, linked, show t.tip.successor ≠ h.successor by omega, full, size]
 
 theorem historical_signer_bound {t u : Table} {h stop : Header}
@@ -80,7 +99,7 @@ def settle (s : Ledger) (h : Header) (id amount : Nat) : Option Ledger :=
   else (verifyAndAdmit s.table h).map fun t => ⟨t, (id, amount) :: s.credits, s.issued + amount⟩
 
 inductive Reachable : Ledger → Prop where
-  | initial (h : Header) : Reachable ⟨⟨h.height, h, []⟩, [], 0⟩
+  | initial (h : Header) : Reachable ⟨⟨h.height, h, [], []⟩, [], 0⟩
   | sync {s h t} : Reachable s → advance s.table h = some t → Reachable { s with table := t }
   | deposit {s h id amount u} : Reachable s → settle s h id amount = some u → Reachable u
 
@@ -100,7 +119,8 @@ theorem era_conservation {s} (r : Reachable s) :
         by_cases old : h.height ≤ s.table.tip.height
         · rw [historical_finality_unchanged old ha]
           exact ih.1
-        · simp only [verifyAndAdmit, Nat.lt_of_not_ge old, if_true] at ha
+        · have recent : ¬ s.table.tip.height - h.height > 256 := by omega
+          simp only [verifyAndAdmit, Nat.lt_of_not_ge old, recent, if_true, if_false] at ha
           split at ha <;> try contradiction
           exact (rotation_bound ih.1 ha).1
       simp only [ha, Option.map_some, Option.some.injEq] at ok

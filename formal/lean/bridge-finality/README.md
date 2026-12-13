@@ -28,11 +28,12 @@ The integration test runs two private Rust fixture producers under `cfg(test)`,
 exercises the public Arc and bridge ledger APIs, builds `bridge_finality_check`
 and sends it a trace via `--trace FILE`. Each row compares the modeled
 pre-state, action, outcome and post-state. Lean computes its own next state.
-Five deliberate mismatches must fail at their exact rows.
+Eight deliberate mismatches must fail at their exact rows.
 
 The projection uses fixed IDs for hashes and keys. It includes Solana receipts,
 exclusions, balances and NAV cap, retained Beacon headers, the complete Arc
-rotation table, and packet status and supply totals. Rust verifies real PoPs
+rotation table and pinned ordinary headers, and packet status and supply totals.
+Arc cases cover skipped heights, conflicting hashes and the 256-block age limit. Rust verifies real PoPs
 and trie proofs. The fixtures supply positive SP1 verification outcomes.
 Arc settlement accounting is a separate model beyond the traced finality API.
 

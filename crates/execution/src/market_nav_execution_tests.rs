@@ -9519,6 +9519,23 @@ fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations()
     assert!(apply_arc_deposit_cancel(&mut ledger, &notice, 10, rules, &[]).is_err());
     let state = &mut ledger.arc_finality_states[0];
     state.validator_era_floor = Some(state.latest_block_height);
+    // Pin the ordinary deposit block while its validator set is still active.
+    let block = postfiat_types::PfUsdcArcIngressPublicValuesV1::from_canonical_bytes(
+        &propose.source_public_values,
+    )
+    .unwrap();
+    state
+        .sync_header(
+            &postfiat_types::ArcHeaderSyncV1 {
+                chain_id: state.arc_chain_id,
+                height: block.arc_block_height,
+                hash: block.arc_block_hash,
+                validators_in: block.validator_set_commitment_in,
+                validators_out: block.validator_set_commitment_out,
+            },
+            true,
+        )
+        .unwrap();
     for next in ["ab", "cd"] {
         state
             .sync_header(
@@ -9563,6 +9580,16 @@ fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations()
     admitted.vault_bridge_deposits[0].evidence_root =
         vault_bridge_deposit_evidence_root(&admitted.vault_bridge_deposits[0].evidence).unwrap();
     admitted.vault_bridge_deposits[0].validate().unwrap();
+    let mut skipped = admitted.clone();
+    skipped.arc_finality_states[0].authenticated_headers.clear();
+    let before = skipped.clone();
+    assert_eq!(
+        apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut skipped, &propose, 11, rules)
+            .unwrap_err()
+            .0,
+        "pfusdc_arc_finality_state_rejected"
+    );
+    assert_eq!(skipped, before);
     apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut admitted, &propose, 11, rules)
         .unwrap();
     assert_eq!(admitted.arc_finality_states[0], pinned);

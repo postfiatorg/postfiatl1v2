@@ -193,7 +193,7 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
               Enter this secret only on the PostFiat wallet you intended to open. PostFiat support will never ask you to send it. Validation happens in this browser.
             </div>
             <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.5 }}>
-              Enter the full pfseed1 recovery code. Legacy 64-character seeds have no checksum. Verify the preview address carefully.
+              Enter the full pfseed1 recovery code. Keep your unlock passphrase separate. Legacy 64-character seeds have no checksum. Verify the preview address carefully.
             </p>
             <input className="pf-input" type={showImportSeed ? 'text' : 'password'} placeholder="pfseed1 recovery code"
               value={importSeed} onChange={e => setImportSeed(e.target.value)}

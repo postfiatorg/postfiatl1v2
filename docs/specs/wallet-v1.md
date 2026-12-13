@@ -11,7 +11,7 @@
 | Web | Create/import, unlock, review, sign and submit. The loader hands screens a restricted API. The serving origin controls the JS and WASM and can read unlocked material. | `wallet-web/src/App.jsx:325-405`, `wallet-web/src/lib/wasm-loader.js:10-36`, `wallet-web/src/components/Send.jsx:346-443` |
 | Chrome MV3 | Popup custody and transfer review. The worker tracks an address and lock state. | `wallet-extension/manifest.json:2-22`, `wallet-extension/popup/popup.js:15-43,276-305,390-478`, `wallet-extension/background.js:5-77` |
 | Shared JS | Snapshots quotes, checks network and intent, selects signers and compares locally computed transaction IDs. The screen API omits root key management and mnemonic derivation. | `wallet-extension/lib/reviewed-signing.js:55-206`, `wallet-web/src/lib/utils.js:148-156` |
-| Rust and WASM | SDK key derivation and typed signing, browser exports and recovery encoding. The release build enables `new-devnet-accounts`. Both committed binaries are 6,220,821 bytes with SHA-256 `8befd2bd8f5bfca98a1df5bf2e79ea1b65c18d545b1e9738babc806061b2b69a`. | `scripts/build-wallet-wasm-release:18`, `crates/wallet_wasm/Cargo.toml:13-22`, `crates/wallet_wasm/src/lib.rs:13-14,272-305,784-845`, `scripts/test-public-artifact-policy:85-86`, §11 |
+| Rust and WASM | SDK key derivation and typed signing, browser exports and recovery encoding. The release build enables `new-devnet-accounts`. Both committed binaries are 6,529,763 bytes with SHA-256 `0ce47642504af9075984a3871888645649873bbd36006e3b34a36b4c0906950a`. | `scripts/build-wallet-wasm-release:18`, `crates/wallet_wasm/Cargo.toml:13-22`, `crates/wallet_wasm/src/lib.rs:13-14,272-305,784-845`, `scripts/test-public-artifact-policy:85-86`, §11 |
 
 ### 1.1 What a successful signature establishes
 
@@ -425,8 +425,8 @@ assert.equal(rows.length, 3)
 for (const dir of ['wallet-web/src/wasm', 'wallet-extension/wasm']) {
   const w = await import('./' + dir + '/postfiat_wallet_wasm.js')
   const bytes = readFileSync(dir + '/postfiat_wallet_wasm_bg.wasm')
-  assert.equal(bytes.length, 6220821)
-  assert.equal(digest('sha256', bytes), '8befd2bd8f5bfca98a1df5bf2e79ea1b65c18d545b1e9738babc806061b2b69a')
+  assert.equal(bytes.length, 6529763)
+  assert.equal(digest('sha256', bytes), '0ce47642504af9075984a3871888645649873bbd36006e3b34a36b4c0906950a')
   w.initSync({ module: bytes })
   for (const row of rows) {
     const [, byte, network, expectedSeed, expectedHash, address] =

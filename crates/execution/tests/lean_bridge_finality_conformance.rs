@@ -57,13 +57,19 @@ fn arc_rows() -> Vec<String> {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let pins = t
+            .authenticated_headers
+            .iter()
+            .map(|(height, hash)| format!("{}.{}", height - base, number(hash)))
+            .collect::<Vec<_>>()
+            .join(",");
         let input = t
             .latest_block_validator_set_commitment_in
             .as_deref()
             .map(number)
             .unwrap_or_default();
         format!(
-            "{}:{}.{}.{input}.{}:{history}",
+            "{}:{}.{}.{input}.{}:{history}:{pins}",
             t.validator_era_floor.unwrap() - base,
             t.latest_block_height - base,
             number(&t.latest_block_hash),
@@ -85,6 +91,17 @@ fn arc_rows() -> Vec<String> {
         ("proof", 130, 65, 0, 0),
         ("proof", 131, 66, 0, 0),
         ("proof", 131, 67, 0, 0),
+        ("sync", 132, 67, 0, 1),
+        ("proof", 131, 66, 0, 0),
+        ("proof", 131, 67, 0, 0),
+        ("proof", 131, 66, 1, 1),
+        ("sync", 387, 68, 1, 1),
+        ("proof", 131, 66, 0, 0),
+        ("sync", 388, 69, 1, 1),
+        ("proof", 131, 66, 0, 0),
+        ("proof", 132, 67, 0, 1),
+        ("sync", 389, 70, 1, 1),
+        ("proof", 132, 67, 0, 1),
     ]);
     for (op, height, hash, input, output) in cases {
         let before = snapshot(&table);
@@ -296,12 +313,25 @@ fn rust_trace_matches_lean_and_mutations_are_rejected() {
         ("|sol mint 10 1|ok|5000000:", "|sol mint 10 1|ok|5000001:"),
         ("|sol mint 16 4|solana_mint_cap|", "|sol mint 16 4|ok|"),
         ("|beacon node 21|false|", "|beacon node 21|true|"),
+        ("|arc proof 3 3 1 1|false|", "|arc proof 3 3 1 1|true|"),
+        (
+            "|arc proof 131 66 0 0|true|4:387.",
+            "|arc proof 131 66 0 0|false|4:387.",
+        ),
+        (
+            "|arc proof 131 66 0 0|false|4:388.",
+            "|arc proof 131 66 0 0|true|4:388.",
+        ),
         (
             "|arc sync 130 65 64 0|true|2:",
             "|arc sync 130 65 64 0|true|0:",
         ),
     ] {
-        let row = actual.lines().position(|s| s.contains(from)).unwrap() + 1;
+        let row = actual
+            .lines()
+            .position(|s| s.contains(from))
+            .unwrap_or_else(|| panic!("missing mutation target {from}"))
+            + 1;
         let bad = check(&actual.replacen(from, to, 1));
         let error = String::from_utf8(bad.stderr).unwrap();
         assert!(
