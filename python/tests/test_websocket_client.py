@@ -127,6 +127,16 @@ class WebSocketSessionTests(unittest.TestCase):
         self.addCleanup(client.close)
         return client, connections
 
+    def test_authenticated_upgrade_and_request(self):
+        socket = ScriptedSocket([FIRST])
+        client, _ = self.connect_adapter(socket)
+        client.proxy_auth_token = "test-proxy-token"
+        with mock.patch("websockets.sync.client.connect", return_value=socket) as connect:
+            client._call("status", {}, request_id=ID_A)
+        self.assertEqual(connect.call_args.kwargs["additional_headers"],
+                         {"Authorization": "Bearer test-proxy-token"})
+        self.assertEqual(socket.sent[0]["proxy_auth_token"], "test-proxy-token")
+
     def run_fault(self, name, fault, entry, message, send_error):
         old = ScriptedSocket([fault, STALE] if send_error is None else [STALE], send_error=send_error)
         fresh = ScriptedSocket([CLEAN])

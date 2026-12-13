@@ -3884,6 +3884,12 @@ class PostFiatWebSocketRpcClient(PostFiatRpcClient):
             self._websocket = connect(
                 self.url,
                 origin=self.origin,
+                # Present the configured bearer at upgrade for the reserved pool.
+                # Keep the per-message field for proxies that require it.
+                additional_headers=(
+                    {"Authorization": f"Bearer {self.proxy_auth_token}"}
+                    if self.proxy_auth_token else None
+                ),
                 open_timeout=self.timeout_seconds,
                 close_timeout=self.timeout_seconds,
                 max_size=self.response_byte_cap,

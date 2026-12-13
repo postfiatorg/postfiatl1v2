@@ -1,5 +1,6 @@
 'use strict';
 
+const { canAccess, requireAccess } = require('./authorization');
 const { ROUTE: SOLANA_ROUTE, solanaRelay } = require('./solana-bridge-relay');
 
 const NAVCOIN_RELAY_PATH_RE = /^\/api\/navcoin\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/(export-readiness|export-jobs|return-readiness|return-jobs)(?:\/(0x[0-9a-f]{64}))?$/;
@@ -115,10 +116,6 @@ server,
 upstreamRpcConnections,
 wss } = runtime;
     let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,shieldedCertifierLoopState } = runtime;
-    const httpMutationAuthorized = (...args) => runtime.httpMutationAuthorized(...args);
-    const httpMutationPrincipal = (...args) => runtime.httpMutationPrincipal(...args);
-    const httpMutationAuthentication = (...args) => runtime.httpMutationAuthentication(...args);
-    const httpRequestRequiresAuth = (...args) => runtime.httpRequestRequiresAuth(...args);
     const queueMutationAdmission = (...args) => runtime.queueMutationAdmission(...args);
     const cancelMutationAdmissionWaiters = (...args) => runtime.cancelMutationAdmissionWaiters(...args);
     const boundedHttpBodyLimit = (...args) => runtime.boundedHttpBodyLimit(...args);
@@ -635,6 +632,7 @@ wss } = runtime;
         return {
             ok,
             run_id: snapshot.run_id,
+            proxy_principal: snapshot.proxy_principal,
             route: typeof snapshot.route === 'string' ? snapshot.route : 'unknown',
             status: typeof snapshot.status === 'string' ? snapshot.status : 'unknown',
             code: snapshot.code || null,
@@ -804,7 +802,7 @@ wss } = runtime;
         };
     }
 
-    function navswapRunList(params = {}) {
+    function navswapRunList(params = {}, scope) {
         let walletAddress;
         try {
             walletAddress = parseNavswapWalletAddress(params.wallet_address || params.owner || params.source);
@@ -822,7 +820,7 @@ wss } = runtime;
         const includeTerminal = navswapTruthyParam(params.include_terminal || params.includeTerminal);
         const limit = navswapListLimit(params.limit);
         const runs = Array.from(navswapRuns.values())
-            .filter((run) => run?.request?.wallet_address === walletAddress)
+            .filter((run) => canAccess(run, scope) && run.request?.wallet_address === walletAddress)
             .filter((run) => !route || run.route === route)
             .filter((run) => includeTerminal || !navswapRunIsTerminal(run))
             .sort(compareNavswapRunsNewestFirst)
@@ -970,11 +968,12 @@ wss } = runtime;
         return event;
     }
 
-    function createNavswapRun(route, body, quote) {
+    function createNavswapRun(route, body, quote, scope) {
         const now = new Date().toISOString();
         const run = {
             ok: null,
             run_id: newNavswapRunId(),
+            proxy_principal: scope?.principal,
             route,
             status: 'running',
             code: null,
@@ -1088,13 +1087,13 @@ wss } = runtime;
         };
     }
 
-    async function executeNavswapRun(body = {}, rpcRequest = rpcTcpRequest) {
+    async function executeNavswapRun(body = {}, rpcRequest = rpcTcpRequest, scope) {
         const route = navswapRouteFromBody(body);
         if (route === 'transparent_navswap') {
-            return executeTransparentNavswapRun(body, rpcRequest);
+            return executeTransparentNavswapRun(body, rpcRequest, scope);
         }
         if (route === 'uniswap_atomic_handoff') {
-            return executePftlUniswapHandoffRun(body, rpcRequest);
+            return executePftlUniswapHandoffRun(body, rpcRequest, scope);
         }
         const quote = await executeNavswapQuote(body, rpcRequest);
         if (quote.ok !== true) {
@@ -1338,7 +1337,10 @@ wss } = runtime;
 
     function sendJson(req, res, status, payload) {
         res.writeHead(status, jsonHeaders(req));
-        res.end(JSON.stringify(payload));
+        res.end(JSON.stringify(payload, (key, value) => {
+            if (['proxy_principal', 'worker_pid', 'worker_process_start_token', 'request_fingerprint'].includes(key)) return undefined;
+            return value;
+        }));
     }
 
     function sendNavswapRunStream(req, res, runId) {
@@ -1486,28 +1488,10 @@ wss } = runtime;
     }
 
     async function handleNavswapHttp(req, res, url) {
-        const requiresAuth = httpRequestRequiresAuth(req.method, url.pathname);
-        if (!originAllowed(req, requiresAuth)) {
-            sendJson(req, res, 403, { ok: false, error: 'origin not allowed' });
-            return true;
-        }
-        if (req.method === 'OPTIONS') {
-            res.writeHead(204, jsonHeaders(req));
-            res.end();
-            return true;
-        }
-        const authentication = requiresAuth ? httpMutationAuthentication(req) : null;
-        const principalId = authentication?.principal || null;
-        if (requiresAuth && !principalId) {
-            sendJson(req, res, authentication?.failure?.statusCode || 401, {
-                ok: false,
-                code: authentication?.failure?.code || 'proxy_auth_required',
-                message: 'authenticated wallet proxy mutation required',
-            });
-            return true;
-        }
+        const scope = req.walletProxyScope;
+        const principalId = scope?.principal;
         let admission = null;
-        if (requiresAuth) {
+        if (principalId) {
             const cancelWaiting = () => cancelMutationAdmissionWaiters(res);
             res.once('close', cancelWaiting);
             admission = await queueMutationAdmission(principalId, res);
@@ -1571,28 +1555,28 @@ wss } = runtime;
 
             if (req.method === 'POST' && url.pathname === '/api/bridge/withdrawals') {
                 const body = await readJsonBody(req, 16 * 1024);
-                const result = await submitPfusdcWithdrawalJob(body);
+                const result = await submitPfusdcWithdrawalJob(body, scope);
                 sendJson(req, res, 202, { ok: true, ...result });
                 return true;
             }
 
             if (req.method === 'GET' && url.pathname === '/api/bridge/withdrawals') {
                 const owner = String(url.searchParams.get('owner') || '').toLowerCase();
-                const jobs = pfusdcWithdrawalJobsForOwner(owner, Number(url.searchParams.get('limit') || 20));
+                const jobs = pfusdcWithdrawalJobsForOwner(owner, Number(url.searchParams.get('limit') || 20), scope);
                 sendJson(req, res, 200, { ok: true, schema: 'postfiat-pfusdc-wallet-withdrawal-job-list-v1', owner, jobs });
                 return true;
             }
 
             if (req.method === 'GET' && url.pathname.startsWith('/api/bridge/withdrawals/')) {
                 const id = decodeURIComponent(url.pathname.slice('/api/bridge/withdrawals/'.length));
-                const result = pfusdcWithdrawalJobStatus(id);
+                const result = pfusdcWithdrawalJobStatus(id, scope);
                 sendJson(req, res, result ? 200 : 404, result ? { ok: true, ...result } : { ok: false, code: 'pfusdc_withdrawal_job_not_found' });
                 return true;
             }
 
             const withdrawalRetryMatch = /^\/api\/bridge\/withdrawals\/([0-9a-f]{64})\/retry$/.exec(url.pathname);
             if (req.method === 'POST' && withdrawalRetryMatch) {
-                const result = await retryPfusdcWithdrawalJob(withdrawalRetryMatch[1]);
+                const result = await retryPfusdcWithdrawalJob(withdrawalRetryMatch[1], scope);
                 sendJson(req, res, result ? 202 : 404, result ? { ok: true, ...result } : { ok: false, code: 'pfusdc_withdrawal_job_not_found' });
                 return true;
             }
@@ -1607,11 +1591,15 @@ wss } = runtime;
             if (req.method === 'POST' && url.pathname === '/api/bridge/jobs') {
                 const body = await readJsonBody(req);
                 if (solRelay && body.route_id === SOLANA_ROUTE) {
+                    if (!scope.operator) {
+                        sendJson(req, res, 403, { ok: false, code: 'proxy_forbidden' });
+                        return true;
+                    }
                     const result = await solRelay('/api/bridge/jobs', body);
                     sendJson(req, res, result.status, result.body);
                     return true;
                 }
-                const result = await submitTrustlessBridgeJob(body);
+                const result = await submitTrustlessBridgeJob(body, scope);
                 sendJson(req, res, 202, { ok: true, ...result });
                 return true;
             }
@@ -1620,8 +1608,8 @@ wss } = runtime;
                 const recipient = String(url.searchParams.get('recipient') || '');
                 const limit = Number(url.searchParams.get('limit') || 20);
                 const route = url.searchParams.get('route');
-                let jobs = trustlessBridgeJobsForRecipient(recipient, limit);
-                if (solRelay && (!route || route === SOLANA_ROUTE)) {
+                let jobs = trustlessBridgeJobsForRecipient(recipient, limit, scope);
+                if (solRelay && scope.operator && (!route || route === SOLANA_ROUTE)) {
                     const sol = await solRelay('/api/bridge/jobs?' + new URLSearchParams({ recipient, limit }));
                     if (sol.status !== 200) {
                         sendJson(req, res, sol.status, sol.body);
@@ -1642,8 +1630,8 @@ wss } = runtime;
 
             if (req.method === 'GET' && url.pathname.startsWith('/api/bridge/jobs/')) {
                 const jobId = decodeURIComponent(url.pathname.slice('/api/bridge/jobs/'.length));
-                const result = trustlessBridgeJobStatus(jobId);
-                if (!result && solRelay && /^0x[0-9a-f]{64}$/.test(jobId)) {
+                const result = trustlessBridgeJobStatus(jobId, scope);
+                if (!result && solRelay && scope.operator && /^0x[0-9a-f]{64}$/.test(jobId)) {
                     const sol = await solRelay('/api/bridge/jobs/' + jobId);
                     sendJson(req, res, sol.status, sol.body);
                     return true;
@@ -1676,19 +1664,19 @@ wss } = runtime;
                     if (body?.route_id !== routeId) throw Object.assign(
                         new Error('NAVCoin export route does not match the request path.'),
                         { code: 'navcoin_export_route_mismatch' });
-                    const result = await submitNavcoinExportRelayJob(body);
+                    const result = await submitNavcoinExportRelayJob(body, scope);
                     sendJson(req, res, 202, { ok: true, ...result });
                     return true;
                 }
                 if (resource === 'export-jobs' && req.method === 'GET' && jobId) {
-                    const result = navcoinExportRelayJobStatus(routeId, jobId);
+                    const result = navcoinExportRelayJobStatus(routeId, jobId, scope);
                     sendJson(req, res, result ? 200 : 404,
                         result ? { ok: true, ...result } : { ok: false, code: 'navcoin_export_job_not_found' });
                     return true;
                 }
                 if (resource === 'export-jobs' && req.method === 'GET' && !jobId) {
                     const recipient = String(url.searchParams.get('ethereum_recipient') || '').toLowerCase();
-                    const jobs = navcoinExportRelayJobsForRecipient(routeId, recipient, Number(url.searchParams.get('limit') || 20));
+                    const jobs = navcoinExportRelayJobsForRecipient(routeId, recipient, Number(url.searchParams.get('limit') || 20), scope);
                     sendJson(req, res, 200, { ok: true, schema: 'postfiat-navcoin-export-relay-job-list-v1', route_id: routeId, ethereum_recipient: recipient, jobs });
                     return true;
                 }
@@ -1703,19 +1691,19 @@ wss } = runtime;
                     if (body?.route_id !== routeId) throw Object.assign(
                         new Error('NAVCoin return route does not match the request path.'),
                         { code: 'navcoin_return_route_mismatch' });
-                    const result = await submitNavcoinReturnRelayJob(body);
+                    const result = await submitNavcoinReturnRelayJob(body, scope);
                     sendJson(req, res, 202, { ok: true, ...result });
                     return true;
                 }
                 if (resource === 'return-jobs' && req.method === 'GET' && jobId) {
-                    const result = navcoinReturnRelayJobStatus(routeId, jobId);
+                    const result = navcoinReturnRelayJobStatus(routeId, jobId, scope);
                     sendJson(req, res, result ? 200 : 404,
                         result ? { ok: true, ...result } : { ok: false, code: 'navcoin_return_job_not_found' });
                     return true;
                 }
                 if (resource === 'return-jobs' && req.method === 'GET' && !jobId) {
                     const recipient = String(url.searchParams.get('pftl_recipient') || '').toLowerCase();
-                    const jobs = navcoinReturnRelayJobsForRecipient(routeId, recipient, Number(url.searchParams.get('limit') || 20));
+                    const jobs = navcoinReturnRelayJobsForRecipient(routeId, recipient, Number(url.searchParams.get('limit') || 20), scope);
                     sendJson(req, res, 200, { ok: true, schema: 'postfiat-navcoin-return-relay-job-list-v1', route_id: routeId, pftl_recipient: recipient, jobs });
                     return true;
                 }
@@ -1772,21 +1760,21 @@ wss } = runtime;
 
             if (req.method === 'POST' && url.pathname === '/api/pnok-fix/jobs') {
                 const body = await readJsonBody(req, 16 * 1024);
-                const result = await submitPnokFixWalletJob(body);
+                const result = await submitPnokFixWalletJob(body, scope);
                 sendJson(req, res, 202, result);
                 return true;
             }
 
             if (req.method === 'POST' && url.pathname === '/api/pnok-fix/test-restore-jobs') {
                 const body = await readJsonBody(req, 16 * 1024);
-                const result = await submitPnokFixRestoreJob(body);
+                const result = await submitPnokFixRestoreJob(body, scope);
                 sendJson(req, res, 202, result);
                 return true;
             }
 
             if (req.method === 'GET' && url.pathname.startsWith('/api/pnok-fix/jobs/')) {
                 const jobId = decodeURIComponent(url.pathname.slice('/api/pnok-fix/jobs/'.length));
-                const result = pnokFixWalletJobStatus(jobId);
+                const result = pnokFixWalletJobStatus(jobId, scope);
                 sendJson(req, res, result ? 200 : 404,
                     result || { ok: false, code: 'pnok_fix_wallet_job_not_found' });
                 return true;
@@ -1883,7 +1871,7 @@ wss } = runtime;
             }
 
             if (req.method === 'GET' && url.pathname === '/api/navswap/runs') {
-                const payload = navswapRunList(Object.fromEntries(url.searchParams.entries()));
+                const payload = navswapRunList(Object.fromEntries(url.searchParams.entries()), scope);
                 sendJson(req, res, payload.ok ? 200 : 400, payload);
                 return true;
             }
@@ -1891,6 +1879,7 @@ wss } = runtime;
             const runPath = url.pathname.match(/^\/api\/navswap\/runs\/([^/]+)(?:\/(events|receipts|stream))?$/);
             if (req.method === 'GET' && runPath) {
                 const runId = decodeURIComponent(runPath[1]);
+                requireAccess(navswapRuns.get(runId), scope);
                 const kind = runPath[2] || 'status';
                 let payload;
                 if (kind === 'events') {
@@ -1950,7 +1939,7 @@ wss } = runtime;
                     pathname: url.pathname,
                     body,
                     req,
-                }, () => executeNavswapRun(body));
+                }, () => executeNavswapRun(body, rpcTcpRequest, scope));
                 sendJson(req, res, run.ok ? 200 : 409, run);
                 return true;
             }
@@ -1977,6 +1966,25 @@ wss } = runtime;
             }
         } catch (error) {
             const errorStatuses = {
+                proxy_forbidden: 403,
+                invalid_json: 400,
+                invalid_bridge_recipient: 400,
+                invalid_trustless_bridge_job: 400,
+                invalid_navcoin_export_relay_request: 400,
+                invalid_navcoin_return_relay_request: 400,
+                invalid_pnok_fix_wallet_request: 400,
+                navcoin_export_job_binding_conflict: 409,
+                navcoin_return_job_binding_conflict: 409,
+                navcoin_export_route_mismatch: 400,
+                navcoin_return_route_mismatch: 400,
+                navcoin_export_route_not_configured: 400,
+                navcoin_return_route_not_configured: 400,
+                navcoin_export_relay_unavailable: 503,
+                navcoin_return_relay_unavailable: 503,
+                trustless_readiness_warming: 503,
+                pfusdc_withdrawal_request_invalid: 400,
+                pfusdc_withdrawal_not_configured: 503,
+                pfusdc_withdrawal_capacity_unqualified: 503,
                 request_body_too_large: 413,
                 unsupported_bridge_route: 404,
                 bridge_job_binding_conflict: 409,
@@ -1996,10 +2004,10 @@ wss } = runtime;
                 a666_roundtrip_timeout: 504,
                 a666_roundtrip_unavailable: 502,
             };
-            sendJson(req, res, errorStatuses[error.code] || 400, {
-                ok: false,
-                code: error.code || 'navswap_adapter_error',
-                message: error.message || 'NAVSwap adapter error',
+            const code = Object.hasOwn(errorStatuses, error.code) ? error.code : 'navswap_adapter_error';
+            sendJson(req, res, errorStatuses[code] || 400, {
+                ok: false, code,
+                message: code === 'proxy_forbidden' ? 'Forbidden' : 'Wallet request could not be completed.',
             });
             return true;
         } finally {

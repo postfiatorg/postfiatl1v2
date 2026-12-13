@@ -403,6 +403,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
         }
         setPhase('relaying');
         const result = await waitForBridgeJob(latest.job_id, {
+          proxyAuthToken,
           signal: controller.signal,
           onStatus: (next) => setRelayStatus(next.status || ''),
         });

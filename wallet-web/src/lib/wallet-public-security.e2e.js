@@ -13,6 +13,7 @@ const REPOSITORY_ROOT = resolve(WALLET_ROOT, '..');
 const PROXY_ROOT = join(REPOSITORY_ROOT, 'wallet-proxy');
 const DIST_ROOT = join(WALLET_ROOT, 'dist');
 const TEST_TOKEN = 'wallet-public-browser-test-token-00000001';
+const FUNDING_PATH = '/api/navswap/devnet-fund-pfusdc';
 
 async function listen(server) {
   await new Promise((resolveListen, reject) => {
@@ -175,15 +176,19 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       assert.equal(response.headers()['cache-control'], 'no-store');
     }
 
-    const sameOriginMutationStatus = await page.evaluate(async () => {
-      const response = await fetch('/api/navswap/fund-pfusdc', {
+    const postWithoutToken = (path) => page.evaluate(async (url) => {
+      const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wallet_address: 'pf-browser-security', amount_atoms: '1' }),
       });
-      return response.status;
+      return { status: response.status, code: (await response.json()).code };
+    }, path);
+    const sameOriginMutation = await postWithoutToken(FUNDING_PATH);
+    assert.deepEqual(sameOriginMutation, { status: 401, code: 'proxy_auth_required' });
+    assert.deepEqual(await postWithoutToken('/api/navswap/fund-pfusdc'), {
+      status: 404, code: 'proxy_route_unknown',
     });
-    assert.equal(sameOriginMutationStatus, 401);
 
     const cspBehavior = await page.evaluate(async (foreignOrigin) => {
       const inline = document.createElement('script');
@@ -228,9 +233,9 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
 
     const crossOriginPage = await context.newPage();
     await crossOriginPage.goto(`${attackerOrigin}/`, { waitUntil: 'load' });
-    const crossOriginBlocked = await crossOriginPage.evaluate(async ({ origin, token }) => {
+    const crossOriginBlocked = await crossOriginPage.evaluate(async ({ url, token }) => {
       try {
-        await fetch(`${origin}/api/navswap/fund-pfusdc`, {
+        await fetch(url, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -242,7 +247,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       } catch (_) {
         return true;
       }
-    }, { origin: walletOrigin, token: TEST_TOKEN });
+    }, { url: walletOrigin + FUNDING_PATH, token: TEST_TOKEN });
     assert.equal(crossOriginBlocked, true);
 
     const acceptance = {
@@ -255,7 +260,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       checks: {
         csp_runtime: cspBehavior,
         foreign_frame_blocked: true,
-        unauthenticated_mutation_status: sameOriginMutationStatus,
+        unauthenticated_mutation_status: sameOriginMutation.status,
         foreign_origin_mutation_blocked: crossOriginBlocked,
         html_cache_control: rootHeaders['cache-control'],
         hashed_asset_cache_control: 'public, max-age=31536000, immutable',

@@ -223,7 +223,7 @@ export default function NavcoinPrimaryMarket({
           setPendingReturn(stored);
         }
         if (!stored.job_id) return;
-        const status = await loadNavcoinReturnJob(stored.route_id, stored.job_id);
+        const status = await loadNavcoinReturnJob(stored.route_id, stored.job_id, proxyAuthToken);
         if (stopped) return;
         const next = { ...stored, status: status.status, message: status.message || stored.message };
         setPendingReturn(next);
@@ -415,6 +415,7 @@ export default function NavcoinPrimaryMarket({
           updateStep(3, { state: 'running', detail: `Packet ${truncateMiddle(issueOperations.packetHash, 8)} finalized; enqueueing durable relay…` });
           const expectedBalance = wrappedBalanceBefore + BigInt(amountAtoms);
           const relayResult = await waitForNavcoinExportJob(fresh.route.route_id, exportRelayJob.job_id, {
+            proxyAuthToken,
             onStatus: status => updateStep(3, {
               state: 'running',
               detail: status.message || `Durable relay · ${String(status.status || 'queued').replaceAll('_', ' ')}`,
@@ -494,6 +495,7 @@ export default function NavcoinPrimaryMarket({
           updateStep(1, { state: 'done', detail: `Durable job ${truncateMiddle(job.job_id, 8)}` });
           updateStep(2, { state: 'running', detail: job.message || 'Waiting for Ethereum finality…' });
           const returnResult = await waitForNavcoinReturnJob(fresh.route.route_id, job.job_id, {
+            proxyAuthToken,
             onStatus: status => {
               const stage = ['proving_ethereum_receipt', 'submitting_pftl_import'].includes(status.status) ? 3 : 2;
               updateStep(stage, { state: 'running', detail: status.message || String(status.status).replaceAll('_', ' ') });

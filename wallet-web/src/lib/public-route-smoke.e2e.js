@@ -292,8 +292,9 @@ function assertNoSensitiveMaterial(label, content, values) {
   }
 }
 
-async function assertSequencedQuoteThroughProxy(port, operation) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+async function assertSequencedQuoteThroughProxy(port, origin, operation) {
+  // Match the browser upgrade while keeping the public fee quote anonymous.
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin });
   try {
     await new Promise((resolveOpen, rejectOpen) => {
       ws.once('open', resolveOpen);
@@ -356,7 +357,7 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     // Fixture self-assertion through the proxy before any browser launch: the
     // sequenced quote contract must reach the wallet intact, and this fails
     // here instead of inside the browser flow if the proxy contract drifts.
-    await assertSequencedQuoteThroughProxy(proxyPort, {
+    await assertSequencedQuoteThroughProxy(proxyPort, origin, {
       operation: 'trust_set',
       account: `pf${'44'.repeat(20)}`,
       issuer: PFUSDC_ISSUER,
