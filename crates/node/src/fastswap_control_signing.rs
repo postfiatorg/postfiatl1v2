@@ -200,7 +200,7 @@ pub fn fastswap_control_prepare(
                 .find(|certificate| {
                     certificate.votes.first().is_some_and(|vote| {
                         vote.checkpoint.committee == context.active.domain
-                            && vote.checkpoint.drain_ready
+                            && (vote.checkpoint.drain_ready || vote.checkpoint.handoff.is_some())
                     })
                 })
                 .cloned()

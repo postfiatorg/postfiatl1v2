@@ -422,9 +422,15 @@ impl FastPayRecoveryCommitteeV1 {
         }
         bytes.extend_from_slice(&(self.validators.len() as u64).to_be_bytes());
         let scheme = self.scheme()?;
+        if scheme == postfiat_crypto_provider::SignatureScheme::MlDsa65
+            && self.validators.len() > FASTPAY_LAUNCH_COMMITTEE_CAP
+        {
+            return Err("FastPay text quorum exceeds launch cap".into());
+        }
         let mut previous = None;
         for validator in &self.validators {
             if validator.validator_id.is_empty()
+                || validator.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
                 || (scheme == crate::validator_profile::ACTIVE
                     && (version != FastPayRecoveryCommitmentVersion::V2
                         || validator.public_key_hex.len() != scheme.public_key_len() * 2))

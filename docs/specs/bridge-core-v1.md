@@ -5,7 +5,7 @@
 A bridge transfer changes two ledgers. To decide whether to credit value, the receiving ledger needs to know
 which source state it can trust, what happened in that state and whether the transfer has already settled.
 
-**V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. They run independently of the historical transaction dispatcher. The activation gates in §8 still apply.
+**V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. The transaction dispatcher enforces genesis-selected inbound activation (§2). The activation gates in §8 still apply.
 
 ## Terminology & Notation
 
@@ -138,9 +138,11 @@ The registry rejects missing or reordered headers, batches that exceed retention
 
 #### Settlement rules for activation
 
-The header updater and readers are implemented as standalone code. The following rules govern their integration. Current USDC proposals still use §3.1 and current NAVCoin transactions still use §4.
+**Inbound activation.** The shared registry above supports batched reads. The transaction dispatcher uses an inline proof against the genesis anchor. Set `inbound_proof_height` to the first mandatory height. `Genesis::for_new_chain` selects 1. Historical genesis files without this field preserve replay. Pin the SP1 program key, trusted Beacon slot, root and sync committee in `inbound_bootstrap`. Missing configuration or unavailable proofs halt affected settlements.
 
-- **One authority per height.** Pin the key, bootstrap, retention policy and cutover height in governance. Include the registry commitment in the replicated root. Replay prior heights with their original rules. At and after cutover, Ethereum routes using the registry must reject committee certificates, including during outages. Reconcile outstanding packet IDs and nullifiers at cutover to prevent cross-version double settlement. Base needs separate rollup finality.
+- At and after the sunset, destination consumption, return import, source refunds and external lane releases require `ethereum_beacon::require_inbound`. Reject committee-only evidence and controlled shortcuts even under compatibility replay. Retain route quorum, event inclusion, packet matching and spent-ID checks.
+- Authenticate the 283-byte Helios journal against the pinned bootstrap and require a newer finalized slot. For Ethereum use the finalized execution number as the observed head. Follow 1–256 consecutive parent headers by Keccak and RLP to the exact checkpoint hash, height and receipts root. Verify both controller and token EIP-1186 account paths and governed runtimes against its state root.
+- For Base (8453), governance must pin an Ethereum contract that records **finalized** Base block hashes. Prove its code hash and nonzero storage word at `keccak256(BE256(head) || mappingSlot)` under the finalized Ethereum state root. Begin with that Base header, then follow the same chain and account checks. Base inherits the adapter's finality and upgrade assumptions. A sequencer head or an unfinalized output cannot serve as this pin.
 - **Permissionless evidence.** Any relayer may supply an update or a proof. The ledger determines the controller, recipient, amount and token. Replaying a proof cannot redirect funds. A copied proof conveys no payment right. Paying provers requires a separate transcript-bound payout mechanism.
 - **Cancellation and consumption.** For a pending debit, accept exactly one matching terminal event. Anyone may prove a cancellation from the pinned controller, strictly after expiry and subject to the local refund height. Credit only the original debit owner. Require no additional issuer assertion of non-consumption on this path. A missing event, absent storage slot or elapsed deadline cannot independently authorize a refund.
 - **Returns and deposits.** Consume the proven burn ID or deposit nullifier exactly once in the same transaction as credit. Preserve reserve checks and exposure limits. Derive vault and token keys from the governed contract layout and require both authenticated runtime hashes before checking balances. Multiple deposits under one retained state root must leave the header cursor unchanged.
@@ -306,12 +308,11 @@ and cancellations. The original pfUSDC path uses `BlockDomainEpoch` (`crates/pfu
 
 A storage snapshot can establish the permanent deposit record in §3.1. To establish consumption, cancellation,
 a burn or a lock, the receiver needs a successful transaction and a specific log from the expected contract.
-These routes certify `receipts_root` and verify the event under it. They rely on signers for the external checkpoint
-without running Beacon or Base rollup consensus. They also require a separate consensus parser and the block's receipts to rebuild the trie.
+These routes verify events under a certified receipts root. Before sunset the signers select the external checkpoint. From sunset onward §2 also requires independent authentication of that same root. Rebuilding the trie still requires the block receipts.
 
 ### 4.1 Authenticate the root, then the event
 
-1. **Validate the equal-weight roster.** For `4 ≤ n ≤ FASTSWAP_MAX_VALIDATORS = 64`, quorum is `q = floor(2n/3) + 1`. Validator IDs must be strictly ordered and the recomputed roster root must match. The schema selects ML-DSA-65 or, with `new-devnet-accounts`, the active ML-DSA-87 profile. This selection is independent of the guest in §3.3.
+1. **Validate the equal-weight roster.** For `4 ≤ n ≤ FASTSWAP_MAX_VALIDATORS = 25`, quorum is `q = floor(2n/3) + 1`. Validator IDs must be strictly ordered and the recomputed roster root must match. The schema selects ML-DSA-65 or, with `new-devnet-accounts`, the active ML-DSA-87 profile. This selection is independent of the guest in §3.3.
 2. **Authenticate the checkpoint.** The PFTL domain, authority epoch and committee root must match. The equal-weight certificate needs at least `q` strictly ordered member votes. For schema 2 weighted committees apply the power and signer tests in [Return certificates](#what-a-return-certificate-establishes). The verifier checks every signature over the checkpoint-bound vote under `ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1`.
 3. **Prove receipt inclusion.** The path uses the nibbles of `RLP(transaction_index)` directly. The parser follows branches and compact extension or leaf paths. Child references must be byte strings. It compares 32-byte references by Keccak and 1–31-byte references by byte equality. Nested lists fail this check. The path must yield the exact receipt bytes with no trailing nodes.
 4. **Decode the receipt.** The parser accepts a legacy list or strips one type byte in `0x01..=0x7f`. It rejects type zero. A valid receipt has four fields, status `[1]`, a 256-byte bloom and an in-range log index.
@@ -622,6 +623,6 @@ route and public endpoints as correlatable even if a later transfer is shielded.
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | A false committee root assertion can defeat receipt inclusion. No atomic time bound spans both chains. |
+| 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | Before sunset the committee selects the root. After sunset settlement also requires the finalized chain and account proofs. No atomic time bound spans both chains. |
 | 2. A light client authenticates header transitions before an application consumes state. | The V2 header guest authenticates both execution roots once for native readers. | `programs/ethereum-beacon-header/src/lib.rs` · `crates/execution/src/ethereum_beacon.rs` | The updater needs governed activation. Existing ingress still combines finality and storage. |
 | 3. Authenticate the account under the state root, then the requested slot under its storage root. Absence differs from a positive deposit. | The guest checks witness keys against policy. WETH derives slot 3 from the vault. | `programs/pfusdc-eth-mainnet-ingress/src/lib.rs` · `verify_contract`, `validate_weth_policy`, `address_mapping_slot` | USDC still needs an independent token implementation, code hash and balance layout binding. A valid trie path alone cannot establish those semantics. |

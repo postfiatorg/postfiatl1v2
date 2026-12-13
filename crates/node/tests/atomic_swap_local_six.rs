@@ -4208,6 +4208,7 @@ fn a666_successor_lifecycle_from_network(
                 consumed_height: consume_height,
                 finalized_height: consume_finalized_height,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: ethereum_checkpoint_certificate(
                         &committee,
                         &harness.node(0),
@@ -4291,6 +4292,7 @@ fn a666_successor_lifecycle_from_network(
             burn_height: return_burn_height,
             finalized_height: return_finalized_height,
             external_event_proof: Some(EthereumExternalEventProofV1 {
+                inbound: None,
                 checkpoint_certificate: ethereum_checkpoint_certificate(
                     &committee,
                     &harness.node(0),

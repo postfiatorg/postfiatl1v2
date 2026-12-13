@@ -648,6 +648,7 @@ fn sample_release_operation() -> ExternalLaneReleaseOperationV1 {
         amount_atoms: 5,
         recipient: "pf2222222222222222222222222222222222222222".to_string(),
         proof: EthereumExternalEventProofV1 {
+            inbound: None,
             checkpoint_certificate: EthereumCheckpointCertificateV1 {
                 checkpoint,
                 votes: vec![EthereumCheckpointVoteV1 {

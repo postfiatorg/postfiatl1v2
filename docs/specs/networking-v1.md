@@ -206,18 +206,19 @@ Run `cargo test --locked -p postfiat-network --lib` for the pure examples. Node 
 | R9 | `node/src/transport_runtime.rs` · `profile_session_exchange`, `node/src/transport_protocol.rs` · `transport_already_applied_ack` | `node/src/transport_runtime_tests.rs` · `a_changed_peer_key_reopens_the_session_and_the_request_succeeds`, `node/src/transport_protocol.rs` · `transport_duplicate_certified_batch_rejects_conflicting_height` |
 | R10 | `network/src/lib.rs` · `apply_fault_plan` | Same file · `fault_plan_drops_duplicates_and_delays_messages`, `fault_plan_rejects_unknown_conflicting_and_duplicate_ids` |
 
-The references below mark the limits of these results. Scored gossip [1] and automatic contact discovery [2] are **SPEC ONLY** comparisons. The session delegates key import and decapsulation to `aws_lc_rs::kem`. The Rust calls alone cannot establish provider validation, secret erasure or certification under [3].
+The references below mark the limits of these results. Scored gossip [1] is a **SPEC ONLY** comparison. Operators configure peer addresses and must coordinate changes. TLS 1.3 [2] provides a benchmark for R7. The wire protocol is custom. The session delegates key import and decapsulation to `aws_lc_rs::kem`. The Rust calls alone cannot establish provider validation, secret erasure or certification under [3].
 
 ## Appendix: Academic Literature & Standards
 
 1. [GossipSub: Attack-Resilient Message Propagation in the Filecoin and ETH2.0 Networks](https://arxiv.org/pdf/2007.02754) — Dimitris Vyzovitis, Yusef Napora, Dirk McCormick, David Dias, Yiannis Psaras (2020).
-2. [Kademlia: A Peer-to-Peer Information System Based on the XOR Metric](https://pdos.csail.mit.edu/~petar/papers/maymounkov-kademlia-lncs.pdf) — Petar Maymounkov, David Mazieres (2002).
+2. [The Transport Layer Security (TLS) Protocol Version 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) — Eric Rescorla (2018).
 3. [FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) — National Institute of Standards and Technology (NIST) (2024).
 4. [NIST SP 800-90A Rev. 1, §10.2.1, CTR_DRBG](https://csrc.nist.gov/pubs/sp/800/90/a/r1/final) — NIST (2015).
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. Mesh resilience depends on peer selection, scoring, duplicate control and repair. | The implementation uses configured peers, bounded frames and explicit catch-up. | `crates/network/src/lib.rs` · `apply_fault_plan`, `fault_plan_drops_duplicates_and_delays_messages` | Simulation does not implement a scored mesh, decaying penalties, topic isolation or lazy gossip repair. |
-| 2. Peer identity survives a route change. | Sign a membership domain and verify registry keys. | `network/src/lib.rs` · `topology_with_peers` | Route distribution remains operational. |
-| 3. ML-KEM validates input encodings. | Check expanded key, modulus, hash and ciphertext size. | `crypto_provider/src/mlkem.rs`, `node/src/transport_session.rs` | Provider certification is a separate deployment check. |
+| 1. Peer identity survives a route change. | Sign a membership domain and verify registry keys. | `network/src/lib.rs` · `topology_with_peers` | Route distribution remains operational. |
+| 2. TLS 1.3 binds authentication to the transcript and separates record keys and counters by direction. | R7 signs the hello and linked reply, derives directional keys and authenticates each record at the expected counter. | `crates/node/src/transport_session.rs` · `initiate`, `accept`, `Session::open` | The custom exchange lacks TLS Finished messages. Record counters cannot detect an application retry on a fresh connection (R9). |
+| 3. ML-KEM establishes a shared secret with specified key and ciphertext checks. | The session endpoints use ML-KEM-1024 with expanded-key, modulus, hash and ciphertext size checks, signed frames and directional record keys. | `crates/node/src/transport_session.rs` and `crates/crypto_provider/src/mlkem.rs` · `initiate`, `accept`, `seal`, `open` | FIPS 203 alone does not certify the provider, entropy, HKDF construction, endpoint authentication or coverage of unsealed requests. |
 | 4. Generate fresh key material with a seeded DRBG. | Use AWS-LC for key generation and encapsulation. | `transport_session.rs` · `initiate`, `accept` | Entropy quality depends on the deployed platform. |

@@ -202,6 +202,7 @@
    "signature": "required"
   },
   "EthereumExternalEventProofV1": {
+   "inbound": "option",
    "checkpoint_certificate": [
     "required",
     "EthereumCheckpointCertificateV1"
@@ -600,7 +601,20 @@
   "NavSourceSignatureV1": {
    "key_index": "required",
    "transcript_hash": "option",
+   "session": [
+    "option",
+    "NavTlsSession"
+   ],
    "signature": "required"
+  },
+  "NavTlsSession": {
+   "client_random": "required",
+   "server_random": "required",
+   "finished": "required",
+   "request": "required",
+   "ciphertext": "required",
+   "opening_proof": "required",
+   "server_records": "required"
   },
   "NftBurnOperation": {
    "nft_id": "required",

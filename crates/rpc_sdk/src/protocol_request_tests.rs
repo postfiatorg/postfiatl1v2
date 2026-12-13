@@ -372,7 +372,7 @@
     fn fastlane_primary_json_cap_admits_signer_rotation_control_transactions() {
         const MEMPOOL_CANONICAL_BYTES: usize = 128 * 1024;
         let cap = MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES;
-        assert_eq!(cap, 256 * 1024);
+        assert_eq!(cap, 8 * 1024 * 1024);
         let activate = synthetic_activate_committee_json();
         assert_eq!(EPOCH1_ANCHOR_JSON.len(), 70_944);
         assert!((170_000..=185_000).contains(&activate.len()), "{}", activate.len());

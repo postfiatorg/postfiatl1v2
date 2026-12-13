@@ -455,6 +455,12 @@ pub struct Genesis {
     pub bridge_cancel_v2_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navcoin_overlay_guardrails_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_proof_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_bootstrap: Option<InboundBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_authentication_height: Option<u64>,
     /// Nonempty selects authenticated SP1 NAV reserve routes. Omitted on legacy chains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nav_reserve_routes: Vec<NavReserveRouteV1>,
@@ -715,6 +721,9 @@ impl Genesis {
             bridge_quorum_policy_v2_activation_height: None,
             bridge_cancel_v2_activation_height: None,
             navcoin_overlay_guardrails_v1_activation_height: None,
+            inbound_proof_height: None,
+            inbound_bootstrap: None,
+            nav_authentication_height: None,
             nav_reserve_routes: Vec::new(),
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -738,6 +747,8 @@ impl Genesis {
     /// pinned domains and fixtures, so keep their serialized form stable.
     pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
         Self {
+            inbound_proof_height: Some(1),
+            nav_authentication_height: Some(1),
             orchard_ingress_binding_v1_activation_height: Some(1),
             asset_orchard_sound_circuits_v1_activation_height: Some(1),
             orchard_resource_limits_v1: true,
@@ -780,6 +791,9 @@ impl Genesis {
             bridge_quorum_policy_v2_activation_height: None,
             bridge_cancel_v2_activation_height: None,
             navcoin_overlay_guardrails_v1_activation_height: None,
+            inbound_proof_height: None,
+            inbound_bootstrap: None,
+            nav_authentication_height: None,
             nav_reserve_routes: Vec::new(),
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -877,6 +891,21 @@ impl Genesis {
         }
         if self.bridge_cancel_v2_activation_height == Some(0) {
             return Err("invalid_bridge_cancel_v2_activation_height".to_string());
+        }
+        if self.inbound_proof_height == Some(0)
+            || self.nav_authentication_height == Some(0)
+            || self.inbound_bootstrap.as_ref().is_some_and(|b| {
+                self.inbound_proof_height.is_none()
+                    || b.program_key == [0; 32]
+                    || b.slot == 0
+                    || b.root == [0; 32]
+                    || b.committee == [0; 32]
+                    || b.base
+                        .as_ref()
+                        .is_some_and(|a| a.address == [0; 20] || a.code_hash == [0; 32])
+            })
+        {
+            return Err("invalid inbound bootstrap or activation height".into());
         }
         self.validate_nav_reserve_routes()?;
         if self.navcoin_overlay_guardrails_v1_activation_height == Some(0) {

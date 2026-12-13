@@ -2023,11 +2023,7 @@ pub fn build_asset_orchard_swap_action_with_cutover(
     })
 }
 
-/// Confidential contribution to a joint proof. Send only to the selected prover.
-/// The prover learns the input opening, viewing witnesses and intended receipt.
-/// Neither the input signing key nor the recipient's seed is part of the message.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Local-only witness owner. Only SplitInput, SplitOutput and proofs are wire objects.
 pub struct AssetOrchardSwapLeg {
     input: crate::AssetOrchardPublicNoteOpening,
     ak: AssetOrchardPoint,
@@ -2040,9 +2036,7 @@ pub struct AssetOrchardSwapLeg {
 }
 
 impl AssetOrchardSwapLeg {
-    /// Supply the original ciphertext from the accepted chain record. A joint
-    /// prover learns the viewing witnesses, which would unlock a legacy wallet
-    /// plaintext. Use fresh, never-reused seeds for v2 notes.
+    /// Authenticate the original ciphertext locally. Use a fresh receipt seed.
     pub fn prepare(
         chain: &str,
         genesis: [u8; 32],
@@ -2163,7 +2157,8 @@ impl AssetOrchardSwapLeg {
         proposal.validate_for_sound_circuits(sound)?;
         if index >= ASSET_ORCHARD_LEG_COUNT
             || &proposal.pricing_claim != price
-            || proposal.circuit_id != crate::active_asset_orchard_swap_circuit_id(sound)
+            || (proposal.circuit_id != SPLIT_ID
+                && proposal.circuit_id != crate::active_asset_orchard_swap_circuit_id(sound))
             || self.input != input.note
             || proposal.nullifiers[index]
                 != crate::asset_orchard_wallet_note_nullifier(chain, genesis, version, input)?
@@ -2185,18 +2180,22 @@ impl AssetOrchardSwapLeg {
         {
             return Err(mismatch());
         }
-        let paid = 1 - index;
-        let outgoing = crate::AssetOrchardViewingKey::from_wallet_note(input)?
-            .outgoing(
-                chain,
-                genesis,
-                version,
-                proposal.output_commitments[paid].as_hex(),
-                &proposal.encrypted_outputs[paid].to_bytes()?,
-            )?
-            .ok_or_else(mismatch)?;
-        if outgoing.asset_id != input.asset_id || outgoing.note.value != input.value {
-            return Err(mismatch());
+        if proposal.circuit_id == SPLIT_ID {
+            verify_split_proof(&proposal.proof.to_bytes()?, &proposal.public_instance()?)?;
+        } else {
+            let paid = 1 - index;
+            let outgoing = crate::AssetOrchardViewingKey::from_wallet_note(input)?
+                .outgoing(
+                    chain,
+                    genesis,
+                    version,
+                    proposal.output_commitments[paid].as_hex(),
+                    &proposal.encrypted_outputs[paid].to_bytes()?,
+                )?
+                .ok_or_else(mismatch)?;
+            if outgoing.asset_id != input.asset_id || outgoing.note.value != input.value {
+                return Err(mismatch());
+            }
         }
         let key = asset_orchard_spend_signing_key(input)?
             .randomize(&scalar_from_hex("swap_alpha", &self.alpha)?);
@@ -2225,7 +2224,7 @@ pub fn assemble_asset_orchard_swap(
     Ok(proposal)
 }
 
-/// Construct the joint proof with empty signature slots. No spending key is required.
+/// Single-wallet compatibility path only. Never accept another party’s witness.
 pub fn prove_asset_orchard_swap(
     chain_id: &str,
     genesis_hash: [u8; 32],

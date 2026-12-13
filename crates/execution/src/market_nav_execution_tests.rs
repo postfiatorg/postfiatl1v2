@@ -4934,6 +4934,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 consumed_height: 100,
                 finalized_height: 112,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: certificate,
                     receipt_proof,
                     log_index: 0,
@@ -4973,6 +4974,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 consumed_height: 100,
                 finalized_height: 112,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: tampered_certificate,
                     receipt_proof: tampered_receipt_proof,
                     log_index: 0,
@@ -5076,6 +5078,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
             )
             .expect("legacy refund audit commitment"),
             external_event_proof: Some(EthereumExternalEventProofV1 {
+                inbound: None,
                 checkpoint_certificate: cancellation_certificate,
                 receipt_proof: cancelled_receipt_proof,
                 log_index: 0,
@@ -5230,6 +5233,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 burn_height: return_burn_height,
                 finalized_height: return_finalized_height,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: return_certificate,
                     receipt_proof: return_receipt_proof,
                     log_index: 0,
