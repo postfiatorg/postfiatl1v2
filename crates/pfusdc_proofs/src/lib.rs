@@ -198,6 +198,39 @@ pub fn verify_arc_refund_v1(
     Ok(out)
 }
 
+/// Check the voted root, its finality back to a trusted checkpoint, and the
+/// exact expired receipt. The caller derives the expected leaf from the
+/// original vault account and supplies independent light-client pins.
+pub fn verify_solana_refund_v1(
+    witness: &postfiat_types::SolanaRefundWitness,
+    expected: &postfiat_types::SolanaDepositExclusion,
+    genesis_hash: &str,
+    prior_block_id: &str,
+    prior_committee_root: &str,
+) -> Result<PfUsdcCheckpointPublicValuesV1, String> {
+    let checkpoint = verify_checkpoint_witness_v1(&witness.checkpoint)?;
+    let start = if checkpoint.committee_transition_commitment.is_empty() {
+        &checkpoint.committee_root
+    } else {
+        &checkpoint.committee_transition_commitment
+    };
+    if checkpoint.pftl_genesis_hash != genesis_hash
+        || checkpoint.prior_checkpoint_block_id != prior_block_id
+        || start != prior_committee_root
+    {
+        return Err("wrong Solana refund checkpoint anchor".into());
+    }
+    let root = witness
+        .checkpoint
+        .block
+        .header
+        .bridge_exit_root
+        .as_deref()
+        .ok_or("missing voted bridge exit root")?;
+    expected.verify_refund(checkpoint.finalized_block_height, root, &witness.exclusion)?;
+    Ok(checkpoint)
+}
+
 pub fn verify_checkpoint_witness_v1(
     witness: &PfUsdcCheckpointProofWitnessV1,
 ) -> Result<PfUsdcCheckpointPublicValuesV1, String> {

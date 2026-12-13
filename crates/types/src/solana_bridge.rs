@@ -1,6 +1,7 @@
 pub const SOLANA_USDC_ROUTE: &str = "solana-mainnet-usdc-v1";
 pub const SOLANA_DEPOSIT_PROOF: &str = "sp1-solana-alpenglow-finality-v1";
 pub const SOLANA_HANDOFF_PROOF: &str = "sp1-solana-alpenglow-handoff-v1";
+pub const SOLANA_EXCLUSION_PROOF: &str = "solana-expired-deposit-exclusion-v1";
 pub const SOLANA_ACTIVATION_HEIGHT: &str = "solana_bridge_activation_height";
 /// Maximum Solana epoch lag accepted for historical handoffs and deposit
 /// certificates once `solana_epoch_history_bounds_v1` is active.
@@ -25,6 +26,31 @@ pub struct SolanaRoutePins {
     pub recorder_program: String,
     pub anchor_slot: u64,
     pub anchor: SolanaLightClient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<SolanaIngressSafety>,
+}
+
+/// Part of the signed profile preimage. The anchor witness consists of
+/// (compressed G1, stake LE64, compressed PoP G2) rows in bitmap order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolanaIngressSafety {
+    pub ranked_pop_hex: String,
+    pub cumulative_atoms: u64,
+    pub rolling_atoms: u64,
+    pub window_blocks: u64,
+}
+
+impl SolanaIngressSafety {
+    pub fn validate(&self) -> Result<(), String> {
+        let len = self.ranked_pop_hex.len();
+        if self.rolling_atoms == 0 || self.rolling_atoms > self.cumulative_atoms
+            || self.cumulative_atoms > 500_000_000 || self.window_blocks == 0
+            || len == 0 || len > 2000 * 304 || !len.is_multiple_of(304)
+        {
+            return Err("invalid Solana issuance bounds or ranked PoP witness size".into());
+        }
+        validate_lower_hex_len("ranked_pop_hex", &self.ranked_pop_hex, len)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +173,9 @@ impl SolanaRoutePins {
             return Err("invalid Solana route or epoch schedule".into());
         }
         self.anchor.validate()?;
+        if let Some(safety) = &self.safety {
+            safety.validate()?;
+        }
         solana_hash("recorder_program", &self.recorder_program)?;
         solana_hash("genesis_hash", &self.genesis_hash)?;
         solana_hash("route_binding", &self.route_binding)?;
@@ -169,6 +198,9 @@ impl SolanaRoutePins {
 pub struct SolanaRouteState {
     pub profile: VaultBridgeRouteProfileV1,
     pub client: SolanaLightClient,
+    /// Permanent, keyed by deposit ID. Supersession never erases this map.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exclusions: std::collections::BTreeMap<String, SolanaDepositExclusion>,
     /// Enabled by a key-only rotation. Empty on all pre-rotation chain states.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub epoch_history: std::collections::BTreeMap<u64, SolanaLightClient>,
@@ -352,7 +384,7 @@ impl SolanaProofOperation {
         validate_lower_hex_len("solana_proof.profile_hash", &self.profile_hash, 96)?;
         if !matches!(
             self.proof_kind.as_str(),
-            SOLANA_DEPOSIT_PROOF | SOLANA_HANDOFF_PROOF
+            SOLANA_DEPOSIT_PROOF | SOLANA_HANDOFF_PROOF | SOLANA_EXCLUSION_PROOF
         ) || self.proof.is_empty()
             || self.proof.len() > DEFAULT_MAX_NAV_SP1_PROOF_BYTES as usize
             || self.public_values.is_empty()
@@ -453,10 +485,11 @@ impl SolanaRouteState {
     fn successor_from(&self, client: &SolanaLightClient, journal: &[u8]) -> Result<SolanaLightClient, String> {
         let pins = self.profile.solana.as_ref().ok_or("missing Solana pins")?;
         let listed_stake = match journal.len() {
-            179 if &journal[..8] == b"PFSOLHP2" => {
+            179 if &journal[..8] == b"PFSOLHP3"
+                || (pins.safety.is_none() && &journal[..8] == b"PFSOLHP2") => {
                 Some(u64::from_le_bytes(journal[139..147].try_into().unwrap()))
             }
-            171 if &journal[..8] == b"PFSOLHP1"
+            171 if pins.safety.is_none() && &journal[..8] == b"PFSOLHP1"
                 && client.handoff.is_none()
                 && pins.handoff_program_vkey != SOLANA_RELEASE_HANDOFF_VKEY =>
             {
@@ -516,3 +549,102 @@ impl SolanaRouteState {
 // programs/pfusdc-sol-ingress/program-info.json, reproduced release handoff guest.
 pub const SOLANA_RELEASE_HANDOFF_VKEY: &str =
     "0x0030b8018a18de3eec41e3b5afb5a282b1796055ba680bcc95ab216bd403f584";
+
+/// Opt-in PFSOLRC2 nonce layout: magic, exclusive Post Fiat height, 16 bytes of salt.
+pub fn solana_ingress_expiry(nonce: &[u8]) -> Option<u64> {
+    if nonce.len() != 32 || &nonce[..8] != b"PFEXP001" {
+        return None;
+    }
+    Some(u64::from_le_bytes(nonce[8..16].try_into().unwrap()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolanaDepositExclusion {
+    pub route_binding: String,
+    pub deposit_id: String,
+    pub expires_at_height: u64,
+    pub excluded_at_height: u64,
+}
+
+impl SolanaDepositExclusion {
+    /// This only commits to non-admission. Existence and ownership of the
+    /// receipt must be checked against the original vault account at refund.
+    pub fn from_receipt(
+        program: &str,
+        binding: &str,
+        address: &[u8],
+        receipt: &[u8],
+        height: u64,
+    ) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        if address.len() != 32 || receipt.len() != 144 || &receipt[..8] != b"PFSOLRC2"
+            || bytes_to_lower_hex(&receipt[8..40]) != binding || receipt[72..80] == [0; 8]
+        {
+            return Err("invalid Solana receipt or route".into());
+        }
+        let expiry = solana_ingress_expiry(&receipt[80..112]).ok_or("missing deposit expiry")?;
+        let id = Sha256::new()
+            .chain_update(b"postfiat.pfusdc.solana.deposit_id.v1")
+            .chain_update(decode_lower_hex_exact("vault", program, 32)?)
+            .chain_update(address)
+            .chain_update(receipt)
+            .finalize();
+        let leaf = Self {
+            route_binding: binding.into(),
+            deposit_id: bytes_to_lower_hex(&id),
+            expires_at_height: expiry,
+            excluded_at_height: height,
+        };
+        leaf.validate()?;
+        Ok(leaf)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        solana_hash("route binding", &self.route_binding)?;
+        solana_hash("excluded deposit", &self.deposit_id)?;
+        if self.expires_at_height == 0 || self.excluded_at_height < self.expires_at_height {
+            return Err("Solana deposit has not expired".into());
+        }
+        Ok(())
+    }
+
+    pub fn commitment(&self) -> Result<String, String> {
+        self.validate()?;
+        let mut data = decode_lower_hex_exact("binding", &self.route_binding, 32)?;
+        data.extend(decode_lower_hex_exact("deposit", &self.deposit_id, 32)?);
+        data.extend(self.expires_at_height.to_le_bytes());
+        data.extend(self.excluded_at_height.to_le_bytes());
+        Ok(pfusdc_sha3_384_commitment("postfiat.solana.deposit_exclusion.v1", &data))
+    }
+
+    /// The caller supplies an independently finalized Post Fiat header and
+    /// the expected leaf reconstructed from the vault-owned receipt.
+    pub fn verify_refund(
+        &self,
+        finalized_height: u64,
+        finalized_exit_root: &str,
+        proof: &BridgeExitMerkleProofV1<Self>,
+    ) -> Result<(), String> {
+        if self != &proof.leaf || self.excluded_at_height != finalized_height {
+            return Err("wrong Solana exclusion or checkpoint".into());
+        }
+        verify_bridge_settlement_path_v1(finalized_exit_root, proof, &self.commitment()?)
+    }
+}
+
+impl LedgerState {
+    pub fn solana_exclusions_at(&self, height: u64) -> Vec<&SolanaDepositExclusion> {
+        let mut leaves: Vec<_> = self.solana_clients()
+            .flat_map(|r| r.exclusions.values())
+            .filter(|leaf| leaf.excluded_at_height == height)
+            .collect();
+        leaves.sort_by_key(|leaf| &leaf.deposit_id);
+        leaves
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolanaRefundWitness {
+    pub checkpoint: PfUsdcCheckpointProofWitnessV1,
+    pub exclusion: BridgeExitMerkleProofV1<SolanaDepositExclusion>,
+}

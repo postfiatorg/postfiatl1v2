@@ -4551,6 +4551,19 @@ impl LedgerState {
             }
         }
         let mut solana_deposit_ids = BTreeSet::new();
+        for route in solana_policies.values() {
+            let pins = route.profile.solana.as_ref().ok_or("missing Solana pins")?;
+            for (id, leaf) in &route.exclusions {
+                leaf.validate()?;
+                if pins.safety.is_none() || id != &leaf.deposit_id
+                    || leaf.route_binding != pins.route_binding
+                    || leaf.excluded_at_height < route.profile.activation_height
+                    || !solana_deposit_ids.insert(id)
+                {
+                    return Err("duplicate or misbound Solana deposit exclusion".into());
+                }
+            }
+        }
         let mut vault_bridge_receipt_ids = BTreeSet::new();
         for receipt in &self.vault_bridge_receipts {
             if let Some(evidence) = &receipt.solana_deposit_evidence {

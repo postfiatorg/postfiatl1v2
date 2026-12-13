@@ -118,10 +118,10 @@
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
     "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
-    "crates/types/src/market_nav_asset_types.rs": "e72ed322fcbd16bec9862701ff1c649fd0ef4189fe777cd45fbcf7d353875658",
+    "crates/types/src/market_nav_asset_types.rs": "fd04ee440c6fff09b0632cf2473b324348ff6c82b7fbbb202016c299c375c8bd",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "7f89cd31ed19ccaac78487ca24506a45d51301179d9a0ca7dfa8d0e06bf63f89",
+    "crates/node/src/execution_actions.rs": "6922395312255476aa2d0642823354ef213deec04b9f9d5460b1878693a03015",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
     "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
@@ -1827,6 +1827,13 @@
       "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "#658 adds the new verifyDepositRejection(bytes,bytes) view and the public ARC_REFUND_PROGRAM_VKEY getter. The view checks the refund prefix and checkpoint, and verifies all bytes under 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9. It does not consume the deposit or advance the checkpoint. Refunds need a newly deployed verifier and a refund-capable vault with corresponding governed route bindings. Existing withdrawal and checkpoint methods, programVKey, events and verifier storage are unchanged.",
       "crates/types/src/market_nav_asset_types.rs": "#655 validates a lowercase escrow-condition digest; #658 admits cancelled deposit status; #659 adds an optional committed FastPay mint-version floor to the state-root preimage. Update nodes and state readers so they agree on that state at activation. The chain/token route allowlist does not change.",
       "crates/execution/src/nav_vault_asset_execution.rs": "#656 changes deposit admission/renewal. #658 adds native header-sync verification under the header-sync program key 0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee and gated cancellation of unconsumed Arc deposits. Use the dedicated recovery guests and updated prover; header sync does not replace the governed deposit key. #664's activated NAV valuation scale changes packet overlays and settlement amounts: affected settlement proofs and reserve packets are recomputed."
+    }
+  },
+  "solana_ingress_safety_source_refresh": {
+    "scope": "PFSOLKP2 and PFSOLHP3 add possession checks to the witness and change the journal tags. Deposit journal bytes remain unchanged. Solana exclusions follow withdrawals and Arc cancellations in the voted root. Archived guest binaries and keys have not been rebuilt for this change.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Route activation verifies the ranked PoP witness against both commitments and rejects a safety downgrade.",
+      "crates/types/src/market_nav_asset_types.rs": "Ledger validation requires permanent exclusions to match the governed route and be disjoint from all Solana credits. Ethereum route selection is unchanged."
     }
   },
   "arc_era_and_non_admission_source_refresh": {

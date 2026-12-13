@@ -58,7 +58,7 @@ pub struct KeyTablePublicValues {
 
 impl KeyTablePublicValues {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.context.encode(b"PFSOLKP1");
+        let mut out = self.context.encode(b"PFSOLKP2");
         out.extend_from_slice(&(self.keys_added.len() as u32).to_le_bytes());
         for key in &self.keys_added {
             out.extend_from_slice(key);
@@ -79,7 +79,7 @@ pub struct HandoffPublicValues {
 
 impl HandoffPublicValues {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.context.encode(b"PFSOLHP2");
+        let mut out = self.context.encode(b"PFSOLHP3");
         out.extend_from_slice(&self.new_set_hash);
         out.extend_from_slice(&self.new_total_stake.to_le_bytes());
         out.extend_from_slice(&self.listed_stake.to_le_bytes());
@@ -92,6 +92,7 @@ struct ProofInput<'a> {
     trusted_epoch: u64,
     schedule: EpochSchedule,
     trusted: ValidatorSet,
+    target_proofs: &'a [u8],
     rest: Reader<'a>,
 }
 
@@ -111,7 +112,20 @@ impl<'a> ProofInput<'a> {
         }
         let schedule = EpochSchedule::custom(slots, slots, warmup);
         let trusted = rest.validator_set().map_err(HandoffError::Input)?;
+        // Fixed-width proofs in trusted rank order, then a counted vector
+        // for the recorded keys (KP2) or every successor rank (HP3).
+        let proofs = rest
+            .take(trusted.validators.len() * certificate::POP_LEN)
+            .map_err(truncated)?;
+        certificate::verify_possessions(trusted.validators.iter().map(|v| &v.pubkey), proofs)
+            .map_err(HandoffError::Certificate)?;
+        let count = rest.u32().map_err(truncated)? as usize;
+        if !(1..=certificate::MAX_VALIDATORS).contains(&count) {
+            return Err(HandoffError::NonCanonicalKeyTable);
+        }
+        let target_proofs = rest.take(count * certificate::POP_LEN).map_err(truncated)?;
         Ok(Self {
+            target_proofs,
             trusted_epoch,
             schedule,
             trusted,
@@ -179,6 +193,8 @@ pub fn verify_key_table_witness(witness: &[u8]) -> Result<KeyTablePublicValues, 
     .map_err(HandoffError::Certificate)?;
     let keys_added =
         recorder::recorded_keys(data, context.epoch).map_err(HandoffError::Recorder)?;
+    certificate::verify_possessions(keys_added.iter(), input.target_proofs)
+        .map_err(HandoffError::Certificate)?;
     Ok(KeyTablePublicValues {
         context,
         keys_added,
@@ -237,6 +253,11 @@ pub fn verify_handoff_witness(witness: &[u8]) -> Result<HandoffPublicValues, Han
         .ok_or(HandoffError::WrongBlockEpoch)?;
     let (finality, block, context, data) = input.block(epoch)?;
     let new_set = recorder::recorded_set(data, epoch).map_err(HandoffError::Recorder)?;
+    certificate::verify_possessions(
+        new_set.validators.iter().map(|v| &v.pubkey),
+        input.target_proofs,
+    )
+    .map_err(HandoffError::Certificate)?;
     let ranks = match &finality {
         Finality::Fast(cert) => authenticated_ranks(&new_set, cert, &table)?,
         Finality::Slow { notarize, finalize } => {
@@ -280,4 +301,46 @@ pub fn verify_handoff_witness(witness: &[u8]) -> Result<HandoffPublicValues, Han
         listed_stake: new_set.validators.iter().map(|v| v.stake).sum(),
         known_key_table_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bls12_381::{
+        hash_to_curve::{ExpandMsgXmd, HashToCurve},
+        G1Affine, G2Affine, G2Projective,
+    };
+
+    #[test]
+    fn both_recorder_guests_require_the_trusted_rank_pop_before_the_block() {
+        let key = G1Affine::generator().to_compressed();
+        let mut input = 0u64.to_le_bytes().to_vec();
+        input.extend(100u64.to_le_bytes());
+        input.push(0);
+        input.extend(1u128.to_le_bytes());
+        input.extend(1u32.to_le_bytes());
+        input.extend(key);
+        input.extend(1u64.to_le_bytes());
+        assert!(verify_key_table_witness(&input).is_err());
+        assert!(verify_handoff_witness(&input).is_err());
+        let mut forged = input.clone();
+        forged.extend(G2Affine::generator().to_compressed());
+        let error = HandoffError::Certificate(CertificateError::InvalidPossession);
+        assert_eq!(verify_key_table_witness(&forged).unwrap_err(), error);
+        assert_eq!(verify_handoff_witness(&forged).unwrap_err(), error);
+
+        let proof = G2Affine::from(<G2Projective as HashToCurve<
+            ExpandMsgXmd<sha2_v09::Sha256>,
+        >>::hash_to_curve(
+            key, b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+        ))
+        .to_compressed();
+        input.extend(proof);
+        input.extend(1u32.to_le_bytes());
+        assert!(ProofInput::read(&input).is_err());
+        input.extend(proof);
+        let decoded = ProofInput::read(&input).unwrap();
+        assert_eq!(decoded.target_proofs, proof);
+        assert_eq!(decoded.rest.at, input.len());
+    }
 }

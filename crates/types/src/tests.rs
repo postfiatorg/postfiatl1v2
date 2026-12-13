@@ -4692,6 +4692,7 @@ fn solana_route_state_epoch_history_bounds_pruning_and_legacy_replay() {
         activation_height: 1,
         expires_at_height: 1000,
         solana: Some(SolanaRoutePins {
+            safety: None,
             genesis_hash: "01".repeat(32),
             route_binding: "03".repeat(32),
             shred_version: 50093,
@@ -4722,6 +4723,7 @@ fn solana_route_state_epoch_history_bounds_pruning_and_legacy_replay() {
 
     // Pre-activation (enforce_epoch_lag_bounds = false): retains all historical epochs.
     let mut legacy_route = SolanaRouteState {
+        exclusions: Default::default(),
         profile: profile.clone(),
         client: anchor.clone(),
         epoch_history: std::collections::BTreeMap::from([(anchor.epoch, anchor.clone())]),
@@ -4741,6 +4743,7 @@ fn solana_route_state_epoch_history_bounds_pruning_and_legacy_replay() {
     // Post-activation (enforce_epoch_lag_bounds = true): prunes non-anchor entries
     // older than client.epoch - MAX_EPOCH_LAG while keeping anchor so validate_asset_state passes.
     let mut bounded_route = SolanaRouteState {
+        exclusions: Default::default(),
         profile,
         client: anchor.clone(),
         epoch_history: std::collections::BTreeMap::from([(anchor.epoch, anchor.clone())]),

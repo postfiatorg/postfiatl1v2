@@ -36,6 +36,9 @@ pub const MAX_VALIDATORS: usize = 2000;
 pub enum CertificateError {
     EmptyValidatorSet,
     TooManyValidators,
+    DuplicatePublicKey,
+    NonCanonicalRank,
+    InvalidPossession,
     ZeroStake,
     StakeOverflow,
     UnsupportedBitmap,
@@ -69,6 +72,19 @@ impl ValidatorSet {
     pub fn new(validators: Vec<Validator>, total_stake: u128) -> Result<Self, CertificateError> {
         if validators.is_empty() { return Err(CertificateError::EmptyValidatorSet); }
         if validators.len() > MAX_VALIDATORS { return Err(CertificateError::TooManyValidators); }
+        let mut keys = std::collections::BTreeSet::new();
+        for validator in &validators {
+            if !keys.insert(validator.pubkey) {
+                return Err(CertificateError::DuplicatePublicKey);
+            }
+        }
+        // The bitmap indexes Agave ranks. Never sort a caller's witness here.
+        if validators.windows(2).any(|pair| {
+            pair[0].stake < pair[1].stake
+                || (pair[0].stake == pair[1].stake && pair[0].pubkey >= pair[1].pubkey)
+        }) {
+            return Err(CertificateError::NonCanonicalRank);
+        }
         let mut listed: u128 = 0;
         for validator in &validators {
             if validator.stake == 0 { return Err(CertificateError::ZeroStake); }
@@ -90,6 +106,42 @@ impl ValidatorSet {
         }
         hasher.finalize().into()
     }
+}
+
+/// IETF BLS PopVerify, minimal-pubkey-size variant. Each proof authenticates
+/// its own compressed key under the PoP DST, independently of any vote.
+pub const POP_LEN: usize = 96;
+const POP_DST: &[u8] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+pub fn verify_possessions<'a>(
+    keys: impl ExactSizeIterator<Item = &'a [u8; PUBKEY_LEN]>,
+    proofs: &[u8],
+) -> Result<(), CertificateError> {
+    if keys.len() == 0 || keys.len() > MAX_VALIDATORS || proofs.len() != keys.len() * POP_LEN {
+        return Err(CertificateError::InvalidPossession);
+    }
+    let generator = -G1Affine::generator();
+    for (bytes, proof) in keys.zip(proofs.chunks_exact(POP_LEN)) {
+        let key = Option::<G1Affine>::from(G1Affine::from_compressed(bytes))
+            .filter(|p| !bool::from(p.is_identity()))
+            .ok_or(CertificateError::InvalidPublicKey)?;
+        let signature =
+            Option::<G2Affine>::from(G2Affine::from_compressed(proof.try_into().unwrap()))
+                .filter(|p| !bool::from(p.is_identity()))
+                .ok_or(CertificateError::InvalidPossession)?;
+        let message = G2Affine::from(<G2Projective as HashToCurve<
+            ExpandMsgXmd<sha2_v09::Sha256>,
+        >>::hash_to_curve(bytes, POP_DST));
+        let product = multi_miller_loop(&[
+            (&key, &G2Prepared::from(message)),
+            (&generator, &G2Prepared::from(signature)),
+        ])
+        .final_exponentiation();
+        if product != Gt::identity() {
+            return Err(CertificateError::InvalidPossession);
+        }
+    }
+    Ok(())
 }
 
 /// Whether 48 bytes are a compressed BLS12-381 public key this program will accept: a point of
@@ -199,6 +251,68 @@ pub fn verify_finality(set: &ValidatorSet, slot: u64, block_id: &[u8; 32], shred
             let (ranks, final_stake) = verify_aggregate(set, finalize, &finalize_payload(slot, shred_version))?;
             if !meets(final_stake, set.total_stake, 60) { return Err(CertificateError::NotEnoughStake); }
             Ok(ranks)
+        }
+    }
+}
+
+#[cfg(test)]
+mod possession_tests {
+    use super::*;
+    use bls12_381::Scalar;
+
+    fn validator(n: u64, stake: u64) -> Validator {
+        Validator {
+            stake,
+            pubkey: G1Affine::from(G1Projective::generator() * Scalar::from(n)).to_compressed(),
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_even_at_nonadjacent_ranks_are_rejected() {
+        let rows = vec![validator(1, 4), validator(2, 3), validator(1, 2)];
+        assert_eq!(
+            ValidatorSet::new(rows, 10),
+            Err(CertificateError::DuplicatePublicKey)
+        );
+    }
+
+    #[test]
+    fn ranks_require_descending_stake_then_ascending_key() {
+        let mut rows = vec![validator(1, 2), validator(2, 2)];
+        rows.sort_by_key(|v| v.pubkey);
+        ValidatorSet::new(rows.clone(), 4).unwrap();
+        rows.reverse();
+        assert_eq!(
+            ValidatorSet::new(rows.clone(), 4),
+            Err(CertificateError::NonCanonicalRank)
+        );
+        rows[0].stake = 1;
+        assert_eq!(
+            ValidatorSet::new(rows, 4),
+            Err(CertificateError::NonCanonicalRank)
+        );
+    }
+
+    #[test]
+    fn every_key_requires_its_own_possession_in_order() {
+        let keys = [validator(1, 3).pubkey, validator(2, 1).pubkey];
+        let sign = |index: usize, dst: &[u8]| {
+            let h = <G2Projective as HashToCurve<ExpandMsgXmd<sha2_v09::Sha256>>>::hash_to_curve(
+                keys[index],
+                dst,
+            );
+            G2Affine::from(h * Scalar::from(index as u64 + 1)).to_compressed()
+        };
+        let first = sign(0, POP_DST);
+        let second = sign(1, POP_DST);
+        verify_possessions(keys.iter(), &[first, second].concat()).unwrap();
+        assert!(verify_possessions(keys.iter(), &first).is_err());
+        for forged in [
+            first,
+            sign(1, HASH_DST),
+            G2Affine::identity().to_compressed(),
+        ] {
+            assert!(verify_possessions(keys.iter(), &[first, forged].concat()).is_err());
         }
     }
 }

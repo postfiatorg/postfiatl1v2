@@ -146,6 +146,8 @@ pub fn asset_transaction_state_expansion_fee(
         }
         AssetTransactionOperation::NavRedeemAtNav(_) => TRUSTLINE_STATE_EXPANSION_FEE,
         AssetTransactionOperation::SolanaBridgeProof(op)
+            if op.proof_kind == postfiat_types::SOLANA_EXCLUSION_PROOF => TRUSTLINE_STATE_EXPANSION_FEE,
+        AssetTransactionOperation::SolanaBridgeProof(op)
             if op.proof_kind == postfiat_types::SOLANA_DEPOSIT_PROOF
                 && op.public_values.len() <= postfiat_types::DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES as usize => {
             let count = postfiat_types::SolanaDepositPublicValues::decode(&op.public_values)

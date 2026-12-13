@@ -65,6 +65,7 @@ pub use pftl_uniswap_ethereum_verification::{
     EthereumAuthority, ExpectedNavcoinEvent,
 };
 mod solana_bridge;
+pub use solana_bridge::verify_solana_anchor;
 
 #[cfg(test)]
 mod tests {
