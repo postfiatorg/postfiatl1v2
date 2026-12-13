@@ -14,25 +14,21 @@ lake env lean NavcoinVault/Verify.lean # prints the axioms of every listed theor
 lake exe navcoin_vault_check           # executable checks on concrete values
 ```
 
-At the time of writing: 53 theorems listed in `NavcoinVault/Verify.lean`, all
-depending only on `propext`, `Classical.choice` and `Quot.sound`; 58 passing
-checks; no `sorry`, `admit`, `native_decide` or custom `axiom`.
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (104),
-every transitively referenced package-local definition (265), and 9 modeled Rust
-source files for the repository checker (`scripts/check-lean-formal-proofs`). All
-gates pass with `allow = []`.
+## Scope and differential checks
 
-## Scope: what this does and does not show
+`NavcoinVault/Provenance.lean` models governed reserve authentication and
+genesis account uniqueness (N4a). It treats decoded SP1 values, canonical
+response checks and signature validity as inputs. The legacy empty registry
+is outside the authentication theorem.
 
-**It is a model, not the code.** Every definition was written by hand from
-the Rust. Nothing ties it mechanically to the Rust source: no extraction, no
-generated code, no differential test. If the Rust changes, the model does not.
-Rust references name functions in `crates/execution/src/market_policy.rs`,
-`nav_vault_asset_execution.rs`, `b23_facility.rs`, `nft_escrow_asset_execution.rs`,
-`nav_sp1_verifier.rs`, `root_accounts.rs`, `entrypoints.rs`,
-`crates/types/src/account_owned_asset_types.rs`, and
-`crates/types/src/market_nav_asset_types.rs` (pinned in `lean-check.toml`
-`[sources]` at `db159c4e1`).
+From the repository root, run
+`cargo test -p postfiat-execution --test lean_navcoin_vault_conformance -- --nocapture`.
+Rust exercises genesis validation and binds independently signed candidates
+against one frozen parent. `navcoin_vault_check --trace FILE` checks the
+projected outcomes and snapshot values against `NavcoinVault/Conformance.lean`.
+The comparison covers these fixtures. The proofs concern the hand-written
+model. `lean-check.toml` pins its theorem statements, transitive definitions
+and modeled Rust sources.
 
 `strictPrice` models the parsed strict valuation units and scales the numerator
 and denominator before rounding. `strict_price_split_bound` carries the split

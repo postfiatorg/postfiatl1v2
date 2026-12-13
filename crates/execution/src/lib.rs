@@ -79,3 +79,7 @@ mod lock_minimum_binding_tests;
 mod train_a_regression_tests;
 
 include!("pftl_source_settlement.rs");
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+#[path = "../tests/lean/account_trace.rs"]
+mod account_conformance;

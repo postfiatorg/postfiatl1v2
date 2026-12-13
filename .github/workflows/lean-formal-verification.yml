@@ -1,7 +1,7 @@
 name: lean-models
 
 # Formal verification CI for Lean 4 suites under formal/lean/:
-#   - lean-models:         Fast (<5m), Mathlib-free packages under formal/lean/*/
+#   - lean-models:         Mathlib-free packages and execution differential oracles
 #                          (Gates 1-8 + Gate 10 allow=[] lock + Gate 12 drift warn + --self-test)
 #   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
 #   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
@@ -16,6 +16,8 @@ on:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
       - ".github/workflows/lean-formal-verification.yml"
+      - "crates/execution/tests/lean/**"
+      - "crates/execution/tests/lean_*_conformance.rs"
   pull_request:
     paths:
       - "formal/lean/**"
@@ -24,6 +26,29 @@ on:
       - "crates/bridge/src/lib.rs"
       - "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol"
       - "crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol"
+      - "crates/execution/src/deposit_authority.rs"
+      - "crates/execution/src/entrypoints.rs"
+      - "crates/execution/src/lib.rs"
+      - "crates/execution/src/nav_overlay.rs"
+      - "crates/execution/src/nav_overlay_tests.rs"
+      - "crates/execution/src/nav_provenance.rs"
+      - "crates/execution/src/nav_provenance_tests.rs"
+      - "crates/execution/src/nav_sp1_verifier.rs"
+      - "crates/execution/src/nft_escrow_asset_execution.rs"
+      - "crates/execution/src/owned_transfer.rs"
+      - "crates/execution/src/root_accounts.rs"
+      - "crates/execution/tests/lean/**"
+      - "crates/execution/tests/lean_*_conformance.rs"
+      - "crates/types/src/account_owned_asset_types.rs"
+      - "crates/types/src/core_chain.rs"
+      - "crates/types/src/market_nav_asset_types.rs"
+      - "crates/types/src/nav_provenance.rs"
+      - "crates/types/src/nav_reserve_public_values.rs"
+      - "crates/types/src/root_accounts.rs"
+      - "crates/types/src/root_accounts/address.rs"
+      - "crates/types/src/root_accounts/deposit.rs"
+      - "crates/types/src/transactions_mempool_receipts.rs"
+      - "docs/specs/navcoin-vault-v1.md"
       - "crates/execution/src/b23_facility.rs"
       - "crates/execution/src/market_policy.rs"
       - "crates/execution/src/nav_vault_asset_execution.rs"
@@ -98,7 +123,7 @@ jobs:
               formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md)
                 pfsh02=true
                 ;;
-              formal/lean/*)
+              formal/lean/*|crates/execution/*|crates/types/src/*|docs/specs/navcoin-vault-v1.md)
                 models=true
                 ;;
             esac
@@ -145,6 +170,14 @@ jobs:
         run: |
           lean --version
           scripts/check-lean-formal-proofs
+      - name: Run navcoin-vault and account-gov-v1 Rust ↔ Lean differential oracles
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo test --locked -p postfiat-execution --features new-devnet-accounts \
+            --test lean_navcoin_vault_conformance --test lean_account_gov_v1_conformance -- --nocapture
       - name: Self-test the checker (each injected violation must be rejected)
         run: scripts/check-lean-formal-proofs --self-test
 
