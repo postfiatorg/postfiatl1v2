@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from postfiat_rpc import message_protocol as mp
@@ -571,6 +572,65 @@ class MessageProtocolVectorTests(unittest.TestCase):
         self.assertEqual(parsed["memo_data"], C1_VECTORS["V1_POINTER_V5_PUBLIC_TEXT"]["memo_data_hex"])
         self.assertEqual(parsed["aad"], C1_VECTORS["V5_ENVELOPE_PRIVATE_XWING_REWARD"]["aad_context_hex"])
 
+    def test_equal_epoch_binding_conflict(self) -> None:
+        sign_fn, verify_fn = _hmac_test_signer(b"binding test")
+        sender = b"s" * mp.ML_DSA_65_PUBKEY_BYTES
+        first = b"a" * mp.XWING_PUBKEY_BYTES
+        second = b"b" * mp.XWING_PUBKEY_BYTES
+
+        def sign(key=first, epoch=0, created=123, chain="chain-a"):
+            return mp.create_message_key_binding(
+                chain_id=chain, account=mp.derive_account_address(sender), account_pubkey=sender,
+                key_epoch=epoch, created_at_unix_ms=created, xwing_public_key=key, sign_fn=sign_fn,
+            )
+
+        def verify(binding):
+            return mp.verify_message_key_binding(binding, verify_signature_fn=verify_fn)
+
+        original = sign()
+        verify(original.encode())
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            verify(sign(second).encode())
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            verify(sign(created=124))
+        self.assertEqual(verify(original), original)
+        verify(sign(chain="chain-b"))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "signature invalid"):
+            verify(replace(original, key_epoch=1))
+        verify(sign(second, epoch=1))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch rollback"):
+            verify(original)
+
+        # A separate wallet can restore its own pins independently of the process default.
+        pins = {}
+        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, binding_pins=pins)
+        self.assertEqual(pins[("chain-a", original.account)], (0, mp.sha256(original.encode())))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
+            mp.verify_message_key_binding(sign(second), verify_signature_fn=verify_fn, binding_pins=pins.copy())
+
+    def test_missing_commitment_requires_explicit_legacy_mode(self) -> None:
+        sign_fn, verify_fn = _hmac_test_signer(b"legacy test")
+        sender = b"s" * mp.ML_DSA_65_PUBKEY_BYTES
+        key, encap, decap = _toy_xwing_kem(b"legacy")
+        for visibility in (mp.Visibility.PRIVATE, mp.Visibility.SEALED):
+            header = mp.MessageHeader(
+                protocol_version=1, chain_id="test", sender_account=mp.derive_account_address(sender),
+                visibility=visibility, cipher_suite=mp.CipherSuite.XWING_XCHACHA20_POLY1305,
+                kind=mp.ContentKind.CHAT, schema_id=mp.SCHEMA_ID_TEXT_V1,
+            )
+            legacy = mp.seal_envelope(
+                header=header, body_plaintext=b"legacy", sender_pubkey=sender, sign_fn=sign_fn,
+                recipients=[mp.RecipientSpec(xwing_public_key=key, account="bob")],
+                xwing_encap_fn=encap, emit_cek_commitment=False,
+            )
+            options = dict(
+                verify_signature_fn=verify_fn, recipient_key_id=mp.compute_recipient_key_id(key), xwing_decap_fn=decap,
+            )
+            with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment missing"):
+                mp.open_envelope(legacy.envelope_bytes, **options)
+            archived = mp.open_envelope(legacy.envelope_bytes, require_cek_commitment=False, **options)
+            self.assertEqual(archived.plaintext_body, b"legacy")
+
     def test_cek_commitment_blinded_sealed_and_epoch_rotation(self) -> None:
         sender_pk = b"\x31" * mp.ML_DSA_65_PUBKEY_BYTES
         sender_addr = mp.derive_account_address(sender_pk)
@@ -683,14 +743,15 @@ class MessageProtocolVectorTests(unittest.TestCase):
             sender_pubkey=sender_pk,
             signature=sig_fn(preimage),
         ).encode()
-        with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment mismatch"):
-            mp.open_envelope(
-                forged_env,
-                verify_signature_fn=ver_fn,
-                recipient_key_id=bob_static_id,
-                xwing_decap_fn=decap_for(bob_pk),
-                require_cek_commitment=True,
-            )
+        for require_commitment in (True, False):
+            with self.assertRaisesRegex(mp.MessageProtocolError, "cek_commitment mismatch"):
+                mp.open_envelope(
+                    forged_env,
+                    verify_signature_fn=ver_fn,
+                    recipient_key_id=bob_static_id,
+                    xwing_decap_fn=decap_for(bob_pk),
+                    require_cek_commitment=require_commitment,
+                )
 
         # 3) Forward-secrecy epoch rotation & monotonic anti-downgrade check
         b0 = mp.create_message_key_binding(

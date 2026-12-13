@@ -297,18 +297,22 @@ See `crates/wallet_wasm/src/unified_kdf.rs:22`, `crates/wallet_wasm/src/unified_
 
 `MessageKeyBinding` allows a wallet to advertise a KEM key before funding.
 `key_epoch` identifies a KEM registration. `sender_key_epoch` identifies the signing
-appointment. Verify the signature, key ID and account binding, supply the expected
-chain and account, and retain the highest trusted registration epoch. An equal epoch
-passes the minimum-epoch test. The caller supplies that minimum.
-See `proto/postfiat/message/v1/message.proto:214-234`, `wallet-proxy/message-protocol.js:568-595`, `python/postfiat_rpc/message_protocol.py:509-534`, `wallet-proxy/message-protocol.js:1480-1520`, `python/postfiat_rpc/message_protocol.py:1971-2012`.
+appointment. Supply the expected chain, account and minimum trusted epoch.
+After authentication, JS and Python retain the highest epoch and SHA-256 of the
+canonical encoded binding (including its signature) per chain and account. They
+reject lower epochs and accept an equal epoch only if the digest matches.
+The default pins last for the life of the process. To preserve them across
+restarts, persist and restore a wallet-specific `bindingPins` map in JS or
+`binding_pins` dictionary in Python.
+See `proto/postfiat/message/v1/message.proto:214-234`, `wallet-proxy/message-protocol.js:1480-1542`, `python/postfiat_rpc/message_protocol.py:1972-2036`.
 
 * WASM Option D requires both epochs positive, a canonical root account, a 1–255 byte
   chain ID and a 1,216-byte key. It signs and self-verifies with ML-DSA-87.
   See `crates/wallet_wasm/src/root_account_signing.rs:807-845`, `crates/wallet_wasm/src/root_account_signing.rs:900-950`, `crates/wallet_wasm/src/root_account_signing.rs:960-973`.
 * JS and Python provide independent random seed generation and helpers that require
-  a strictly higher positive rotation epoch. JS checks 1,216 bytes at signing and defaults to epoch 1. Its verifier hashes any
-  nonempty key. Python checks the exact width on creation and verification.
-  See `wallet-proxy/message-protocol.js:540-544`, `wallet-proxy/message-protocol.js:1487-1496`, `python/postfiat_rpc/message_protocol.py:1914-1920`, `python/postfiat_rpc/message_protocol.py:1986-1993`.
+  a strictly higher positive rotation epoch. Both check the 1,216-byte X-Wing
+  key width on creation and verification. JS defaults to epoch 1.
+  See `wallet-proxy/message-protocol.js:1380-1394`, `wallet-proxy/message-protocol.js:1491-1503`, `python/postfiat_rpc/message_protocol.py:1914-1920`, `python/postfiat_rpc/message_protocol.py:1997-2004`.
   Neither an epoch number nor a new registration erases an old seed. Repeating the
   wallet KDF on the same inputs reproduces the old key.
   See `wallet-proxy/message-protocol.js:1380-1394`, `wallet-proxy/message-protocol.js:1442-1478`, `python/postfiat_rpc/message_protocol.py:90-92`, `python/postfiat_rpc/message_protocol.py:1943-1968`.
@@ -402,10 +406,12 @@ See `wallet-proxy/message-protocol.js:38-45`, `wallet-proxy/message-protocol.js:
    Skip wrong-size tags, failed trial decapsulations and nonmatching blinded tags.
    Fail if no match. See `wallet-proxy/message-protocol.js:18-22`, `wallet-proxy/message-protocol.js:1760-1808`, `python/postfiat_rpc/message_protocol.py:39-43`, `python/postfiat_rpc/message_protocol.py:2245-2278`.
 4. Derive the KEK using the selected wire tag and signed `kdf_info` (empty falls back
-   to §4.5). Authenticate and unwrap the CEK. Verify any nonempty commitment before
-   decrypting the body. Missing commitment passes unless `requireCekCommitment` or
-   `require_cek_commitment` is true. Release plaintext only after body authentication.
-   See `wallet-proxy/message-protocol.js:1663-1666`, `wallet-proxy/message-protocol.js:1810-1835`, `python/postfiat_rpc/message_protocol.py:2170-2173`, `python/postfiat_rpc/message_protocol.py:2241`, `python/postfiat_rpc/message_protocol.py:2280-2300`.
+   to §4.5). Authenticate and unwrap the CEK. PRIVATE and SEALED readers require
+   a signed 32-byte commitment by default. Only for legacy records, explicitly set
+   `requireCekCommitment: false` or `require_cek_commitment=False` to allow its
+   absence. Always verify a present commitment before decrypting the body.
+   Release plaintext only after body authentication.
+   See `wallet-proxy/message-protocol.js:1781-1790`, `wallet-proxy/message-protocol.js:1842-1853`, `python/postfiat_rpc/message_protocol.py:2262-2269`, `python/postfiat_rpc/message_protocol.py:2312-2322`.
 
 ## 5. Multipart and application records
 
