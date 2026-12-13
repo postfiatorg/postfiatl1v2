@@ -204,6 +204,33 @@ async function testMalformedHttpPathsAndHostHeader() {
     }
 }
 
+async function testWsUpgradePaths() {
+    const fixture = await startProxyFixture({
+        env: { MAX_WS_CONNECTIONS: '3', MAX_WS_CONNECTIONS_PER_IP: '3' },
+    });
+    const sockets = [];
+    try {
+        // Send the exact request target. WebSocket URL parsers normalize /../ws to /ws.
+        for (const path of ['/unknown', '/../ws', '/%2e%2e/ws', '//rpc', '/rpc/', '/ws/extra', '/unknown?/rpc']) {
+            const response = await sendRawHttp(fixture.port,
+                `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+                + 'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+            assert.strictEqual(response.status, 404, path);
+        }
+        // All three slots remain available. Even at capacity, route rejection precedes 429.
+        for (const path of ['/', '/rpc', '/ws']) {
+            sockets.push(await openWs(fixture.url + path, { origin: ALLOWED_ORIGIN }));
+        }
+        await assert.rejects(openWs(fixture.url + '/unknown'), { statusCode: 404 });
+        await assert.rejects(openWs(fixture.url + '/rpc'), { statusCode: 429 });
+        await assert.rejects(openWs(fixture.url + '/ws?client=test'), { statusCode: 429 });
+        console.log('PASS WebSocket upgrade paths are checked before connection admission');
+    } finally {
+        await Promise.all(sockets.map(closeWs));
+        await fixture.close();
+    }
+}
+
 async function testWsConnectionCaps() {
     const fixture = await startProxyFixture({
         env: {
@@ -487,6 +514,7 @@ async function testWsTrustedProxyIpResolution() {
 async function main() {
     await testWsNonObjectPayloadsDoNotCrash();
     await testMalformedHttpPathsAndHostHeader();
+    await testWsUpgradePaths();
     await testWsConnectionCaps();
     await testWsTrustedProxyIpResolution();
     await testWalletSubscriptionCaps();

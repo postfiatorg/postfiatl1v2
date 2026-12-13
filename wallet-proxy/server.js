@@ -1715,10 +1715,11 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
-// Validate browser origins and connection caps before completing the WebSocket
+// Validate paths, browser origins and connection caps before completing the WebSocket
 // upgrade. Originless non-browser clients may connect for reads, but mutation
 // dispatch below still requires both an authenticated principal and an allowed
 // browser Origin.
+const WS_UPGRADE_PATHS = new Set(['/', '/rpc', '/ws']);
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
 let activeWsConnections = 0;
 const activeWsConnectionsByIp = new Map();
@@ -1793,6 +1794,12 @@ server.on('close', stopWsHeartbeat);
 
 server.on('upgrade', (req, socket, head) => {
     try {
+        // Compare the raw path before URL parsing could turn /../ws into /ws.
+        if (!WS_UPGRADE_PATHS.has(req.url.split('?', 1)[0])) {
+            socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+                () => socket.destroy());
+            return;
+        }
         if (!websocketOriginAllowed(req)) {
             socket.write(
                 'HTTP/1.1 403 Forbidden\r\n'
