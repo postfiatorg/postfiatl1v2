@@ -1200,6 +1200,10 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
+                if state.validator_era_floor.is_some_and(|floor| floor != state.latest_block_height
+                    || self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2) {
+                    return Err("Arc eras require a bound bootstrap at the initial pin".into());
+                }
                 if state.deposit_refunds_enabled
                     && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2
                 {

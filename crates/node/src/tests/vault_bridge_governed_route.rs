@@ -2615,7 +2615,9 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
         ],
         "governed source deposit",
     );
-    cast_rpc(&cast_binary, &rpc_url, "evm_mine", &[]);
+    // The conservation audit reads finalized state. Advance two Anvil
+    // epochs after each change to the vault balance.
+    cast_rpc(&cast_binary, &rpc_url, "anvil_mine", &["0x40"]);
     let deposit_tx_hash = format!(
         "0x{}",
         receipt_hash_field(&source_deposit_receipt, "transactionHash")
@@ -2631,7 +2633,9 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
             token_address: Some(token_address.clone()),
             asset_id: asset.asset_id.clone(),
             policy_hash: route_hash.clone(),
-            route_epoch: route.route_epoch,
+            // The receipt binds the governed route. This fixture credits
+            // the family asset before source-series activation.
+            route_epoch: 0,
             proposer: holder.clone(),
             finalizer: holder.clone(),
             claimer: holder.clone(),
@@ -3041,7 +3045,7 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
         std::slice::from_ref(&withdrawal_plan.vault_pending_withdrawal_id),
         "source withdrawal claim",
     );
-    cast_rpc(&cast_binary, &rpc_url, "evm_mine", &[]);
+    cast_rpc(&cast_binary, &rpc_url, "anvil_mine", &["0x40"]);
     let released = vault_bridge_conservation_audit(VaultBridgeConservationOptions {
         data_dir: data_dir.clone(),
         asset_id: asset.asset_id.clone(),
