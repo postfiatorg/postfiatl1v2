@@ -3,6 +3,13 @@ use super::*;
 const RPC_TX_NOT_FOUND_ERROR_PREFIX: &str = "postfiat-rpc-dispatch-error-v1:rpc_tx_not_found:";
 
 pub(super) fn rpc_dispatch_error_response_parts(error: &str) -> (&'static str, &str) {
+    if let Some(message) = error
+        .strip_prefix("rpc vault_bridge_route failed: ")
+        .and_then(|detail| detail.strip_prefix(postfiat_node::VAULT_BRIDGE_ROUTE_NOT_ACTIVATED))
+        .and_then(|detail| detail.strip_prefix(": "))
+    {
+        return (postfiat_node::VAULT_BRIDGE_ROUTE_NOT_ACTIVATED, message);
+    }
     if let Some(message) = error.strip_prefix(RPC_TX_NOT_FOUND_ERROR_PREFIX) {
         return ("rpc_tx_not_found", message);
     }

@@ -1668,7 +1668,10 @@ wss } = runtime;
         }
     }
     const REPLICA_READ_METHODS = new Set([
-        'account', 'account_assets', 'account_bridge_holds', 'account_escrows',
+        // FastPay unwrap credits can change the native balance without advancing
+        // block height. Keep account and owned_objects on the validator fleet
+        // for both direct reads and wallet subscriptions.
+        'account_assets', 'account_bridge_holds', 'account_escrows',
         'account_lines', 'account_nfts', 'account_offers', 'account_tx',
         'asset_info', 'blocks', 'book_offers', 'bridge_status', 'fee', 'ledger',
         'nav_reserve_proof_status', 'navcoin_bridge_routes',

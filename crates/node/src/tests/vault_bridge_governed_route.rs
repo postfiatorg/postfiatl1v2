@@ -1137,17 +1137,50 @@ fn route_profile_record_commits_every_field_and_is_order_independent() {
 
 #[test]
 fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identically() {
-    let root = unique_test_dir("postfiat-governed-route-state-matrix");
+    check_route_activation(Genesis::for_new_chain("postfiat-route-state-matrix", 1));
+}
+
+fn transactional_route_genesis() -> Genesis {
+    let mut genesis = Genesis::for_new_chain("postfiat-route-state-matrix", 1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.consensus_v2_activation_height = Some(1);
+    genesis
+}
+
+#[test]
+fn governed_route_reads_transactional_ledger() {
+    check_route_activation(transactional_route_genesis());
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn governed_route_reads_engine_without_ledger_blob() {
+    let mut genesis = transactional_route_genesis();
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    check_route_activation(genesis);
+}
+
+fn check_route_activation(genesis: Genesis) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let data_dir = root.join("source");
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-route-state-matrix".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 1,
-    })
-    .expect("initialize route state matrix");
+    lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".into(), genesis.clone())
+        .expect("initialize route state matrix");
     let store = NodeStore::new(&data_dir);
-    let genesis = store.read_genesis().expect("route matrix genesis");
+    let transactional = genesis.ordered_history_v2_activation_height.is_some();
+    let certificate = |batch: &Path, label: &str, kind: &str| {
+        transactional.then(|| {
+            super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+                &data_dir,
+                batch,
+                label,
+                kind,
+                &data_dir.join(VALIDATOR_KEYS_FILE),
+            )
+        })
+    };
     let faucet = read_transfer_key_file(&data_dir, None).expect("route matrix faucet key");
     let asset_code = "pfUSDC-route-matrix";
     let asset_version = 1;
@@ -1293,8 +1326,8 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
     write_batch_file(&setup_batch_file, &setup_batch).expect("write route matrix asset batch");
     let setup_receipts = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
+        certificate_file: certificate(&setup_batch_file, "setup", BATCH_KIND_TRANSPARENT),
         batch_file: setup_batch_file,
-        certificate_file: None,
     })
     .expect("apply route matrix asset batch");
     assert!(setup_receipts.iter().all(|receipt| receipt.accepted));
@@ -1330,8 +1363,8 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
     .expect("build route authority batch");
     let authority_receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
+        certificate_file: certificate(&authority_batch_file, "authority", BATCH_KIND_GOVERNANCE),
         batch_file: authority_batch_file,
-        certificate_file: None,
     })
     .expect("commit route authority");
     assert!(authority_receipts.iter().all(|receipt| receipt.accepted));
@@ -1340,23 +1373,52 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
     })
     .expect("status before route activation");
     assert_eq!(before_route.block_height, 2);
-    assert!(vault_bridge_route(VaultBridgeRouteOptions {
+    assert_eq!(store.transactional_storage_active().unwrap(), transactional);
+    if transactional {
+        let db = store.transactional_store().unwrap();
+        assert_eq!(
+            db.ledger().unwrap().is_none(),
+            genesis.ledger_engine_activation_height.is_some()
+        );
+    }
+    #[cfg(feature = "keyed-ledger")]
+    let old_snapshot = genesis.ledger_engine_activation_height.map(|_| {
+        store
+            .transactional_store()
+            .unwrap()
+            .read_snapshot_holding()
+            .unwrap()
+    });
+    let inactive = vault_bridge_route(VaultBridgeRouteOptions {
         data_dir: data_dir.clone(),
         asset_id: asset_id.clone(),
     })
-    .is_err());
-    verify_blocks(NodeOptions {
-        data_dir: data_dir.clone(),
-    })
-    .expect("pre-route history replay");
+    .expect_err("authority alone cannot activate a route");
+    assert_eq!(
+        inactive.kind(),
+        io::ErrorKind::PermissionDenied,
+        "{inactive}"
+    );
+    assert!(
+        inactive.to_string().starts_with(&format!(
+            "vault_bridge_route_not_activated: vault bridge route not activated for asset {asset_id} at height 2:"
+        )),
+        "{inactive}"
+    );
 
     let pre_snapshot = root.join("pre-route.snapshot");
-    let pre_manifest = export_snapshot(SnapshotExportOptions {
-        data_dir: data_dir.clone(),
-        snapshot_dir: pre_snapshot.clone(),
-    })
-    .expect("export pre-route snapshot");
-    assert_eq!(pre_manifest.state_root, before_route.state_root);
+    if !transactional {
+        verify_blocks(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("pre-route history replay");
+        let pre_manifest = export_snapshot(SnapshotExportOptions {
+            data_dir: data_dir.clone(),
+            snapshot_dir: pre_snapshot.clone(),
+        })
+        .expect("export pre-route snapshot");
+        assert_eq!(pre_manifest.state_root, before_route.state_root);
+    }
 
     let profile_file = root.join("route-profile.json");
     std::fs::write(
@@ -1390,24 +1452,28 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
         },
     )
     .expect("assemble route activation batch");
-    let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
-        .expect("route matrix validator keys");
-    write_split_validator_key_files(&data_dir, &validator_keys);
-    let route_certificate_file = root.join("route.block-certificate.json");
-    certify_batch_round(BatchCertificateRoundOptions {
-        data_dir: data_dir.clone(),
-        batch_kind: Some(BATCH_KIND_GOVERNANCE.to_string()),
-        batch_file: route_batch_file.clone(),
-        validator_key_dir: data_dir.clone(),
-        vote_dir: root.join("route-votes"),
-        proposal_file: root.join("route.block-proposal.json"),
-        certificate_file: route_certificate_file.clone(),
-        block_height: Some(3),
-        view: None,
-        timeout_certificate_file: None,
-        skip_block_log_verify: false,
-    })
-    .expect("certify governed route batch");
+    let route_certificate_file = certificate(&route_batch_file, "route", BATCH_KIND_GOVERNANCE)
+        .unwrap_or_else(|| {
+            let validator_keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
+                .expect("route matrix validator keys");
+            write_split_validator_key_files(&data_dir, &validator_keys);
+            let route_certificate_file = root.join("route.block-certificate.json");
+            certify_batch_round(BatchCertificateRoundOptions {
+                data_dir: data_dir.clone(),
+                batch_kind: Some(BATCH_KIND_GOVERNANCE.to_string()),
+                batch_file: route_batch_file.clone(),
+                validator_key_dir: data_dir.clone(),
+                vote_dir: root.join("route-votes"),
+                proposal_file: root.join("route.block-proposal.json"),
+                certificate_file: route_certificate_file.clone(),
+                block_height: Some(3),
+                view: None,
+                timeout_certificate_file: None,
+                skip_block_log_verify: false,
+            })
+            .expect("certify governed route batch");
+            route_certificate_file
+        });
     let route_receipts = apply_governance_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
         batch_file: route_batch_file.clone(),
@@ -1425,7 +1491,38 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
         asset_id: asset_id.clone(),
     })
     .expect("discover active route after activation");
+    assert_eq!(active_route.current_height, 3);
+    assert_eq!(active_route.profile, profile);
     assert_eq!(active_route.profile_hash, route_hash);
+    assert_eq!(
+        active_route.route_binding,
+        vault_bridge_route_binding(&route_hash, 1).unwrap()
+    );
+    #[cfg(feature = "keyed-ledger")]
+    if let Some(snapshot) = old_snapshot {
+        let error = crate::keyed_ledger::runtime::parent_at_snapshot(&store, &genesis, &snapshot)
+            .expect_err("height-three ledger must not pair with height-two governance");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+    if transactional {
+        let domain = if genesis.ledger_engine_activation_height.is_some() {
+            "shielded"
+        } else {
+            "ledger"
+        };
+        store
+            .transactional_store()
+            .unwrap()
+            .corrupt_current_state_for_test(domain)
+            .unwrap();
+        let error = vault_bridge_route(VaultBridgeRouteOptions { data_dir, asset_id })
+            .expect_err("invalid committed state must fail closed");
+        assert!(
+            error.to_string().contains("storage_integrity_failure"),
+            "{error}"
+        );
+        return;
+    }
     verify_blocks(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -1490,7 +1587,6 @@ fn governed_route_state_replays_snapshots_rolls_back_and_reapplies_byte_identica
         data_dir: restored_dir,
     })
     .expect("restored route history replay");
-    std::fs::remove_dir_all(root).expect("remove route state matrix");
 }
 
 #[test]

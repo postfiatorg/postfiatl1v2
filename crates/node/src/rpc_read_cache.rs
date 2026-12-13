@@ -1408,6 +1408,47 @@ mod rpc_read_cache_tests {
     }
 
     #[test]
+    fn vault_bridge_route_reports_inactive_authority_on_both_rpc_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        init(InitOptions {
+            data_dir: dir.path().into(),
+            chain_id: "postfiat-local".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let mut context = child_dispatch_limit_tests::child_dispatch_test_context(4, 4);
+        context.data_dir = dir.path().into();
+        context.child_timeout_ms = 5_000;
+        context.rpc_profile = RpcServeProfile::PublicReplica;
+        let asset = "21".repeat(48);
+        let request = RpcRequest::new(
+            "route",
+            "vault_bridge_route",
+            serde_json::json!({"asset_id": asset}),
+        );
+        let (response, hit) = run_rpc_serve_in_process_read(&request, &context);
+        response.validate_protocol().unwrap();
+        assert!(!hit && !response.ok && response.result.is_none());
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "vault_bridge_route_not_activated");
+        assert!(error.message.contains("route not activated"));
+        let worker = run_rpc(&[
+            "--method".into(),
+            "vault_bridge_route".into(),
+            "--data-dir".into(),
+            dir.path().display().to_string(),
+            "--asset-id".into(),
+            asset,
+        ])
+        .unwrap_err();
+        assert_eq!(
+            rpc_dispatch::rpc_dispatch_error_response_parts(&worker),
+            (error.code.as_str(), error.message.as_str())
+        );
+    }
+
+    #[test]
     fn in_process_manifests_and_validators_invalidate_when_backing_files_change_at_same_height() {
         let dir = temp_dir("file-dep-cache");
         init(InitOptions {

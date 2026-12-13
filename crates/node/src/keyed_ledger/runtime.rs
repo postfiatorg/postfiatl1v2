@@ -984,6 +984,30 @@ pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerStat
     with_runtime_inner(store, genesis, false, |runtime| Ok(runtime.ledger.clone()))
 }
 
+/// Pair a published redb snapshot with its immutable, certified ledger. A
+/// commit or checkpoint may have advanced the engine since the read began.
+pub(crate) fn parent_at_snapshot(
+    store: &NodeStore,
+    genesis: &Genesis,
+    snapshot: &postfiat_storage::transactional::TransactionalReadSnapshot,
+) -> io::Result<Arc<LedgerState>> {
+    with_runtime(store, genesis, |runtime| {
+        let meta = snapshot.meta();
+        if !runtime.last_verified_tip.as_ref().is_some_and(|tip| {
+            tip.height == meta.finalized_height
+                && tip.block_hash == meta.finalized_block_hash
+                && tip.state_root == meta.finalized_state_root
+        }) || !snapshot.matches_publication(&runtime.db.publication()?)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "ledger engine publication changed during snapshot read",
+            ));
+        }
+        Ok(Arc::clone(&runtime.ledger))
+    })
+}
+
 pub(crate) fn commit_parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
     with_runtime_inner(store, genesis, true, |runtime| Ok(runtime.ledger.clone()))
 }
