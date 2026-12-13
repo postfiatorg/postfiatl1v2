@@ -28,6 +28,12 @@ fn sign(op: &mut NavReserveSubmitOperation, tls: bool) {
     }
 }
 
+fn refresh_validator_profile(mut genesis: Genesis) -> Genesis {
+    // Registration proofs bind the full genesis descriptor, including reserve routes.
+    genesis.validator_profile = None;
+    crate::tests::fixture_profile(genesis)
+}
+
 fn fixture(tls: bool) -> (Chain, NavReserveSubmitOperation) {
     let mut c = Chain::setup();
     let pk = |seed| bytes_to_hex(key(seed).verifying_key().as_bytes());
@@ -47,6 +53,7 @@ fn fixture(tls: bool) -> (Chain, NavReserveSubmitOperation) {
             })
             .collect(),
     });
+    c.g = refresh_validator_profile(c.g);
     c.g.validate().unwrap();
     c.freeze(1000);
     let v = c.values(8, 920, 1000, 100_000);
@@ -223,6 +230,7 @@ fn route_cannot_downgrade_profile_or_submit_before_overlay() {
         "nav_source_policy_mismatch"
     );
     c.g.navcoin_overlay_guardrails_v1_activation_height = Some(1006);
+    c.g = refresh_validator_profile(c.g);
     assert_eq!(
         c.tx(Op::NavReserveSubmit(op), 1005).unwrap_err().0,
         "nav_source_policy_mismatch"
@@ -238,9 +246,11 @@ fn cross_issuer_double_pledge_fails_at_route_admission() {
     second.sources[0].tls_server_name = "alias.example".into();
     second.sources[0].query_template_hash = "ee".repeat(48);
     c.g.nav_reserve_routes.push(second);
+    c.g = refresh_validator_profile(c.g);
     assert_eq!(c.g.validate().unwrap_err(), "nav_reserve_double_pledge");
     assert!(Genesis::from_json(&c.g.to_json().unwrap()).is_err());
     c.g.nav_reserve_routes[1].sources[0].account_commitment = "aa".repeat(48);
+    c.g = refresh_validator_profile(c.g);
     c.g.validate().unwrap();
 }
 
@@ -250,12 +260,24 @@ fn route_rejects_single_verifier_and_duplicate_or_shared_keys() {
     for case in 0..3 {
         let mut g = c.g.clone();
         let source = &mut g.nav_reserve_routes[0].sources[0];
-        match case {
-            0 => source.tls_threshold = 1,
-            1 => source.tls_attestor_keys[1] = source.tls_attestor_keys[0].clone(),
-            _ => source.tls_attestor_keys[0] = source.custodian_keys[0].clone(),
-        }
-        assert!(g.validate().is_err());
+        let expected = match case {
+            0 => {
+                source.tls_threshold = 1;
+                "invalid NAV source or threshold"
+            }
+            1 => {
+                source.tls_attestor_keys[1] = source.tls_attestor_keys[0].clone();
+                "duplicate or zero NAV signing key"
+            }
+            _ => {
+                source.tls_attestor_keys[0] = source.custodian_keys[0].clone();
+                "duplicate or zero NAV signing key"
+            }
+        };
+        assert_eq!(
+            refresh_validator_profile(g).validate().unwrap_err(),
+            expected
+        );
     }
 }
 
@@ -267,6 +289,7 @@ fn valid_unlisted_custodian_cannot_sign_or_substitute_a_route() {
     e.signatures[0].signature = bytes_to_hex(&key(9).sign(&digest).to_bytes());
     assert_eq!(bind(&c, &op).unwrap_err().0, "nav_source_signature_invalid");
     c.g.nav_reserve_routes[0].asset_id = "ad".repeat(48);
+    c.g = refresh_validator_profile(c.g);
     op.source_provenance.clear();
     assert_eq!(
         c.tx(Op::NavReserveSubmit(op), 1005).unwrap_err().0,
