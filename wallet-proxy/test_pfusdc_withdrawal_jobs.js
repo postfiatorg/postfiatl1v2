@@ -163,7 +163,36 @@ fs.writeFileSync(qualification, `${JSON.stringify({ schema: 'postfiat.pfusdc.egr
     PFUSDC_WITHDRAWAL_LOCAL_PROVER_BIN: prover, PFUSDC_WITHDRAWAL_EGRESS_ELF: elf,
     PFUSDC_WITHDRAWAL_QUALIFICATION_REPORT: qualification,
   } });
-  const retried = await retryEnabled.retryPfusdcWithdrawalJob(retryId);
+  // Retry persists queued, then pump persists running before launching the worker.
+  // Observe the real writes and check the directory being synced is the job's own.
+  const directory = fs.statSync(retryDir);
+  const writes = [];
+  const { fsyncSync, renameSync } = fs;
+  let retried;
+  try {
+    fs.fsyncSync = fd => {
+      const stat = fs.fstatSync(fd);
+      fsyncSync(fd);
+      if (stat.isDirectory()) {
+        assert.strictEqual(stat.dev, directory.dev);
+        assert.strictEqual(stat.ino, directory.ino);
+        writes.push('directory');
+      } else {
+        assert.strictEqual(stat.mode & 0o777, 0o600);
+        writes.push('file');
+      }
+    };
+    fs.renameSync = (from, to) => {
+      assert.strictEqual(to, path.join(retryDir, 'job.json'));
+      renameSync(from, to);
+      writes.push(JSON.parse(fs.readFileSync(to, 'utf8')).status);
+    };
+    retried = await retryEnabled.retryPfusdcWithdrawalJob(retryId);
+  } finally {
+    fs.fsyncSync = fsyncSync;
+    fs.renameSync = renameSync;
+  }
+  assert.deepStrictEqual(writes, ['file', 'queued', 'directory', 'file', 'running', 'directory']);
   assert.strictEqual(retried.status, 'queued');
   assert.strictEqual(retried.idempotent_replay, false);
   assert.match(retried.stage, /Resuming safely/);

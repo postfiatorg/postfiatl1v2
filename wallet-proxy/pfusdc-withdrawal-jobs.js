@@ -23,6 +23,8 @@ function atomicWrite(file, value) {
         fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
     fs.renameSync(temporary, file);
+    const directory = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
 }
 
 function safeFile(value, label, executable = false) {
