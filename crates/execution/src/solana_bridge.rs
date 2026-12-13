@@ -569,6 +569,7 @@ fn credit_verified(
 
 #[cfg(test)]
 mod tests {
+    mod lean_trace;
     use super::*;
     use postfiat_types::{
         Account, SolanaLightClient, SolanaRoutePins, VaultBridgeRouteProfileV1, SOLANA_USDC_ROUTE,

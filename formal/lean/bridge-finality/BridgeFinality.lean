@@ -3,3 +3,4 @@ import BridgeFinality.ExportRefund
 import BridgeFinality.SolanaBridge
 import BridgeFinality.OptionDSolanaAndGenesis
 import BridgeFinality.CheckpointAuthority
+import BridgeFinality.Conformance

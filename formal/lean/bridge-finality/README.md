@@ -8,8 +8,8 @@ code.
   originally written from `cade001b`. The verifier examples there are historical.
 - Part D (`OptionDSolanaAndGenesis.lean`) was written by hand from the post-Option D
   hardening sources (`#571`, `#586`, `#608`) at commit `2d80c1a98`.
-- Nothing links a model to its source. If the code changes, these files do not
-  change or break.
+- Wave A models and the differential oracle use the bridge sources at
+  `117110071`. The manifest also pins the Rust trace producers and both specs.
 - A green CI run means: the models build with no warnings; every declaration in
   every module was re-checked by the Lean 4.20.0 kernel through lean4checker
   `v4.20.0` (commit `aeaca0f1`), replaying the compiled `.olean` files; every
@@ -17,15 +17,32 @@ code.
   axioms (`propext`, `Classical.choice`, `Quot.sound`); and every theorem
   statement and transitively referenced package-local definition matches its
   SHA-256 fingerprint in `lean-check.toml`. The Lean toolchain's own library
-  (`Init`) is trusted, not replayed. It says nothing about whether the models
-  match the code.
+  (`Init`) is trusted, not replayed.
 
 Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
+
+## Differential oracle
+
+Run `cargo test -p postfiat-execution --test lean_bridge_finality_conformance -- --nocapture`.
+The integration test runs two private Rust fixture producers under `cfg(test)`,
+exercises the public Arc and bridge ledger APIs, builds `bridge_finality_check`
+and sends it a trace via `--trace FILE`. Each row compares the modeled
+pre-state, action, outcome and post-state. Lean computes its own next state.
+Five deliberate mismatches must fail at their exact rows.
+
+The projection uses fixed IDs for hashes and keys. It includes Solana receipts,
+exclusions, balances and NAV cap, retained Beacon headers, the complete Arc
+rotation table, and packet status and supply totals. Rust verifies real PoPs
+and trie proofs. The fixtures supply positive SP1 verification outcomes.
+Arc settlement accounting is a separate model beyond the traced finality API.
 
 ## What is modelled
 
 | File | Written from |
 | --- | --- |
+| `BridgeFinality/GovernedIngress.lean` | Solana anchor admission, gross limits, expiry and refund gates |
+| `BridgeFinality/ExternalFinality.lean` | Arc era retention, proof admission and single-use accounting, Beacon updates and native MPT read gates |
+| `BridgeFinality/Conformance.lean` | Rust differential scenarios and exact trace comparison |
 | `BridgeFinality/CheckpointAuthority.lean` | Current `PFTLReceiptFinalityVerifierV2.sol` ancestry, checkpoint recording and replay checks at `db159c4e1` |
 | `BridgeFinality/VerifierV2.lean` | `crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol` (`constructor`, `verifyAndAccept`, `advanceCheckpoint`, `_requireAncestry`, `_advanceTipIfStrictlyGreater`, `_requireReceiptBindings`); `PFTLReceiptFinalityVerifierV1.sol` (`verifyAndAccept`, `_recordCheckpoint`) for one example (commit `cade001b`) |
 | `BridgeFinality/ExportRefund.lean` | `crates/bridge/src/lib.rs`; `crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_export_debit`, `_destination_consume`, `_refund_source`, `_return_import`); `crates/execution/src/pftl_uniswap_ethereum_verification.rs` (`verify_destination_consume`, `verify_source_refund`, `verify_return_import`); `crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol` (`consumeMintOnly`, `cancelExpiredPacket`, `burnForPftlReturn`) (commit `cade001b`) |
@@ -113,12 +130,11 @@ They are a different contract set.
   has no such log. (A model-only receipt counter and its theorem were removed.)
 - `l1_supply_conservation` is an L1 bookkeeping identity. It does not mention
   `ethTotalMinted` and does not rule out a double spend by itself.
-- The executable checks in `Main.lean` (`bridge_finality_check`) run the model
-  against itself on fixed inputs. They do not touch the Rust or Solidity code.
+- With no arguments, `bridge_finality_check` runs the original Lean examples.
 
 ## The theorems, by weight
 
-The manifest pins 106 theorems. Eight cover changes through `db159c4e1`.
+The manifest pins 125 theorems. The 19 Wave A results are mapped in [bridge core §6.3](../../../docs/specs/bridge-core-v1.md#63-lean-4-proof-coverage-and-source-drift) and [Solana ingress §11](../../../docs/specs/pfusdc-solana-alpenglow-ingress-spec.md#11-formal-verification-boundary-and-regression-evidence). Eight cover changes through `db159c4e1`.
 
 - `CheckpointAuthority.commit_spec` and the two replay lemmas cover committed calls after proof, packet and controller checks. They assume successful external verification.
 - `verified_refund_is_final_step` relates hardened, verified refunds to the accounting model. It checks finality, receipt height, event version and upgraded event fields. Authenticated history, event commitments and weighted signature verification are external.

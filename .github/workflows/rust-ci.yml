@@ -318,6 +318,15 @@ jobs:
         run: |
           npm ci --prefix wallet-web
           npm ci --prefix wallet-proxy
+      - name: Install pinned Lean for the bridge trace checker
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=lean-4.20.0-linux.tar.zst
+          curl --fail --location --proto '=https' --tlsv1.2 -sS -o "$archive" \
+            "https://github.com/leanprover/lean4/releases/download/v4.20.0/$archive"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "$archive"
+          echo "$RUNNER_TEMP/lean-4.20.0-linux/bin" >> "$GITHUB_PATH"
       - name: Every test runs in exactly one test job or step
         # The listing builds the whole workspace; the step below reuses that
         # build, because --exclude postfiat-node resolves the same features.
