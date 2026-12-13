@@ -5,6 +5,7 @@ import ConsensusV2.TimeoutQc
 import ConsensusV2.Invariants
 import ConsensusV2.Safety
 import ConsensusV2.CompactVotes
+import ConsensusV2.Conformance
 import ConsensusV2.ViewChangeLiveness
 import ConsensusV2.BugHunt
 
@@ -194,3 +195,8 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.timeout_blocks_signing
 #print axioms ConsensusV2.bug2_timeout_blocks_precommit_and_allows_next_view
 #print axioms ConsensusV2.bug2_restored_lock_blocks_conflicting_prepare
+
+-- Conformance.lean
+#print axioms ConsensusV2.Conformance.guard_never_replaces_conflict
+#print axioms ConsensusV2.Conformance.mark_without_file_refuses_retry
+#print axioms ConsensusV2.Conformance.accepted_trace_exact
