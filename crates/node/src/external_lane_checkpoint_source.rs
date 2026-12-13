@@ -172,6 +172,7 @@ pub struct ExternalLaneCheckpointAssembleOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalLaneLockProofOptions {
+    pub finality_file: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub lane_id: String,
     pub base_rpc: String,
@@ -827,6 +828,11 @@ pub fn build_external_lane_lock_proof(
     }
 
     let operation = ExternalLaneReleaseOperationV1 {
+        finality: options
+            .finality_file
+            .as_deref()
+            .map(|p| read_json_file(p, "Base settlement proof"))
+            .transpose()?,
         submitter: options.submitter,
         lane_id: lane.lane.id.clone(),
         source_chain_id: lane.lane.policy.chain_id,
@@ -840,6 +846,10 @@ pub fn build_external_lane_lock_proof(
             log_index,
         },
     };
+    if operation.finality.is_some() {
+        postfiat_execution::base_finality::verify(&lane.lane.policy, &operation)
+            .map_err(|error| refuse(ExternalLaneCheckpointRefusal::OperationInvalid, error))?;
+    }
     let operation = AssetTransactionOperation::ExternalLaneReleaseV1(operation);
     operation
         .validate_for_signer(lane.account_scheme.algorithm_id())

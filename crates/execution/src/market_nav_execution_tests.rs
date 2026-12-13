@@ -920,6 +920,7 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         7,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: holder.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -1129,6 +1130,7 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         8,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: holder.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -1597,6 +1599,7 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: buyer.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -2986,6 +2989,7 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         .source_bucket_id
         .clone();
     let burn_operation = VaultBridgeBurnToRedeemOperation {
+        venue: None,
         owner: recipient.clone(),
         issuer: issuer.clone(),
         asset_id: asset.asset_id.clone(),

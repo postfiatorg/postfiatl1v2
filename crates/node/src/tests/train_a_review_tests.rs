@@ -383,7 +383,7 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         &issuer,
         1,
         NFT_MINT_TRANSACTION_KIND,
-        review_mint(&issuer, &owner.address, 1, NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE, 0),
+        review_mint(&issuer, &issuer.address, 1, NFT_FLAG_TRANSFERABLE | NFT_FLAG_ISSUER_BURNABLE, 0),
     );
     let minted =
         execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &mint, 6, compatibility);
@@ -405,7 +405,7 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         NFT_BURN_TRANSACTION_KIND,
         NftTransactionOperation::NftBurn(NftBurnOperation {
             nft_id: nft_id(&genesis.chain_id, &issuer.address, "COL", 1).expect("nft id"),
-            owner: owner.address.clone(),
+            owner: issuer.address.clone(),
             issuer: issuer.address.clone(),
         }),
     );

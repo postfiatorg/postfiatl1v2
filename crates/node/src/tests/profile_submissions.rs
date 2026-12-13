@@ -451,6 +451,7 @@ fn profile_checkpoint_submission(n: u32) {
         }
         let operation =
             AssetTransactionOperation::ExternalLaneReleaseV1(ExternalLaneReleaseOperationV1 {
+                finality: None,
                 submitter: recipient.clone(),
                 lane_id: "base-erc20".into(),
                 source_chain_id: 8453,

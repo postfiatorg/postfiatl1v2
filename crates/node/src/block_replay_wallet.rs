@@ -4609,16 +4609,13 @@ pub fn wallet_keygen(options: WalletKeygenOptions) -> io::Result<WalletKeyReport
         "wallet backup file",
     )?;
 
-    let backup = WalletBackupFile {
-        schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        kdf: WALLET_DERIVATION_KDF.to_string(),
-        derivation_domain: WALLET_DERIVATION_DOMAIN.to_string(),
-        chain_id: options.chain_id,
-        account_index: options.account_index,
-        key_role: WALLET_KEY_ROLE_TRANSPARENT_SPEND.to_string(),
-        master_seed_hex: normalized_wallet_master_seed_hex(&options.master_seed_hex)?,
-    };
+    let master = Zeroizing::new(options.master_seed_hex);
+    let backup = postfiat_rpc_sdk::wallet_backup_from_master_seed(
+        options.chain_id,
+        master.as_str(),
+        options.account_index,
+    )
+    .map_err(invalid_data)?;
     validate_wallet_backup_file(&backup)?;
     let key_file = derive_wallet_dev_key_file(&backup)?;
 
@@ -5085,16 +5082,13 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
         Genesis::try_new_with_validator_count(options.chain_id.clone(), options.validator_count)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let genesis_hash_hex = genesis_hash(&genesis);
-    let backup = WalletBackupFile {
-        schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        kdf: WALLET_DERIVATION_KDF.to_string(),
-        derivation_domain: WALLET_DERIVATION_DOMAIN.to_string(),
-        chain_id: genesis.chain_id.clone(),
-        account_index: options.account_index,
-        key_role: WALLET_KEY_ROLE_TRANSPARENT_SPEND.to_string(),
-        master_seed_hex: normalized_wallet_master_seed_hex(&options.master_seed_hex)?,
-    };
+    let master = Zeroizing::new(options.master_seed_hex);
+    let backup = postfiat_rpc_sdk::wallet_backup_from_master_seed(
+        genesis.chain_id.clone(),
+        master.as_str(),
+        options.account_index,
+    )
+    .map_err(invalid_data)?;
     validate_wallet_backup_file(&backup)?;
     let key_file = derive_wallet_dev_key_file(&backup)?;
     let private_key =

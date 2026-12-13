@@ -2420,6 +2420,8 @@ impl VaultBridgeMintFromReceiptsOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeBurnToRedeemOperation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<VenueAdmission>,
     pub owner: String,
     pub issuer: String,
     pub asset_id: String,
@@ -2466,7 +2468,7 @@ impl VaultBridgeBurnToRedeemOperation {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nissuer={}\nasset_id={}\nbucket_id={}\namount_atoms={}\nepoch={}\nreserve_packet_hash={}\ndestination_ref_bytes={}\ndestination_ref={}\n",
             self.owner,
             self.issuer,
@@ -2478,7 +2480,12 @@ impl VaultBridgeBurnToRedeemOperation {
             self.destination_ref.len(),
             self.destination_ref,
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(admission) = &self.venue {
+            bytes.extend(serde_json::to_vec(admission).expect("venue fields"));
+            bytes.push(b'\n');
+        }
+        bytes
     }
 }
 
@@ -4002,6 +4009,8 @@ impl ExternalLaneExportOperationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalLaneReleaseOperationV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality: Option<BaseFinalityProof>,
     pub submitter: String,
     pub lane_id: String,
     pub source_chain_id: u64,
@@ -4052,6 +4061,9 @@ impl ExternalLaneReleaseOperationV1 {
         )
         .into_bytes();
         append_external_event_proof_commitment(&mut bytes, Some(&self.proof));
+        if let Some(finality) = &self.finality {
+            bytes.extend(hash48(b"postfiat.base.finality.v1", &serde_json::to_vec(finality).unwrap()));
+        }
         bytes
     }
 }
@@ -6069,8 +6081,24 @@ impl NftBurnOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NftOfferAction {
+    Create { sell: bool, price: u64, expires: u64 },
+    Cancel { id: String },
+    Accept { id: String },
+    Broker { bid: String, ask: String, fee: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftOfferOperation {
+    pub nft_id: String,
+    pub action: NftOfferAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation")]
 pub enum NftTransactionOperation {
+    #[serde(rename = "nft_offer")]
+    NftOffer(NftOfferOperation),
     #[serde(rename = "nft_mint")]
     NftMint(NftMintOperation),
     #[serde(rename = "nft_transfer")]
@@ -6082,6 +6110,7 @@ pub enum NftTransactionOperation {
 impl NftTransactionOperation {
     pub fn transaction_kind(&self) -> &'static str {
         match self {
+            Self::NftOffer(_) => "nft_offer",
             Self::NftMint(_) => NFT_MINT_TRANSACTION_KIND,
             Self::NftTransfer(_) => NFT_TRANSFER_TRANSACTION_KIND,
             Self::NftBurn(_) => NFT_BURN_TRANSACTION_KIND,
@@ -6090,6 +6119,18 @@ impl NftTransactionOperation {
 
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::NftOffer(op) => {
+                validate_lower_hex_len("nft_id", &op.nft_id, NFT_ID_HEX_LEN)?;
+                match &op.action {
+                    NftOfferAction::Create { price, expires, .. } if *price == 0 || *expires == 0 => Err("zero price or expiry".into()),
+                    NftOfferAction::Create { .. } => Ok(()),
+                    NftOfferAction::Cancel { id } | NftOfferAction::Accept { id } => validate_lower_hex_len("offer.id", id, 96),
+                    NftOfferAction::Broker { bid, ask, .. } => {
+                        validate_lower_hex_len("offer.bid", bid, 96)?;
+                        validate_lower_hex_len("offer.ask", ask, 96)
+                    }
+                }
+            }
             Self::NftMint(operation) => operation.validate(),
             Self::NftTransfer(operation) => operation.validate(),
             Self::NftBurn(operation) => operation.validate(),
@@ -6098,6 +6139,7 @@ impl NftTransactionOperation {
 
     fn source_matches(&self, source: &str) -> bool {
         match self {
+            Self::NftOffer(_) => true, // The signed source is the actor.
             Self::NftMint(operation) => operation.issuer == source,
             Self::NftTransfer(operation) => operation.from == source,
             Self::NftBurn(operation) => {
@@ -6113,6 +6155,10 @@ impl NftTransactionOperation {
     fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = format!("operation={}\n", self.transaction_kind()).into_bytes();
         match self {
+            Self::NftOffer(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("fixed NFT order fields"));
+                bytes.push(b'\n');
+            }
             Self::NftMint(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::NftTransfer(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::NftBurn(operation) => bytes.extend_from_slice(&operation.signing_bytes()),

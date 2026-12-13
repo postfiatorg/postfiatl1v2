@@ -1960,6 +1960,7 @@ fn setup_two_asset_ingress_fixture(
         .expect("pool domain");
         let asset_tag = AssetTag::derive(&live_asset).expect("asset tag");
         let private_egress_payload = AssetOrchardPrivateEgressActionPayload {
+            association: None,
             version: postfiat_privacy_orchard::ASSET_ORCHARD_ACTION_VERSION_V1,
             schema: postfiat_privacy_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1
                 .to_string(),

@@ -40,10 +40,10 @@ const _: () = {
     assert!(PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH <= PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT);
     assert!(PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT <= PROFILE_EMERGENCY_SLH_CEILING);
     let n = PROFILE_EMERGENCY_SLH_CEILING;
-    assert!(slh_view_change_subtotal_bytes(n, n, true) <= MAX_PROFILE_BLOCK_BYTES * 90 / 100);
+    assert!(slh_view_change_subtotal_bytes(n, n, true) <= MAX_PROFILE_BLOCK_BYTES * 9 / 10);
     assert!(
         33_050 + crate::FASTPAY_COMPACT_QUORUM_CAP * 4_884
-            <= crate::FASTSWAP_MAX_INTENT_BYTES * 90 / 100
+            <= crate::FASTSWAP_MAX_INTENT_BYTES * 9 / 10
     );
 };
 

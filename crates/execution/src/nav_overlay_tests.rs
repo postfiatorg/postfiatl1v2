@@ -1369,6 +1369,7 @@ fn contributing_bucket_recovery_and_independent_settlement() {
     nav.nav_per_unit = V;
     c.tx(
         Op::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: c.owner.clone(),
             issuer: issuer.clone(),
             asset_id: c.family.clone(),
@@ -1502,6 +1503,7 @@ fn expired_receipts_admit_fresh_ingress_without_redating_old_claims() {
     let issuer = nav.issuer.clone();
     c.tx(
         Op::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: c.owner.clone(),
             issuer: issuer.clone(),
             asset_id: c.family.clone(),

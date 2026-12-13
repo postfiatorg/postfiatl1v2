@@ -96,7 +96,7 @@ struct GoldenKdfVector {
 }
 
 #[test]
-fn unified_bip39_kdf_matches_all_five_golden_vectors() {
+fn unified_bip39_kdf_enforces_strength_and_matches_strong_golden_vector() {
     const GENESIS: &str =
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
     const CHAIN: &str = "postfiat-wan-devnet-2";
@@ -196,6 +196,10 @@ fn unified_bip39_kdf_matches_all_five_golden_vectors() {
     ];
 
     for v in &vectors {
+        if v.words.split_whitespace().count() < 24 {
+            assert!(bip39_seed64_from_nfkd(v.words, v.extra_nfkd).is_err());
+            continue;
+        }
         let seed64 = bip39_seed64_from_nfkd(v.words, v.extra_nfkd).expect(v.label);
         assert_eq!(
             bytes_to_hex(seed64.as_slice()),
@@ -289,7 +293,7 @@ fn unified_kdf_preview_init_npub_and_redaction_behave_safely() {
     const GENESIS: &str =
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
     let seed64 = bip39_seed64_from_nfkd(
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
         "",
     )
     .unwrap();
@@ -300,6 +304,18 @@ fn unified_kdf_preview_init_npub_and_redaction_behave_safely() {
     let init =
         derive_unified_wallet_init(seed64.as_slice(), "postfiat-wan-devnet-2", GENESIS, 0, 0)
             .unwrap();
+    let other =
+        derive_unified_public_preview(seed64.as_slice(), "postfiat-wan-devnet-2", GENESIS, 0, 1)
+            .unwrap();
+    assert_ne!(init.ml_dsa_address, other.ml_dsa_address);
+    assert!(derive_unified_public_preview(
+        seed64.as_slice(),
+        "postfiat-wan-devnet-2",
+        GENESIS,
+        0,
+        1 << 31
+    )
+    .is_err());
     assert_eq!(preview.kdf_version, UNIFIED_KDF_VERSION);
     assert_eq!(preview.ml_dsa_address, init.ml_dsa_address);
     assert_eq!(preview.ml_dsa_public_key_hex, init.ml_dsa_public_key_hex);
@@ -714,7 +730,7 @@ fn identity_set_dual_key_mint_rotate_cosigs_and_guards_round_trip() {
     let _ = registrar_backup;
 
     let seed64 = bip39_seed64_from_nfkd(
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
         "",
     )
     .unwrap();

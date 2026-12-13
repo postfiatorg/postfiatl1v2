@@ -355,6 +355,8 @@ pub const NFT_COLLECTION_ALLOWED_FLAGS: u32 =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Genesis {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shielded_funding: Option<ShieldedFundingPolicy>,
     /// Opt in at genesis. An older build refuses this genesis as an unknown field.
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,6 +696,7 @@ impl Genesis {
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
             compact_vote_activation_height: None,
+            shielded_funding: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
@@ -757,6 +760,7 @@ impl Genesis {
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
             compact_vote_activation_height: None,
+            shielded_funding: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,

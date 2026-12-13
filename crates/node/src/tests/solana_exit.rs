@@ -102,6 +102,7 @@ fn funded_burn_from(
     let (owner, public, private) = funded_holder(ledger, series);
     let nav = ledger.nav_asset(solana_exit::FAMILY).unwrap();
     let op = VaultBridgeBurnToRedeemOperation {
+        venue: None,
         owner: owner.clone(),
         issuer: nav.issuer.clone(),
         asset_id: solana_exit::FAMILY.into(),

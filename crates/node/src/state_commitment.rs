@@ -2664,6 +2664,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        shielded_funding: _, // Pinned by genesis_hash.
         account_window_blocks: _,
         account_verification_units: _,
         account_governance: _,
@@ -3123,6 +3124,43 @@ pub(super) fn append_nft(bytes: &mut impl CanonicalSink, prefix: &str, nft: &Nft
         nft.issuer_transfer_fee,
     );
     append_canonical_bool(bytes, &format!("{prefix}.burned"), nft.burned);
+    if !nft.offers.is_empty() {
+        append_canonical_usize(bytes, &format!("{prefix}.offer_count"), nft.offers.len());
+        for offer in &nft.offers {
+            append_canonical_str(bytes, &format!("{prefix}.offer.id"), &offer.id);
+            append_canonical_str(bytes, &format!("{prefix}.offer.maker"), &offer.maker);
+            append_canonical_bool(bytes, &format!("{prefix}.offer.sell"), offer.sell);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.price"), offer.price);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.expires"), offer.expires);
+        }
+    }
+}
+
+#[test]
+fn nft_offer_commitment_binds_price_and_removal() {
+    let mut nft: NftDefinition = serde_json::from_value(serde_json::json!({
+        "nft_id":"a","issuer":"b","owner":"b","collection_id":"c","serial":1,"metadata_hash":"d"
+    }))
+    .unwrap();
+    let digest = |n: &NftDefinition| {
+        let mut sink = StreamingCanonicalHasher::new("test");
+        append_nft(&mut sink, "nft", n);
+        sink.finish()
+    };
+    let empty = digest(&nft);
+    nft.offers.push(postfiat_types::NftOffer {
+        id: "id".into(),
+        maker: "b".into(),
+        sell: true,
+        price: 3,
+        expires: 20,
+    });
+    let listed = digest(&nft);
+    assert_ne!(empty, listed);
+    nft.offers[0].price += 1;
+    assert_ne!(digest(&nft), listed);
+    nft.offers.clear();
+    assert_eq!(digest(&nft), empty);
 }
 
 pub(super) fn append_offer(bytes: &mut impl CanonicalSink, prefix: &str, offer: &Offer) {

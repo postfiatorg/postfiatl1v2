@@ -3279,3 +3279,65 @@ fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
             == (&receipt).into()
     );
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "two real Halo2 proofs, run with --release")]
+fn shielded_funding_two_trees_bind_same_exit_and_nullifier() {
+    let chain = "funding-test";
+    let hash = "77".repeat(48);
+    let genesis = crate::asset_orchard_domain_genesis_hash(&hash).unwrap();
+    let domain =
+        crate::OrchardAuthorizingDomain::new(chain, &hash, 1, ASSET_ORCHARD_POOL_ID_V1).unwrap();
+    let asset = "11".repeat(48);
+    let note = |byte: &str| {
+        crate::build_asset_orchard_wallet_note(chain, genesis, 1, &asset, 10, &byte.repeat(32))
+            .unwrap()
+    };
+    let input = note("1a");
+    let other = note("1b");
+    let approved = vec![input.output_commitment.as_hex().to_string()];
+    let pool = vec![
+        other.output_commitment.as_hex().to_string(),
+        approved[0].clone(),
+    ];
+    let disclosure = "bb".repeat(32);
+    let prove = |note, tree: &[String]| {
+        build_asset_orchard_private_egress_action_with_cutover(
+            chain,
+            genesis,
+            1,
+            note,
+            "recipient",
+            &asset,
+            10,
+            0,
+            "shielded-funding.v1",
+            &disclosure,
+            tree,
+            true,
+        )
+    };
+    assert!(prove(other, &approved).is_err());
+    let spend = prove(input.clone(), &pool).unwrap().action;
+    let member = prove(input, &approved).unwrap().action;
+    let verify = |a: &_| {
+        crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+            a,
+            &domain,
+            "recipient",
+            &asset,
+            "shielded-funding.v1",
+            &disclosure,
+            true,
+            false,
+        )
+    };
+    assert_ne!(member.anchor, spend.anchor);
+    assert_eq!(
+        verify(&spend).unwrap().nullifier,
+        verify(&member).unwrap().nullifier
+    );
+    let mut forged = member.clone();
+    forged.anchor = spend.anchor;
+    assert!(verify(&forged).is_err());
+}

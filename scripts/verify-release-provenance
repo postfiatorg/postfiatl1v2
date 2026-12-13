@@ -38,20 +38,26 @@ def sha256(path: Path) -> str:
 
 def verify(args: argparse.Namespace) -> str:
     release = args.release.resolve()
-    sums = regular_file(release / "SHA256SUMS")
-    # Reconstruct the exact assembly output. Never follow filenames from a download.
-    digests = {name: sha256(release / name) for name in sorted(OUTPUTS)}
-    expected = "".join(f"{digest}  {name}\n" for name, digest in digests.items()).encode()
-    if sums.read_bytes() != expected:
-        raise ValueError("SHA256SUMS differs from the five release file hashes or canonical format")
-    digests["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
-    for name in BUILD_MANIFESTS:
-        digests[name] = sha256(release / name)
+    if args.candidate:
+        sums = regular_file(args.candidate.resolve(strict=True))
+        if not args.arch or sha256(sums) != args.sha256:
+            raise ValueError("candidate differs from signed manifest")
+        digests = {f"postfiat-node-{args.arch}": args.sha256}
+    else:
+        sums = regular_file(release / "SHA256SUMS")
+        # Reconstruct the exact assembly output. Never follow filenames from a download.
+        digests = {name: sha256(release / name) for name in sorted(OUTPUTS)}
+        expected = "".join(f"{digest}  {name}\n" for name, digest in digests.items()).encode()
+        if sums.read_bytes() != expected:
+            raise ValueError("SHA256SUMS differs from the five release file hashes or canonical format")
+        digests["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
+        for name in BUILD_MANIFESTS:
+            digests[name] = sha256(release / name)
 
     ref = f"refs/tags/{args.tag}"
     command = [
         "gh", "attestation", "verify", str(sums),
-        "--bundle", str(regular_file(release / "provenance.json")),
+        *([] if args.online else ["--bundle", str(regular_file(release / "provenance.json"))]),
         "--repo", REPO, "--signer-workflow", f"{REPO}/{WORKFLOW}",
         "--cert-oidc-issuer", "https://token.actions.githubusercontent.com",
         "--source-ref", ref, "--source-digest", args.commit, "--signer-digest", args.commit,
@@ -68,7 +74,10 @@ def verify(args: argparse.Namespace) -> str:
     if statement["_type"] != "https://in-toto.io/Statement/v1" or statement["predicateType"] != PREDICATE:
         raise ValueError("expected in-toto Statement v1 with SLSA provenance v1")
     subjects = statement["subject"]
-    if len(subjects) != len(digests) or {s["name"]: s["digest"]["sha256"] for s in subjects} != digests:
+    expected_names = set(OUTPUTS + BUILD_MANIFESTS + ("SHA256SUMS",))
+    attested = {s["name"]: s["digest"]["sha256"] for s in subjects}
+    if (len(subjects) != len(expected_names) or set(attested) != expected_names
+            or any(attested[name] != digest for name, digest in digests.items())):
         raise ValueError("attested subjects differ from release names or SHA-256 digests")
 
     repo_url = f"https://github.com/{REPO}"
@@ -94,6 +103,10 @@ def main() -> int:
     parser.add_argument("--tag", required=True, help="independently authenticated v* release tag")
     parser.add_argument("--commit", required=True, help="reviewed full Git commit SHA for the tag")
     parser.add_argument("--trusted-root", type=Path, help="independently obtained gh trusted root for offline use")
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--arch", choices=("linux-x86_64", "linux-aarch64"))
+    parser.add_argument("--sha256")
+    parser.add_argument("--online", action="store_true", help="retrieve attestation from GitHub")
     args = parser.parse_args()
     if not args.tag.startswith("v") or not re.fullmatch("[0-9a-f]{40}", args.commit):
         parser.error("expected a v* tag and a full lowercase Git commit SHA")

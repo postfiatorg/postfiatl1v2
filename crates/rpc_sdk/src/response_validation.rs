@@ -4441,6 +4441,11 @@ fn validate_nft_operation_fields(
                 u64_field(value, "issuer_transfer_fee")?;
             }
         }
+        "nft_offer" => {
+            serde_json::from_value::<postfiat_types::NftTransactionOperation>(value.clone())
+                .map_err(|_| invalid_result("operation", "invalid NFT offer"))?
+                .validate().map_err(|_| invalid_result("operation", "invalid NFT offer fields"))?;
+        }
         NFT_BURN_TRANSACTION_KIND => {
             lower_hex_field(value, "nft_id", NFT_ID_HEX_LEN)?;
             clean_string_field(value, "owner")?;
@@ -4566,7 +4571,7 @@ fn is_supported_escrow_transaction_kind(kind: &str) -> bool {
 fn is_supported_nft_transaction_kind(kind: &str) -> bool {
     matches!(
         kind,
-        NFT_MINT_TRANSACTION_KIND | NFT_TRANSFER_TRANSACTION_KIND | NFT_BURN_TRANSACTION_KIND
+        NFT_MINT_TRANSACTION_KIND | NFT_TRANSFER_TRANSACTION_KIND | NFT_BURN_TRANSACTION_KIND | "nft_offer"
     )
 }
 
@@ -6354,7 +6359,7 @@ fn is_key_material_field(key: &str) -> bool {
         key,
         "private_key_hex"
             | "public_key_hex"
-            | "master_seed_hex"
+            | "master_seed_hex" | "child_seed"
             | "spending_key_hex"
             | "full_viewing_key_hex"
             | "rseed"
@@ -6365,7 +6370,7 @@ fn is_private_key_material_field(key: &str) -> bool {
     matches!(
         key,
         "private_key_hex"
-            | "master_seed_hex"
+            | "master_seed_hex" | "child_seed"
             | "spending_key_hex"
             | "full_viewing_key_hex"
             | "rseed"

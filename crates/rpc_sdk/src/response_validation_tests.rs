@@ -1394,10 +1394,8 @@
         let master_seed_hex = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
         let backup = wallet_backup_from_master_seed("postfiat-wallet-sdk", master_seed_hex, 2)
             .expect("wallet backup");
-        assert_eq!(
-            backup.master_seed_hex,
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        );
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!serde_json::to_string(&backup).unwrap().contains(&master_seed_hex.to_lowercase()));
 
         let identity = wallet_identity_from_backup(&backup).expect("wallet identity");
         assert_eq!(identity.algorithm_id, ML_DSA_65_ALGORITHM);
@@ -5720,7 +5718,7 @@
         fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
         wipes_on_drop(&backup);
         wipes_on_drop(&key);
-        assert!(!format!("{backup:?}").contains(&backup.master_seed_hex));
+        assert!(!format!("{backup:?}").contains(&backup.child_seed));
         assert!(!format!("{key:?}").contains(&format!("{:?}", &key.private_key[..])));
     }
 

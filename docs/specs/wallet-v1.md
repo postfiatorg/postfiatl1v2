@@ -1,6 +1,6 @@
 # Wallet Specification v1 (web, extension, WASM)
 
-**Source pin** · `public/main` at `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. Historical line references use this tree. The vault v2 sections describe the current source and name the relevant functions. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
+**Historical source pin** · Wave C2 changes signing derivation and backup format in §3.1 and §3.4. Earlier line references use `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. The vault v2 sections describe the current source and name the relevant functions. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
 
 ## 1. Scope and guarantees
 
@@ -11,13 +11,13 @@
 | Web | Create/import, unlock, review, sign and submit. The loader hands screens a restricted API. The serving origin controls the JS and WASM and can read unlocked material. | `wallet-web/src/App.jsx:325-405`, `wallet-web/src/lib/wasm-loader.js:10-36`, `wallet-web/src/components/Send.jsx:346-443` |
 | Chrome MV3 | Popup custody and transfer review. The worker tracks an address and lock state. | `wallet-extension/manifest.json:2-22`, `wallet-extension/popup/popup.js:15-43,276-305,390-478`, `wallet-extension/background.js:5-77` |
 | Shared JS | Snapshots quotes, checks network and intent, selects signers and compares locally computed transaction IDs. The screen API omits root key management and mnemonic derivation. | `wallet-extension/lib/reviewed-signing.js:55-206`, `wallet-web/src/lib/utils.js:148-156` |
-| Rust and WASM | SDK key derivation and typed signing, browser exports and recovery encoding. The release build enables `new-devnet-accounts`. Both committed binaries are 5,931,912 bytes with SHA-256 `4fda4d13c8e0212dd0f735a898781cee026d5fa94c761e60088c45facf13c52b`. | `scripts/build-wallet-wasm-release:18`, `crates/wallet_wasm/Cargo.toml:13-22`, `crates/wallet_wasm/src/lib.rs:13-14,272-305,784-845`, `scripts/test-public-artifact-policy:85-86`, §11 |
+| Rust and WASM | SDK key derivation and typed signing, browser exports and recovery encoding. The release build enables `new-devnet-accounts`. Both committed binaries are 6,220,821 bytes with SHA-256 `8befd2bd8f5bfca98a1df5bf2e79ea1b65c18d545b1e9738babc806061b2b69a`. | `scripts/build-wallet-wasm-release:18`, `crates/wallet_wasm/Cargo.toml:13-22`, `crates/wallet_wasm/src/lib.rs:13-14,272-305,784-845`, `scripts/test-public-artifact-policy:85-86`, §11 |
 
 ### 1.1 What a successful signature establishes
 
 - **Intent depends on the caller.** An application review covers the fields checked in R11–R16. Direct use of the generated bindings can skip the JS review. An SDK fee limit bounds a fee independently of consent to that fee (§5).
 - **An accepted receipt is still an RPC statement.** Matching the locally derived ID and a success code prevents substitution of an unrelated receipt. The account path does not verify a block certificate or state proof. FastPay v3 separately verifies apply signatures against a supplied roster (§5.2).
-- **Unlock exposes recoverable material.** The GCM plaintext is a seed. The v1 backup JSON also contains it. The human-readable hex has no transcription checksum. Clearing references cannot guarantee erasure of JS strings. The repository hash check does not authenticate code served to a browser (`wallet-web/src/lib/vault.js:137-157,243-306`, `crates/wallet_wasm/src/lib.rs:272-305`, `wallet-web/src/lib/wasm-loader.js:10-31`).
+- **Unlock exposes recoverable material.** The encrypted vault holds a master seed. New signing backups contain a child seed. Both require confidential handling. JavaScript copies can survive Rust zeroization.
 - **Scope ends at the client boundary.** Sections 5–6 cover adjacent proxy, FastPay and Orchard checks where they change what the wallet signs or accepts. Consensus safety, circuits, external contracts and market economics are outside this specification. Section 9 separates model results from executable behavior.
 
 ## 2. Rules
@@ -26,10 +26,10 @@ An atom is the integer unit. One PFT is 1,000,000 atoms. `MAX_SAFE = 2^53 − 1`
 
 | ID | Rule | Enforced by |
 | --- | --- | --- |
-| R1 | Generate 32 bytes with `getrandom` and return 64 lowercase hex digits. | WASM |
+| R1 | Generate 32 random bytes and export the checksummed `pfseed1` code in §3.1. | WASM |
 | R2 | Derive the v1 ML-DSA-65 key from the master seed, chain ID and unsigned 32-bit account index using §3.1. Creation and hex restore use index zero. File restore can supply another index. | SDK, both UIs |
 | R3 | A v1 address is `pf` followed by the first 20 bytes of `H("postfiat.address.v1", pk)` in lowercase hex. Option D uses a distinct 32-byte address (§3.5). | Provider |
-| R4 | Require the eight v1 fields in §3.1. Normalize seed hex on construction and require canonical lowercase on backup validation. Extra JSON properties are ignored. | SDK |
+| R4 | Write checksummed v2 signing backups and verify their metadata. Accept v1 only for recovery. | SDK |
 | R5 | Write only v2 vaults. Derive a 32-byte key with Argon2id v19, 65,536 KiB, three passes and four lanes. Use a fresh 16-byte salt and 12-byte IV. Authenticate the header in both Argon2id and AES-256-GCM (§4). | Both UIs |
 | R6 | Creation, seed restore and web password change require at least ten JS string units. This minimum is a UI/write policy. | Both UIs |
 | R7 | Validate the exact v2 profile before derivation. Never retry v2 as PBKDF2. Read v1 only with the historical counts in §4 and upgrade after authenticated unlock and address verification (§13). | Both UIs |
@@ -92,7 +92,9 @@ Locations identify the implementation and the assertions to inspect. A source in
 
 ### 3.1 V1 recovery contract
 
-`WalletBackupFile` is plaintext signing material. The fixed fields are `schema = "postfiat-wallet-backup-v1"`, `algorithm_id = "ML-DSA-65"`, `kdf = "sha3-384-domain-truncate32"`, `derivation_domain = "postfiat.wallet.seed.v1"` and `key_role = "transparent-spend"`. Supply `chain_id`, `account_index` and `master_seed_hex`. The KDF label describes account derivation. The vault password KDF lives in §4 (`crates/rpc_sdk/src/protocol_requests.rs:293-296,2671-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:1865-1924`).
+`WalletBackupFile` contains plaintext signing material. For `postfiat-wallet-backup-v2`, serialize schema, algorithm ID `ML-DSA-65`, KDF `sha3-384-domain-truncate32`, derivation domain `postfiat.wallet.seed.v1`, chain ID, account index, role `transparent-spend` and lowercase `child_seed` as a compact JSON tuple for the checksum. The checksum is the first 16 bytes of `H("postfiat.wallet.backup.v2", tuple)` in lowercase hex. Validate before use. The parent `master_seed_hex` belongs only to v1 import. Exporting a child does not grant access to sibling accounts.
+
+For human recovery use `pfseed1-<64 lowercase seed digits>-<16 checksum digits>`. Take the first eight bytes of `H("postfiat.recovery.v1", seed_bytes)` for the suffix. Verify the complete string before extracting vault plaintext. Legacy raw seed input retains the original address mapping below. A checksum detects corruption and supplies no authentication or encryption. See `crates/rpc_sdk/src/wallet_sdk.rs` · `recovery_code`, `backup_checksum`, `derive_child` and `validate_wallet_backup_file`.
 
 Chain IDs must be nonempty, trimmed, free of control characters and at most 256 UTF-8 bytes (`crates/types/src/transactions_validation_helpers.rs:8-30`, `crates/types/src/core_chain.rs:287,826`). The SDK decodes exactly 32 seed bytes and re-encodes lowercase. For the derivation payload, reproduce `serde_json::to_vec` on this ordered tuple as a compact UTF-8 JSON array. Use JSON string escaping, an unquoted decimal `u32` index and no formatting whitespace or trailing newline (`crates/rpc_sdk/src/wallet_sdk.rs:1943-1985`).
 
@@ -155,12 +157,16 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 
 **#542 implemented validation and normalization together.** Both exported derivations call the same Rust helper. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD (`crates/wallet_wasm/Cargo.toml:17-18`, `Cargo.lock:663-670,5743-5744`, `crates/wallet_wasm/src/lib.rs:1239-1288`).
 
-1. NFKD-normalize both inputs in Rust. Split the phrase on whitespace, require 12, 15, 18, 21 or 24 words and cap the normalized passphrase at 4,096 UTF-8 bytes. Join words with one space and lowercase the phrase. `Mnemonic::parse_in_normalized(English, …)` rejects unknown words and a bad SHA-256 checksum before stretching (`crates/wallet_wasm/src/unified_kdf.rs:189-204`, `wallet-web/src/lib/wasm-lossless.test.js:205-212,234-242`).
+1. NFKD-normalize both inputs in Rust. Split the phrase on whitespace, require exactly 24 English words with 256 entropy bits and eight checksum bits and cap the normalized passphrase at 4,096 UTF-8 bytes. Join words with one space and lowercase the phrase. `Mnemonic::parse_in_normalized(English, …)` rejects unknown words and a bad SHA-256 checksum before stretching (`crates/wallet_wasm/src/unified_kdf.rs:189-204`, `wallet-web/src/lib/wasm-lossless.test.js:205-212,234-242`).
 2. Run the local PBKDF2-HMAC-SHA-512 implementation for 2,048 rounds with the canonical phrase as password and UTF-8 `"mnemonic" ‖ normalized_passphrase` as salt. XOR the chain for block index `00000001` to obtain 64 bytes. Empty passphrase is valid. A different passphrase changes the derived identity (`crates/wallet_wasm/src/unified_kdf.rs:44,156-218`).
-3. Take the first 32 bytes of `H("postfiat.wallet.bip39.master_seed.v1", JSON([seed64_hex,"postfiat-wan-devnet-2","postfiat-controlled-testnet-v1","m/44'/1'/0'/0/0",0,0]))`. These strings and zeros are constants. The path is a literal in the hash input (`crates/wallet_wasm/src/unified_kdf.rs:18,33-36,254-276`).
-4. Validate the supplied network frame. Use caller chain ID and account index in R2. Genesis is checked but absent from R2. Address index participates in the Nostr identity. Preview returns public information. Initialization also returns `backup_json` (`crates/wallet_wasm/src/unified_kdf.rs:226-238,574-634`).
+3. For `postfiat-unified-bip39-kdf-v2`, validate the network frame. Derive 32 bytes with HKDF-SHA-384, the existing unified salt and the framed role `postfiat/ML-DSA-65/hardened/v2`, chain binding, account and address indices. Reject indices ≥ 2³¹ and set bit 31 in both big-endian indices. Apply §3.1 to that account input. See `crates/wallet_wasm/src/unified_kdf.rs` · `hardened_signing_child`.
+4. For Option D use `root_wallet_keygen_from_mnemonic` and the same entropy check. Use separate `postfiat/SLH-DSA-root/hardened/v2` and `postfiat/ML-DSA-87/hardened/v2` roles at hardened key index zero. The raw Option D interface takes two distinct 32-byte inputs. Length alone cannot establish randomness.
 
-`unified_bip39_kdf_matches_all_five_golden_vectors` covers empty passphrase at two address indices, `TREZOR`, decomposed Unicode and 24 words at account 2/address 5. The companion test checks preview/init agreement, npub and redaction (`crates/wallet_wasm/src/w3_signing_tests.rs:99-286,288-350`). The packaged test compares composed and decomposed accents and full-width phrase letters. The account screens retain hex creation and restore (§4).
+Appendix [3], [Generating the mnemonic and From mnemonic to seed](https://bips.dev/39/#generating-the-mnemonic), defines the 256/8/264/24 row and PBKDF2. The minimum is local policy. Appendix [2], [CKDpriv, hardened indices](https://bips.dev/32/#private-parent-key--private-child-key), motivates secret-only derivation. This HKDF scheme has no BIP-32 public child operation. Appendix [4], FIPS 204 Algorithms 1 and 6, covers ML-DSA key generation from 32 bytes.
+
+**Recovery compatibility.** A v2 mnemonic derives a different signing address from the historical v1 mnemonic path. Preserve the original version and verify the address before migration. Short phrases are rejected. Existing raw seed and v1 signing backup imports use the original account mapping. See `unified_bip39_kdf_enforces_strength_and_matches_strong_golden_vector` and `option_d_enforces_mnemonic_entropy_and_separates_roles`.
+
+Rust uses `Zeroizing` for normalized phrases, passphrases, HMAC pads, KDF outputs, serialized seed material and owned Option D inputs. `RootBackup`, `EverydayBackup` and `WalletBackupFile` erase their secrets on drop. User-held copies and JavaScript strings remain sensitive.
 
 ### 3.5 Option D authority and recovery
 
@@ -189,7 +195,7 @@ The protocol assigns algorithm 2 and sender epoch fields 10 (binding) and 17 (he
 
 ## 4. Storage, import and unlock
 
-**Three different objects carry recovery material.** A raw seed has no metadata. The SDK backup in §3.1 contains the plaintext seed and derivation metadata. The encrypted files below contain a vault blob and separate clear metadata. Neither client encrypts the entire SDK backup.
+**Three different objects carry recovery material.** A recovery code holds a master seed. The SDK signing backup contains one account seed and metadata. The encrypted vault stores the master seed with authenticated metadata.
 
 | Property | Web | Extension |
 | --- | --- | --- |
@@ -200,7 +206,7 @@ The protocol assigns algorithm 2 and sender epoch fields 10 (binding) and 17 (he
 | V1 unlock candidates in order | Configured chain, legacy chain, recorded `chain_id` | Recorded `chainId`, legacy chain, current chain |
 | Evidence | `wallet-web/src/lib/vault.js` and `wallet-web/src/App.jsx` · `handleUnlock` | `wallet-extension/lib/keystore.js` and `wallet-extension/popup/popup.js` · `unlockBtn` |
 
-**Create or restore from hex.** Web lowercases trimmed input and asks the user to check the derived address. The popup trims and requires lowercase. Both create flows require a seed preview and saved-seed acknowledgement. A prechecked popup box without a pending seed is reset. The original chain and index are required to reproduce an address (`wallet-web/src/components/Onboard.jsx:18-28,48-60,97-108,168-180,209-221`, `wallet-extension/popup/popup.js:163-211,215-247`).
+**Create or restore from a recovery code or legacy hex.** Web lowercases trimmed input and asks the user to check the derived address. The popup trims and requires lowercase. Both create flows require a seed preview and saved-seed acknowledgement. A prechecked popup box without a pending seed is reset. The original chain and index are required to reproduce an address (`wallet-web/src/components/Onboard.jsx:18-28,48-60,97-108,168-180,209-221`, `wallet-extension/popup/popup.js:163-211,215-247`).
 
 **Import a file.** Both clients limit files to 16 KiB before reading JSON. They check the KDF fields and require canonical Base64 for the 16-byte salt, 12-byte IV and 80-byte ciphertext with tag. Web stages `pendingRestore` and saves the verified domain and derived public key on success. The popup validates the optional chain ID, keeps only known fields and requires confirmation to replace a wallet. Both validate the address and account index before reopening. An omitted metadata index defaults to zero. V1 can recover the domain by matching the derived address. V2 requires a match on the authenticated domain alone. Neither client saves a staged replacement until unlock and address verification succeed (`wallet-extension/lib/vault-format.js`, `wallet-extension/lib/keystore.js` · `KeyStore.reopen`, `wallet-web/src/lib/vault.js` · `readVaultBackup` and `reopenVault`).
 
@@ -384,7 +390,7 @@ The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire na
 | W28 | High | PARTIAL | Both wallets use Argon2id, verified migration and a §5.3 vector gate. Low-end device calibration and guaranteed memory erasure remain open. | `wallet-extension/lib/keystore.js`, §8.2, §13 |
 | W29 | Medium | OPEN | Self-verification varies across exports. The packaged checks do not provide a runtime trust anchor for the web origin or full external KAT coverage. | `wallet-web/src/lib/wasm-loader.js:10-31`, `scripts/test-public-artifact-policy:85-86`, §3.3 |
 | W30 | Medium | OPEN | Single-account screens, no delegated v1 sub-seed or watch-only manifest. Option D keygen returns both secrets. No standalone revoke operation identified in the Rust control path. | `wallet-web/src/lib/utils.js:152-156`, `wallet-extension/lib/reviewed-signing.js:196-206`, `crates/wallet_wasm/src/root_account_signing.rs:178-186`, §9 |
-| W31 | Medium | OPEN | Unchecksummed hex, no mnemonic account UI, fixed testnet derivation labels and no complete external multilingual vector suite demonstrated. | `wallet-web/src/components/Onboard.jsx:148-161`, `wallet-extension/popup/popup.js:222-236`, `crates/wallet_wasm/src/unified_kdf.rs:33-36,254-276`, §3.4 |
+| W31 | Medium | PARTIAL | Checksummed recovery and hardened derivation are implemented. The account screens still lack mnemonic discovery and multilingual support. | §3.1, §3.4 |
 
 ## 11. Reproduction
 
@@ -419,8 +425,8 @@ assert.equal(rows.length, 3)
 for (const dir of ['wallet-web/src/wasm', 'wallet-extension/wasm']) {
   const w = await import('./' + dir + '/postfiat_wallet_wasm.js')
   const bytes = readFileSync(dir + '/postfiat_wallet_wasm_bg.wasm')
-  assert.equal(bytes.length, 5931912)
-  assert.equal(digest('sha256', bytes), '4fda4d13c8e0212dd0f735a898781cee026d5fa94c761e60088c45facf13c52b')
+  assert.equal(bytes.length, 6220821)
+  assert.equal(digest('sha256', bytes), '8befd2bd8f5bfca98a1df5bf2e79ea1b65c18d545b1e9738babc806061b2b69a')
   w.initSync({ module: bytes })
   for (const row of rows) {
     const [, byte, network, expectedSeed, expectedHash, address] =
@@ -483,15 +489,7 @@ can be opened with that input.
 | English mnemonic and passphrase | Confirm the intended derivation version and index. A different passphrase can yield a valid but unintended account. | `crates/wallet_wasm/src/unified_kdf.rs` · `bip39_seed64_from_nfkd`, `derive_ml_dsa_master_seed_from_bip39` and `derive_pq_root_seed_from_bip39`. |
 | Appointed everyday key | Check its current appointment, epoch and limits against authenticated chain state before review. | `crates/wallet_wasm/src/root_account_signing.rs` · `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx`. An everyday key cannot recover its root. |
 
-`ML_DSA_BIP39_DEFAULT_CHAIN_ID`, `ML_DSA_BIP39_DEFAULT_PROFILE` and
-`ML_DSA_BIP39_DEFAULT_PATH` are part of the legacy seed preimage. Replacing
-a test-network label in place changes every derived key. The separate PQ
-root path frames chain, genesis and account index. The five golden vectors in
-`crates/wallet_wasm/src/w3_signing_tests.rs` ·
-`unified_bip39_kdf_matches_all_five_golden_vectors` protect those mappings.
-They cannot turn raw hex into a checksummed backup. A 12-word phrase carries
-128 bits of initial entropy and a 15-word phrase 160. Expanding to a 32-byte
-seed cannot increase that entropy without additional independent input.
+The historical v1 mnemonic labels remain in compatibility vectors. Record the KDF version with the recovery information. Expansion of a short input cannot provide additional independent entropy.
 
 ### Automatic upgrade on unlock
 
@@ -510,13 +508,13 @@ a JavaScript reference guarantees memory erasure.
 ## Appendix: Academic Literature & Standards
 
 1. [RFC 9106: Argon2 Memory-Hard Function for Password Hashing and Key Derivation](https://datatracker.ietf.org/doc/html/rfc9106) — Alex Biryukov, Daniel Dinu, Dmitry Khovratovich, Simon Josefsson (2021).
-2. [BIP-32: Hierarchical Deterministic Wallets](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki) — Pieter Wuille (2012).
-3. [BIP-39: Mnemonic Code for Generating Deterministic Keys](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) — Marek Palatinus, Pavol Rusnak, Aaron Voisine, Sean Bowe (2013).
-4. [FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf) — National Institute of Standards and Technology (NIST) (2024).
+2. [BIP-32: Hierarchical Deterministic Wallets](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki) — Pieter Wuille (2012), [CKDpriv, hardened child](https://bips.dev/32/#private-parent-key--private-child-key).
+3. [BIP-39: Mnemonic Code for Generating Deterministic Keys](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) — Marek Palatinus, Pavol Rusnak, Aaron Voisine, Sean Bowe (2013), [Generating the mnemonic, 256-bit row and seed derivation](https://bips.dev/39/#generating-the-mnemonic).
+4. [FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf) — National Institute of Standards and Technology (NIST) (2024), Algorithms 1 and 6.
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] Argon2id prices password guesses in memory and time | V2 uses the RFC 9106 second recommended profile and authenticates the header | `wallet-extension/lib/keystore.js`, `wallet-web/src/lib/vault.js`, §8.2 | Old exported files retain PBKDF2. Device calibration and guaranteed erasure remain open. |
-| [2] Derivation trees distinguish watching, signing and hardened children | Separate appointed keys by authorization rather than elliptic-curve child derivation | `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx` | No BIP-32 extended public key, watch-only tree or delegated v1 subtree |
-| [3] Checksum entropy and derive the seed from normalized inputs | Support English derivation helpers and fixed versioned inputs | `unified_kdf.rs` · `bip39_seed64_from_nfkd` | Default hex restore has no mnemonic checksum or account discovery |
-| [4] ML-DSA verification applies to exact message bytes, parameter set and context | Separate legacy ML-DSA-65 and appointed ML-DSA-87 paths | `crates/wallet_wasm/src/lib.rs` · `wallet_sign_transfer_fields` and `root_account_signing.rs` · `root_wallet_sign_transfer_fields` | A signature cannot certify review, adequate seed entropy, erasure or module validation |
+| [2] Hardened secret children | Role-separated HKDF and child-only signing backup | `crates/wallet_wasm/src/unified_kdf.rs` · `hardened_signing_child` | No watch-only extended keys |
+| [3] Entropy and checksum | Enforce 24 English words before PBKDF2 and checksum new exports | `bip39_seed64_from_nfkd`, `recovery_code`, `backup_checksum` | Historical raw imports have no checksum |
+| [4] Key generation and seed custody | ML-DSA-65 and ML-DSA-87 use distinct secret domains and zeroizing inputs | `crates/wallet_wasm/src/root_account_signing.rs` · `option_d_inputs`, `crates/rpc_sdk/src/root_accounts.rs` | Input randomness and JavaScript erasure cannot be proven |

@@ -8385,6 +8385,8 @@ fn apply_vault_bridge_burn_to_redeem(
                 format!("asset `{}` does not exist", operation.asset_id),
             )
         })?;
+    crate::shielded_funding::check_burn(genesis, &family_asset.code, operation, block_height)
+        .map_err(|reason| ("shielded_funding_venue_refused", reason.into()))?;
     let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (

@@ -1338,6 +1338,7 @@ fn fuzz_pruned_external_lane(
         release_window_blocks: 2,
         release_cap_bps: 10_000,
         policy: postfiat_types::GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),

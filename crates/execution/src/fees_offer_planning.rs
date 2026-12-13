@@ -354,6 +354,7 @@ pub fn nft_transaction_state_expansion_fee(
     transaction: &SignedNftTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        NftTransactionOperation::NftOffer(op) if matches!(op.action, postfiat_types::NftOfferAction::Create { .. }) => NFT_STATE_EXPANSION_FEE,
         NftTransactionOperation::NftMint(operation) => {
             let nft_id = match nft_id(
                 &transaction.unsigned.chain_id,

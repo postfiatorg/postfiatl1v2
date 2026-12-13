@@ -47,8 +47,7 @@ and `scripts/test-productionization-closure-table:43-57`.
 
 **Before tagging**, require the actual official fork test on the exact post-merge
 revision. A green warning-only job is insufficient. Sign an annotated tag on
-the reviewed `main` commit. The tag trigger checks neither ancestry nor review
-(`.github/workflows/release-build.yml:12-19`). See the [publication policy, `docs/release-process.md:252-257`](https://github.com/postfiatorg/postfiatl1v2/blob/c845b063211e3fe728813d6d34cfa17b9f028632/docs/release-process.md#L252-L257).
+the reviewed `main` commit. The `source` job checks protected tag status and main ancestry. Confirm the required review and bypass settings independently. See the [publication policy, `docs/release-process.md:252-257`](https://github.com/postfiatorg/postfiatl1v2/blob/c845b063211e3fe728813d6d34cfa17b9f028632/docs/release-process.md#L252-L257).
 
 ### Publication checks
 
@@ -435,9 +434,15 @@ current validity or sequence freshness (`crates/node/src/release_upgrade.rs:847-
 
 ## Upgrade and recovery
 
-First [verify build provenance](#verify-build-provenance) and select the
-verified local binary as `CANDIDATE`. Neither `postfiat-node upgrade` nor
-`scripts/verify-release` invokes this separate check automatically.
+**Required candidate verification.** Use a trusted Python 3 and GitHub CLI on the upgrade host. Supply `--binary-file` for `--check` and put `provenance.json` beside the local binary. For a downloaded binary, apply fetches attestation evidence through GitHub CLI. Missing tools, absent evidence and policy failures stop candidate admission before service shutdown. An already installed release can return current without admitting a candidate.
+
+Appendix [1], [Source requirements, Basics and Level 1](https://slsa.dev/spec/v1.2/source-requirements#basics), guides the source gate. `.github/workflows/release-build.yml` · `source` checks the protected tag, peeled commit and ancestry. Only `attest` has OIDC and attestation write permissions. It requires `source` and `bundle` and runs `actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8`. The read-only `verify` job checks the eight subjects before publication. These checks do not certify a SLSA level.
+
+For Appendix [1], [Verifying artifacts, steps 1 and 2](https://slsa.dev/spec/v1.2/verifying-artifacts#how-to-verify), require both the v3 threshold ML-DSA-65 signatures and platform-signed provenance for the same SHA-256. The signed release ID and full revision select the expected tag and commit. `scripts/verify-release-provenance` calls `gh attestation verify` with the GitHub OIDC issuer, repository, signer workflow, source and signer revisions, tagged push and hosted runner policy. It checks the verified in-toto statement, builder, invocation and architecture-specific subject.
+
+* `scripts/verify-release` invokes that policy after signature and ELF validation. For first installation add `--install-to /opt/postfiat/bin/postfiat-node` with a trusted existing parent directory. The installer rehashes a private staged copy and links it without overwriting a node.
+* `crates/node/src/release_upgrade.rs` · `execute_upgrade` invokes `UpgradeSystemHooks::verify_provenance` with the embedded policy, then `install_checked` rehashes before replacement. See `provenance_failure_precedes_service_stop` and `python/tests/test_release_provenance.py`.
+* `python/postfiat_ops/safe_rollout.py` · `verify_release_candidate` authenticates the binary before local execution, canary backup and copy. Stage the public `release-manifest.json` and `provenance.json` beside it. Provision the independent `/etc/postfiat/release-keyset.json` on the rollout host. `ops/devnet-2/train-a-r9/{stage,roll}.sh` applies the same admission check. Retain deployment bindings separately.
 
 Use the trusted installed node. Check the actual data, guard, binary, unit,
 RPC and backup paths first. Defaults name validator-0. Keep the same backup directory across upgrades. Use the same manifest and candidate for both steps.
@@ -457,7 +462,7 @@ over HTTPS with at most five HTTPS redirects. The manifest limit is 1 MiB. See `
 | Serialize | Take a nonblocking lock. Check mode reports unfinished work. Apply recovers an existing journal first. | `crates/node/src/release_upgrade.rs:585-616`, `crates/node/src/release_upgrade.rs:2184-2225` |
 | Anti-rollback | Verify the pinned keyset and current manifest. Lower `release_sequence` fails. Equal sequence with another ID fails. Equal sequence and ID returns up to date before the probe or file comparison. A missing `installed-release.json` supplies no floor. | `crates/node/src/release_upgrade.rs:563-582`, `crates/node/src/release_upgrade.rs:2316-2370` |
 | Preflight | Reject chain or genesis mismatch. Apply requires a responding RPC. Check can continue without it. Isolate signer guard from data and backups. Require free space of twice data size plus candidate size plus 512 MiB. | `crates/node/src/release_upgrade.rs:2376-2413`, `crates/node/src/release_upgrade.rs:1354-1375`, `crates/node/src/release_upgrade.rs:2423-2474` |
-| Candidate | Check size and SHA-256 of a supplied file. Only apply downloads a missing candidate. Check can report current by revision prefix or installed file match. | `crates/node/src/release_upgrade.rs:2476-2543`, `crates/node/src/release_upgrade.rs:2545-2588` |
+| Candidate | Enforce size, SHA-256 and SLSA verification for new candidates. Only apply downloads. | `crates/node/src/release_upgrade.rs` · `execute_upgrade`, `verify_provenance` |
 | Replace | Journal, stop units, back up chain state, prior binary and any configured prior manifest. Write `backup-manifest.json` last. Replace binary and configured manifest in separate atomic operations, then restart. | `crates/node/src/release_upgrade.rs:2627-2699`, `crates/node/src/release_upgrade.rs:1819-1873`, `crates/node/src/release_upgrade.rs:2747-2778` |
 | Commit | Require active units, revision prefix of at least eight characters, height at least the prior height and protected socket signing if used before or after. Persist sequence before clearing the journal. | `crates/node/src/release_upgrade.rs:535-537`, `crates/node/src/release_upgrade.rs:2784-2859` |
 
@@ -610,13 +615,13 @@ or a change to self-hosted runners.
 
 | Area | Baseline limit | Evidence required for promotion |
 |---|---|---|
-| Source | Manual merge discipline | Protect `main` and release refs, enforce required checks and independent review, prevent bypass and verify a Source Verification Summary Attestation (VSA) issued by source control for the exact revision, including history, provenance and continuous controls. |
+| Source | Protected tag and main ancestry gate | Protect `main` and release refs, enforce required checks and independent review, prevent bypass and verify a Source Verification Summary Attestation (VSA) issued by source control for the exact revision, including history, provenance and continuous controls. |
 | Build L3 | Repository-controlled attestation job | Require an isolated, ephemeral builder and trusted control plane. Bind OIDC identity to the approved issuer, repository, workflow and ref. Keep signing authority and provenance generation outside tenant steps. Check every subject at release approval, first install and upgrade. Reject unsigned or untrusted provenance. |
 | Custody | One holder can satisfy quorum | Demonstrate hardware-backed 2-of-3 signing across three independent holders and separate devices. Exercise rotation and loss of one holder. |
 | Build environment | Container pinned for node compilation only | Archive all inputs and record compiler, LLVM, linker, sysroot, flags, features, dependency hashes and exact invocation. |
 | Reproduction | Same-provider binary comparison and path-tested SBOM | Vary paths, clock, locale, timezone and umask across independent builders. Require byte equality for all five outputs and `SHA256SUMS`, with signed rebuild results tied to the revision and environment digest. Publish the signed results with the tag. |
 | Consensus | Both targets replay, only x86_64 runs local chains | Require native aarch64 local-chain parity. Compare roots and receipts with a separately trusted reference. |
-| Deployment | Separate fleet publisher and installer | Qualify `postfiat-node upgrade` on fleet validators with the same v3 and provenance checks. Retain host binding checks. Prove canary recovery, signer continuity, snapshot migration and fleet convergence. |
+| Deployment | Public candidate check and separate fleet publisher | Qualify `postfiat-node upgrade` on fleet validators with the same v3 and provenance checks. Retain host binding checks. Prove canary recovery, signer continuity, snapshot migration and fleet convergence. |
 | Recovery | Normal rotation assumes a trustworthy quorum | Exercise the compromise procedure below with independent operators and retain redacted recovery evidence. |
 
 For Build L3 require an in-toto Statement v1 binding each artifact name and SHA-256 to the
@@ -688,10 +693,10 @@ They supply no build-platform attestation.
 
 ## Appendix: Academic Literature & Standards
 
-1. [SLSA: Supply-chain Levels for Software Artifacts (v1.2)](https://slsa.dev/spec/v1.2/) — OpenSSF / SLSA Community (2025).
+1. [SLSA: Supply-chain Levels for Software Artifacts (v1.2)](https://slsa.dev/spec/v1.2/) — OpenSSF / SLSA Community (2025). See [Source requirements, Basics](https://slsa.dev/spec/v1.2/source-requirements#basics) and [Verifying artifacts, steps 1–2](https://slsa.dev/spec/v1.2/verifying-artifacts#how-to-verify).
 2. [Reproducible Builds: Verifiable Paths from Source to Binary](https://reproducible-builds.org/docs/) — Reproducible Builds Project (2024).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] Provenance identifies the builder, inputs, invocation and output subject | Separate release approval from build identity and verify both against a digest | `.github/workflows/release-build.yml` and `verify_release_manifest_v3` | Upgrade and fleet automation lack integrated provenance enforcement |
+| [1] Source history and builder-authenticated output | Protected release ref, OIDC SLSA v1, threshold approval and digest verification | `.github/workflows/release-build.yml` · `source/attest/verify`, `scripts/verify-release`, `crates/node/src/release_upgrade.rs:395-435` | External branch administration, live signing and independent builder assurance require separate evidence |
 | [2] Independent parties can reproduce identical bytes from declared inputs | Pin dependencies, compare per-target binaries and isolate archive variation | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs`, `scripts/release-assemble` | Independent rebuild certification and complete input archival remain open |

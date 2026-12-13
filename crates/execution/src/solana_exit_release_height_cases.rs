@@ -78,6 +78,7 @@ mod release_height_cases {
             compatibility.solana_exit_open_height = Some(0);
         }
         let operation = VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: ledger.trustlines[0].account.clone(),
             issuer: ledger.nav_assets[0].issuer.clone(),
             asset_id: ledger.nav_assets[0].asset_id.clone(),

@@ -1,18 +1,10 @@
 # Phase 2 design — ERC-20 PFT on Base into native PFT at genesis
 
-**Source review at `db159c4e1`.** The lock and release paths exist. A configured
-committee attests the source checkpoint. A destination release draws on a
-genesis reserve. This document establishes neither deployment nor independent
-verification of Base finality. The October proposal remained below its
-research lock threshold. This update records implementation behavior only.
+**Implementation scope.** Base ingress requires committee evidence and a finalized L1 seal. New lanes pin the bonded lock and seal deployments. Existing unconfigured lanes fail closed on release. Deployment, bootstrap authenticity and research lock remain separate decisions.
 
 ## 1. What a holder receives
 
-A holder locks Base tokens for a named Post Fiat recipient. A submitter supplies
-a checkpoint certificate and receipt proof. Only an accepted, finalized Post
-Fiat release changes the recipient's native balance. The Base transaction can
-succeed while delivery remains pending indefinitely. There is no timeout
-allowing the depositor to reclaim a lock unilaterally.
+A depositor requests a lock for a named Post Fiat recipient. Until commit, the deposit has a deadline and a permissionless refund. After commit, a submitter supplies a checkpoint certificate, a receipt and the L1 evidence in §4. Only finalized destination execution delivers native PFT.
 
 ## 2. Units and accounting
 
@@ -36,7 +28,16 @@ pays those 30, its outstanding balance is 100 against 70 net released.
 A fabricated 10-atom release after payout could satisfy the reserve check
 while breaking backing.
 
-## 3. The lock contract on Base
+## 3. Bonded intake on Base
+
+Pin the deployed `crates/pft-token-contracts/src/BondedPFTLock.sol` address and runtime hash. Use separate operator and export guardian accounts. For Appendix [1]'s cross-ledger trust boundary and Appendix [3]'s [transfer and transferFrom](https://eips.ethereum.org/EIPS/eip-20#transferfrom), enforce the following accounting.
+
+* `postBond` funds liquid collateral. Each request reserves one bond atom per token atom and moves tokens to `PendingPFT`. A request ID cannot unlock native PFT. The operator can withdraw only free bond.
+* Before 24 hours, only the operator can `commit` the exact recipient. This consumes the request, moves the tokens to backing, frees collateral and emits a unique `Locked` nonce. The transfer source is the escrow. `lockRecord` preserves the original depositor for the watcher.
+* From the deadline anyone may call `refund(id)`. Transfer only to the original holder, slash the reservation into permanently excluded funds and pause new requests and commits. Other refunds remain callable. The timeout takes effect on chain when exercised.
+* `freezeExports` independently stops Base payouts. On Post Fiat, `BaseSettlement.export_freeze_height` stops exports independently of ingress. No emergency action grants a withdrawal right over backing.
+
+### Historical PFTLockV1
 
 `crates/pft-token-contracts/src/PFTLockV1.sol` binds an immutable token,
 runtime code hash, verifier and amount limits. The constructor requires code
@@ -76,14 +77,13 @@ the selected height and rejects a mismatch or a regressed observed head
 · `observe_refuses_chain_finality_depth_code_and_lane_mismatches` and
 `sign_re_observes_refuses_non_members_and_never_signs_two_checkpoints_of_one_block`.
 
-The head, block and root are committee assertions. Depth arithmetic alone
-cannot demonstrate L1 data availability, canonical OP derivation, finalized
-Ethereum inclusion or resolution of a disputed output. An observer policy
-for stronger assurance would derive Base from finalized L1 inputs under
-pinned rollup configuration, compare the execution header and receipts root
-across independent clients and withhold signatures on disagreement. A claim
-based on an output proposal would also need the applicable dispute and
-settlement checks. Those checks are absent from this destination verifier.
+**Mandatory L1 settlement.** The certificate is an input to `execute_external_lane_release`, never sufficient for credit. Supply `--finality-file` to `external-lane-lock-proof`. The signed operation commits to the witness. Missing settlement policy, witness or trusted L1 root rejects ingress on 8453 and 84532.
+
+1. Pin final Ethereum receipts roots for historical imports or, on mainnet, a beacon bootstrap and SP1 verification key in genesis. `crates/execution/src/base_finality.rs` · `l1_root` verifies a beacon transition from that anchor. An RPC head cannot update the anchor.
+2. Verify receipt-trie inclusion of `OutputSealed` from the pinned Ethereum or Sepolia `BaseOutputSeal` address. Its immutable registry must be Base's canonical registry. Appendix [2], [AnchorStateRegistry, isGameClaimValid](https://specs.optimism.io/fault-proof/stage-one/anchor-state-registry.html#isgameclaimvalid), covers game registration, respect, exclusions, resolution and the review delay. `crates/pft-token-contracts/src/BaseOutputSeal.sol` · `record` also requires defender victory and at least seven days from creation. This local minimum supplements the registry delay.
+3. Reconstruct Appendix [2]'s [v0 output commitment](https://specs.optimism.io/protocol/proposals.html#l2-output-commitment-construction) from zero version, execution state root, message-passer storage root and L2 header hash. Verify output height and up to 256 parent links back to the certified lock block. Require its exact hash and receipts root. Only single-chain v0 games qualify.
+
+See `crates/execution/src/external_lane_release.rs` · `external_lane_l1_seal_rejects_depth_only_forgery_and_early_games` and `external_lane_export_freeze_is_independent_of_ingress`, plus `crates/pft-token-contracts/test/BondedPFTLock.t.sol`.
 
 ### 4.1 The bridge committee and its lifecycle
 
@@ -112,7 +112,7 @@ are separate concerns.
 `floor(reserved_atoms × cap_bps / 10,000)` using a widened product.
 `ExternalLaneReleaseCaps::cap_bps_at` selects the applicable value.
 `EXTERNAL_LANE_RELEASE_CAP_RAISE_DELAY_WINDOWS` is seven. A zero effective cap
-stops releases and also blocks export on the gated path. It does not unlock Base
+stops ingress. Only legacy lanes without settlement still couple exports to that cap. It does not unlock Base
 funds. At 200 basis points on 1,000 atoms, a window admits at most 20 atoms.
 An attempted 21-atom release cannot be split by the verifier into partial claims.
 
@@ -146,7 +146,8 @@ deltas after `safeTransfer`. This export path is separate from lock cancellation
 
 | Observation | Safe response |
 | --- | --- |
-| Lock exists, no certificate | Retain the original receipt. Wait for the active committee. A second lock has a new nonce and creates a second obligation. |
+| Pending and timed out | Call `refund` even during a pause. Confirm the original holder received the token balance. |
+| Committed lock, no certificate | Retain the original receipt. Wait for the active committee. A second lock has a new nonce and creates a second obligation. |
 | Cap exhausted or committee moved | Recheck effective policy and nonce before resubmitting. Rebuild the certificate after a move. |
 | Recipient unusable or quorum unavailable | Record the unresolved obligation. There is no generic refund proof, forced rotation or unilateral beneficiary edit. |
 | Source proof disputed | Suspend intake and reconcile finalized ledgers. A timer alone cannot establish non-release. |
@@ -164,13 +165,7 @@ acceptance rules. They cannot certify the integrity of a quorum's observations.
 
 ## 9. Risks
 
-A colluding quorum can certify a fabricated root. A withholding quorum can
-strand genuine locks. Correlated control over the observer, signers and
-emergency governance weakens all three defenses. No automatic slashing,
-independent emergency veto, optimistic challenge period or verified OP light
-client is implied. A future refund requires mutual exclusion between a
-finalized destination cancellation and every later release, plus a source
-verifier consuming the cancellation exactly once.
+A withholding quorum can delay an already committed lock. Only pending deposits have a unilateral timeout. Refunding committed backing by elapsed time could pay twice. The bond covers intake failures and does not penalize downstream withholding. Registry governance, correct genesis pins, a functioning proof service and independent guardian custody remain assumptions.
 
 ## Corrections (2026-11-06)
 
@@ -182,12 +177,12 @@ in §2 remains conditional even after successful deployment.
 
 ## Appendix: Academic Literature & Standards
 
-1. [SoK: Communication Across Distributed Ledgers](https://eprint.iacr.org/2019/1128) — Alexei Zamyatin et al. (2021).
-2. [OP Stack / Base Fault Proofs & L1 Settlement Architecture](https://specs.optimism.io/) — Optimism Collective (2024).
-3. [EIP-20: Token Standard](https://eips.ethereum.org/EIPS/eip-20) — Fabian Vogelsteller, Vitalik Buterin (2015).
+1. [SoK: Communication Across Distributed Ledgers](https://eprint.iacr.org/2019/1128) — Alexei Zamyatin et al. (2021), [Theorem 1, asynchronous communication with misbehaving nodes](https://www.pure.ed.ac.uk/ws/portalfiles/portal/443773307/ZamyatinEtalFC2021SoKCommunicationAcrossDistributedLedgers.pdf).
+2. [OP Stack / Base Fault Proofs & L1 Settlement Architecture](https://specs.optimism.io/) — Optimism Collective (2024). See [L2 output commitment construction](https://specs.optimism.io/protocol/proposals.html#l2-output-commitment-construction) and [isGameClaimValid](https://specs.optimism.io/fault-proof/stage-one/anchor-state-registry.html#isgameclaimvalid).
+3. [EIP-20: Token Standard](https://eips.ethereum.org/EIPS/eip-20#transferfrom) — Fabian Vogelsteller, Vitalik Buterin (2015).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] A destination needs authenticated source state and replay protection | Release once per lane nonce from reserved supply | `verify_external_lane_lock` and `ExternalLaneState::check_release_within` | Authenticity and progress depend on the committee |
-| [2] Distinguish L2 observation from L1-derived settlement | Certify a receipts root and check declared head distance | `crates/execution/src/external_lane_release.rs:167-276` | No independent L1 derivation or dispute verification |
+| [1] Authenticated source and progress | Bonded pending deposits, slash, refund and pause | `BondedPFTLock.sol` · `lock`, `commit`, `refund` | Post-commit liveness depends on quorum |
+| [2] L1-derived settlement | Mature valid game, sealed output and verified ancestry | `crates/execution/src/base_finality.rs:77` and `external_lane_release.rs:572` | Requires trusted registry and Ethereum bootstrap |
 | [3] Handle token transfer outcomes and allowances | Pin token code and verify actual balance changes | `PFTLockV1._pullAndRecord` and `release` | Six decimals are specific to `PFTToken`, and ERC-20 success cannot establish bridge finality |
