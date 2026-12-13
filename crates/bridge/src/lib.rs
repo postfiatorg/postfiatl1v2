@@ -3977,7 +3977,9 @@ fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
 
 pub mod quorum;
 pub use quorum::*;
+pub mod ethereum_beacon;
 mod ethereum_checkpoint;
+pub mod ethereum_state;
 mod handoff_digest;
 pub use handoff_digest::pftl_uniswap_handoff_digest_v2;
 mod ethereum_receipt;

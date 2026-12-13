@@ -46,8 +46,23 @@ def main() -> None:
                 + (f" (sources of: {', '.join(users)})" if users else "")
             )
 
-    if len(systems) != 9:
-        raise SystemExit("proof inventory must classify exactly nine proof systems")
+    if len(systems) != 10:
+        raise SystemExit("proof inventory must classify exactly ten proof systems")
+    beacon = systems["Ethereum mainnet Beacon header updater"]
+    if (
+        beacon["proof_system_id"] != "sp1-ethereum-mainnet-beacon-v1"
+        or beacon["domain"] != "postfiat.ethereum.mainnet.beacon.v1"
+        or [(field["name"], field["bytes"]) for field in beacon["public_values"]]
+        != [
+            ("prior_slot", 8), ("prior_beacon_root", 32), ("prior_sync_committee_root", 32),
+            ("slot", 8), ("beacon_root", 32), ("sync_committee_root", 32),
+            ("block_number", 8), ("state_root", 32), ("receipts_root", 32), ("parent_hash", 32),
+        ]
+        or any(not field.get("binding") for field in beacon["public_values"])
+        or any(path not in document["source_hashes"] for path in beacon["sources"])
+    ):
+        raise SystemExit("Ethereum Beacon header journal or source inventory mismatch")
+
     expected_layouts = {
         "AssetOrchard swap": (28, "ASSET_ORCHARD_PUBLIC_INSTANCE_LEN: usize = 28"),
         "AssetOrchard private egress": (

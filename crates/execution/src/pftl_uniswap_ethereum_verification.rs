@@ -627,6 +627,54 @@ pub(crate) fn verify_return_import(
     Ok(())
 }
 
+/// Expected fields come from route and packet state, never from the proof.
+pub enum ExpectedNavcoinEvent<'a> {
+    Consumption(&'a postfiat_bridge::PacketConsumedEventV2),
+    Cancellation(&'a postfiat_bridge::PacketCancelledEventV2),
+    Return(&'a postfiat_bridge::ReturnBurnedEventV2),
+}
+
+/// Verify V2 evidence against a retained Ethereum header. This does not
+/// authorize a balance change, mark the packet spent or accept a certificate.
+pub fn verify_beacon_navcoin_event(
+    registry: &crate::ethereum_beacon::BeaconHeaderRegistry,
+    block_number: u64,
+    proof: &postfiat_bridge::EthereumReceiptProofV1,
+    log_index: usize,
+    expected: ExpectedNavcoinEvent<'_>,
+) -> Result<(), ExecutionError> {
+    let header = registry.get_header(block_number).ok_or((
+        "unknown_ethereum_finalized_header",
+        "requested Ethereum block is not retained".into(),
+    ))?;
+    let log = header
+        .verify_receipt_log(proof, log_index)
+        .map_err(external_proof_error)?;
+    let matches = match expected {
+        ExpectedNavcoinEvent::Consumption(event) => {
+            decode_packet_consumed_event_v2(&log, event.controller).map_err(external_proof_error)?
+                == *event
+        }
+        ExpectedNavcoinEvent::Cancellation(event) => {
+            event.cancelled_block_height == block_number
+                && postfiat_bridge::decode_packet_cancelled_event_v2(&log, event.controller)
+                    .map_err(external_proof_error)?
+                    == *event
+        }
+        ExpectedNavcoinEvent::Return(event) => {
+            decode_return_burned_event_v2(&log, event.controller).map_err(external_proof_error)?
+                == *event
+        }
+    };
+    if !matches {
+        return Err((
+            "pftl_uniswap_ethereum_event_binding_mismatch",
+            "finalized Ethereum log differs from expected NAVCoin event".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn verified_external_log(
     genesis: &Genesis,
     committee: &EthereumAuthority<'_>,

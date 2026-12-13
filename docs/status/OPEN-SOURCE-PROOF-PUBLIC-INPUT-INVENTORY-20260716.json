@@ -119,7 +119,13 @@
     "crates/types/src/market_nav_asset_types.rs": "115ec40b7c46805fb7e72d2da5f00ef00ed0160fb62985e9028c30f1e57999cd",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "ab4e95d8cabb6c733ced6ef3504851dd11bb8ed432f248519f4a123506b8ab33"
+    "crates/node/src/execution_actions.rs": "ab4e95d8cabb6c733ced6ef3504851dd11bb8ed432f248519f4a123506b8ab33",
+    "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
+    "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
+    "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
+    "programs/ethereum-beacon-header/src/main.rs": "6e90e15699ac1b4dfc3d676fb7db538109e16905ffca35f0629cc48e15819779",
+    "crates/bridge/src/ethereum_beacon.rs": "e0dc853b98aaec35c6765455ad696b0c1b43b0a7121a885db3da6e3b318c1cbb",
+    "crates/execution/src/ethereum_beacon.rs": "22bc22c76411210f1c48956e3caf4e2f0dca10077db2a4b48b1c47a5af24a658"
   },
   "systems": [
     {
@@ -1611,6 +1617,74 @@
       "proof_system_id": "postfiat.debug-proof.v1",
       "reachability": "used by bench_harness and the legacy privacy crate; live legacy Mint/Spend creation and admission are disabled, so it is not a supported production privacy proof",
       "residual_gate": "remove from a production binary profile or keep compile-time unreachable from every live mutation endpoint"
+    },
+    {
+      "name": "Ethereum mainnet Beacon header updater",
+      "status": "Standalone guest and verifier. No release key, proof or route activation recorded.",
+      "proof_system_id": "sp1-ethereum-mainnet-beacon-v1",
+      "program": "programs/ethereum-beacon-header",
+      "sources": [
+        "programs/ethereum-beacon-header/Cargo.toml",
+        "programs/ethereum-beacon-header/Cargo.lock",
+        "programs/ethereum-beacon-header/src/lib.rs",
+        "programs/ethereum-beacon-header/src/main.rs",
+        "crates/bridge/src/ethereum_beacon.rs",
+        "crates/execution/src/ethereum_beacon.rs"
+      ],
+      "domain": "postfiat.ethereum.mainnet.beacon.v1",
+      "encoding": "ASCII domain followed by fixed-width fields in order. Integers are big-endian.",
+      "public_values": [
+        {
+          "name": "prior_slot",
+          "bytes": 8,
+          "binding": "Current anchor slot"
+        },
+        {
+          "name": "prior_beacon_root",
+          "bytes": 32,
+          "binding": "Current finalized Beacon header"
+        },
+        {
+          "name": "prior_sync_committee_root",
+          "bytes": 32,
+          "binding": "Current authenticated sync committee"
+        },
+        {
+          "name": "slot",
+          "bytes": 8,
+          "binding": "Strictly newer finalized slot"
+        },
+        {
+          "name": "beacon_root",
+          "bytes": 32,
+          "binding": "New finalized Beacon header"
+        },
+        {
+          "name": "sync_committee_root",
+          "bytes": 32,
+          "binding": "Committee after the verified transition"
+        },
+        {
+          "name": "block_number",
+          "bytes": 8,
+          "binding": "Strictly newer execution block"
+        },
+        {
+          "name": "state_root",
+          "bytes": 32,
+          "binding": "Execution account trie root"
+        },
+        {
+          "name": "receipts_root",
+          "bytes": 32,
+          "binding": "Execution receipt trie root"
+        },
+        {
+          "name": "parent_hash",
+          "bytes": 32,
+          "binding": "Authenticated link to preceding execution headers"
+        }
+      ]
     }
   ],
   "verdict": {

@@ -5,6 +5,8 @@
 A bridge transfer changes two ledgers. To decide whether to credit value, the receiving ledger needs to know
 which source state it can trust, what happened in that state and whether the transfer has already settled.
 
+**V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. They run independently of the historical transaction dispatcher. The activation gates in §8 still apply.
+
 ## Terminology & Notation
 
 | Term | Meaning in this specification |
@@ -78,7 +80,7 @@ Even a correct inclusion proof will then authenticate only what those signers co
 
 Ethereum accepts a V2 export under `TRUSTLESS_FINALITY` without asking a separate external committee to attest the export.
 This still relies on PFTL consensus, the starting authority, the program and the verifier.
-When PFTL confirms consumption, refunds a cancelled export or imports a return, it relies on `BFT_CHECKPOINT`. A round trip therefore depends on **both** trust models.
+When current dispatch confirms consumption, refunds a cancelled export or imports a return, it relies on `BFT_CHECKPOINT`. A round trip therefore depends on **both** trust models.
 
 These labels apply to the NAVCoin route. They do not classify every pfUSDC transfer. Strict V1 accepts only `CONTROLLED` or `BFT_CHECKPOINT`. V2 requires the two directional classes above,
 starts with live value disabled and can enable it at epoch advance (`crates/execution/src/pftl_uniswap_ethereum_verification.rs:82-119,121-161,178-274,630-665`).
@@ -109,9 +111,41 @@ PFTL makes different implementation choices, so the paper's guarantees and bench
 | PFTL design choice | Benefit and cost |
 | --- | --- |
 | Run Rust on the general-purpose SP1 RISC-V zkVM in place of bespoke deVirgo/Gnark circuits. | The guest can express source checks directly, including ML-DSA-65 verification for PFTL finality. The receiver relies on the SP1 stack. |
-| Combine finality and asset checks in a single v1 statement. | The receiver checks one proof per submission, even when Solana aggregates internal proofs. This repeats proving work, ties key changes to assets and creates contention on shared anchors. |
+| Combine finality and asset checks in a single v1 statement. | The legacy receiver checks one proof per submission, even when Solana aggregates internal proofs. This repeats proving work, ties key changes to assets and creates contention on shared anchors. |
 | Use the Groth16 wrapper even for native ingress. | A common succinct verifier carries a trusted setup dependency. |
 | Enforce reserve pricing, caps and pauses in consensus. | These rules limit exposure independently of the relay while retaining operator authority. |
+
+### V2 shared Ethereum headers and native application proofs
+
+The V2 verifier implements the split in zkBridge Protocol 2. An updater proves a Beacon transition independently of any token, route or deposit. Applications can reuse a retained finalized execution header without advancing the anchor. A competing update can invalidate an updater proof, but cannot invalidate a read against a still-retained block.
+
+**Update.** `programs/ethereum-beacon-header/src/lib.rs` pins Ethereum mainnet genesis and forks, rejects contract storage and reconstructs the Helios store with only the finalized header and current sync committee. It verifies up to eight updates and a finality update, including BLS signatures and execution payload inclusion. The guest publishes the two anchors and the execution block number, state root, receipts root and parent hash from the same finalized payload. Each anchor includes the slot, Beacon root and sync committee root.
+
+**Commit.** `BeaconHeaderRegistry::update` in `crates/execution/src/ethereum_beacon.rs` reconstructs the 283-byte public journal with its own prior anchor. It checks the bounded Groth16 proof under the configured program key before updating the registry. Both slot and execution height must strictly increase. Replays, overwrites and stale proofs fail. A bounded ordered map evicts the oldest entry while retaining the latest anchor. Bootstrap values alone never authorize reads.
+
+**Batch.** One proof covers up to 256 consecutive execution blocks. For example, if the last stored block is 100 and the next finalized payload is 132, the relayer supplies execution headers 131 down to 101. Starting from the proof-bound parent hash, `verify_parent_header` checks Keccak-256 of each full RLP header and requires consecutive numbers. This authenticates both trie roots at every intermediate block, including a cancellation in block 107. The slot identifies the finalizing checkpoint. The cancellation has its own execution height and time. No second header proof or committee vote is needed for that event.
+
+The registry rejects missing or reordered headers, batches that exceed retention, and gaps over 256 blocks. Larger gaps require an earlier finalized checkpoint first. A header is bounded to 4 KiB. The batch is installed atomically after all checks. `state_commitment()` hashes a domain, the pinned key, capacity, current anchor, height and all retained entries in ascending height order. Replicated-state integration must bind this commitment and enforce a retention window covering the full claim and refund horizon.
+
+**Read.** `get_header(block_number)` resolves only the requested retained block. The following consumers require no external checkpoint committee.
+
+| Consumer | Native check | Authorization boundary |
+| --- | --- | --- |
+| Vault or token | `FinalizedHeader::verify_account` and `VerifiedAccount::verify_storage` in execution and `crates/bridge/src/ethereum_state.rs` authenticate the two secure trie keys described in §3.1. They decode the included account and derive its storage root directly. | Use authorized contracts, code hashes and independently derived layout keys. Inclusion alone cannot authorize a credit. |
+| NAVCoin | `verify_beacon_navcoin_event` in `crates/execution/src/pftl_uniswap_ethereum_verification.rs` authenticates a successful receipt by RLP transaction index under the retained receipts root. It checks the expected controller and every V2 consumption, cancellation or return field. Cancellation must match the containing block. | Derive expected values from route and packet state. Keep deadline, replay, burn ID, supply and accounting checks in settlement. A missing header fails without a certificate fallback. |
+
+**Evidence and limits.** The native guest test checks Ethereum slot 14,861,312 and block 25,624,516 from the archived mainnet witness and rejects either substituted payload root. Bridge tests authenticate both contracts and all six slots. Execution tests exercise all three event types, conflicting updates and eviction. Successful registry transition tests isolate the proof boundary. No production proof or deployed key is claimed.
+
+#### Settlement rules for activation
+
+The header updater and readers are implemented as standalone code. The following rules govern their integration. Current USDC proposals still use §3.1 and current NAVCoin transactions still use §4.
+
+- **One authority per height.** Pin the key, bootstrap, retention policy and cutover height in governance. Include the registry commitment in the replicated root. Replay prior heights with their original rules. At and after cutover, Ethereum routes using the registry must reject committee certificates, including during outages. Reconcile outstanding packet IDs and nullifiers at cutover to prevent cross-version double settlement. Base needs separate rollup finality.
+- **Permissionless evidence.** Any relayer may supply an update or a proof. The ledger determines the controller, recipient, amount and token. Replaying a proof cannot redirect funds. A copied proof conveys no payment right. Paying provers requires a separate transcript-bound payout mechanism.
+- **Cancellation and consumption.** For a pending debit, accept exactly one matching terminal event. Anyone may prove a cancellation from the pinned controller, strictly after expiry and subject to the local refund height. Credit only the original debit owner. Require no additional issuer assertion of non-consumption on this path. A missing event, absent storage slot or elapsed deadline cannot independently authorize a refund.
+- **Returns and deposits.** Consume the proven burn ID or deposit nullifier exactly once in the same transaction as credit. Preserve reserve checks and exposure limits. Derive vault and token keys from the governed contract layout and require both authenticated runtime hashes before checking balances. Multiple deposits under one retained state root must leave the header cursor unchanged.
+
+Activation requires end-to-end evidence for these rules, including recovery after a gap longer than 256 blocks, independent header and proof providers, and retention across the longest settlement window. The bounded registry by itself gives no liveness guarantee.
 
 ## 3. Guest statements and settlement
 
@@ -407,14 +441,14 @@ anchor and inclusive epoch boundary. PFTL proof tests exercise extra transition 
 
 ### 6.3 Lean 4 proof coverage and source drift
 
-The hand-written Lean 4 manifest lists **98 theorems**. Results for V2 ancestry and replay, export/refund exclusion,
+The [Lean 4 manifest](../../formal/lean/bridge-finality/lean-check.toml) lists **106 theorems**. Results for V2 ancestry and replay, export/refund exclusion,
 cross-chain supply and Solana caps and replay depend on the model's assumptions. These include correct and final Ethereum events, `ProofSound` and `HandoffProofSound`.
 
-Of the 98, **39** belong to the Option D module (#626). They cover genesis-determined certificate format, transition exclusivity, `PFSOLRC2` round-trip and route separation, and hold conservation.
+Of the original 98, **39** belong to the Option D module (#626). They cover genesis-determined certificate format, transition exclusivity, `PFSOLRC2` round-trip and route separation, and hold conservation.
 
-**At this commit, 10 of 15 modeled bridge sources have drifted**, including the V2 verifier.
-The pins still name the older Solana guest package. The command `python3 -B scripts/check-lean-formal-proofs --check-sources` in §7 compares fingerprints.
-It establishes no mechanical correspondence between the model and current Rust, guest binaries, receipt parsers or Solidity.
+The source check in §7 reports drift in **2 of 15** pinned bridge files, `crates/bridge/src/lib.rs`
+and `crates/execution/src/pftl_uniswap_ethereum_verification.rs`. The model does not cover the shared header updater or native state parser.
+A source fingerprint alone cannot establish correspondence between a model and running code.
 
 ## 7. Deployment evidence and artifact identity
 
@@ -443,23 +477,23 @@ An ELF SHA-256 identifies bytes. A program key tells the verifier which guest st
 | pfUSDC egress, historical key also embedded in the Solana verifier | `0x0015b046ba4b80c0ca7e2d9429a1f5fd88bc6d1d328cca6acec29ffdf48a9d87` |
 | Solana USDC ingress, November aggregate key | `0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6` |
 | Solana USDC ingress, v3 aggregate key | `0x0008c4d8abed7c608aec72b44bd29c6aceac9ea850619af9c68b55e3e21aef27` |
-| PFT lane export, committed ELF | `e6fc89f558e168ae2b80cf1c10080bb83132a02a7497dc13c4b6d2e03de7f6db` |
-| PFT lane export, recorded key | `0x00c4b9084cc2c884f8cf96613cb6eb689ce68a249bcebcab0017fadace713941` |
+| PFT lane export, committed ELF | `b2fb27328c2bab9ec4efea5de06c430eaf57ec6914e905c2529df3980e1915b7` |
+| PFT lane export, recorded key | `0x007c289a2b0977d4506fa385aef8082a5baae02fd530637a5d15db75f2efe050` |
 
 **USDC guests.** A clean rebuild of Ethereum ingress from this source remains unverified. The committed egress
 ELF differs from the image expected by the proof host, and the frozen image is absent here.
 The Solana v3 aggregate key differs from November's. The v3 manifest records byte-identical **local** rebuilds
 only for deposit, shard and aggregate. Key table and handoff retain archived bytes. All five ELFs are external, and the manifest reports no proof generated.
 
-**PFT lane export.** #685 (`b899c317f`) recorded the build after #682. **#604 superseded it** when linked types changed.
-The committed ELF matches the recorded digest. The record lists two hosted runs at `3521e5105`, empty verifier pins and no generated proof.
+**PFT lane export.** The lane record above covers `545b5e74c` after #723 and #726 changed linked code.
+The [release history](../../programs/pft-lane-export/releases.json) records the build provenance. Verifier pins remain empty. No proof was generated for the identity refresh.
 
-**Recheck retained bytes** from the repository root using Git objects. The two Python checks read the checkout, which must match the baseline for those results.
+**Recheck retained bytes** from a clean checkout of the revision under review.
 
 ```sh
 for guest in pfusdc-eth-mainnet-ingress pfusdc-egress pft-lane-export
 do
-  git show "db159c4e1:programs/$guest/elf/$guest-program" | sha256sum
+  git show "HEAD:programs/$guest/elf/$guest-program" | sha256sum
 done
 python3 -B scripts/test-proof-public-input-inventory
 python3 -B scripts/check-lean-formal-proofs --check-sources
@@ -468,13 +502,13 @@ python3 -B scripts/check-lean-formal-proofs --check-sources
 ### 7.3 Build coverage and other packages
 
 - The lane workflow builds two clean trees with Docker, compares bytes, derives the key and checks the record. Arc CI covers Arc ingress and egress for two named releases, including a native historical pfETH egress build. That job does not rebuild WETH ingress.
-- The inventory check reports **9 systems, 233 public fields, 117 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
+- The inventory check reports **10 systems, 243 public fields, 123 source hashes** and `pfeth_ingress=source_changed_after_committed_build`. The check accepts this known drift in shared Ethereum guest source, so a passing result leaves the warning open.
 - Uniswap V1 records an ELF and key with no Groth16 proof generated. V2 has its own entry point and identity record. Neither record establishes a deployed contract.
 - Separate packages cover Arbitrum Nitro, Sepolia, older Solana ingress and Arc deposit, header sync and refund. Their presence establishes source scope only.
 
 ## 8. Open Gaps & Pre-Mainnet Promotion Gates
 
-The proposed extensions in this section are **SPEC ONLY / NOT YET IMPLEMENTED**. The remaining items are review criteria for the affected routes. No automated release block or current mainnet deployment is implied.
+These gates cover deployment and assurance for the affected routes. No automated release block or current mainnet deployment is implied.
 
 | Scope | Evidence still needed before promotion |
 | --- | --- |
@@ -484,7 +518,7 @@ The proposed extensions in this section are **SPEC ONLY / NOT YET IMPLEMENTED**.
 | **Committee and governance** (§§2, 4) | Record actual signer sets, rotation powers, upgrade delays, user exit opportunities, pause authority, cap exposure and recovery on quorum loss. Explicitly accept the weaker return trust model or change it before relying on light-client security in both directions. |
 | **Parser assurance** (§6) | Add direct bridge-crate branch, extension, short-reference and malformed termination vectors plus positive V1 consume and `Locked` cases. Require sustained corpus fuzzing and panic review across MPT, RLP and ABI. Reconcile Lean source drift before claiming current model coverage. |
 | **Settlement availability** (§5) | Measure queue, proof, quorum and inclusion delays against each route's own clock. Demonstrate redundant continuous service or disclose and enforce bounded windows. Permissionless fee-based proving would also require proof unstealability, for example by binding the prover identity to the proof transcript. Deposit replay protection alone gives no fee entitlement. |
-| **Architecture and setup** (§§2–3) | Measure the cost of repeated proofs and stale anchors. A shared header registry, batched header commitments and native STARK verification on PFTL remain design questions. Until resolved, document reproving costs and explicitly accept the Groth16 setup dependency. |
+| **Architecture and setup** (§§2–3) | Commit the shared registry to replicated state and govern its key, bootstrap, retention, recovery and activation height. Verify real header proofs, batch costs, retention and replay through the cutover. Measure stale-anchor costs. Native STARK verification remains open. Groth16 requires a trusted setup. |
 | **Local boundaries** (§6.1) | Keep accounting-only mutations and debug proofs isolated. Test both network IDs explicitly, replace substring-based verifier classification and resolve local pause and partial-fill replay differences before using the tools for reconciliation. |
 
 ## Source & Verification Traceability Appendix
@@ -580,5 +614,5 @@ route and public endpoints as correlatable even if a later transfer is shielded.
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | A false committee root assertion can defeat receipt inclusion. No atomic time bound spans both chains. |
-| 2. A light client authenticates header transitions before an application consumes state. | The mainnet guest checks finality and storage together. | `programs/pfusdc-eth-mainnet-ingress/src/lib.rs` · `verify_finality`, `verify_witness_for_route` | A shared independent updater is SPEC ONLY / NOT YET IMPLEMENTED here. Groth16 and committee routes have different assumptions. |
+| 2. A light client authenticates header transitions before an application consumes state. | The V2 header guest authenticates both execution roots once for native readers. | `programs/ethereum-beacon-header/src/lib.rs` · `crates/execution/src/ethereum_beacon.rs` | The updater needs governed activation. Existing ingress still combines finality and storage. |
 | 3. Authenticate the account under the state root, then the requested slot under its storage root. Absence differs from a positive deposit. | The guest checks witness keys against policy. WETH derives slot 3 from the vault. | `programs/pfusdc-eth-mainnet-ingress/src/lib.rs` · `verify_contract`, `validate_weth_policy`, `address_mapping_slot` | USDC still needs an independent token implementation, code hash and balance layout binding. A valid trie path alone cannot establish those semantics. |

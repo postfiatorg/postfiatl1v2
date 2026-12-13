@@ -142,7 +142,7 @@
         encoded
     }
 
-    fn p0_ethereum_receipt_proof(
+    pub(super) fn p0_ethereum_receipt_proof(
         emitter: [u8; 20],
         topics: &[[u8; 32]],
         data: &[u8],

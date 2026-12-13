@@ -49,6 +49,7 @@ include!("nft_escrow_asset_state.rs");
 include!("tx_hashing.rs");
 include!("owned_transfer.rs");
 include!("owned_transfer_recovery.rs");
+pub mod ethereum_beacon;
 mod external_lane_release;
 pub use external_lane_release::dry_run_external_lane_export;
 pub mod fastlane_primary;
@@ -60,7 +61,8 @@ pub mod fastswap_control;
 pub mod fastswap_decision;
 mod pftl_uniswap_ethereum_verification;
 pub use pftl_uniswap_ethereum_verification::{
-    resolve_ethereum_authority, weighted_bridge_authority, EthereumAuthority,
+    resolve_ethereum_authority, verify_beacon_navcoin_event, weighted_bridge_authority,
+    EthereumAuthority, ExpectedNavcoinEvent,
 };
 mod solana_bridge;
 
