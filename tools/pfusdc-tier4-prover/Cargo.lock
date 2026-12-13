@@ -793,6 +793,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
+ "postfiat-bridge",
  "reqwest",
  "serde",
  "serde_json",
@@ -5105,6 +5106,7 @@ checksum = "3d20d5497ef88037a52ff98267d066e7f11fcc5e99bbfbd58a42336193aacec3"
 name = "postfiat-bridge"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "postfiat-crypto-provider",
  "postfiat-types",
  "serde",
@@ -5116,6 +5118,7 @@ dependencies = [
 name = "postfiat-consensus-cobalt"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "postfiat-crypto-provider",
  "postfiat-types",
  "serde",
