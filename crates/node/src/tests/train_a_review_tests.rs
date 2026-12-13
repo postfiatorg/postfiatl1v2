@@ -86,13 +86,11 @@ fn signed_offer_prune(
 #[test]
 fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
     let dir = review_test_dir("ratify");
-    init(InitOptions {
-        data_dir: dir.clone(),
-        chain_id: "postfiat-train-a-ratify".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 1,
-    })
-    .expect("initialize store");
+    let mut genesis = Genesis::for_new_chain("postfiat-train-a-ratify", 1);
+    // Let governance activate sound circuits at height 10 on this pre-cutover chain.
+    genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+    init_with_genesis(dir.clone(), "validator-0".to_string(), genesis)
+        .expect("initialize store");
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().expect("read genesis");
     let ratify = |kind: &str, value: u32, file: &str| {
