@@ -1,4 +1,9 @@
 // Shared browser vault format. Only KeyStore's storage methods depend on Chrome.
+
+import { decodeVaultBlob, deriveVerifiedWallet, validDomain, validateVaultIdentity } from './vault-format.js';
+
+export const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
+const LEGACY_CHAIN_ID = 'postfiat-wan-devnet';
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100000;
@@ -31,29 +36,16 @@ export function vaultIterations(blob) {
   return iterations;
 }
 
-function decode(value, length) {
-  if (typeof value !== 'string' || value.length !== Math.ceil(length / 3) * 4) {
-    throw new Error('Invalid encrypted blob');
-  }
-  const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0));
-  if (bytes.length !== length || base64(bytes) !== value) throw new Error('Invalid encrypted blob');
-  return bytes;
-}
-
 function identity(metadata) {
   // Low-level seed-only callers have no account. UI callers always supply one.
   if (metadata === undefined) return { chain_id: null, account_index: null, address: null };
   const { chain_id, account_index = 0, address } = metadata;
-  if (typeof chain_id !== 'string' || !chain_id || chain_id !== chain_id.trim() ||
-      /\p{Cc}/u.test(chain_id) || encoder.encode(chain_id).length > 256 ||
-      !Number.isInteger(account_index) || account_index < 0 || account_index > 0xffffffff ||
-      typeof address !== 'string' || !/^pf[0-9a-f]{40}$/.test(address)) {
-    throw new Error('Invalid encrypted vault identity');
-  }
+  if (!validDomain(chain_id)) throw new Error('Invalid encrypted vault identity');
+  validateVaultIdentity(address, account_index);
   return { chain_id, account_index, address };
 }
 
-function validateVault(blob) {
+export function validateVault(blob, { legacyWeb = false } = {}) {
   if (!blob || typeof blob !== 'object' || Array.isArray(blob)) throw new Error('Invalid encrypted blob');
   if (blob.version === 2) {
     if (Object.entries(PROFILE).some(([name, value]) => blob[name] !== value) ||
@@ -64,12 +56,12 @@ function validateVault(blob) {
     if (Object.keys(blob).some(name => !legacyFields.includes(name)) ||
         (Object.hasOwn(blob, 'version') && blob.version !== 1) ||
         (Object.hasOwn(blob, 'kdf') && blob.kdf !== 'pbkdf2')) invalidParameters();
+    if (legacyWeb && Object.hasOwn(blob, 'iterations') && blob.iterations !== PBKDF2_ITERATIONS) {
+      invalidParameters();
+    }
     vaultIterations(blob);
   }
-  return {
-    salt: decode(blob.salt, SALT_BYTES), iv: decode(blob.iv, IV_BYTES),
-    ciphertext: decode(blob.ciphertext, 80),
-  };
+  return decodeVaultBlob(blob);
 }
 
 export function sanitizeVault(blob) {
@@ -143,7 +135,7 @@ async function openSeed(key, algorithm, ciphertext) {
 }
 
 export async function decryptSeed(blob, passphrase, metadata, { legacyWeb = false } = {}) {
-  const { salt, iv, ciphertext } = validateVault(blob);
+  const { salt, iv, ciphertext } = validateVault(blob, { legacyWeb });
   if (blob.version === 2) {
     if (metadata !== undefined) {
       const expected = identity(metadata);
@@ -170,10 +162,7 @@ export async function decryptSeed(blob, passphrase, metadata, { legacyWeb = fals
     );
     return openSeed(key, { name: 'AES-GCM', iv }, ciphertext);
   }
-  if (legacyWeb) {
-    if (Object.hasOwn(blob, 'iterations') && blob.iterations !== PBKDF2_ITERATIONS) invalidParameters();
-    return decryptWith(PBKDF2_ITERATIONS);
-  }
+  if (legacyWeb) return decryptWith(PBKDF2_ITERATIONS);
   try {
     return await decryptWith(vaultIterations(blob));
   } catch (error) {
@@ -211,6 +200,14 @@ export class KeyStore {
 
   async upgrade(blob, seed, passphrase, metadata) {
     return upgradeVault(blob, seed, passphrase, extensionIdentity(metadata));
+  }
+
+  async reopen({ blob, metadata }, passphrase, wasm) {
+    const { address, accountIndex = 0, chainId } = metadata || {};
+    validateVaultIdentity(address, accountIndex);
+    const seed = await this.decrypt(blob, passphrase, metadata);
+    const domains = blob.version === 2 ? [chainId] : [chainId, LEGACY_CHAIN_ID, CURRENT_CHAIN_ID];
+    return { seed, ...deriveVerifiedWallet(wasm, seed, address, accountIndex, domains) };
   }
 
   async saveWallet(blob, metadata) {

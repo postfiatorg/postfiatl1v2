@@ -1,6 +1,7 @@
 import { assertNetwork, walletApi, hasAcceptedReceipt, snapshotQuote, submittedId } from '../lib/reviewed-signing.js';
 import { RpcClient } from '../lib/rpc-client.js';
-import { MIN_PASSPHRASE_LENGTH, keystore, sanitizeVault } from '../lib/keystore.js';
+import { readBackupText, validDomain, validateVaultIdentity } from '../lib/vault-format.js';
+import { CURRENT_CHAIN_ID, MIN_PASSPHRASE_LENGTH, keystore, sanitizeVault } from '../lib/keystore.js';
 import { assertTransferQuoteMatchesIntent } from '../lib/tx-builder.js';
 import { displayAddress, parseAddress } from '../lib/address.js';
 import {
@@ -14,7 +15,6 @@ let rpc = null;
 let wasmReady = false;
 let currentBackup = null;
 let walletAddress = null;
-const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
 const CURRENT_GENESIS_HASH = 'ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9';
 let signingDomain = null;
 let genesisHash = null;
@@ -23,7 +23,6 @@ const configuredNetwork = () => ({ chain_id: signingDomain, genesis_hash: genesi
 let reviewed = null;
 let reviewVersion = 0;
 let pendingImport = null;
-const LEGACY_CHAIN_ID = 'postfiat-wan-devnet';
 
 // Pending seed is kept in module scope (not window global) so it doesn't
 // persist after popup close. Cleared on lock and after wallet creation.
@@ -267,32 +266,6 @@ onVaultAction('importBtn', async () => {
   showWalletView(CURRENT_CHAIN_ID);
 });
 
-// Earlier popups could save RPC's new chain ID after deriving on the old
-// default. An address match proves which domain that vault actually used.
-function validDomain(domain) {
-  return typeof domain === 'string' && domain.length > 0 && domain.trim() === domain
-    && !/\p{Cc}/u.test(domain) && new TextEncoder().encode(domain).length <= 256;
-}
-
-function accountIndex(metadata) {
-  const index = Object.hasOwn(metadata || {}, 'accountIndex') ? metadata.accountIndex : 0;
-  if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
-    throw new Error('Invalid stored account index');
-  }
-  return index;
-}
-
-function deriveStoredWallet(seed, metadata) {
-  const index = accountIndex(metadata);
-  const domains = new Set([metadata?.chainId, LEGACY_CHAIN_ID, CURRENT_CHAIN_ID]);
-  for (const domain of domains) {
-    if (!validDomain(domain)) continue;
-    const result = wasmMod.wallet_keygen(domain, seed, index);
-    if (result.address === metadata?.address) return { domain, result };
-  }
-  throw new Error('Address mismatch — check your backup');
-}
-
 // --- Unlock ---
 onVaultAction('unlockBtn', async () => {
   const pass = document.getElementById('unlockPass').value;
@@ -307,9 +280,8 @@ onVaultAction('unlockBtn', async () => {
     return;
   }
   try {
-    const seed = await keystore.decrypt(wallet.blob, pass, wallet.metadata);
     await initWasm();
-    const { domain, result } = deriveStoredWallet(seed, wallet.metadata);
+    const { seed, domain, result } = await keystore.reopen(wallet, pass, wasmMod);
     if (candidate !== pendingImport) return;
     if (candidate || wallet.blob.version !== 2) {
       const metadata = { ...wallet.metadata, chainId: domain };
@@ -646,23 +618,14 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
   const error = document.getElementById('backupError');
   error.textContent = '';
   try {
-    const text = await file.text();
+    const text = await readBackupText(file);
     const data = JSON.parse(text);
-    // Validate structure — reject if missing required fields
-    if (!data.blob || typeof data.blob !== 'object' ||
-        !data.blob.salt || !data.blob.iv || !data.blob.ciphertext ||
-        !data.metadata || typeof data.metadata !== 'object' ||
-        !data.metadata.address || typeof data.metadata.address !== 'string') {
-      error.textContent = 'Invalid backup file format';
-      return;
+    if (!data?.blob || !data.blob.salt || !data.blob.iv || !data.blob.ciphertext || !data.metadata) {
+      throw new Error('Invalid backup file format');
     }
-    // Validate address format
-    if (!/^pf[0-9a-f]{40}$/.test(data.metadata.address)) {
-      error.textContent = 'Invalid address in backup';
-      return;
-    }
+    const { address, accountIndex: index = 0 } = data.metadata;
+    validateVaultIdentity(address, index);
     const cleanBlob = sanitizeVault(data.blob);
-    const index = accountIndex(data.metadata);
     if (Object.hasOwn(data.metadata, 'chainId') && !validDomain(data.metadata.chainId)) {
       throw new Error('Invalid backup chain ID');
     }
@@ -673,7 +636,7 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
     }
     // Only store known fields — don't blindly persist unknown keys
     const cleanMeta = {
-      address: data.metadata.address,
+      address,
       accountIndex: index,
       ...(typeof data.metadata.chainId === 'string' ? { chainId: data.metadata.chainId } : {})
     };

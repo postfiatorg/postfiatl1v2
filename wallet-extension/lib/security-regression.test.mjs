@@ -83,3 +83,23 @@ vaultTests({
   encrypt: keystore.encrypt, decrypt: keystore.decrypt, upgrade: keystore.upgrade,
   metadata: { address: 'pf' + 'ab'.repeat(20), chainId: 'fixture', accountIndex: 17 },
 });
+
+test('extension rejects malformed vault fields before decoding large strings or starting PBKDF2', async t => {
+  const store = new KeyStore();
+  const blob = { salt: btoa('s'.repeat(16)), iv: btoa('i'.repeat(12)), ciphertext: btoa('c'.repeat(80)) };
+  const original = globalThis.atob;
+  const decode = globalThis.atob = t.mock.fn(original);
+  t.after(() => { globalThis.atob = original; });
+  const derive = t.mock.method(crypto.subtle, 'deriveKey');
+  for (const fields of [
+    { salt: 'A'.repeat(65536) }, { iv: 'A'.repeat(65536) }, { ciphertext: 'A'.repeat(65536) },
+    { salt: btoa('s'.repeat(17)) }, { iv: [blob.iv] }, { ciphertext: btoa('c'.repeat(79)) },
+    { ciphertext: blob.ciphertext.slice(0, -2) + 'B=' },
+    { iterations: null }, { iterations: '310000' }, { iterations: [100000] },
+    { version: 1, kdf: 'argon2id' }, { kdf: 'pbkdf2', m: 65536 },
+  ]) {
+    await assert.rejects(store.decrypt({ ...blob, ...fields }, 'fixture'), /invalid encrypted|unsupported encrypted vault KDF/i);
+  }
+  assert.equal(derive.mock.callCount(), 0);
+  assert.ok(decode.mock.calls.every(call => call.arguments[0].length <= 108));
+});

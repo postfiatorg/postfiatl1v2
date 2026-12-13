@@ -3,12 +3,12 @@ import { initWasm, getWasm } from './lib/wasm-loader.js';
 import { FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT, RpcClient } from './lib/rpc-client.js';
 import { TxBuilder } from './lib/tx-builder.js';
 import {
-  loadVault, saveVault, removeVault, encryptVault, decryptVault, upgradeVault,
+  loadVault, saveVault, removeVault, encryptVault, reopenVault, upgradeVault,
   saveSettings, loadSettings, normalizeRpcEndpoint,
   clearSensitiveMemory, getDecryptedSeed, getDecryptedBackup, setDecryptedState,
   setAutoLockMinutes, resetAutoLock, clearAutoLock, setupUnloadCleanup,
 } from './lib/vault.js';
-import { CHAIN_ID, LEGACY_CHAIN_IDS, ACCOUNT_INDEX, isValidAddress, truncateMiddle } from './lib/utils.js';
+import { CHAIN_ID, ACCOUNT_INDEX, isValidAddress, truncateMiddle } from './lib/utils.js';
 import { SwapServer } from './lib/swap-server.js';
 
 import PqPayments from './components/PqPayments.jsx';
@@ -378,30 +378,19 @@ function AccountWallet() {
     if (!passphrase) throw new Error('Passphrase required');
     const vault = pendingRestore || await loadVault();
     if (!vault) throw new Error('No wallet found');
-    const seed = await decryptVault(vault.blob, passphrase, vault.metadata);
-    const index = Object.hasOwn(vault.metadata || {}, 'account_index') ? vault.metadata.account_index : ACCOUNT_INDEX;
-    if (!Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new Error('Invalid backup account index');
-    const domains = new Set([CHAIN_ID, ...LEGACY_CHAIN_IDS, vault.metadata?.chain_id]);
-    for (const domain of domains) {
-      if (typeof domain !== 'string' || !domain || domain !== domain.trim() ||
-          /\p{Cc}/u.test(domain) || new TextEncoder().encode(domain).length > 256) continue;
-      const result = getWasm().wallet_keygen(domain, seed, index);
-      if (result.address !== vault.metadata?.address) continue;
-      if (pendingRestore || vault.blob.version !== 2) {
-        const metadata = { ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex };
-        const blob = await upgradeVault(vault.blob, seed, passphrase, metadata);
-        await saveVault('default', blob, metadata, pendingRestore ? undefined : vault.blob);
-        setPendingRestore(null);
-      }
-      setWalletNotice(domain === CHAIN_ID ? '' : `This wallet retains its original address and signing domain ${domain}.`);
-      setDecryptedState(seed, result.backup_json);
-      setWalletAddress(result.address);
-      setWalletPublicKeyHex(result.public_key_hex);
-      resetAutoLock(handleLock);
-      setTab('wallet');
-      return;
+    const { seed, domain, result } = await reopenVault(vault, passphrase, getWasm());
+    if (pendingRestore || vault.blob.version !== 2) {
+      const metadata = { ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex };
+      const blob = await upgradeVault(vault.blob, seed, passphrase, metadata);
+      await saveVault('default', blob, metadata, pendingRestore ? undefined : vault.blob);
+      setPendingRestore(null);
     }
-    throw new Error('Address mismatch — check your backup');
+    setWalletNotice(domain === CHAIN_ID ? '' : `This wallet retains its original address and signing domain ${domain}.`);
+    setDecryptedState(seed, result.backup_json);
+    setWalletAddress(result.address);
+    setWalletPublicKeyHex(result.public_key_hex);
+    resetAutoLock(handleLock);
+    setTab('wallet');
   };
 
   // --- Remove wallet ---

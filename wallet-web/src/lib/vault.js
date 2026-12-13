@@ -1,10 +1,14 @@
 // Encrypted vault using Web Crypto API + IndexedDB.
 // Both wallets use the same Argon2id v2 profile and AES-256-GCM envelope.
-import { encryptSeed, decryptSeed, upgradeVault } from '../../../wallet-extension/lib/keystore.js';
+import { encryptSeed, decryptSeed, upgradeVault, validateVault } from '../../../wallet-extension/lib/keystore.js';
 import {
   clearCustodyMaterialRegistry,
   registerCustodyMaterial,
 } from './custody-boundary.js';
+import { ACCOUNT_INDEX, CHAIN_ID, LEGACY_CHAIN_IDS } from './utils.js';
+import {
+  deriveVerifiedWallet, readBackupText, validateVaultIdentity,
+} from '../../../wallet-extension/lib/vault-format.js';
 
 export { upgradeVault };
 
@@ -210,6 +214,12 @@ export function clearAutoLock() {
 
 // --- Encryption ---
 
+export async function readVaultBackup(file) {
+  const backup = JSON.parse(await readBackupText(file));
+  validateVault(backup?.vault, { legacyWeb: true });
+  return backup;
+}
+
 function ensureWebCrypto() {
   if (!crypto?.subtle) {
     const isSecure = typeof isSecureContext !== 'undefined' ? isSecureContext
@@ -239,6 +249,14 @@ export async function decryptVault(blob, passphrase, metadata) {
     if (error.name === 'OperationError') throw new Error('Incorrect passphrase or damaged backup');
     throw error;
   }
+}
+
+export async function reopenVault({ blob, metadata }, passphrase, wasm) {
+  const { address, account_index: index = ACCOUNT_INDEX, chain_id: chainId } = metadata || {};
+  validateVaultIdentity(address, index);
+  const seed = await decryptVault(blob, passphrase, metadata);
+  const domains = blob.version === 2 ? [chainId] : [CHAIN_ID, ...LEGACY_CHAIN_IDS, chainId];
+  return { seed, ...deriveVerifiedWallet(wasm, seed, address, index, domains) };
 }
 
 // --- IndexedDB ---

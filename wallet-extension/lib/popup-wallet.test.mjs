@@ -300,3 +300,34 @@ test('failed v1 unlock or storage write preserves the local wallet', async t => 
   assert.deepEqual(stored, old);
   assert.equal(messages.some(m => m.type === 'unlock'), false);
 });
+
+test('extension checks backup size before reading JSON and rejects malformed fields before staging', async t => {
+  await popup(t);
+  const file = new Blob([' '.repeat(65536)]);
+  const read = t.mock.method(file, 'text');
+  await element('importBackupFile').change({ target: { files: [file] } });
+  assert.equal(read.mock.callCount(), 0);
+  assert.match(element('backupError').textContent, /too large/i);
+  await element('importBackupFile').change({ target: { files: [new Blob(['{'])] } });
+  assert.match(element('backupError').textContent, /import failed/i);
+  const blob = await keystore.encrypt(seed, pass);
+  blob.ciphertext += ' ';
+  await importBackup({ blob, metadata: { address: derived(CHAIN_ID) } });
+  assert.match(element('backupError').textContent, /invalid encrypted/i);
+  assert.equal(messages.some(m => m.type === 'lock'), false);
+});
+
+test('extension keystore refuses to reopen a valid ciphertext paired with another account', async () => {
+  const blob = legacyBlob(seed, pass, 310000);
+  const metadata = { address: derived(CHAIN_ID), chainId: CHAIN_ID, accountIndex: 1 };
+  await assert.rejects(keystore.reopen({ blob, metadata }, pass, wasm), /address mismatch/i);
+});
+
+test('extension v2 reopen cannot use legacy domain recovery to bypass the authenticated chain', async () => {
+  const metadata = { address: derived(legacy), chainId: legacy, accountIndex: 0 };
+  const blob = await keystore.encrypt(seed, pass, metadata);
+  const changed = { ...metadata, chainId: CHAIN_ID };
+  await assert.rejects(keystore.reopen({ blob, metadata: changed }, pass, wasm), /address mismatch/i);
+  const inconsistent = await keystore.encrypt(seed, pass, changed);
+  await assert.rejects(keystore.reopen({ blob: inconsistent, metadata: changed }, pass, wasm), /address mismatch/i);
+});
