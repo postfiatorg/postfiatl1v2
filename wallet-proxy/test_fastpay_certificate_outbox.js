@@ -28,6 +28,12 @@ assert.deepStrictEqual(recovered.pending()[0].applied_validators, ['validator-0'
 assert.deepStrictEqual(recovered.pending()[0].apply_acknowledgements, [signedAck]);
 assert.strictEqual(recovered.terminal({ certificate_id: 'cert-1', method: 'owned_apply', request }), null);
 assert.strictEqual(recovered.complete('cert-1'), false, 'a pre-terminal crash cannot complete');
+const conflictingOperation = {
+  certificate_id: 'cert-1',
+  method: request.method,
+  request: { ...request, params: { cert_json: '{"conflict":true}' } },
+};
+assert.throws(() => recovered.enqueue(conflictingOperation), /conflicts with its durable record/);
 const terminalResult = {
   schema: 'postfiat-fastpay-certificate-finality-v1',
   method: 'owned_apply',
@@ -36,8 +42,13 @@ const terminalResult = {
   apply_acknowledgements: [signedAck],
 };
 recovered.markTerminal('cert-1', terminalResult);
+assert.throws(
+  () => recovered.markTerminal('cert-1', { ...terminalResult, apply_acknowledgements: [] }),
+  /terminal result conflicts with its durable record/,
+);
 assert.strictEqual(recovered.complete('cert-1'), true);
 const restarted = new FastpayCertificateOutbox(file);
+assert.throws(() => restarted.enqueue(conflictingOperation), /conflicts with its durable record/);
 assert.deepStrictEqual(restarted.pending(), []);
 assert.strictEqual(restarted.completed().length, 1);
 assert.deepStrictEqual(restarted.terminal({
@@ -45,11 +56,7 @@ assert.deepStrictEqual(restarted.terminal({
   method: 'owned_apply',
   request,
 }), terminalResult, 'a lost response must replay after proxy restart');
-assert.throws(() => restarted.terminal({
-  certificate_id: 'cert-1',
-  method: 'owned_apply',
-  request: { method: 'owned_apply', params: { cert_json: '{"conflict":true}' } },
-}), /conflicts with its durable record/);
+assert.throws(() => restarted.terminal(conflictingOperation), /conflicts with its durable record/);
 
 const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
 assert.strictEqual(stored.schema, SCHEMA);

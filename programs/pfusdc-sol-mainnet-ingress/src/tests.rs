@@ -477,3 +477,121 @@ fn a_receipt_that_existed_before_the_block_is_not_counted_again() {
     let values = verify_both_modes(&World::new(vec![existing, receipt(3, 5_000_000)])).unwrap();
     assert_eq!(values.receipts.iter().map(|r| r.address).collect::<Vec<_>>(), vec![[3; 32]]);
 }
+
+mod finality {
+    use super::certificate::{
+        finalize_payload, notarize_payload, signer_ranks, verify_finality, Aggregate,
+        CertificateError, Finality, Validator, ValidatorSet, SIGNATURE_LEN,
+    };
+    use bls12_381::{
+        hash_to_curve::{ExpandMsgXmd, HashToCurve},
+        G1Affine, G1Projective, G2Affine, G2Projective, Scalar,
+    };
+
+    const SLOT: u64 = 123;
+    const BLOCK: [u8; 32] = [7; 32];
+    const VERSION: u16 = 42;
+
+    // Synthetic validators with scalars 1 and 2. Bitmap 01 selects the first,
+    // bitmap 11 selects both. Unlisted stake still counts in the denominator.
+    fn validators(first: u64, total: u128) -> ValidatorSet {
+        let validator = |scalar: u64, stake| Validator {
+            pubkey: G1Affine::from(G1Projective::generator() * Scalar::from(scalar))
+                .to_compressed(),
+            stake,
+        };
+        ValidatorSet::new(vec![validator(1, first), validator(2, 1)], total).unwrap()
+    }
+
+    fn signed(payload: &[u8], scalar: u64) -> [u8; SIGNATURE_LEN] {
+        let message = <G2Projective as HashToCurve<ExpandMsgXmd<sha2_v09::Sha256>>>::hash_to_curve(
+            payload,
+            b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+        );
+        G2Affine::from(message * Scalar::from(scalar)).to_uncompressed()
+    }
+
+    #[test]
+    fn fast_requires_ceil_80_percent_and_binds_the_block() {
+        let payload = notarize_payload(SLOT, &BLOCK, VERSION);
+        let first = Finality::Fast(Aggregate {
+            signature: &signed(&payload, 1),
+            bitmap: &[0, 2, 0, 1],
+        });
+        assert_eq!(
+            verify_finality(&validators(80, 100), SLOT, &BLOCK, VERSION, &first),
+            Ok(vec![0])
+        );
+        let set = validators(80, 101);
+        assert_eq!(
+            verify_finality(&set, SLOT, &BLOCK, VERSION, &first),
+            Err(CertificateError::NotEnoughStake)
+        );
+        let both = Finality::Fast(Aggregate {
+            signature: &signed(&payload, 3),
+            bitmap: &[0, 2, 0, 3],
+        });
+        assert_eq!(
+            verify_finality(&set, SLOT, &BLOCK, VERSION, &both),
+            Ok(vec![0, 1])
+        );
+        assert_eq!(
+            verify_finality(&set, SLOT, &[8; 32], VERSION, &both),
+            Err(CertificateError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn slow_requires_ceil_60_percent_for_each_vote_separately() {
+        let notar = notarize_payload(SLOT, &BLOCK, VERSION);
+        let final_vote = finalize_payload(SLOT, VERSION);
+        let check = |total, notar_both, final_both| {
+            let vote = |both| {
+                if both {
+                    (3, [0, 2, 0, 3])
+                } else {
+                    (1, [0, 2, 0, 1])
+                }
+            };
+            let (n, nb) = vote(notar_both);
+            let (f, fb) = vote(final_both);
+            let proof = Finality::Slow {
+                notarize: Aggregate {
+                    signature: &signed(&notar, n),
+                    bitmap: &nb,
+                },
+                finalize: Aggregate {
+                    signature: &signed(&final_vote, f),
+                    bitmap: &fb,
+                },
+            };
+            verify_finality(&validators(60, total), SLOT, &BLOCK, VERSION, &proof)
+        };
+        assert_eq!(check(100, false, false), Ok(vec![0]));
+        assert_eq!(
+            check(101, false, true),
+            Err(CertificateError::NotEnoughStake)
+        );
+        assert_eq!(
+            check(101, true, false),
+            Err(CertificateError::NotEnoughStake)
+        );
+        assert_eq!(check(101, true, true), Ok(vec![0, 1]));
+    }
+
+    #[test]
+    fn bitmap_rejects_padding_empty_selection_and_excess_ranks() {
+        assert_eq!(
+            signer_ranks(&[0, 2, 0, 5], 2),
+            Err(CertificateError::BitmapPadding)
+        );
+        assert_eq!(
+            signer_ranks(&[0, 2, 0, 0], 2),
+            Err(CertificateError::NoSigners)
+        );
+        assert_eq!(
+            signer_ranks(&[0, 3, 0, 1], 2),
+            Err(CertificateError::BitmapLength)
+        );
+    }
+}

@@ -80,7 +80,10 @@ test('issued sends use exact positive u64 amounts at the declared precision', ()
 });
 
 test('native send accepts only exact u64 decimal amounts and preserves the text field', () => {
-  for (const value of ['0.0000005', '1e2', '1,23', '1,000', '-5', '+1', '18446744073709.551616']) {
+  assert.equal(utils.pftToAtoms('01.000001'), 1_000_001n);
+  assert.equal(utils.pftToAtoms('.5'), 500_000n);
+  assert.equal(utils.pftToAtoms('9007199254.740993'), 9_007_199_254_740_993n);
+  for (const value of ['0.0000005', '1.0000000', '1.2345675', '1e2', '1,23', '1,000', '-5', '+1', '18446744073709.551616']) {
     assert.equal(utils.pftToAtoms(value), 0n, value);
   }
   assert.equal(utils.pftToAtoms('18446744073709.551615'), 2n ** 64n - 1n);

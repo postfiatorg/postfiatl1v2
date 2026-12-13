@@ -462,3 +462,41 @@ fn arc_deposit_free_sync_advances_pin_and_retains_rotation_for_late_deposits() {
     deposit.validator_set_commitment_in = rotation.validators_in;
     state.verify_and_admit(&deposit).unwrap();
 }
+
+#[test]
+fn arc_rotation_history_evicts_only_the_oldest_of_65_rotations() {
+    let mut state = corrected_arc_bootstrap();
+    let mut deposits = Vec::new();
+    for index in 1..=65 {
+        let mut deposit = corrected_arc_public_values();
+        deposit.arc_block_height = state.latest_block_height + 1;
+        deposit.arc_block_hash = format!("{index:064x}");
+        deposit.validator_set_commitment_in = state.validator_set_commitment.clone();
+        deposit.validator_set_commitment_out = format!("{:064x}", index + 100);
+        state
+            .sync_header(
+                &ArcHeaderSyncV1 {
+                    chain_id: state.arc_chain_id,
+                    height: deposit.arc_block_height,
+                    hash: deposit.arc_block_hash.clone(),
+                    validators_in: deposit.validator_set_commitment_in.clone(),
+                    validators_out: deposit.validator_set_commitment_out.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        deposits.push(deposit);
+        if index == 64 {
+            assert_eq!(state.authenticated_rotations.len(), 64);
+            state.verify_and_admit(&deposits[0]).unwrap();
+        }
+    }
+
+    assert_eq!(state.authenticated_rotations.len(), 64);
+    let pinned = state.clone();
+    assert!(state.verify_and_admit(&deposits[0]).is_err());
+    for retained in &deposits[1..] {
+        state.verify_and_admit(retained).unwrap();
+    }
+    assert_eq!(state, pinned);
+}

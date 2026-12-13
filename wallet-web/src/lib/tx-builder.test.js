@@ -140,6 +140,19 @@ test('sendTransfer rejects an RPC quote that substitutes the reviewed intent', a
   );
 });
 
+test('Send requires affirmative sender reserve before signing a reviewed transfer', async () => {
+  const builder = new TxBuilder({}, () => ({
+    wallet_sign_transfer() { assert.fail('unconfirmed reserve reached signing'); },
+  }));
+  for (const reserve of [false, undefined, null, 1, 'true']) {
+    const review = snapshotQuote({ ...quote, sender_meets_reserve_after_transfer: reserve });
+    await assert.rejects(
+      builder.sendTransfer('fixture', quote.from, quote.to, quote.amount, undefined, review),
+      /Insufficient or unknown transfer reserve/,
+    );
+  }
+});
+
 test('depositToFastPay signs locally and requires the exact accepted receipt code', async () => {
   const calls = [];
   const sourcePubkeyHex = 'ab'.repeat(1952);
