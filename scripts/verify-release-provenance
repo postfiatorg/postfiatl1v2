@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Verify a tagged Post Fiat release bundle without executing downloaded code."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+REPO = "postfiatorg/postfiatl1v2"
+WORKFLOW = ".github/workflows/release-build.yml"
+PREDICATE = "https://slsa.dev/provenance/v1"
+OUTPUTS = (
+    "postfiat-node-linux-x86_64",
+    "postfiat-node-linux-aarch64",
+    "postfiat-units.tar",
+    "postfiat-docker-profiles.tar",
+    "postfiat-cargo-sbom.cdx.json",
+)
+BUILD_MANIFESTS = ("build-manifest-linux-x86_64.txt", "build-manifest-linux-aarch64.txt")
+
+
+def regular_file(path: Path) -> Path:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular file at {path}")
+    return path
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with regular_file(path).open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify(args: argparse.Namespace) -> str:
+    release = args.release.resolve()
+    sums = regular_file(release / "SHA256SUMS")
+    # Reconstruct the exact assembly output. Never follow filenames from a download.
+    digests = {name: sha256(release / name) for name in sorted(OUTPUTS)}
+    expected = "".join(f"{digest}  {name}\n" for name, digest in digests.items()).encode()
+    if sums.read_bytes() != expected:
+        raise ValueError("SHA256SUMS differs from the five release file hashes or canonical format")
+    digests["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
+    for name in BUILD_MANIFESTS:
+        digests[name] = sha256(release / name)
+
+    ref = f"refs/tags/{args.tag}"
+    command = [
+        "gh", "attestation", "verify", str(sums),
+        "--bundle", str(regular_file(release / "provenance.json")),
+        "--repo", REPO, "--signer-workflow", f"{REPO}/{WORKFLOW}",
+        "--cert-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--source-ref", ref, "--source-digest", args.commit, "--signer-digest", args.commit,
+        "--deny-self-hosted-runners", "--predicate-type", PREDICATE, "--format", "json",
+    ]
+    if args.trusted_root:
+        command.extend(["--custom-trusted-root", str(args.trusted_root)])
+    results = json.loads(subprocess.check_output(command))
+    if not isinstance(results, list) or len(results) != 1:
+        raise ValueError("expected exactly one verified release attestation")
+
+    # Only consume gh's verified statement, never the raw DSSE payload.
+    statement = results[0]["verificationResult"]["statement"]
+    if statement["_type"] != "https://in-toto.io/Statement/v1" or statement["predicateType"] != PREDICATE:
+        raise ValueError("expected in-toto Statement v1 with SLSA provenance v1")
+    subjects = statement["subject"]
+    if len(subjects) != len(digests) or {s["name"]: s["digest"]["sha256"] for s in subjects} != digests:
+        raise ValueError("attested subjects differ from release names or SHA-256 digests")
+
+    repo_url = f"https://github.com/{REPO}"
+    definition = statement["predicate"]["buildDefinition"]
+    run = statement["predicate"]["runDetails"]
+    if (definition["buildType"] != "https://actions.github.io/buildtypes/workflow/v1"
+            or definition["externalParameters"] != {
+                "workflow": {"path": WORKFLOW, "ref": ref, "repository": repo_url}}
+            or definition["internalParameters"]["github"]["event_name"] != "push"
+            or definition["resolvedDependencies"] != [
+                {"uri": f"git+{repo_url}@{ref}", "digest": {"gitCommit": args.commit}}]
+            or run["builder"]["id"] != f"{repo_url}/{WORKFLOW}@{ref}"):
+        raise ValueError("unexpected workflow, builder, trigger or source revision")
+    invocation = run["metadata"]["invocationId"]
+    if not re.fullmatch(re.escape(repo_url) + r"/actions/runs/[0-9]+/attempts/[0-9]+", invocation):
+        raise ValueError("unexpected workflow invocation")
+    return invocation
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release", type=Path, help="directory including provenance.json")
+    parser.add_argument("--tag", required=True, help="independently authenticated v* release tag")
+    parser.add_argument("--commit", required=True, help="reviewed full Git commit SHA for the tag")
+    parser.add_argument("--trusted-root", type=Path, help="independently obtained gh trusted root for offline use")
+    args = parser.parse_args()
+    if not args.tag.startswith("v") or not re.fullmatch("[0-9a-f]{40}", args.commit):
+        parser.error("expected a v* tag and a full lowercase Git commit SHA")
+    try:
+        invocation = verify(args)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"release provenance verification failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Verified {args.tag} at {args.commit} from {invocation}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
