@@ -8,24 +8,24 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-The source check covers **49 SHA-256 pins**. The five standalone packages
-account for 48 pins. The remaining pin binds PFSH02 to
+The source check covers **56 SHA-256 pins**. The five standalone packages
+account for 55 pins. The remaining pin binds PFSH02 to
 `docs/security/peel-binius-shielded-pq-payments.md`.
 Shared files count once per manifest that references them.
 
 The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
-Their manifests match **594 theorems and 1,980 definitions**. All five
+Their manifests match **600 theorems and 2,098 definitions**. All five
 executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
 Mathlib build has a separate job and its declarations are excluded from those
 totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
 
 | Suite | Theorem entries | Definition entries | Matching source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 58 | 161 | 9/9 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
+| `account-gov-v1` | 59 | 182 | 10/10 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
 | `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
 | `consensus-v2` | 191 | 452 | 8/8 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
 | `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 104 | 265 | 9/9 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
+| `navcoin-vault` | 109 | 362 | 15/15 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
 | `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
 
 These proofs cover hand-written Lean models. Review changes in the referenced

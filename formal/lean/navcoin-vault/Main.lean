@@ -1,4 +1,5 @@
 import NavcoinVault
+import NavcoinVault.Conformance
 
 open NavcoinVault
 
@@ -23,7 +24,9 @@ private def runTraceChecked (label : String) (s0 : RouteState) (trace : List Rou
       cur := nxt
   pure cur
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if let ["--trace", path] := args then return ← Conformance.checkFile path
+  unless args.isEmpty do throw (IO.userError "usage: navcoin_vault_check [--trace FILE]")
   IO.println "=== Post Fiat NAVCoin Vault & Multi-Venue Route Verification Suite ==="
 
   -- 1. Arithmetic & Sqrt Boundary Checks

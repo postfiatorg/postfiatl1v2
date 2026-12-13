@@ -1,3 +1,4 @@
+import NavcoinVault.Conformance
 import NavcoinVault.Arithmetic
 import NavcoinVault.MarketPolicy
 import NavcoinVault.RouteState
@@ -13,6 +14,12 @@ zero custom `axiom`, zero `Lean.ofReduceBool` / `Lean.trustCompiler`.
 -/
 
 namespace NavcoinVault.Verify
+
+#print axioms NavcoinVault.Conformance.accepted_trace_exact
+#print axioms NavcoinVault.Provenance.authentication_sound
+#print axioms NavcoinVault.Provenance.no_unauthenticated_reserve
+#print axioms NavcoinVault.Provenance.no_cross_issuer_double_pledge
+
 
 -- Part A: Arithmetic & Rounding Primitives
 #print axioms NavcoinVault.mulDivFloorNat_spec

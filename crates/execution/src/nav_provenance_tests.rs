@@ -296,3 +296,6 @@ fn valid_unlisted_custodian_cannot_sign_or_substitute_a_route() {
         "nav_source_policy_mismatch"
     );
 }
+
+#[path = "../tests/lean/navcoin_trace.rs"]
+mod conformance;
