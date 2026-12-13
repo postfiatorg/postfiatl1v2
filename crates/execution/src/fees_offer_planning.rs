@@ -406,16 +406,49 @@ pub struct OfferFeeEstimate {
 struct DexMatchRules {
     fill_budget: bool,
     limit_price: bool,
+    grid: Option<postfiat_types::DexGrid>,
 }
 
 impl DexMatchRules {
-    fn at(genesis: &Genesis, compatibility: AssetExecutionCompatibility, height: u64) -> Self {
+    fn at(genesis: &Genesis, compatibility: AssetExecutionRules<'_>, height: u64) -> Self {
         let active = |activation: Option<u64>| activation.is_some_and(|h| h > 0 && height >= h);
         Self {
             fill_budget: active(compatibility.dex_fill_budget_v1_activation_height(genesis)),
             limit_price: active(compatibility.dex_limit_price_v1_activation_height),
+            grid: None,
         }
     }
+}
+
+impl AssetExecutionRules<'_> {
+    fn offer_grid(&self, op: &OfferCreateOperation, height: u64) -> Option<postfiat_types::DexGrid> {
+        self.bridge_governance?.dex_grid(&op.taker_gets_asset_id, &op.taker_pays_asset_id, height)
+    }
+
+    pub fn validate_offer_grid(
+        &self,
+        operation: &OfferTransactionOperation,
+        height: u64,
+    ) -> Result<(), (&'static str, String)> {
+        if let OfferTransactionOperation::OfferCreate(op) = operation {
+            if let Some(grid) = self.offer_grid(op, height) {
+                signed_grid_units(grid, op)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn signed_grid_units(
+    grid: postfiat_types::DexGrid,
+    op: &OfferCreateOperation,
+) -> Result<(u64, u64), (&'static str, String)> {
+    grid.units(
+        op.taker_gets_asset_id < op.taker_pays_asset_id,
+        op.taker_gets_amount,
+        op.taker_pays_amount,
+    )
+    .map_err(|code| (code, "offer must use whole base lots and exact quote ticks per lot".into()))
 }
 
 pub fn offer_fee_estimate_with_compatibility(
@@ -425,13 +458,11 @@ pub fn offer_fee_estimate_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> OfferFeeEstimate {
-    let compatibility = compatibility.without_bridge_bindings();
-    offer_fee_estimate(
-        ledger,
-        transaction,
-        block_height,
-        DexMatchRules::at(genesis, compatibility, block_height),
-    )
+    let mut rules = DexMatchRules::at(genesis, compatibility, block_height);
+    if let OfferTransactionOperation::OfferCreate(op) = &transaction.unsigned.operation {
+        rules.grid = compatibility.offer_grid(op, block_height);
+    }
+    offer_fee_estimate(ledger, transaction, block_height, rules)
 }
 
 fn offer_fee_estimate(
@@ -649,7 +680,7 @@ fn apply_offer_operation(
     ledger: &mut LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
-    compatibility: AssetExecutionCompatibility,
+    compatibility: AssetExecutionRules<'_>,
 ) -> Result<OfferApplyOutcome, (&'static str, String)> {
     let gate_active = compatibility.asset_gate_v1_active(block_height);
     match &transaction.unsigned.operation {
@@ -782,7 +813,10 @@ fn apply_offer_operation(
                 operation,
                 block_height,
                 gate_active,
-                DexMatchRules::at(genesis, compatibility, block_height),
+                DexMatchRules {
+                    grid: compatibility.offer_grid(operation, block_height),
+                    ..DexMatchRules::at(genesis, compatibility, block_height)
+                },
             )?;
             // Inline DEX anti-poisoning: cancel & refund skipped ineligible makers inline so
             // cancellations persist even on partial fills or resting book!
@@ -968,36 +1002,30 @@ fn plan_offer_matches(
 ) -> Result<(OfferMatchPlan, Vec<usize>), (&'static str, String)> {
     use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
 
-    let compare = |left: &usize, right: &usize| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-            .then_with(|| left.cmp(right))
-    };
-    // Keep the best scan window in bounded space while reading the unordered ledger.
-    let mut candidates = Vec::new();
-    for (index, offer) in ledger.offers.iter().enumerate() {
-        if offer.state == OFFER_STATE_OPEN
-            && !offer_is_expired(offer, block_height)
-            && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-            && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-            // A legacy residual can already be worse than its signed limit.
-            // Ignore it before ranking: exact GCD lots preserve its entire rate.
-            && (!rules.limit_price || offer_respects_maker_limit(offer))
-            && offer_is_crossable_at_taker_limit(offer, operation)
-        {
-            candidates.push(index);
-            if candidates.len() == 2 * SCAN_LIMIT {
-                candidates.select_nth_unstable_by(SCAN_LIMIT, compare);
-                candidates.truncate(SCAN_LIMIT);
+    let signed_units = rules.grid.map(|grid| signed_grid_units(grid, operation)).transpose()?;
+    let protect_limit = rules.limit_price || rules.grid.is_some();
+    // Ascending exact prices make the first non-crossable quote a hard stop.
+    // Exclude unsafe legacy residuals before consuming the historical window.
+    let candidates = ledger
+        .offers
+        .book(&operation.taker_pays_asset_id, &operation.taker_gets_asset_id, block_height)
+        .take_while(|&slot| offer_is_crossable_at_taker_limit(&ledger.offers[slot], operation))
+        .filter_map(|slot| {
+            let maker = &ledger.offers[slot];
+            if protect_limit && !offer_respects_maker_limit(maker) {
+                return None;
             }
-        }
-    }
-    candidates.sort_unstable_by(compare);
-    candidates.truncate(SCAN_LIMIT);
+            let units = match rules.grid {
+                Some(grid) => Some(grid.units(
+                    maker.taker_gets_asset_id < maker.taker_pays_asset_id,
+                    maker.taker_gets_amount_remaining,
+                    maker.taker_pays_amount_remaining,
+                ).ok()?),
+                None => None,
+            };
+            Some((slot, units))
+        })
+        .take(SCAN_LIMIT);
 
     let mut taker_gets_remaining = operation.taker_gets_amount;
     let mut taker_pays_remaining = operation.taker_pays_amount;
@@ -1005,7 +1033,7 @@ fn plan_offer_matches(
     let mut ineligible_to_cancel = Vec::new();
     // Before activation each eligible candidate consumes one cross, even on an integer skip.
     let mut eligible_candidates = 0;
-    for offer_index in candidates {
+    for (offer_index, units) in candidates {
         let crosses = if rules.fill_budget {
             fills.len()
         } else {
@@ -1029,7 +1057,7 @@ fn plan_offer_matches(
         }
         eligible_candidates += 1;
         let Some((maker_sends_amount, taker_sends_amount)) =
-            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
+            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining, units)
         else {
             continue;
         };
@@ -1059,7 +1087,13 @@ fn plan_offer_matches(
     // Keep the full budget during crossing. Only the final standing inventory
     // is capped, rounding down in the owner's favor. Both operands are u64
     // and the unmet target never exceeds the submitted target.
-    let resting_sell = if taker_pays_remaining == 0 {
+    let resting_sell = if let Some((sell, buy)) = signed_units {
+        // Rest only whole lots at the signed rate. Sub-lot inventory and
+        // price improvement go back to the owner, never into a worse quote.
+        let lots = (taker_gets_remaining / sell).min(taker_pays_remaining / buy);
+        taker_pays_remaining = lots * buy;
+        lots * sell
+    } else if taker_pays_remaining == 0 {
         0
     } else if rules.limit_price && !fills.is_empty() {
         let cap = u128::from(taker_pays_remaining) * u128::from(operation.taker_gets_amount)
@@ -1226,29 +1260,20 @@ fn offer_is_crossable_at_taker_limit(offer: &Offer, operation: &OfferCreateOpera
             .saturating_mul(u128::from(offer.taker_gets_amount_remaining))
 }
 
-fn compare_offer_price_for_taker(left: &Offer, right: &Offer) -> std::cmp::Ordering {
-    u128::from(left.taker_pays_amount_remaining)
-        .saturating_mul(u128::from(right.taker_gets_amount_remaining))
-        .cmp(
-            &u128::from(right.taker_pays_amount_remaining)
-                .saturating_mul(u128::from(left.taker_gets_amount_remaining)),
-        )
-}
-
 fn integer_offer_fill_amounts(
     offer: &Offer,
     taker_gets_remaining: u64,
     taker_pays_remaining: u64,
+    grid_units: Option<(u64, u64)>,
 ) -> Option<(u64, u64)> {
-    let divisor = gcd_u64(
-        offer.taker_gets_amount_remaining,
-        offer.taker_pays_amount_remaining,
-    );
-    if divisor == 0 {
-        return None;
-    }
-    let unit_gets = offer.taker_gets_amount_remaining / divisor;
-    let unit_pays = offer.taker_pays_amount_remaining / divisor;
+    let (unit_gets, unit_pays) = if let Some(units) = grid_units {
+        units
+    } else {
+        let gets = offer.taker_gets_amount_remaining;
+        let pays = offer.taker_pays_amount_remaining;
+        let divisor = gcd_u64(gets, pays);
+        (gets.checked_div(divisor)?, pays.checked_div(divisor)?)
+    };
     if unit_gets == 0 || unit_pays == 0 {
         return None;
     }

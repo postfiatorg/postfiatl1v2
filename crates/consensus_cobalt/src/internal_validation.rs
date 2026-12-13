@@ -1819,6 +1819,9 @@ pub(crate) fn validate_signing_kind(
 }
 
 fn validate_amendment_kind(kind: &str) -> Result<(), String> {
+    if kind.starts_with(postfiat_types::DEX_GRID_PREFIX) {
+        return postfiat_types::DexGrid::parse(kind).map(|_| ());
+    }
     if kind == "bridge_quorum_v2" || kind.starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX) {
         // Validate just the kind here. The epoch is checked with the amendment value.
         return postfiat_types::BridgeQuorumBinding::parse(kind, 1)

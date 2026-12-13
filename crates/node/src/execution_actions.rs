@@ -986,7 +986,7 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
-        .with_bridge_quorum_bindings(governance)
+        .with_governance_bindings(governance)
         .with_bridge_quorum_policy_v2_activation_height(
             postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
         )
@@ -1073,7 +1073,7 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
-        .with_bridge_quorum_bindings(governance)
+        .with_governance_bindings(governance)
         .with_bridge_quorum_policy_v2_activation_height(
             postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
         )
@@ -3833,6 +3833,17 @@ pub(super) fn governance_amendment_lifecycle_rejection(
     amendment: &GovernanceAmendment,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
+    if amendment.kind.starts_with(postfiat_types::DEX_GRID_PREFIX) {
+        if let Err(error) = postfiat_types::DexGrid::parse(&amendment.kind) {
+            return Some(("invalid_dex_grid", error));
+        }
+        if u64::from(amendment.value) <= block_height {
+            return Some((
+                "invalid_dex_grid_height",
+                "DEX grid must be scheduled after its amendment block".into(),
+            ));
+        }
+    }
     if (amendment
         .kind
         .starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
@@ -4339,6 +4350,12 @@ fn same_amendment_family(left: &str, right: &str) -> bool {
 
 pub(super) fn governance_amendment_current_value(governance: &GovernanceState, kind: &str) -> u32 {
     match kind {
+        k if k.starts_with(postfiat_types::DEX_GRID_PREFIX) => governance
+            .amendments
+            .iter()
+            .rev()
+            .find(|am| am.kind == k)
+            .map_or(0, |am| am.value),
         GOVERNANCE_KIND_VALIDATOR_SET => governance.active_validator_count,
         GOVERNANCE_KIND_CRYPTO_POLICY => governance.crypto_policy_version,
         GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH => governance.bridge_witness_epoch,

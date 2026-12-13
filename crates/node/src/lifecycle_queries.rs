@@ -3958,6 +3958,11 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    asset_execution_compatibility
+        .validate_offer_grid(&operation, block_height)
+        .map_err(|(code, message)| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+        })?;
     let quote_ledger = mempool
         .checkpoint(
             &ledger,
@@ -5911,15 +5916,14 @@ pub fn book_offers(options: BookOffersOptions) -> io::Result<BookOffersReport> {
     let ledger = store.read_ledger()?;
     let mut offers = ledger
         .offers
-        .iter()
-        .filter(|offer| {
-            offer.state == OFFER_STATE_OPEN
-                && offer.taker_gets_asset_id == options.taker_gets_asset_id
-                && offer.taker_pays_asset_id == options.taker_pays_asset_id
-        })
-        .map(offer_report)
+        .book(
+            &options.taker_gets_asset_id,
+            &options.taker_pays_asset_id,
+            0,
+        )
+        .take(limit + 1)
+        .map(|slot| offer_report(&ledger.offers[slot]))
         .collect::<Vec<_>>();
-    offers.sort_by(compare_offer_book_reports);
     let truncated = truncate_reports(&mut offers, limit);
     Ok(BookOffersReport {
         schema: "postfiat-book-offers-v1".to_string(),
@@ -6247,21 +6251,6 @@ pub(super) fn offer_report(offer: &Offer) -> OfferReport {
         reserve_paid: offer.reserve_paid,
         state: offer.state.clone(),
     }
-}
-
-pub(super) fn compare_offer_book_reports(
-    left: &OfferReport,
-    right: &OfferReport,
-) -> std::cmp::Ordering {
-    let left_price_num =
-        (left.taker_pays_amount_remaining as u128) * (right.taker_gets_amount_remaining as u128);
-    let right_price_num =
-        (right.taker_pays_amount_remaining as u128) * (left.taker_gets_amount_remaining as u128);
-    left_price_num
-        .cmp(&right_price_num)
-        .then_with(|| left.created_height.cmp(&right.created_height))
-        .then_with(|| left.owner_sequence.cmp(&right.owner_sequence))
-        .then_with(|| left.offer_id.cmp(&right.offer_id))
 }
 
 pub(super) fn escrow_report(escrow: &Escrow) -> io::Result<EscrowReport> {

@@ -1,5 +1,9 @@
 #![allow(clippy::large_enum_variant, clippy::too_many_arguments)]
 
+mod dex_grid;
+pub use dex_grid::{DexGrid, DEX_GRID_PREFIX};
+mod offer_book;
+pub use offer_book::OfferRows;
 mod nav_overlay;
 pub use nav_overlay::*;
 mod refund_receipts;

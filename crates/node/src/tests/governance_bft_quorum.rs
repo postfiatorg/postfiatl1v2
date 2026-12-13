@@ -2209,3 +2209,68 @@ fn signed_profile_council_cannot_apply_legacy_roster_actions() {
         );
     }
 }
+
+#[test]
+fn dex_grid_signed_schedule_is_pair_specific_and_binds_both_execution_paths() {
+    let c = chain("dex-grid", 1);
+    let quote = "a".repeat(96);
+    let kind = format!("dex_tick_lot_v1:PFT:{quote}:10:2");
+    let (batch_file, _) = signed_amendment_batch(&c, &kind, 10, 1, &[0], "grid").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10)
+            .unwrap()
+            .0,
+        "invalid_dex_grid_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let mut governance = c.store.read_governance().unwrap();
+    let op = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: "owner".into(),
+        taker_gets_asset_id: quote.clone(),
+        taker_gets_amount: 1,
+        taker_pays_asset_id: "PFT".into(),
+        taker_pays_amount: 10,
+        expiration_height: 0,
+    });
+    let old = asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &before);
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert_ne!(old.cache_key(), rules.cache_key());
+        assert!(rules.validate_offer_grid(&op, 9).is_ok());
+        assert_eq!(
+            rules.validate_offer_grid(&op, 10).unwrap_err().0,
+            "offer_invalid_tick"
+        );
+    }
+    assert_eq!(
+        governance.dex_grid("PFT", &quote, 10),
+        governance.dex_grid(&quote, "PFT", 10)
+    );
+    assert!(governance.dex_grid("PFT", &"b".repeat(96), 10).is_none());
+    // Scheduling a later grid never changes a replay below its height.
+    let first = governance.dex_grid("PFT", &quote, 10).unwrap();
+    let mut next = batch.amendments[0].clone();
+    next.kind = format!("dex_tick_lot_v1:PFT:{quote}:20:4");
+    next.value = 20;
+    governance.amendments.push(next.clone());
+    assert_eq!(governance.dex_grid("PFT", &quote, 19), Some(first));
+    assert_ne!(governance.dex_grid("PFT", &quote, 20), Some(first));
+    next.kind = kind;
+    governance.amendments.push(next);
+    assert_eq!(governance.dex_grid("PFT", &quote, 20), Some(first));
+}

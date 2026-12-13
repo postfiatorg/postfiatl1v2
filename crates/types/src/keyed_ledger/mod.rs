@@ -20,7 +20,7 @@ fn bad(reason: &'static str) -> io::Error {
 fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
 }
-fn read<T: DeserializeOwned + Serialize>(raw: &[u8]) -> io::Result<T> {
+pub(crate) fn read<T: DeserializeOwned + Serialize>(raw: &[u8]) -> io::Result<T> {
     let value: T = serde_json::from_slice(raw)?;
     if encode(&value)? != raw {
         return Err(bad("noncanonical ledger row value"));

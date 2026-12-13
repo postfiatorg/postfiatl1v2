@@ -754,3 +754,35 @@ fn offer_limit_price_preview_and_quote_agree_on_dust_at_next_height() {
     assert_eq!(devnet.store.read_ledger().unwrap(), before);
     fs::remove_dir_all(devnet.data_dir).unwrap();
 }
+
+#[test]
+fn dex_grid_quote_and_mempool_refuse_dust_at_the_next_height() {
+    let devnet = init_devnet("dex-grid-preview");
+    let holder = keygen_holder();
+    fund(&devnet, &holder.address, FUNDING, 1);
+    let asset = setup_dex_asset(&devnet, &holder);
+    let mut pair = ["PFT", asset.as_str()];
+    pair.sort();
+    let op = native_sell_offer(&holder.address, &asset, 1);
+    let before = quote_offer(&devnet, &holder.address, &op);
+    let signed = sign_offer(&devnet, &holder, before.sequence, &op);
+    let height = u32::try_from(devnet.store.read_chain_tip().unwrap().height + 1).unwrap();
+    let mut governance = devnet.store.read_governance().unwrap();
+    let kind = format!("dex_tick_lot_v1:{}:{}:10:2", pair[0], pair[1]);
+    let mut amendment = super::vault_bridge_governed_route::amendment(&kind, height, 0);
+    amendment.genesis_hash = genesis_hash(&devnet.genesis);
+    governance.amendments.push(amendment);
+    devnet.store.write_governance(&governance).unwrap();
+    let err = offer_fee_quote(OfferFeeQuoteOptions {
+        data_dir: devnet.data_dir.clone(),
+        source: holder.address.clone(),
+        operation_json: serde_json::to_string(&op).unwrap(),
+        sequence: None,
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("offer_invalid_"), "{err}");
+    let err = submit_offer(&devnet, &signed).unwrap_err();
+    assert!(err.to_string().contains("offer_invalid_"), "{err}");
+    assert!(devnet.store.read_ledger().unwrap().offers.is_empty());
+    fs::remove_dir_all(devnet.data_dir).unwrap();
+}

@@ -53,7 +53,11 @@ IDs and all quantities, fees and reserves are in atomic units.
 
 Terminal records remain addressable. The state commitment encodes both original
 and remaining quantities. Derived indexes group IDs by owner, directional book,
-state and nonzero expiry. The matcher selects from `ledger.offers` directly.
+state and nonzero expiry. `OfferRows` serializes exactly the original
+`ledger.offers` sequence. Its in-memory directional books contain only
+open slots. Snapshot decoding rebuilds them. Appends and point edits
+update the affected keys, including fills, cancels, pruning and clawbacks.
+Speculative ledgers share immutable tree nodes. Derived keys never enter the state root.
 
 `crates/node/src/state_commitment.rs:3122-3173`, `crates/types/src/market_nav_asset_types.rs:4457-4489`, `crates/execution/src/fees_offer_planning.rs:964-981`,
 `crates/node/src/lifecycle_queries.rs:5840-5855`.
@@ -93,7 +97,7 @@ operation signing order.
 
 | Operation | Fields | Validation |
 | --- | --- | --- |
-| `offer_create` | `owner`, `taker_gets_asset_id`, `taker_gets_amount`, `taker_pays_asset_id`, `taker_pays_amount`, `expiration_height` | Source equals owner. Minimum one atom per side, maximum `u64::MAX`. Omitted expiry signs as zero. |
+| `offer_create` | `owner`, `taker_gets_asset_id`, `taker_gets_amount`, `taker_pays_asset_id`, `taker_pays_amount`, `expiration_height` | Source equals owner. Wire bounds are 1 to `u64::MAX` per side. Execution also checks the [pair grid](#governed-pair-grid). Omitted expiry signs as zero. |
 | `offer_cancel` | `offer_id`, `owner` | Source equals owner. One 96-hex ID. Execution requires the same owner and an open object. |
 | `offer_prune_ineligible` | `pruner`, `offer_ids` | Source equals pruner. Supply 1–64 distinct 96-hex IDs, signed in list order, comma-separated. No owner signature required. |
 
@@ -215,24 +219,47 @@ once per create. Only a subsequent create can cross resting liquidity.
 
 ### Select the opposing book
 
-1. Read the entire offer vector. Keep only open, unexpired, reverse-pair
-   offers satisfying `P × T₀ ≤ S₀ × G`. The filter uses the submitted
-   limit throughout this pass. With limit-price protection active, also require
-   `G × original_taker_pays_amount ≤ P × original_taker_gets_amount` before
-   ranking. There is no same-owner exclusion.
-2. Rank by ascending `P/G`, comparing `P₁ × G₂` with `P₂ × G₁`.
-   Both comparisons widen to `u128` and use saturating multiplication.
-   Two `u64` operands always fit, so saturation cannot change the result.
-3. Break ties by ascending `created_height`, `owner_sequence`, lexicographic
-   `offer_id`, then ledger index. Unique IDs make the last fallback redundant
-   on a valid ledger. Two owners at the same height can rank in reverse
-   submission order because their sequences are local.
-4. Whenever the candidate vector reaches 256 indices, partition and retain
-   the best 128. Continue reading. Finally sort and truncate to 128.
-   This bounds candidate storage and evaluation per pass. Discovery still
-   visits every offer, including terminal records.
+1. Look up the reverse pair in `OfferRows::book`. Walk ascending `P/G`
+   using exact `u128` cross products. Stop at the first `P × T₀ > S₀ × G`.
+2. Break ties by ascending `created_height`, `owner_sequence`, lexicographic
+   `offer_id`, then ledger slot. The sequence is local to an owner, so this
+   preserves historical priority without guaranteeing same-height arrival FIFO.
+3. Skip expired entries. With limit protection or a pair grid, require
+   `G × original_taker_pays_amount ≤ P × original_taker_gets_amount`.
+   With a grid, also skip off-grid remaining quotes. These exclusions precede
+   the 128-candidate window. There is no same-owner exclusion.
+4. Take at most 128 surviving entries. Index lookup and traversal cost
+   `O(log N + k)` for N open orders and k keys visited, including skipped
+   open entries. Expiry alone leaves an open key. Terminal rows and unrelated
+   directions never enter the walk. Cold loading and full validation are separate.
 
-`crates/execution/src/fees_offer_planning.rs:946-981`, `crates/execution/src/fees_offer_planning.rs:1182-1200`, `crates/types/src/market_nav_asset_types.rs:4824-4837`.
+See `crates/types/src/offer_book.rs` and `plan_offer_matches` in
+`crates/execution/src/fees_offer_planning.rs`.
+
+### Governed pair grid
+
+The signed amendment kind `dex_tick_lot_v1:BASE:QUOTE:LOT:TICK` binds a
+single market. Sort the two asset IDs lexicographically, smaller first.
+Both directions use that base. LOT (σ) is base atoms per lot. TICK is
+quote atoms per lot, so the price increment π is TICK / LOT in atom units.
+Both parameters are canonical decimal `u64` values of at least two.
+
+Use `postfiat-node ratify-dex-tick-lot-v1` with `--base`, `--quote`,
+`--lot`, `--tick`, `--height`, `--validators` and `--amendment-file`.
+The amendment value is the execution height and must exceed the commitment
+height. Among committed schedules effective at the block height, the largest
+execution height wins, with the last committed schedule winning a tie.
+Unconfigured pairs and earlier blocks retain their existing rules.
+
+At activation, quote and execution require a positive whole number of base
+lots and a positive whole number of ticks **per lot**. For LOT 10 and TICK 2,
+30 base for 18 quote is valid in either direction. 30 for 19 needs a fractional
+price and 30 for 15 asks five quote atoms per lot, between ticks. Both fail.
+A historical off-grid order remains cancelable and cannot occupy the window.
+Activation changes no existing lock, transaction bytes or genesis field.
+
+See `crates/types/src/dex_grid.rs` and `validate_offer_grid` in
+`crates/execution/src/fees_offer_planning.rs`.
 
 ### Cross budget and activation
 
@@ -262,7 +289,7 @@ not produce an excessive-crosses rejection or restart at candidate 129.
 `crates/types/src/shielded_bridge_governance.rs:2074-2076`, `crates/node/src/execution_actions.rs:948-951`, `crates/execution/src/nft_escrow_asset_execution.rs:1576-1584`,
 `crates/execution/src/fees_offer_planning.rs:983-1049`.
 
-**Boundary case.** A 1-for-1 buyer faces 64 makers each selling 3 for 2,
+**Boundary case without a grid.** A 1-for-1 buyer faces 64 makers each selling 3 for 2,
 then a maker selling 1 for 1. The first 64 rank better but require three X
 per lot. Legacy counting leaves the buyer resting. After activation the last
 maker fills. With 128 such skips, the executable maker falls outside the
@@ -272,8 +299,9 @@ one unit remains on each side
 
 ### Size one fill
 
-Reduce the maker's current quote to its smallest exact lot. All divisions
-below are integer divisions. The first two bounds on `k` both equal `d`.
+On a governed grid use one base lot and its exact quote price for `x,y`,
+in maker sell and buy order. Otherwise use the GCD reduction below. All
+divisions are integer divisions. The bounds on `k` apply in both cases.
 
 ```text
 d = gcd(G, P)
@@ -295,14 +323,14 @@ a trade fit. The planner visits each selected candidate at most once.
 
 | Execution invariant | Consequence |
 | --- | --- |
-| `bG = aP` | Each fill trades at the maker rate. A partial maker retains that rate because the remainder is `(d − k) × (x,y)`. |
+| `bG = aP` | Each fill trades at the maker rate. A partial maker retains that rate because the remainder is `(G / x − k) × (x,y)`. |
 | `bT₀ ≤ aS₀` | The taker receives any price improvement on this fill. Summing gives the same bound on the aggregate paid and received during entry. |
 | `0 < a ≤ min(G,T)` and `0 < b ≤ min(P,S)` | Each decrease in locked inventory has an equal counterparty credit. No fractional dust accumulates and no unit is minted by division. |
 | `gcd(G,P) = 1` | Only the whole maker quote fits. For example, 1,000 X for 997 Y cannot deliver 500 X. A worse but executable quote may fill first. |
 
 These follow from the lot bounds and actual paired credits
 (`crates/execution/src/fees_offer_planning.rs:1116-1131`).
-Choosing quantities with a common factor permits more subdivisions at the
+Without a grid, a common factor permits more subdivisions at the
 same reduced rate. It cannot subdivide a coprime lot. Even after #651,
 executable depth can be smaller than displayed depth and a crossed book
 can persist.
@@ -313,12 +341,17 @@ The independent governance amendment `dex_limit_price_v1_activation_height`
 takes effect at the earliest positive committed value. The value must be
 strictly later than the amendment block. No genesis field or offer encoding
 changes. With no amendment or below that height, replay uses the historical
-subtraction rule, even when the fill-budget amendment is active.
+subtraction rule on pairs without an active grid.
 The node command `ratify-dex-limit-price-v1-activation-height` uses
 `--height` for the execution height. Creating a proposal alone leaves
 the rule inactive.
 
-After the last entry fill, let `S` be the unspent sell budget and `T` the
+A governed grid always protects both limits. If the incoming signed lot
+sells `s` for `t`, rest `min(floor(S/s), floor(T/t))` such lots after
+crossing. Refund every unused sale atom beyond those lots. A sub-lot
+remainder creates no object. This retains the signed price exactly.
+
+Without a grid, after the last entry fill, let `S` be the unspent sell budget and `T` the
 unmet target. At and above activation the planner computes
 
 ```text
@@ -367,8 +400,7 @@ and [node activation and replay](https://github.com/postfiatorg/postfiatl1v2/blo
 | Owner cancel | Refund remaining inventory and reserve, mark `canceled` | `accepted`, canceled ID |
 | Successful explicit prune | Cancel and refund every listed object | `accepted`, first listed ID only |
 
-A funded one-atom remainder on each side is valid. There is no additional
-minimum notional. An integer skip leaves the maker open. The type allows `unfunded`, but these paths do not emit an
+A funded one-atom remainder is valid only without a grid. An integer skip leaves the maker open. The type allows `unfunded`, but these paths do not emit an
 `offer_unfunded` receipt.
 
 `crates/execution/src/fees_offer_planning.rs:773-882`, `crates/execution/src/fees_offer_planning.rs:911-942`, `crates/execution/src/fees_offer_planning.rs:1051-1053`,
@@ -428,8 +460,8 @@ or priority tier. The refundable object reserve is separate from expansion.
 `crates/execution/src/entrypoints.rs:139-152`, `crates/execution/src/entrypoints.rs:2962-2976`, `crates/execution/src/fees_offer_planning.rs:1-3`,
 `crates/execution/src/fees_offer_planning.rs:383-461`, `crates/types/src/root_accounts.rs:54-78`.
 
-The compatibility-aware estimator uses both DEX activation rules, including
-the maker limit filter and residual rounding. It passes `gate_active=false`
+The compatibility-aware estimator uses the effective pair grid, cross budget,
+maker limit filter and residual rounding. It passes `gate_active=false`
 for the independent asset eligibility check. It counts `plan.fills.len()` even under legacy counting.
 A planning error defaults to zero fills and a predicted residual. The
 expansion check uses the ordinary ID even where execution derives a root
@@ -494,6 +526,7 @@ before a receipt exists. The first failing check determines the code.
 | --- | --- | --- |
 | Malformed fields, tag or signer relation | `bad_offer_transaction_envelope`, `offer_prune_batch_limit_exceeded` | `crates/execution/src/entrypoints.rs:2739-2750` |
 | Domain, signer or counter | `wrong_chain`, `wrong_genesis`, `wrong_protocol_version`, `wrong_address_namespace`, `signature_algorithm_mismatch`, `missing_sender`, `bad_sequence`, `sequence_overflow` | `crates/execution/src/entrypoints.rs:2752-2849` |
+| Governed grid | `offer_invalid_lot`, `offer_invalid_tick` | `crates/types/src/dex_grid.rs` |
 | Fee or native balance | `fee_too_low`, `insufficient_funds`, `below_account_reserve`, `insufficient_reserve` | `crates/execution/src/entrypoints.rs:2851-2889`, `crates/execution/src/issued_asset_ledger_helpers.rs:1108-1130` |
 | Create and identity | `offer_expired`, `bad_offer_id`, `duplicate_offer` | `crates/execution/src/fees_offer_planning.rs:647-664` |
 | Issued participation or funding | `missing_asset`, `unsupported_issuer_offer`, `missing_trustline`, `insufficient_issued_balance` | `crates/execution/src/issued_asset_ledger_helpers.rs:1177-1202` |
@@ -535,7 +568,7 @@ separate decisions. The node HTTP read-only list is broader.
 
 Both offer lists default to 512 and accept 1–512. Inspect `truncated`.
 `book_offers` filters on open state and pair alone. It can show expired
-or ineligible records. Neither list simulates lot sizing
+or ineligible records and legacy off-grid quotes. Neither list simulates lot sizing
 (`crates/node/src/block_finality.rs:6342-6363`, `crates/node/src/lifecycle_queries.rs:15`, `crates/node/src/lifecycle_queries.rs:5857-5934`).
 
 `mempool_submit_signed_offer_transaction` and
@@ -619,7 +652,7 @@ That agreement establishes no fact about which order arrived first.
 | [XRPL expiration](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/offers#offer-expiration) | Use ledger height instead of the previous ledger's close time. Replay needs only a height, while elapsed lifetime varies with block production. |
 | [XRPL DEX](https://xrpl.org/docs/concepts/tokens/decentralized-exchange) | Exact maker lots make conservation checkable in atoms. They can bypass the best price. The limit-price amendment refunds the surplus and rounds the standing sale down. |
 | [XRPL AMMs](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/automated-market-makers) | A pure lit CLOB gives each fill a maker and a reconstructible price. It forgoes pooled depth and exposes standing inventory. There is no dark pool or shielded order flow. |
-| [Gould et al., *Limit Order Books*, pp. 2, 7](https://arxiv.org/pdf/1012.0349) | Use rational quotes and maker-specific lots. Height and deterministic tie breakers avoid local clocks but give weaker time priority than an arrival FIFO. Tiny price changes can jump the queue. |
+| [Gould et al., *Limit Order Books*, pp. 2, 7](https://arxiv.org/pdf/1012.0349) | Use rational quotes and maker-specific lots. Height and deterministic tie breakers avoid local clocks but give weaker time priority than an arrival FIFO. Governed pairs require whole lots and tick-aligned prices. |
 | [McMenamin et al., *FairTraDEX*, pp. 1, 8](https://arxiv.org/pdf/2202.06384) | Execute sequentially at maker rates without an auction or commit-reveal delay. The block has no uniform clearing price, pro-rata marginal allocation or corresponding protection against value extraction. |
 
 [DEX-003](xrpl-dex-order-fairness-policy.md) prohibits paid priority and
@@ -642,13 +675,13 @@ and [fee and execution paths](#6-fee-quote-admission-and-final-execution).
 | ID | Absent capability | Consequence for an integrator |
 | --- | --- | --- |
 | DEX-G01 | Conservative fractional-lot rounding | Size against exact lots. Rounding would need a rule for which party bears each indivisible atom. |
-| DEX-G02 | Issuer tick sizes or minimum notional | Fees and reserves make posting costly but still permit one-atom orders and window exhaustion. |
+| DEX-G02 | Issuer-selected grids | Governance sets [pair grids](#governed-pair-grid). Unconfigured markets still allow one-atom orders. Valid orders can exhaust the window. |
 | DEX-G03 | [Atomic cancel-and-replace](https://xrpl.org/docs/references/protocol/transactions/types/offercreate) | Separate cancel and create each require a fee and sequence. Cancel first risks a gap, create first needs spare inventory. |
 | DEX-G04 | PFT auto-bridging | Direct pairs avoid two-leg execution dependencies. Better synthetic prices and pooled liquidity can be missed. |
 | DEX-G05 | Cross-currency payments consuming offers | Payments transfer the specified asset directly. Trading and paying require separate operations. `crates/execution/src/entrypoints.rs:958-981`, `crates/execution/src/issued_asset_ledger_helpers.rs:784-808` |
 | DEX-G06 | XRPL-style unpredictable ordering or concealed submission | Deterministic ordering simplifies pending simulation but leaves order flow visible to the edge. Reordering or hiding orders would change admission assumptions or disclosure timing. |
 
-The extensions DEX-G01 through DEX-G06 are **SPEC ONLY / NOT YET IMPLEMENTED**. The same applies to immediate-or-cancel and fill-or-kill instructions on this path. Neither a separate cancellation nor a later read can retroactively impose either condition on an entry fill. See `apply_offer_operation` in `crates/execution/src/fees_offer_planning.rs`.
+The remaining capabilities listed above are **SPEC ONLY / NOT YET IMPLEMENTED**. The same applies to immediate-or-cancel and fill-or-kill instructions on this path. Neither a separate cancellation nor a later read can retroactively impose either condition on an entry fill. See `apply_offer_operation` in `crates/execution/src/fees_offer_planning.rs`.
 
 ## 10. Formal proof boundary
 
@@ -699,5 +732,5 @@ especially when integer lots, eligibility or expiry remove candidates.
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A funded offer crosses available liquidity and can rest at its limit. | At activation the planner caps the standing sale at the submitted rate, returns surplus and skips unsafe historical quotes. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches`, `offer_create_has_residual` | Rounding can improve the owner’s rate or eliminate dust. Historical replay retains the old rule. |
-| 2. Priority and lot granularity determine executable depth. | The planner orders by price, height, owner sequence, ID and index, then searches exact lots. | `crates/execution/src/fees_offer_planning.rs` · `integer_offer_fill_amounts`, `compare_offer_price_for_taker` | Same-height sequence is local to an owner. The 128-candidate window bounds selection, not the full ledger traversal or a tick size. |
+| 2. Priority and lot granularity determine executable depth. | Open directional books preserve exact price and tie order. Governed pairs trade in whole base lots at integer ticks. | `crates/types/src/offer_book.rs` · `Priority` and `crates/types/src/dex_grid.rs` · `DexGrid::units` | Same-height sequence remains owner-local. Expired open keys can increase traversal. Valid orders can still fill the 128-candidate window. |
 | 3. Concealed orders and batch clearing limit the advantage of seeing order flow. | Sequential public offers cross at individual maker prices. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` and `crates/execution/src/fee_replay_execution_tests.rs` · `offer_create_fully_crosses_best_maker_and_emits_fill_receipt` | No commitment phase, uniform clearing price, maker competition guarantee or bound on extractable value. Bilateral escrow supplies no such guarantee either. |

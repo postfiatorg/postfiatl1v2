@@ -443,6 +443,7 @@
                     DexMatchRules {
                         fill_budget: true,
                         limit_price: false,
+                        grid: None,
                     },
                 )
                 .unwrap();
@@ -478,6 +479,7 @@
                 DexMatchRules {
                     fill_budget: true,
                     limit_price: false,
+                    grid: None,
                 },
             )
             .unwrap();
@@ -720,6 +722,7 @@
         let rules = DexMatchRules {
             fill_budget: true,
             limit_price: true,
+            grid: None,
         };
         for (budget, target, quotes) in [
             (7, 5, vec![(1, 1), (1, 1)]),
@@ -744,6 +747,7 @@
         let rules = DexMatchRules {
             fill_budget: true,
             limit_price: true,
+            grid: None,
         };
         let (mut ledger, mut bid) = offer_planner_fixture(&[(1, 1)], 1);
         for budget in 1..=12 {
@@ -779,7 +783,7 @@
                         let divisor = gcd_u64(sell, buy);
                         for lots in 1..=divisor {
                             let size = lots * (sell / divisor);
-                            let (sent, paid) = integer_offer_fill_amounts(&resting, buy, size).unwrap();
+                            let (sent, paid) = integer_offer_fill_amounts(&resting, buy, size, None).unwrap();
                             assert_eq!(sent, size);
                             assert!(sent * target <= paid * budget);
                             assert!((sell - sent) * target <= (buy - paid) * budget);
@@ -3600,4 +3604,166 @@
                 assert!(after_release == ledger, "{kind} mutated the ledger");
             }
         }
+    }
+
+    #[test]
+    fn dex_grid_rejects_dust_before_lock_and_replays_identical_signed_offers_below_height() {
+        let genesis = fixture_genesis("postfiat-local");
+        let maker = ml_dsa_65_keygen().unwrap();
+        let taker = ml_dsa_65_keygen().unwrap();
+        let issuer = "pfissuer000000000000000000000000000000000";
+        let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).unwrap();
+        let mut ledger = LedgerState::new_with_assets(vec![], vec![asset.clone()], vec![]);
+        for key in [&maker, &taker] {
+            let owner = fixture_address(&key.public_key);
+            ledger.accounts.push(fixture_account(
+                owner.clone(),
+                5_000,
+                Some(fixture_public(key)),
+            ));
+            let mut line = TrustLine::new(owner, issuer, &asset.asset_id, 5_000, 10).unwrap();
+            line.balance = 1_000;
+            ledger.trustlines.push(line);
+        }
+        let mut pair = ["PFT", asset.asset_id.as_str()];
+        pair.sort();
+        let [base, quote] = pair;
+        let mut governance = genesis.initial_governance();
+        governance
+            .amendments
+            .push(postfiat_types::GovernanceAmendment {
+                kind: format!("dex_tick_lot_v1:{base}:{quote}:10:2"),
+                value: 10,
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                amendment_id: "grid".into(),
+                instance_id: "instance".into(),
+                proposal_id: "proposal".into(),
+                certificate_id: "certificate".into(),
+                proposer: "validator".into(),
+                validators: vec!["validator".into()],
+                quorum: 1,
+                support: vec!["validator".into()],
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+                votes: vec![],
+                signed_authorizations: vec![],
+            });
+        let old = AssetExecutionCompatibility::strict();
+        let governed = old.with_governance_bindings(&governance);
+        let create = |key: &MlDsa65KeyPair, seq, sell: &str, gets, buy: &str, pays| {
+            signed_offer_transaction(
+                &genesis,
+                key,
+                OFFER_CREATE_TRANSACTION_KIND,
+                100,
+                seq,
+                OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                    owner: fixture_address(&key.public_key),
+                    taker_gets_asset_id: sell.into(),
+                    taker_gets_amount: gets,
+                    taker_pays_asset_id: buy.into(),
+                    taker_pays_amount: pays,
+                    expiration_height: 0,
+                }),
+            )
+        };
+        for (b, q, code) in [
+            (1, 1, "offer_invalid_lot"),
+            (9, 10, "offer_invalid_lot"),
+            (11, 10, "offer_invalid_lot"),
+            (10, 1, "offer_invalid_tick"),
+            (10, 9, "offer_invalid_tick"),
+            (20, 17, "offer_invalid_tick"),
+        ] {
+            for tx in [
+                create(&maker, 1, base, b, quote, q),
+                create(&maker, 1, quote, q, base, b),
+            ] {
+                let mut legacy = ledger.clone();
+                let mut replay = ledger.clone();
+                let run = |l: &mut LedgerState, h, rules: AssetExecutionRules<'_>| {
+                    crate::execute_offer_transaction_with_compatibility(&genesis, l, &tx, h, rules)
+                };
+                let receipt = run(&mut legacy, 9, old);
+                assert!(receipt.accepted, "{receipt:?}");
+                assert_eq!(run(&mut replay, 9, governed), receipt);
+                assert_eq!(
+                    serde_json::to_vec(&legacy).unwrap(),
+                    serde_json::to_vec(&replay).unwrap()
+                );
+                let mut rejected = ledger.clone();
+                let receipt = run(&mut rejected, 10, governed);
+                assert!(!receipt.accepted);
+                assert_eq!(receipt.code, code);
+                assert_eq!(rejected, ledger);
+            }
+        }
+        let run = |l: &mut LedgerState, tx| {
+            let receipt =
+                crate::execute_offer_transaction_with_compatibility(&genesis, l, &tx, 10, governed);
+            assert!(receipt.accepted, "{receipt:?}");
+            receipt
+        };
+        run(&mut ledger, create(&maker, 1, base, 30, quote, 18));
+        let bid = create(&taker, 1, quote, 16, base, 20);
+        let fee = offer_fee_estimate_with_compatibility(&genesis, &ledger, &bid, 10, governed);
+        assert_eq!(fee.estimated_cross_count, 1);
+        assert!(!fee.will_create_residual_offer);
+        let fill = run(&mut ledger, bid).offer_fills.remove(0);
+        assert_eq!((fill.maker_sends_amount, fill.taker_sends_amount), (20, 12));
+        assert_eq!(ledger.offers.book(base, quote, 10).collect::<Vec<_>>(), [0]);
+        assert_eq!(ledger.offers[0].taker_gets_amount_remaining, 10);
+        let result = run(&mut ledger, create(&taker, 2, quote, 16, base, 20));
+        assert_eq!(result.code, "partially_filled");
+        assert_eq!(ledger.offers.book(base, quote, 10).count(), 0);
+        assert_eq!(ledger.offers.book(quote, base, 10).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            (
+                ledger.offers[1].taker_gets_amount_remaining,
+                ledger.offers[1].taker_pays_amount_remaining
+            ),
+            (8, 10)
+        );
+        assert_offer_conservation(&genesis, &ledger, &asset.asset_id, 2_000, 9_700);
+    }
+
+    #[test]
+    fn dex_grid_excludes_128_legacy_dust_quotes_before_window_and_refunds_sub_lot_residual() {
+        let mut quotes = vec![(1, 1); 128];
+        quotes.push((10, 20));
+        let (ledger, mut bid) = offer_planner_fixture(&quotes, 10);
+        bid.taker_gets_amount = 20;
+        let mut pair = [
+            bid.taker_gets_asset_id.as_str(),
+            bid.taker_pays_asset_id.as_str(),
+        ];
+        pair.sort();
+        let kind = format!("dex_tick_lot_v1:{}:{}:10:2", pair[0], pair[1]);
+        let grid = postfiat_types::DexGrid::parse(&kind).unwrap().2;
+        let rules = DexMatchRules {
+            grid: Some(grid),
+            ..Default::default()
+        };
+        let (plan, _) = plan_offer_matches(&ledger, &bid, 10, false, rules).unwrap();
+        assert_eq!(plan.fills.len(), 1);
+        assert_eq!(plan.fills[0].maker_offer_index, 0);
+        let (mut ledger, mut ask) = offer_planner_fixture(&[(20, 10)], 20);
+        // Sell two base lots for 12 quote each. A bid pays 20 for the first
+        // lot, leaving only four quote atoms of target, below one signed lot.
+        if ask.taker_gets_asset_id > ask.taker_pays_asset_id {
+            std::mem::swap(&mut ask.taker_gets_asset_id, &mut ask.taker_pays_asset_id);
+            let maker = &mut ledger.offers[0];
+            std::mem::swap(
+                &mut maker.taker_gets_asset_id,
+                &mut maker.taker_pays_asset_id,
+            );
+        }
+        ask.taker_pays_amount = 24;
+        let (plan, _) = plan_offer_matches(&ledger, &ask, 10, false, rules).unwrap();
+        assert_eq!(plan.fills[0].taker_sends_amount, 10);
+        assert_eq!(plan.taker_sell_refund, 10);
+        assert!(!offer_create_has_residual(&plan));
     }

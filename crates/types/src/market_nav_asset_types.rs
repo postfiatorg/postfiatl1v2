@@ -3824,7 +3824,7 @@ pub struct LedgerState {
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nfts: LedgerVec<NftDefinition>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
-    pub offers: LedgerVec<Offer>,
+    pub offers: OfferRows,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
     pub nav_assets: LedgerVec<NavTrackedAsset>,
     #[serde(default, skip_serializing_if = "LedgerVec::is_empty")]
@@ -4158,7 +4158,7 @@ impl LedgerState {
             accounts: crate::ledger_vec(accounts),
             asset_definitions: crate::ledger_vec(asset_definitions),
             trustlines: crate::ledger_vec(trustlines),
-            offers: crate::ledger_vec(offers),
+            offers: offers.into(),
             ..Self::default()
         }
     }
@@ -4171,7 +4171,15 @@ impl LedgerState {
     text_lookup!(trustlines, trustline_id, trustline_position, trustline, trustline_mut, TrustLine);
     text_lookup!(escrows, escrow_id, escrow_position, escrow, escrow_mut, Escrow);
     text_lookup!(asset_definitions, asset_id, asset_definition_position, asset_definition, asset_definition_mut, AssetDefinition);
-    text_lookup!(offers, offer_id, offer_position, offer, offer_mut, Offer);
+    pub fn offer_position(&self, id: &str) -> Option<usize> {
+        self.offers.position_by_id(id)
+    }
+    pub fn offer(&self, id: &str) -> Option<&Offer> {
+        self.offer_position(id).map(|slot| &self.offers[slot])
+    }
+    pub fn offer_mut(&mut self, id: &str) -> Option<&mut Offer> {
+        self.offers.get_mut(self.offer_position(id)?)
+    }
     text_lookup!(nav_assets, asset_id, nav_asset_position, nav_asset, nav_asset_mut, NavTrackedAsset);
     text_lookup!(nav_proof_profiles, profile_id, nav_proof_profile_position, nav_proof_profile, nav_proof_profile_mut, NavProofProfile);
     text_lookup!(nav_attestors, address, nav_attestor_position, nav_attestor, nav_attestor_mut, NavAttestor);
@@ -4821,22 +4829,7 @@ impl LedgerState {
                 return Err(format!("duplicate asset id `{}`", asset.asset_id));
             }
         }
-        let mut offer_ids = BTreeSet::new();
-        for offer in &self.offers {
-            offer.validate_for_chain(chain_id)?;
-            if !offer_ids.insert(offer.offer_id.clone()) {
-                return Err(format!("duplicate offer id `{}`", offer.offer_id));
-            }
-            for asset_id in [&offer.taker_gets_asset_id, &offer.taker_pays_asset_id] {
-                if asset_id != "PFT" && !asset_ids.contains(asset_id) {
-                    return Err(format!(
-                        "offer `{}` references missing asset `{asset_id}`",
-                        offer.offer_id
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.offers.validate(chain_id, asset_ids)
     }
 
     pub fn validate_nav_state(&self, chain_id: &str) -> Result<(), String> {
