@@ -1,7 +1,7 @@
 name: lean-models
 
 # Formal verification CI for Lean 4 suites under formal/lean/:
-#   - lean-models:         Fast (<5m), Mathlib-free packages under formal/lean/*/
+#   - lean-models:         Mathlib-free packages and the FastPay v3 differential oracle
 #                          (Gates 1-8 + Gate 10 allow=[] lock + Gate 12 drift warn + --self-test)
 #   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
 #   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
@@ -15,11 +15,33 @@ on:
     paths:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
+      - "crates/execution/src/fastlane_primary.rs"
+      - "crates/execution/src/nft_escrow_asset_execution.rs"
+      - "crates/execution/src/owned_transfer.rs"
+      - "crates/execution/src/owned_transfer_recovery.rs"
+      - "crates/execution/src/root_accounts.rs"
+      - "crates/node/src/execution_actions.rs"
+      - "crates/types/src/account_owned_asset_types.rs"
+      - "crates/types/src/core_chain.rs"
+      - "crates/types/src/fastpay_recovery_types.rs"
+      - "crates/types/src/root_accounts.rs"
+      - "crates/execution/tests/lean_fastpay_v3_conformance.rs"
       - ".github/workflows/lean-formal-verification.yml"
   pull_request:
     paths:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
+      - "crates/execution/src/fastlane_primary.rs"
+      - "crates/execution/src/nft_escrow_asset_execution.rs"
+      - "crates/execution/src/owned_transfer.rs"
+      - "crates/execution/src/owned_transfer_recovery.rs"
+      - "crates/execution/src/root_accounts.rs"
+      - "crates/node/src/execution_actions.rs"
+      - "crates/types/src/account_owned_asset_types.rs"
+      - "crates/types/src/core_chain.rs"
+      - "crates/types/src/fastpay_recovery_types.rs"
+      - "crates/types/src/root_accounts.rs"
+      - "crates/execution/tests/lean_fastpay_v3_conformance.rs"
       - ".github/workflows/lean-formal-verification.yml"
       - "crates/bridge/src/lib.rs"
       - "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol"
@@ -27,7 +49,6 @@ on:
       - "crates/execution/src/b23_facility.rs"
       - "crates/execution/src/market_policy.rs"
       - "crates/execution/src/nav_vault_asset_execution.rs"
-      - "crates/execution/src/owned_transfer_recovery.rs"
       - "crates/execution/src/pftl_uniswap_ethereum_verification.rs"
       - "crates/execution/src/solana_bridge.rs"
       - "crates/node/src/consensus_v2_finality.rs"
@@ -98,8 +119,13 @@ jobs:
               formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md)
                 pfsh02=true
                 ;;
-              formal/lean/*)
+              formal/lean/*|crates/execution/tests/lean_fastpay_v3_conformance.rs)
                 models=true
+                ;;
+              crates/*)
+                if grep -Fq "\"$f\" =" formal/lean/fastpay-v3/lean-check.toml; then
+                  models=true
+                fi
                 ;;
             esac
           done <<< "$CHANGED"
@@ -147,6 +173,14 @@ jobs:
           scripts/check-lean-formal-proofs
       - name: Self-test the checker (each injected violation must be rejected)
         run: scripts/check-lean-formal-proofs --self-test
+      - name: FastPay v3 Rust and Lean differential oracle
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo test --locked -p postfiat-execution --test lean_fastpay_v3_conformance -- --nocapture | tee "$RUNNER_TEMP/fastpay-v3.log"
+          grep -Fq 'fastpay-v3 differential oracle passed' "$RUNNER_TEMP/fastpay-v3.log"
 
   lean-pfsh02-mathlib:
     name: PFSH02 Mathlib proofs build and are axiom-clean (Gate 9)

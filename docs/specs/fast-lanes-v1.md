@@ -215,6 +215,12 @@ After everyday-key retirement, the root can recover an eligible surviving object
 
 ### 6.6 What Lean proves
 
+**Redemption (§2.3).** In `formal/lean/fastpay-v3/FastPayV3/Redemption.lean`, `before_activation_late_filing_rejected` and `permanent_redemption` cover the execution-height switch. At or after both activation and close, a funded transfer or unwrap with current, unfenced inputs, valid authority and quorum, a free fence slot and no conflicting reveal can settle without a prior filing. `redemption_effects` accounts for the exact fee and records the executing height. `redemption_no_double_spend` excludes a second redemption sharing any input version. These results assume inclusion and the applicable verification context.
+
+**Pruning (§5.2).** In `Pruning.lean`, `busy_block_collects`, `busy_block_protects_direct` and `prune_keeps_current_decision` cover the pre-pass and its exceptions. `prune_preserves_live_reveal` and `prune_preserves_live_claim` protect unresolved live payments. `prune_no_double_spend` covers retained and retired fences. `prune_blocks_replay` also bounds the version of a reminted object.
+
+**Execution check.** `crates/execution/tests/lean_fastpay_v3_conformance.rs` runs signed native transfers with activation at 120, 121 and 122. `Conformance.lean` independently computes each result and FastPay state, including a filing at height 1,000,000 and a replay against a reused ID. `Conformance.accepted_trace_exact` requires every row to match. This finite check abstracts signatures and hashes and does not establish equivalence for every Rust execution.
+
 [FastPayV3/CompactRecovery.lean](https://github.com/postfiatorg/postfiatl1v2/blob/db159c4e1/formal/lean/fastpay-v3/FastPayV3/CompactRecovery.lean) models the filing, authority and fee rules. Its 27 public theorems are grouped below by declaration line. The model assumes the stated field bounds and successful encoding where required. It does not certify the Rust parser, transport, storage durability or timely block inclusion.
 
 | Lines in `formal/lean/fastpay-v3/FastPayV3/CompactRecovery.lean` | Theorems |

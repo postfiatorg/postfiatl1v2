@@ -129,3 +129,20 @@ Every theorem in the package, by file. Each must depend only on Lean's standard 
 #print axioms FastPayV3.fastpayMinimumFeeAtoms_mono_bytes_outputs
 #print axioms FastPayV3.fastpayMinimumFeeAtoms_net_new_object_surcharge
 #print axioms FastPayV3.fastpayMinimumFeeAtoms_regression_vectors
+
+-- Redemption, active collection and differential replay
+#print axioms FastPayV3.before_activation_late_filing_rejected
+#print axioms FastPayV3.redemption_effects
+#print axioms FastPayV3.redemption_no_double_spend
+#print axioms FastPayV3.permanent_redemption
+#print axioms FastPayV3.busy_block_collects
+#print axioms FastPayV3.busy_block_protects_direct
+#print axioms FastPayV3.prune_keeps_current_decision
+#print axioms FastPayV3.prune_retirement
+#print axioms FastPayV3.retired_not_current
+#print axioms FastPayV3.prune_blocks_replay
+#print axioms FastPayV3.prune_preserves_live_reveal
+#print axioms FastPayV3.prune_preserves_live_claim
+#print axioms FastPayV3.Conformance.accepted_trace_exact
+#print axioms FastPayV3.redeemed_decision_replay_rejected
+#print axioms FastPayV3.prune_no_double_spend
