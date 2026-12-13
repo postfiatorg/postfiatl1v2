@@ -244,9 +244,7 @@ private theorem toRef_fields {qc : QC} {ref : QcRef} (h : qc.toRef? = some ref) 
     If a block `B` achieves an authentic `Precommit` QC at `(H, v)`, then at EVERY later
     view `v' > v`, NO conflicting block `B' ≠ B` can EVER achieve an authentic `Prepare` QC!
 
-    Proven by strong induction on `v'` (outer) and `qcTime qc'` (inner), cleanly handling
-    both standard cross-view locks and the subtle same-view `Precommit(v')`-before-`Prepare(v')`
-    execution order permitted by `require_consensus_v2_monotone_round`. -/
+    Proven by strong induction on `v'` (outer) and `qcTime qc'` (inner). -/
 theorem cross_view_no_conflicting_prepare_qc (exec : SystemExecution)
     {pcQc : QC} {v : View} {B : BlockId}
     (hpc : exec.AuthenticQC pcQc)
@@ -353,7 +351,7 @@ theorem cross_view_no_conflicting_prepare_qc (exec : SystemExecution)
           simp only [hne, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hinit
           rw [h0.height_eq, ← hinit]
         have hlq_H : lq.round.height = exec.H := hlq_h.trans hsj_h
-        have hlq_le_p' : lq.round ≤ p'.round := hsp_j.2.2.2.2.2.1 lq.round hpc_eq_j
+        have hlq_le_p' : lq.round ≤ p'.round := Round.le_of_lt (hsp_j.2.2.2.2.2.1 lq.round hpc_eq_j)
         have hlq_v_ge : v ≤ lq.round.view := by
           have h1 : Round.mk exec.H v ≤ Round.mk exec.H lq.round.view := by
             have hrr := round_eq_mk_of_height hlq_H

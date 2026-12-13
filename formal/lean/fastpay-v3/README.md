@@ -6,7 +6,7 @@ linked to the Rust code. Lean checks the theorems about the model; it does not c
 model matches the Rust. The model was written by reading the Rust, and it helped find three
 bugs in it (PR #366).
 
-- 109 public theorems (130 with private lemmas), kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 135 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
 - 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
@@ -20,11 +20,15 @@ Two versions of the two recovery functions:
 | `recordRecoveryRevealLive`, `executeRecoveryDecisionLive` | `record_fastpay_recovery_reveal_v1`, `execute_fastpay_recovery_decision_v1` | historical rules, `main` at commit `cade001b2`; still run before recovery v2 activates |
 | `recordRecoveryRevealFixed`, `executeRecoveryDecisionFixed` | `record_fastpay_recovery_reveal_v2`, `execute_fastpay_recovery_decision_v2` | recovery v2 (PR #366), from `fastpay_recovery_v2_activation_height` |
 
-The fixed model mirrors the Rust v2 order of checks: a reveal is looked up by
+With pruning and vote pricing off, the fixed model follows the Rust v2 checks. A reveal is looked up by
 `(lock_id, order_digest)` before the capacity check, and a duplicate is still verified; a
 decision authenticates the owner before an idempotent replay, answers a replay only for the
 fence's owner, deduplicates reveals by `order_digest`, and cancels only with no overlapping
 reveal and a quorum of cancel attestations.
+
+At `db159c4e1`, `recordRecoveryRevealWithRules` adds current-input checks when pruning is active and rejects duplicate orders when vote pricing is active. The batch liveness result uses the original v2 admission rules. It does not promise admission of duplicate paid filings.
+
+`mintVersion` uses version 1 before activation. Afterwards it takes the maximum of the global floor and the successor of each retained input version for the same ID. `mintVersion_above_retired` assumes the floor was raised over the retired inputs. The arithmetic covers successful non-overflowing mints.
 
 ## The bugs
 
@@ -128,7 +132,7 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
 - Block anchoring, the consensusless fast path's checkpoints, mempool and replay order, and the
   recovery v2 activation gate itself (`StateMachine.lean` keeps the v1/v2 rule sets side by side;
   `CompactRecovery.lean` models the compact recovery activation gate and `(7,16) -> (25,64)` cap switch).
-- Reveal pruning (there is none in Rust either; the table is capped at 4096 for ever).
+- Selection and removal of finalized fences and reveals at block boundaries, and verification work budgets.
 - The Rust decision keeps the reveal with the smallest certificate digest after deduplication;
   the model keeps the last one. Both apply the same order.
 
@@ -141,8 +145,8 @@ lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline the
 lake exe fastpay_v3_check                # 43 executable model checks
 ```
 
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (130, including private
-lemmas) and every transitively referenced package-local definition (509) for
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (135, including private
+lemmas) and every transitively referenced package-local definition (517) for
 `scripts/check-lean-formal-proofs` (PR #369). The checker builds with `--wfail`, audits the axioms
 of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
 definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables

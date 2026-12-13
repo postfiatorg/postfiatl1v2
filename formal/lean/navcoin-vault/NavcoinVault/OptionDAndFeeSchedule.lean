@@ -1074,3 +1074,116 @@ theorem route_epoch_strictly_monotone_steps
       refine ⟨by omega, by omega, fun _ => by omega⟩
 
 end NavcoinVault
+
+namespace NavcoinVault
+
+/-- Parsed strict valuation units. Malformed and unsupported names map to
+    unknown. USDC and micro_usd share a scale independent of asset precision. -/
+inductive ValuationUnit where
+  | usd (exponent : Nat)
+  | usdc
+  | microUsd
+  | unknown
+
+def strictScale : ValuationUnit → Option Nat
+  | .usd n => if n ≤ 38 then some (10 ^ n) else none
+  | .usdc | .microUsd => some 1000000
+  | .unknown => none
+
+/-- For the SP1 reserve statement the scale must also fit a u64. -/
+def reserveScale (u : ValuationUnit) : Option Nat :=
+  (strictScale u).filter (· < 2 ^ 64)
+
+theorem reserve_scale_boundaries :
+    reserveScale .usdc = some 1000000 ∧ reserveScale .microUsd = some 1000000 ∧
+    reserveScale (.usd 19) = some (10 ^ 19) ∧ reserveScale (.usd 20) = none ∧
+    strictScale (.usd 38) = some (10 ^ 38) ∧ strictScale (.usd 39) = none ∧
+    strictScale .unknown = none := by decide
+
+/-- vault_bridge_settlement_atoms_with_mode in strict mode, on successful
+    checked arithmetic. Convert before rounding, once, in settlement units. -/
+def strictPrice (nav settlement : ValuationUnit) (precision price : Nat) :
+    Option (Nat × Nat) := do
+  let n ← strictScale nav
+  let s ← strictScale settlement
+  if n = s then some (price, 10 ^ precision)
+  else some (price * s, n * 10 ^ precision)
+
+theorem strict_price_split_bound {nav settlement : ValuationUnit} {precision price num den : Nat}
+    (h : strictPrice nav settlement precision price = some (num, den))
+    (parts : List Nat) (issue redeem : Nat) (hr : redeem ≤ BPS) (hi : BPS ≤ issue) :
+    (parts.map (fun a => baseValueFloor a num den)).sum ≤ baseValueCeil parts.sum num den ∧
+    (parts.map (fun a => redeemSettlementOutput (baseValueFloor a num den) redeem)).sum ≤
+      subscribeSettlementDue (baseValueCeil parts.sum num den) issue := by
+  have pos {u : ValuationUnit} {v : Nat} (ok : strictScale u = some v) : 0 < v := by
+    cases u with
+    | usd n =>
+      simp only [strictScale] at ok
+      split at ok
+      · cases ok; exact Nat.pow_pos (by decide)
+      · cases ok
+    | usdc | microUsd => cases ok; decide
+    | unknown => cases ok
+  apply primary_split_redemption_fixed_with_floor_base_value parts num den issue redeem _ hr hi
+  unfold strictPrice at h
+  cases hn : strictScale nav with
+  | none => simp [hn] at h
+  | some n =>
+    cases hs : strictScale settlement with
+    | none => simp [hn, hs] at h
+    | some s =>
+      simp only [hn, hs, bind, Option.bind] at h
+      split at h
+      · cases h; exact Nat.pow_pos (by decide)
+      · cases h; exact Nat.mul_pos (pos hn) (Nat.pow_pos (by decide))
+
+/-- Projection of an authenticated SP1 cutoff. Root verification, flow
+    reconciliation and snapshot ID computation remain external premises. -/
+structure Cutoff where
+  id : String
+  assetId : String
+  epoch : Nat
+  packetHash : String
+  navPerUnit : Nat
+  deriving DecidableEq
+
+def finalizeWithCutoff (gate submitted : Nat) (snapshot : Cutoff) (packetId : Option String)
+    (asset : NavAssetGovernance) (pkt : NavReservePacket)
+    (addr key : String) (epoch height : Nat) :
+    Except String (NavAssetGovernance × NavReservePacket × String) :=
+  if submitted < gate then .error "nav_overlay_resubmit_required"
+  else if packetId = some snapshot.id ∧ snapshot.assetId = pkt.assetId ∧
+      snapshot.epoch = pkt.epoch ∧ snapshot.packetHash = pkt.reservePacketHash ∧
+      snapshot.navPerUnit = pkt.navPerUnit then
+    (navEpochFinalize asset pkt addr key epoch height).map fun (a, p) => (a, p, snapshot.id)
+  else .error "invalid_cutoff"
+
+/-- Post-activation SP1 finalization binds the active snapshot without
+    bypassing issuer authentication or the existing controlled-source guard. -/
+theorem cutoff_finalize_binding {gate submitted epoch height : Nat} {snapshot : Cutoff}
+    {packetId : Option String} {asset next : NavAssetGovernance} {pkt out : NavReservePacket}
+    {addr key active : String}
+    (h : finalizeWithCutoff gate submitted snapshot packetId asset pkt addr key epoch height =
+      .ok (next, out, active)) :
+    gate ≤ submitted ∧ packetId = some active ∧ snapshot.epoch = pkt.epoch ∧
+    snapshot.packetHash = pkt.reservePacketHash ∧ snapshot.navPerUnit = pkt.navPerUnit ∧
+    epoch = asset.issuerAuthority.keyEpoch ∧ addr = asset.issuer ∧
+    navEpochFinalize asset pkt addr key epoch height = .ok (next, out) := by
+  unfold finalizeWithCutoff at h
+  split at h
+  · cases h
+  next fresh =>
+    split at h
+    · next bound =>
+      cases step : navEpochFinalize asset pkt addr key epoch height with
+      | error e => simp [step, Except.map] at h
+      | ok pair =>
+        obtain ⟨a,p⟩ := pair
+        rw [step] at h
+        cases h
+        have auth := issuer_finalize_requires_active_epoch step
+        exact ⟨Nat.le_of_not_lt fresh, bound.1, bound.2.2.1, bound.2.2.2.1, bound.2.2.2.2,
+          auth.2.1, auth.2.2.2.1, rfl⟩
+    · cases h
+
+end NavcoinVault

@@ -99,6 +99,10 @@ pinned at current SHA-256 in `[sources]` (Gate 12).
   `crates/execution/src/entrypoints.rs`, and the R1 wrap-boundary check in
   `crates/execution/src/owned_transfer.rs`. Gate 12 (`[sources]`) detects drift
   whenever any of these 9 pinned Rust files change.
+- The `db159c4e1` review found no change to key appointment, revocation,
+  spending windows or deposit witness rules. FastPay object versions and
+  verification work budgets are outside this account model. The Orchard
+  funding binding applies to a separate transfer path.
 - **Cryptographic abstraction**: `SLH-DSA-SHA2-256s`, `ML-DSA-87`, and
   `SLH-DSA-SHAKE-256s` signature verification and consent verification are
   modeled as boolean validity predicates bound to signer scheme, key hex, epoch,

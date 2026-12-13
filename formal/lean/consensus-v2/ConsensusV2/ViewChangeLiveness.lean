@@ -29,9 +29,9 @@ import ConsensusV2.TimeoutQc
 
 What is not proved: that a verified certificate always contains such a vote. It does when an
 honest validator in the certificate locked before it timed out, which a quorum intersection
-gives for a lock backed by a precommit quorum at an earlier view. It can fail for a lock taken
-after a timeout at the same view (`bug2_timeout_then_precommit_stalls_next_view`) and for a lock
-no precommit quorum backs; those cases are not covered here.
+gives for a lock backed by a precommit quorum at an earlier view. A lock without a backing precommit
+quorum need not be reported. The signing guard now precludes a new lock after timeout
+in the same view.
 -/
 
 namespace ConsensusV2
@@ -207,12 +207,12 @@ theorem prepare_vote_ok_if_lock_dominated
       intro hge
       have hle := hprep_le r hpr
       exact Round.lt_irrefl p.round (Round.lt_of_le_of_lt hge (Round.lt_of_le_of_lt hle hv_lt))
-  have hmono : requireMonotoneRound s p.round = .ok () := by
+  have hmono : requireMonotoneRound s p.round .prepare = .ok () := by
     rw [requireMonotoneRound_ok_iff]
     refine ⟨?_, ?_, ?_⟩
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hprep_le r hr) hv_lt)
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hpc_le r hr) hv_lt)
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hto_le r hr) hv_lt)
+    · intro r hr; exact Round.lt_of_le_of_lt (hprep_le r hr) hv_lt
+    · intro r hr; exact Round.lt_of_le_of_lt (hpc_le r hr) hv_lt
+    · intro r hr; exact Round.lt_of_le_of_lt (hto_le r hr) hv_lt
   let s' : SafetyState := { s with
     highestPrepareRound := some p.round
     highQc := updateHighQc s.highQc hq
@@ -266,12 +266,12 @@ theorem prepare_vote_ok_if_unlocked
       intro hge
       have hle := hprep_le r hpr
       exact Round.lt_irrefl p.round (Round.lt_of_le_of_lt hge (Round.lt_of_le_of_lt hle hv_lt))
-  have hmono : requireMonotoneRound s p.round = .ok () := by
+  have hmono : requireMonotoneRound s p.round .prepare = .ok () := by
     rw [requireMonotoneRound_ok_iff]
     refine ⟨?_, ?_, ?_⟩
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hprep_le r hr) hv_lt)
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hpc_le r hr) hv_lt)
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hto_le r hr) hv_lt)
+    · intro r hr; exact Round.lt_of_le_of_lt (hprep_le r hr) hv_lt
+    · intro r hr; exact Round.lt_of_le_of_lt (hpc_le r hr) hv_lt
+    · intro r hr; exact Round.lt_of_le_of_lt (hto_le r hr) hv_lt
   let s' : SafetyState := { s with highestPrepareRound := some p.round }
   have hok : applyPrepareVote s p = .ok s' := by
     unfold applyPrepareVote validateSafetyState
@@ -308,12 +308,12 @@ theorem precommit_vote_ok_after_prepare
       intro hge
       have hle := hpc_le r hpc
       exact Round.lt_irrefl prepQc.round (Round.lt_of_le_of_lt hge (Round.lt_of_le_of_lt hle hv_lt))
-  have hmono : requireMonotoneRound s' prepQc.round = .ok () := by
+  have hmono : requireMonotoneRound s' prepQc.round .precommit = .ok () := by
     rw [requireMonotoneRound_ok_iff]
     refine ⟨?_, ?_, ?_⟩
     · intro r hr; rw [hprep_eq] at hr; injection hr with h; rw [← h, hqc_r]; exact Round.le_refl _
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hpc_le r hr) hv_lt)
-    · intro r hr; exact Round.le_of_lt (Round.lt_of_le_of_lt (hto_le r hr) hv_lt)
+    · intro r hr; exact Round.lt_of_le_of_lt (hpc_le r hr) hv_lt
+    · intro r hr; exact Round.lt_of_le_of_lt (hto_le r hr) hv_lt
   let ref : QcRef := { certId := prepQc.certId, round := prepQc.round, phase := prepQc.phase, block := B }
   have href_eq : prepQc.toRef? = some ref := by simp [QC.toRef?, hqc_b, ref]
   let s'' : SafetyState := { s' with

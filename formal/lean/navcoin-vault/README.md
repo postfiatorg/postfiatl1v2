@@ -17,8 +17,8 @@ lake exe navcoin_vault_check           # executable checks on concrete values
 At the time of writing: 53 theorems listed in `NavcoinVault/Verify.lean`, all
 depending only on `propext`, `Classical.choice` and `Quot.sound`; 58 passing
 checks; no `sorry`, `admit`, `native_decide` or custom `axiom`.
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (101),
-every transitively referenced package-local definition (245), and 9 modeled Rust
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (104),
+every transitively referenced package-local definition (265), and 9 modeled Rust
 source files for the repository checker (`scripts/check-lean-formal-proofs`). All
 gates pass with `allow = []`.
 
@@ -32,7 +32,15 @@ Rust references name functions in `crates/execution/src/market_policy.rs`,
 `nav_sp1_verifier.rs`, `root_accounts.rs`, `entrypoints.rs`,
 `crates/types/src/account_owned_asset_types.rs`, and
 `crates/types/src/market_nav_asset_types.rs` (pinned in `lean-check.toml`
-`[sources]` at `2d80c1a98`).
+`[sources]` at `db159c4e1`).
+
+`strictPrice` models the parsed strict valuation units and scales the numerator
+and denominator before rounding. `strict_price_split_bound` carries the split
+redemption bound through that conversion. `finalizeWithCutoff` covers SP1
+finalization after activation. It requires resubmission of older packets and
+binds the active snapshot to packet fields while preserving issuer checks.
+Snapshot authentication, overlay limits, dated principal accounting and flow
+reconciliation are outside this projection.
 
 **Numbers are unbounded.** The model uses `Nat`. The Rust uses `u64` and
 `u128` with checked arithmetic that fails on overflow. Overflow is not

@@ -26,7 +26,7 @@ private def check (name : String) (cond : Bool) : IO Bool := do
 /-! ## Part A Executable Tests: V1 P0-01 Exploit vs V2 Rejection -/
 
 private def runPartATests : IO Bool := do
-  IO.println "=== Part A: PFTLReceiptFinalityVerifierV2 vs V1 P0-01 ==="
+  IO.println "=== Part A: historical V1 and V2, then current checkpoint authority ==="
   let mut ok := true
 
   -- 1. V1 P0-01 exploit: forged committee + below-tip checkpoint poisons accepted set and mints
@@ -146,7 +146,27 @@ private def runPartATests : IO Bool := do
       { baseRec with resultingCheckpointCommitment := 100, finalizedHeight := 75 } with
     | .ok s1 => v2s0.canonicalCheckpointHeight 100 == 50 && s1.canonicalCheckpointHeight 100 == 75
     | .error _ => false
-  ok := ok && (← check "V2 hardening note A: without guest height-uniqueness, _advanceTipIfStrictlyGreater overwrites canonicalCheckpointHeight" edgeOverwriteOk)
+  ok := ok && (← check "Historical V2 hardening note A: without guest height-uniqueness, _advanceTipIfStrictlyGreater overwrites canonicalCheckpointHeight" edgeOverwriteOk)
+
+  let anchor := BridgeFinality.CheckpointAuthority.initial 100 50 7
+  let claim : BridgeFinality.CheckpointAuthority.Claim := ⟨100, 50, 7, 200, 51, 8, 9, 1⟩
+  let advanced := BridgeFinality.CheckpointAuthority.commit anchor claim .advance
+  ok := ok && (← check "Current verifier binds starting authority"
+    (BridgeFinality.CheckpointAuthority.commit anchor { claim with starting := 8 } .advance).isNone)
+  let replayOk := match advanced with
+    | none => false
+    | some s =>
+      let shared := { claim with nullifier := 2 }
+      (BridgeFinality.CheckpointAuthority.commit s { shared with result := 300 } (.mint 5)).isNone &&
+      (BridgeFinality.CheckpointAuthority.commit s { shared with finalized := 52 } (.mint 5)).isNone &&
+      (BridgeFinality.CheckpointAuthority.commit s { shared with resulting := 9 } (.mint 5)).isNone &&
+      match BridgeFinality.CheckpointAuthority.commit s shared (.cancel 5) with
+      | none => false
+      | some t =>
+        (BridgeFinality.CheckpointAuthority.commit t { shared with nullifier := 3 } (.mint 5)).isNone &&
+        (BridgeFinality.CheckpointAuthority.commit t shared (.mint 6)).isNone &&
+        (BridgeFinality.CheckpointAuthority.commit t { shared with nullifier := 3 } (.mint 6)).isSome
+  ok := ok && (← check "Current verifier rejects forks, overwrites and replay but permits distinct receipts" replayOk)
 
   pure ok
 

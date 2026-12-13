@@ -137,6 +137,11 @@ theorem fixed_reveal_batch_multisubset_invariant
     exact htail
   · simp [s1, List.filter_append, hfilt0, rev0]
 
+private theorem mintVersion_with_reveals (s : LedgerState) (rs : List RecoveryRevealV1) :
+    mintVersion { s with reveals := rs } = mintVersion s := by
+  funext id
+  rfl
+
 private theorem applyOwnedTransfer_with_reveals
     {s0 s1 : LedgerState} {inputs : List OwnedObjectRef} {outputs : List OwnedOutputSpec}
     {fee nonce : Nat} {owner : OwnerId} {ctx : VerificationContext} {created : List OwnedObject}
@@ -160,7 +165,7 @@ private theorem applyOwnedTransfer_with_reveals
         | ok triple =>
           rcases triple with ⟨rem, inputValue, asset⟩
           simp only [hcons] at happ
-          cases hbuild : buildOutputsAux ctx (s0.ownedObjects.map (·.id)) owner nonce asset 0 [] outputs with
+          cases hbuild : buildOutputsAux (mintVersion s0) ctx (s0.ownedObjects.map (·.id)) owner nonce asset 0 [] outputs with
           | error e => simp [hbuild] at happ
           | ok created0 =>
             simp only [hbuild] at happ
@@ -168,7 +173,7 @@ private theorem applyOwnedTransfer_with_reveals
             · cases happ
             · next hbal =>
               cases happ
-              simp [h1, h2, hcap, hcons, hbuild, hbal, bind, Except.bind]
+              simp [mintVersion_with_reveals, h1, h2, hcap, hcons, hbuild, hbal, bind, Except.bind]
 
 private theorem applyOwnedUnwrap_with_reveals
     {s0 s1 : LedgerState} {inputs : List OwnedObjectRef} {toAddr : AddrId}
@@ -208,7 +213,7 @@ private theorem applyOwnedUnwrap_with_reveals
                 · next hfresh =>
                   cases happ
                   simp only [hpos, ↓reduceIte] at hcap
-                  simp [h1, h2, h3, hcons, hge, hcap, hpos, bind, Except.bind]
+                  simp [mintVersion_with_reveals, h1, h2, h3, hcons, hge, hcap, hpos, bind, Except.bind]
                   intro a ha hoid
                   apply hfresh
                   exact List.contains_iff_mem.mpr (List.mem_map.mpr ⟨a, ha, hoid⟩)

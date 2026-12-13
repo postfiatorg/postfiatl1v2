@@ -274,16 +274,20 @@ def validateSafetyState (s : SafetyState) : Except String Unit :=
   else
     .ok ()
 
-/-- Models `require_consensus_v2_monotone_round` (`consensus_v2.rs`):
-    rejects iff ANY persisted round is STRICTLY GREATER than `round`. -/
-def requireMonotoneRound (s : SafetyState) (round : Round) : Except String Unit :=
-  let regresses (opt : Option Round) : Bool :=
-    match opt with
-    | none => false
-    | some r => decide (round < r)
-  if regresses s.highestPrepareRound
-      || regresses s.highestPrecommitRound
-      || regresses s.highestTimeoutRound then
+/-- Rust ConsensusV2SigningPhase includes the terminal timeout in each round. -/
+inductive SigningPhase where
+  | prepare | precommit | timeout
+  deriving DecidableEq
+
+/-- Durable phase order permits equal rounds only for forward steps. -/
+def requireMonotoneRound (s : SafetyState) (round : Round) (phase : SigningPhase) :
+    Except String Unit :=
+  let prep := s.highestPrepareRound.any fun r =>
+    if phase = .prepare then decide (round ≤ r) else decide (round < r)
+  let pc := s.highestPrecommitRound.any fun r =>
+    if phase = .timeout then decide (round < r) else decide (round ≤ r)
+  let timedOut := s.highestTimeoutRound.any fun r => decide (round ≤ r)
+  if prep || pc || timedOut then
     .error "consensus v2 signing would regress the durable cross-phase round"
   else
     .ok ()
@@ -305,7 +309,7 @@ def authorizeTimeoutVote (s : SafetyState) (graph : QcGraph) (round : Round)
     else if s.highestTimeoutRound.any (fun highest => decide (round ≤ highest)) then
       .error "consensus v2 timeout vote would violate durable round monotonicity"
     else
-      match requireMonotoneRound s round with
+      match requireMonotoneRound s round .timeout with
       | .error e => .error e
       | .ok () =>
         match highQc? with
@@ -335,7 +339,7 @@ def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String Saf
     else if s.highestPrepareRound.any (fun r => decide (proposal.round ≤ r)) then
       .error "consensus v2 prepare vote would violate durable round monotonicity"
     else
-      match requireMonotoneRound s proposal.round with
+      match requireMonotoneRound s proposal.round .prepare with
       | .error e => .error e
       | .ok () =>
         let lockOk : Bool :=
@@ -377,7 +381,7 @@ def applyPrecommitVote (s : SafetyState) (prepareQc : QC) : Except String Safety
     else if s.highestPrecommitRound.any (fun r => decide (prepareQc.round ≤ r)) then
       .error "consensus v2 precommit vote is not authorized by a newer non-nil prepare QC"
     else
-      match requireMonotoneRound s prepareQc.round with
+      match requireMonotoneRound s prepareQc.round .precommit with
       | .error e => .error e
       | .ok () =>
         match prepareQc.toRef? with
@@ -404,22 +408,6 @@ def authorizePrecommitVote (s : SafetyState) (c : Committee) (prepareQc : QC) :
   match verifyQC c prepareQc with
   | .error e => .error e
   | .ok () => applyPrecommitVote s prepareQc
-
-/-- Strict-timeout variant of `applyPrecommitVote`: rejects signing `Precommit` at a round
-    that this validator has already timed out (`highestTimeoutRound ≥ round`). -/
-def applyPrecommitVoteStrict (s : SafetyState) (prepareQc : QC) : Except String SafetyState :=
-  if s.highestTimeoutRound.any (fun r => decide (prepareQc.round ≤ r)) then
-    .error "consensus v2 precommit rejected after timeout at same or higher round"
-  else
-    applyPrecommitVote s prepareQc
-
-/-- Strict-timeout variant of `applyPrepareVote`: rejects signing `Prepare` at a round
-    that this validator has already timed out (`highestTimeoutRound ≥ round`). -/
-def applyPrepareVoteStrict (s : SafetyState) (proposal : Proposal) : Except String SafetyState :=
-  if s.highestTimeoutRound.any (fun r => decide (proposal.round ≤ r)) then
-    .error "consensus v2 prepare rejected after timeout at same or higher round"
-  else
-    applyPrepareVote s proposal
 
 /-- Models `consensus_v2_commit_from_precommit_qc` (`consensus_v2.rs`). -/
 def commitFromPrecommitQC (c : Committee) (qc : QC) : Except String BlockId := do

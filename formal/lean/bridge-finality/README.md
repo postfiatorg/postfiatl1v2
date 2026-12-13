@@ -1,11 +1,11 @@
 # Bridge finality: hand-written Lean 4 models
 
-This package holds four hand-written Lean 4 models of Post Fiat bridge logic, and
+This package holds hand-written Lean 4 models of Post Fiat bridge logic, and
 theorems about those models. It is **not** a verification of the Rust or Solidity
 code.
 
 - Parts A–C (`VerifierV2.lean`, `ExportRefund.lean`, `SolanaBridge.lean`) were
-  written by hand from the source files named below, at commit `cade001b`.
+  originally written from `cade001b`. The verifier examples there are historical.
 - Part D (`OptionDSolanaAndGenesis.lean`) was written by hand from the post-Option D
   hardening sources (`#571`, `#586`, `#608`) at commit `2d80c1a98`.
 - Nothing links a model to its source. If the code changes, these files do not
@@ -26,6 +26,7 @@ Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
 
 | File | Written from |
 | --- | --- |
+| `BridgeFinality/CheckpointAuthority.lean` | Current `PFTLReceiptFinalityVerifierV2.sol` ancestry, checkpoint recording and replay checks at `db159c4e1` |
 | `BridgeFinality/VerifierV2.lean` | `crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol` (`constructor`, `verifyAndAccept`, `advanceCheckpoint`, `_requireAncestry`, `_advanceTipIfStrictlyGreater`, `_requireReceiptBindings`); `PFTLReceiptFinalityVerifierV1.sol` (`verifyAndAccept`, `_recordCheckpoint`) for one example (commit `cade001b`) |
 | `BridgeFinality/ExportRefund.lean` | `crates/bridge/src/lib.rs`; `crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_export_debit`, `_destination_consume`, `_refund_source`, `_return_import`); `crates/execution/src/pftl_uniswap_ethereum_verification.rs` (`verify_destination_consume`, `verify_source_refund`, `verify_return_import`); `crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol` (`consumeMintOnly`, `cancelExpiredPacket`, `burnForPftlReturn`) (commit `cade001b`) |
 | `BridgeFinality/SolanaBridge.lean` | `crates/types/src/solana_bridge.rs` (`SolanaLightClient::validate`, `slot_epoch`, `client_at`, `apply_verified_handoff`, `successor_from`); `crates/execution/src/solana_bridge.rs` (`apply_proof`, `credit_verified`) (commit `cade001b`) |
@@ -43,13 +44,14 @@ They are a different contract set.
 - **Ethereum event proofs are correct and final** (Part B). On BFT_CHECKPOINT
   routes L1 reads the Ethereum-side flags (`ethMinted`, `ethCancelled`,
   `ethReturnBurned`) directly. The checkpoint and receipt-proof code is not
-  modelled.
+  modelled. `allowUnverifiedReplay` denotes the effective bypass. It must be
+  false on hardened BFT routes even when the legacy replay option is set.
 - Hashes and addresses are natural numbers. Heights and amounts are unbounded
   `Nat`, not `uint64` / `uint256` / `u64`.
 
 ## Checks in the code that the models leave out
 
-**V2 verifier contract**
+**Historical V2 verifier contract**
 - `block.chainid` checks (constructor and per receipt).
 - `controller.code.length != 0`.
 - `wrappedToken.codehash == wrappedTokenRuntimeCodeHash` (constructor and per receipt).
@@ -116,7 +118,13 @@ They are a different contract set.
 
 ## The theorems, by weight
 
-98 theorems in total (59 in Parts A–C, 39 in Part D). `lean-check.toml` lists all of them in these groups.
+The manifest pins 106 theorems. Eight cover changes through `db159c4e1`.
+
+- `CheckpointAuthority.commit_spec` and the two replay lemmas cover committed calls after proof, packet and controller checks. They assume successful external verification.
+- `verified_refund_is_final_step` relates hardened, verified refunds to the accounting model. It checks finality, receipt height, event version and upgraded event fields. Authenticated history, event commitments and weighted signature verification are external.
+- The four bounded-history lemmas cover the 16-epoch lag, inclusive boundary, stale deposits and preservation of client authentication after pruning and handoff. Retaining the anchor does not authorize stale deposits.
+
+The original 98 theorems are grouped below.
 
 **Results over every reachable state, trace, or input domain (29).** These carry the real content,
 under the assumptions above.
@@ -170,16 +178,12 @@ under the assumptions above.
 **Lemmas (57).** The rest: elimination lemmas, hex round-trip lemmas, hold list
 aggregation/pruning lemmas, invariant init/step/reachable, and list sums.
 
-## Hardening notes on the V2 contract
+## Historical V2 counterexamples
 
-Both are safe only under a property of the SP1 guest that this package does not check.
-
-- **A, issue #372.** `_advanceTipIfStrictlyGreater` overwrites
-  `canonicalCheckpointHeight[resulting]` without checking it is zero. Safe only if
-  the guest binds each checkpoint commitment to exactly one height.
-- **B, issue #373.** `verifyAndAccept` can advance the tip from an older canonical
-  checkpoint, not the current tip. Safe only if the guest guarantees a single linear
-  chain above the anchor.
+The original model permits a height overwrite (#372) and a new child of a retired
+tip (#373). In the current model, `commit_spec` proves that recorded heights and
+authorities are immutable. A new checkpoint must extend the tip. Distinct receipts
+may share an existing checkpoint with matching height and authority.
 
 ## The checker
 

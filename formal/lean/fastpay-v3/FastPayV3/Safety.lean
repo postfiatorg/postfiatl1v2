@@ -256,10 +256,10 @@ theorem consumeInputs_spec
                 · exact hstep a h
 
 theorem buildOutputsAux_fresh_and_nodup
-    {ctx : VerificationContext} {existingIds seenOutIds : List ObjectId}
+    {versionFor : ObjectId → Nat} {ctx : VerificationContext} {existingIds seenOutIds : List ObjectId}
     {owner : OwnerId} {nonce asset idx : Nat}
     {outputs : List OwnedOutputSpec} {created : List OwnedObject}
-    (h : buildOutputsAux ctx existingIds owner nonce asset idx seenOutIds outputs = .ok created) :
+    (h : buildOutputsAux versionFor ctx existingIds owner nonce asset idx seenOutIds outputs = .ok created) :
     NoDupObjectIds created ∧
     (∀ o ∈ created, o.id ∉ existingIds ∧ o.id ∉ seenOutIds) := by
   induction outputs generalizing idx seenOutIds created with
@@ -276,7 +276,7 @@ theorem buildOutputsAux_fresh_and_nodup
         split at h
         · cases h
         · next hfresh =>
-          cases hrec : buildOutputsAux ctx existingIds owner nonce asset (idx + 1)
+          cases hrec : buildOutputsAux versionFor ctx existingIds owner nonce asset (idx + 1)
               (ctx.deriveOutputId owner nonce idx spec :: seenOutIds) rest with
           | error e => simp [hrec, bind, Except.bind] at h
           | ok tail =>
@@ -513,7 +513,7 @@ theorem applyOwnedTransferCertV3At_safety
                   | ok triple =>
                     rcases triple with ⟨rem, inputValue, asset⟩
                     simp only [hcons] at happ
-                    cases hbuild : buildOutputsAux ctx (s.ownedObjects.map (·.id)) cert.ownerPubkey nonce asset 0 [] outputs with
+                    cases hbuild : buildOutputsAux (mintVersion s) ctx (s.ownedObjects.map (·.id)) cert.ownerPubkey nonce asset 0 [] outputs with
                     | error e => simp [hbuild] at happ
                     | ok created0 =>
                       simp only [hbuild] at happ
