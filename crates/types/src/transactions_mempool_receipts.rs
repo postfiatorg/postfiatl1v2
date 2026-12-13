@@ -1919,12 +1919,21 @@ pub struct ArcDepositCancelOperation {
     pub submitter: String,
     pub asset_id: String,
     pub evidence_root: String,
+    /// A notice supplies the deposit preimage, never authority to mint.
+    /// Omitting it retains the historical signing bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unadmitted: Option<Box<VaultBridgeDepositEvidence>>,
 }
 
 impl ArcDepositCancelOperation {
     fn validate(&self) -> Result<(), String> {
         validate_text_field("arc_deposit_cancel.submitter", &self.submitter)?;
         validate_lower_hex_len("arc_deposit_cancel.asset_id", &self.asset_id, ISSUED_ASSET_ID_HEX_LEN)?;
+        if let Some(evidence) = &self.unadmitted {
+            if evidence.route_binding.is_empty() || vault_bridge_deposit_evidence_root(evidence)? != self.evidence_root {
+                return Err("invalid Arc exclusion notice".into());
+            }
+        }
         validate_lower_hex_len("arc_deposit_cancel.evidence_root", &self.evidence_root, VAULT_BRIDGE_HEX_HASH_LEN)
     }
 }

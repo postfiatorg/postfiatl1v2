@@ -123,7 +123,7 @@ pub(super) fn bridge_exit_root_for_block(
             .map(Some)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
     }
-    let rejections = bridge_rejection_leaves_for_block(ledger, block_height);
+    let rejections = bridge_rejection_leaves_for_block(ledger, block_height)?;
     bridge_settlement_commitments(&leaves, &rejections)
         .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
         .map(Some)
@@ -227,23 +227,31 @@ pub(crate) fn external_lane_export_packets_for_block(
 pub(super) fn bridge_rejection_leaves_for_block(
     ledger: &LedgerState,
     height: u64,
-) -> Vec<postfiat_types::BridgeDepositRejectionLeafV1> {
-    let mut leaves = ledger
-        .vault_bridge_deposits
-        .iter()
-        .filter(|r| {
-            r.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
-                && r.finalized_at_height == height
-        })
-        .map(|r| postfiat_types::BridgeDepositRejectionLeafV1 {
-            policy_hash: r.policy_hash.clone(),
-            route_binding: r.evidence.route_binding.clone(),
-            deposit_id: r.evidence.deposit_id.clone(),
-        })
-        .collect::<Vec<_>>();
+) -> io::Result<Vec<postfiat_types::BridgeDepositRejectionLeafV1>> {
+    let mut leaves = Vec::new();
+    for record in &ledger.vault_bridge_deposits {
+        if record.finalized_at_height != height {
+            continue;
+        }
+        let route_binding = match record.status.as_str() {
+            postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => {
+                record.evidence.route_binding.clone()
+            }
+            postfiat_types::ARC_EXCLUDED => {
+                postfiat_types::arc_timeout_route(&record.evidence.route_binding)
+                    .map_err(io::Error::other)?
+            }
+            _ => continue,
+        };
+        leaves.push(postfiat_types::BridgeDepositRejectionLeafV1 {
+            policy_hash: record.policy_hash.clone(),
+            route_binding,
+            deposit_id: record.evidence.deposit_id.clone(),
+        });
+    }
     leaves
         .sort_by(|a, b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
-    leaves
+    Ok(leaves)
 }
 
 pub(super) fn bridge_settlement_commitments(
@@ -4705,4 +4713,52 @@ mod snapshot_import_bounds_tests {
 
         std::fs::remove_dir_all(snapshot_dir).expect("cleanup snapshot fixture");
     }
+}
+
+#[test]
+fn arc_timeout_leaf_requires_terminal_exclusion_and_binds_vault_domain() {
+    let mut ledger = LedgerState::new(Vec::new());
+    let evidence: postfiat_types::VaultBridgeDepositEvidence = serde_json::from_str(include_str!(
+        "../../../docs/evidence/arc-mvp-20260828/deposit-evidence.json"
+    ))
+    .unwrap();
+    let deadline = 10 + postfiat_types::ARC_EXCLUSION_GRACE_BLOCKS;
+    let mut record = postfiat_types::VaultBridgeDepositRecord::new(
+        "ab".repeat(48),
+        postfiat_types::vault_bridge_deposit_evidence_root(&evidence).unwrap(),
+        evidence.clone(),
+        "cd".repeat(48),
+        "",
+        "",
+        "",
+        "relayer",
+        10,
+        deadline,
+    )
+    .unwrap();
+    record.status = postfiat_types::ARC_EXCLUSION_REQUESTED.into();
+    ledger.vault_bridge_deposits.push(record);
+    assert!(bridge_rejection_leaves_for_block(&ledger, deadline)
+        .unwrap()
+        .is_empty());
+    ledger.vault_bridge_deposits[0].status = postfiat_types::ARC_EXCLUDED.into();
+    ledger.vault_bridge_deposits[0].finalized_at_height = deadline;
+    ledger.vault_bridge_deposits[0].validate().unwrap();
+    let leaves = bridge_rejection_leaves_for_block(&ledger, deadline).unwrap();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].deposit_id, evidence.deposit_id);
+    assert_eq!(
+        leaves[0].route_binding,
+        "b558889d56a39d99629cb909881902e1e36c2bdc878114507899be827657a2a7"
+    );
+    let hashes = bridge_settlement_commitments(&[], &leaves).unwrap();
+    let root = postfiat_types::bridge_settlement_root_v1(&hashes).unwrap();
+    let mut proof =
+        postfiat_types::bridge_settlement_proof_v1(&hashes, 0, leaves[0].clone()).unwrap();
+    postfiat_types::verify_bridge_rejection_proof_v1(&root, &proof).unwrap();
+    proof.leaf.route_binding = evidence.route_binding;
+    assert!(postfiat_types::verify_bridge_rejection_proof_v1(&root, &proof).is_err());
+    assert!(bridge_rejection_leaves_for_block(&ledger, deadline + 1)
+        .unwrap()
+        .is_empty());
 }

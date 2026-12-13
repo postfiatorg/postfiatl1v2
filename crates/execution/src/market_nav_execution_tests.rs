@@ -2172,6 +2172,7 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
         .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
     apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
     let cancel = postfiat_types::ArcDepositCancelOperation {
+        unadmitted: None,
         submitter: "independent-relayer".into(), asset_id: propose.asset_id.clone(), evidence_root: propose.evidence_root.clone()
     };
     assert_eq!(apply_arc_deposit_cancel(&mut ledger, &cancel, 9, rules, &[]).unwrap_err().0, "arc_recovery_inactive");
@@ -2271,6 +2272,7 @@ fn arc_recovery_kinds_execute_as_signed_account_transactions() {
         postfiat_types::ARC_DEPOSIT_CANCEL_V1,
         ledger.account(&relayer).unwrap().sequence + 1,
         AssetTransactionOperation::ArcDepositCancel(postfiat_types::ArcDepositCancelOperation {
+            unadmitted: None,
             submitter: relayer.clone(),
             asset_id: propose.asset_id.clone(),
             evidence_root: propose.evidence_root.clone(),
@@ -9466,4 +9468,151 @@ fn ar07_wrong_packet_fails_closed() {
     );
     assert_eq!(rejected.code, "nav_reserve_source_root_mismatch");
     assert_eq!(fixture.ledger, before);
+}
+
+#[test]
+fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations() {
+    let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
+    let asset = AssetDefinition::new(
+        &genesis.chain_id,
+        &ledger.nav_assets[0].issuer,
+        "PFUSDC",
+        1,
+        6,
+    )
+    .unwrap();
+    propose.asset_id = asset.asset_id.clone();
+    ledger.nav_assets[0].asset_id = asset.asset_id.clone();
+    let recipient = propose.evidence.pftl_recipient.clone();
+    ledger
+        .accounts
+        .push(fixture_account(recipient.clone(), 100_000, None));
+    ledger.trustlines.push(
+        TrustLine::new(
+            recipient.clone(),
+            asset.issuer.clone(),
+            asset.asset_id.clone(),
+            10_000_000,
+            0,
+        )
+        .unwrap(),
+    );
+    ledger.asset_definitions.push(asset);
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    let notice = postfiat_types::ArcDepositCancelOperation {
+        submitter: "relayer".into(),
+        asset_id: propose.asset_id.clone(),
+        evidence_root: propose.evidence_root.clone(),
+        unadmitted: Some(Box::new(propose.evidence.clone())),
+    };
+    ledger.arc_finality_states[0].deposit_refunds_enabled = true;
+    assert!(apply_arc_deposit_cancel(&mut ledger, &notice, 10, rules, &[]).is_err());
+    let state = &mut ledger.arc_finality_states[0];
+    state.validator_era_floor = Some(state.latest_block_height);
+    for next in ["ab", "cd"] {
+        state
+            .sync_header(
+                &postfiat_types::ArcHeaderSyncV1 {
+                    chain_id: state.arc_chain_id,
+                    height: state.latest_block_height + 10,
+                    hash: next.repeat(32),
+                    validators_in: state.validator_set_commitment.clone(),
+                    validators_out: next.repeat(32),
+                },
+                true,
+            )
+            .unwrap();
+    }
+    let pinned = state.clone();
+    let mut forged = notice.clone();
+    forged.unadmitted.as_mut().unwrap().amount_atoms += 1;
+    assert!(apply_arc_deposit_cancel(&mut ledger, &forged, 10, rules, &[]).is_err());
+    apply_arc_deposit_cancel(&mut ledger, &notice, 10, rules, &[]).unwrap();
+    let deadline = 10 + postfiat_types::ARC_EXCLUSION_GRACE_BLOCKS;
+    let finalize = VaultBridgeDepositFinalizeOperation {
+        finalizer: "relayer".into(),
+        asset_id: propose.asset_id.clone(),
+        evidence_root: propose.evidence_root.clone(),
+    };
+    assert!(apply_vault_bridge_deposit_finalize(&mut ledger, &finalize, 11).is_err());
+    let claim = VaultBridgeDepositClaimOperation {
+        claimer: recipient.clone(),
+        recipient,
+        asset_id: propose.asset_id.clone(),
+        evidence_root: propose.evidence_root.clone(),
+        policy_hash: propose.policy_hash.clone(),
+        amount_atoms: propose.evidence.amount_atoms,
+        route_epoch: 0,
+    };
+
+    // The real ingress proof can replace the untrusted notice. After credit
+    // neither an exclusion nor a recipient cancellation can produce a refund.
+    let mut admitted = ledger.clone();
+    // A notice with a different untrusted log locator cannot block admission.
+    admitted.vault_bridge_deposits[0].evidence.tx_hash = "ee".repeat(32);
+    admitted.vault_bridge_deposits[0].evidence_root =
+        vault_bridge_deposit_evidence_root(&admitted.vault_bridge_deposits[0].evidence).unwrap();
+    admitted.vault_bridge_deposits[0].validate().unwrap();
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut admitted, &propose, 11, rules)
+        .unwrap();
+    assert_eq!(admitted.arc_finality_states[0], pinned);
+    assert_eq!(admitted.vault_bridge_deposits.len(), 1);
+    apply_vault_bridge_deposit_finalize(&mut admitted, &finalize, 12).unwrap();
+    apply_vault_bridge_deposit_claim_with_orchard(&genesis, &mut admitted, &claim, 13, rules, &[])
+        .unwrap();
+    assert_eq!(admitted.vault_bridge_allocations.len(), 1);
+    let abandon = postfiat_types::ArcDepositCancelOperation {
+        submitter: claim.recipient.clone(),
+        unadmitted: None,
+        ..notice.clone()
+    };
+    for op in [&notice, &abandon] {
+        assert_eq!(
+            apply_arc_deposit_cancel(&mut admitted, op, deadline, rules, &[])
+                .unwrap_err()
+                .0,
+            "arc_deposit_already_used"
+        );
+    }
+
+    // With no proof, the second transaction seals the exclusion at the deadline.
+    assert_eq!(
+        apply_arc_deposit_cancel(&mut ledger, &notice, deadline - 1, rules, &[])
+            .unwrap_err()
+            .0,
+        "arc_exclusion_too_early"
+    );
+    apply_arc_deposit_cancel(&mut ledger, &notice, deadline, rules, &[]).unwrap();
+    assert_eq!(
+        ledger.vault_bridge_deposits[0].status,
+        postfiat_types::ARC_EXCLUDED
+    );
+    assert!(apply_arc_deposit_cancel(&mut ledger, &notice, deadline, rules, &[]).is_err());
+    assert!(apply_vault_bridge_deposit_claim_with_orchard(
+        &genesis,
+        &mut ledger,
+        &claim,
+        deadline,
+        rules,
+        &[]
+    )
+    .is_err());
+    propose.expires_at_height = deadline + 1000;
+    propose.evidence.tx_hash = "ef".repeat(32);
+    propose.evidence_root = vault_bridge_deposit_evidence_root(&propose.evidence).unwrap();
+    assert_eq!(
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &genesis,
+            &mut ledger,
+            &propose,
+            deadline,
+            rules
+        )
+        .unwrap_err()
+        .0,
+        "arc_deposit_cancelled"
+    );
+    assert!(ledger.vault_bridge_allocations.is_empty());
 }
