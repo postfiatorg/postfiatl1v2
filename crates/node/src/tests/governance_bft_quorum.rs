@@ -212,6 +212,40 @@ fn escrow_security_v2_signed_schedule_on_legacy_genesis() {
     );
 }
 
+#[test]
+fn dex_limit_price_signed_schedule_keeps_genesis_and_reaches_both_execution_paths() {
+    let c = chain("dex-limit-price", 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&c, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    assert!(slot < 10);
+    assert_eq!(
+        governance_amendment_lifecycle_rejection(&batch.amendments[0], 10).unwrap().0,
+        "invalid_dex_limit_price_v1_activation_height"
+    );
+    let before = c.store.read_governance().unwrap();
+    assert_eq!(before.dex_limit_price_v1_activation_height(), None);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(c.store.read_genesis().unwrap(), c.genesis);
+    let governance = c.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&c.genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &c.genesis,
+            &governance,
+        ),
+    ] {
+        assert_eq!(rules.dex_limit_price_v1_activation_height, Some(10));
+    }
+}
+
 /// Every plain amendment kind the Cobalt validation accepts, in its order, by
 /// constant name (for the source comparison) and by value.
 macro_rules! plain_kind_table {
@@ -244,6 +278,7 @@ plain_kind_table!(
     GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+    GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,

@@ -64,6 +64,8 @@ pub const GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT: &str =
 pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str = "asset_gate_v1_activation_height";
 pub const GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT: &str =
     "dex_fill_budget_v1_activation_height";
+pub const GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT: &str =
+    "dex_limit_price_v1_activation_height";
 /// Orchard deposit binding gate (one-way, earliest committed height wins): from
 /// this height a native Orchard deposit's funding transfer must sign the digest
 /// of its Orchard action, and an AssetOrchard ingress burn must sign
@@ -2073,6 +2075,10 @@ impl GovernanceState {
 
     pub fn dex_fill_budget_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn dex_limit_price_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT)
     }
 
     /// Execution gate for `orchard_deposit_binding_v1`; one-way.

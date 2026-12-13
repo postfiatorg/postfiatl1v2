@@ -292,8 +292,8 @@ pub fn pftl_uniswap_receipt(
     })
 }
 
-/// RPC admission preview only: run the unchanged offer executor against the
-/// same pending-mempool projection used by ordinary offer admission. The live
+/// RPC admission preview only: use the same governance rules and
+/// pending-mempool projection as ordinary offer admission. The live
 /// submission path must share admission's process-local redb handle/writer lease;
 /// the offline read-only constructor opens a competing handle. Candidate execution
 /// stays in memory and never persists ledger, mempool, receipts, or a repaired tip.
@@ -329,10 +329,11 @@ pub fn b23_facility_offer_preview(
         compatibility,
         &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
     )?;
-    Ok(execute_offer_transaction(
+    Ok(execute_offer_transaction_with_compatibility(
         &genesis,
         &mut candidate,
         &signed,
         height,
+        compatibility,
     ))
 }

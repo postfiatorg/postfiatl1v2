@@ -165,6 +165,7 @@ struct OfferMatchPlan {
     fills: Vec<OfferFillPlan>,
     taker_gets_remaining: u64,
     taker_pays_remaining: u64,
+    taker_sell_refund: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
