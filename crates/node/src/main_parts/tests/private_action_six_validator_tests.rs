@@ -336,16 +336,18 @@ mod private_action_six_validator_tests {
         )
         .expect("parse validator keys");
         std::fs::create_dir_all(&root).expect("root");
-        let mut amendments = vec![
-            (
-                GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-                ATOMIC_ACTIVATION as u32,
-            ),
-            (
+        let mut amendments = vec![(
+            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            ATOMIC_ACTIVATION as u32,
+        )];
+        // Only the pinned rehearsal genesis still needs a sound-circuit cutover.
+        let rehearsal = chain_id == postfiat_types::PQ_REHEARSAL_CHAIN_ID;
+        if rehearsal {
+            amendments.push((
                 postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
                 ATOMIC_ACTIVATION as u32,
-            ),
-        ];
+            ));
+        }
         if let Some(height) = pq_height {
             amendments.push(("pq_payment_rehearsal_v1:fee:1", height));
         }
@@ -380,16 +382,11 @@ mod private_action_six_validator_tests {
             .expect("apply governance");
             assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
         }
+        let governance = store.read_governance().unwrap();
+        assert_eq!(governance.shielded_atomic_batch_activation_height(), Some(ATOMIC_ACTIVATION));
         assert_eq!(
-            store.read_governance().unwrap().shielded_atomic_batch_activation_height(),
-            Some(ATOMIC_ACTIVATION)
-        );
-        assert_eq!(
-            store
-                .read_governance()
-                .unwrap()
-                .asset_orchard_sound_circuits_v1_activation_height(),
-            Some(ATOMIC_ACTIVATION)
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(&genesis, &governance),
+            Some(if rehearsal { ATOMIC_ACTIVATION } else { 1 })
         );
 
         let holder_pair = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[17u8; 32]);
@@ -573,7 +570,7 @@ mod private_action_six_validator_tests {
             storage_activation_height: None,
         })
         .expect("topology");
-        Fleet {
+        let fleet = Fleet {
             root,
             data_dirs,
             topology_file,
@@ -582,7 +579,13 @@ mod private_action_six_validator_tests {
             holder_key_file,
             asset_ids: [asset_ids[0].clone(), asset_ids[1].clone()],
             extra_asset_id: asset_ids.get(2).cloned(),
+        };
+        // Preserve the setup height used by the admission and pricing tests
+        // when genesis replaces the second governance block.
+        if !rehearsal {
+            fleet.transparent_round();
         }
+        fleet
     }
 
     impl Fleet {
