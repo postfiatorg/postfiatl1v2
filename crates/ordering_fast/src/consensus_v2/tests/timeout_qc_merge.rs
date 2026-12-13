@@ -660,3 +660,222 @@ fn timeout_then_same_view_precommit_blocked_and_commits_view1(activation: Option
         block_b
     );
 }
+
+#[test]
+fn signed_timeout_cannot_hide_a_precommit_or_manufacture_an_unlock() {
+    let (validators, keys) = committee(4);
+    let d = domain(&validators);
+    let r = ConsensusV2Round { height: 1, view: 1 };
+    let old = ConsensusV2Round { view: 0, ..r };
+    let a = block(&d, "11");
+    let b = block(&d, "22");
+    let prepare = |round, block| {
+        qc(
+            &d,
+            &validators,
+            &keys,
+            round,
+            ConsensusV2Phase::Prepare,
+            block,
+            &[0, 1, 2],
+        )
+    };
+    let mut graph = ConsensusV2QcGraph::default();
+    let low = graph
+        .insert_verified(&d, &validators, prepare(old, &b))
+        .unwrap();
+    let locked = prepare(r, &a);
+    let high = graph
+        .insert_verified(&d, &validators, locked.clone())
+        .unwrap();
+    let state = authorize_consensus_v2_precommit_vote(
+        &initial_consensus_v2_safety_state(&d, 1).unwrap(),
+        &d,
+        &validators,
+        &locked,
+    )
+    .unwrap();
+    for report in [None, Some(&low)] {
+        assert!(
+            authorize_consensus_v2_timeout_vote(&state, &d, &validators, r, report, &graph)
+                .is_err()
+        );
+    }
+    assert!(
+        authorize_consensus_v2_timeout_vote(&state, &d, &validators, r, Some(&high), &graph)
+            .is_ok()
+    );
+
+    let certify = |reports: &[Option<ConsensusV2QcRef>]| {
+        certify_consensus_v2_timeouts(
+            &d,
+            &validators,
+            r,
+            ConsensusV2Phase::Precommit,
+            signed_timeout_votes(&d, &validators, &keys, r, reports),
+            &graph,
+            Some(1),
+        )
+        .unwrap()
+    };
+    let attempt = |tc: &ConsensusV2TimeoutCertificate| {
+        let p = signed_proposal(
+            &d,
+            &validators,
+            &keys,
+            ConsensusV2Round { view: 2, ..r },
+            b.clone(),
+            tc.high_qc.clone(),
+            Some(tc.certificate_id.clone()),
+        );
+        authorize_consensus_v2_prepare_vote(&state, &d, &validators, &p, Some(tc), &graph, Some(1))
+    };
+    let lower = certify(&[Some(low.clone()), None, None]);
+    let next = attempt(&lower).expect("a non-nil lower maximum also excludes this lock");
+    assert_eq!(next.locked_qc, state.locked_qc);
+    assert_eq!(next.high_qc, state.high_qc);
+    assert_eq!(next.highest_prepare_round.unwrap().view, 2);
+    // A single report at lock rank prevents a conflicting reproposal.
+    let mut tc = certify(&[Some(high), Some(low.clone()), None]);
+    assert!(attempt(&tc).is_err());
+    tc.high_qc = Some(low);
+    tc.certificate_id = consensus_v2_tc_id(&tc).unwrap();
+    assert!(attempt(&tc).is_err());
+    // Retarget a signed report and recompute all outer commitments.
+    let TimeoutVotes::Legacy { votes } = &mut tc.votes else {
+        unreachable!()
+    };
+    votes[0].high_qc = None;
+    tc.certificate_id = consensus_v2_tc_id(&tc).unwrap();
+    assert!(attempt(&tc).is_err());
+    let mut insufficient = certify(&[]);
+    let TimeoutVotes::Legacy { votes } = &mut insufficient.votes else {
+        unreachable!()
+    };
+    votes.pop();
+    insufficient.certificate_id = consensus_v2_tc_id(&insufficient).unwrap();
+    assert!(attempt(&insufficient).is_err());
+}
+
+#[test]
+fn bounded_tc_replays_with_one_qc_and_preserves_historical_resolution() {
+    let (mut validators, keys) = committee(4);
+    validators.compact_vote_activation_height = Some(1);
+    let d = domain(&validators);
+    let b = block(&d, "11");
+    let round = |view| ConsensusV2Round { height: 1, view };
+    let prepare = |view| {
+        qc(
+            &d,
+            &validators,
+            &keys,
+            round(view),
+            ConsensusV2Phase::Prepare,
+            &b,
+            &[0, 1, 2],
+        )
+    };
+    let mut full = ConsensusV2QcGraph::default();
+    let low = full.insert_verified(&d, &validators, prepare(0)).unwrap();
+    let top = prepare(1);
+    let high = full.insert_verified(&d, &validators, top.clone()).unwrap();
+    let mut minimal = ConsensusV2QcGraph::default();
+    minimal
+        .insert_verified(&d, &validators, top.clone())
+        .unwrap();
+    let reports = [Some(low), Some(high.clone()), None];
+    let votes = signed_timeout_votes(&d, &validators, &keys, round(2), &reports);
+    let build = |graph| {
+        certify_consensus_v2_timeouts(
+            &d,
+            &validators,
+            round(2),
+            ConsensusV2Phase::Precommit,
+            votes.clone(),
+            graph,
+            Some(1),
+        )
+    };
+    assert!(
+        build(&minimal).is_err(),
+        "aggregator must resolve each incoming QC"
+    );
+    let tc = build(&full).unwrap();
+    assert_eq!(tc.schema, CONSENSUS_V2_BOUNDED_TC_SCHEMA);
+    assert_eq!(tc.required_qcs().collect::<Vec<_>>(), vec![&high]);
+    let verify = |tc: &ConsensusV2TimeoutCertificate, graph: &ConsensusV2QcGraph| {
+        verify_consensus_v2_timeout_certificate(&d, &validators, tc, graph, Some(1))
+    };
+    let encoded = serde_json::to_vec(&tc).unwrap();
+    let decoded = serde_json::from_slice(&encoded).unwrap();
+    verify(&decoded, &minimal).unwrap();
+    assert!(verify(&decoded, &ConsensusV2QcGraph::default()).is_err());
+    let mut historical = tc.clone();
+    historical.schema = CONSENSUS_V2_TC_SCHEMA.into();
+    assert!(
+        verify(&historical, &full).is_err(),
+        "schema is bound into the TC ID"
+    );
+    historical.certificate_id = consensus_v2_tc_id(&historical).unwrap();
+    verify(&historical, &full).unwrap();
+    assert!(verify(&historical, &minimal).is_err());
+    let mut forged = tc.clone();
+    tc_high_qcs(&mut forged)[0] = None;
+    forged.certificate_id = consensus_v2_tc_id(&forged).unwrap();
+    assert!(verify(&forged, &full).is_err());
+    for oversized in [false, true] {
+        let mut bad = tc.clone();
+        let set = tc_votes(&mut bad);
+        if oversized {
+            let vote = set.votes[0].clone();
+            set.votes.resize(validators.validators.len() + 1, vote);
+            tc_high_qcs(&mut bad).resize(validators.validators.len() + 1, None);
+        } else {
+            set.votes[1].signer_position = set.votes[0].signer_position;
+        }
+        assert!(serde_json::to_vec(&bad).is_err());
+        assert!(verify(&bad, &full).is_err());
+    }
+
+    let mut proposal = signed_proposal(
+        &d,
+        &validators,
+        &keys,
+        round(3),
+        b.clone(),
+        Some(high),
+        Some(tc.certificate_id.clone()),
+    );
+    let sig = proposal.signature.legacy_mut().unwrap().clone();
+    validators
+        .set_proposal_signature(&mut proposal, sig)
+        .unwrap();
+    let mut commit = ConsensusV2Commit {
+        schema: CONSENSUS_V2_COMMIT_SCHEMA.into(),
+        proposal,
+        prior_qcs: vec![top],
+        timeout_certificate: Some(tc),
+        prepare_qc: prepare(3),
+        precommit_qc: qc(
+            &d,
+            &validators,
+            &keys,
+            round(3),
+            ConsensusV2Phase::Precommit,
+            &b,
+            &[0, 1, 2],
+        ),
+    };
+    let replay = |commit: &ConsensusV2Commit| {
+        verify_consensus_v2_commit(
+            &d,
+            &validators,
+            commit,
+            &ConsensusV2QcGraph::default(),
+            Some(1),
+        )
+    };
+    assert_eq!(replay(&commit).unwrap(), b);
+    commit.prior_qcs.push(prepare(0));
+    assert!(replay(&commit).is_err());
+}

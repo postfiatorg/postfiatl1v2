@@ -4,6 +4,8 @@ pub const CONSENSUS_V2_VOTE_SCHEMA: &str = "postfiat-consensus-vote-v2";
 pub const CONSENSUS_V2_QC_SCHEMA: &str = "postfiat-consensus-qc-v2";
 pub const CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA: &str = "postfiat-consensus-timeout-vote-v2";
 pub const CONSENSUS_V2_TC_SCHEMA: &str = "postfiat-consensus-tc-v2";
+/// Compact timeout reports with only the elected prepare QC in the ancestry.
+pub const CONSENSUS_V2_BOUNDED_TC_SCHEMA: &str = "postfiat-consensus-tc-v3";
 pub const CONSENSUS_V2_SAFETY_STATE_SCHEMA: &str = "postfiat-consensus-safety-state-v2";
 pub const CONSENSUS_V2_COMMIT_SCHEMA: &str = "postfiat-consensus-commit-v2";
 
@@ -129,6 +131,7 @@ pub struct ConsensusV2TimeoutVote {
     pub phase: ConsensusV2Phase,
     /// Typed QC reference. Ranking is numeric by `(height, view, phase)` and
     /// every referenced QC must be resolved and verified before aggregation.
+    /// In a bounded TC only the elected reference conveys QC authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_qc: Option<ConsensusV2QcRef>,
     pub validator: String,
@@ -148,6 +151,32 @@ pub struct ConsensusV2TimeoutCertificate {
     #[serde(flatten)]
     pub votes: TimeoutVotes,
     pub certificate_id: String,
+}
+
+impl ConsensusV2TimeoutCertificate {
+    /// Full QC dependencies for relay, proposal validation and independent replay.
+    /// V2 retains its original requirement to resolve every signed reference.
+    pub fn required_qcs(&self) -> Box<dyn Iterator<Item = &ConsensusV2QcRef> + '_> {
+        if self.schema == CONSENSUS_V2_BOUNDED_TC_SCHEMA {
+            Box::new(self.high_qc.iter())
+        } else {
+            self.votes.high_qcs()
+        }
+    }
+
+    /// Bound carried evidence before loading or verifying any ancestor.
+    pub fn permits_ancestry(&self, qcs: &[ConsensusV2QuorumCertificate]) -> bool {
+        if self.schema != CONSENSUS_V2_BOUNDED_TC_SCHEMA {
+            return qcs.len() <= self.validators.len();
+        }
+        match qcs {
+            [qc] => self
+                .high_qc
+                .as_ref()
+                .is_some_and(|high| high.certificate_id == qc.certificate_id),
+            _ => false,
+        }
+    }
 }
 
 /// Self-contained finality artifact. A non-nil precommit QC is the only v2

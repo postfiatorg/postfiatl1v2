@@ -13,9 +13,9 @@ use postfiat_types::{
     ConsensusV2BlockRef, ConsensusV2Commit, ConsensusV2Domain, ConsensusV2Phase,
     ConsensusV2Proposal, ConsensusV2QcRef, ConsensusV2QuorumCertificate, ConsensusV2Round,
     ConsensusV2SafetyState, ConsensusV2TimeoutCertificate, ConsensusV2TimeoutVote, ConsensusV2Vote,
-    CONSENSUS_V2_COMMIT_SCHEMA, CONSENSUS_V2_DOMAIN_SCHEMA, CONSENSUS_V2_PROPOSAL_SCHEMA,
-    CONSENSUS_V2_QC_SCHEMA, CONSENSUS_V2_SAFETY_STATE_SCHEMA, CONSENSUS_V2_TC_SCHEMA,
-    CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
+    CONSENSUS_V2_BOUNDED_TC_SCHEMA, CONSENSUS_V2_COMMIT_SCHEMA, CONSENSUS_V2_DOMAIN_SCHEMA,
+    CONSENSUS_V2_PROPOSAL_SCHEMA, CONSENSUS_V2_QC_SCHEMA, CONSENSUS_V2_SAFETY_STATE_SCHEMA,
+    CONSENSUS_V2_TC_SCHEMA, CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 
@@ -863,6 +863,9 @@ pub fn certify_consensus_v2_timeouts(
     timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2TimeoutCertificate, OrderingError> {
     validate_domain_and_committee(domain, validators)?;
+    if votes.len() > validators.validators.len() {
+        return Err(OrderingError::new("too many consensus v2 timeout votes"));
+    }
     let mut by_validator = BTreeMap::new();
     for vote in votes {
         verify_consensus_v2_timeout_vote(domain, validators, &vote, qc_graph)?;
@@ -890,8 +893,20 @@ pub fn certify_consensus_v2_timeouts(
     let rule =
         ConsensusV2TimeoutQcRule::at_height(timeout_qc_merge_activation_height, round.height);
     let high_qc = highest_timeout_qc(&votes, rule)?;
+    // Keep the original bytes when there is already at most one dependency.
+    // With distinct reports the old file could carry O(n²) PQ signatures.
+    let bounded = validators.compact_at(round.height)
+        && votes
+            .iter()
+            .filter_map(|v| v.high_qc.as_ref())
+            .any(|qc| Some(qc) != high_qc.as_ref());
     let mut certificate = ConsensusV2TimeoutCertificate {
-        schema: CONSENSUS_V2_TC_SCHEMA.to_string(),
+        schema: if bounded {
+            CONSENSUS_V2_BOUNDED_TC_SCHEMA
+        } else {
+            CONSENSUS_V2_TC_SCHEMA
+        }
+        .into(),
         domain: domain.clone(),
         round,
         phase,
@@ -926,6 +941,18 @@ pub fn verify_consensus_v2_timeout_vote(
     vote: &ConsensusV2TimeoutVote,
     qc_graph: &ConsensusV2QcGraph,
 ) -> Result<(), OrderingError> {
+    verify_timeout_report(domain, validators, vote, Some(qc_graph))
+}
+
+// Aggregation and historical TCs authenticate every QC. In a bounded TC a
+// non-selected report is only a signed upper-bound input, never a QC proof.
+// The elected QC must resolve independently, including on a tie.
+fn verify_timeout_report(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    vote: &ConsensusV2TimeoutVote,
+    graph: Option<&ConsensusV2QcGraph>,
+) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     validate_timeout_vote_shape(vote)?;
     if vote.domain != *domain {
@@ -934,8 +961,17 @@ pub fn verify_consensus_v2_timeout_vote(
         ));
     }
     if let Some(high_qc) = &vote.high_qc {
-        let certificate = qc_graph.resolve_verified(domain, validators, high_qc)?;
-        if certificate.phase != ConsensusV2Phase::Prepare
+        if let Some(graph) = graph {
+            graph.resolve_verified(domain, validators, high_qc)?;
+        } else {
+            validate_hash("reported prepare QC ID", &high_qc.certificate_id)?;
+            if high_qc.block.height != vote.round.height
+                || recompute_consensus_v2_block_ref(domain, &high_qc.block)? != high_qc.block
+            {
+                return Err(OrderingError::new("invalid reported prepare QC block"));
+            }
+        }
+        if high_qc.phase != ConsensusV2Phase::Prepare
             || high_qc.round.height != vote.round.height
             || high_qc.round.view > vote.round.view
         {
@@ -963,7 +999,11 @@ pub fn verify_consensus_v2_timeout_certificate(
     timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
-    if certificate.schema != CONSENSUS_V2_TC_SCHEMA || certificate.domain != *domain {
+    let bounded = certificate.schema == CONSENSUS_V2_BOUNDED_TC_SCHEMA;
+    if certificate.domain != *domain
+        || (certificate.schema != CONSENSUS_V2_TC_SCHEMA && !bounded)
+        || (bounded && !validators.compact_at(certificate.round.height))
+    {
         return Err(OrderingError::new(
             "consensus v2 TC schema or domain mismatch",
         ));
@@ -976,6 +1016,9 @@ pub fn verify_consensus_v2_timeout_certificate(
     }
     let votes: Cow<'_, [ConsensusV2TimeoutVote]> = match &certificate.votes {
         TimeoutVotes::Legacy { votes } if !validators.compact_at(certificate.round.height) => {
+            if votes.len() > validators.validators.len() {
+                return Err(OrderingError::new("too many consensus v2 timeout votes"));
+            }
             Cow::Borrowed(votes)
         }
         TimeoutVotes::Compact {
@@ -1012,10 +1055,17 @@ pub fn verify_consensus_v2_timeout_certificate(
             ))
         }
     };
+    if bounded {
+        let high = certificate
+            .high_qc
+            .as_ref()
+            .ok_or_else(|| OrderingError::new("bounded TC missing elected QC"))?;
+        qc_graph.resolve_verified(domain, validators, high)?;
+    }
     let mut seen = BTreeSet::new();
     let mut prior = None::<&str>;
     for vote in votes.iter() {
-        verify_consensus_v2_timeout_vote(domain, validators, vote, qc_graph)?;
+        verify_timeout_report(domain, validators, vote, (!bounded).then_some(qc_graph))?;
         if vote.round != certificate.round || vote.phase != certificate.phase {
             return Err(OrderingError::new("consensus v2 TC vote target mismatch"));
         }
@@ -1091,6 +1141,21 @@ pub fn authorize_consensus_v2_timeout_vote(
         ));
     }
     require_consensus_v2_monotone_round(state, round, ConsensusV2SigningPhase::Timeout)?;
+    // Atomic abort closes this and all earlier rounds. A prior precommitter
+    // in a TC/commit intersection must also attest at least its durable floor.
+    if state.high_qc.iter().chain(&state.locked_qc).any(|known| {
+        high_qc.is_none_or(|report| {
+            report.round < known.round
+                || (report.round == known.round && report.block != known.block)
+        })
+    }) || state
+        .highest_precommit_round
+        .is_some_and(|r| high_qc.is_none_or(|q| q.round < r))
+    {
+        return Err(OrderingError::new(
+            "consensus v2 timeout omits or regresses durable QC",
+        ));
+    }
     if let Some(reference) = high_qc {
         if reference.round.height != round.height
             || reference.round.view > round.view
@@ -1134,12 +1199,13 @@ pub fn authorize_consensus_v2_prepare_vote(
         qc_graph,
         timeout_qc_merge_activation_height,
     )?;
-    apply_consensus_v2_prepare_vote_to_safety(state, proposal)
+    apply_consensus_v2_prepare_vote_to_safety(state, proposal, timeout_certificate)
 }
 
 fn apply_consensus_v2_prepare_vote_to_safety(
     state: &ConsensusV2SafetyState,
     proposal: &ConsensusV2Proposal,
+    verified_timeout: Option<&ConsensusV2TimeoutCertificate>,
 ) -> Result<ConsensusV2SafetyState, OrderingError> {
     validate_safety_state(state)?;
     if proposal.domain != state.domain
@@ -1159,7 +1225,20 @@ fn apply_consensus_v2_prepare_vote_to_safety(
                 && valid_qc.phase == ConsensusV2Phase::Prepare
                 && valid_qc.block == proposal.block
         });
-        if proposal.block != locked_qc.block && !unlocks {
+        // Proposal verification bound this exact precommit TC to the previous
+        // view and forced the elected block. If every report is below the
+        // lock, a commit there would require an honest intersecting signer
+        // to hide its prepare QC or precommit after timeout. Keep both durable
+        // watermarks: the exception authorizes only this specific prepare.
+        let excludes_commit = verified_timeout.is_some_and(|tc| {
+            tc.round.height == locked_qc.round.height
+                && tc.round >= locked_qc.round
+                && tc
+                    .high_qc
+                    .as_ref()
+                    .is_none_or(|high| high.round < locked_qc.round)
+        });
+        if proposal.block != locked_qc.block && !unlocks && !excludes_commit {
             return Err(OrderingError::new(
                 "consensus v2 prepare vote conflicts with durable lock",
             ));
@@ -1271,10 +1350,14 @@ pub fn verify_consensus_v2_commit(
     if commit.schema != CONSENSUS_V2_COMMIT_SCHEMA {
         return Err(OrderingError::new("unsupported consensus v2 commit schema"));
     }
-    // Bound attacker-controlled ancestry before doing signature work. A
-    // timeout certificate can reference at most one high QC per signer, and
-    // only a quorum of timeout votes is material to the view change.
-    if commit.prior_qcs.len() > validators.validators.len() {
+    // Before signature work, bound historical ancestry by committee size.
+    // The bounded format requires exactly the elected QC, even on a warm cache.
+    if commit.prior_qcs.len() > validators.validators.len()
+        || commit
+            .timeout_certificate
+            .as_ref()
+            .is_some_and(|tc| !tc.permits_ancestry(&commit.prior_qcs))
+    {
         return Err(OrderingError::new(
             "consensus v2 commit contains excessive prior QC ancestry",
         ));
@@ -1670,7 +1753,11 @@ fn consensus_v2_tc_id(
             vote_set
                 .append_id_field(&mut bytes)
                 .map_err(|e| OrderingError::new(e.to_string()))?;
-            "postfiat.consensus.tc-id.compact-vote.v1"
+            if certificate.schema == CONSENSUS_V2_BOUNDED_TC_SCHEMA {
+                "postfiat.consensus.tc-id.bounded.v1"
+            } else {
+                "postfiat.consensus.tc-id.compact-vote.v1"
+            }
         }
     };
     Ok(postfiat_crypto_provider::hash_hex(domain, &bytes))

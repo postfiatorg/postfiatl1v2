@@ -541,7 +541,7 @@ fn durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary() 
         None,
         Some("55".repeat(48)),
     );
-    assert!(apply_consensus_v2_prepare_vote_to_safety(&locked, &conflicting).is_err());
+    assert!(apply_consensus_v2_prepare_vote_to_safety(&locked, &conflicting, None).is_err());
 
     let precommit_qc = certify_consensus_v2_votes(
         &domain,

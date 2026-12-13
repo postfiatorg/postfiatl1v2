@@ -190,8 +190,8 @@ theorem bug2_timeout_blocks_precommit_and_allows_next_view :
       .ok { s2 with highestPrepareRound := some bug2R1 } := by
   decide
 
-/-- A previously persisted lock still excludes a conflicting proposal. -/
-theorem bug2_restored_lock_blocks_conflicting_prepare :
+/-- The quorum excluding the lone precommitter justifies exactly this prepare. -/
+theorem restored_lone_lock_accepts_verified_timeout :
     let refA0 : QcRef := { certId := 301, round := bug2R0, phase := .prepare, block := bug2BlockA }
     let s3 : SafetyState := {
       currentHeight := 1
@@ -207,7 +207,7 @@ theorem bug2_restored_lock_blocks_conflicting_prepare :
     (proposeFixed bug2Committee [bug2PrepQcA0] [] s3 bug2PropB1 777 (some bug2Tc0None)).2 = .ok bug2PropB1 ∧
     ((proposeFixed bug2Committee [bug2PrepQcA0] [] s3 bug2PropB1 777 (some bug2Tc0None)).1).lookup 1 1 2 = some 777 ∧
     authorizePrepareVote s3 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None) =
-      .error "consensus v2 prepare vote conflicts with durable lock" := by
+      .ok { s3 with highestPrepareRound := some bug2R1 } := by
   decide
 
 end Bug2

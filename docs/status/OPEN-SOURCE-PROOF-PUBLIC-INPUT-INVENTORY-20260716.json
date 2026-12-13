@@ -3,6 +3,8 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
+    "crates/types/src/consensus_v2_types.rs": "54a9c99c2b4e8d3bac0d78612fd9747ff6a7366313701227147a35a6da5c723e",
+    "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
     "crates/privacy_orchard/src/verify.rs": "97ff87b19dc77da471a3a16b057112ddfdc50d4f820a60d127637756fbb7c075",
@@ -1743,6 +1745,14 @@
       "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "#658 adds the new verifyDepositRejection(bytes,bytes) view and the public ARC_REFUND_PROGRAM_VKEY getter. The view checks the refund prefix and checkpoint, and verifies all bytes under 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9. It does not consume the deposit or advance the checkpoint. Refunds need a newly deployed verifier and a refund-capable vault with corresponding governed route bindings. Existing withdrawal and checkpoint methods, programVKey, events and verifier storage are unchanged.",
       "crates/types/src/market_nav_asset_types.rs": "#655 validates a lowercase escrow-condition digest; #658 admits cancelled deposit status; #659 adds an optional committed FastPay mint-version floor to the state-root preimage. Update nodes and state readers so they agree on that state at activation. The chain/token route allowlist does not change.",
       "crates/execution/src/nav_vault_asset_execution.rs": "#656 changes deposit admission/renewal. #658 adds native header-sync verification under the header-sync program key 0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee and gated cancellation of unconsumed Arc deposits. Use the dedicated recovery guests and updated prover; header sync does not replace the governed deposit key. #664's activated NAV valuation scale changes packet overlays and settlement amounts: affected settlement proofs and reserve packets are recomputed."
+    }
+  },
+  "bounded_timeout_source_refresh": {
+    "date": "2026-12-13",
+    "branch": "fix/consensus-v2-hotstuff-tc-unlock-and-bounded-tc",
+    "sources": {
+      "crates/ordering_fast/src/consensus_v2.rs": "The PFTL finality verifier used by bridge egress accepts a compact timeout certificate with one elected prepare QC. Historical certificates still require all referenced QCs. Public values are unchanged.",
+      "crates/types/src/consensus_v2_types.rs": "The private block witness can carry postfiat-consensus-tc-v3. Rebuild and register compatible guests before producing these certificates. This source refresh does not change any deployed key or ELF."
     }
   }
 }

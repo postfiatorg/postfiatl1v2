@@ -134,6 +134,7 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.verifyQC_spec
 #print axioms ConsensusV2.same_view_prepare_qc_unique
 #print axioms ConsensusV2.same_view_precommit_qc_unique
+#print axioms ConsensusV2.timeout_covers_precommit
 #print axioms ConsensusV2.cross_view_no_conflicting_prepare_qc
 #print axioms ConsensusV2.precommit_qc_implies_prepare_qc
 #print axioms ConsensusV2.bft_precommit_qc_agreement
@@ -193,4 +194,4 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.bug1_highestTimeoutQc_order_dependent
 #print axioms ConsensusV2.timeout_blocks_signing
 #print axioms ConsensusV2.bug2_timeout_blocks_precommit_and_allows_next_view
-#print axioms ConsensusV2.bug2_restored_lock_blocks_conflicting_prepare
+#print axioms ConsensusV2.restored_lone_lock_accepts_verified_timeout
