@@ -1726,6 +1726,14 @@
       "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
     }
   },
+  "bounded_timeout_source_refresh": {
+    "date": "2026-12-13",
+    "branch": "fix/consensus-v2-hotstuff-tc-unlock-and-bounded-tc",
+    "sources": {
+      "crates/ordering_fast/src/consensus_v2.rs": "The PFTL finality verifier used by bridge egress accepts a compact timeout certificate with one elected prepare QC. Historical certificates still require all referenced QCs. Public values are unchanged.",
+      "crates/types/src/consensus_v2_types.rs": "The private block witness can carry postfiat-consensus-tc-v3. Rebuild and register compatible guests before producing these certificates. This source refresh does not change any deployed key or ELF."
+    }
+  },
   "fastpay_compact_recovery_source_refresh": {
     "date": "2026-12-09",
     "branch": "fastpay-compact-recovery-filing",
@@ -1745,14 +1753,6 @@
       "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "#658 adds the new verifyDepositRejection(bytes,bytes) view and the public ARC_REFUND_PROGRAM_VKEY getter. The view checks the refund prefix and checkpoint, and verifies all bytes under 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9. It does not consume the deposit or advance the checkpoint. Refunds need a newly deployed verifier and a refund-capable vault with corresponding governed route bindings. Existing withdrawal and checkpoint methods, programVKey, events and verifier storage are unchanged.",
       "crates/types/src/market_nav_asset_types.rs": "#655 validates a lowercase escrow-condition digest; #658 admits cancelled deposit status; #659 adds an optional committed FastPay mint-version floor to the state-root preimage. Update nodes and state readers so they agree on that state at activation. The chain/token route allowlist does not change.",
       "crates/execution/src/nav_vault_asset_execution.rs": "#656 changes deposit admission/renewal. #658 adds native header-sync verification under the header-sync program key 0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee and gated cancellation of unconsumed Arc deposits. Use the dedicated recovery guests and updated prover; header sync does not replace the governed deposit key. #664's activated NAV valuation scale changes packet overlays and settlement amounts: affected settlement proofs and reserve packets are recomputed."
-    }
-  },
-  "bounded_timeout_source_refresh": {
-    "date": "2026-12-13",
-    "branch": "fix/consensus-v2-hotstuff-tc-unlock-and-bounded-tc",
-    "sources": {
-      "crates/ordering_fast/src/consensus_v2.rs": "The PFTL finality verifier used by bridge egress accepts a compact timeout certificate with one elected prepare QC. Historical certificates still require all referenced QCs. Public values are unchanged.",
-      "crates/types/src/consensus_v2_types.rs": "The private block witness can carry postfiat-consensus-tc-v3. Rebuild and register compatible guests before producing these certificates. This source refresh does not change any deployed key or ELF."
     }
   }
 }
