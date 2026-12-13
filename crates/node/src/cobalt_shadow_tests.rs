@@ -547,6 +547,7 @@ fn authority_lineage_reset_archives_drills_and_requires_active_transition_bindin
     assert!(bind_error.to_string().contains("registry-lineage-reset"));
 
     let mut transition = postfiat_types::CobaltGovernanceAuthorityTransitionV1 {
+        cobalt_safety_witness: None,
         schema: postfiat_types::COBALT_AUTHORITY_TRANSITION_SCHEMA_V1.to_string(),
         transition_id: String::new(),
         chain_id: fleet[0].state.identity.chain_id.clone(),
@@ -721,6 +722,7 @@ fn registry_lineage_reset_preserves_global_dabc_anchor_with_local_history() {
         signature_hex: "00".to_string(),
     };
     let mut update = postfiat_types::ValidatorRegistryUpdateRecord {
+        cobalt_safety_witness: None,
         schema: "postfiat-validator-registry-update-v1".to_string(),
         update_id: "33".repeat(48),
         chain_id: fleet[0].state.identity.chain_id.clone(),
@@ -900,6 +902,7 @@ fn registry_lineage_reset_preserves_global_dabc_anchor_with_local_history() {
     )
     .expect("build reactivation binding");
     let mut return_transition = postfiat_types::CobaltGovernanceAuthorityTransitionV1 {
+        cobalt_safety_witness: None,
         schema: postfiat_types::COBALT_AUTHORITY_TRANSITION_SCHEMA_V1.to_string(),
         transition_id: String::new(),
         chain_id: reopened.state.identity.chain_id.clone(),

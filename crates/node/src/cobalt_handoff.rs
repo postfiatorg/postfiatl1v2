@@ -5,6 +5,11 @@
 //! sole block-ordering and finality protocol.
 
 use super::*;
+use postfiat_consensus_cobalt::{
+    build_canonical_unl_trust_graph, verify_cobalt_safety_witness, CobaltSafetyWitnessInput,
+    CobaltSafetyWitnessProfile, TrustGraph, COBALT_CHALLENGE_STATE_CLEARED,
+};
+use postfiat_types::CobaltSafetyWitnessV1;
 
 pub const COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1: &[u8] =
     b"postfiat-l1-v2/cobalt-authority-transition/v1";
@@ -24,6 +29,281 @@ struct CobaltAuthorityProgress {
     parent_lock_hash: String,
     trust_graph_root: String,
     amendment_sequence: u64,
+}
+
+// Only the canonical, single all-member subset is authorized. This pins q, t
+// and the complete set of view owners independently of the witness producer.
+fn canonical_graph(
+    domain: &CobaltDomain,
+    registry_root: &str,
+    validators: &[String],
+    height: u64,
+    parent: Option<String>,
+) -> io::Result<TrustGraph> {
+    if validators.len() < 3 {
+        return Err(permission(
+            "Cobalt safety witness needs at least three validators",
+        ));
+    }
+    let quorum =
+        bft_quorum_threshold(validators.len()).map_err(|error| invalid(error.to_string()))?;
+    build_canonical_unl_trust_graph(
+        domain,
+        1,
+        registry_root,
+        height,
+        parent,
+        validators.to_vec(),
+        quorum,
+    )
+    .map_err(permission)
+}
+
+// Foundation has no stored trust graph. Project its actual signing committee
+// immediately before the handoff, without changing the signing registry.
+fn foundation_graph(
+    domain: &CobaltDomain,
+    root: &str,
+    validators: &[String],
+    height: u64,
+) -> io::Result<TrustGraph> {
+    let previous = height
+        .checked_sub(1)
+        .ok_or_else(|| permission("zero Cobalt activation height"))?;
+    canonical_graph(domain, root, validators, previous, None)
+}
+
+/// Construct the exact graph a shadow binding must use at a handoff or update.
+pub fn cobalt_successor_graph(
+    domain: &CobaltDomain,
+    root: &str,
+    validators: &[String],
+    height: u64,
+    previous_root: Option<&str>,
+) -> io::Result<TrustGraph> {
+    let parent = match previous_root {
+        Some("") => return Err(permission("empty Cobalt graph parent")),
+        Some(parent) => parent.to_owned(),
+        None => foundation_graph(domain, root, validators, height)?.trust_graph_root,
+    };
+    canonical_graph(domain, root, validators, height, Some(parent))
+}
+
+fn active_graph(
+    domain: &CobaltDomain,
+    governance: &GovernanceState,
+    root: &str,
+    validators: &[String],
+) -> io::Result<TrustGraph> {
+    let activation = governance
+        .cobalt_authority_transitions
+        .last()
+        .ok_or_else(|| invalid("Cobalt authority mode has no transition record"))?;
+    if governance.authority_mode != postfiat_types::GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED
+        || activation.to_authority_mode != governance.authority_mode
+    {
+        return Err(permission("Cobalt validator trust authority is inactive"));
+    }
+    let latest = governance
+        .validator_registry_updates
+        .iter()
+        .rev()
+        .find(|update| {
+            update
+                .cobalt_authorizations
+                .first()
+                .is_some_and(|auth| auth.authority_transition_id == activation.transition_id)
+        });
+    // Old shadow bindings were canonical but unparented. A new proposal
+    // must still match the committed root and supply a parented successor.
+    if let Some(update) = latest.filter(|update| update.cobalt_safety_witness.is_none()) {
+        return canonical_graph(domain, root, validators, update.activation_height, None);
+    }
+    let (height, parent) = match latest {
+        Some(update) => (
+            update.activation_height,
+            Some(
+                update
+                    .previous_trust_graph_root
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing active Cobalt trust graph parent"))?,
+            ),
+        ),
+        None => (activation.activation_height, None),
+    };
+    cobalt_successor_graph(domain, root, validators, height, parent)
+}
+
+fn safety_witness(
+    domain: &CobaltDomain,
+    old: &TrustGraph,
+    new: &TrustGraph,
+    challenge_state: &str,
+) -> io::Result<CobaltSafetyWitnessV1> {
+    // Never lower the fault assumption when changing committee size. The
+    // extractor rejects a budget above the weakest covered subset.
+    let mut budget = 0;
+    for graph in [old, new] {
+        let n = graph.trust_views.len();
+        let quorum = bft_quorum_threshold(n).map_err(|error| invalid(error.to_string()))?;
+        budget = budget.max(n - quorum);
+        for view in &graph.trust_views {
+            let [subset] = view.essential_subsets.as_slice() else {
+                return Err(permission(
+                    "Cobalt safety witness requires one common essential subset",
+                ));
+            };
+            if subset.quorum != quorum
+                || subset.max_active_byzantine != n - quorum
+                || !subset
+                    .validators
+                    .iter()
+                    .eq(graph.trust_views.iter().map(|v| &v.validator))
+            {
+                return Err(permission("Cobalt safety witness lacks full linkage"));
+            }
+        }
+    }
+    let report = verify_cobalt_safety_witness(
+        domain,
+        old,
+        new,
+        CobaltSafetyWitnessInput {
+            previous_registry_root: old.registry_root.clone(),
+            new_registry_root: new.registry_root.clone(),
+            previous_trust_graph_root: old.trust_graph_root.clone(),
+            new_trust_graph_root: new.trust_graph_root.clone(),
+            activation_height: new.activation_height,
+            challenge_state: challenge_state.to_owned(),
+            profile: CobaltSafetyWitnessProfile {
+                byzantine_budget: budget,
+                max_cover_subsets: 2,
+                require_cleared_challenge_state: true,
+            },
+        },
+    )
+    .map_err(permission)?;
+    // Ok(report) can contain a counterexample.
+    if !report.accepted {
+        return Err(permission(format!(
+            "Cobalt safety witness rejected: {}",
+            report.reason
+        )));
+    }
+    Ok(CobaltSafetyWitnessV1 {
+        challenge_state: report.challenge_state,
+        report_hash: report.report_hash,
+    })
+}
+
+pub(super) fn authority_witness(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    transition: &postfiat_types::CobaltGovernanceAuthorityTransitionV1,
+    challenge_state: &str,
+) -> io::Result<CobaltSafetyWitnessV1> {
+    let domain = cobalt_domain(genesis);
+    let validators = &transition.validators;
+    let height = transition.activation_height;
+    let activating =
+        transition.from_authority_mode == postfiat_types::GOVERNANCE_AUTHORITY_MODE_FOUNDATION;
+    let old = if activating {
+        foundation_graph(&domain, &transition.old_registry_root, validators, height)?
+    } else {
+        active_graph(
+            &domain,
+            governance,
+            &transition.old_registry_root,
+            validators,
+        )?
+    };
+    let new = cobalt_successor_graph(
+        &domain,
+        &transition.cobalt_registry_root,
+        validators,
+        height,
+        Some(&old.trust_graph_root),
+    )?;
+    // Rollback signs the outgoing graph. Its Foundation successor is a
+    // projection of the unchanged committee, never a new Cobalt authority.
+    let bound = if activating { &new } else { &old };
+    if transition.trust_graph_root != bound.trust_graph_root {
+        return Err(permission(
+            "Cobalt safety witness authority graph root mismatch",
+        ));
+    }
+    safety_witness(&domain, &old, &new, challenge_state)
+}
+
+fn verify_authority_witness(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    transition: &postfiat_types::CobaltGovernanceAuthorityTransitionV1,
+) -> io::Result<()> {
+    let witness = transition
+        .cobalt_safety_witness
+        .as_ref()
+        .ok_or_else(|| permission("Cobalt authority transition requires a safety witness"))?;
+    if authority_witness(genesis, governance, transition, &witness.challenge_state)? != *witness {
+        return Err(permission("Cobalt safety witness digest mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) fn update_witness(
+    domain: &CobaltDomain,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    update: &ValidatorRegistryUpdateRecord,
+    challenge_state: &str,
+) -> io::Result<CobaltSafetyWitnessV1> {
+    let mut projected = registry.clone();
+    let validators = apply_verified_validator_registry_update_to_registry_inner(
+        &mut projected,
+        update,
+        update.activation_height,
+        "Cobalt safety witness",
+    )?;
+    // Registry roots hash the requested scope. Derive that scope from the
+    // operation as well, so an unrelated member cannot disappear or enter.
+    let mut expected = update.validators.clone();
+    match update.operation.as_str() {
+        VALIDATOR_REGISTRY_OP_ADMIT | VALIDATOR_REGISTRY_OP_REACTIVATE => {
+            expected.push(update.subject_node_id.clone());
+            expected.sort();
+        }
+        VALIDATOR_REGISTRY_OP_REMOVE | VALIDATOR_REGISTRY_OP_SUSPEND => {
+            expected.retain(|id| id != &update.subject_node_id);
+        }
+        VALIDATOR_REGISTRY_OP_ROTATE_KEY => {}
+        _ => return Err(permission("unsupported Cobalt registry operation")),
+    }
+    if validators != expected {
+        return Err(permission(
+            "Cobalt safety witness successor roster mismatch",
+        ));
+    }
+    let old = active_graph(
+        domain,
+        governance,
+        &update.previous_registry_root,
+        &update.validators,
+    )?;
+    let new = cobalt_successor_graph(
+        domain,
+        &update.new_registry_root,
+        &validators,
+        update.activation_height,
+        Some(&old.trust_graph_root),
+    )?;
+    if update.previous_trust_graph_root.as_ref() != Some(&old.trust_graph_root)
+        || update.new_trust_graph_root.as_ref() != Some(&new.trust_graph_root)
+    {
+        return Err(permission(
+            "Cobalt safety witness trust graph root mismatch",
+        ));
+    }
+    safety_witness(domain, &old, &new, challenge_state)
 }
 
 pub fn cobalt_authority_transition_id(
@@ -55,10 +335,19 @@ pub fn cobalt_authority_transition_id(
         ),
     ))
     .map_err(invalid_data)?;
-    Ok(hash_hex(
+    // Preserve the identity of pre-witness records for historical decoding.
+    // Current admission independently requires the signed witness.
+    let id = hash_hex(
         "postfiat.cobalt.governance-authority-transition.v1",
         &encoded,
-    ))
+    );
+    match &transition.cobalt_safety_witness {
+        None => Ok(id),
+        Some(witness) => Ok(hash_hex(
+            "postfiat.cobalt.witnessed-authority-transition.v1",
+            &serde_json::to_vec(&(id, witness)).map_err(invalid_data)?,
+        )),
+    }
 }
 
 pub fn cobalt_authority_transition_approval_signing_bytes(
@@ -122,6 +411,27 @@ pub fn cobalt_validator_update_authorization_signing_bytes(
     .map_err(invalid_data)
 }
 
+// Archived execution must not use the legacy unsigned path for Cobalt, even
+// on chains without the separate governance BFT quorum gate.
+pub(super) fn requires_cobalt_admission(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> bool {
+    let active =
+        governance.authority_mode == postfiat_types::GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED;
+    !batch.cobalt_authority_transitions.is_empty()
+        || batch.validator_registry_updates.iter().any(|update| {
+            active
+                || update.cobalt_safety_witness.is_some()
+                || !update.cobalt_authorizations.is_empty()
+                || update.cobalt_decision_certificate.is_some()
+        })
+        || batch.amendments.iter().any(|a| {
+            a.kind == GOVERNANCE_KIND_AUTHORITY_MODE
+                || (active && a.kind == GOVERNANCE_KIND_VALIDATOR_SET)
+        })
+}
+
 pub(super) fn verify_governance_authority_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -163,6 +473,7 @@ pub(super) fn verify_governance_authority_batch(
         postfiat_types::GOVERNANCE_AUTHORITY_MODE_FOUNDATION => {
             if batch.validator_registry_updates.iter().any(|update| {
                 !update.cobalt_authorizations.is_empty()
+                    || update.cobalt_safety_witness.is_some()
                     || update.cobalt_decision_certificate.is_some()
             }) {
                 return Err(permission(
@@ -181,6 +492,15 @@ pub(super) fn verify_governance_authority_batch(
             Ok(GovernanceAuthorityBatchKind::Foundation)
         }
         postfiat_types::GOVERNANCE_AUTHORITY_MODE_COBALT_RATIFIED => {
+            if batch
+                .amendments
+                .iter()
+                .any(|a| a.kind == GOVERNANCE_KIND_VALIDATOR_SET)
+            {
+                return Err(permission(
+                    "Cobalt validator set changes require a witnessed registry update",
+                ));
+            }
             if batch.validator_registry_updates.is_empty() {
                 if batch
                     .amendments
@@ -283,7 +603,7 @@ pub fn verify_cobalt_authority_transition(
             "Cobalt authority transition approval",
         )?;
     }
-    Ok(())
+    verify_authority_witness(genesis, governance, transition)
 }
 
 pub fn verify_unsigned_cobalt_authority_transition(
@@ -304,7 +624,7 @@ pub fn verify_unsigned_cobalt_authority_transition(
         transition,
         transition.activation_height,
     )?;
-    Ok(())
+    verify_authority_witness(genesis, governance, transition)
 }
 
 pub fn build_unsigned_cobalt_authority_transition(
@@ -368,6 +688,7 @@ pub fn build_unsigned_cobalt_authority_transition(
             _ => return Err(permission("unsupported governance authority mode")),
         };
     let mut transition = postfiat_types::CobaltGovernanceAuthorityTransitionV1 {
+        cobalt_safety_witness: None,
         schema: postfiat_types::COBALT_AUTHORITY_TRANSITION_SCHEMA_V1.to_string(),
         transition_id: String::new(),
         chain_id: genesis.chain_id.clone(),
@@ -388,6 +709,12 @@ pub fn build_unsigned_cobalt_authority_transition(
         approval_quorum,
         approvals: Vec::new(),
     };
+    transition.cobalt_safety_witness = Some(authority_witness(
+        genesis,
+        governance,
+        &transition,
+        COBALT_CHALLENGE_STATE_CLEARED,
+    )?);
     transition.transition_id = cobalt_authority_transition_id(&transition)?;
     verify_unsigned_cobalt_authority_transition(genesis, governance, registry, &transition)?;
     Ok(transition)
@@ -441,6 +768,13 @@ fn verify_cobalt_authority_transition_binding(
     }
 
     verify_transition_direction(governance, transition)?;
+    if crate::execution_actions::pending_validator_registry_update(governance, proposal_slot)
+        .is_some()
+    {
+        return Err(permission(
+            "Cobalt authority transition cannot cross a pending registry update",
+        ));
+    }
     let expected_id = cobalt_authority_transition_id(transition)?;
     if transition.transition_id != expected_id {
         return Err(permission("Cobalt authority transition id mismatch"));
@@ -487,6 +821,28 @@ pub fn verify_cobalt_validator_trust_update(
     let decision_certificate = update.cobalt_decision_certificate.as_ref().ok_or_else(|| {
         permission("Cobalt validator update requires a protocol decision certificate")
     })?;
+    let witness = update
+        .cobalt_safety_witness
+        .as_ref()
+        .ok_or_else(|| permission("Cobalt validator update requires a safety witness"))?;
+    if update.previous_trust_graph_root.as_ref() != Some(&progress.trust_graph_root)
+        || update.new_trust_graph_root.is_none()
+        || update.trust_graph_transition_id.is_none()
+    {
+        return Err(permission(
+            "Cobalt validator update does not extend the active trust graph",
+        ));
+    }
+    if update_witness(
+        &domain,
+        governance,
+        registry,
+        update,
+        &witness.challenge_state,
+    )? != *witness
+    {
+        return Err(permission("Cobalt safety witness digest mismatch"));
+    }
     let expected_payload_hash =
         crate::cobalt_authority_certificate::cobalt_validator_update_payload_hash(update)?;
     let previous_ratification = governance
@@ -525,15 +881,6 @@ pub fn verify_cobalt_validator_trust_update(
         .amendment_sequence
         .checked_add(1)
         .ok_or_else(|| invalid("Cobalt amendment sequence overflow"))?;
-    if update.previous_trust_graph_root.as_deref() != Some(&progress.trust_graph_root)
-        || update.new_trust_graph_root.is_none()
-        || update.trust_graph_transition_id.is_none()
-    {
-        return Err(permission(
-            "Cobalt validator update does not extend the active trust graph",
-        ));
-    }
-
     if update.cobalt_authorizations.len() != update.support.len()
         || update.cobalt_authorizations.len() != update.votes.len()
         || update.cobalt_authorizations.len() < quorum
@@ -598,7 +945,9 @@ pub fn verify_cobalt_authority_history(
             ));
         }
         if governance.validator_registry_updates.iter().any(|update| {
-            !update.cobalt_authorizations.is_empty() || update.cobalt_decision_certificate.is_some()
+            !update.cobalt_authorizations.is_empty()
+                || update.cobalt_decision_certificate.is_some()
+                || update.cobalt_safety_witness.is_some()
         }) {
             return Err(invalid(
                 "Cobalt-authorized validator update predates the authority handoff",
@@ -1159,7 +1508,7 @@ mod tests {
                     .expect("create Cobalt key binding")
             })
             .collect::<Vec<_>>();
-        let cobalt_binding = build_registry_binding_manifest(
+        let mut cobalt_binding = build_registry_binding_manifest(
             registry_root.clone(),
             registry.clone(),
             validator_bindings,
@@ -1167,6 +1516,14 @@ mod tests {
             10,
         )
         .expect("build Cobalt registry binding");
+        cobalt_binding.trust_graph = cobalt_successor_graph(
+            &cobalt_domain(&genesis),
+            &registry_root,
+            &validators,
+            10,
+            None,
+        )
+        .expect("activation graph");
         for service in &mut services {
             service
                 .bind_registry_manifest(&cobalt_binding)
@@ -1257,6 +1614,7 @@ mod tests {
             highest_cobalt_amendment_sequence(governance) + 1
         };
         let mut transition = CobaltGovernanceAuthorityTransitionV1 {
+            cobalt_safety_witness: None,
             schema: postfiat_types::COBALT_AUTHORITY_TRANSITION_SCHEMA_V1.to_string(),
             transition_id: String::new(),
             chain_id: fixture.genesis.chain_id.clone(),
@@ -1280,6 +1638,23 @@ mod tests {
             approval_quorum: bft_quorum_threshold(fixture.validators.len()).expect("quorum"),
             approvals: Vec::new(),
         };
+        transition.cobalt_safety_witness = Some(
+            authority_witness(
+                &fixture.genesis,
+                governance,
+                &transition,
+                COBALT_CHALLENGE_STATE_CLEARED,
+            )
+            .expect("authority witness"),
+        );
+        approve_transition(fixture, transition)
+    }
+
+    fn approve_transition(
+        fixture: &Fixture,
+        mut transition: CobaltGovernanceAuthorityTransitionV1,
+    ) -> CobaltGovernanceAuthorityTransitionV1 {
+        let height = transition.activation_height;
         transition.transition_id = cobalt_authority_transition_id(&transition).expect("id");
         transition.approvals = fixture
             .validators
@@ -1335,7 +1710,7 @@ mod tests {
         governance
     }
 
-    fn signed_rotate_update(
+    fn rotate_update(
         fixture: &Fixture,
         governance: &GovernanceState,
         height: u64,
@@ -1346,7 +1721,15 @@ mod tests {
         new_registry.validators[0].public_key_hex = bytes_to_hex(&replacement.public_key);
         let new_root =
             validator_registry_root(&new_registry, &fixture.validators).expect("new root");
-        let new_graph_root = "33".repeat(48);
+        let new_graph_root = cobalt_successor_graph(
+            &cobalt_domain(&fixture.genesis),
+            &new_root,
+            &fixture.validators,
+            height,
+            Some(&progress.trust_graph_root),
+        )
+        .expect("successor graph")
+        .trust_graph_root;
         let transition = TrustGraphTransition {
             previous_registry_root: fixture.registry_root.clone(),
             new_registry_root: new_root.clone(),
@@ -1393,6 +1776,39 @@ mod tests {
             fixture.validators[..quorum].to_vec(),
         )
         .expect("update");
+        update.cobalt_safety_witness = Some(
+            update_witness(
+                &cobalt_domain(&fixture.genesis),
+                governance,
+                &fixture.registry,
+                &update,
+                COBALT_CHALLENGE_STATE_CLEARED,
+            )
+            .expect("update witness"),
+        );
+        update
+    }
+
+    fn signed_rotate_update(
+        fixture: &Fixture,
+        governance: &GovernanceState,
+        height: u64,
+    ) -> ValidatorRegistryUpdateRecord {
+        decide_and_sign(
+            fixture,
+            governance,
+            rotate_update(fixture, governance, height),
+        )
+    }
+
+    fn decide_and_sign(
+        fixture: &Fixture,
+        governance: &GovernanceState,
+        mut update: ValidatorRegistryUpdateRecord,
+    ) -> ValidatorRegistryUpdateRecord {
+        let progress = current_cobalt_authority_progress(governance).expect("progress");
+        let height = update.activation_height;
+        let quorum = update.quorum;
         let payload_hash =
             crate::cobalt_authority_certificate::cobalt_validator_update_payload_hash(&update)
                 .expect("Cobalt update payload hash");
@@ -1884,6 +2300,354 @@ mod tests {
     }
 
     #[test]
+    fn cobalt_devnet_replay_pins_only_the_original_seven_batches() {
+        use crate::block_replay_wallet::archived_pre_witness_cobalt_batch;
+        #[derive(Deserialize)]
+        struct Context {
+            genesis: Genesis,
+            registry: ValidatorRegistry,
+            governance: GovernanceState,
+        }
+        let Context { genesis, registry, governance } = serde_json::from_str(include_str!(
+            "../../../programs/pfusdc-eth-mainnet-ingress/tests/fixtures/block-1209-public-context.json"
+        )).expect("archived devnet context");
+        verify_cobalt_authority_history(&genesis, &governance).unwrap();
+        let mut batches = Vec::new();
+        for transition in &governance.cobalt_authority_transitions {
+            batches.push((
+                transition.activation_height,
+                build_governance_action_batch_with_cobalt_authority_transition(
+                    &genesis,
+                    transition.clone(),
+                )
+                .unwrap(),
+            ));
+        }
+        for update in &governance.validator_registry_updates {
+            batches.push((
+                update.activation_height,
+                build_governance_action_batch(&genesis, vec![], vec![update.clone()]).unwrap(),
+            ));
+        }
+        assert_eq!(batches.len(), 7);
+        batches.sort_by_key(|(height, _)| *height);
+        let mut replay = GovernanceState::new(genesis.validator_count);
+        let mut signing_registry =
+            crate::cobalt_authority_certificate::cobalt_decision_registry_binding(
+                governance.validator_registry_updates[0]
+                    .cobalt_decision_certificate
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap()
+            .validator_registry;
+        for (height, mut batch) in batches {
+            verify_archived_governance_action_batch_id(&genesis, &batch).unwrap();
+            let err = verify_live_signed_governance_batch(
+                &genesis,
+                &replay,
+                &signing_registry,
+                &batch,
+                height,
+            )
+            .expect_err("an archived batch cannot be freshly admitted");
+            assert!(
+                err.to_string().contains("requires a safety witness"),
+                "height {height}: {err}"
+            );
+            let receipts = crate::execution_actions::execute_ledgerless_archived_governance_batch(
+                &mut replay,
+                &genesis,
+                &batch,
+                height,
+            );
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted);
+            if let Some(update) = batch.validator_registry_updates.first() {
+                apply_verified_validator_registry_update_to_registry(
+                    &genesis,
+                    &mut signing_registry,
+                    update,
+                    height,
+                    "archived Cobalt rotation",
+                )
+                .unwrap();
+            }
+            assert!(
+                archived_pre_witness_cobalt_batch(&genesis, &batch, height).unwrap(),
+                "height {height}"
+            );
+            assert!(!archived_pre_witness_cobalt_batch(&genesis, &batch, height + 1).unwrap());
+            if let Some(transition) = batch.cobalt_authority_transitions.first_mut() {
+                transition.approvals.pop();
+            } else {
+                batch.validator_registry_updates[0]
+                    .cobalt_authorizations
+                    .pop();
+            }
+            assert!(!archived_pre_witness_cobalt_batch(&genesis, &batch, height).unwrap());
+        }
+        assert_eq!(
+            replay.cobalt_authority_transitions,
+            governance.cobalt_authority_transitions
+        );
+        assert_eq!(
+            replay.validator_registry_updates,
+            governance.validator_registry_updates
+        );
+        assert_eq!(replay.authority_mode, governance.authority_mode);
+        assert_eq!(signing_registry, registry);
+        // A witnessed action must be able to extend the actual old graph.
+        let rollback = build_unsigned_cobalt_authority_transition(
+            &genesis,
+            &governance,
+            &registry,
+            1210,
+            None,
+            None,
+        )
+        .expect("extend the last devnet graph");
+        assert!(rollback.cobalt_safety_witness.is_some());
+    }
+
+    fn assert_admission_rejected(
+        fixture: &Fixture,
+        governance: &GovernanceState,
+        batch: &GovernanceActionBatch,
+        slot: u64,
+        reason: &str,
+    ) {
+        verify_governance_action_batch_id(&fixture.genesis, batch).expect("well-formed batch");
+        assert!(requires_cobalt_admission(governance, batch));
+        let reject = || {
+            verify_live_signed_governance_batch(
+                &fixture.genesis,
+                governance,
+                &fixture.registry,
+                batch,
+                slot,
+            )
+            .expect_err("unsafe batch admitted")
+        };
+        let error = reject();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(error.to_string(), reject().to_string());
+    }
+
+    #[test]
+    fn cobalt_signed_handoff_and_rollback_require_exact_safety_witness() {
+        let fixture = fixture();
+        let active = activate(&fixture);
+        let activation = &active.cobalt_authority_transitions[0];
+        let rollback = signed_transition(
+            &fixture,
+            &active,
+            11,
+            2,
+            activation.cobalt_lock_hash.clone(),
+            activation.trust_graph_root.clone(),
+        );
+        for (governance, valid) in [(&fixture.governance, activation), (&active, &rollback)] {
+            for (bad, reason) in [
+                (None, "requires a safety witness"),
+                (
+                    Some(CobaltSafetyWitnessV1 {
+                        challenge_state: "pending".into(),
+                        report_hash: "00".repeat(48),
+                    }),
+                    "challenge state not cleared",
+                ),
+                (
+                    Some(CobaltSafetyWitnessV1 {
+                        challenge_state: "cleared".into(),
+                        report_hash: "00".repeat(48),
+                    }),
+                    "digest mismatch",
+                ),
+            ] {
+                let mut candidate = valid.clone();
+                candidate.cobalt_safety_witness = bad;
+                // Sign the bad proposal itself. No stale signature or ID can mask the failure.
+                let candidate = approve_transition(&fixture, candidate);
+                assert_ne!(candidate.transition_id, valid.transition_id);
+                let batch = build_governance_action_batch_with_cobalt_authority_transition(
+                    &fixture.genesis,
+                    candidate,
+                )
+                .unwrap();
+                assert_admission_rejected(
+                    &fixture,
+                    governance,
+                    &batch,
+                    valid.activation_height,
+                    reason,
+                );
+            }
+        }
+        let mut forged = activation.clone();
+        forged.trust_graph_root = "ff".repeat(48);
+        let batch = build_governance_action_batch_with_cobalt_authority_transition(
+            &fixture.genesis,
+            approve_transition(&fixture, forged),
+        )
+        .unwrap();
+        assert_admission_rejected(
+            &fixture,
+            &fixture.governance,
+            &batch,
+            10,
+            "graph root mismatch",
+        );
+        std::fs::remove_dir_all(fixture.cobalt_root).unwrap();
+    }
+
+    #[test]
+    fn cobalt_decided_updates_reject_missing_forged_and_uncleared_witnesses() {
+        let fixture = fixture();
+        let governance = activate(&fixture);
+        for (height, bad, reason) in [
+            (11, None, "requires a safety witness"),
+            (
+                12,
+                Some(CobaltSafetyWitnessV1 {
+                    challenge_state: "cleared".into(),
+                    report_hash: "00".repeat(48),
+                }),
+                "digest mismatch",
+            ),
+            (
+                13,
+                Some(CobaltSafetyWitnessV1 {
+                    challenge_state: "pending".into(),
+                    report_hash: "00".repeat(48),
+                }),
+                "challenge state not cleared",
+            ),
+        ] {
+            let mut update = rotate_update(&fixture, &governance, height);
+            update.cobalt_safety_witness = bad;
+            let signed = decide_and_sign(&fixture, &governance, update);
+            let batch =
+                build_governance_action_batch(&fixture.genesis, vec![], vec![signed]).unwrap();
+            assert_admission_rejected(&fixture, &governance, &batch, height, reason);
+        }
+        let valid = signed_rotate_update(&fixture, &governance, 14);
+        let batch = build_governance_action_batch(&fixture.genesis, vec![], vec![valid]).unwrap();
+        assert_admission_rejected(&fixture, &governance, &batch, 15, "exact activation height");
+        verify_live_signed_governance_batch(
+            &fixture.genesis,
+            &governance,
+            &fixture.registry,
+            &batch,
+            14,
+        )
+        .expect("3-of-4 overlapping in at least two identities at budget one");
+        std::fs::remove_dir_all(fixture.cobalt_root).unwrap();
+    }
+
+    #[test]
+    fn cobalt_cannot_lower_the_fault_budget_or_change_members_by_count() {
+        let fixture = fixture();
+        let governance = activate(&fixture);
+        let domain = cobalt_domain(&fixture.genesis);
+        let old = &fixture.cobalt_binding.trust_graph;
+        let config = EssentialSubsetConfig {
+            validators: fixture.validators.clone(),
+            quorum: 3,
+        };
+        let support = fixture.validators[..3].to_vec();
+        let amendment = ratify_validator_set_amendment_with_lifecycle(
+            &domain,
+            &config,
+            3,
+            support.clone(),
+            GovernanceAmendmentLifecycle::immediate(),
+        )
+        .unwrap();
+        let batch =
+            build_governance_action_batch(&fixture.genesis, vec![amendment], vec![]).unwrap();
+        assert_admission_rejected(
+            &fixture,
+            &governance,
+            &batch,
+            11,
+            "witnessed registry update",
+        );
+
+        // The proposed 3-of-3 roster tolerates zero faults. Even a signed decision
+        // cannot select B=0 to evade the prior 3-of-4 committee's fault bound.
+        let new_root = validator_registry_root(&fixture.registry, &support).unwrap();
+        let new = cobalt_successor_graph(
+            &domain,
+            &new_root,
+            &support,
+            11,
+            Some(&old.trust_graph_root),
+        )
+        .unwrap();
+        let subject = &fixture.registry.validators[3];
+        let transition = postfiat_consensus_cobalt::build_trust_graph_transition(
+            &domain,
+            &fixture.registry_root,
+            &new_root,
+            &old.trust_graph_root,
+            &new.trust_graph_root,
+            11,
+        )
+        .unwrap();
+        let mut update = certify_validator_registry_update(
+            &domain,
+            &config,
+            ValidatorRegistryUpdateRequest {
+                activation_height: 11,
+                previous_registry_root: fixture.registry_root.clone(),
+                new_registry_root: new_root,
+                previous_trust_graph_root: Some(old.trust_graph_root.clone()),
+                new_trust_graph_root: Some(new.trust_graph_root),
+                trust_graph_transition_id: Some(transition.transition_id),
+                previous_validators: fixture.validators.clone(),
+                new_validators: support.clone(),
+                operation: VALIDATOR_REGISTRY_OP_REMOVE.into(),
+                subject_node_id: subject.node_id.clone(),
+                previous_record: Some(ValidatorRegistryEntry {
+                    node_id: subject.node_id.clone(),
+                    algorithm_id: subject.algorithm_id.clone(),
+                    public_key_hex: subject.public_key_hex.clone(),
+                    active: true,
+                }),
+                new_record: None,
+            },
+            support,
+        )
+        .unwrap();
+        update.cobalt_safety_witness = governance.cobalt_authority_transitions[0]
+            .cobalt_safety_witness
+            .clone();
+        let signed = decide_and_sign(&fixture, &governance, update);
+        let batch = build_governance_action_batch(&fixture.genesis, vec![], vec![signed]).unwrap();
+        assert_admission_rejected(&fixture, &governance, &batch, 11, "budget exceeds weakest");
+
+        // A same-size replacement leaves only one guaranteed common signer.
+        let mut swapped = fixture.validators.clone();
+        swapped[3] = "validator-4".into();
+        let unsafe_graph = cobalt_successor_graph(
+            &domain,
+            &"bb".repeat(48),
+            &swapped,
+            11,
+            Some(&old.trust_graph_root),
+        )
+        .unwrap();
+        let error = safety_witness(&domain, old, &unsafe_graph, "cleared").unwrap_err();
+        assert!(
+            error.to_string().contains("intersection bound failed"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(fixture.cobalt_root).unwrap();
+    }
+
+    #[test]
     fn handoff_requires_distinct_mldsa65_quorum_approvals() {
         let fixture = fixture();
         let transition = signed_transition(
@@ -1892,7 +2656,7 @@ mod tests {
             10,
             1,
             "11".repeat(48),
-            "22".repeat(48),
+            fixture.cobalt_binding.trust_graph.trust_graph_root.clone(),
         );
         verify_cobalt_authority_transition(
             &fixture.genesis,
@@ -2128,7 +2892,7 @@ mod tests {
             10,
             1,
             "11".repeat(48),
-            "22".repeat(48),
+            fixture.cobalt_binding.trust_graph.trust_graph_root.clone(),
         );
         apply_cobalt_authority_transition(&mut governance, &transition, 10).expect("activate");
         assert!(
@@ -2352,7 +3116,7 @@ mod tests {
             10,
             1,
             "11".repeat(48),
-            "22".repeat(48),
+            fixture.cobalt_binding.trust_graph.trust_graph_root.clone(),
         );
         let batch = build_governance_action_batch_with_cobalt_authority_transition(
             &fixture.genesis,
@@ -2439,12 +3203,21 @@ mod tests {
                 .contains("is not after current height"),
             "{stale_error}"
         );
+        let store = NodeStore::new(&data_dir);
+        let genesis = store.read_genesis().expect("genesis");
+        let mut governance = store.read_governance().expect("governance");
+        let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
+            .expect("validator registry");
+        let validators = active_validator_ids(&governance).expect("validators");
+        let root = validator_registry_root(&registry, &validators).expect("root");
+        let graph = cobalt_successor_graph(&cobalt_domain(&genesis), &root, &validators, 5, None)
+            .expect("activation graph");
         let transition = crate::create_cobalt_authority_transition(
             crate::CobaltAuthorityTransitionCreateOptions {
                 data_dir: data_dir.clone(),
                 activation_height: 5,
                 cobalt_lock_hash: Some("11".repeat(48)),
-                trust_graph_root: Some("22".repeat(48)),
+                trust_graph_root: Some(graph.trust_graph_root),
                 transition_file: unsigned_file.clone(),
             },
         )
@@ -2515,11 +3288,6 @@ mod tests {
         assert_eq!(batch.cobalt_authority_transitions, vec![signed.clone()]);
         assert_eq!(governance_batch_action_count(&batch), 1);
 
-        let store = NodeStore::new(&data_dir);
-        let genesis = store.read_genesis().expect("genesis");
-        let mut governance = store.read_governance().expect("governance");
-        let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))
-            .expect("validator registry");
         verify_live_signed_governance_batch(&genesis, &governance, &registry, &batch, 5)
             .expect("verify exact-height batch");
         assert!(

@@ -2712,7 +2712,16 @@ pub struct SignedCobaltAuthorityTransitionApprovalV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CobaltSafetyWitnessV1 {
+    pub challenge_state: String,
+    pub report_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CobaltGovernanceAuthorityTransitionV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cobalt_safety_witness: Option<CobaltSafetyWitnessV1>,
     pub schema: String,
     pub transition_id: String,
     pub chain_id: String,
@@ -2807,6 +2816,8 @@ pub struct CobaltValidatorUpdateDecisionCertificateV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorRegistryUpdateRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cobalt_safety_witness: Option<CobaltSafetyWitnessV1>,
     pub schema: String,
     pub update_id: String,
     pub chain_id: String,

@@ -591,6 +591,18 @@ pub(super) fn append_validator_registry_update_record(
     prefix: &str,
     record: &ValidatorRegistryUpdateRecord,
 ) {
+    if let Some(witness) = &record.cobalt_safety_witness {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.cobalt_challenge_state"),
+            &witness.challenge_state,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.cobalt_safety_report_hash"),
+            &witness.report_hash,
+        );
+    }
     append_canonical_str(bytes, &format!("{prefix}.schema"), &record.schema);
     append_canonical_str(bytes, &format!("{prefix}.update_id"), &record.update_id);
     append_canonical_str(bytes, &format!("{prefix}.chain_id"), &record.chain_id);
@@ -744,6 +756,18 @@ pub(super) fn append_cobalt_authority_transition(
     prefix: &str,
     transition: &postfiat_types::CobaltGovernanceAuthorityTransitionV1,
 ) {
+    if let Some(witness) = &transition.cobalt_safety_witness {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.cobalt_challenge_state"),
+            &witness.challenge_state,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.cobalt_safety_report_hash"),
+            &witness.report_hash,
+        );
+    }
     append_canonical_str(bytes, &format!("{prefix}.schema"), &transition.schema);
     append_canonical_str(
         bytes,

@@ -451,6 +451,7 @@ fn rotation(
             .collect()
     };
     ValidatorRegistryUpdateRecord {
+        cobalt_safety_witness: None,
         schema: "postfiat-validator-registry-update-v1".to_string(),
         update_id: format!("{activation_height:096}"),
         chain_id: "postfiat-block-clock-test".to_string(),
