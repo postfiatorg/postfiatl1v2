@@ -1086,7 +1086,6 @@ mod root_profile_fastpay_tests {
     use super::fastpay_root_fixture::*;
 
     fn build_owned_deposit_tx(
-        genesis: &Genesis,
         domain: &Domain,
         source: &RootBackup,
         source_key: &EverydayBackup,
@@ -1099,9 +1098,9 @@ mod root_profile_fastpay_tests {
         let deposit = OwnedDepositV1 {
             everyday_intent: None,
             domain: FastSwapChainDomainV1 {
-                chain_id: genesis.chain_id.clone(),
+                chain_id: domain.chain_id.clone(),
                 genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
-                protocol_version: genesis.protocol_version,
+                protocol_version: domain.protocol_version,
             },
             source_address: source.address.to_string(),
             source_pubkey: source_pk,
@@ -1119,9 +1118,9 @@ mod root_profile_fastpay_tests {
                 backup: source_key,
                 owner: source.address,
                 epoch,
-                chain_id: &genesis.chain_id,
-                genesis_hash: &genesis_hash(genesis),
-                protocol_version: genesis.protocol_version,
+                chain_id: &domain.chain_id,
+                genesis_hash: &bytes_to_hex(&domain.genesis),
+                protocol_version: domain.protocol_version,
             },
             deposit,
         )
@@ -1597,7 +1596,6 @@ mod root_profile_fastpay_tests {
 
         // 1. Everyday-only deposit from guarded source: rejected, ledger unchanged.
         let everyday_only = build_owned_deposit_tx(
-            &genesis,
             &domain,
             &guarded_root,
             &guarded_key,
@@ -1646,7 +1644,6 @@ mod root_profile_fastpay_tests {
 
         // 3. Unguarded source with a root tail: rejected, ledger unchanged.
         let mut unguarded_with_tail = build_owned_deposit_tx(
-            &genesis,
             &domain,
             &unguarded_root,
             &unguarded_key,
@@ -1696,7 +1693,6 @@ mod root_profile_fastpay_tests {
 
         // 4b. Tail from another epoch (epoch 1 instead of 2): rejected.
         let mut epoch1_tx = build_owned_deposit_tx(
-            &genesis,
             &domain,
             &guarded_root,
             &guarded_key,
@@ -1731,7 +1727,6 @@ mod root_profile_fastpay_tests {
 
         // 4c. Tail from another deposit nonce: rejected.
         let mut other_nonce_tx = build_owned_deposit_tx(
-            &genesis,
             &domain,
             &guarded_root,
             &guarded_key,
@@ -1796,7 +1791,6 @@ mod root_profile_fastpay_tests {
 
         // 6. Guard on destination owner only (unguarded source -> guarded destination): accepted.
         let dest_guarded_only = build_owned_deposit_tx(
-            &genesis,
             &domain,
             &unguarded_root,
             &unguarded_key,
@@ -1839,8 +1833,7 @@ mod root_profile_fastpay_tests {
         // Ordinary transfer takes seq + 1; guarded deposit takes seq + 2 so both
         // execute in the same batch (transfers run before FastLane primary).
         submit_ordinary_transfer(&dir, &genesis, &root, &key, &receiver);
-        let mut deposit =
-            build_owned_deposit_tx(&genesis, &domain, &root, &key, 2, seq + 2, pk, [7; 32]);
+        let mut deposit = build_owned_deposit_tx(&domain, &root, &key, 2, seq + 2, pk, [7; 32]);
         let FastLanePrimaryOperationV1::OwnedDeposit { ref mut signed } = deposit.operation else {
             unreachable!()
         };

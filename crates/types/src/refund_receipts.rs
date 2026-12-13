@@ -270,8 +270,11 @@ impl Serialize for PftlReceiptHistory {
 }
 impl<'de> Deserialize<'de> for PftlReceiptHistory {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let rows = LedgerVec::<Receipt>::deserialize(d)?;
+        #[cfg(not(feature = "keyed-ledger"))]
+        let rows = rows.into();
         Ok(Self {
-            rows: LedgerVec::<Receipt>::deserialize(d)?.into(),
+            rows,
             ..Default::default()
         })
     }

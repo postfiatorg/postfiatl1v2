@@ -54,9 +54,15 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 static ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
 static PORT_ALLOC_LOCK: Mutex<u16> = Mutex::new(0);
-/// Serializes full 4-validator committees so default parallel `cargo test` does
-/// not run 16+ Halo2 verifier prewarms on the same host simultaneously.
-static CLUSTER_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+// Hold the lock across every phase, including cluster restarts and signer-only
+// recovery, so the real processes don't compete for CPU on small CI runners.
+static CRASH_RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_crash_recovery_test() -> std::sync::MutexGuard<'static, ()> {
+    CRASH_RECOVERY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 fn short_unique_root(tag: &str) -> PathBuf {
     let seq = ROOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -138,7 +144,6 @@ impl ManagedProc {
 }
 
 struct CrashCluster {
-    _serial_guard: std::sync::MutexGuard<'static, ()>,
     root: PathBuf,
     barrier_dir: PathBuf,
     chain_id: String,
@@ -180,9 +185,6 @@ impl CrashCluster {
         storage_activation_height: u64,
         view_timeout_ms: u64,
     ) -> Self {
-        let serial_guard = CLUSTER_SERIAL_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = short_unique_root(tag);
         fs::create_dir_all(&root).expect("create root");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod root");
@@ -300,7 +302,6 @@ impl CrashCluster {
         }
 
         Self {
-            _serial_guard: serial_guard,
             root,
             barrier_dir,
             chain_id: chain_id.to_string(),
@@ -1117,6 +1118,7 @@ fn find_safety_files_for_height(data_dir: &Path, height: u64) -> Vec<Value> {
 // ============================================================================
 #[test]
 fn c1_c2_wal_synced_and_signed_pre_send_sigkill_recovery() {
+    let _guard = lock_crash_recovery_test();
     let mut cluster = CrashCluster::create("c12", "postfiat-crash-c12", 1, 3500);
     cluster.start_all();
     let all = [0, 1, 2, 3];
@@ -1324,6 +1326,7 @@ fn c1_c2_wal_synced_and_signed_pre_send_sigkill_recovery() {
 // ============================================================================
 #[test]
 fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
+    let _guard = lock_crash_recovery_test();
     // Part A: C3a + C3b locked-block reproposal across double crash (view_timeout=7000ms
     // so D(1)=14s comfortably covers debug-mode Halo2 prewarm on leader_v1 restart).
     {
@@ -1718,6 +1721,7 @@ impl Drop for SignerTestGuard {
 
 #[test]
 fn c5_mid_lanes_wal_append_and_c8_post_poison_refusal_recovery() {
+    let _guard = lock_crash_recovery_test();
     let root = short_unique_root("c58");
     fs::create_dir_all(&root).expect("root");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod root");
@@ -2276,6 +2280,7 @@ fn c5_mid_lanes_wal_append_and_c8_post_poison_refusal_recovery() {
 // ============================================================================
 #[test]
 fn c6_mid_storage_commit_transactional_and_c6b_history_recovery() {
+    let _guard = lock_crash_recovery_test();
     // Part A: Transactional active from height 1 (C6a-pre, C6a-post, C6a-post-missing)
     {
         let mut cluster = CrashCluster::create("c6a", "postfiat-crash-c6a", 1, 4000);
@@ -2569,6 +2574,7 @@ fn c6_mid_storage_commit_transactional_and_c6b_history_recovery() {
 // ============================================================================
 #[test]
 fn c7_simultaneous_f_kills_quorum_loss_and_full_restore() {
+    let _guard = lock_crash_recovery_test();
     let mut cluster = CrashCluster::create("c7", "postfiat-crash-c7", 1, 3500);
     cluster.start_all();
     let all = [0, 1, 2, 3];
