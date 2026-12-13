@@ -23,7 +23,7 @@
     "scripts/check-nav-reserve-proof-fuzz-smoke": "71bf48c25f0cd264e294f4dc26aad6f21f0f21269f0522524bb2184aea13a260",
     "tools/nav-reserve-proof/crates/reserve-proof-cli/src/lib.rs": "88d6f3b58d6df771486e084d846e050ee1bb49125d9051afb4601f8aaba059fe",
     "tools/nav-reserve-proof/crates/reserve-proof-cli/src/checkpoint_signing.rs": "59a8174b9299cdb1d74344a87dcc00d27902c3ee7a058c5b45f733ab00607770",
-    "tools/nav-reserve-proof/crates/reserve-proof-cli/src/main.rs": "42f90924961aa759e99cbd3a2f33ebe3be52f23b5f2c7ad5a825264dfe90d097",
+    "tools/nav-reserve-proof/crates/reserve-proof-cli/src/main.rs": "a8fdf426a379d16545789b735d3cbb20c4aa279afa8e7fed7dd17fddb824fc00",
     "tools/nav-reserve-proof/crates/reserve-proof-cli/src/manifest_builder.rs": "594a704878a6cacc172b105569c08e7fd841778bdaddc9abb30cbc1a76e8567f",
     "tools/nav-reserve-proof/crates/reserve-proof-cli/src/evm_adapter.rs": "f688aa3e816b575d9c70cca113a7bccab2f3ff774eb481a477e31b0856652ba6",
     "tools/nav-reserve-proof/crates/reserve-proof-cli/src/hyperliquid_adapter.rs": "4c208257cbab6906771eac8113c42b95ac309884fd6cbfc62d18926db92ece60",
