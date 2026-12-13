@@ -1957,3 +1957,64 @@ theorem bft_commit_agreement_compact (exec : SystemExecution) (cc : CompactCommi
     (verifyCompactCommit_implies_commitFromHeightGatedPrecommitQC hcom2)
 
 end ConsensusV2
+
+namespace ConsensusV2
+
+/-- CompactVoteDecodePolicy::for_profile selects the legacy V1 codec before
+    V2 activation. V2 uses a 55-byte header and the same records as V1. -/
+def v2CommitteeCap (rootProfile : Bool) : Nat := if rootProfile then 35 else 64
+
+def CompactVoteSet.encodeV2 (s : CompactVoteSet) (rootProfile : Bool) : Option (List UInt8) :=
+  if s.committeeSize > v2CommitteeCap rootProfile then none
+  else match s.encode with
+    | .ok (_ :: body) => some (0x02 :: 0x01 :: body)
+    | _ => none
+
+def CompactVoteSet.decodeV2 (rootProfile : Bool) : List UInt8 → Option CompactVoteSet
+  | version :: profile :: body =>
+    if version != 0x02 || profile != 0x01 then none
+    else match CompactVoteSet.decode (compactVoteSetVersion :: body) with
+      | .ok s => if s.committeeSize > v2CommitteeCap rootProfile then none else some s
+      | .error _ => none
+  | _ => none
+
+theorem CompactVoteSet.decodeV2_encodeV2 {root : Bool} {s : CompactVoteSet} {bytes : List UInt8}
+    (h : s.encodeV2 root = some bytes) :
+    CompactVoteSet.decodeV2 root bytes = some s ∧ bytes.length = s.encodedLen + 1 := by
+  unfold CompactVoteSet.encodeV2 at h
+  split at h
+  · cases h
+  next cap =>
+    cases enc : s.encode with
+    | error e => simp [enc] at h
+    | ok bs =>
+      have dec := CompactVoteSet.decode_encode_eq enc
+      have len := CompactVoteSet.encodedLen_eq enc
+      have head : ∃ body, bs = compactVoteSetVersion :: body := by
+        unfold CompactVoteSet.encode at enc
+        cases v : s.validate with
+        | error e => simp [v] at enc
+        | ok u =>
+          simp only [v, Except.ok.injEq, List.cons_append] at enc
+          exact ⟨_, enc.symm⟩
+      obtain ⟨body, rfl⟩ := head
+      simp only [enc, Option.some.injEq] at h
+      subst bytes
+      simp only [List.length_cons] at len
+      exact ⟨by simp [CompactVoteSet.decodeV2, dec, cap], congrArg Nat.succ len⟩
+
+theorem CompactVoteSet.decodeV2_cap {root : Bool} {s : CompactVoteSet} {bytes : List UInt8}
+    (h : CompactVoteSet.decodeV2 root bytes = some s) :
+    s.committeeSize ≤ v2CommitteeCap root := by
+  unfold CompactVoteSet.decodeV2 at h
+  split at h
+  · split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        next cap => cases h; exact Nat.le_of_not_gt cap
+      · cases h
+  · cases h
+
+end ConsensusV2

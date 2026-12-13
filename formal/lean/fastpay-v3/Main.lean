@@ -307,10 +307,10 @@ def main : IO Unit := do
   let rootObj : RootOwnedObject :=
     { base := { id := 42, version := 1, owner := aliceId, value := 100, asset := nativeAssetId }
       ownerAddress := some 1 }
-  match makeUnwrapChangeObject [rootObj] 999 aliceId nativeAssetId 100 60 2 with
+  match makeUnwrapChangeObject { LedgerState.empty with mintFloor := some 8 } [rootObj] 999 aliceId nativeAssetId 100 60 2 with
   | some chg =>
     assertTrue "Unwrap change object preserves root owner address (some 1) and value 38"
-      (chg.ownerAddress == some 1 && chg.base.value == 38 && chg.base.version == 1)
+      (chg.ownerAddress == some 1 && chg.base.value == 38 && chg.base.version == 8)
   | none => assertTrue "Expected unwrap change object" false
 
   -- Test 11: Sui-inspired minimum fee floor regression vectors

@@ -1392,7 +1392,7 @@ def commonInputOwner : List RootOwnedObject → Option AddrId
 
 /-- Construct the unwrap change object when `inputValue > amount + fee`
     (`settle_fastpay_unwrap` in `crates/execution/src/owned_transfer.rs`). -/
-def makeUnwrapChangeObject
+def makeUnwrapChangeObject (s : LedgerState)
     (consumed : List RootOwnedObject)
     (changeId : ObjectId)
     (ownerKey : OwnerId)
@@ -1402,7 +1402,7 @@ def makeUnwrapChangeObject
     some
       { base :=
           { id := changeId
-            version := 1
+            version := mintVersion s changeId
             owner := ownerKey
             value := inputValue - (amount + fee)
             asset := asset }
@@ -1411,7 +1411,7 @@ def makeUnwrapChangeObject
 
 /-- Any change object minted by an owned unwrap preserves the root owner address
     shared by its consumed input objects (`common_input_owner` invariant). -/
-theorem change_object_preserves_root_owner
+theorem change_object_preserves_root_owner (s : LedgerState)
     {consumed : List RootOwnedObject} {rootOwner : AddrId}
     {changeId : ObjectId} {ownerKey : OwnerId} {asset : AssetId}
     {inputValue amount fee : Nat}
@@ -1419,10 +1419,10 @@ theorem change_object_preserves_root_owner
     (hall : ∀ o ∈ consumed, o.ownerAddress = some rootOwner)
     (hchg : inputValue > amount + fee) :
     ∃ chg,
-      makeUnwrapChangeObject consumed changeId ownerKey asset inputValue amount fee = some chg ∧
+      makeUnwrapChangeObject s consumed changeId ownerKey asset inputValue amount fee = some chg ∧
       chg.ownerAddress = some rootOwner ∧
       chg.base.value = inputValue - (amount + fee) ∧
-      chg.base.version = 1 := by
+      chg.base.version = mintVersion s changeId := by
   cases consumed with
   | nil => exact absurd rfl hne
   | cons first rest =>
@@ -1434,7 +1434,7 @@ theorem change_object_preserves_root_owner
       simp [this]
     have hcommon : commonInputOwner (first :: rest) = some rootOwner := by
       simp [commonInputOwner, hfirst, hrest]
-    refine ⟨{ base := { id := changeId, version := 1, owner := ownerKey,
+    refine ⟨{ base := { id := changeId, version := mintVersion s changeId, owner := ownerKey,
                         value := inputValue - (amount + fee), asset := asset },
               ownerAddress := some rootOwner }, ?_, rfl, rfl, rfl⟩
     simp [makeUnwrapChangeObject, hchg, hcommon]

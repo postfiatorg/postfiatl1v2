@@ -4,7 +4,7 @@ A Lean 4 (`v4.20.0`, no Mathlib) model of parts of Consensus v2 (`crates/orderin
 
 ## What this is, and what it is not
 
-- **The model is written by hand.** Each Lean definition was written by reading the Rust function of the same name at commit `cade001b2` plus PR #367. Nothing links the two mechanically: a Rust change does not break a proof here. Function names are cited, not line numbers.
+- **The model is written by hand.** The original model used `cade001b2` plus PR #367. The signing guard and compact vote codec were updated against `db159c4e1`. Nothing links the two mechanically: a Rust change does not break a proof here. Function names are cited, not line numbers.
 - **Ids are free numbers.** Block, certificate and validator ids are natural numbers, not hashes. The model does not compute `consensus_v2_qc_id` or block ids. Two certificates for the same block from different signer subsets are modelled by giving them different ids.
 - **Signatures are not modelled.** In the system-level safety proofs, ML-DSA unforgeability is replaced by hypotheses in `SystemExecution` (`Safety.lean`): every honest vote inside an authentic QC was really signed by that validator, earlier, in its own trace.
 - **`verifyTimeoutCertificate` models the merged rule** (`ConsensusV2TimeoutQcRule::MergeSameBlock`, from the activation height). The released rule is kept as `highestTimeoutQc` for the counterexamples and for the extension theorem.
@@ -28,6 +28,7 @@ These hold for every input, with the hypotheses stated in each theorem:
   - `highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`: when every reported QC is backed by an authentic prepare QC, the merged rule never refuses the timeout votes.
   - `verifyTimeoutCertificate_ok_of_authentic_votes`: when a QC graph resolves only authentic QCs and a canonical quorum of timeout votes passes `verifyTimeoutVote` for one `(round, phase)`, a valid timeout certificate exists under `verifyTimeoutCertificate`.
 - **Compact consensus vote sets & height-gated verification** (`CompactVotes.lean`), modeling `crates/types/src/compact_vote.rs` and `crates/ordering_fast/src/consensus_v2/compact.rs`:
+  - `CompactVoteSet.decodeV2_encodeV2` and `decodeV2_cap` cover the extra profile byte and 35/64 member bounds. The other codec and activation theorems cover V1. Base64 limits and policy selection are external.
   - `CompactVoteSet.decode_encode_eq`, `CompactVoteSet.encode_decode_eq`, `CompactVoteSet.encodedLen_eq`: exact byte-level canonical codec roundtrip and uniqueness for `CompactVoteSet`.
   - `compact_roundtrip_eq`: packing canonical signed votes, encoding to wire bytes, decoding back, and unpacking under the committee recovers the exact vote list.
   - `compact_rejects_wrong_committee_root`, `compact_rejects_duplicate_or_oob_position`, `compact_rejects_duplicate_position`, `compact_rejects_mismatched_scheme`, `compact_rejects_wrong_kind`, `compact_rejects_wrong_committee_size`, `compact_rejects_below_quorum`, `compact_rejects_wrong_signature_len`, `compact_rejects_proposal_wrong_count`: pre-verification refusals before key lookup or signature verification (`#579`).
@@ -40,18 +41,18 @@ These hold for every input, with the hypotheses stated in each theorem:
 `decide` on fixed small inputs (four validators, specific ids):
 
 - `bug1_*` in `BugHunt.lean`: concrete four-validator examples showing how the released rule refuses every timeout quorum when validators hold two QCs for one block and depends on vote order, while the merged rule accepts them. The general merged-rule liveness result for arbitrary `n`, `q`, and `f` is proved in `ViewChangeLiveness.lean` (`highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`, `verifyTimeoutCertificate_ok_of_authentic_votes`).
-- `bug2_*`: a validator may time out with no QC and then precommit in the same view; the next view's fresh proposal is then refused by that validator. Rust keeps this behaviour; it costs one extra view (Rust test `timeout_then_same_view_precommit_costs_one_view_then_commits_n4`, issue #375).
+- `bug2_*` covers issue #375. Timeout closes the view. A delayed prepare QC can verify but cannot authorize a precommit, and the unlocked validator accepts a fresh proposal in the next view. A restored lock still blocks a conflicting proposal.
 - `pre_fix_reproposal_burns_vote_lock`: the proposer pipeline before commits `eb0981e71` and `f684e216a`.
 
 ## What is assumed or not covered
 
 - **End-to-end network liveness is not proved.** `prepare_vote_ok_if_lock_dominated`, `prepare_vote_ok_if_unlocked` and `precommit_vote_ok_after_prepare` are single-validator lemmas: one validator's state accepts one proposal. They say nothing about how many validators accept. The first one assumes `hlock_dom` (the validator's lock is no higher than the certificate's QC).
-- `prepare_vote_ok_if_tc_reports_lock` replaces `hlock_dom` by "some vote in the certificate reports a QC at least as high as the lock". That holds when an honest validator in the certificate locked before it timed out. By quorum intersection that covers a lock backed by a precommit quorum at an earlier view. It is not proved from the model, and it can fail for a lock taken after a timeout in the same view (finding 2) or for a lock that no precommit quorum backs.
+- `prepare_vote_ok_if_tc_reports_lock` replaces `hlock_dom` by "some vote in the certificate reports a QC at least as high as the lock". That holds when an honest validator in the certificate locked before it timed out. By quorum intersection that covers a lock backed by a precommit quorum at an earlier view. A lock without a backing precommit quorum may still be absent.
 - Not modelled: networking, timers, message delivery, the validator loop, storage and restarts, block contents and execution, hashing, signature checks, committee changes, the activation-height gate itself (the Rust tests cover it), the SP1 guests.
 
 ## Counts
 
-`183` theorem declarations (`161` public, `22` private helpers) and `382` transitively referenced package-local definitions. All `183` theorem statements and `382` definitions are pinned by SHA-256 fingerprint in `lean-check.toml`, and the checker requires an exact match.
+The manifest pins 185 theorem statements and 396 transitively referenced definitions.
 
 ## Check it
 

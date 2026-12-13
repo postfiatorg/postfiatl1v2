@@ -175,19 +175,18 @@ def main : IO Unit := do
   assertTrue "merge rule equals the released rule where that accepts, and ignores vote order"
     extendsOk
 
-  -- 6. Finding 2 (known cost, not changed): Timeout(0, none) -> Precommit(A, 0) fails view 1
-  IO.println "\n[6] Finding 2 (known cost: one extra view): same-view Timeout then Precommit fails view 1"
+  IO.println "\n[6] Atomic view abort and forward phase progression"
   let b2s0 ← expectOk "initialSafetyState(1)" (initialSafetyState 1)
   let b2s1 ← expectOk "Prepare(A, 0)" (authorizePrepareVote b2s0 bug2Committee [] bug2PropA0 none)
   let b2s2 ← expectOk "Timeout(0, none)" (authorizeTimeoutVote b2s1 [] bug2R0 none)
-  let b2s3 ← expectOk "Precommit(A, 0) AFTER Timeout(0, none) allowed by Rust"
-    (authorizePrecommitVote b2s2 bug2Committee bug2PrepQcA0)
-  let _ ← expectOk "view-1 fresh proposal B != A passes verifyProposal against TC(0, none)"
-    (verifyProposal bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "locked validator refuses view-1 proposal B (view 1 fails; view 2 re-proposes A)"
-    (authorizePrepareVote b2s3 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "applyPrecommitVoteStrict (a possible later change, not in Rust) refuses Precommit(A, 0)"
-    (applyPrecommitVoteStrict b2s2 bug2PrepQcA0)
+  expectErr "Precommit after timeout" (authorizePrecommitVote b2s2 bug2Committee bug2PrepQcA0)
+  let _ ← expectOk "Prepare(B, 1) after timeout"
+    (authorizePrepareVote b2s2 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
+  let pc ← expectOk "Precommit with QC" (authorizePrecommitVote b2s0 bug2Committee bug2PrepQcA0)
+  expectErr "Prepare after precommit" (authorizePrepareVote pc bug2Committee [] bug2PropA0 none)
+  let _ ← expectOk "Timeout after precommit" (authorizeTimeoutVote pc [] bug2R0 none)
+  let timed ← expectOk "Timeout without prepare" (authorizeTimeoutVote b2s0 [] bug2R0 none)
+  expectErr "Prepare after timeout" (authorizePrepareVote timed bug2Committee [] bug2PropA0 none)
 
   -- 7. Compact consensus vote codec, pre-verification refusals (#579), activation gate & compact commit
   IO.println "\n[7] Compact consensus vote sets: codec roundtrip, #579 refusals, activation gate & commit"
