@@ -144,7 +144,7 @@ pub struct EthereumProofError {
 }
 
 impl EthereumProofError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -165,25 +165,25 @@ impl std::fmt::Display for EthereumProofError {
 impl std::error::Error for EthereumProofError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Rlp<'a> {
+pub(super) enum Rlp<'a> {
     Bytes(&'a [u8]),
-    List(Vec<Rlp<'a>>),
+    List(Vec<Rlp<'a>>, usize),
 }
 
 impl<'a> Rlp<'a> {
-    fn bytes(&self, field: &'static str) -> Result<&'a [u8], EthereumProofError> {
+    pub(super) fn bytes(&self, field: &'static str) -> Result<&'a [u8], EthereumProofError> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
-            Self::List(_) => Err(EthereumProofError::new(
+            Self::List(_, _) => Err(EthereumProofError::new(
                 "ethereum_rlp_type_mismatch",
                 format!("{field} must be RLP bytes"),
             )),
         }
     }
 
-    fn list(&self, field: &'static str) -> Result<&[Rlp<'a>], EthereumProofError> {
+    pub(super) fn list(&self, field: &'static str) -> Result<&[Rlp<'a>], EthereumProofError> {
         match self {
-            Self::List(items) => Ok(items),
+            Self::List(items, _) => Ok(items),
             Self::Bytes(_) => Err(EthereumProofError::new(
                 "ethereum_rlp_type_mismatch",
                 format!("{field} must be an RLP list"),
@@ -923,7 +923,9 @@ fn verify_node_reference(
     }
 }
 
-fn decode_hex_prefix_path(encoded: &[u8]) -> Result<(bool, Vec<u8>), EthereumProofError> {
+pub(super) fn decode_hex_prefix_path(
+    encoded: &[u8],
+) -> Result<(bool, Vec<u8>), EthereumProofError> {
     if encoded.is_empty() {
         return Err(EthereumProofError::new(
             "ethereum_receipt_compact_path_invalid",
@@ -1050,7 +1052,7 @@ fn decode_successful_receipt_log(
     })
 }
 
-fn parse_rlp_exact(input: &[u8]) -> Result<Rlp<'_>, EthereumProofError> {
+pub(super) fn parse_rlp_exact(input: &[u8]) -> Result<Rlp<'_>, EthereumProofError> {
     let mut item_count = 0_usize;
     let (item, consumed) = parse_rlp(input, 0, &mut item_count)?;
     if consumed != input.len() {
@@ -1163,7 +1165,7 @@ fn parse_rlp_list<'a>(
             .ok_or_else(rlp_length_overflow)?;
         items.push(item);
     }
-    Ok((Rlp::List(items), end))
+    Ok((Rlp::List(items, end), end))
 }
 
 fn decode_long_length(
@@ -1205,7 +1207,7 @@ fn rlp_truncated() -> EthereumProofError {
     EthereumProofError::new("ethereum_rlp_truncated", "RLP payload is truncated")
 }
 
-fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
     let mut nibbles = Vec::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         nibbles.push(byte >> 4);
