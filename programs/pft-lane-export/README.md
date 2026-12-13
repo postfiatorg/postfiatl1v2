@@ -8,11 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `e6fc89f558e168ae2b80cf1c10080bb83132a02a7497dc13c4b6d2e03de7f6db`
-- Verifying key: `0x00c4b9084cc2c884f8cf96613cb6eb689ce68a249bcebcab0017fadace713941`
+- ELF sha256: `a0ea9cce722033b957d527298b9825eb467d4d660a72a1b9aac8e356b7443114`
+- Verifying key: `0x00c67e6e67088b48b8b81f4a5cf2af69adb7ea9d1b0fcdd1713ecc3d2ad9fbb0`
 
 `releases.json` records how they were produced, the latest release last:
 
+- **13 December 2026 (`db159c4e1`):** [Push 49015144161](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49015144161) and [dispatch 49048303005](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49048303005) produced four byte-identical ELFs and the same verifying key. Changes to linked crates moved the identity at #698, #701, #702 and #706. The #707 build kept the #706 identity. The guest source, manifest, lockfile and SP1 image stayed the same.
 - **Refresh for #604 (`3521e5105`):** `pft-lane-export-identity` runs [48792068771](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48792068771) and [48795496625](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48795496625) (both `workflow_dispatch`) at `3521e5105`, the head of #604 on main `bdbb11942`. The guest's own statement did not change. The identity moved because #604 adds the compact FastPay recovery filing codec and the genesis field `fastpay_compact_recovery_activation_height` to `crates/types`, which the guest links. Both hosted builds produced the same ELF and key.
 - **Refresh after #682 (`247b96904`):** `pft-lane-export-identity` runs [48664223679](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48664223679) (`push`) and [48751172908](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48751172908) (`workflow_dispatch`) at `247b96904`, main after #683. The guest's own statement did not change. The identity moved because #682 (`797bd1040`) adds fields to `crates/types/src/core_chain.rs`, which the guest links; #683 changes no crate the guest links. Both hosted builds produced the same ELF and key.
 - **Refresh after the 9 and 10 December merges (`a8eeccdcf`, #675):** `pft-lane-export-identity` runs [48533985105](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48533985105) and [48533999274](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48533999274) (both `workflow_dispatch`) at `a8eeccdcf`, the head of #675 on main 9e06a5f97. The guest's own statement did not change. The identity moved because the merges #651 to #672 change crates the guest links (`crates/types`, `crates/ordering_fast`, `crates/pfusdc_proofs`, `crates/consensus_cobalt`), and #675 adds one accepted governance kind to `crates/consensus_cobalt` and formats code in the others. Both hosted builds produced the same ELF and key.

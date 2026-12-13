@@ -667,6 +667,38 @@
       "program_vkey": "0x00c4b9084cc2c884f8cf96613cb6eb689ce68a249bcebcab0017fadace713941",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261213",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "db159c4e1ab2c84f4ade3bad07a0671ba6effac1",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh main at db159c4e1 after linked crate changes in #698, #701, #702 and #706. The identity first moved at #698 and reached this ELF and key at #706. The #707 build retained both. The guest source, Cargo.toml, Cargo.lock and pinned SP1 image are unchanged.",
+      "runs": [
+        {
+          "run_id": 49015144161,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "db159c4e1ab2c84f4ade3bad07a0671ba6effac1",
+          "artifact_id": 16633869740,
+          "artifact_digest": "sha256:917760cd3dd24c93d6d9026991f1c080b8dc9ee310a5a46c79f7cfe912d9e35b"
+        },
+        {
+          "run_id": 49048303005,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "db159c4e1ab2c84f4ade3bad07a0671ba6effac1",
+          "artifact_id": 16649161003,
+          "artifact_digest": "sha256:834d5e1f76d16cdaf43f09a0896ecb36a60a1c8d1dd56c1644175d05726b1ef1"
+        }
+      ],
+      "elf_sha256": "a0ea9cce722033b957d527298b9825eb467d4d660a72a1b9aac8e356b7443114",
+      "program_vkey": "0x00c67e6e67088b48b8b81f4a5cf2af69adb7ea9d1b0fcdd1713ecc3d2ad9fbb0",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
