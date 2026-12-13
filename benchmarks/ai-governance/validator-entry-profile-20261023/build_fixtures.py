@@ -67,12 +67,17 @@ def decision(vid, *, profile, seat, met, clean, reasons, rule="entry_profile_v1"
 
 
 PINS = {"profile_sha256": "11" * 32, "subscorer_sha256": "f71f29ddf00c3825447fc19034340d4ef714b9668345c51e6872586a844c5dc5",
-        "entry_profile_sha256": None}
+        "entry_profile_sha256": "aa" * 32, "requests_sha256": H, "packet_set_sha256": H,
+        "prompt_sha256": H, "response_schema_sha256": H}
 
 
 def flags_artifact(rows, **overrides) -> dict:
-    value = {"schema": "postfiat.identity_flag.v1", "shadow_only": True, "pins": dict(PINS),
-             "operators": [{"validator_id": vid, "identity_flag": flag} for vid, flag in rows]}
+    value = {"schema": "postfiat.identity_flag.v2", "shadow_only": True, "pins": dict(PINS),
+             "operators": [{"validator_id": vid, "identity_flag": flag, "admissibility": "admissible",
+                            "model_classification": flag, "packet_sha256": H, "strict_profile_unmet": False,
+                            "cited_fields": ["evidence"], "evidence_status": "verified",
+                            "reason_codes": ["institution_domain_contradiction"] if flag == "flag" else []}
+                           for vid, flag in rows]}
     value.update(overrides)
     return value
 
@@ -93,17 +98,17 @@ def direction_cases() -> list[dict]:
          decision("op-inc", profile="strict", seat="keeps_seat", met=False, clean=0,
                   reasons=["flag_selects_strict_profile", "incumbent_keeps_seat",
                            "strict_clean_rounds_below_required", "strict_domain_not_verified"])),
-        ("model_outage_no_artifact_resolves_to_no_flag",
+        ("model_outage_resolves_to_pending",
          {"kind": "resolve_flag_input", "artifact": None, "expected_pins": PINS, "validator_id": "op-x"},
-         {"flag": "none"}),
-        ("no_flag_input_selects_the_standard_profile",
+         {"flag": "unverified_pending"}),
+        ("missing_input_withholds_new_seat",
          {"kind": "evaluate", "parameters": params(), "operator": op("op-x", flag="none", domain=False)},
-         decision("op-x", profile="standard", seat="may_take_new_seat", met=False, clean=0,
-                  reasons=["no_flag_input_standard_profile"])),
-        ("divergent_replay_inadmissible_model_gives_clear",
+         decision("op-x", profile="pending", seat="new_seat_withheld", met=False, clean=0,
+                  reasons=["unverified_pending"])),
+        ("divergent_replay_inadmissible_model_gives_pending",
          {"kind": "identity_flag", "parameters": params(), "model_classification": "none",
           "operator": op("op-div", history=[])},
-         {"identity_flag": "clear", "meets_strict_profile": False, "validator_id": "op-div"}),
+         {"identity_flag": "unverified_pending", "meets_strict_profile": False, "validator_id": "op-div"}),
         ("boundary_three_clean_rounds_is_not_enough",
          {"kind": "evaluate", "parameters": params(), "operator": op("op-3", history=[rnd(26), rnd(27), rnd(28)])},
          decision("op-3", profile="strict", seat="new_seat_withheld", met=False, clean=3,
@@ -128,9 +133,9 @@ def direction_cases() -> list[dict]:
          {"kind": "evaluate", "parameters": params(), "operator": op("op-clr", flag="clear", history=[rnd(28)])},
          decision("op-clr", profile="standard", seat="may_take_new_seat", met=False, clean=1,
                   reasons=["flag_clear_standard_profile"])),
-        ("boundary_model_flag_on_an_operator_meeting_the_strict_profile_gives_clear",
+        ("boundary_model_flag_on_an_operator_meeting_the_strict_profile_stays_flagged",
          {"kind": "identity_flag", "parameters": params(), "model_classification": "flag", "operator": op("op-met", history=four)},
-         {"identity_flag": "clear", "meets_strict_profile": True, "validator_id": "op-met"}),
+         {"identity_flag": "flag", "meets_strict_profile": True, "validator_id": "op-met"}),
         ("boundary_model_flag_and_unmet_strict_profile_gives_flag",
          {"kind": "identity_flag", "parameters": params(), "model_classification": "flag", "operator": op("op-unmet", history=[rnd(28)])},
          {"identity_flag": "flag", "meets_strict_profile": False, "validator_id": "op-unmet"}),
@@ -146,22 +151,22 @@ def direction_cases() -> list[dict]:
                                 "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "flag"}),
         ("resolve_valid_clear", {"kind": "resolve_flag_input", "artifact": flags_artifact([("op-a", "flag"), ("op-b", "clear")]),
                                  "expected_pins": PINS, "validator_id": "op-b"}, {"flag": "clear"}),
-        ("resolve_pin_mismatch_gives_none", {"kind": "resolve_flag_input",
+        ("resolve_pin_mismatch_gives_pending", {"kind": "resolve_flag_input",
                                              "artifact": flags_artifact([("op-a", "flag")], pins={**PINS, "subscorer_sha256": "00" * 32}),
-                                             "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "none"}),
-        ("resolve_wrong_schema_gives_none", {"kind": "resolve_flag_input",
+                                             "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "unverified_pending"}),
+        ("resolve_wrong_schema_gives_pending", {"kind": "resolve_flag_input",
                                              "artifact": flags_artifact([("op-a", "flag")], schema="postfiat.identity_flag.v0"),
-                                             "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "none"}),
-        ("resolve_non_shadow_artifact_gives_none", {"kind": "resolve_flag_input",
+                                             "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "unverified_pending"}),
+        ("resolve_non_shadow_artifact_gives_pending", {"kind": "resolve_flag_input",
                                                     "artifact": flags_artifact([("op-a", "flag")], shadow_only=False),
-                                                    "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "none"}),
-        ("resolve_absent_operator_gives_none", {"kind": "resolve_flag_input", "artifact": flags_artifact([("op-a", "flag")]),
-                                                "expected_pins": PINS, "validator_id": "op-z"}, {"flag": "none"}),
-        ("resolve_duplicate_operator_gives_none", {"kind": "resolve_flag_input",
+                                                    "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "unverified_pending"}),
+        ("resolve_absent_operator_gives_pending", {"kind": "resolve_flag_input", "artifact": flags_artifact([("op-a", "flag")]),
+                                                "expected_pins": PINS, "validator_id": "op-z"}, {"flag": "unverified_pending"}),
+        ("resolve_duplicate_operator_gives_pending", {"kind": "resolve_flag_input",
                                                    "artifact": flags_artifact([("op-a", "flag"), ("op-a", "clear")]),
-                                                   "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "none"}),
-        ("resolve_unknown_flag_value_gives_none", {"kind": "resolve_flag_input", "artifact": flags_artifact([("op-a", "maybe")]),
-                                                   "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "none"}),
+                                                   "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "unverified_pending"}),
+        ("resolve_unknown_flag_value_gives_pending", {"kind": "resolve_flag_input", "artifact": flags_artifact([("op-a", "maybe")]),
+                                                   "expected_pins": PINS, "validator_id": "op-a"}, {"flag": "unverified_pending"}),
         ("refuse_duplicate_history_round", {"kind": "evaluate", "parameters": params(),
                                             "operator": op("op-e", history=[rnd(28), rnd(28)])}, {"error": "history_round_duplicated"}),
         ("refuse_history_round_not_before_current", {"kind": "evaluate", "parameters": params(),
@@ -241,7 +246,7 @@ def main() -> int:
         if case["group"] == "worked_example_20260903":
             stand_in = case["name"].split(":")[0]
             flags[stand_in] = flags.get(stand_in, 0) + (case["expected"]["identity_flag"] == "flag")
-    if flags != {"legitimacy_score_zero": 13, "packet_not_established": 0}:
+    if flags != {"legitimacy_score_zero": 33, "packet_not_established": 10}:
         raise SystemExit(f"worked example counts differ from the spec: {flags}")
     document = {
         "schema": "postfiat.validator_entry_profile.fixtures.v1",

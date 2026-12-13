@@ -80,7 +80,12 @@ def make_runs(requests: list, decide) -> list:
         content = pl.PAD_CONTENT if req["padding"] else response(req, decide(req["validator_id"]))
         results.append({"slot": req["slot"], "request_sha256": req["request_sha256"],
                         "content": content, "finish_reason": "stop"})
-    return [{"owner": owner, "results": copy.deepcopy(results)} for owner in ("A", "A", "B", "B")]
+    pins = {"profile_sha256": pl.profile_sha256(), "prompt_sha256": pl.file_sha256(pl.PROMPT_PATH),
+            "response_schema_sha256": pl.response_schema_sha256(), "requests_sha256": pl.requests_sha256(requests),
+            "packet_set_sha256": pl.packet_set_sha256([r for r in requests if not r["padding"]])}
+    return [{**pins, "owner": owner, "results": copy.deepcopy(results),
+             "host": {"owner": owner, "provider_host_id": owner, "run_index": index}}
+            for owner in ("A", "B") for index in (1, 2)]
 
 
 def run_flags(candidates, packets, runs, *, section=None, round_info=WORKED_ROUND, **kwargs):
@@ -106,7 +111,7 @@ def all_flag(_vid: str) -> str:
 
 @pytest.fixture(scope="module")
 def base(worked):
-    """The model says flag for every operator: the flag then reaches exactly the D-true ones."""
+    """The model flags every operator, including those with verified domains."""
     _, rows, candidates, packets = worked
     requests = pl.build_requests(packets)
     runs = make_runs(requests, all_flag)
@@ -150,7 +155,8 @@ def test_response_schema_is_the_spec_schema():
     assert schema["required"] == ["validator_id", "packet_sha256", "classification", "cited_fields", "reason_codes"]
     props = schema["properties"]
     assert set(props) == set(schema["required"])
-    assert tuple(props["classification"]["enum"]) == pl.CLASSIFICATIONS == pl.IDENTITY_FLAG_VALUES == ("clear", "flag")
+    assert tuple(props["classification"]["enum"]) == pl.CLASSIFICATIONS == ("clear", "flag")
+    assert pl.IDENTITY_FLAG_VALUES == ("unverified_pending", "clear", "flag")
     assert tuple(props["cited_fields"]["items"]["enum"]) == pl.CITED_FIELDS
     assert props["cited_fields"]["minItems"] == 1 and props["cited_fields"]["uniqueItems"] is True
     assert tuple(props["reason_codes"]["items"]["enum"]) == pl.REASON_CODES
@@ -165,7 +171,7 @@ def test_execution_profile_pins_model_prompt_and_deterministic_side():
     assert profile["replay"] == {"distinct_owner_hosts": 2, "runs_per_host": 2}
     side = profile["deterministic_side"]
     assert side["subscorer_sha256"] == "f71f29ddf00c3825447fc19034340d4ef714b9668345c51e6872586a844c5dc5"
-    assert side["entry_profile_sha256"] == "dd98970b92d284cace99efbc4992e1025600d04a74a045d45966576fed44c83f"
+    assert side["entry_profile_sha256"] == "86a57c947ed49c4ca178982b7630fe6ed818cb5f390d8b11e9ec89f8e73dee39"
     assert side["strict_profile_rule"] == "interim_domain_only"
     assert pl.deterministic_side_matches()
     section = pl.manifest_section()
@@ -196,7 +202,7 @@ def test_shadow_only_guard_refuses_every_binding_use(worked, base, tmp_path):
         pl.write_artifacts(tmp_path / "out", tampered, adm)
     assert not (tmp_path / "out").exists()
     # Step 3's resolver refuses a non-shadow artifact as well.
-    assert vep.resolve_flag_input(tampered, flags["pins"], flags["operators"][0]["validator_id"]) == "none"
+    assert vep.resolve_flag_input(tampered, flags["pins"], flags["operators"][0]["validator_id"]) == "unverified_pending"
 
 
 # --- §10 package tests -------------------------------------------------------
@@ -231,35 +237,34 @@ def test_builder_covers_every_candidate_or_reports_packet_gap(round28):
                                                                  "missing_packet": 41}
     gaps = [op for op in flags["operators"] if op["packet_sha256"] is None]
     assert len(gaps) == 41
-    assert all(op["admissibility"] == "missing" and op["identity_flag"] == "clear" for op in gaps)
-    # All 20 packeted round-28 candidates have verified domains, so the interim D is false for each.
-    assert flagged(flags) == set()
+    assert all(op["admissibility"] == "missing" and op["identity_flag"] == "unverified_pending" for op in gaps)
+    assert len(flagged(flags)) == 20
     unmet = [op for op in flags["operators"] if op["strict_profile_unmet"]]
     assert len(unmet) == 12 and all(op["packet_sha256"] is None for op in unmet)
 
 
-def test_flag_requires_model_flag_and_unmet_strict_profile(worked):
-    for model in ("none", "clear", "flag"):
+def test_adverse_flags_survive_domain_verification(worked):
+    for model in (None, "none", "clear", "flag"):
         for met in (True, False):
-            assert vep.identity_flag(model, met) == ("flag" if model == "flag" and not met else "clear")
+            assert vep.identity_flag(model, met) == (model if model == "flag" or (model == "clear" and met) else "unverified_pending")
     _, rows, candidates, packets = worked
     xrpl = [r["validator_id"] for r in rows if r["network"] == "xrpl"][:2]
     pf = [r["validator_id"] for r in rows if r["network"] == "postfiat"][:2]
     model = {xrpl[0]: "flag", xrpl[1]: "clear", pf[0]: "flag", pf[1]: "clear"}
     requests = pl.build_requests(packets)
     flags, _ = run_flags(candidates, packets, make_runs(requests, lambda v: model.get(v, "clear")))
-    assert flagged(flags) == {xrpl[0]}
+    assert flagged(flags) == {xrpl[0], pf[0]}
     ops = by_id(flags)
     assert ops[xrpl[0]]["strict_profile_unmet"] and not ops[pf[0]]["strict_profile_unmet"]
-    assert ops[pf[0]]["model_classification"] == "flag" and ops[pf[0]]["identity_flag"] == "clear"
+    assert ops[pf[0]]["model_classification"] == "flag" and ops[pf[0]]["identity_flag"] == "flag"
 
 
-def test_model_flag_alone_never_flags_an_operator_meeting_the_strict_profile(worked, base):
+def test_all_model_flags_preserved(worked, base):
     flags = base[2]
     met = {op["validator_id"] for op in flags["operators"] if not op["strict_profile_unmet"]}
-    assert len(met) == 20 and not (flagged(flags) & met)
+    assert len(met) == 20 and met <= flagged(flags)
     assert all(by_id(flags)[v]["model_classification"] == "flag" for v in met)
-    assert flagged(flags) == set(xrpl_ids(worked))
+    assert flagged(flags) == set(xrpl_ids(worked)) | met
 
 
 def test_absent_evidence_alone_never_produces_flag(worked):
@@ -293,7 +298,7 @@ def test_divergent_slot_yields_no_flag_for_that_operator_only(worked, base):
     content = next(r for r in runs[0]["results"] if r["slot"] == slot_of(requests, target))["content"]
     mutated = _mutate(runs, slot_of(requests, target), content=content.replace("public_identity", "evidence"))
     new, adm = run_flags(candidates, packets, mutated)
-    assert by_id(new)[target]["admissibility"] == "divergent" and by_id(new)[target]["identity_flag"] == "clear"
+    assert by_id(new)[target]["admissibility"] == "divergent" and by_id(new)[target]["identity_flag"] == "unverified_pending"
     assert flagged(new) == flagged(flags) - {target}
     slot = next(s for s in adm["slots"] if s["validator_id"] == target)
     assert slot["byte_identical"] is False and len(set(slot["content_sha256"])) == 2
@@ -308,7 +313,7 @@ def test_padding_divergence_yields_no_flag_for_its_batch(worked, base):
     assert len(batch) == 23
     assert flagged(new) == flagged(flags) - batch
     for vid in batch:
-        assert by_id(new)[vid]["admissibility"] == "divergent" and by_id(new)[vid]["identity_flag"] == "clear"
+        assert by_id(new)[vid]["admissibility"] == "divergent" and by_id(new)[vid]["identity_flag"] == "unverified_pending"
     voided = [s for s in adm["slots"] if s["voided_by_padding_slot"] == pad["slot"]]
     assert {s["validator_id"] for s in voided} == batch
     other = {r["validator_id"] for r in requests if r["slot"] < 32}
@@ -334,7 +339,7 @@ def test_run_outage_yields_zero_flags(worked, base):
         assert new["admissibility_summary"]["counts_by_class"]["outage"] == 55
     # Model deletion is the outage case with no runs at all: the no-op branch.
     new, _ = run_flags(candidates, packets, [])
-    assert all(op["identity_flag"] == "clear" and op["model_classification"] is None for op in new["operators"])
+    assert all(op["identity_flag"] == "unverified_pending" and op["model_classification"] is None for op in new["operators"])
 
 
 def _response_variants(request: dict) -> list:
@@ -421,7 +426,7 @@ def test_stale_profile_pin_yields_zero_flags(worked, base):
 def test_changed_subscorer_hash_yields_zero_flags(worked, base, tmp_path, monkeypatch):
     _, runs, flags, _ = base
     _, _, candidates, packets = worked
-    assert len(flagged(flags)) == 35
+    assert len(flagged(flags)) == 55
     section = dict(pl.manifest_section(), subscorer_sha256="0" * 64)
     new, _ = run_flags(candidates, packets, runs, section=section)
     assert flagged(new) == set()
@@ -451,7 +456,7 @@ def test_each_failure_changes_nothing_else(worked, base):
     for status, mutated in failures.items():
         new, _ = run_flags(candidates, packets, mutated)
         after = by_id(new)
-        assert after[target]["admissibility"] == status and after[target]["identity_flag"] == "clear"
+        assert after[target]["admissibility"] == status and after[target]["identity_flag"] == "unverified_pending"
         for vid, row in before.items():
             if vid != target:
                 assert after[vid] == row, (status, vid)
@@ -475,7 +480,7 @@ def test_flags_artifact_is_canonical_and_sorted(worked, base, tmp_path):
 
 def test_flags_artifact_records_strict_profile_rule(base):
     flags = base[2]
-    assert flags["schema"] == "postfiat.identity_flag.v1"
+    assert flags["schema"] == "postfiat.identity_flag.v2"
     assert flags["strict_profile_rule"] == "interim_domain_only"
     assert flags["pins"]["subscorer_sha256"] == pl.SUBSCORER_V3_SHA256
     assert flags["pins"]["entry_profile_sha256"] == pl.ENTRY_PROFILE_RUST_SHA256
@@ -483,7 +488,7 @@ def test_flags_artifact_records_strict_profile_rule(base):
     # Step 3 reads the artifact through its resolver: the pins accepted, a flag per operator.
     vid = sorted(flagged(flags))[0]
     assert vep.resolve_flag_input(flags, flags["pins"], vid) == "flag"
-    assert vep.resolve_flag_input(flags, dict(flags["pins"], prompt_sha256="0" * 64), vid) == "none"
+    assert vep.resolve_flag_input(flags, dict(flags["pins"], prompt_sha256="0" * 64), vid) == "unverified_pending"
 
 
 def test_admissibility_summary_reports_all_classes_and_packet_coverage(worked, base):
@@ -523,9 +528,9 @@ def test_worked_example_2026_09_03_counts(worked):
     second, _ = run_flags(candidates, packets,
                           make_runs(requests, lambda v: "flag" if v in not_established else "clear"))
     networks = {r["validator_id"]: r["network"] for r in rows}
-    assert len(flagged(first)) == 13 and {networks[v] for v in flagged(first)} == {"xrpl"}
-    assert len(flagged(second)) == 0
-    assert data["expected_flags"] == {"legitimacy_score_zero": 13, "packet_not_established": 0}
+    assert len(flagged(first)) == 33 and {networks[v] for v in flagged(first)} == {"xrpl", "postfiat"}
+    assert len(flagged(second)) == 10
+    assert data["expected_flags"] == {"legitimacy_score_zero": 33, "packet_not_established": 10}
     cases = json.loads((HERE.parent / "validator-entry-profile-20261023/fixtures/cases.json").read_text())
     assert cases["worked_example_flags"] == data["expected_flags"]
 
@@ -546,12 +551,12 @@ def test_admissibility_cli_writes_both_artifacts(round28, tmp_path, capsys):
     for index, run in enumerate(make_runs(requests, all_flag)):
         path = tmp_path / f"run{index}.json"
         host = {"owner": run["owner"], "provider_host_id": f"host-{run['owner']}", "run_index": index % 2 + 1}
-        path.write_text(json.dumps({"host": host, "results": run["results"]}))
+        path.write_text(json.dumps({**run, "host": host}))
         args += ["--run", f"{run['owner']}={path}"]
     capsys.readouterr()
     assert admissibility.main(args) == 0
     printed = json.loads(capsys.readouterr().out)
-    assert printed["flags"] == 0 and printed["packet_coverage"]["missing_packet"] == 41
+    assert printed["flags"] == 20 and printed["packet_coverage"]["missing_packet"] == 41
     assert printed["counts_by_evidence_status"]["pending_evidence"] == 41
     assert printed["run_file_problems"] == [] and printed["counts_by_class"]["admissible"] == 20
     flags = json.loads((tmp_path / "out/flags.json").read_text())
@@ -585,7 +590,7 @@ def test_stale_evidence_cannot_report_a_verified_clear(worked):
                             (_mutate(runs, 0, request_sha256="wrong"), {})):
         flags, _ = run_flags(candidates, [packet], replay, **options)
         op = flags["operators"][0]
-        assert op["identity_flag"] == "clear" and op["model_classification"] is None
+        assert op["identity_flag"] == "unverified_pending" and op["model_classification"] is None
         assert op["evidence_status"] == "stale_input"
         assert flags["admissibility_summary"]["counts_by_evidence_status"]["stale_input"] == 1
 
@@ -602,5 +607,68 @@ def test_unverified_domain_is_pending_even_with_admissible_model_clear(worked, d
     runs = make_runs(pl.build_requests([packet]), lambda _: "clear")
     flags, _ = run_flags(candidates, [packet], runs)
     op = flags["operators"][0]
-    assert op["admissibility"] == "admissible" and op["identity_flag"] == "clear"
+    assert op["admissibility"] == "admissible" and op["identity_flag"] == "unverified_pending"
     assert op["evidence_status"] == "pending_evidence"
+
+
+def test_direct_comparison_refuses_incomplete_host_records_and_duplicate_slots(worked):
+    packet = worked[3][0]
+    candidates = [{"validator_id": packet["validator_id"], "domain_verified": True}]
+    runs = make_runs(pl.build_requests([packet]), lambda _: "clear")
+    for failure in ("host", "duplicate", "metadata", "ambiguous"):
+        broken = copy.deepcopy(runs)
+        if failure == "host":
+            del broken[0]["host"]
+        elif failure == "duplicate":
+            broken[0]["results"].append(broken[0]["results"][0])
+        elif failure == "metadata":
+            del broken[0]["profile_sha256"]
+        else:
+            for run in broken:
+                row = run["results"][0]
+                row["content"] = '{"classification":"flag",' + row["content"][1:]
+        flags, _ = run_flags(candidates, [packet], broken)
+        assert flags["operators"][0]["identity_flag"] == "unverified_pending", failure
+
+
+def test_flags_v2_schema_never_clears_incomplete_evidence(round28):
+    import jsonschema
+
+    schema = json.loads((HERE / "flags_schema_v2.json").read_text())
+    data, candidates, packets = round28
+    for answer in ("flag", "clear"):
+        runs = make_runs(pl.build_requests(packets), lambda _: answer)
+        flags, _ = run_flags(candidates, packets, runs, round_info=data["round"])
+        jsonschema.validate(flags, schema)
+        counts = flags["admissibility_summary"]["counts_by_identity_flag"]
+        assert counts[answer] == 20 and counts["unverified_pending"] == 41
+        gap = next(row for row in flags["operators"] if row["packet_sha256"] is None)
+        gap["identity_flag"] = "clear"
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(flags, schema)
+
+
+def test_cli_replaces_clear_with_pending_when_round_evidence_disappears(tmp_path, round28):
+    _, _, packets = round28
+    section = tmp_path / "manifest.json"
+    section.write_text(json.dumps(pl.manifest_section()))
+    out = tmp_path / "out"
+    args = ["--round", str(HERE / "fixtures/round_28_candidates.json"),
+            "--section", str(section), "--out", str(out)]
+    for i, run in enumerate(make_runs(pl.build_requests(packets), lambda _: "clear")):
+        path = tmp_path / f"run-{i}.json"
+        path.write_text(json.dumps(run))
+        args.extend(["--run", f"{run['owner']}={path}"])
+
+    def counts(extra=()):
+        assert admissibility.main([*args, *extra]) == 0
+        flags = json.loads((out / "flags.json").read_text())
+        return flags["admissibility_summary"]["counts_by_identity_flag"]
+
+    assert counts()["clear"] == 20
+    assert counts(["--corpus", str(tmp_path / "missing")])["unverified_pending"] == 61
+    section.write_text("{")
+    assert counts()["unverified_pending"] == 61
+    section.write_text(json.dumps(pl.manifest_section()))
+    (tmp_path / "run-1.json").unlink()
+    assert counts()["unverified_pending"] == 61

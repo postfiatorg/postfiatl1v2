@@ -21,11 +21,10 @@ Only `run_host.py` calls a model, on a GPU host. No GPU run has used it yet.
 
 ## Rules as implemented
 
-- **Flag.** `identity_flag` is `flag` only when the model's classification is
-  admissible and says `flag`, **and** the strict profile is not met. The strict
-  check is `meets_strict_profile` of the step-3 mirror
-  (`python/postfiat_rpc/validator_entry_profile.py`) under `interim_domain_only`.
-  Absent domain evidence counts as not verified.
+- **Flag.** [Version 2](flags_schema_v2.json) preserves every admissible
+  `flag`. Only an admissible `clear` with a verified domain can be clear.
+  All other cases are `unverified_pending`. The CLI and artifact report
+  `counts_by_identity_flag`. No result can grant credential eligibility.
 - **Evidence.** Read `evidence_status` alongside the advisory flag. Only
   `verified` means the model output was admissible and the domain verified.
   Stale pins or inputs give `stale_input`. Other missing or inadmissible
@@ -36,7 +35,7 @@ Only `run_host.py` calls a model, on a GPU host. No GPU run has used it yet.
   exactly and echo the request's `validator_id` and `packet_sha256`.
   `cited_fields` must be sorted and non-empty. `reason_codes` must be empty for
   `clear` and non-empty for `flag`.
-- **Failures give no flag.** These cases cover that operator only: a missing
+- **Failures leave evidence pending.** These cases cover that operator only: a missing
   packet, a missing slot, a divergent slot, a truncated or invalid response, a
   wrong echo, a run that replayed other request bytes, and a packet outside the
   frozen packet set. These cases give zero flags for the round: an outage (not
@@ -55,19 +54,16 @@ Only `run_host.py` calls a model, on a GPU host. No GPU run has used it yet.
 
 | Pin | SHA-256 |
 | --- | --- |
-| Execution profile (canonical JSON of `execution_profile()`) | `2b16e2472fea4e3cefad3484cb9791ad5558785eb912e6ed48843e5aed774b56` |
+| Execution profile (canonical JSON of `execution_profile()`) | `893e74f697dc2d5b48155d7655a8fa2326e7e8305f026743bfcd7b4d9dcab948` |
 | v3 sub-scorer `dunl-subscorer-shadow-20260901/subscorer_v3.py` | `f71f29ddf00c3825447fc19034340d4ef714b9668345c51e6872586a844c5dc5` |
-| Entry profile `crates/consensus_cobalt/src/validator_entry_profile.rs` | `dd98970b92d284cace99efbc4992e1025600d04a74a045d45966576fed44c83f` |
-| Entry profile mirror `python/postfiat_rpc/validator_entry_profile.py` | `18191847385dc2f52b9479e9a6e822b43e4866b6570704e8239b47f594bcff00` |
+| Entry profile `crates/consensus_cobalt/src/validator_entry_profile.rs` | `86a57c947ed49c4ca178982b7630fe6ed818cb5f390d8b11e9ec89f8e73dee39` |
+| Entry profile mirror `python/postfiat_rpc/validator_entry_profile.py` | `d7499e793d019a78e5d3743c67d29e3ca235033830ad5fc49eb8f28fa92435bb` |
 
 `manifest_section()` is the round-manifest flag section that 1b will publish.
 It adds the SHA-256 of `identity_flag_pipeline.py` itself, so any edit to the
 module makes earlier pins stale.
 
-`run_host.py` has no pin of its own, because neither §6 nor `manifest_section()`
-pins a runner; the request echo and the four-run byte comparison check its output.
-
-**Decision, 2026-10-26.** The runner's SHA-256 is not added to the pins.
+The manifest pins `run_host.py` and `flags_schema_v2.json`.
 
 ## Run
 
@@ -100,8 +96,7 @@ the owner's other file. One owner's two runs must come from the same provider
 host, the two owners' host IDs must differ, and a file without a `host` record fails. Any problem voids every run: the round is an outage
 with zero flags, and the CLI prints the problems as `run_file_problems`.
 
-**Decision, 2026-10-26.** These checks live in `admissibility.py`, so
-`identity_flag_pipeline.py` and its SHA-256 are unchanged.
+The comparator enforces these host checks for library callers too.
 
 The runner refuses to start, before it sends any request, when:
 
@@ -114,13 +109,10 @@ The runner refuses to start, before it sends any request, when:
 
 ## Results on the fixtures (stubbed model outputs)
 
-- **2026-09-03 corpus.** With the score-0 stand-in, the rule gives 13 flags,
-  all XRPL. With the "not established" stand-in, it gives 0. "Legitimacy 0"
-  alone would give 33.
-- **Round 28.** There are 61 candidates. 20 have a packet and 41 do not, and
-  those 41 are reported as coverage gaps. All 20 with a packet have verified
-  domains, so a model that flags everyone still gives 0 flags. The 12 candidates
-  without a verified domain are all among the 41 without a packet.
+- **2026-09-03 corpus.** The score-0 stand-in gives 33 flags. The
+  "not established" stand-in gives 10.
+- **Round 28.** Simulated adverse answers give 20 flags and 41 pending.
+  All 12 candidates without verified domains lack packets.
 
 ## Before the first GPU run
 
