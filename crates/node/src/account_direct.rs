@@ -123,6 +123,7 @@ pub(super) fn bridge(
     super::execution_actions::with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         height,
         effects,
         |ledger| {
@@ -167,6 +168,7 @@ pub(super) fn governance(
     super::execution_actions::with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         height,
         effects,
         |ledger| {

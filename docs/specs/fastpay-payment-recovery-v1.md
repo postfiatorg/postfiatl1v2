@@ -5,6 +5,8 @@
 **Not in scope:** multi-owner atomic swaps or FastSwap DvP
 **Model:** `crates/fastpay-prototype/src/cancellation_model.rs`
 
+> The window and cancellation rules below describe historical recovery. For the governed permanent redemption path and pruning, see [FastPay §§2.3 and 5.2](fast-lanes-v1.md#23-recover-a-missed-payment).
+
 ## 1. Problem and non-negotiable safety rule
 
 The live FastPay payment path durably locks each `(object_id, version,

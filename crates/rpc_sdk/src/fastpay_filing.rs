@@ -6,7 +6,7 @@ use postfiat_execution::{
 };
 use postfiat_types::{
     validator_profile::ACTIVE, FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1,
-    FastPayCertificateV1, FastPayRecoveryCommitteeV1,
+    FastPayCancelAttestationV1, FastPayCertificateV1, FastPayRecoveryCommitteeV1,
 };
 
 fn select_quorum<T>(
@@ -187,20 +187,38 @@ pub fn build_fastpay_recovery_filing_in_form(
             {
                 return Err("cancel does not match the committee chain".into());
             }
-            request.cancel_attestations = select_quorum(
-                committee,
-                std::mem::take(&mut request.cancel_attestations),
-                |a| (&a.validator_id, &a.signature_hex),
-                |a| &mut a.signature_hex,
-                |a, pk| {
-                    a.domain == domain
-                        && a.committee_epoch == committee.committee_epoch
-                        && a.lock_id == order.recovery().lock_id
-                        && a.inputs == order.inputs()
-                        && a.validate_shape().is_ok()
-                        && verify_fastpay_cancel_attestation_v1(a, pk)
-                },
-            )?;
+            // A wallet may straddle activation. Never combine signatures
+            // over the two different reservations to reach quorum.
+            let mut candidates = std::mem::take(&mut request.cancel_attestations);
+            let limit = postfiat_types::fastpay_max_trim_candidates(committee.validators.len())
+                .ok_or("too_many_trim_candidates: committee candidate cap overflow")?;
+            if candidates.len() > limit {
+                return Err("too_many_trim_candidates: cancellation candidate cap exceeded".into());
+            }
+            candidates.retain(|a| {
+                a.domain == domain
+                    && a.committee_epoch == committee.committee_epoch
+                    && a.lock_id == order.recovery().lock_id
+                    && a.inputs == order.inputs()
+                    && a.validate_signing_shape().is_ok()
+                    && a.signature_hex.len() == 2 * scheme.signature_len()
+            });
+            let select =
+                |votes: Vec<FastPayCancelAttestationV1>,
+                 verify: fn(&FastPayCancelAttestationV1, &str) -> bool| {
+                    select_quorum(
+                        committee,
+                        votes,
+                        |a| (&a.validator_id, &a.signature_hex),
+                        |a| &mut a.signature_hex,
+                        |a, pk| a.validate_shape().is_ok() && verify(a, pk),
+                    )
+                };
+            request.cancel_attestations = select(
+                candidates.clone(),
+                postfiat_execution::verify_fastpay_cancel_reservation,
+            )
+            .or_else(|_| select(candidates, verify_fastpay_cancel_attestation_v1))?;
         }
         _ => return Err("expected a FastPay reveal or cancellation".into()),
     }
@@ -339,6 +357,61 @@ mod quorum_tests {
             compact,
         )
     }
+    #[test]
+    fn cancellation_requires_a_quorum_on_one_reservation() {
+        let scheme = SignatureScheme::MlDsa65;
+        let (committee, cert) = signed(scheme, 4, 1);
+        let order = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+            order: cert.order,
+            owner_pubkey_hex: cert.owner_pubkey_hex,
+            owner_signature_hex: cert.owner_signature_hex,
+        });
+        let build = |exclusive: usize| {
+            let mut votes = vec![];
+            for (i, member) in committee.validators.iter().enumerate() {
+                let key = signature::keygen_from_seed(scheme, &[i as u8; 32]).unwrap();
+                let mut vote = FastPayCancelAttestationV1 {
+                    schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+                    domain: committee.certificate_domain(),
+                    committee_epoch: committee.committee_epoch,
+                    lock_id: order.recovery().lock_id.clone(),
+                    inputs: order.inputs().to_vec(),
+                    validator_id: member.validator_id.clone(),
+                    signature_hex: String::new(),
+                };
+                if i < exclusive {
+                    vote.lock_id = postfiat_execution::fastpay_cancel_reservation_id(&vote.lock_id);
+                }
+                vote.signature_hex = bytes_to_hex(
+                    &signature::sign(
+                        scheme,
+                        &key.private_key,
+                        FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                        &vote.signing_bytes().unwrap(),
+                    )
+                    .unwrap(),
+                );
+                vote.lock_id.clone_from(&order.recovery().lock_id);
+                votes.push(vote);
+            }
+            build_fastpay_recovery_filing_in_form(
+                &committee,
+                FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                    request: FastPayRecoveryDecisionRequestV1 {
+                        schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                        submitted_at_height: 7,
+                        signed_order: order.clone(),
+                        cancel_attestations: votes,
+                    },
+                },
+                false,
+            )
+        };
+        assert!(build(1).is_ok());
+        assert!(build(2).is_err());
+        assert!(build(3).is_ok());
+    }
+
     #[test]
     fn forged_first_and_candidate_cap() {
         for scheme in [SignatureScheme::MlDsa65, ACTIVE] {

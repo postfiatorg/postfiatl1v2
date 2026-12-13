@@ -225,17 +225,26 @@ impl TransparentInput<'_> {
 pub(super) fn with_fastpay_block_pruning(
     ledger: &mut LedgerState,
     activation: Option<u64>,
+    redemption: Option<u64>,
     height: u64,
     effects: &[postfiat_types::FastPayVersionFenceV1],
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
 ) -> io::Result<Vec<Receipt>> {
+    // Redemption also requires the mint floor, even on chains without pruning v1.
+    let permanent = redemption.is_some_and(|start| start > 0 && height >= start);
+    let activation = if permanent { redemption } else { activation };
     if activation.is_none_or(|start| height < start) {
         return execute(ledger);
     }
-    // With no pending direct settlement, even a full legacy parent can admit
-    // ordered recovery in the activation block. Discard all edits on failure.
+    // Keep both collection passes atomic with phased execution.
     let mut staged = ledger.clone();
-    postfiat_execution::begin_fastpay_pruning_block(&mut staged, activation, height, effects);
+    postfiat_execution::begin_fastpay_pruning_block_with_redemption(
+        &mut staged,
+        activation,
+        height,
+        effects,
+        permanent,
+    );
     let receipts = execute(&mut staged)?;
     postfiat_execution::prune_finalized_fastpay_records(&mut staged, activation, height, effects);
     *ledger = staged;
@@ -255,6 +264,7 @@ pub(super) fn execute_transparent_batch_with_limits(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         block_height,
         effects,
         |ledger| {
@@ -990,6 +1000,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
+        .with_fastpay_redemption_v1_activation_height(
+            governance.fastpay_redemption_v1_activation_height(),
+        )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
         )
@@ -1076,6 +1089,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_redemption_v1_activation_height(
+            governance.fastpay_redemption_v1_activation_height(),
         )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
@@ -1170,6 +1186,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         block.header.height,
         &block.fastpay_pre_state_effects,
         |ledger| {
@@ -4124,6 +4141,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "fastpay-pruning-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_redemption_v1_activation_height",
+            "fastpay-redemption-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
             "invalid_escrow_security_v2_activation_height",
             "escrow-security-v2",
@@ -4497,6 +4519,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT => governance
             .fastpay_pruning_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_redemption_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => governance
@@ -5673,6 +5699,7 @@ pub(super) fn execute_ordered_shielded_block(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         height,
         effects,
         |ledger| {

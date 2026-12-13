@@ -947,6 +947,7 @@ pub struct AssetExecutionRules<'g> {
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    pub fastpay_redemption_v1_activation_height: Option<u64>,
     /// Genesis `fastpay_compact_recovery_activation_height` (root-key
     /// profile only), set by `with_account_profile`. `None` keeps the caps
     /// of 7 and 16 and the tag 6/7 filings.
@@ -1100,6 +1101,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1157,6 +1159,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1214,6 +1217,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1271,6 +1275,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1328,6 +1333,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1699,6 +1705,19 @@ impl<'g> AssetExecutionRules<'g> {
 
     pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
         self.fastpay_recovery_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_redemption_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_redemption_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_redemption_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_redemption_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 

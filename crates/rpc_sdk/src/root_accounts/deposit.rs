@@ -209,8 +209,7 @@ mod tests {
             .expect("OwnedDeposit must be rejected by approve-deposit");
         assert!(owned_approve_err.contains("wrap-cosign"));
         let owned_sign_err = sign(&root, domain.chain_hash, 6, Input::Owned(owned), None)
-            .err()
-            .expect("OwnedDeposit must be rejected by cosign-deposit/recover-deposit");
+            .expect_err("OwnedDeposit must be rejected by cosign-deposit/recover-deposit");
         assert!(owned_sign_err.contains("wrap-cosign"));
 
         // FastSwap bridge Deposit continues to use DepositWitness through approve + sign.
