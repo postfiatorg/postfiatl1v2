@@ -3,7 +3,7 @@
 A custodian verifying a payment must answer three questions in order. **Who could sign at this height? Which block did they
 commit? Did execution accept the payment?** A block can be final even when the payment failed.
 
-This specification follows `postfiatl1v2` at `c845b0632`. Source locations are relative to that tree. “Active” below means
+This specification follows `postfiatl1v2` at `db159c4e1`. Source locations are relative to that tree. “Active” below means
 enforced when the indicated chain state selects the rule. A source revision alone cannot establish which binary, height or
 authority mode a particular network has reached.
 
@@ -21,34 +21,34 @@ authority mode a particular network has reached.
    on missing lineage (`crates/node/src/block_finality.rs:186-256`).
 2. **Verify the block.** Check [both QCs and their ancestry](#proposal-to-commit) under that height's roster. Replay
    execution before deriving the next roster. A Cobalt decision can authorize a change of signers. It cannot finish a block
-   for an unavailable committee (`crates/node/src/block_replay_wallet.rs:519-598`).
+   for an unavailable committee (`crates/node/src/block_replay_wallet.rs:572-651`).
 3. **Check the outcome.** Match the intended transaction and require `receipt.accepted` and `code == "accepted"`. A rejected
    receipt ends the payment check even if every validator signed the block (`crates/node/src/block_finality.rs:256-302`,
    `crates/node/src/tests/consensus_history.rs:38-163`).
 
 [FastPay and FastSwap](settlement-lanes.md) certify separate owned-object operations. Neither certificate substitutes for the
-block commit (`crates/node/src/consensus_artifacts.rs:5482-5520`, `crates/node/src/fastswap_service.rs:1196-1222`).
+block commit (`crates/node/src/consensus_artifacts.rs:5829-5867`, `crates/node/src/fastswap_service.rs:1196-1222`).
 
 ## Authority and fault model
 
 **Block plane.** For height `h`, v2 applies exactly when genesis specifies `consensus_v2_activation_height <= h`. Below it,
 or with the field absent, the legacy block certificate path remains and a v2 commit is refused. From activation a direct
 certificate alone is insufficient. Compact votes and timeout-QC merging have separate gates. See
-`crates/node/src/consensus_v2_finality.rs:108-112`, `crates/node/src/consensus_v2_finality.rs:673-695` and
-`crates/node/src/consensus_artifacts.rs:852-918`.
+`crates/node/src/consensus_v2_finality.rs:108-112`, `crates/node/src/consensus_v2_finality.rs:681-703` and
+`crates/node/src/consensus_artifacts.rs:856-922`.
 
 **Governance plane.** First inspect genesis. There are two distinct roster paths.
 
 - **Root-key profile** (`validator_profile` present). Governance batch validation rejects ordinary registry updates, Cobalt
   authority transitions and validator-set amendments. Roster changes use `ValidatorChange` and the configured governance
   council threshold, with ordered, distinct SLH-DSA approvals. The profile block loop has no dependency on Cobalt transcript
-  size, coin or availability (`crates/node/src/consensus_artifacts.rs:2892-2900`,
+  size, coin or availability (`crates/node/src/consensus_artifacts.rs:3184-3193`,
   `crates/types/src/validator_profile/changes.rs:489-515`, `crates/types/src/validator_profile/changes.rs:552-578`,
-  `crates/types/src/validator_profile.rs:18-19`).
+  `crates/types/src/validator_profile.rs:224-225`).
 - **Ordinary registry** (profile absent). Foundation authority rejects Cobalt evidence on registry updates. Cobalt-ratified
   authority requires it for that scope. The shadow service collects and persists signed evidence. Only the ordered admission
   path can give it authority (`crates/node/src/cobalt_handoff.rs:162-216`,
-  `crates/node/src/consensus_artifacts.rs:4083-4100`, `crates/node/src/cobalt_shadow.rs:1570-1618`).
+  `crates/node/src/consensus_artifacts.rs:4388-4405`, `crates/node/src/cobalt_shadow.rs:1570-1618`).
 
 **Safety assumption.** Fix the committee, chain, height and committee epoch. Assume authentic signatures, collision-resistant
 commitments, deterministic execution and correct signers whose safety records survive crashes without rollback or key
@@ -66,7 +66,7 @@ this reduce to `2f+1` (`crates/ordering_fast/src/lib.rs:343-351`, `formal/lean/c
 These are arithmetic examples. With six validators, two outages suffice to halt progress without any equivocation. Exceeding
 the Byzantine budget voids the stated guarantee. It does not imply that a fork has occurred. Governance can remove or suspend
 a validator. The equal-weight vote rule assumes no stake slashing or economic penalty for safety
-(`crates/consensus_cobalt/src/internal_validation.rs:2072-2094`, `crates/ordering_fast/src/consensus_v2.rs:102-143`).
+(`crates/consensus_cobalt/src/internal_validation.rs:2131-2153`, `crates/ordering_fast/src/consensus_v2.rs:102-143`).
 
 **Progress assumption.** The block protocol targets partial synchrony. A correct proposer must reach a quorum in a common
 view, obtain any required payload and prior QCs, and finish before those voters abandon the view. Clocks affect progress.
@@ -115,14 +115,14 @@ timeout with no high QC makes no assertion about a block's state root.
    (`crates/ordering_fast/src/consensus_v2.rs:1187-1245`).
 5. **Commit.** `ConsensusV2Commit` carries the proposal, prior QCs, optional TC and both QCs. Reject more than `n` prior QCs
    before signature work. Assembly deduplicates all referenced QCs by ID
-   (`crates/node/src/consensus_v2_finality.rs:588-615`). Require distinct prior IDs, same height, earlier rounds and Prepare
+   (`crates/node/src/consensus_v2_finality.rs:596-623`). Require distinct prior IDs, same height, earlier rounds and Prepare
    phase. Verify the ancestry and proposal, then require both QCs to certify the exact proposal round and block in their
    respective phases. Return the non-nil block certified by Precommit. No child block is needed
    (`crates/types/src/consensus_v2_types.rs:157-169`, `crates/ordering_fast/src/consensus_v2.rs:1247-1318`).
 
 The node independently compares the signed proposal to the block being applied, including parent, payload and all applicable
 roots. A correct signature over a different execution result fails this check
-(`crates/node/src/consensus_v2_finality.rs:623-655`, `crates/node/src/consensus_v2_finality.rs:799-825`).
+(`crates/node/src/consensus_v2_finality.rs:631-663`, `crates/node/src/consensus_v2_finality.rs:811-837`).
 
 ### What survives a crash
 
@@ -138,20 +138,20 @@ block and evidence checks above.
 
 This is the **atomic view abort** of #666. A delayed Prepare QC after a timeout cannot authorize a new same-view Precommit.
 The separate signer guard allows exact retries of already authorized slots (`crates/types/src/consensus_v2_types.rs:174-192`,
-`crates/ordering_fast/src/consensus_v2.rs:1459-1505`, `crates/node/src/validator_signer_guard.rs:903-962`).
+`crates/ordering_fast/src/consensus_v2.rs:1459-1505`, `crates/node/src/validator_signer_guard.rs:939-998`).
 
 The store takes a per-height file lock around read, authorization, durable write and the signing callback. Precommit writes
 the verified QC before the state that references it. Timeout reads the stored high QC under the guard, writes safety state,
 signs, then saves the vote. A retry rechecks a saved vote. A crash between writes can consume an authorization without
-returning a vote. Never clear the mark to regain availability (`crates/node/src/consensus_v2_store.rs:267-281`,
-`crates/node/src/consensus_v2_store.rs:312-324`, `crates/node/src/consensus_v2_store.rs:798-855`,
-`crates/node/src/consensus_v2_store.rs:904-975`).
+returning a vote. Never clear the mark to regain availability (`crates/node/src/consensus_v2_store.rs:267-287`,
+`crates/node/src/consensus_v2_store.rs:318-336`, `crates/node/src/consensus_v2_store.rs:810-867`,
+`crates/node/src/consensus_v2_store.rs:916-987`).
 
 A separate proposal-hash reservation covers one validator and height, adding the view under v2. Once storage commitments
 apply, missing or inconsistent parent state blocks signing. The timeout path supplies the height without an expected parent
 hash. Snapshots preserve safety and QC artifacts (`crates/node/src/vote_locks.rs:613-714`,
-`crates/node/src/storage_vote_guard.rs:15-145`, `crates/node/src/consensus_v2_finality.rs:505-516`,
-`crates/node/src/batch_snapshot.rs:3875-4054`).
+`crates/node/src/storage_vote_guard.rs:15-183`, `crates/node/src/consensus_v2_finality.rs:513-524`,
+`crates/node/src/batch_snapshot.rs:3910-4089`).
 
 ### Timeout and recovery
 
@@ -163,7 +163,7 @@ lock (`crates/ordering_fast/src/consensus_v2.rs:632-683`).
 The node signs a Precommit-phase timeout. The TC needs at least `q` distinct, ordered, matching votes. Resolve every reported
 QC by ID and full reference, verify its signatures, require Prepare at height `h` with view at most `v`, then recompute the
 selected reference and TC ID. The maximum ranges over included reports only
-(`crates/node/src/consensus_v2_finality.rs:526-542`, `crates/ordering_fast/src/consensus_v2.rs:188-221`,
+(`crates/node/src/consensus_v2_finality.rs:534-550`, `crates/ordering_fast/src/consensus_v2.rs:188-221`,
 `crates/ordering_fast/src/consensus_v2.rs:923-1045`).
 
 - **Strict** scans in order. Two unequal references tied at the running maximum rank cause rejection, even for the same
@@ -175,7 +175,7 @@ selected reference and TC ID. The maximum ranges over included reports only
 
 Use Strict unless `consensus_v2_timeout_qc_merge_activation_height` has been reached at the **certificate height**. Genesis
 takes precedence over the minimum positive, unpaused governance value. Replay keeps the historical rule
-(`crates/node/src/consensus_v2_store.rs:122-137`, `crates/types/src/shielded_bridge_governance.rs:2161-2171`,
+(`crates/node/src/consensus_v2_store.rs:122-137`, `crates/types/src/shielded_bridge_governance.rs:2229-2239`,
 `crates/ordering_fast/src/consensus_v2.rs:1810-1924`). See the
 [activation runbook](../runbooks/consensus-v2-timeout-qc-merge.md).
 
@@ -183,17 +183,17 @@ The validator loop shares pending transactions and expects a block for a require
 heartbeat (default five minutes). Default view waits are 30, 60, 120, 240, then 300 seconds. The implementation clamps the
 exponent at 16 and scales transport deadlines separately. A local Prepare can extend the wait once. On expiry the loop sends
 or resends its timeout and shares the batch contents again (`crates/node/src/validator_loop.rs:42-49`,
-`crates/node/src/validator_loop.rs:176-202`, `crates/node/src/validator_loop.rs:1927-2015`).
+`crates/node/src/validator_loop.rs:176-202`, `crates/node/src/validator_loop.rs:1948-2039`).
 
 The loop tries the highest eligible timeout view first, including all verified votes it holds for that round. If a TC
 requires a batch that the new proposer cannot find, it records `reproposal_batch_missing`. Substituting another batch would
-violate the proposal rule (`crates/node/src/validator_loop.rs:2174-2216`, `crates/node/src/validator_loop.rs:2504-2527`).
+violate the proposal rule (`crates/node/src/validator_loop.rs:2210-2252`, `crates/node/src/validator_loop.rs:2559-2582`).
 
 Verified peer or locally assembled TCs advance the view. A new height resets the view, discards stale loop entries and checks
 saved certificates. A lagging validator pulls certified history on startup or after observing a gap and uses the follower
 replay path. Pruning transient requests gives no permission to discard durable signer evidence
-(`crates/node/src/validator_loop.rs:1780-1810`, `crates/node/src/validator_loop.rs:2086-2118`,
-`crates/node/src/validator_loop.rs:2166-2301`, `crates/node/src/validator_catch_up.rs:1-16`,
+(`crates/node/src/validator_loop.rs:1801-1831`, `crates/node/src/validator_loop.rs:2110-2154`,
+`crates/node/src/validator_loop.rs:2202-2350`, `crates/node/src/validator_catch_up.rs:1-16`,
 `crates/node/src/validator_catch_up.rs:1373-1391`).
 
 **Limits of recovery.** Suppose A alone locks X in a four-member committee. A TC from B, C and D can omit X. A must refuse an
@@ -217,19 +217,19 @@ gate. Profile construction selects compact votes from height one (`crates/types/
 committee size (2) and vote count (2). Kinds 1–5 denote block certificate, Prepare, Precommit, TC and proposal signature.
 Each record is position (2), scheme (1), length (2) and signature bytes. JSON carries canonical padded standard Base64.
 Certificate IDs use framed raw bytes. A compact TC also needs a parallel `vote_high_qcs` entry per vote
-(`crates/types/src/compact_vote.rs:15-82`, `crates/types/src/compact_vote.rs:248-361`,
-`crates/types/src/compact_vote.rs:452-457`, `crates/ordering_fast/src/consensus_v2.rs:971-1006`).
+(`crates/types/src/compact_vote.rs:15-172`, `crates/types/src/compact_vote.rs:352-542`,
+`crates/types/src/compact_vote.rs:633-660`, `crates/ordering_fast/src/consensus_v2.rs:971-1006`).
 
-Before signature verification reject bad version, kind, lengths or trailing bytes, unknown tags, size outside 1–1,024, count
+For version 1, before signature verification reject bad version, kind, lengths or trailing bytes, unknown tags, size outside 1–1,024, count
 outside 1–n, repeated, descending or out-of-range positions, wrong root, roster, suite or slot, and subquorum sets. A
 proposal requires exactly one signer. Resolve keys by position and verify each reconstructed vote. #579 exercises these
-refusals (`crates/types/src/compact_vote.rs:193-234`, `crates/types/src/compact_vote.rs:418-450`,
+refusals (`crates/types/src/compact_vote.rs:297-338`, `crates/types/src/compact_vote.rs:599-631`,
 `crates/ordering_fast/src/consensus_v2/compact.rs:38-60`, `crates/types/src/compact_vote/tests.rs:145-327`).
 
-For `k` votes of signature length `s` the binary set costs `54 + k(5+s)`. The ordinary suite is ML-DSA-65 (3,309 bytes). The
+For version 1 with `k` votes of signature length `s` the binary set costs `54 + k(5+s)`. The ordinary suite is ML-DSA-65 (3,309 bytes). The
 root-key profile starts with ML-DSA-87 (4,627 bytes) and defines SLH-DSA-SHA2-256s for retirement. The profile suites require
 the `new-devnet-accounts` verifier feature (`crates/ordering_fast/src/consensus_v2.rs:1522-1537`,
-`crates/types/src/validator_profile.rs:13-21`, `crates/types/src/compact_vote/tests.rs:443-481`).
+`crates/types/src/validator_profile.rs:13-227`, `crates/types/src/compact_vote/tests.rs:443-481`).
 
 | n | q | ML-DSA-65 bytes, q / all | ML-DSA-87 bytes, q / all |
 | ---: | ---: | ---: | ---: |
@@ -241,9 +241,9 @@ These figures exclude envelopes, Base64, TC references and ancestors. The profil
 precommit by ID and positions, avoiding a second copy (`crates/node/src/consensus_artifacts_compact.rs:39-84`). The 35-member
 row illustrates the roster encoder's ceiling. Profile genesis at height one and subsequent admissions at `first_effective`
 check a tighter cap, seven before compact FastPay recovery and 25 from that separate activation
-(`crates/types/src/validator_profile.rs:113-124`, `crates/types/src/validator_profile.rs:237-253`,
-`crates/types/src/validator_profile/changes.rs:434-444`, `crates/types/src/fastpay_recovery_types.rs:57-62`,
-`crates/types/src/fastpay_recovery_types.rs:78-106`).
+(`crates/types/src/validator_profile.rs:319-330`, `crates/types/src/validator_profile.rs:443-459`,
+`crates/types/src/validator_profile/changes.rs:434-444`, `crates/types/src/fastpay_recovery_types.rs:58-82`,
+`crates/types/src/fastpay_recovery_types.rs:98-126`).
 
 ## Cobalt governance and the handoff between committees
 
@@ -253,20 +253,20 @@ check a tighter cap, seven before compact FastPay recovery and 25 from that sepa
 (UNL). The graph binds ordered views to a chain, genesis, protocol, version, registry and graph lineage. A transition
 identifies both registry and graph roots and a nonzero activation height
 (`crates/consensus_cobalt/src/trust_graph_governance.rs:205-308`,
-`crates/consensus_cobalt/src/trust_graph_governance.rs:725-893`).
+`crates/consensus_cobalt/src/trust_graph_governance.rs:726-894`).
 
 For each nonempty subset S, `n_S` counts members, `t_S` is the declared active Byzantine budget and `q_S` the support
 threshold. Structural checks require `0 ≤ t_S, q_S ≤ n_S`, `t_S < 2q_S − n_S` and `2t_S < q_S`. Thus two local quorums
 overlap beyond the budget and a quorum has more than twice that budget. Strong support reaches `q_S` in **every** subset.
-Weak support exceeds `t_S` in **some** subset (`crates/consensus_cobalt/src/trust_graph_governance.rs:738-766`,
-`crates/consensus_cobalt/src/trust_graph_governance.rs:894-918`).
+Weak support exceeds `t_S` in **some** subset (`crates/consensus_cobalt/src/trust_graph_governance.rs:739-767`,
+`crates/consensus_cobalt/src/trust_graph_governance.rs:895-919`).
 
 For a pair of views, linkage needs a common subset ID with actual modeled faults `b_S ≤ t_S`. Full linkage additionally
 requires `n_S − b_S ≥ q_S` and **`t_S ≤ n_S − q_S`**. A 4-of-4 subset with budget one can be structurally valid yet fail full
 linkage even with zero current faults. #666 added regressions for this distinction. The lifecycle verifier rejects unsafe
 pairs. A visited set terminates cyclic UNL traversal and a missing view fails traversal. Neither property proves progress for
-a cyclic deployment (`crates/consensus_cobalt/src/internal_validation.rs:2375-2441`,
-`crates/consensus_cobalt/src/trust_graph_governance.rs:501-520`, `crates/consensus_cobalt/src/tests.rs:5266-5352`).
+a cyclic deployment (`crates/consensus_cobalt/src/internal_validation.rs:2434-2500`,
+`crates/consensus_cobalt/src/trust_graph_governance.rs:502-521`, `crates/consensus_cobalt/src/tests.rs:5266-5352`).
 
 **2. Evaluate a proposed transition.** The cover extractor visits every declared subset, deduplicates identical rows by ID
 and rejects conflicting or inactive rows. It requires nonempty covers, a matching parent, increasing activation height,
@@ -279,8 +279,8 @@ a profile input (16 in the test fixture), enforced after extraction
 and new row B′ require `max(0, q_A + q_B′ − size(A ∪ B′)) > B`. The report retains failing pairs. Two 3-of-4 rows sharing
 only three members have union size five and minimum overlap one. They fail at budget one. This exhaustive product of the two
 covers is a sufficient overlap test for those rows. The node's decision verifier below does not require this separate witness
-report (`crates/consensus_cobalt/src/trust_graph_governance.rs:314-405`,
-`crates/consensus_cobalt/src/internal_validation.rs:1678-1706`, `crates/node/src/cobalt_handoff.rs:451-587`).
+report (`crates/consensus_cobalt/src/trust_graph_governance.rs:314-406`,
+`crates/consensus_cobalt/src/internal_validation.rs:1703-1731`, `crates/node/src/cobalt_handoff.rs:451-587`).
 
 **3. Enforce authority in an ordered batch.** Changing the mode string alone is forbidden. A
 `CobaltGovernanceAuthorityTransitionV1` must stand alone at its exact positive activation slot. Check chain, scope, current
@@ -290,7 +290,7 @@ to Cobalt-ratified. Later transitions extend the parent, advance height and prot
 sequence. Returning from Cobalt binds the current lock and graph. Application rejects replay before appending the transition
 and changing mode (`crates/node/src/cobalt_handoff.rs:144-216`, `crates/node/src/cobalt_handoff.rs:236-286`,
 `crates/node/src/cobalt_handoff.rs:396-448`, `crates/node/src/cobalt_handoff.rs:781-901`,
-`crates/node/src/execution_actions.rs:2306-2322`).
+`crates/node/src/execution_actions.rs:2232-2233`).
 
 ### What a ratified update proves
 
@@ -346,8 +346,8 @@ stages. It can reject evidence assembled from different stage quorums, and the g
 
 For the first path, reconstruct the signing registry from ordered history. For the second, check the next nonce, prior roster
 digest, approvals and key proofs. Rotation requires a fresh vote key and proofs under the replacement and emergency keys.
-This journal has its own admission branch (`crates/node/src/block_replay_wallet.rs:1945-1955`,
-`crates/node/src/consensus_artifacts_compact.rs:193-236`, `crates/node/src/consensus_artifacts.rs:4020-4049`,
+This journal has its own admission branch (`crates/node/src/block_replay_wallet.rs:2048-2058`,
+`crates/node/src/consensus_artifacts_compact.rs:193-236`, `crates/node/src/consensus_artifacts.rs:4324-4354`,
 `crates/types/src/validator_profile/changes.rs:64-104`, `crates/types/src/validator_profile/changes.rs:161-199`,
 `crates/types/src/validator_profile/changes.rs:320-444`).
 
@@ -355,17 +355,17 @@ The certificate's `registry_root` authenticates the signing registry. The v2 val
 `committee_epoch`. Verify it and `committee_root` against the derived context. Begin the next height from the finalized
 parent. A delayed vote, TC or lock from an old height or domain cannot be retargeted. This is logical separation, with no
 requirement to drain every network queue before a handoff (`crates/node/src/consensus_v2_store.rs:37-119`,
-`crates/node/src/consensus_artifacts_compact.rs:288-359`, `crates/node/src/consensus_artifacts.rs:695-750`).
+`crates/node/src/consensus_artifacts_compact.rs:288-359`, `crates/node/src/consensus_artifacts.rs:699-754`).
 
 For example, let height 100 order the first ordinary registry rotation. A validator restarting with the replacement key on
 disk must still verify 100 in epoch 1. At 101, epoch 2 starts at view zero. A timeout from (100, 4) cannot justify (101, 1).
 Replay starts with an empty QC graph for each commit, so missing ancestry cannot be rescued by a local cache
-(`crates/node/src/block_replay_wallet.rs:519-598`).
+(`crates/node/src/block_replay_wallet.rs:572-651`).
 
 **Checkpoint recovery.** A node can verify a finalized checkpoint against its durable tip, recomputed state root, archived
 payload, signing registry and v2 commit. Snapshot verification supports full history or this checkpoint basis. A valid tip
-alone does not prove a particular earlier payment (`crates/node/src/batch_snapshot.rs:1641-1695`,
-`crates/node/src/batch_snapshot.rs:1769-1887`, `crates/node/src/batch_snapshot.rs:1910-1943`).
+alone does not prove a particular earlier payment (`crates/node/src/batch_snapshot.rs:1659-1713`,
+`crates/node/src/batch_snapshot.rs:1787-1922`, `crates/node/src/batch_snapshot.rs:1945-1978`).
 
 ## Safety argument and verification boundary
 
@@ -388,9 +388,11 @@ honest traces, strictly ordered local steps, `2q > n+f` and authentic QCs backed
 | Compact votes, #624 (`CompactVotes.lean:1072`, `CompactVotes.lean:1495`, `CompactVotes.lean:1672-1680`, `CompactVotes.lean:1768-1790`) | Duplicate refusal, round trip and `compact_activation_equivalence` for a well-formed committee, matching encoding and aligned targets. Wrong formats fail at the gate |
 | `bft_precommit_agreement_compact` and `bft_commit_agreement_compact` (`CompactVotes.lean:1917-1957`) | Agreement for authentic compact evidence in the same execution |
 
+Two source pins in `formal/lean/consensus-v2/lean-check.toml` differ at this revision, `crates/ordering_fast/src/consensus_v2.rs` and `crates/types/src/compact_vote.rs`. The compact adapter pin still matches. See the [model inventory](../specs/formal-proofs-v1.md).
+
 Rust #666 closes Bug 2. Test the refusal, retained state and restart behavior at
-`crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs:523-605`, `crates/node/src/consensus_v2_store.rs:1785` and
-`crates/node/src/validator_signer_guard/tests.rs:666`. The model does not mechanically verify Rust, cryptography, storage,
+`crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs:523-605`, `crates/node/src/consensus_v2_store.rs:1797` and
+`crates/node/src/validator_signer_guard/tests.rs:723`. The model does not mechanically verify Rust, cryptography, storage,
 execution, network progress, Cobalt or changing committees. The E1 harness compares graph classifications, E2 searches
 partition schedules and checks signed evidence, and E3 exercises history tampering, forgery and recovery
 (`crates/cobalt_e1_harness/src/main.rs:399-445`, `crates/cobalt_e2_harness/src/main.rs:889-925`,
@@ -432,8 +434,8 @@ The 300-second ceiling is a configurable default (`--max-view-timeout-ms`). A de
 proposal delivery, execution, two vote exchanges and durable writes within the respective deadlines. Halving fresh batch
 limits as views or failures accumulate reduces execution load. It cannot shrink a required reproposal. If eventual delays
 exceed the configured waits, progress can still stop (`crates/node/src/validator_loop.rs:140-152`,
-`crates/node/src/validator_loop.rs:204-216`, `crates/node/src/validator_loop.rs:2528-2536`,
-`crates/node/src/validator_loop.rs:3289-3294`).
+`crates/node/src/validator_loop.rs:204-216`, `crates/node/src/validator_loop.rs:2583-2591`,
+`crates/node/src/validator_loop.rs:3344-3349`).
 
 **Why carry all referenced QCs?** A timeout signature authenticates what a signer reported. Only the underlying QC
 establishes the claimed Prepare quorum. Carrying distinct certificates once per commit allows offline verification, including
@@ -466,11 +468,11 @@ coin (`crates/consensus_cobalt/src/rbc_abba_mvba.rs:1705-1752`, `crates/node/src
 **[PBFT, Castro and Liskov](https://www.usenix.org/conference/osdi-99/practical-byzantine-fault-tolerance).** Practicality
 needs end-to-end measurements. Wave 4A (#667) caches deployment identity and genesis, streams file hashing, checks the
 required parent against the tip and handles validator metadata reads in process
-(`crates/node/src/mempool_proposals.rs:5192-5206`, `crates/node/src/rpc_read_cache.rs:481-491`). Wave 4B (#672) batches
+(`crates/node/src/mempool_proposals.rs:5232-5246`, `crates/node/src/rpc_read_cache.rs:481-491`). Wave 4B (#672) batches
 durable sends (`crates/node/src/transport_cli.rs:2050-2082`), reuses a matching profile Prepare reservation and caches
-verified view-zero commits without ancestry (`crates/node/src/lifecycle_queries.rs:2040-2069`,
-`crates/storage/src/lib.rs:485-545`, `crates/node/src/batch_snapshot.rs:2409-2475`,
-`crates/node/src/consensus_v2_finality.rs:395-501`, `crates/node/src/consensus_v2_finality.rs:57-86`).
+verified view-zero commits without ancestry (`crates/node/src/lifecycle_queries.rs:2036-2065`,
+`crates/storage/src/lib.rs:485-545`, `crates/node/src/batch_snapshot.rs:2444-2510`,
+`crates/node/src/consensus_v2_finality.rs:403-509`, `crates/node/src/consensus_v2_finality.rs:57-86`).
 
 The
 [WAN measurement record](../handoffs/2026-12-10___dravlic__round_time_measured_on_6_and_25_machines_and_the_checks_on_main_sorted.md)
@@ -478,9 +480,9 @@ The
 in 20 minutes. Round median was **2.75 s**, p90 **4.27 s**, with Prepare and Precommit medians of 0.93 and 1.07 s. Median
 block spacing was 8.8 s with a five-second heartbeat. At 25 validators, the #604 branch measured 16.0 s median and 31.4 s
 p90. With PRs #630 and #677 enabled the experiment measured 3.1 and 4.8 s over 117 blocks. These empty-block runs provide no
-payment or Cobalt latency estimate for `c845b0632`.
+payment or Cobalt latency estimate for `db159c4e1`.
 
-A local run at `c845b0632` measured the ordinary registry path separately. With 14 signers out of 20, a 3,967,726-byte
+A local run at `db159c4e1` measured the ordinary registry path separately. With 14 signers out of 20, a 3,967,726-byte
 expanded transcript produced a 937,668-byte authority certificate and a 590,247-byte sidecar request. The certificate had
 only 110,908 bytes of headroom. Check actual encoded size before adding members. Compression and keys vary. This test
 establishes no 25-member Cobalt capacity. The profile path excludes this certificate. Reproduce with the fixture at
@@ -496,7 +498,7 @@ cargo test --locked -p postfiat-node --lib twenty_validator_post_quantum_decisio
   checks before cloning (`crates/node/src/cobalt_authority_certificate.rs:37-38`,
   `crates/node/src/cobalt_authority_certificate.rs:293-314`, `crates/node/src/cobalt_authority_certificate.rs:504-514`).
 - Limits are 1,024 MVBA candidates, 4,096 DABC intervals, 65,536 checks and 1,024 pending pairs per check
-  (`crates/consensus_cobalt/src/core_types.rs:41-45`, `crates/consensus_cobalt/src/internal_validation.rs:1245-1291`,
+  (`crates/consensus_cobalt/src/core_types.rs:41-45`, `crates/consensus_cobalt/src/internal_validation.rs:1251-1297`,
   `crates/consensus_cobalt/src/dabc_registry.rs:407`). The shadow RPC frame limit is 2 MiB
   (`crates/node/src/cobalt_shadow_runtime.rs:28`). Shadow defaults allow 64 peers, 256 queued messages and 64 KiB per
   message. A full queue returns `WouldBlock` after signature work (`crates/node/src/cobalt_shadow.rs:108-126`,
@@ -504,10 +506,12 @@ cargo test --locked -p postfiat-node --lib twenty_validator_post_quantum_decisio
 - Profile sessions authenticate ML-KEM exchange with the link key by default or vote key in v2 (#630). The longer idle limit
   requires a sealed request (#676). Authentication supplies no reserved Cobalt service capacity. The block loop separately
   limits each peer to 64 timeout votes and four TCs in its inbox (`crates/node/src/transport_session.rs:1-14`,
-  `crates/node/src/transport_runtime.rs:1824-1838`, `crates/node/src/validator_loop.rs:88-93`,
-  `crates/node/src/validator_loop.rs:588-619`).
+  `crates/node/src/transport_runtime.rs:1830-1844`, `crates/node/src/validator_loop.rs:88-93`,
+  `crates/node/src/validator_loop.rs:609-640`).
 
 ## Open Code Gaps & Activation Prerequisites
+
+**SPEC ONLY / NOT YET IMPLEMENTED** applies to the proposed protocol extensions here. The evidence requests describe open checks.
 
 | Boundary | What must be established before relying on a stronger guarantee |
 | --- | --- |
@@ -517,4 +521,45 @@ cargo test --locked -p postfiat-node --lib twenty_validator_post_quantum_decisio
 | Democratic broadcast and timing | Democratic reliable broadcast (DRBC) needs prior-slot ratification and local policy support before ECHO while preserving READY relay. A signature alone proves neither. DABC checkpoint checks do not implement cooperative CHECK/ACCEPT timestamp selection. Withholding can exhaust the fixed slot. Renew evidence for a new slot and test persistent inclusion of nonconflicting amendments. |
 | Reconfiguration | Prove cross-epoch agreement including rollback, test blocked-node recovery and establish aggregate intersection before allowing mixed-era votes. Pinned history replay has no slice-independent externalization shortcut. |
 | Delivery and cost | Demonstrate crash-atomic broadcast, retry under saturation and reserved peer and verification budgets under partitions. Do not assume a proposal bond or guaranteed service for essential peers. Measure signed governance rounds, bandwidth and CPU separately from block rounds. |
-| Correlated control | Review common hosts, operators, releases and custody at admission and rotation. Manifest hash validation cannot establish independence (`crates/node/src/consensus_artifacts.rs:4817-4871`). |
+| Correlated control | Review common hosts, operators, releases and custody at admission and rotation. Manifest hash validation cannot establish independence (`crates/node/src/consensus_artifacts.rs:5164-5218`). |
+
+## Which evidence survives a view change?
+
+For a payment, verify both phases for the exact block. The regression
+`four_nodes_require_prepare_and_precommit_qcs_for_exact_block` in
+`crates/node/src/consensus_v2_finality.rs` exercises `verify_consensus_v2_commit_for_block`.
+A governance certificate cannot replace a missing block quorum.
+
+**Wire version and roster size.** The byte counts above describe version 1.
+`CompactVoteDecodePolicy::for_profile` in `crates/types/src/compact_vote.rs`
+selects v1 before the v2 gate. V2 inserts one profile byte, giving
+`55 + k × (5 + s)` bytes and decoder ceilings of 35 on the root profile and
+64 on legacy. A 17-vote ML-DSA-87 set thus occupies 78,799 bytes.
+`ValidatorProfileLimits::resolve_from_schedule` in `crates/types/src/validator_profile.rs`
+checks gate dependencies. The root active roster still has a seven or 25 member limit.
+See `profile_cap_changes_only_at_v2`, `codec_size_delta` and `independent_roster_and_council_limits`.
+Both encodings preserve individual signatures and QC ancestry. The ordering adapter in `crates/ordering_fast/src/consensus_v2/compact.rs` calls `from_signatures`. Automatic v2 selection on that path is **SPEC ONLY / NOT YET IMPLEMENTED**.
+
+**Crash evidence.** In `crates/node/src/consensus_v2_store.rs`,
+`consensus_v2_timeout_vote_once` authenticates a saved vote against the safety record
+and QC graph. On a fresh vote it writes the mark, signs, then writes the vote file.
+The same-view exclusion survives an interruption between writes, but the mark alone
+cannot be retransmitted. `crates/node/tests/validator_loop_crash_restart_recovery.rs`
+includes `c3_locked_pre_reproposal_and_c4_timeout_qc_recovery` and
+`c7_simultaneous_f_kills_quorum_loss_and_full_restore`. These are particular schedules.
+They do not prove termination after arbitrary crashes, permanent committee loss or
+unavailable proposal data.
+
+## Appendix: Academic Literature & Standards
+
+1. [Cobalt: BFT Governance in Open Networks](https://arxiv.org/pdf/1802.07240) — Ethan MacBrough (2018).
+2. [Practical Byzantine Fault Tolerance (PBFT)](https://www.usenix.org/conference/osdi-99/practical-byzantine-fault-tolerance) — Miguel Castro, Barbara Liskov (1999).
+3. [HotStuff: BFT Consensus with Linearity and Responsiveness](https://arxiv.org/pdf/1803.05069) — Maofan Yin, Dahlia Malkhi, Michael K. Reiter, Guy Golan Gueta, Ittai Abraham (2019).
+4. [The Stellar Consensus Protocol: A Federated Model for Internet-level Consensus](https://www.stellar.org/papers/stellar-consensus-protocol.pdf) — David Mazieres (2015).
+
+| Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| 1. Reliable broadcast and randomized agreement depend on support and coin assumptions. | Governance checks staged evidence and ratifies at designated heights. | `crates/consensus_cobalt/src/trust_graph_governance.rs` · `verify_nonuniform_governance_certificate` | No live common coin or independent rescue of a halted block committee. Withholding can miss the slot. |
+| 2. Replicas carry prepared evidence across leader changes. | A new view uses signed timeouts and referenced Prepare QCs. | `crates/node/src/consensus_v2_store.rs` · `consensus_v2_timeout_certificate_high_qcs` | The evidence can grow with distinct QCs. A reference alone supplies no batch. |
+| 3. Safe voting respects a lock and a justified higher view. | Prepare and Precommit authenticate the proposed block in two phases. | `crates/ordering_fast/src/consensus_v2.rs` · `verify_consensus_v2_proposal_evidence`, `highest_timeout_qc_merge_same_block` | Neither three-chain responsiveness nor progress through a lone lock follows from merging signer subsets. |
+| 4. Quorum intersection depends on the actual trust sets. | The witness checker tests a bounded cover, including honest overlap across transitions. | `crates/consensus_cobalt/src/trust_graph_governance.rs` · `verify_cobalt_safety_witness` and `crates/consensus_cobalt/src/tests.rs` · `cobalt_safety_witness_rejects_rotation_without_honest_quorum_overlap` | A passing example cannot certify every reachable graph, mandatory admission, recovery of befouled nodes or a sequence of rollbacks. |

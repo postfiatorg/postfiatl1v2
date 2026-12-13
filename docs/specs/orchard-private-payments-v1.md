@@ -1,6 +1,6 @@
 # Orchard private payments v1
 
-**Baseline Commit: c845b0632**
+**Baseline Commit: db159c4e1**
 
 **Component** `orchard` · **Scope** Testnet-1 source and historical replay · **Status** Independent review open
 
@@ -8,7 +8,7 @@ A native payment proves an upstream Orchard bundle and accounts for its **net** 
 AssetOrchard swap proves a **permutation of two whole notes** at a public ratio. A private asset
 withdrawal hides which note was spent while publishing the asset, amount and destination. Each
 path has its own authorization and disclosure rules. See `crates/privacy_orchard/src/verify.rs:1886-1913`, `crates/privacy_orchard/src/asset_orchard_circuit.rs:1101-1115`
-and `crates/types/src/shielded_bridge_governance.rs:670-693`.
+and `crates/types/src/shielded_bridge_governance.rs:680-703`.
 
 **Must** describes an enforced check at the cited boundary. Wallet behavior describes the named
 builder. Repository citations refer to this commit. Versioned crate paths identify external
@@ -21,7 +21,7 @@ front of upstream Orchard. `crates/privacy_orchard/src/lib.rs:1-4`, `crates/priv
 `ShieldedActionBatch` contains `batch_id`, `atomic` (default false) and an ordered `actions`
 vector. The JSON discriminant is `kind`. The node recomputes the chain-bound batch ID under
 `postfiat.shielded_action_batch.v1` or `postfiat.shielded_action_batch.atomic.v2` with the
-`shielded` label. `crates/types/src/shielded_bridge_governance.rs:749-795`, `crates/node/src/consensus_artifacts.rs:2346-2380`.
+`shielded` label. `crates/types/src/shielded_bridge_governance.rs:759-805`, `crates/node/src/consensus_artifacts.rs:2591-2634`.
 
 | Wire kind | Public payload | Source |
 | --- | --- | --- |
@@ -30,40 +30,40 @@ vector. The JSON discriminant is `kind`. The node recomputes the chain-bound bat
 | `orchard_withdraw_v1` | Bundle JSON, `to`, amount, fee, policy ID, disclosure hash | `crates/types/src/shielded_bridge_governance.rs:548-555` |
 | `asset_orchard_ingress_v2` | Signed burn, pool, asset ID, amount, output commitment, encrypted output, optional opening | `crates/types/src/shielded_bridge_governance.rs:607-625` |
 | `shielded_swap_v1` | `swap_json` carries the typed swap, including accounting records and pricing claim | `crates/types/src/shielded_bridge_governance.rs:567-571`, `crates/privacy_orchard/src/asset_orchard.rs:1061-1102` |
-| `asset_orchard_egress_v1` | Disclosed note, commitment, destination, amount, keys and authorization | `crates/types/src/shielded_bridge_governance.rs:653-667` |
-| `asset_orchard_private_egress_v1` | Exit terms, domain, spend fields, binding, proof and signature | `crates/types/src/shielded_bridge_governance.rs:670-693` |
-| `asset_orchard_private_primary_issue_v1` and `asset_orchard_private_primary_redeem_v1` | Route, party, reservation, epochs, policy, quantities, expiry, input spend and encrypted output with validity evidence | `crates/types/src/shielded_bridge_governance.rs:695-748` |
+| `asset_orchard_egress_v1` | Disclosed note, commitment, destination, amount, keys and authorization | `crates/types/src/shielded_bridge_governance.rs:663-677` |
+| `asset_orchard_private_egress_v1` | Exit terms, domain, spend fields, binding, proof and signature | `crates/types/src/shielded_bridge_governance.rs:680-703` |
+| `asset_orchard_private_primary_issue_v1` and `asset_orchard_private_primary_redeem_v1` | Route, party, reservation, epochs, policy, quantities, expiry, input spend and encrypted output with validity evidence | `crates/types/src/shielded_bridge_governance.rs:705-758` |
 
 Legacy cleartext mint, spend and `asset_orchard_ingress_v1` are refused for live use. Historical
-ingress signs a different tuple containing the full note when delivery applies. `crates/node/src/consensus_artifacts.rs:2410-2427`,
-`crates/node/src/execution_actions.rs:5653-5677`, `crates/types/src/shielded_bridge_governance.rs:627-635`.
+ingress signs a different tuple containing the full note when delivery applies. `crates/node/src/consensus_artifacts.rs:2664-2681`,
+`crates/node/src/execution_actions.rs:6006-6030`, `crates/types/src/shielded_bridge_governance.rs:627-643`.
 
 ### Pool identity and state
 
 `ShieldedState.orchard` is one optional
 `OrchardPoolState`. The native builder defaults to `orchard-v1`. AssetOrchard requires
 `asset-orchard-v1`. Once the slot exists, applying a different pool ID fails. The two APIs share this slot. `crates/types/src/shielded_bridge_governance.rs:350-360`, `crates/node/src/lifecycle_queries.rs:64`,
-`crates/node/src/orchard_policy_actions.rs:857-866`, `crates/privacy_orchard/src/asset_orchard.rs:18-22`, `crates/node/src/orchard_state_application.rs:78-90`
+`crates/node/src/orchard_policy_actions.rs:858-867`, `crates/privacy_orchard/src/asset_orchard.rs:18-22`, `crates/node/src/orchard_state_application.rs:78-90`
 and `crates/node/src/orchard_state_application.rs:1553-1564`.
 
 | Persistent field | Meaning and checks | Source |
 | --- | --- | --- |
-| `nullifiers` | Vector with set semantics. Membership is a linear equality check. State verification rejects duplicates. | `crates/types/src/shielded_bridge_governance.rs:392-395`, `crates/types/src/shielded_bridge_governance.rs:438-440`, `crates/node/src/shielded_batch_actions.rs:2230-2242` |
-| `output_commitments`, `frontier_cache` | Ordered leaves and optional incremental-tree cache. Output commitments must be unique. | `crates/node/src/shielded_batch_actions.rs:2243-2265`, `crates/node/src/orchard_state_application.rs:2473-2537` |
-| `encrypted_outputs`, `asset_orchard_outputs` | Native ciphertext components versus typed commitment/ciphertext records. The state checker reconciles record counts and leaf membership. | `crates/types/src/shielded_bridge_governance.rs:454-481`, `crates/node/src/shielded_batch_actions.rs:2256-2330` |
-| `root_history`, `accepted_anchors` | Records of root and output count versus distinct anchors used by accepted actions. | `crates/types/src/shielded_bridge_governance.rs:405-407`, `crates/node/src/shielded_batch_actions.rs:2371-2397` |
+| `nullifiers` | Vector with set semantics. Membership is a linear equality check. State verification rejects duplicates. | `crates/types/src/shielded_bridge_governance.rs:392-395`, `crates/types/src/shielded_bridge_governance.rs:438-440`, `crates/node/src/shielded_batch_actions.rs:2398-2410` |
+| `output_commitments`, `frontier_cache` | Ordered leaves and optional incremental-tree cache. Output commitments must be unique. | `crates/node/src/shielded_batch_actions.rs:2411-2433`, `crates/node/src/orchard_state_application.rs:2476-2540` |
+| `encrypted_outputs`, `asset_orchard_outputs` | Native ciphertext components versus typed commitment/ciphertext records. The state checker reconciles record counts and leaf membership. | `crates/types/src/shielded_bridge_governance.rs:454-481`, `crates/node/src/shielded_batch_actions.rs:2424-2498` |
+| `root_history`, `accepted_anchors` | Records of root and output count versus distinct anchors used by accepted actions. | `crates/types/src/shielded_bridge_governance.rs:405-407`, `crates/node/src/shielded_batch_actions.rs:2539-2565` |
 | `value_balance_total`, `turnstile_deposit_total`, `fee_burn_total`, `withdraw_total` | Signed native net balance and three unsigned cumulative counters. | `crates/types/src/shielded_bridge_governance.rs:408-415` |
-| `asset_orchard_balances` | Issued-asset accounting by asset ID, separate from native PFT counters. | `crates/types/src/shielded_bridge_governance.rs:399-404`, `crates/node/src/shielded_batch_actions.rs:2398-2450` |
+| `asset_orchard_balances` | Issued-asset accounting by asset ID, separate from native PFT counters. | `crates/types/src/shielded_bridge_governance.rs:399-404`, `crates/node/src/shielded_batch_actions.rs:2566-2618` |
 
 **Anchor retention.** With no pool the native anchor must equal the empty root. With history, any
 recorded root qualifies. With an empty history the fallback is the empty root for zero leaves,
 otherwise the current root. Initialization records the starting root. Apply appends a record when
 the latest root changes. The tree uses upstream `MerkleHashOrchard` at depth 32. `crates/node/src/orchard_state_application.rs:125-138`,
-`crates/node/src/orchard_state_application.rs:2370-2381`, `crates/node/src/orchard_state_application.rs:2444-2471`, `crates/privacy_orchard/src/verify.rs:55`,
+`crates/node/src/orchard_state_application.rs:2373-2384`, `crates/node/src/orchard_state_application.rs:2447-2474`, `crates/privacy_orchard/src/verify.rs:55`,
 `crates/privacy_orchard/src/verify.rs:2602-2650`, `orchard-0.14.0/src/constants.rs:14`.
 
 Persisted state with leaves must have history. Roots must be unique, counts must be nondecreasing
-and each root must match its prefix of leaves. The final count must cover every leaf. `crates/node/src/shielded_batch_actions.rs:2487-2566`.
+and each root must match its prefix of leaves. The final count must cover every leaf. `crates/node/src/shielded_batch_actions.rs:2655-2734`.
 
 The reported default is **50,000 roots**. The application functions above neither evict at that
 count nor measure age in blocks. A wallet must check actual membership. A retained anchor never
@@ -75,22 +75,22 @@ permits reuse of a spent nullifier. `crates/node/src/lifecycle_queries.rs:70-72`
 | Boundary | Enforced rule | Source |
 | --- | --- | --- |
 | Native bundle | 1–8 Actions per bundle with production context. One proof covers all Actions. | `crates/privacy_orchard/src/verify.rs:57`, `crates/privacy_orchard/src/verify.rs:120-160`, `crates/privacy_orchard/src/verify.rs:1894-1912`, `crates/privacy_orchard/src/verify.rs:2072-2089` |
-| Native action JSON | At most 8 MiB at node execution. The SDK's RPC action JSON limit is 48 KiB. | `crates/node/src/lifecycle_queries.rs:102`, `crates/node/src/execution_actions.rs:5780-5795`, `crates/rpc_sdk/src/protocol_requests.rs:261` |
+| Native action JSON | At most 8 MiB at node execution. The SDK's RPC action JSON limit is 48 KiB. | `crates/node/src/lifecycle_queries.rs:102`, `crates/node/src/execution_actions.rs:6133-6148`, `crates/rpc_sdk/src/protocol_requests.rs:272` |
 | Proof and ciphertext wrappers | Native and asset proof ceiling 1,048,576 bytes. Ciphertext bound 4,096 bytes. Native components have tighter exact lengths. | `crates/privacy_orchard/src/types.rs:12-18`, `crates/privacy_orchard/src/asset_orchard.rs:166-175` |
-| Atomic shielded batch containing Orchard | 1–3 outer actions. The all-PQ branch has its own limit. | `crates/node/src/consensus_artifacts.rs:2099-2108`, `crates/node/src/consensus_artifacts.rs:2354-2362` |
-| Root-account block work | Embedded funding and burn signatures count toward account verification units alongside anchored effects. Genesis overrides the 4,096-unit default. | `crates/node/src/consensus_artifacts.rs:2318-2353`, `crates/node/src/account_block_budget.rs:8-16`, `crates/node/src/account_block_budget.rs:122-129`, `crates/node/src/account_block_budget.rs:138-158`, `crates/types/src/root_accounts.rs:55` |
+| Atomic shielded batch containing Orchard | 1–3 outer actions. The all-PQ branch has its own limit. | `crates/node/src/consensus_artifacts.rs:2103-2112`, `crates/node/src/consensus_artifacts.rs:2595-2616` |
+| Root-account block work | Embedded funding and burn signatures count toward account verification units alongside anchored effects. Genesis overrides the 4,096-unit default. | `crates/node/src/consensus_artifacts.rs:2563-2608`, `crates/node/src/account_block_budget.rs:8-16`, `crates/node/src/account_block_budget.rs:122-129`, `crates/node/src/account_block_budget.rs:138-158`, `crates/types/src/root_accounts.rs:55` |
 
 **Block proof budget.** The batch check applies its count test only when `atomic` is true.
 Ordinary execution iterates the selected range. These paths specify no independent block-wide
 Orchard proof count or aggregate inner-Action ceiling. Account verification units meter
 signatures. An operator report explicitly marks in-process verifier timeout and concurrency
-enforcement false. None of these figures implies a swap rate. `crates/node/src/consensus_artifacts.rs:2346-2380`, `crates/node/src/execution_actions.rs:5201-5219`,
-`crates/node/src/execution_actions.rs:5485-5490`, `crates/node/src/orchard_policy_actions.rs:108-121`.
+enforcement false. None of these figures implies a swap rate. `crates/node/src/consensus_artifacts.rs:2591-2634`, `crates/node/src/execution_actions.rs:5532-5551`,
+`crates/node/src/execution_actions.rs:5834-5860`, `crates/node/src/orchard_policy_actions.rs:108-121`.
 
 Atomic execution requires activation. It uses trial ledger and shielded state and publishes both
 only if all receipts succeed. Otherwise a would-be success becomes `atomic_batch_aborted`. An
 Orchard pause rejects the shielded range with `orchard_pool_paused` except for an isolated atomic
-batch of PQ payments. `crates/node/src/execution_actions.rs:5216-5269`, `crates/node/src/execution_actions.rs:5461-5483`.
+batch of PQ payments. `crates/node/src/execution_actions.rs:5548-5602`, `crates/node/src/execution_actions.rs:5810-5832`.
 
 ## Circuit & Verification Parameters
 
@@ -158,7 +158,7 @@ Let `S` be the governed `asset_orchard_sound_circuits_v1_activation_height`. The
 `asset_orchard.swap.pricing_bound.` and `asset_orchard.private_egress.`. The proof system is
 `postfiat.privacy.asset-orchard-halo2.v1`. The swap schema is
 `postfiat-asset-orchard-swap-action-v2` and the action version is 1. `crates/privacy_orchard/src/asset_orchard.rs:18-46`,
-`crates/privacy_orchard/src/asset_orchard.rs:156-164`, `crates/node/src/execution_actions.rs:965-970`, `crates/execution/src/nft_escrow_asset_execution.rs:1589-1606`.
+`crates/privacy_orchard/src/asset_orchard.rs:156-164`, `crates/node/src/execution_actions.rs:965-970`, `crates/execution/src/nft_escrow_asset_execution.rs:1648-1665`.
 
 | Inclusion height and verifier policy | Swap | Private egress | Primary | Source |
 | --- | --- | --- | --- | --- |
@@ -169,8 +169,8 @@ Let `S` be the governed `asset_orchard_sound_circuits_v1_activation_height`. The
 Two exceptions require archive replay and a listed `postfiat-wan-devnet-2` height and batch ID.
 Pre-pricing swaps have separate application logic. Pre-repin exits use the recorded anchor and
 nullifier directly. The generic `ShieldedSwapAction` fallback returns
-`shielded_swap_proof_verifier_unimplemented`. `crates/node/src/execution_actions.rs:6416-6433`, `crates/node/src/block_replay_wallet.rs:1045-1069`,
-`crates/node/src/execution_actions.rs:6648-6709`, `crates/node/src/execution_actions.rs:6256-6271`, `crates/node/src/orchard_state_application.rs:1820-1842`,
+`shielded_swap_proof_verifier_unimplemented`. `crates/node/src/execution_actions.rs:6769-6786`, `crates/node/src/block_replay_wallet.rs:1148-1172`,
+`crates/node/src/execution_actions.rs:7001-7062`, `crates/node/src/execution_actions.rs:6609-6624`, `crates/node/src/orchard_state_application.rs:1820-1842`,
 `crates/privacy_orchard/src/verify.rs:1519-1528`.
 
 The shared Vesta parameter artifact must be 2,097,220 bytes with a little-endian `k=15` header,
@@ -227,14 +227,14 @@ Let `D` be the earliest genesis or governed `orchard_deposit_binding_v1_activati
 `I` the corresponding `orchard_ingress_binding_v1_activation_height`. Evaluate both at
 **inclusion height**. `Genesis::for_new_chain` sets `D=1`. Historical constructors can leave it
 unset. The first switch binds the payer's intent. The second lets validators recompute what an
-asset burn put into the tree. `crates/types/src/core_chain.rs:529-542`, `crates/types/src/core_chain.rs:576-588`, `crates/types/src/core_chain.rs:650-677`,
-`crates/execution/src/nft_escrow_asset_execution.rs:1535-1551`.
+asset burn put into the tree. `crates/types/src/core_chain.rs:535-548`, `crates/types/src/core_chain.rs:609-621`, `crates/types/src/core_chain.rs:683-713`,
+`crates/execution/src/nft_escrow_asset_execution.rs:1594-1610`.
 
 | Funding path | `D` unset or below `D` | At or above `D` | Source |
 | --- | --- | --- | --- |
 | Native deposit on non-root profile | `orchard_deposit_binding` must be absent | Transfer must sign the recomputed bundle digest | `crates/node/src/orchard_state_application.rs:409-465` |
-| Native deposit on root-account profile | Disabled at launch | Disabled at launch | `crates/node/src/orchard_policy_actions.rs:726-732`, `crates/node/src/execution_actions.rs:5917-5925` |
-| Asset ingress on non-root profile | `orchard_delivery` must be absent | Required, SHA3-384 | `crates/node/src/orchard_state_application.rs:1465-1489`, `crates/execution/src/entrypoints.rs:1282-1292` |
+| Native deposit on root-account profile | Disabled at launch | Disabled at launch | `crates/node/src/orchard_policy_actions.rs:726-732`, `crates/node/src/execution_actions.rs:6270-6278` |
+| Asset ingress on non-root profile | `orchard_delivery` must be absent | Required, SHA3-384 | `crates/node/src/orchard_state_application.rs:1465-1489`, `crates/execution/src/entrypoints.rs:1286-1296` |
 | Asset ingress on root-account profile | Required, genesis hash algorithm | Still required, same algorithm | `crates/node/src/orchard_state_application.rs:1473-1485`, `crates/types/src/root_accounts/address.rs:7-41` |
 
 **Native deposit, PR #660 (`8a60bb828`).** The signing order avoids a circular dependency on
@@ -249,12 +249,12 @@ proof bytes.
 3. Compute
    `H(d, JSON([d, chain_id, genesis_hash, protocol_version, pool_id, funding_transfer_id, from, amount, fee, policy_id, disclosure_hash]))`
    using `d = postfiat.privacy.orchard.deposit.external-binding.v1`. Authorize the bundle with
-   this external hash. This direction also applies to legacy funding. `crates/node/src/orchard_policy_actions.rs:834-903`,
-   `crates/node/src/orchard_policy_actions.rs:3448-3469`, `crates/privacy_orchard/src/verify.rs:2306-2327`.
+   this external hash. This direction also applies to legacy funding. `crates/node/src/orchard_policy_actions.rs:835-904`,
+   `crates/node/src/orchard_policy_actions.rs:3450-3471`, `crates/privacy_orchard/src/verify.rs:2306-2327`.
 4. Apply recomputes both applicable bindings. Early, missing or unequal funding digests yield
    `orchard_deposit_binding_not_active`, `orchard_deposit_binding_missing` or
    `orchard_deposit_binding_mismatch`. A standalone bound transfer is refused. `crates/node/src/orchard_state_application.rs:437-464`,
-   `crates/node/src/orchard_state_application.rs:525-557`, `crates/execution/src/entrypoints.rs:531-543`.
+   `crates/node/src/orchard_state_application.rs:525-557`, `crates/execution/src/entrypoints.rs:532-544`.
 
 **Asset ingress.** Let `J` be compact `serde_json` encoding of
 `[pool_id, asset_id, amount, output_commitment, encrypted_output, commitment_opening]`. An absent
@@ -270,25 +270,25 @@ burn suffix      ASCII("postfiat.account.orchard-delivery.v1") || 0x00 || ASCII(
 The dot and hyphen distinguish the two domains. The signed burn already carries owner, issuer,
 asset ID and amount. Execution compares the signed optional digest with the one supplied by the
 paired ingress. A standalone burn has no paired digest. Rejected-fee handling excludes both bound
-funding forms. `crates/types/src/shielded_bridge_governance.rs:607-625`, `crates/types/src/shielded_bridge_governance.rs:637-650`,
-`crates/types/src/transactions_mempool_receipts.rs:578-617`, `crates/node/src/orchard_state_application.rs:1509-1524`, `crates/execution/src/entrypoints.rs:1218-1245`,
-`crates/execution/src/entrypoints.rs:1282-1292`, `crates/execution/src/rejected_fee_claim.rs:270-276`, `crates/execution/src/rejected_fee_claim.rs:372-377`.
+funding forms. `crates/types/src/shielded_bridge_governance.rs:607-625`, `crates/types/src/shielded_bridge_governance.rs:645-660`,
+`crates/types/src/transactions_mempool_receipts.rs:578-617`, `crates/node/src/orchard_state_application.rs:1509-1524`, `crates/execution/src/entrypoints.rs:1220-1247`,
+`crates/execution/src/entrypoints.rs:1286-1296`, `crates/execution/src/rejected_fee_claim.rs:271-277`, `crates/execution/src/rejected_fee_claim.rs:375-380`.
 
 | Opening rule | Unset `I` | Scheduled, below `I` | At or above `I` | Source |
 | --- | --- | --- | --- | --- |
-| Ingress v2 | Refuse an opening | Verify if supplied | Require and verify | `crates/node/src/execution_actions.rs:6053-6085` |
-| Disclosed exit | Historical policy path | Historical policy path | Apply governed exit policy without policy fields | `crates/node/src/execution_actions.rs:6110-6141` |
+| Ingress v2 | Refuse an opening | Verify if supplied | Require and verify | `crates/node/src/execution_actions.rs:6406-6438` |
+| Disclosed exit | Historical policy path | Historical policy path | Apply governed exit policy without policy fields | `crates/node/src/execution_actions.rs:6463-6494` |
 
 The node builder includes an opening as soon as `I` is scheduled. Thus a signature can cover a
 verified opening before `I`, and a required delivery can cover `null` while `I` is unset. Signing
-the tuple alone gives no proof of commitment correctness. `crates/node/src/orchard_policy_actions.rs:1112-1128`, `crates/node/src/execution_actions.rs:6086-6100`.
+the tuple alone gives no proof of commitment correctness. `crates/node/src/orchard_policy_actions.rs:1114-1130`, `crates/node/src/execution_actions.rs:6439-6453`.
 
 ### Wallet and gateway
 
 PR #682 (`797bd1040`) exposes `orchard_delivery_hash` on root-account chains and reports
 effective heights and activation at the finalized tip. Builders consider the next height. At tip
-`D−1`, an inactive tip flag can coexist with mandatory delivery on the next block. `crates/types/src/core_chain.rs:1116-1134`,
-`crates/node/src/lifecycle_queries.rs:1886-1897`, `wallet-proxy/navswap-shielded.js:1335-1423`, `wallet-web/src/lib/shielded-navswap.js:1228-1262`.
+`D−1`, an inactive tip flag can coexist with mandatory delivery on the next block. `crates/types/src/core_chain.rs:1164-1182`,
+`crates/node/src/lifecycle_queries.rs:1882-1893`, `wallet-proxy/navswap-shielded.js:1335-1423`, `wallet-web/src/lib/shielded-navswap.js:1228-1262`.
 
 The r9 changes (`1699e9b97`) distinguish unknown status from positive evidence that binding is
 inactive. On non-root chains the proxy rejects an omitted height in the unscheduled branch. It
@@ -306,7 +306,7 @@ Amounts are integer atoms.
 
 | Operation | Required relation | Accepted effect | Source |
 | --- | --- | --- | --- |
-| Deposit | `A > 0`, `b = −A`, inner fee zero, transfer amount `A + f` to `FEE_COLLECTOR_ADDRESS` | Funding debit includes `t`. Remove `A + f` from the sink, add a deposit event and credit `A` to the shielded budget. Receipt fees are `f + t`. | `crates/node/src/orchard_policy_actions.rs:3527-3545`, `crates/node/src/orchard_state_application.rs:481-526`, `crates/node/src/orchard_state_application.rs:558-605`, `crates/node/src/orchard_state_application.rs:840-914` |
+| Deposit | `A > 0`, `b = −A`, inner fee zero, transfer amount `A + f` to `FEE_COLLECTOR_ADDRESS` | Funding debit includes `t`. Remove `A + f` from the sink, add a deposit event and credit `A` to the shielded budget. Receipt fees are `f + t`. | `crates/node/src/orchard_policy_actions.rs:3529-3547`, `crates/node/src/orchard_state_application.rs:481-526`, `crates/node/src/orchard_state_application.rs:558-605`, `crates/node/src/orchard_state_application.rs:840-914` |
 | Plain bundle, zero fee | `b ≤ 0` | Zero net flow or consume `−b` from unused target-pool deposit/migration budget. No external debit in this path. | `crates/node/src/orchard_state_application.rs:1-36`, `crates/node/src/orchard_state_application.rs:140-186`, `crates/node/src/orchard_state_application.rs:308-327` |
 | Private spend, positive fee | `b = f > 0` within issued value and at least the resource minimum | Burn `f` from the pool. The one-note builder pays the chosen recipient and sends any remainder to change. | `crates/node/src/orchard_state_application.rs:328-381`, `crates/privacy_orchard/src/verify.rs:2353-2456` |
 | Withdrawal | `b = A + f > 0` within issued value, `A > 0`, matching inner and outer fees | Burn `f`, credit `A` to the bound transparent destination after pool acceptance. The builder supports shielded change. | `crates/node/src/orchard_state_application.rs:615-722`, `crates/node/src/orchard_state_application.rs:778-804`, `crates/privacy_orchard/src/verify.rs:2483-2579` |
@@ -314,21 +314,21 @@ Amounts are integer atoms.
 For a deposit, execution checks the transfer domain, signature, next sequence, minimum transfer
 fee, funds and reserve. The node rejects a repeated turnstile event. It applies the transfer and
 pool update on copies and verifies the resulting state before publishing it. This pairing also
-holds in a non-atomic outer batch. `crates/execution/src/entrypoints.rs:458-503`, `crates/execution/src/entrypoints.rs:563-626`, `crates/execution/src/entrypoints.rs:653-742`,
+holds in a non-atomic outer batch. `crates/execution/src/entrypoints.rs:459-504`, `crates/execution/src/entrypoints.rs:564-627`, `crates/execution/src/entrypoints.rs:654-743`,
 `crates/node/src/orchard_state_application.rs:825-914`.
 
 Native policies are `postfiat.orchard.deposit.v1` and `postfiat.orchard.withdraw.v1`. Their
 disclosure strings can be empty or 96 hex characters. The withdrawal external hash uses
 `d = postfiat.privacy.orchard.withdraw.external-binding.v1` and
 `H(d, JSON([d, chain_id, genesis_hash, protocol_version, pool_id, to, amount, fee, policy_id, disclosure_hash]))`.
-Root chains require a canonical root destination. `crates/node/src/lifecycle_queries.rs:65-66`, `crates/node/src/orchard_policy_actions.rs:3409-3435`,
-`crates/node/src/orchard_policy_actions.rs:4064-4124`, `crates/node/src/orchard_state_application.rs:615-656`.
+Root chains require a canonical root destination. `crates/node/src/lifecycle_queries.rs:65-66`, `crates/node/src/orchard_policy_actions.rs:3411-3437`,
+`crates/node/src/orchard_policy_actions.rs:4066-4126`, `crates/node/src/orchard_state_application.rs:615-656`.
 
 The resource minimum is `max(2, ceil(weight / 1,048,576))`. Weight counts identifier lengths,
 fixed header fields, optional binding, proof, signatures, commitments, keys and ciphertext
 components including the repeated `cmx` and any compact bytes. Deposits charge the resource fee
 outside the bundle. Withdrawals add 10 for a new account and require the recipient's resulting
-balance to reach the reserve of 10. `crates/node/src/lifecycle_queries.rs:67-69`, `crates/node/src/orchard_state_application.rs:2301-2368`,
+balance to reach the reserve of 10. `crates/node/src/lifecycle_queries.rs:67-69`, `crates/node/src/orchard_state_application.rs:2304-2371`,
 `crates/node/src/orchard_state_application.rs:569-581`, `crates/node/src/orchard_state_application.rs:691-776`, `crates/execution/src/entrypoints.rs:142-143`.
 
 Every accepted native bundle appends its nullifiers, commitments and ciphertext records,
@@ -419,21 +419,21 @@ commitment and equality to the regenerated note. Sharing that seed for reporting
 material. Seed reuse also repeats the recipient points. The CLI defaults to 32 random bytes,
 warns on explicit input and tracks seed reuse in process. `crates/privacy_orchard/src/asset_orchard.rs:723-781`,
 `crates/privacy_orchard/src/asset_orchard_note_encryption.rs:138-188`, `crates/privacy_orchard/src/asset_orchard_note_encryption.rs:205-252`,
-`crates/node/src/orchard_policy_actions.rs:941-985`, `crates/node/src/orchard_policy_actions.rs:1077-1101`.
+`crates/node/src/orchard_policy_actions.rs:942-986`, `crates/node/src/orchard_policy_actions.rs:1079-1103`.
 
 ### Asset ingress transition
 
 1. Check pool, 96-hex asset ID, nonzero amount, canonical commitment, ciphertext bound and magic.
    Burn kind, source/owner, asset and amount must agree. This check cannot establish successful
-   recipient decryption. `crates/types/src/core_chain.rs:331`, `crates/node/src/orchard_policy_actions.rs:3619-3681`.
+   recipient decryption. `crates/types/src/core_chain.rs:331`, `crates/node/src/orchard_policy_actions.rs:3621-3683`.
 2. Apply the `I` rule. For an opening, parse the points, fields and scalar, derive the tag from
    the public asset and recompute `cmx` using the public amount and local pool domain. Missing,
    malformed or mismatched required openings fail. This step is a public recomputation with no
-   Halo2 ingress proof. `crates/node/src/orchard_policy_actions.rs:3683-3771`, `crates/privacy_orchard/src/asset_orchard.rs:608-645`.
+   Halo2 ingress proof. `crates/node/src/orchard_policy_actions.rs:3685-3773`, `crates/privacy_orchard/src/asset_orchard.rs:608-645`.
 3. Check pool identity, duplicate commitment and the active `ShieldedEntry` asset gate. Execute
    the signed burn with the expected delivery in a trial ledger. For applicable Solana exit
    series the accounting delta includes the paired credit. `crates/node/src/orchard_state_application.rs:1553-1625`,
-   `crates/execution/src/issued_asset_ledger_helpers.rs:791-826`, `crates/execution/src/entrypoints.rs:1218-1245`, `crates/execution/src/entrypoints.rs:1544-1557`.
+   `crates/execution/src/issued_asset_ledger_helpers.rs:810-846`, `crates/execution/src/entrypoints.rs:1220-1247`, `crates/execution/src/entrypoints.rs:1569-1582`.
 4. Append the leaf and encrypted record, increment ingress and live totals, update the root and
    verify state. Commit both copies and carry the burn receipt's fee accounting forward. No spend
    nullifier is added. `crates/node/src/orchard_state_application.rs:1627-1669`, `crates/node/src/orchard_state_application.rs:1361-1405`.
@@ -523,29 +523,29 @@ arithmetic. Reject halted policies or differing epochs, packets, bands or tag pa
 
 | Pricing branch | Ledger evidence required | Source |
 | --- | --- | --- |
-| NAV | Resolve the NAV base, quote and profile. Use finalized NAV per unit over 1,000,000 below height 608 and 100,000,000 thereafter. Governed enforcement additionally requires a settlement route, `at_nav_with_band` and freshness under the governed or profile age bound when present. | `crates/node/src/execution_actions.rs:6720-6728`, `crates/types/src/core_chain.rs:136-141`, `crates/node/src/execution_actions.rs:6898-6903`, `crates/node/src/execution_actions.rs:6943-7005`, `crates/node/src/execution_actions.rs:7010-7077`, `crates/node/src/asset_orchard_pricing_reads.rs:18` |
-| `negotiated` | Exactly one active matching FX fix, zero fee, matching pair and policy, one active reservation for packet and action binding, and remaining fill capacity. | `crates/node/src/execution_actions.rs:6788-6896` |
+| NAV | Resolve the NAV base, quote and profile. Use finalized NAV per unit over 1,000,000 below height 608 and 100,000,000 thereafter. Governed enforcement additionally requires a settlement route, `at_nav_with_band` and freshness under the governed or profile age bound when present. | `crates/node/src/execution_actions.rs:7073-7081`, `crates/types/src/core_chain.rs:136-141`, `crates/node/src/execution_actions.rs:7251-7256`, `crates/node/src/execution_actions.rs:7296-7358`, `crates/node/src/execution_actions.rs:7363-7430`, `crates/node/src/asset_orchard_pricing_reads.rs:18` |
+| `negotiated` | Exactly one active matching FX fix, zero fee, matching pair and policy, one active reservation for packet and action binding, and remaining fill capacity. | `crates/node/src/execution_actions.rs:7141-7249` |
 
 After pricing, check pool, anchor and uniqueness. Append two nullifiers, two commitments and
 their ciphertexts and update the root without changing per-asset live totals. Restore prior
 shielded state on apply or verification error. Only an accepted negotiated swap advances the fill
-count and marks its reservation filled. `crates/node/src/orchard_state_application.rs:1109-1228`, `crates/node/src/execution_actions.rs:6594-6645`,
-`crates/node/src/execution_actions.rs:7079-7093`.
+count and marks its reservation filled. `crates/node/src/orchard_state_application.rs:1109-1228`, `crates/node/src/execution_actions.rs:6947-6998`,
+`crates/node/src/execution_actions.rs:7432-7446`.
 
 ### Asset egress and disclosure
 
 **Compliance boundary.** When the asset gate is active, entry checks the sender and exit
 checks the recipient. Both require `Allow`. Return-only, hold and reject outcomes refuse
 the movement. The separate shielded predicate registry exists as a schema and fixtures.
-`crates/execution/src/issued_asset_ledger_helpers.rs:791-826`,
-`crates/execution/src/issued_asset_ledger_helpers.rs:844-888`, `docs/privacy/shielded-asset-predicates.md:8-10`.
+`crates/execution/src/issued_asset_ledger_helpers.rs:810-846`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:864-909`, `docs/privacy/shielded-asset-predicates.md:8-10`.
 
 **Private exit.** First resolve the latest effective policy for the asset, breaking height ties
 by later amendment. An active record requires exact `policy_id` and `disclosure_hash` equality.
 After global activation an asset without a record fails with
 `asset_orchard_egress_policy_not_governed`. A record accepts a nonzero 48-byte lowercase hex
-schema hash and a 1–31 byte policy ID in `[a-z0-9._-]`. `crates/types/src/shielded_bridge_governance.rs:249-265`, `crates/types/src/shielded_bridge_governance.rs:3085-3112`,
-`crates/types/src/shielded_bridge_governance.rs:3138-3154`, `crates/node/src/execution_actions.rs:6159-6196`, `crates/node/src/execution_actions.rs:6229-6255`.
+schema hash and a 1–31 byte policy ID in `[a-z0-9._-]`. `crates/types/src/shielded_bridge_governance.rs:251-267`, `crates/types/src/shielded_bridge_governance.rs:3174-3201`,
+`crates/types/src/shielded_bridge_governance.rs:3229-3249`, `crates/node/src/execution_actions.rs:6512-6549`, `crates/node/src/execution_actions.rs:6582-6608`.
 
 The [disclosure schema](asset-orchard-private-egress-disclosure-schema-v1.md) uses
 `H("postfiat.asset_orchard.private_egress.disclosure.v1", canonical_fixture_bytes)`. The pinned
@@ -561,37 +561,37 @@ uses `P` under `postfiat.asset_orchard.private_egress.exit_binding.v1` on protoc
 chain, genesis, protocol version, pool domain, destination, asset ID, amount, fee, policy and
 disclosure hash. The verifier recomputes that binding and checks the randomized spend signature
 and one pinned proof. The signature uses `postfiat.asset_orchard.private_egress.sighash.v1` and
-SHA3-256. `crates/node/src/orchard_policy_actions.rs:3924-3975`, `crates/privacy_orchard/src/asset_orchard.rs:203-205`,
+SHA3-256. `crates/node/src/orchard_policy_actions.rs:3926-3977`, `crates/privacy_orchard/src/asset_orchard.rs:203-205`,
 `crates/privacy_orchard/src/asset_orchard.rs:2953-3002`, `crates/privacy_orchard/src/asset_orchard.rs:3387-3423`, `crates/privacy_orchard/src/verify.rs:1396-1498`.
 
 The proof binds the full note value to the public amount. Apply checks the retained anchor and
 fresh nullifier, credits the public issued balance subject to the active `ShieldedExit` asset
 gate and trustline rules, debits the asset pool and records the nullifier. There is no change
 leaf. The private payload omits the input commitment, position, opening, `nk` and spend key. `crates/privacy_orchard/src/asset_orchard_circuit.rs:877-940`,
-`crates/types/src/shielded_bridge_governance.rs:670-693`, `crates/execution/src/issued_asset_ledger_helpers.rs:844-912`,
+`crates/types/src/shielded_bridge_governance.rs:680-703`, `crates/execution/src/issued_asset_ledger_helpers.rs:864-938`,
 `crates/node/src/orchard_state_application.rs:1882-1998`.
 
 **Disclosed exit.** This path publishes the commitment, opening, `nk`, `rivk`, verification key
 and randomizer. It checks authorization and actual commitment membership directly. It credits the
 destination, debits live value and nullifies. From `I`, the absence of policy fields precludes
-satisfying an active asset record. `crates/types/src/shielded_bridge_governance.rs:653-667`, `crates/node/src/orchard_policy_actions.rs:3862-3922`,
-`crates/node/src/orchard_state_application.rs:1680-1773`, `crates/node/src/execution_actions.rs:6110-6137`.
+satisfying an active asset record. `crates/types/src/shielded_bridge_governance.rs:663-677`, `crates/node/src/orchard_policy_actions.rs:3864-3924`,
+`crates/node/src/orchard_state_application.rs:1680-1773`, `crates/node/src/execution_actions.rs:6463-6490`.
 
 **Private primary issue and redeem.** These use two one-note proofs. The outer spend consumes
 settlement for issue or NAV for redeem. The inner validity proof uses the new commitment's
 singleton anchor. The route checks policy, expiry, capacity and price. B23-enabled routes refuse
 private redemption. Successful application updates route state, debits the input asset, credits
 the other asset, records the outer nullifier and appends the encrypted output and root together. `crates/privacy_orchard/src/verify.rs:1217-1298`,
-`crates/execution/src/nav_vault_asset_execution.rs:5746-5838`, `crates/execution/src/nav_vault_asset_execution.rs:5953-6038`,
-`crates/node/src/orchard_state_application.rs:2101-2183`, `crates/node/src/orchard_state_application.rs:2184-2290`.
+`crates/execution/src/nav_vault_asset_execution.rs:5774-5878`, `crates/execution/src/nav_vault_asset_execution.rs:5993-6102`,
+`crates/node/src/orchard_state_application.rs:2101-2183`, `crates/node/src/orchard_state_application.rs:2184-2293`.
 
 ## Turnstile & Privacy Invariants
 
 | Invariant | Enforced relationship | Source |
 | --- | --- | --- |
-| Native backing | `issued = −value_balance_total ≥ 0`. `turnstile_deposit_total = issued + fee_burn_total + withdraw_total`. Checked arithmetic rejects overflow. | `crates/node/src/orchard_state_application.rs:2434-2442`, `crates/node/src/shielded_batch_actions.rs:2451-2473` |
-| Native deposit budget | Cumulative deposits cannot exceed migration plus deposit events targeting this pool. Apply includes the pending deposit exactly once. The general turnstile summary reports totals across events. | `crates/node/src/orchard_state_application.rs:140-186`, `crates/node/src/orchard_state_application.rs:2401-2432`, `crates/node/src/shielded_batch_actions.rs:2474-2485`, `crates/privacy/src/lib.rs:361-387` |
-| Issued assets | Sorted unique IDs, each with `live_total = ingress_total − egress_total ≥ 0`. A debit beyond that asset's balance fails even if another asset has surplus. | `crates/types/src/shielded_bridge_governance.rs:483-488`, `crates/node/src/orchard_state_application.rs:1407-1451`, `crates/node/src/shielded_batch_actions.rs:2398-2449` |
+| Native backing | `issued = −value_balance_total ≥ 0`. `turnstile_deposit_total = issued + fee_burn_total + withdraw_total`. Checked arithmetic rejects overflow. | `crates/node/src/orchard_state_application.rs:2437-2445`, `crates/node/src/shielded_batch_actions.rs:2619-2641` |
+| Native deposit budget | Cumulative deposits cannot exceed migration plus deposit events targeting this pool. Apply includes the pending deposit exactly once. The general turnstile summary reports totals across events. | `crates/node/src/orchard_state_application.rs:140-186`, `crates/node/src/orchard_state_application.rs:2404-2435`, `crates/node/src/shielded_batch_actions.rs:2642-2653`, `crates/privacy/src/lib.rs:361-387` |
+| Issued assets | Sorted unique IDs, each with `live_total = ingress_total − egress_total ≥ 0`. A debit beyond that asset's balance fails even if another asset has surplus. | `crates/types/src/shielded_bridge_governance.rs:483-488`, `crates/node/src/orchard_state_application.rs:1407-1451`, `crates/node/src/shielded_batch_actions.rs:2566-2617` |
 | Public boundary | Native ingress identifies a funder, exits identify recipients, and both disclose amounts. Asset ingress openings expose recipient points and nullifier inputs except `nk`. Anyone with `nk` can derive the spend marker. | `crates/types/src/shielded_bridge_governance.rs:548-565`, `crates/types/src/shielded_bridge_governance.rs:607-625`, `crates/privacy_orchard/src/asset_orchard.rs:2426-2454` |
 | Swap privacy | The action kind, tag pair, price, epoch, packet hash and accounting labels are visible. Known IDs can be retagged for comparison. Hiding leg values gives no guarantee of graph unlinkability. | `crates/privacy_orchard/src/asset_orchard.rs:1061-1102`, `crates/privacy_orchard/src/asset_orchard.rs:2136-2166`, `crates/privacy_orchard/src/asset_orchard.rs:2261-2277` |
 
@@ -602,15 +602,15 @@ the other asset, records the outer nullifier and appends the encrypted output an
 | [Zerocash, 2014/349](https://eprint.iacr.org/2014/349.pdf) | Replace the pairing-based SNARK setup with transparent Halo2 IPA parameters. Retain public turnstiles and nullifier checks. | Removes ceremony risk. Native proof size grows with Action count. Ledger indistinguishability must account for the public flows above. `third_party/halo2_proofs/src/poly/commitment.rs:38-108`, `orchard-0.14.0/src/lib.rs:111-118` |
 | [Halo, 2019/1021](https://eprint.iacr.org/2019/1021) | Use non-recursive Halo2 and verify each proof directly. A native bundle can cover several Actions. | Keeps recursive state and accumulator semantics out of consensus. Replay still pays for individual proofs. `crates/privacy_orchard/src/verify.rs:1907-1912`, `crates/privacy_orchard/src/asset_orchard_action_builders.rs:329-339` |
 | [ZIP 224](https://zips.z.cash/zip-0224) | Reuse upstream native Orchard, adding chain-specific authorization and bound public funding. AssetOrchard uses a typed commitment, Poseidon nullifier and fixed-shape conservation. | Binds local settlement terms and checks whole-note swaps in one proof. Distinct public shapes and new relations require independent review. `crates/privacy_orchard/src/verify.rs:1915-1949`, `crates/privacy_orchard/src/asset_orchard_circuit.rs:1101-1115` |
-| [Draft ZIP 226](https://zips.z.cash/zip-0226) | The draft specifies shielded transfers and burns of custom assets. Issuance is separate. Post Fiat supports bidirectional issued-balance settlement, governed pricing, eligibility and disclosure rules. | Institutions can reconcile issued balances and enforce exit terms. This exposes policy and pricing metadata and constrains eligible movements. `crates/execution/src/issued_asset_ledger_helpers.rs:791-826`, `crates/node/src/execution_actions.rs:6159-6196`, `crates/node/src/orchard_state_application.rs:1932-1992` |
+| [Draft ZIP 226](https://zips.z.cash/zip-0226) | The draft specifies shielded transfers and burns of custom assets. Issuance is separate. Post Fiat supports bidirectional issued-balance settlement, governed pricing, eligibility and disclosure rules. | Institutions can reconcile issued balances and enforce exit terms. This exposes policy and pricing metadata and constrains eligible movements. `crates/execution/src/issued_asset_ledger_helpers.rs:810-846`, `crates/node/src/execution_actions.rs:6512-6549`, `crates/node/src/orchard_state_application.rs:1932-1992` |
 
 **Post-quantum boundary.** Orchard remains classical and depends on discrete-log security. The
 separate `pq-privacy` path uses PFSH02, `pq_payment_v1`, the `PFT-PQ-SHIELDED-POOL-V1`
 identifier, distinct state and Binius verification. The native domain rejects that pool ID. This
 separation permits independent post-quantum work. It gives existing Orchard notes no automatic
 conversion, retroactive confidentiality or quantum-resistant spending guarantee. `crates/types/src/pq_payment.rs:23`, `crates/types/src/shielded_bridge_governance.rs:350-360`,
-`crates/types/src/shielded_bridge_governance.rs:779-782`, `crates/node/src/orchard_policy_actions.rs:3393-3407`, `crates/node/src/consensus_artifacts.rs:2060-2079`,
-`crates/node/src/pq_pool_state.rs:1-22`, `crates/privacy_binius/src/lib.rs:71-100`.
+`crates/types/src/shielded_bridge_governance.rs:789-792`, `crates/node/src/orchard_policy_actions.rs:3395-3409`, `crates/node/src/consensus_artifacts.rs:2064-2083`,
+`crates/node/src/pq_pool_state.rs:1-42`, `crates/privacy_binius/src/lib.rs:72-134`.
 
 ## Test and soundness evidence
 
@@ -648,3 +648,40 @@ above establish no audit verdict. `docs/security/orchard-h-action-binding-audit-
 Cross-proof batching, recursive aggregation and incremental verification remain scaling options.
 No throughput or security claim here assumes them. A migration to post-quantum custody would
 separately need a conservation argument and a disclosure policy for the movement between pools.
+
+## What an auditor can reconstruct
+
+The validator sees an authorized statement and public effects. A wallet may
+know more than the validator. Treat those as separate evidence sources.
+
+| Observation | Supported conclusion | Inference to avoid |
+| --- | --- | --- |
+| A native authorized bundle passes `verify_authorized_bundle` in `crates/privacy_orchard/src/verify.rs` | The bundle passes that verification path. Application still checks state and funding in `crates/node/src/orchard_state_application.rs`. | A valid bundle does not guarantee a fresh nullifier, a funded deposit or outgoing recovery by an auditor. |
+| An asset ingress passes after the binding gate | The opening binds the admitted commitment. Compare both heights in `crates/node/src/tests/asset_orchard_ingress_binding_tests.rs` · `asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before`. | Historical acceptance does not imply the later check. Publishing the opening gives up hiding at entry. |
+| Asset swap accounting balances | `validate_accounting_records` in `crates/privacy_orchard/src/asset_orchard.rs` checks lengths, output correspondence and point sums. `validate_asset_orchard_accounting_record` in `crates/node/src/orchard_state_application.rs` checks format and point parsing. | A signed input label can be linkable without proving membership of that labeled leaf. Never use it alone as a spend graph. |
+| The per-asset counter is sufficient | `debit_asset_orchard_balance` checks the selected asset. See `debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow` in the same ingress test file. | This check gives no global bound on the work to verify a block of proofs. |
+
+The custom builder has access to both parties' signing material. Giving it a
+wallet note or its regeneration seed expands custody. See `crates/privacy_orchard/src/asset_orchard_note_encryption.rs` · `decrypt_asset_orchard_wallet_note` and `recipient_recovers_note_from_chain_ciphertext_without_note_file`. Encryption protects
+the transmitted bytes only. A report-only AssetOrchard key, independent
+two-party proving without a shared secret holder, a hiding ingress proof,
+simultaneous use of both pool variants and a migration that preserves
+historical privacy are **SPEC ONLY / NOT YET IMPLEMENTED**. The quota in
+`crates/execution/src/pq_proof_quota.rs` selects `PqPaymentV1`. It cannot
+serve as an Orchard verifier budget.
+
+## Appendix: Academic Literature & Standards
+
+The entries retain the reference list’s bylines and dates. The current ZIP 226 header lists Vivek Arte among the owners.
+
+1. [ZIP 224: Orchard Shielded Protocol](https://zips.z.cash/zip-0224) — Daira Hopwood, Jack Grigg, Sean Bowe, Kris Nuttycombe, Ying Tong Lai (2022).
+2. [ZIP 226: Transfer and Burn of Zcash Shielded Assets](https://zips.z.cash/zip-0226) — Pablo Kogan, Vive Arteaga, Daira-Emma Hopwood, Jack Grigg (2023).
+3. [Recursive Proof Composition without a Trusted Setup (Halo)](https://eprint.iacr.org/2019/1021) — Sean Bowe, Jack Grigg, Daira Hopwood (2019).
+4. [Zerocash: Decentralized Anonymous Payments from Bitcoin](https://eprint.iacr.org/2014/349) — Eli Ben-Sasson, Alessandro Chiesa, Christina Garman, Matthew Green, Ian Miers, Eran Tromer, Madars Virza (2014).
+
+| Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| 1. Orchard separates spending, viewing and note recovery capabilities. | Native bundles use the Orchard verifier. The custom encrypted wallet note carries spending material. | `crates/privacy_orchard/src/verify.rs` · `verify_authorized_bundle` and `crates/privacy_orchard/src/asset_orchard.rs` · `AssetOrchardWalletNote` | An asset note seed is unsuitable as a reporting credential. Native and asset actions share a pool slot. |
+| 2. Shielded asset transfers and burns need asset-specific conservation. | Asset swaps check accounting commitments. Egress debits the selected balance. | `crates/node/src/orchard_state_application.rs` · `validate_asset_orchard_swap_accounting`, `debit_asset_orchard_balance` | Fixed swap legs and whole-note exits do not provide general split, merge and hidden change semantics. |
+| 3. Recursive composition verifies earlier proofs within a new proof. | Separate proofs use pinned circuit generations and individual verification. | `crates/privacy_orchard/src/asset_orchard_circuit.rs` · `ASSET_ORCHARD_SWAP_V1_K`, `ASSET_ORCHARD_PRIVATE_EGRESS_V1_K`, `verify_proof` | Both parameters are 15. Single-proof verification supplies no recursive amortization or block-wide cost ceiling. |
+| 4. A spend proves membership and enforces freshness without revealing its source note. | State checks anchors and nullifiers. The builder also publishes accounting labels. | `crates/node/src/orchard_state_application.rs` · `apply_verified_asset_orchard_swap_action_to_state` and `crates/privacy_orchard/src/asset_orchard.rs` · `asset_orchard_swap_accounting_records` | The builder's labels, entry openings and public policy metadata limit unlinkability. No general private-payment security theorem follows. |
