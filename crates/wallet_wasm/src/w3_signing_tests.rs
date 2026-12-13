@@ -737,30 +737,33 @@ fn identity_set_dual_key_mint_rotate_cosigs_and_guards_round_trip() {
     let seed64_hex = bytes_to_hex(seed64.as_slice());
 
     // Mint v2 dual-key bundle (ML-DSA-65 + BIP-340 Schnorr).
-    let mint_bundle = sign_identity_set_mint_v2(
-        &backup,
-        &seed64_hex,
-        IdentityMintParams {
-            tx_sequence: 1,
-            key_index: 0,
-            identity_kind: IdentityKind::Human,
-            handle_attestation: Some(HandleAttestationV1 {
-                namespace: "tasknode.postfiat.org".to_string(),
-                handle: "goodalexander".to_string(),
-                account: identity.address.clone(),
-                expires_at_height: 500_000,
-                registrar_account: registrar_id.address.clone(),
-                registrar_pubkey_hex: registrar_id.public_key_hex.clone(),
-                registrar_signature_hex: "aa".repeat(64),
-            }),
-            reservation_salt_hex: Some("bb".repeat(16)),
-            relays: vec!["wss://relay.postfiat.org".to_string()],
-            avatar_nft_id: Some("cc".repeat(48)),
-            message_key: Some("dd".repeat(1216)),
-            pq_receive_address: Some("pfpq1testaddress".to_string()),
-        },
-    )
-    .expect("sign mint v2");
+    let mut params = IdentityMintParams {
+        tx_sequence: 1,
+        key_index: 0,
+        identity_kind: IdentityKind::Human,
+        handle_attestation: Some(HandleAttestationV1 {
+            namespace: "tasknode.postfiat.org".to_string(),
+            handle: "goodalexander".to_string(),
+            account: identity.address.clone(),
+            expires_at_height: 500_000,
+            registrar_account: registrar_id.address.clone(),
+            registrar_pubkey_hex: registrar_id.public_key_hex.clone(),
+            registrar_signature_hex: "aa".repeat(64),
+        }),
+        reservation_salt_hex: Some("bb".repeat(16)),
+        relays: vec!["wss://relay.postfiat.org".to_string()],
+        avatar_nft_id: Some("cc".repeat(48)),
+        message_key: Some("dd".repeat(1216)),
+        pq_receive_address: Some("pfpq1testaddress".to_string()),
+    };
+    assert_eq!(
+        sign_identity_set_mint_v2(&backup, &seed64_hex, params.clone()).unwrap_err(),
+        "non-canonical ML-KEM coefficient"
+    );
+    // Each packed 12-bit coefficient is 0x111, below the modulus 3329.
+    params.message_key = Some("11".repeat(1216));
+    let mint_bundle =
+        sign_identity_set_mint_v2(&backup, &seed64_hex, params).expect("sign mint v2");
     assert!(verify_signed_identity_set_bundle(&mint_bundle).unwrap());
     assert!(verify_nostr_binding_proof(
         &mint_bundle.nostr_pubkey_hex,

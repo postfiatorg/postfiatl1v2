@@ -5689,9 +5689,42 @@
             &payment.signature_hex,
             &payment.unsigned.signing_bytes(),
         );
+        // The current constructor exports a checksummed child. Recreate
+        // the original master-seed backup and verify the same identity.
+        let mut child = backup.clone();
+        backup.schema = "postfiat-wallet-backup-v1".into();
+        backup.master_seed_hex = "51".repeat(32);
+        backup.child_seed.clear();
+        backup.checksum.clear();
+        assert_eq!(
+            wallet_identity_from_backup(&backup).unwrap().address,
+            identity.address
+        );
+        let legacy = wallet_sign_payment_v2_from_fields(&backup, fields.clone()).unwrap();
+        assert_eq!(legacy.public_key_hex, identity.public_key_hex);
+        assert_wallet_context_binding(
+            &legacy.public_key_hex,
+            &legacy.signature_hex,
+            &legacy.unsigned.signing_bytes(),
+        );
         for foreign in ["ML-DSA-87", "SLH-DSA-SHA2-256s", "unknown"] {
+            child.algorithm_id = foreign.into();
+            assert_eq!(
+                wallet_identity_from_backup(&child).unwrap_err().to_string(),
+                "invalid wallet child or backup checksum"
+            );
+            assert_eq!(
+                wallet_sign_payment_v2_from_fields(&child, fields.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid wallet child or backup checksum"
+            );
             backup.algorithm_id = foreign.into();
             let expected = format!("wallet backup uses unsupported algorithm `{foreign}`");
+            assert_eq!(
+                derive_wallet_key_pair(&child).unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(
                 derive_wallet_key_pair(&backup).unwrap_err().to_string(),
                 expected

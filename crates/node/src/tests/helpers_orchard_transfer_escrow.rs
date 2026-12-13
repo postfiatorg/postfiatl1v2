@@ -950,7 +950,7 @@
             validators: (0..4)
                 .map(|index| FastSwapValidatorV1 {
                     validator_id: format!("validator-{index}"),
-                    public_key: vec![index as u8 + 1],
+                    public_key: ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]).public_key,
                 })
                 .collect(),
         };
