@@ -1197,6 +1197,30 @@ pub fn pfusdc_ingress_preflight(
     })
 }
 
+pub const VAULT_BRIDGE_ROUTE_NOT_ACTIVATED: &str = "vault_bridge_route_not_activated";
+
+fn committed_route_ledger(
+    genesis: &Genesis,
+    _store: &NodeStore,
+    snapshot: &postfiat_storage::transactional::TransactionalReadSnapshot,
+) -> io::Result<std::sync::Arc<LedgerState>> {
+    // Engine chains intentionally omit the redb ledger row. Never fall back to
+    // a different tip (or a legacy file) if either backend fails validation.
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(feature = "keyed-ledger")]
+        return crate::keyed_ledger::runtime::parent_at_snapshot(_store, genesis, snapshot);
+        #[cfg(not(feature = "keyed-ledger"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ledger engine genesis requires a keyed-ledger node",
+        ));
+    }
+    snapshot
+        .current_state("ledger")?
+        .map(std::sync::Arc::new)
+        .ok_or_else(|| io::Error::other("missing committed ledger"))
+}
+
 pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultBridgeRouteReport> {
     let store = NodeStore::new(options.data_dir);
     let genesis = store.read_genesis()?;
@@ -1209,9 +1233,7 @@ pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultB
             snapshot
                 .current_state("governance")?
                 .ok_or_else(|| io::Error::other("missing committed governance"))?,
-            snapshot
-                .current_state("ledger")?
-                .ok_or_else(|| io::Error::other("missing committed ledger"))?,
+            committed_route_ledger(&genesis, &store, &snapshot)?,
             snapshot
                 .current_state::<ShieldedState>("shielded")?
                 .ok_or_else(|| io::Error::other("missing committed shielded state"))?,
@@ -1228,7 +1250,7 @@ pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultB
         }
         (
             store.read_governance()?,
-            store.read_ledger()?,
+            store.read_block_ledger()?,
             store.read_shielded()?,
             read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?,
         )
@@ -1271,6 +1293,21 @@ pub(super) fn vault_bridge_route_at_height(
         .transpose()?;
     let family = bucket.map_or(asset_id, |b| b.asset_id.as_str());
     let deny = |error: String| io::Error::new(io::ErrorKind::PermissionDenied, error);
+    let inactive = |reason: &str| {
+        deny(format!(
+            "{VAULT_BRIDGE_ROUTE_NOT_ACTIVATED}: vault bridge route not activated for asset {asset_id} at height {height}: {reason}"
+        ))
+    };
+    // Classify only absence and inactive windows. Ambiguous or invalid
+    // authorizations and mismatched backing remain verification errors.
+    let route_error = |error: String| match error.as_str() {
+        "vault bridge route authority is not activated"
+        | "vault bridge route authority is not active at this height"
+        | "vault bridge route has no active governed profile"
+        | "vault bridge route profile is not governed"
+        | "latest vault bridge route profile is expired" => inactive(&error),
+        _ => deny(error),
+    };
     let is_solana = bucket.is_some_and(|b| b.source_domain.starts_with("spl:"));
     let second = postfiat_types::solana_exit::second_release_active(
         &genesis.chain_id,
@@ -1281,7 +1318,7 @@ pub(super) fn vault_bridge_route_at_height(
         let released =
             postfiat_types::solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis));
         let (isolated, amendment) =
-            postfiat_types::solana_exit::active(governance, height).map_err(deny)?;
+            postfiat_types::solana_exit::active(governance, height).map_err(|e| inactive(&e))?;
         if released.is_none_or(|h| h > isolated.authorized_height)
             || !bucket.is_some_and(|b| postfiat_types::solana_exit::matches_bucket(b, second))
         {
@@ -1291,16 +1328,18 @@ pub(super) fn vault_bridge_route_at_height(
     } else if let Some(b) = bucket {
         let record = governance
             .authorized_vault_bridge_route_profile(family, &b.policy_hash)
-            .map_err(deny)?;
-        if record.profile.source_domain() != b.source_domain
-            || height < record.authorized_height
+            .map_err(route_error)?;
+        if record.profile.source_domain() != b.source_domain {
+            return Err(deny("Ethereum series route source domain mismatch".into()));
+        }
+        if height < record.authorized_height
             || height >= record.profile.expires_at_height
             || governance
                 .vault_bridge_route_authority_activation_height()
                 .is_none_or(|h| height < h)
         {
-            return Err(deny(
-                "Ethereum series has no authorized route at this height".into(),
+            return Err(inactive(
+                "Ethereum series has no authorized route at this height",
             ));
         }
         let amendment = governance
@@ -1312,7 +1351,7 @@ pub(super) fn vault_bridge_route_at_height(
     } else {
         let record = governance
             .active_vault_bridge_route_profile(family, height)
-            .map_err(deny)?;
+            .map_err(route_error)?;
         (
             record,
             governance
