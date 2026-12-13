@@ -1,73 +1,167 @@
-# Ledger state by key
+# Ledger state by key — SBK1
 
-At `db159c4e1` the SBK1 root commits to logical rows. A checkpoint is a
-physical way to recover them. Repacking the same rows must leave the root
-unchanged. A root alone cannot recover a value, a receipt or the evidence
-needed to verify a later block.
+## 1. Scope, guarantees and trust boundary
 
-## Reconstruct the root
+**Which root should a replica compare?** Compare the block header with the complete replicated state. Compare a reconstructed ledger with the wrapped SBK1 component inside that state. Compare two physical copies of the same rows with the bare root. These three comparisons answer different questions.
 
-`crates/types/src/keyed_ledger/mod.rs` defines `Rows` and `Changes`.
-`key` prefixes a one-byte field tag to the identity suffix. `encode` serializes
-the value as JSON. `read` rejects a decoded value whose serialization differs
-from the supplied bytes. A deletion in `Changes` has no replacement value.
-When an entire collection is replaced, `replaced` compares its namespace to
-the mirror. It cannot assume the changed rows were all recorded individually.
-See `crates/types/tests/keyed_ledger.rs` · `rejects_gaps_unknown_tags_and_noncanonical_values`
-and `replacing_maps_and_committing_an_old_speculative_branch_is_lossless`.
+**CODE at `384b0bf2c`.** This specification covers the row version 1 projection of `LedgerState`, its authenticated tree and the single-writer publication path. The component catalog records **LIVE** use on `postfiat-testnet-1` from height 1. The rules below depend on genesis and build features. They make no assertion about a particular running binary or its current tip.
 
-The independent fold in `crates/state_engine/src/digest.rs` defines
-`H(t, pieces...)` as SHA3-384 of one tag byte followed by the concatenated
-pieces. `bare_root`, `bit`, `sorted_fold` and `wrap` give this procedure.
+Given the same valid rows and domain, insertion order, file offsets, local sealing keys and checkpoint timing must leave the wrapped root unchanged. A successful new submission publishes the verified transition after journal sync and any configured witness advance. This assumes correct certified execution, collision resistance, exclusive writer ownership and storage honoring sync. Protect the local seal key. Detecting replacement of the entire directory with an older valid copy requires an independent reference to the expected history.
 
-1. Compute path `p = H(3, key)` and leaf `H(0, p, H(2, value))`.
-   Sort by the full path. Reject even equal-value duplicate paths.
-2. An empty range returns 48 zero bytes. A singleton returns its leaf immediately.
-   For larger ranges split on the next path bit, most significant first.
-   Return `H(1, left, right)`. Empty siblings count until the range becomes
-   a singleton. Reaching depth 384 with multiple entries is an error.
-3. For a chain ID of 1–64 bytes, use `H(4, "postfiat.state.sbk1", BE16(chain length), chain, genesis, BE32(version), bare)`.
-   The literal contributes its bytes without quotes. The same rows on two
-   domains need not have the same wrapped root.
+A root cannot supply missing rows, prove a range response complete, reconstruct receipts or establish the latest height. **SPEC ONLY** proposals for SBK2 segmentation, LMDB indexing, leased subtree exchange and speculative prefetch impose no SBK1 rules. No secondary cursor participates in certification or recovery.
 
-`crates/state_engine/tests/roots.rs` · `canonical_vectors_and_duplicate_rejection`
-checks the fold. `crates/types/tests/keyed_ledger.rs` ·
-`account_rows_ignore_arrival_order_and_middle_delete_writes_one_entry` checks
-a different property, the size of an account projection change.
+A **tip** is the last published height and block ID. A **witness** is a separate service or store that remembers that pair across restarts. If disk says 41 and the witness remembers 42, stop. A valid root at 41 cannot explain the missing block.
 
-## Publication and restart
+## 2. Choose the block format and reconstruct the rows
 
-| Point in the write | Required evidence and observable result |
+**R1. Read genesis first.** Read the pair (`ledger_engine_activation_height`, `ledger_engine_row_version`). The first number tells you when to begin. The second selects the row encoding. Neither is the protocol version used to hash the ledger in R4.
+
+| Pair | Validator profile in genesis | Required ordered history v2 activation | Required replicated state v2 activation |
+| --- | --- | --- | --- |
+| Both absent | Either | No additional engine requirement | No additional engine requirement |
+| (1, 1) | Present | Height 1 | Height 0 |
+| (1, 1) | Absent | Height 1 | Height 1 |
+| Any other pair | Either | Reject genesis | Reject genesis |
+
+An enabled genesis requires a node built with `keyed-ledger`. Reject an incompatible build before serving. Then choose the outer hash label in the ordered-history path.
+
+| Engine fields | Wrapped root | History and activation | Result |
+| --- | --- | --- | --- |
+| Both absent | Absent | No engine condition | `postfiat.replicated_state.v2` |
+| (1, 1) | Present | At least one ordered batch and replicated state v2 active | `postfiat.replicated_state.v3` |
+| Any remaining combination | | | Reject |
+
+For example, activation at height 0 for a validator profile does **not** permit an engine component with zero ordered batches. The first batch makes the count 1.
+
+**R2. Encode identities, never vector offsets.** Use the literal one-byte field tag and append the identity bytes without a separator. The field declaration in `crates/types/src/keyed_ledger/mod.rs` and the implementations in `identity.rs`, `order.rs` and `certificates.rs` define the complete mapping. For a typed ledger, call `postfiat_types::keyed_ledger::entries(&ledger)` once and fold every returned pair. For an exported set of raw rows, start directly at R4 to check its root, then call `decode` before using it for execution. The following four cases explain the byte conventions. Tags are decimal.
+
+| Row | Key suffix | Value |
+| --- | --- | --- |
+| 1 · account | UTF-8 address | Typed account JSON |
+| 25 · collected private fee | UTF-8 map key | JSON integer |
+| 41 · FastSwap activation height | Empty | JSON integer if present, otherwise omit row |
+| 56 · everyday key owners | UTF-8 owner-index key per binding, plus a separate single-byte `ff` suffix for presence | Typed binding JSON or zero bytes for the marker. Even an empty active map has the marker. Requires `new-devnet-accounts`. |
+
+**Complete data tag index.** Use this to locate the first differing field before comparing two projections.
+
+| 1–21 | 22–42 | 43–63 |
+| --- | --- | --- |
+| 1 · `accounts` | 22 · `vault_bridge_deposits` | 43 · `arc_finality_states` |
+| 2 · `asset_definitions` | 23 · `pftl_uniswap_routes` | 44 · `beacon_finality_states` |
+| 3 · `trustlines` | 24 · `pftl_uniswap_source_custody` | 45 · `solana_route` |
+| 4 · `escrows` | 25 · `collected_private_fees` | 46 · `additional_solana_routes` |
+| 5 · `nfts` | 26 · `pftl_uniswap_receipts` | 47 · `fast_ingress_campaigns` |
+| 6 · `offers` | 27 · `owned_objects` | 48 · `external_lanes` |
+| 7 · `nav_assets` | 28 · `fastpay_recovery_policy` | 49 · `nfts_by_id` |
+| 8 · `nav_reserve_packets` | 29 · `fastpay_recovery_committees` | 50 · `used_nft_serials` |
+| 9 · `nav_redemptions` | 30 · `fastpay_recovery_reveals` | 51 · `nft_collection_policies` |
+| 10 · `nav_proof_profiles` | 31 · `fastpay_version_fences` | 52 · `asset_bridge_holds` |
+| 11 · `yolo_target_registrations` | 32 · `fast_lane_reserves` | 53 · `revoked_fast_lane_holder_permits` |
+| 12 · `yolo_target_receipts` | 33 · `fast_lane_deposit_receipts` | 54 · invalid |
+| 13 · `nav_attestors` | 34 · `redeemed_fast_lane_exit_claims` | 55 · `shared certificate body` |
+| 14 · `market_ops_policies` | 35 · `fast_lane_asset_rules` | 56 · `everyday_key_owners` |
+| 15 · `market_ops_envelopes` | 36 · `fast_lane_holder_permits` | 57 · `everyday_retirement_height` |
+| 16 · `fx_fix_states` | 37 · `fastswap_policy_snapshots` | 58 · `account_parameters` |
+| 17 · `fx_fix_reservations` | 38 · `fastswap_committees` | 59 · `scheduled_lane_control` |
+| 18 · `vault_bridge_receipts` | 39 · `fast_lane_prepare_fences` | 60 · `fastpay_mint_version` |
+| 19 · `vault_bridge_bucket_states` | 40 · `fast_lane_checkpoint_anchors` | 61 · `nav_cutoff` |
+| 20 · `vault_bridge_allocations` | 41 · `fastswap_activation_height` | 62 · `nav_flow` |
+| 21 · `vault_bridge_redemptions` | 42 · `ethereum_arbitrum_finality_states` | 63 · `nav_ancestors` |
+
+Some collections depend on execution order. For tags 18, 19, 22, 23, 29, 38, 40, 42, 43 and 47 also emit tag + 128 with the same suffix. Store the predecessor identity as a JSON byte array, or `null` at the head. Missing links, forks and cycles fail restoration. Tags 30 and 31 can share a digest-keyed tag 55 body. Use the pinned certificate codec to retain each owner's vote order. Treat these auxiliary rows as inputs to R4.
+
+**Check a port before comparing roots.** Project `crates/types/tests/fixtures/all_ledger_fields.json`. In raw key order feed each key and then each value into one SHA3-384 stream, prefixing each separately with its four-byte big-endian length. The expected codec checksum is `ff1545f72f9f03271902c64a471cfaa463f0fdb35f883321e9ad4b6e6ca19cf32b54d47aba7966db7851e12bb96b83bc`. This isolates serialization errors before any tree hashing.
+
+For typed JSON require byte equality after decoding and re-encoding with `serde_json::to_vec`. Reject empty ledger keys, unknown tags, invalid UTF-8 map keys, duplicate record identities and record/key disagreement. Restore predecessor order and shared certificate references. Reproject all non-account rows and require exact equality to reject orphans and missing markers. Accounts already undergo individual identity and value checks.
+
+**R3. Apply changes against their parent.** A **mirror** stores the parent rows and a tracking token. An attached collection records edits under that token. A detached collection lacks that history, for example after replacement by deserialization. A deletion has no replacement value. An empty byte string is a present value. When attachment to the mirror is lost, compare the replacement namespace including vanished keys. Never publish a detached candidate through the attached fast path. The engine charges all raw changes, rejects distinct keys colliding on a path, retains the last operation per key and drops byte-identical results. Repeated operations are legal here. Duplicate input paths in a full tree are an error.
+
+## 3. Compute the commitment
+
+**R4. Fold the complete row set.** Let `H(t, x…)` be SHA3-384 of one byte t followed by the concatenated raw arguments. Each digest is 48 bytes. BE16, BE32 and BE64 encode unsigned integers in 2, 4 and 8 big-endian bytes. Require key length ≤ 2³² − 1 and value length ≤ 2³² − 50 to allow a 49-byte seal.
+
+1. For each pair (k, v) compute path `p = H(3, k)` and leaf `H(0, p, H(2, v))`. Sort by all 48 path bytes. Reject adjacent equal paths even for identical pairs.
+2. Starting at depth 0, return 48 zero bytes for an empty range and the leaf immediately for a singleton. Otherwise split on bit d, most significant bit first, zeros left. Recurse at d + 1 and return `H(1, left, right)`. Include empty siblings until only one entry remains. Reject multiple entries at depth 384.
+3. For chain bytes C of length 1–64, raw 48-byte genesis digest G and genesis protocol version V, return `H(4, "postfiat.state.sbk1", BE16(len(C)), C, G, BE32(V), bare)`. The literal is ASCII without quotes or terminator. Never hash hex display text in place of a digest.
+
+**R5. Check both commitments.** The node supplies the engine with evidence for one transition. It contains the block, archived batch, bindings to the states before and after execution, and proposed wrapped root.
+
+1. Match the parent binding to the current state. Reuse a prepared execution only if both the parent block ID and the digest of the evidence bytes match. Otherwise replay the batch on that parent.
+2. Compare the resulting non-ledger state with the post-execution binding. Recompute the header state root with the proposed component under `ledger_engine_root`. The node also commits governance, history, shielded and bridge state. Reject a different header root.
+3. The node converts the checked execution to an engine block. It sets `due = true`, meaning this block must carry a root. The prior checkpoint here is the height and wrapped root of the last such commitment. It is independent of the last disk compaction.
+4. The engine applies the edits, computes R4 and compares the result with the component from step 2. Reject a `signed root mismatch` before append. This catches a wrong set of edits even when the proposed component agrees with the header.
+
+### Reproduction vectors
+
+Start from an empty ledger. Set the fee for `é` to 7 and the activation height to 9. Hex key/value pairs are `19c3a9 → 37` and `29 → 39`. Their paths start with `78` and `53`, so both start with bits 01. At depth 2 the height is left and the fee right. With Z the empty digest and A and F their respective leaves, compute `H(1, H(1, Z, H(1, A, F)), Z)`. The bare result is
+
+```text
+2683d6e7d8cfbe9e5014efc628b3853d268eeaa976d3f9390835786021b2c895e5d8fb845a72abbac115e73a3de3822c
+```
+
+Replacing `37` with `3720` parses as 7 but fails R2. Supplying the same fee row twice to the fold fails R4. Deleting the fee leaves exactly A, with no branches above it.
+
+For an engine-only check, use one raw key `61` and a zero-length value. Wrap with C = `54` (hex), G = Z and V = 1. The first line is bare and the second wrapped.
+
+```text
+06015720c721b09e2591388ee58c5729a0780ad8b0f4a837f3a09d682529bf52aa25c7e6656f04638475c7845098b866
+342a900ce8fb1054020da7ab9696c4a0bfac00accff1536085e3f699815e4d3936ec93e55ca6ba5912b34b705fde4fbd
+```
+
+## 4. Publish and recover
+
+**R6. Bound and stage.** Staging builds the next view and record privately. Check the following before writing.
+
+| Check | Refuse when |
 | --- | --- |
-| Before append | `crates/node/src/keyed_ledger/certified.rs` · `verify_with_genesis_hash` checks certified evidence against a view. `crates/state_engine/src/store.rs` · `publish` rejects an oversized record and a stale or skipped height. An identical nonzero tip retry matches height, ID and evidence and still checks readiness. |
-| During append | `publish` stages via `crates/state_engine/src/codec.rs` · `stage`, writes the record, calls `sync_all`, advances the optional witness, then publishes the next in-memory view. A stopped writer requires reopen and reconciliation. A failed response alone cannot tell a client whether the bytes reached disk. |
-| During compaction | `begin_checkpoint` switches the journal under the writer barrier. `Checkpoint::build` builds the pinned cut. `finish_checkpoint` installs it while later changes have their own overlay. `crates/node/src/keyed_ledger/runtime.rs` separates `schedule_cut` from `install_cut`. |
-| After another opener | `park_writer` releases writer ownership. `resume_writer` checks the parked generation. A lost generation invalidates reuse. `open_locked` and `verify_durable_tip` are the recovery boundaries. |
+| Configuration | Seal key length differs from 32 bytes, lease or staging limit is zero, or resident limit is below staging limit. Enforce the same 1–64 chain bytes in configuration and R4 to keep the wrapper valid. |
+| Identity | Height overflows or skips the next number, the claimed ID differs from execution, or the parent or prior checkpoint differs from the view. |
+| Root | The block carries a signed component exactly when due. Reject either discrepancy. |
+| Record | The configured limit is below 220 bytes or the evidence or encoded record exceeds it. The 220-byte minimum covers length and magic (14), heights and IDs (160), two presence flags (2), three lengths/counts (12) and checksum (32). Two present roots add 96 bytes. |
+| Capacity | Staging exceeds its allowance, publication would exceed the memory budget including retained edits and reported host state (the node's in-memory data), or the disk reserve would be breached. |
 
-Read `crates/state_engine/tests/durability.rs` ·
-`two_compactions_with_live_writer_pinned_delete_recreate_and_old_current`,
-`quotas_hold_across_readers_reopen_and_a_concurrent_cut` and
-`durable_tip_reads_the_published_record_after_reopen_and_at_a_cut` alongside
-`crates/state_engine/tests/resources.rs` ·
-`memory_budget_charges_overlay_entries_retained_for_a_checkpoint`.
-They exercise interleavings and budgets. They do not establish a maximum
-writer pause, a constant-memory reopen or a bounded cold-disk latency.
+Local seals are byte 1, a 48-byte HMAC-SHA3-384 and the value. The MAC covers ASCII `postfiat.transactional-store.value.v1`, bytes `00 00 08`, ASCII `state_v1`, BE32 key length, key, BE64 value length and value. The fixed prefix names the store. Keep both zero bytes and the length byte 08 before the eight bytes of `state_v1` to match the initialized MAC. Verify before trusting stored bytes. R4 hashes the original value.
 
-## Scaling boundary
+**R7. Commit in order.** Write the complete `PFWAL2` journal record, call `sync_all`, advance the optional witness from parent to child, then install the view and return the tip. The record includes evidence, receipts, net edits and a final 32-byte SHA-256 checksum. Once writing begins, failure leaves the writer stopped until reopen. A timeout leaves the outcome uncertain.
 
-A small row delta can still require a synchronous journal flush, resident
-index space and a full checkpoint scan. In `crates/state_engine/src/pack.rs`,
-`copy_rows` and `visit_verified` operate on packed rows. The overlay remains
-charged while a cut is in progress. Reader concurrency, space for the old and
-new pack, storage latency and retained evidence therefore matter independently
-of the hash cost. A measured row count alone gives no time-to-exhaustion bound.
+**R8. Reconcile before retrying.** Reopen under the writer lock. If a witness is configured, recovery must find its height and matching ID in the verified history. Stop on conflict or missing ancestry. Advance a lagging witness through verified successors one by one and recheck its final tip.
 
-**SPEC ONLY / NOT YET IMPLEMENTED** — a segmented SBK2 store with an LMDB
-secondary index, authenticated range completeness, cross-store atomic recovery,
-leased subtree sync and a speculative prefetch ring. No secondary cursor is a
-consensus input here. A future cache would have to revalidate reads against
-the actual parent and earlier writes in the same block. Dropping a stale hint
-must preserve the result of the canonical fold.
+| Journal observation | Action |
+| --- | --- |
+| Complete record | Check framing and checksum. Rebuild the record from its evidence and compare every byte. |
+| Short interior segment | Stop. A later segment cannot justify skipping an incomplete predecessor. |
+| Partial final append | Validate the available prefix and require witnessed ancestry if configured. Truncate to the verified boundary and sync. |
+| Damaged complete record | Stop unless every condition below holds. |
+
+The damaged-record exception requires all three checks.
+
+1. The failure is invalid data in a bounded suffix consuming the remaining bytes of the last segment.
+2. Recovery has verified the witnessed ancestor. The witness independently confirms this exact damage using the verified tip, segment, offset, length and SHA-256 of the suffix.
+3. The witness still reports the same tip it reported at open. Only then may recovery truncate and sync.
+
+For example, after a lost response to block 42, verify the durable tip. At 41 resubmit 42 against that parent. At 42 only an identical ID **and identical evidence bytes** qualify for the nonzero-tip retry, which still checks readiness including the witness. It neither executes nor appends again. At 43 reconcile history first. Sending 42 now fails as stale, just as sending 44 at 42 fails for a gap.
+
+**R9. Preserve later writes during compaction.** Briefly exclude writes and switch journals. Keep a fixed snapshot at that boundary (the cut). While the checkpoint worker copies those rows into a packed file, accumulate later edits in a separate map (the overlay). Install the pack with the overlay. A delete after the cut must hide the packed value. A subsequent recreation must expose the new bytes. A writer that pauses to let a sibling open the store is called parked. It releases ownership and must revalidate its generation before reuse.
+
+A one-row deletion can still require a sync, space for overlapping generations and memory for a retained deletion. Measure resident index and host state, overlay growth, cold reads, sync latency, pack build time and verified reopen separately. A row count alone yields neither a deadline guarantee nor a storage runway.
+
+## 5. Rule → code → test
+
+Paths below are relative to `crates/`. E denotes `state_engine`, N denotes `node/src`, and T denotes `types`. Tests exercise the indicated cases, without proving every branch.
+
+| Rules | Implementation | Regression case |
+| --- | --- | --- |
+| R1 | T `src/core_chain.rs` genesis checks, N `state_commitment.rs::ordered_history_inner_root` | N `state_commitment.rs::streaming_roots_match_buffered_canonical_order` checks v1, v2 and v3 against independent buffered inputs |
+| R5 | N `keyed_ledger/certified.rs::checked_block`, E `src/codec.rs::stage` | N `validator_loop_tests.rs::keyed_ledger_commit_updates_transactional_tip_sidecar` exercises publication |
+| R2–R3 | T `src/keyed_ledger/mod.rs` · `decode`, `Mirror::pending_attached`, `replaced` | T `tests/keyed_ledger.rs` · `rejects_gaps_unknown_tags_and_noncanonical_values`, `replacing_maps_and_committing_an_old_speculative_branch_is_lossless` |
+| R4 | E `src/digest.rs` · `bare_root`, `sorted_fold`, `wrap` | N `keyed_ledger.rs::fixed_sbk1_root_for_utf8_fee_and_activation_height`, E `tests/roots.rs::canonical_vectors_and_duplicate_rejection` |
+| R6–R7 | E `src/api.rs::Config::new`, `src/codec.rs::stage`, `src/store.rs::publish` | E `tests/durability.rs` · `record_limits_old_seal_and_surplus_changes`, `retry_and_rejection_do_no_second_execution_or_journal_io` |
+| R8 | E `src/store.rs` · `open_locked`, `scan`, `verified_record`, `verify_durable_tip` | E `tests/durability.rs` · `every_byte_cut_of_uncertain_last_record`, `witnessed_corrupt_final_requires_bound_external_reconciliation` |
+| R9 | E `src/store.rs` · `begin_checkpoint`, `Checkpoint::build`, `finish_checkpoint`, `resume_writer` | E `tests/durability.rs::two_compactions_with_live_writer_pinned_delete_recreate_and_old_current`, N `keyed_ledger/engine_reload_tests.rs::another_writer_invalidates_parked_handles` |
+
+Run the engine vectors and crash cases with `cargo test -p postfiat-state-engine --test roots --test durability`.
+
+The appendix compares three costs in order. QMDB [1] addresses tree updates, RainBlock [2] addresses read latency and LMDB [3] addresses reader isolation. Each numbered row describes how far the corresponding comparison applies here.
 
 ## Appendix: Academic Literature & Standards
 
