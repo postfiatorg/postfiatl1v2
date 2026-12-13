@@ -1,5 +1,7 @@
 'use strict';
 
+const { requireAccess } = require('./authorization');
+
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -409,13 +411,14 @@ function create(runtime = {}, options = {}) {
         }
     }
 
-    async function submitUnlocked(body, direction) {
+    async function submitUnlocked(body, direction, scope) {
         const request = normalizeRequest(body, config, direction);
         const jobId = jobIdFor(direction, request.client_request_id);
         const file = jobFileFor(jobId);
         const fingerprint = crypto.createHash('sha256').update(stableJson(request)).digest('hex');
         if (fs.existsSync(file)) {
             const existing = readJob(jobId);
+            requireAccess(existing, scope);
             if (existing.request_fingerprint !== fingerprint) {
                 throw Object.assign(new Error('pNOK FIX job binding conflict'), { code: 'pnok_fix_job_binding_conflict' });
             }
@@ -436,6 +439,7 @@ function create(runtime = {}, options = {}) {
         const timestamp = now();
         const job = {
             schema: JOB_SCHEMA,
+            proxy_principal: scope?.principal,
             job_id: jobId,
             request,
             request_fingerprint: fingerprint,
@@ -453,27 +457,29 @@ function create(runtime = {}, options = {}) {
             updated_at_unix_ms: timestamp,
         };
         fs.mkdirSync(directoryFor(jobId), { recursive: true, mode: 0o700 });
-        if (!fs.existsSync(file)) atomicWrite(file, job);
+        if (fs.existsSync(file)) return submitUnlocked(body, direction, scope);
+        atomicWrite(file, job);
         pump();
         return publicJob(readJob(jobId), false);
     }
 
-    async function submit(body, direction) {
+    async function submit(body, direction, scope) {
         const key = `${direction}:${String(body?.client_request_id || '')}`;
         while (submissions.has(key)) await submissions.get(key);
         let release;
         const lock = new Promise((resolve) => { release = resolve; });
         submissions.set(key, lock);
-        try { return await submitUnlocked(body, direction); } finally {
+        try { return await submitUnlocked(body, direction, scope); } finally {
             submissions.delete(key);
             release();
         }
     }
 
-    function status(jobId) {
+    function status(jobId, scope) {
         const normalized = String(jobId || '').trim().toLowerCase();
         if (!JOB_ID_RE.test(normalized)) return null;
         const job = readJob(normalized);
+        requireAccess(job, scope);
         pump();
         return job ? publicJob(job) : null;
     }
@@ -494,8 +500,8 @@ function create(runtime = {}, options = {}) {
 
     return {
         pnokFixWalletReadiness: readiness,
-        submitPnokFixWalletJob: (body) => submit(body, 'acquire'),
-        submitPnokFixRestoreJob: (body) => submit(body, 'restore'),
+        submitPnokFixWalletJob: (body, scope) => submit(body, 'acquire', scope),
+        submitPnokFixRestoreJob: (body, scope) => submit(body, 'restore', scope),
         pnokFixWalletJobStatus: status,
         closePnokFixWalletJobs: close,
         _pumpPnokFixWalletJobsForTest: pump,

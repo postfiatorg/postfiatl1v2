@@ -1,5 +1,6 @@
 'use strict';
 
+const { boundedRead, takeUpstreamPermit } = require('./admission');
 const { isIP } = require('net');
 const { rpcTransportError } = require('./rpc-transport-errors');
 const {
@@ -1049,6 +1050,9 @@ wss } = runtime;
     }
 
     function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
+        if (!takeUpstreamPermit()) {
+            return Promise.reject(rpcTransportError('rpc_upstream_busy', 'read fan-out budget exceeded'));
+        }
         if (upstreamStopped) {
             return Promise.reject(rpcTransportError('rpc_connection_closed', 'the proxy is shutting down'));
         }
@@ -2823,7 +2827,7 @@ wss } = runtime;
         }
     }
 
-    function startWalletSubscription(ws, request, subscriptions) {
+    function startWalletSubscription(ws, request, subscriptions, maxFanout = 64) {
         const params = normalizeWalletSubscriptionParams(request.params || {});
         const id = `wallet-sub-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
         const subscription = {
@@ -2851,7 +2855,7 @@ wss } = runtime;
             try {
                 while (!subscription.stopped && ws.readyState === 1 && !isWalletSocketBackpressured(ws)) {
                     try {
-                        const snapshot = await fetchWalletSnapshotCoalesced(subscription.params);
+                        const snapshot = await boundedRead(maxFanout, () => fetchWalletSnapshotCoalesced(subscription.params));
                         if (subscription.stopped || ws.readyState !== 1) break;
                         const digest = walletSnapshotDigest(snapshot);
                         if (currentReason === 'initial' || digest !== subscription.lastDigest) {

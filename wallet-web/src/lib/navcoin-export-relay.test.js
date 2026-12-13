@@ -52,6 +52,7 @@ test('NAVCoin export is route-scoped, authenticated, idempotent, and carries no 
     const posts = calls.filter(call => call.url === '/api/navcoin/pftl-qnav-ethereum-wqnav-qusd-v1/export-jobs');
     assert.ok(posts.every(call => call.options.headers.Authorization === 'Bearer session-secret'));
     assert.ok(posts.every(call => !call.options.body.includes('session-secret')));
+    assert.equal(calls.at(-1).options.headers.Authorization, 'Bearer session-secret');
     assert.match(calls.at(-1).url, /^\/api\/navcoin\/pftl-qnav-ethereum-wqnav-qusd-v1\/export-jobs\//);
   } finally {
     if (previousFetch === undefined) delete globalThis.fetch;

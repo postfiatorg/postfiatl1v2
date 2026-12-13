@@ -1,6 +1,6 @@
 # Wallet proxy v1
 
-**Source scope at `db159c4e1`.** The wallet edge translates browser requests
+**Source scope.** The wallet edge translates browser requests
 to validator RPC, coordinates multi-validator calls and keeps selected recovery
 records. HTTP and WebSocket behavior below comes from `wallet-proxy/server.js`.
 `wallet-caddy/Caddyfile.production` describes a possible front end. Neither
@@ -13,33 +13,72 @@ replace client code. Local signing alone cannot defend against that origin.
 
 ## 1. Connection admission
 
-| Step | Implemented rule | Operational consequence |
-| --- | --- | --- |
-| Origin | `websocketOriginAllowed` accepts an absent Origin, an explicit allowlist match or an HTTP(S) origin whose host and port match the request authority. `requestHostForOriginCheck` considers forwarded host only from a trusted peer. | Origin constrains browsers. It cannot authenticate an install or user. The host comparison alone does not enforce HTTPS. |
-| Address | `resolveWsClientIp` starts at the socket peer. For a trusted peer it walks forwarded hops from the right, skips trusted hops and checks the first remaining address. | Configure the direct proxy explicitly and sanitize forwarded fields at the edge. Without a usable chain, multiple clients can share the peer's budget. |
-| Capacity | The upgrade handler (1794–1841) checks `MAX_WS_CONNECTIONS` and `MAX_WS_CONNECTIONS_PER_IP` before `handleUpgrade`. Defaults are 256 and 32. Both socket and WebSocket close handlers share an idempotent slot release. | Request authentication occurs later. The global pool has no reserved capacity for authenticated traffic. |
-| Framing | `WebSocketServer` runs with `noServer` and `MAX_WS_MESSAGE_BYTES` of 1 MiB. `safeWsSend` checks backpressure against a default 4 MiB outbound threshold. | Frame parsing is delegated to the WebSocket library. The payload bound is per message, independent of the cost of the requested operation. |
+The listener checks the raw path before normalization. WebSocket upgrades
+require GET on `/`, `/rpc` or `/ws`, `Upgrade: websocket` and
+`Sec-WebSocket-Version: 13`. The `ws` library checks the handshake key and
+framing. Clients may omit the subprotocol. If offered, it must be exactly
+`postfiat-local-rpc-v1`. Credentials in query parameters are rejected.
 
-Clients use `/rpc`. The upgrade handler itself does not restrict the pathname
-or require an application subprotocol. A deployment promising a single route
-needs an explicit path check at the listener or a verified upstream rule.
-Use a protected transport on both hops. Browser TLS termination gives no
-assurance about the separate validator connection.
+With explicit `ALLOWED_ORIGINS`, every upgrade needs an exact listed Origin.
+Include each web, extension and native origin in that list. Non-loopback
+listeners require a nonempty list and configured API tokens. Only the
+implicit local profile accepts originless reads and HTTP(S) origins matching
+the request authority. Protected RPC calls always require Origin. Use TLS
+at the edge and protect the validator hop separately.
+
+`resolveWsClientIp` uses the socket peer for both transports. Only a trusted
+peer can supply forwarded addresses. The proxy walks the chain from the
+right to the first untrusted address. Configure trusted peers explicitly
+and sanitize forwarded headers at the edge.
+
+| Pool | Global maximum | Per IP | Maximum anonymous occupancy with credentials enabled |
+| --- | --- | --- | --- |
+| Open WebSockets | `MAX_WS_CONNECTIONS` 256 | `MAX_WS_CONNECTIONS_PER_IP` 32 | 224 global, 28 per IP |
+| In-flight HTTP requests | `MAX_HTTP_REQUESTS` 256 | `MAX_HTTP_REQUESTS_PER_IP` 32 | 224 global, 28 per IP |
+
+`admission.js` counts total and anonymous occupancy separately. With API
+tokens or native sessions enabled, the proxy reserves one eighth of each
+limit, rounded up, for authenticated callers. A limit of one reserves the
+entire pool. Exhaustion returns HTTP 429. Release is idempotent on close
+or HTTP completion. The HTTP limit applies after header parsing. Configure
+TCP and slow-client limits at the front end.
+
+To claim a reserved socket, send `Authorization: Bearer <token>` with the
+upgrade. The Python WebSocket client does this for a configured proxy token.
+Browser WebSockets using only `proxy_auth_token` in messages enter through
+the anonymous pool. Their authenticated messages use the principal budget.
+A bearer sent after connection cannot reserve a slot retroactively.
 
 ## 2. Application protocol and dispatch
 
-One WebSocket message carries one object. `parseJsonWithBigInts` preserves
-large integer values. The required fields are a nonempty string `version`,
-`id` and `method`. `PROXY_MAX_CLIENT_ID_BYTES` is 192 UTF-8 bytes. The
-presence check at lines 1982–1996 does not compare the version against an
-exact allowlist. Send `postfiat-local-rpc-v1`. This is a custom protocol.
-Standard JSON-RPC 2.0 batch, notification, numeric ID and error conventions
-do not apply.
+`wallet-proxy/authorization.js` is the route and method inventory.
+`server.js` checks the verb, path and permitted handler or exact RPC name
+before dispatch. Unknown HTTP paths return 404, wrong verbs return 405
+and unlisted RPC methods return `proxy_method_not_allowed` even with an
+operator token. OPTIONS only grants preflight for registered adapter routes.
+
+| Policy | HTTP | WebSocket RPC |
+| --- | --- | --- |
+| `public-read` | Health, wallet index and assets, listed readiness, market and quote reads, planner and action preparation. Bootstrap routes have separate checks below. | Only `PUBLIC_READ_RPC_METHODS`, including ledger account data, fee quotes and public recovery evidence |
+| `principal-scoped` | Bridge and NAVCoin jobs, withdrawals and retries, pNOK jobs, NAVSwap runs, funding and templates, private and PQ actions | Listed authenticated methods including signed submissions, Fastpay votes and applications, wallet subscriptions |
+| `operator-auth` | Shared resident services including A666 and PFTL private swap, shielded balances and note capability, legacy certification, restore jobs and Solana relay job access | Listed restricted validator queries including private receipts, private account lines and egress witnesses |
+
+Configure `WALLET_PROXY_OPERATOR_PRINCIPAL` with a principal from the token
+map. A sole configured principal is the default operator. With multiple
+principals and no designation, operator access is disabled. Native installs
+cannot become operators. Static bearer checks compare fixed-size SHA-256
+digests against every configured entry using `crypto.timingSafeEqual`.
+
+Each WebSocket message is one object parsed with `parseJsonWithBigInts`.
+It needs version `postfiat-local-rpc-v1`, a nonempty string method and a
+nonempty string ID of at most 192 UTF-8 bytes. Each message revalidates
+its credential. An explicit message token must agree with any upgrade
+bearer. The proxy removes the token before forwarding.
 
 | Input | Result at the gateway |
 | --- | --- |
 | Invalid JSON | `proxy_invalid_json`, placeholder ID `proxy-error` |
-| Array or missing required field | `proxy_invalid_request` |
+| Array, wrong version or missing required field | `proxy_invalid_request` |
 | Numeric ID or overlong string | `proxy_request_id_not_string` or `proxy_request_id_too_long` |
 | Retired signing method | `proxy_method_removed` before dispatch |
 | Protected method without Origin | `proxy_origin_required` |
@@ -49,28 +88,28 @@ Responses carry `version`, `id`, `ok`, `result`, `error` and `events`.
 Do not correlate a placeholder error with a successful transaction. The
 request may have failed before a usable ID existed.
 
-`rpcRequestRequiresAuth` permits listed `PUBLIC_READ_RPC_METHODS` without
-a credential. Protected methods use `rpcRequestAuthentication` and
-`credentialAuthentication`. The handler removes the proxy credential before
-forwarding. A connection is reusable, but authorization is per message.
-Possession of a bearer credential identifies a principal for admission.
-It does not bind every requested object to that principal.
+### HTTP and object scope
 
-### HTTP and sessions
+Protected HTTP requests carry the bearer header and an allowed Origin.
+Same-origin browser GETs may use `Sec-Fetch-Site: same-origin` when Origin
+is absent. The local session bootstrap checks direct loopback, authority
+and browser metadata and rejects forwarding headers. Production Caddy
+blocks it. Native session info and signed open use their own handlers.
 
-The HTTP listener (1678–1717) parses the URL and rejects recognized credentials
-in the query. It dispatches native session open/info, local session, PQ and
-other private actions, retired legacy routes, NAVSwap, static assets and
-health in that order. An unmatched request receives 404. The health response
-only proves that the handler responded.
+Withdrawal, bridge, NAVCoin, pNOK and NAVSwap stores record the authenticated
+creator as `proxy_principal`, separate from the request and economic ID.
+The principal must match on replay, status, retry, events, receipts and
+stream access. Lists filter by principal before applying limits. A wallet
+address or job ID alone grants no access. Existing unbound records require
+the operator. Even operators cannot read another principal's bound jobs.
+Use distinct stable principal IDs for tenants and keep IDs stable across
+token rotations. A shared token represents a single principal.
 
-`httpRequestRequiresAuth` protects the enumerated job discovery and status
-reads and defaults POST to protected except `PUBLIC_READ_ONLY_POST_PATHS`.
-Check the individual handler as well. This classifier cannot prove the
-authorization policy of earlier dispatch branches. Some single-job lookups
-use possession of the job identifier. Treat these references as confidential.
-The production Caddy configuration denies the local session path.
-`localSessionRequestAllowed` checks the direct request separately.
+Missing authentication returns 401 and a scope mismatch returns 403.
+Adapter exceptions return bounded codes and generic messages. Private
+action journals retain their own session or payerless capability checks.
+Wallet subscriptions belong to both the socket and the creating principal.
+The proxy does not infer ledger ownership from a bearer or submitted address.
 
 `wallet-proxy/native-session.js` · `createNativeSessions` verifies the signed
 install request in `openSession`, checks time and tracks nonces with
@@ -89,13 +128,22 @@ caps a principal's waiting share. `cancelMutationAdmissionWaiters` removes
 work for a departing owner. Restarting a process is not a durable rate reset
 protocol. Separate replicas cannot infer each other's outstanding demand.
 
-One accepted operation may trigger many upstream requests. A mutation count
-does not bound aggregate validator work, public read cost, subscriptions or
-connection churn. Before treating the edge as tenant-isolated, require a
-method and resource policy per principal, separate connection reservations,
-bounded upstream fan-out, read budgets and per-tenant overload measurements.
-Verify denial across principals and recovery after a worker restart. These
-are open controls.
+| Additional bound | Default |
+| --- | --- |
+| `WALLET_PROXY_ANONYMOUS_RATE` and `WALLET_PROXY_PRINCIPAL_RATE` | 1,200 units per anonymous IP and 2,400 per authenticated principal per fixed minute across HTTP and WS |
+| `WALLET_PROXY_WS_MESSAGES_PER_MINUTE` | 600 messages per socket including malformed frames, then close with 1008 |
+| `WALLET_PROXY_SUBSCRIPTIONS_PER_MINUTE` | 60 subscription attempts per principal |
+| `MAX_WALLET_SUBSCRIPTIONS_PER_WS` and `MAX_WALLET_SUBSCRIPTIONS_GLOBAL` | 4 active per socket and 256 total, with 750 ms minimum scheduled interval |
+| `MAX_TCP_PER_WS` | 32 concurrent forwarded operations per socket |
+| `WALLET_PROXY_MAX_READ_FANOUT` | 64 validator RPC attempts per public read or subscription poll, including retries and fallbacks through `rpcTcpRequestLine` |
+| Message and outbound buffer | 1 MiB payload and 4 MiB default buffered output |
+
+Upgrades and HTTP POSTs cost four units. Fence reads and subscription
+starts cost the larger of four and the configured fleet size. Other
+admitted calls cost one. Each rate map holds up to 16,384 keys and
+refuses new keys at capacity until the next minute. These limits are
+process-local. The read ceiling does not cover signed mutation workflows,
+background reconciliation or external service calls.
 
 ## 4. Persistence, restart and reconciliation
 
@@ -123,11 +171,12 @@ the wallet.
 
 ## 5. Focused evidence
 
-Run the following files with Node from `wallet-proxy/` after installing the
-locked dependencies. These checks exercise local behavior only.
+Run `npm ci` and `npm test` in `wallet-proxy/`. These checks exercise local behavior only.
 
 | File | Boundary |
 | --- | --- |
+| `test_authorization.js`, `test_trustless_bridge_http_v2.js` | Token comparisons, cross-principal denial, durable ownership and replay |
+| `test_partitioned_admission.js` | Upgrade checks, anonymous saturation, authenticated capacity, subscription ownership and read budgets |
 | `test_wave2_security_hardening.js` | `testTrustedProxyForwardedHostGate`, `testLocalSessionProxyHeaderRejection`, `testGracefulWsShutdownAndZombieSweep`, `testCaddyProductionHardening` |
 | `test_http_route_auth_inventory.js`, `test_native_session.js` | Route classification and install session acceptance or refusal |
 | `test_websocket_mutation_concurrency.js`, `test_mutation_admission_queue.js` | Concurrent dispatch, waiting limits and slot reclamation |
@@ -140,5 +189,5 @@ locked dependencies. These checks exercise local behavior only.
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] HTTP upgrade establishes a framed channel with control and close semantics | Delegate framing to the library and bound messages, queues and shutdown | `wallet-proxy/server.js` · `WebSocketServer`, `safeWsSend`, `sweepZombieWsClients` | No mandatory path or subprotocol check. Upgrade alone grants no application identity |
-| [2] Authorize each object and function and bound resource consumption | Classify protected calls and meter mutations by principal | `httpRequestRequiresAuth`, `rpcRequestRequiresAuth`, `queueMutationAdmission` | No general object-level policy or end-to-end work budget for all public and fan-out routes |
+| [1] HTTP upgrade establishes a framed channel with control and close semantics | Check raw paths, origins, versions and any offered subprotocol before upgrade | `wallet-proxy/server.js` · `WebSocketServer`, `safeWsSend`, `sweepZombieWsClients` | Clients without upgrade credentials share anonymous capacity |
+| [2] Authorize each object and function and bound resource consumption | Explicit route and method grants, durable job ownership, reserved slots and read budgets | `authorization.js`, `admission.js`, `server.js`, `rpc-routing.js` | Shared credentials cannot distinguish tenants. Quotas and nonce caches are local to one process |

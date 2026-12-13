@@ -1,5 +1,7 @@
 'use strict';
 
+const { canAccess, requireAccess } = require('./authorization');
+
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -798,7 +800,7 @@ function create(runtime = {}, options = {}) {
         return readJob(jobId);
     }
 
-    async function createOrReplayJob(request, jobId) {
+    async function createOrReplayJob(request, jobId, scope) {
         const directory = jobDirectory(jobId);
         const file = jobFile(jobId);
         const { idempotency_key: idempotencyKey, ...economicRequest } = request;
@@ -806,6 +808,7 @@ function create(runtime = {}, options = {}) {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         if (fs.existsSync(file)) {
             const existing = readJsonFile(file);
+            requireAccess(existing, scope);
             if (existing.request_fingerprint !== fingerprint) {
                 throw Object.assign(new Error('bridge job binding conflict'), {
                     code: 'bridge_job_binding_conflict',
@@ -816,6 +819,7 @@ function create(runtime = {}, options = {}) {
         await beforeCreateJob({ job_id: jobId, request: economicRequest });
         if (fs.existsSync(file)) {
             const existing = readJsonFile(file);
+            requireAccess(existing, scope);
             if (existing.request_fingerprint !== fingerprint) {
                 throw Object.assign(new Error('bridge job binding conflict'), {
                     code: 'bridge_job_binding_conflict',
@@ -826,6 +830,7 @@ function create(runtime = {}, options = {}) {
         const timestamp = Math.floor(now() / 1000);
         atomicWrite(file, {
             schema: 'postfiat-trustless-bridge-job-v2',
+            proxy_principal: scope?.principal,
             ok: true,
             job_id: jobId,
             status: 'created',
@@ -853,7 +858,7 @@ function create(runtime = {}, options = {}) {
         }
     }
 
-    async function submit(body) {
+    async function submit(body, scope) {
         const request = normalizeRequest(body);
         const ready = await routeReadiness(request.route_id);
         if (ready.ready !== true) {
@@ -865,20 +870,23 @@ function create(runtime = {}, options = {}) {
         return withSubmissionLock(jobId, async () => {
             const lock = await acquireSubmissionLock(jobId);
             try {
-                return await createOrReplayJob(request, jobId);
+                return await createOrReplayJob(request, jobId, scope);
             } finally {
                 releaseSubmissionLock(lock);
             }
         });
     }
 
-    function status(jobId) {
+    function status(jobId, scope) {
         const normalized = String(jobId || '').trim().toLowerCase();
         if (!TX_RE.test(normalized)) return null;
+        const file = jobFile(normalized);
+        if (!fs.existsSync(file)) return null;
+        requireAccess(readJsonFile(file), scope);
         return spawnWorker(normalized);
     }
 
-    function jobsForRecipient(pftlRecipient, limit = 20) {
+    function jobsForRecipient(pftlRecipient, limit = 20, scope) {
         const recipient = String(pftlRecipient || '').trim().toLowerCase();
         if (!DISCOVERY_PFT_RE.test(recipient)) {
             throw Object.assign(new Error('invalid PFTL bridge recipient'), {
@@ -890,7 +898,7 @@ function create(runtime = {}, options = {}) {
         for (const name of fs.readdirSync(jobsRoot).filter((entry) => /^[0-9a-f]{64}$/.test(entry))) {
             try {
                 const job = readJob(`0x${name}`);
-                if (job?.request?.pftl_recipient === recipient) jobs.push(job);
+                if (canAccess(job, scope) && job.request?.pftl_recipient === recipient) jobs.push(job);
             } catch (_) { /* malformed jobs are quarantined by the watchdog, not exposed */ }
         }
         jobs.sort((left, right) => (

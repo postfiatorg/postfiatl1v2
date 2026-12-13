@@ -1,5 +1,7 @@
 'use strict';
 
+const { canAccess, requireAccess } = require('./authorization');
+
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -272,20 +274,22 @@ function create(runtime = {}, options = {}) {
     const timer = setInterval(pump, 5_000); timer.unref?.(); pump();
     return {
         pfusdcWithdrawalReadiness: async () => ({ ok: true, ready: qualification.ready, schema: 'postfiat-pfusdc-wallet-withdrawal-readiness-v1', asset_id: assetId, ...(qualification.ready ? { proof_backend: 'local_cpu' } : { code: qualification.code, message: 'Withdrawals are temporarily paused while payout capacity is checked.' }) }),
-        submitPfusdcWithdrawalJob: async body => {
+        submitPfusdcWithdrawalJob: async (body, scope) => {
             if (!qualification.ready) throw Object.assign(new Error('Withdrawals are temporarily paused while payout capacity is checked.'), { code: qualification.code });
             const request = normalizeRequest(body, assetId);
             const id = jobId(request); const existing = read(id);
+            requireAccess(existing, scope);
             if (existing) return { ...publicJob(existing), idempotent_replay: true };
             fs.mkdirSync(directoryFor(id), { recursive: true, mode: 0o700 });
             const now = Math.floor(Date.now() / 1000);
-            const job = { schema: 'postfiat-pfusdc-wallet-withdrawal-job-v1', job_id: id, status: 'queued', stage: 'Withdrawal burn confirmed', request, attempts: 0, created_at_unix: now, updated_at_unix: now };
+            const job = { proxy_principal: scope?.principal, schema: 'postfiat-pfusdc-wallet-withdrawal-job-v1', job_id: id, status: 'queued', stage: 'Withdrawal burn confirmed', request, attempts: 0, created_at_unix: now, updated_at_unix: now };
             write(job); pump(); return { ...publicJob(job), idempotent_replay: false };
         },
-        retryPfusdcWithdrawalJob: async id => {
+        retryPfusdcWithdrawalJob: async (id, scope) => {
             if (!qualification.ready) throw Object.assign(new Error('Withdrawals are temporarily paused while payout capacity is checked.'), { code: qualification.code });
             const job = read(String(id || '').toLowerCase());
             if (!job) return null;
+            requireAccess(job, scope);
             if (job.status !== 'failed') return { ...publicJob(job), idempotent_replay: true };
             job.status = 'queued'; job.stage = 'Resuming safely from the accepted PFTL burn';
             job.attempts = 0; job.code = null; job.message = '';
@@ -293,9 +297,13 @@ function create(runtime = {}, options = {}) {
             write(job); pump();
             return { ...publicJob(job), idempotent_replay: false };
         },
-        pfusdcWithdrawalJobStatus: id => { const job = read(String(id || '').toLowerCase()); return job ? publicJob(job) : null; },
-        pfusdcWithdrawalJobsForOwner: (owner, limit = 20) => fs.readdirSync(jobsRoot).filter(name => HASH_RE.test(name)).map(read)
-            .filter(job => job?.request?.owner === String(owner || '').toLowerCase())
+        pfusdcWithdrawalJobStatus: (id, scope) => {
+            const job = read(String(id || '').toLowerCase());
+            requireAccess(job, scope);
+            return job ? publicJob(job) : null;
+        },
+        pfusdcWithdrawalJobsForOwner: (owner, limit = 20, scope) => fs.readdirSync(jobsRoot).filter(name => HASH_RE.test(name)).map(read)
+            .filter(job => canAccess(job, scope) && job.request.owner === String(owner || '').toLowerCase())
             .sort((a, b) => b.created_at_unix - a.created_at_unix).slice(0, Math.min(100, Math.max(1, Number(limit) || 20))).map(publicJob),
         closePfusdcWithdrawalJobs: () => { closed = true; clearInterval(timer); active?.kill('SIGTERM'); },
     };

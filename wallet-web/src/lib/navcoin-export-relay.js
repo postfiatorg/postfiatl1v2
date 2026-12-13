@@ -53,13 +53,15 @@ export async function loadNavcoinExportJobs(routeId, ethereumRecipient, proxyAut
 
 export async function waitForNavcoinExportJob(
   routeId, jobId,
-  { pollIntervalMs = 5_000, timeoutMs = 4 * 60 * 60 * 1000, onStatus = null } = {},
+  { proxyAuthToken, pollIntervalMs = 5_000, timeoutMs = 4 * 60 * 60 * 1000, onStatus = null } = {},
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let result;
     try {
-      result = await relayJsonWithRetry(`${routePath(routeId)}/export-jobs/${encodeURIComponent(jobId)}`);
+      result = await relayJsonWithRetry(`${routePath(routeId)}/export-jobs/${encodeURIComponent(jobId)}`, {
+        headers: proxyAuthToken ? { Authorization: `Bearer ${proxyAuthToken}` } : {},
+      });
     } catch (error) {
       if (!transient(error)) throw error;
       await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
@@ -95,7 +97,7 @@ export async function relayNavcoinExport({
     amountAtoms, deadlineSeconds, proxyAuthToken,
   });
   onStatus?.(created);
-  return waitForNavcoinExportJob(routeId, created.job_id, { onStatus });
+  return waitForNavcoinExportJob(routeId, created.job_id, { onStatus, proxyAuthToken });
 }
 
 export async function createNavcoinExportJob({

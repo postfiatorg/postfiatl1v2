@@ -48,20 +48,22 @@ export async function createPnokFixJob({
   return payload;
 }
 
-export async function loadPnokFixJob(jobId) {
-  const payload = await responseJson(`/api/pnok-fix/jobs/${encodeURIComponent(jobId)}`);
+export async function loadPnokFixJob(jobId, proxyAuthToken) {
+  const payload = await responseJson(`/api/pnok-fix/jobs/${encodeURIComponent(jobId)}`, {
+    headers: proxyAuthToken ? { Authorization: `Bearer ${proxyAuthToken}` } : {},
+  });
   if (payload.schema !== JOB_SCHEMA) throw new Error('pNOK FIX job schema mismatch');
   return payload;
 }
 
 export async function waitForPnokFixJob(
   jobId,
-  { pollIntervalMs = 2_000, timeoutMs = 45 * 60 * 1000, onStatus = null, signal = null } = {},
+  { proxyAuthToken, pollIntervalMs = 2_000, timeoutMs = 45 * 60 * 1000, onStatus = null, signal = null } = {},
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new DOMException('pNOK FIX polling aborted', 'AbortError');
-    const result = await loadPnokFixJob(jobId);
+    const result = await loadPnokFixJob(jobId, proxyAuthToken);
     onStatus?.(result);
     if (TERMINAL.has(result.status)) return result;
     await new Promise((resolve, reject) => {

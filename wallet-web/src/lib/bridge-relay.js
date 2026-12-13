@@ -104,6 +104,7 @@ export async function waitForBridgeReadiness(
 export async function waitForBridgeJob(
   jobId,
   {
+    proxyAuthToken,
     pollIntervalMs = 2000,
     timeoutMs = 45 * 60 * 1000,
     onStatus = null,
@@ -115,7 +116,7 @@ export async function waitForBridgeJob(
     if (signal?.aborted) throw new DOMException('Bridge status polling aborted', 'AbortError');
     const result = await bridgeJson(
       `/api/bridge/jobs/${encodeURIComponent(jobId)}`,
-      { signal },
+      { signal, headers: proxyAuthToken ? { Authorization: `Bearer ${proxyAuthToken}` } : {} },
     );
     onStatus?.(result);
     if (TERMINAL_JOB_STATUSES.has(result.status)) {
@@ -192,6 +193,7 @@ export async function relayVaultDeposit({
   }, jobCreateOptions);
   onStatus?.(created);
   return waitForBridgeJob(created.job_id, {
+    proxyAuthToken,
     onStatus,
   });
 }

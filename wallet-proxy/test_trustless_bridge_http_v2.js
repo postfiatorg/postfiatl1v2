@@ -111,7 +111,9 @@ fs.writeFileSync(driverConfig, `${JSON.stringify({
     })),
 }, null, 2)}\n`, { mode: 0o600 });
 
-process.env.WALLET_PROXY_API_TOKEN = 'test-only-wallet-proxy-token-32-bytes-minimum';
+const tokens = { owner: 'test-only-wallet-proxy-token-32-bytes-minimum', other: 'other-test-only-wallet-proxy-token-32-bytes' };
+delete process.env.WALLET_PROXY_API_TOKEN;
+process.env.WALLET_PROXY_API_TOKENS_JSON = JSON.stringify(tokens);
 process.env.TRUSTLESS_BRIDGE_JOB_ROOT = root;
 process.env.TRUSTLESS_BRIDGE_READINESS_REFRESH_MS = '60000';
 process.env.TRUSTLESS_BRIDGE_READINESS_MAX_AGE_MS = '120000';
@@ -153,7 +155,7 @@ function request(port, method, requestPath, body, authenticated = false) {
                     'content-length': Buffer.byteLength(encoded),
                 } : {}),
                 ...(authenticated ? {
-                    authorization: `Bearer ${process.env.WALLET_PROXY_API_TOKEN}`,
+                    authorization: `Bearer ${authenticated === 'other' ? tokens.other : tokens.owner}`,
                     origin: 'http://localhost:5173',
                 } : {}),
             },
@@ -215,9 +217,16 @@ async function main() {
         const created = await request(port, 'POST', '/api/bridge/jobs', body, true);
         assert.strictEqual(created.status, 202);
         assert.match(created.body.job_id, /^0x[0-9a-f]{64}$/);
+        const lookup = `/api/bridge/jobs/${created.body.job_id}`;
+        assert.equal((await request(port, 'GET', lookup)).status, 403);
+        assert.equal((await request(port, 'GET', lookup, undefined, 'other')).status, 403);
+        assert.equal((await request(port, 'POST', '/api/bridge/jobs', body, 'other')).status, 403);
+        const otherList = await request(port, 'GET',
+            `/api/bridge/jobs?recipient=${body.pftl_recipient}`, undefined, 'other');
+        assert.deepEqual(otherList.body.jobs, []);
         let status;
         for (let attempt = 0; attempt < 250; attempt += 1) {
-            status = await request(port, 'GET', `/api/bridge/jobs/${created.body.job_id}`);
+            status = await request(port, 'GET', `/api/bridge/jobs/${created.body.job_id}`, undefined, true);
             if (status.body.status === 'accepted') break;
             await new Promise((resolve) => setTimeout(resolve, 20));
         }

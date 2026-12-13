@@ -108,18 +108,20 @@ export async function createNavcoinReturnJob({
   });
 }
 
-export async function loadNavcoinReturnJob(routeId, jobId) {
-  return relayJsonWithRetry(`${routePath(routeId)}/return-jobs/${encodeURIComponent(jobId)}`);
+export async function loadNavcoinReturnJob(routeId, jobId, proxyAuthToken) {
+  return relayJsonWithRetry(`${routePath(routeId)}/return-jobs/${encodeURIComponent(jobId)}`, {
+    headers: proxyAuthToken ? { Authorization: `Bearer ${proxyAuthToken}` } : {},
+  });
 }
 
 export async function waitForNavcoinReturnJob(
   routeId, jobId,
-  { pollIntervalMs = 5_000, timeoutMs = 4 * 60 * 60 * 1000, onStatus = null } = {},
+  { proxyAuthToken, pollIntervalMs = 5_000, timeoutMs = 4 * 60 * 60 * 1000, onStatus = null } = {},
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let result;
-    try { result = await loadNavcoinReturnJob(routeId, jobId); } catch (error) {
+    try { result = await loadNavcoinReturnJob(routeId, jobId, proxyAuthToken); } catch (error) {
       if (!transient(error)) throw error;
       await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
       continue;
