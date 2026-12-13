@@ -2182,3 +2182,106 @@ fn nft_burn_keeps_the_old_check_order_until_nft_scaling_is_active() {
         execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &burn, 10, scheduled);
     assert_eq!(receipt.code, "nft_collection_burn_locked", "{receipt:?}");
 }
+
+/// Current consensus permits both delivery paths. Changing either one or waiving
+/// the fee on return requires a separate activation height to preserve replay.
+#[test]
+fn burn_locked_nft_can_cost_more_to_return_than_the_recipient_holds() {
+    use postfiat_types::{NftTransferOperation, NFT_TRANSFER_TRANSACTION_KIND};
+
+    let genesis = test_genesis();
+    let issuer = test_key(76);
+    let recipient = test_key(77);
+    let compat =
+        AssetExecutionCompatibility::strict().with_nft_scaling_v1_activation_height(Some(10));
+    let id = nft_id(&genesis.chain_id, &issuer.address, "COL", 1).unwrap();
+    let exit_fee = 1_000_000;
+    let transfer = |from: &TestKey, to: &TestKey, sequence, issuer_transfer_fee| {
+        sign_nft_tx(
+            &genesis,
+            from,
+            sequence,
+            50_000,
+            NFT_TRANSFER_TRANSACTION_KIND,
+            NftTransactionOperation::NftTransfer(NftTransferOperation {
+                nft_id: id.clone(),
+                from: from.address.clone(),
+                to: to.address.clone(),
+                issuer: issuer.address.clone(),
+                issuer_transfer_fee,
+            }),
+        )
+    };
+
+    for initial_owner in [&recipient, &issuer] {
+        let mut ledger = LedgerState::new(vec![
+            funded_account(&issuer, 10_000_000),
+            funded_account(&recipient, 100_000),
+        ]);
+        let mint = sign_nft_tx(
+            &genesis,
+            &issuer,
+            1,
+            50_000,
+            NFT_MINT_TRANSACTION_KIND,
+            NftTransactionOperation::NftMint(NftMintOperation {
+                issuer: issuer.address.clone(),
+                collection_id: "COL".into(),
+                serial: 1,
+                owner: initial_owner.address.clone(),
+                metadata_hash: "11".repeat(48),
+                metadata_uri: String::new(),
+                flags: NFT_FLAG_TRANSFERABLE,
+                collection_flags: NFT_COLLECTION_FLAG_BURN_LOCKED,
+                issuer_transfer_fee: exit_fee,
+            }),
+        );
+        let minted =
+            execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &mint, 10, compat);
+        assert!(minted.accepted, "{minted:?}");
+        if initial_owner.address == issuer.address {
+            let gift = transfer(&issuer, &recipient, 2, 0);
+            let sent = execute_nft_transaction_with_compatibility(
+                &genesis,
+                &mut ledger,
+                &gift,
+                11,
+                compat,
+            );
+            assert!(sent.accepted, "{sent:?}");
+        }
+        assert_eq!(ledger.nft(&id).unwrap().owner, recipient.address);
+        assert_eq!(ledger.account(&recipient.address).unwrap().balance, 100_000);
+
+        let burn = sign_nft_tx(
+            &genesis,
+            &recipient,
+            1,
+            50_000,
+            NFT_BURN_TRANSACTION_KIND,
+            NftTransactionOperation::NftBurn(NftBurnOperation {
+                nft_id: id.clone(),
+                owner: recipient.address.clone(),
+                issuer: String::new(),
+            }),
+        );
+        let before = ledger.clone();
+        for (tx, expected) in [
+            (burn, "nft_collection_burn_locked"),
+            (
+                transfer(&recipient, &issuer, 1, 0),
+                "nft_issuer_transfer_fee_mismatch",
+            ),
+            (
+                transfer(&recipient, &issuer, 1, exit_fee),
+                "insufficient_funds",
+            ),
+        ] {
+            let receipt =
+                execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &tx, 12, compat);
+            assert!(!receipt.accepted, "{receipt:?}");
+            assert_eq!(receipt.code, expected, "{receipt:?}");
+            assert_eq!(ledger, before);
+        }
+    }
+}

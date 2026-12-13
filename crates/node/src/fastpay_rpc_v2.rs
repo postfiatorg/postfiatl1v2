@@ -456,13 +456,13 @@ fn is_root_profile_owner_key_hex(owner_pubkey_hex: &str) -> bool {
         if owner_pubkey_hex.len() == everyday.public_key_len() * 2 {
             return true;
         }
-        return postfiat_crypto_provider::hex_to_bytes(owner_pubkey_hex)
+        postfiat_crypto_provider::hex_to_bytes(owner_pubkey_hex)
             .ok()
             .and_then(|raw| {
                 postfiat_types::root_accounts::object_key::ObjectKey::decode(&raw)
                     .map(|descriptor| descriptor.scheme == everyday)
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
