@@ -70,6 +70,54 @@ thread_local! {
     pub(super) static FAIL_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Reconstruct the immutable successor base from the verified, anchored
+/// checkpoint and primary controls. No outgoing WAL or local swap cache is
+/// needed. Later deposits and redemptions are handled by canonical refresh.
+pub(super) fn handoff_base(
+    anchored: &FastLaneCheckpointV1,
+    next: &postfiat_types::FastSwapCommitteeDomainV1,
+    ledger: &LedgerState,
+) -> io::Result<FastLaneStateV1> {
+    let snapshot = anchored
+        .handoff
+        .as_ref()
+        .ok_or_else(|| invalid_data("missing handoff"))?;
+    let id = anchored.checkpoint_id().map_err(codec_error)?;
+    let mut base = FastLaneStateV1::empty(next.clone());
+    base.objects = snapshot
+        .objects
+        .iter()
+        .map(|o| (o.key, o.clone()))
+        .collect();
+    base.exit_claims = snapshot
+        .exit_claims
+        .iter()
+        .map(|c| (c.exit_claim_id, c.clone()))
+        .collect();
+    base.terminal_tombstones = snapshot
+        .terminals
+        .iter()
+        .map(|t| (t.swap_id, t.clone()))
+        .collect();
+    base.imported_deposits = snapshot.imported_deposits.iter().copied().collect();
+    base.anchored_checkpoints.insert(id);
+    base.policy_snapshots = ledger
+        .fastswap_policy_snapshots
+        .iter()
+        .filter(|p| {
+            anchored
+                .active_policy_hashes
+                .binary_search(&p.policy_hash)
+                .is_ok()
+        })
+        .map(|p| (p.policy_hash, p.clone()))
+        .collect();
+    if base.policy_snapshots.len() != anchored.active_policy_hashes.len() {
+        return Err(invalid_data("FastSwap handoff policy missing"));
+    }
+    Ok(base)
+}
+
 /// The drained → next-epoch transform shared with the service's own
 /// migration check: same objects, the new committee domain, no fence of the
 /// drained epoch, and the anchored drain checkpoint recorded (its pending fee
@@ -95,6 +143,51 @@ pub(super) fn drain_checkpoint_mismatches(
     anchored_id: FastLaneCheckpointIdV1,
     anchored: &FastLaneCheckpointV1,
 ) -> Result<Vec<&'static str>, String> {
+    if let Some(snapshot) = &anchored.handoff {
+        // Compare at the cut, even if L1 has already paid a carried claim.
+        // Older spent claims may still be present in the local WAL.
+        let mut mismatches = Vec::new();
+        // A retiring service may have refreshed a primary deposit after
+        // the cut. Only accept such extra objects by replaying their exact
+        // canonical receipts. The successor imports them on open as usual.
+        let mut expected =
+            handoff_base(anchored, &state.committee, ledger).map_err(|error| error.to_string())?;
+        expected.asset_rules.clone_from(&state.asset_rules);
+        for receipt in &ledger.fast_lane_deposit_receipts {
+            if state.imported_deposits.contains(&receipt.deposit_id)
+                && !expected.imported_deposits.contains(&receipt.deposit_id)
+            {
+                postfiat_execution::fastswap_bridge::import_finalized_fastlane_deposit(
+                    &mut expected,
+                    receipt,
+                )
+                .map_err(|error| format!("post-handoff deposit failed: {error:?}"))?;
+            }
+        }
+        if state.objects != expected.objects {
+            mismatches.push("live_object_root");
+        }
+        if !state.terminal_tombstones.values().eq(&snapshot.terminals) {
+            mismatches.push("terminal_root");
+        }
+        if state.imported_deposits != expected.imported_deposits {
+            mismatches.push("imported_deposit_root");
+        }
+        if snapshot
+            .exit_claims
+            .iter()
+            .any(|c| state.exit_claims.get(&c.exit_claim_id) != Some(c))
+            || state.exit_claims.values().any(|c| {
+                !snapshot.contains_claim(c)
+                    && !ledger
+                        .redeemed_fast_lane_exit_claims
+                        .contains(&c.exit_claim_id)
+            })
+        {
+            mismatches.push("exit_claim_root");
+        }
+        return Ok(mismatches);
+    }
     let candidate = build_fastlane_checkpoint(state, ledger, Some(anchored_id), 0)
         .map_err(|error| format!("checkpoint of the loaded state failed: {error:?}"))?;
     let fields = [
@@ -193,8 +286,9 @@ pub(crate) fn fastswap_committee_migrate(
         ));
     }
     if !anchored.drain_ready
-        || !anchored.exit_claim_totals.is_empty()
-        || !anchored.pending_fee_burn_totals.is_empty()
+        || (anchored.handoff.is_none()
+            && (!anchored.exit_claim_totals.is_empty()
+                || !anchored.pending_fee_burn_totals.is_empty()))
     {
         return Err("anchor checkpoint is not a drained final checkpoint".to_owned());
     }
@@ -221,7 +315,11 @@ pub(crate) fn fastswap_committee_migrate(
         .map_err(|error| format!("store replay failed: {error}"))?;
     let state = &loaded.state;
     let notes = check_drained(state, &ledger, old_epoch, anchor_id, &anchored, &loaded)?;
-    let migrated = migrate_drained_fastlane_state(state, &next.domain, Some(anchor_id));
+    let migrated = if anchored.handoff.is_some() {
+        handoff_base(&anchored, &next.domain, &ledger).map_err(|error| error.to_string())?
+    } else {
+        migrate_drained_fastlane_state(state, &next.domain, Some(anchor_id))
+    };
     verify_migrated_committee_base(&migrated, &ledger, &next)
         .map_err(|error| format!("migrated base refused by the service check: {error}"))?;
     let base_bytes = encode_fastlane_state_file(&migrated).map_err(|error| format!("{error}"))?;
@@ -325,6 +423,9 @@ fn check_drained(
             bytes_to_hex(&key.object_id.0),
             key.version
         ));
+    }
+    if state.reservations.is_empty() && !fastlane_checkpoint_drain_ready(state) {
+        problems.push("nonterminal swaps".to_owned());
     }
     if !state.pending_fee_burns.is_empty() {
         problems.push(format!(

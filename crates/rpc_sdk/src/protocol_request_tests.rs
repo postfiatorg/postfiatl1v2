@@ -130,6 +130,7 @@
             redeemed_exit_claim_root: postfiat_types::FastSwapOpaqueHashV1([11; 48]),
             drain_ready: true,
             fenced_policy_epochs: vec![1],
+            handoff: None,
         }
     }
 

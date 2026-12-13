@@ -770,6 +770,64 @@ fn exercise_issuer_controls(
     assert!(!repeat.accepted);
     assert_eq!(repeat.fee_charged, 0);
     assert_eq!(trial, settled);
+    // The original ML-DSA-87 exit also pays exactly once after rotation.
+    let mut rotated = parent.clone();
+    let mut lane = FastLaneStateV1::empty(committee.domain.clone());
+    let FastLanePrimaryOperationV1::Redeem { signed } = &valid.operation else {
+        unreachable!()
+    };
+    lane.exit_claims
+        .insert(signed.claim.exit_claim_id, signed.claim.clone());
+    let checkpoint = postfiat_execution::fastswap_checkpoint::build_fastlane_checkpoint(
+        &lane, &rotated, None, 1,
+    )
+    .unwrap();
+    let votes = keys
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, k)| {
+            let mut vote = FastLaneCheckpointVoteV1 {
+                checkpoint: checkpoint.clone(),
+                validator_id: committee.validators[i].validator_id.clone(),
+                signature: vec![],
+            };
+            vote.signature = signature::sign(
+                ACTIVE,
+                &k.private_key,
+                FASTLANE_CHECKPOINT_CONTEXT_V1,
+                &vote.signing_bytes().unwrap(),
+            )
+            .unwrap();
+            vote
+        })
+        .collect();
+    let certificate = FastLaneCheckpointCertificateV1 { votes };
+    let anchor = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::AnchorCheckpoint {
+            certificate: certificate.clone(),
+        },
+    };
+    let anchor_receipt = apply(&mut rotated, &anchor, 8, rules);
+    assert!(anchor_receipt.accepted, "{anchor_receipt:?}");
+    let mut successor = committee.clone();
+    successor.domain.committee_epoch += 1;
+    successor.validators[0].public_key = signature::keygen_from_seed(ACTIVE, &[77; 32])
+        .unwrap()
+        .public_key;
+    successor.domain.committee_root = successor.computed_root().unwrap();
+    postfiat_execution::fastswap_control::register_fastswap_committee(
+        &mut rotated,
+        successor,
+        Some(&certificate),
+    )
+    .unwrap();
+    assert!(!apply(&mut rotated, &invalid, 9, rules).accepted);
+    assert!(apply(&mut rotated, &valid, 9, rules).accepted);
+    assert_eq!(rotated.account(issuer), Some(&expected));
+    let paid = rotated.clone();
+    assert!(!apply(&mut rotated, &valid, 10, rules).accepted);
+    assert_eq!(rotated, paid);
     if let Some(dir) = std::env::var_os("PFT_TEST_FASTLANE_FIXTURES") {
         let file =
             std::fs::File::create(std::path::PathBuf::from(dir).join("redeem.json")).unwrap();
