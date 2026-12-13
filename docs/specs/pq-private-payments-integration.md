@@ -1,14 +1,14 @@
 # Post Fiat L1 private payments
 
-**Baseline Commit: c845b0632** · `pq-privacy` · `pq_payment_v1` · Outer version 1 · Inner wire PFSH03
+**Baseline Commit: db159c4e1** · `pq-privacy` · `pq_payment_v1` · Outer version 1 · Inner wire PFSH03
 
 **Scope** Controlled rehearsal and devnet. Mainnet promotion remains open.
 
 A payment spends up to two notes of one asset against one retained root. It publishes two serials and two new commitments. A Shield
 debits a public account. An Exit credits one. An Internal payment has neither public edge. The proof checks the hidden arithmetic. The
 ledger decides whether the root, serials, asset, backing and public effects are admissible together. See
-`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:298-365`, `crates/types/src/pq_payment.rs:157-232` and
-`crates/node/src/pq_payment_actions.rs:314-452`.
+`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:397-464`, `crates/types/src/pq_payment.rs:157-232` and
+`crates/node/src/pq_payment_actions.rs:624-860`.
 
 **Version warning.** The historical PFSH02 description omits both spend signatures. Encoding it today fails both the outer and inner
 Rust readers. Use the PFSH03 layout below even on the chain whose name contains `pfsh02`. See `crates/types/src/pq_payment.rs:208-232`
@@ -28,8 +28,8 @@ no permission to a third chain named `postfiat-testnet-1`. Governance must also 
 | `postfiat-pfsh02-m1-disposable` | `PQ_REHEARSAL_GENESIS_HASH` | L1 vector domain |
 | `postfiat-wan-devnet-2` | `PQ_DEVNET_GENESIS_HASH` | Controlled devnet |
 
-Both identifiers must match the constants in `crates/types/src/shielded_bridge_governance.rs:201-209`. See
-`crates/node/src/consensus_artifacts.rs:2155-2178` and `crates/privacy_binius/tests/l1_vectors.rs:14-40`. The
+Both identifiers must match the constants in `crates/types/src/shielded_bridge_governance.rs:203-211`. See
+`crates/node/src/consensus_artifacts.rs:2377-2400` and `crates/privacy_binius/tests/l1_vectors.rs:14-40`. The
 [archived devnet read](../status/chain-state-current.md) records entry, pair append and exit receipts at heights 1912–1914. It
 separates those observations from the reported app and release identity. No live build or current activation follows from this snapshot
 (`docs/status/chain-state-current.md:128-152`).
@@ -39,7 +39,7 @@ separates those observations from the reported app and release identity. No live
 #### 1.1 Outer L1 frame
 
 Integer fields in both payment frames use little-endian encoding. The binary body begins with a 72-byte prefix. Only Shield extends it.
-The action pairs `kind = pq_payment_v1` with standard Base64 `body` (`crates/types/src/shielded_bridge_governance.rs:779-780`). See `crates/types/src/pq_payment.rs:8-30`,
+The action pairs `kind = pq_payment_v1` with standard Base64 `body` (`crates/types/src/shielded_bridge_governance.rs:789-790`). See `crates/types/src/pq_payment.rs:8-30`,
 `crates/types/src/pq_payment.rs:69-91` and `crates/types/src/pq_payment.rs:248-275`.
 
 | Offset | Width | Field | Admissible value |
@@ -60,7 +60,7 @@ The action pairs `kind = pq_payment_v1` with standard Base64 `body` (`crates/typ
 The inner record starts at 5,361 on Shield and 72 otherwise. There is no outer length word. The parser rejects issued profile-1 spends
 carrying the retired public payer. An archive containing that representation needs its original decoder. An account-free payment still
 carries both input keys. See `crates/types/src/pq_payment.rs:125-140`, `crates/types/src/pq_payment.rs:157-210`,
-`crates/execution/src/entrypoints.rs:2959-2979` and `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:166-173`.
+`crates/execution/src/entrypoints.rs:2986-3006` and `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:166-173`.
 
 #### 1.2 Inner PFSH03 frame
 
@@ -139,8 +139,8 @@ The account signs the following byte string. The source is the raw 20-byte ID. T
 
 The signer checks the intended mint and fee, recomputes each commitment from its local opening and compares each locally sealed
 envelope. The verifier derives the source from the supplied key and verifies the signature. The public debit remains a separate state
-transition (§5). See `crates/types/src/pq_payment.rs:106-122`, `crates/privacy_binius/src/lib.rs:111-148` and
-`crates/privacy_binius/src/lib.rs:79-94`.
+transition (§5). See `crates/types/src/pq_payment.rs:106-122`, `crates/privacy_binius/src/lib.rs:152-189` and
+`crates/privacy_binius/src/lib.rs:105-122`.
 
 #### 2.2 R0-SpendAuth for every input
 
@@ -152,22 +152,22 @@ For slot `i` in {0,1}, let `pk_hash_i = SHAKE256(0x04 || pk_in_i, 48 bytes)`. Ea
 SHA-384("PFT-SH-SPEND-AUTH-V3" || byte(i) || pk_hash_i || ctx)
 ```
 
-Both slots sign, including freshly generated zero-value dummy inputs. The signer supplies a zeroed 32-byte signing seed. The verifier
+Both slots sign, including freshly generated zero-value dummy inputs. Live spend signing uses hedged randomness. Deterministic signing is a fixture path. See `hedging_changes_only_authorizations_for_fixed_payment_randomness` in `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs`. The verifier
 reconstructs the slot and key hash. Swapping signatures changes the signed message. See
-`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:14`, `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:46-67`,
-`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:94-106`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:327-348`
-and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:394-412`.
+`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:15`, `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:72-111`,
+`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:138-150`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:426-447`
+and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:493-519`.
 
 The L1 verifier replaces the raw context in the statement, checks both spend signatures and then calls the proof verifier. The circuit
 uses the public key hashes and private `r_pk` values to reconstruct input owners. A signature alone establishes neither membership nor
-value conservation. See `crates/privacy_binius/src/lib.rs:70-99`, `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:77-83` and
+value conservation. See `crates/privacy_binius/src/lib.rs:71-133`, `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:77-83` and
 `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:208-233`.
 
 **Why stateless signatures?** A restored wallet and an older copy can both believe a one-time signing index is unused. Stateful
 XMSS-style signing such as leanSig on the [Lean Ethereum roadmap](https://leanroadmap.org/) would require coordination across those copies. ML-DSA
 avoids that particular signing state. It still costs 5,261 bytes per slot and exposes repeated spend keys. Wallets must still
 coordinate pending payments (§6). See `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:11-24` and
-`crates/privacy_binius_wallet/src/wallet.rs:242-250`.
+`crates/privacy_binius_wallet/src/wallet.rs:260-282`.
 
 ### 3. Prove the note transition
 
@@ -187,8 +187,8 @@ pk_hash = H(0x04 || pk_dsa)
 
 For a real input the wallet derives the keypair and `r_pk`, opens its coin in the selected tree and computes the serial. For a dummy it
 constructs a fresh coin of value zero. The dummy gate relaxes the root equality while forcing zero value. Output owners, values,
-blinders, directions and dummy bits are private witness data. See `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:298-348`,
-`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:413-435`, `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:42-60` and
+blinders, directions and dummy bits are private witness data. See `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:397-447`,
+`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:520-542`, `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:42-60` and
 `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:626-718`.
 
 ```
@@ -197,7 +197,7 @@ v_in0 + v_in1 + v_mint = v_out0 + v_out1 + (v_unshield + fee)
 
 The public parenthesis must fit u64. Each side then sums at most three u64 values, so 66 bits suffice. The final carry matters.
 Equality modulo a field characteristic would not enforce this integer invariant. See
-`tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:720-859`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:276-278`
+`tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:720-859`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:375-377`
 and `formal/lean/PFSH02/Params.lean:97-100`.
 
 #### 3.2 Why a fixed binary circuit
@@ -206,7 +206,7 @@ and `formal/lean/PFSH02/Params.lean:97-100`.
 column stores bits. Packing 32 bits per field word has zero bit-to-prime-field embedding overhead. XOR is addition. The only quadratic
 row terms are the five cyclic Chi products `(1 + B[x+1]) B[x+2]` with indices modulo five. Packing, masking, sumcheck and opening
 verification still cost work. See `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:10-15`,
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:595-601` and
+`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:570-575` and
 `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:1184-1202`.
 
 | Active row range | Count | Purpose |
@@ -221,7 +221,7 @@ verification still cost work. See `tools/pft-binius-shielded-pq/rust-prover/src/
 The row counts sum to **447,014 active rows** in a domain of 2^19 rows. Eight permutations handle note data and two depth-24 paths add 48.
 The row constants and adder construction resolve the older count in the file header. See
 `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:25-61`, `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:464-497` and
-`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2255-2261`.
+`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2340-2346`.
 
 The [zk-STARK paper](https://eprint.iacr.org/2018/046.pdf) motivates transparent verification with sublinear work for large
 computations. That paper does not require a prime-field AIR or Poseidon. Native Chi keeps the payment hash identical inside and outside
@@ -232,7 +232,7 @@ constraints or a different hash. Poseidon would change the commitments and the h
 A general-purpose leanVM would also need a machine execution relation. The fixed circuit limits review to the note, path and arithmetic
 wiring. The cost is rigidity. Another input anchor or an in-circuit asset tag would change the statement or relation. Here asset
 isolation depends on the L1 context and ledger (§5). See `tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs:97-142` and
-`crates/node/src/pq_pool_state.rs:63-88`.
+`crates/node/src/pq_pool_state.rs:83-108`.
 
 #### 3.3 Field representation and dispatch
 
@@ -245,26 +245,23 @@ u32 limbs in coefficient order.
 | `K_32` | `Z^2 + Z + 0x0800` |
 | `E` | `Y^12 + Y^3 + Y + 0x00010002` |
 
-See `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:1-9`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:18-24` and
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:860-875`.
+See `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:1-9`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:16-22` and
+`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:759-774`.
 
-Without the `portable` feature, K multiplication dispatches to PCLMULQDQ on capable x86-64 or PMULL on AArch64 when the AES feature is
-detected. E multiplication also requires SSE4.1 on x86-64. The fallback selects schoolbook multiplication for sparse operands and split
-products otherwise. See `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:213-229` and
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:709-750`.
-
-The allocated u16 tables total **512 KiB**. `exp16` takes 256 KiB, `log16` and `mul_c32` take 128 KiB each. `kmul_portable` branches on
-zero and uses three log/antilog products. It reduces the constant term by shifts and XOR. Inversion still indexes `mul_c32`. A fast
-path for one multiply gives no constant-time guarantee for the prover or scanner. See
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:26-30`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:182-211`,
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:232-239` and `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:634-666`.
+In `tools/pft-binius-shielded-pq/rust-prover/src/field.rs`, `kmul_portable` uses `kmul32_ct`.
+The fixed multiplication and inversion chains replace the historical log and antilog lookups.
+`E::mul` dispatches to x86-64 PCLMULQDQ with SSE4.1 or AArch64 PMULL with the AES
+feature when available outside the portable build. `mul_portable` uses a fixed Karatsuba
+schedule. Source-level control flow alone cannot establish timing properties of the
+compiled wallet. See `published_statements_verify_on_this_arithmetic_backend` in
+`crates/privacy_binius/src/lib.rs`.
 
 #### 3.4 Commitment, masking and proximity
 
 | Quantity | Implemented value | Source |
 | --- | --- | --- |
 | Message domain H | 512 columns, `V_9` | `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:7-10` |
-| Code domain L | `2^21 + V_21` in K, 2,097,152 points | `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:7-10`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:22-24` |
+| Code domain L | `2^21 + V_21` in K, 2,097,152 points | `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:7-10`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:20-22` |
 | Query count and degree bound | `t = 52`, `D = 512 + t + 1 = 565`, degree < D | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:79-86` |
 | Virtual matrix | 256 rows, 163 active K rows | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:90-98` |
 | Witness | 5 × 28 packed rows | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:1184-1202` |
@@ -275,14 +272,14 @@ path for one multiply gives no constant-time guarantee for the prover or scanner
 The 23 masking rows above are part of the 163. Each K row gets 53 fresh high coefficients after interpolation on H. These terms vanish
 on H in the novel basis. Two additional E polynomials, `B_pcs` and `B_prox`, each receive 565 random coefficients. Each committed
 column therefore contains 163 K words and two E values. See `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:1269-1295`,
-`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:245-258`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:500-513` and
+`tools/pft-binius-shielded-pq/rust-prover/src/field.rs:224-232`, `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:474-484` and
 `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:190-205`.
 
 **Peel(M) is an analysis of proximity.** The verifier checks two polynomials at sampled points. It never constructs the greedy list.
 For rate `ρ = 565 / 2,097,152`, Appendix A.1 peels while remaining support exceeds `2D` and a tuple agrees on at least
 `√(2D × support)` points. The list bound is `⌊√(2/ρ)⌋ = 86`. The curve argument uses `m′ = 3`. These are proof assumptions and bounds,
 separate from the 52 queries. See `docs/security/peel-binius-shielded-pq-payments.md:1324-1339`,
-`tools/pft-binius-shielded-pq/check_math.py:317-336` and `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2200-2239`.
+`tools/pft-binius-shielded-pq/check_math.py:317-336` and `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2251-2294`.
 
 The Brakedown lineage of Binius motivates a comparison with published Reed–Solomon proximity bounds. It does not certify this
 particular list argument, dual opening, or masking scheme. There is no switch to a 68-query verifier in these constants. The number 68
@@ -294,7 +291,7 @@ also occurs in the security calculation as a count of programmed oracle calls (`
 
 The 408-byte statement concatenates the anchor, two serials, two output coins, LE64 mint, exit and fee, the 48-byte context and two key
 hashes. Use `ctx` for L1 and `raw` for a standalone fixture. See `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:162-176`
-and `crates/privacy_binius/src/lib.rs:79-98`.
+and `crates/privacy_binius/src/lib.rs:105-132`.
 
 The compiler models one oracle with three SHA-512 blocks, each prefixed by its counter byte 0, 1 or 2. Calls compute only the blocks
 needed. The proof tree hashes indexed leaves and position-bound nodes with `PFS-LEAF` and `PFS-NODE`, taking 48 bytes of block zero.
@@ -306,20 +303,20 @@ The ledger tree instead uses the tagged SHAKE256 parent from §3.1. See
    and all of block one for the next state (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:232-278`).
 2. Draw `C02` for constraint batching. Replay 19 first-sumcheck rounds using `C03` through `C21`, then `DEG2C/C22` and `DEG2Z/C23`.
    Absorb `RSSP` before `C24`. Replay eight second-sumcheck rounds with `C25` through `C32`
-   (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:1992-2051`).
+   (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2033-2092`).
 3. Absorb `BEVAL`, draw `C33P`, absorb `VPROX`, draw `C33O`, then absorb `VOPEN`. Thus the opening challenge depends on the proximity
-   response (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2053-2058`).
+   response (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2094-2099`).
 4. Hash `"PFS-C4  "`, final state and a 48-byte nonce. Require 20 low zero bits. Starting at bit 24 read 52 little-endian 21-bit
    indices, sort and deduplicate. Require exactly that many opened columns. The prover caps its search at 2^27 attempts. The verifier
    checks the submitted nonce (`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:281-336`,
    `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:1836-1868`,
-   `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2060-2070`).
+   `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2101-2113`).
 
 After that filter the verifier checks ring switching, circuit evaluation and sumcheck one, then sumcheck two and the H-domain inner
 product. It reconstructs the pruned Merkle tree and checks both polynomials on every opened column. Missing or surplus siblings fail
-verification. See `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2072-2144`,
-`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2150-2198` and
-`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2200-2241`.
+verification. See `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2115-2193`,
+`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2199-2249` and
+`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2251-2296`.
 
 #### 4.2 Proof length is variable
 
@@ -344,51 +341,49 @@ proof ceiling is **136,828**, giving **150,998** with the inner prefix. The comp
 
 #### 5.1 Activation and block budgets
 
-The block check walks every attempted PQ action across the supplied batches. It checks domain, mode, atomicity, metering and fees.
-Execution dispatches settlement only for an atomic batch. Before pricing a non-atomic attempt can reach a rejected receipt. Once a fee
-schedule has taken effect, a non-atomic PQ body fails the block check, including during a later pause. Replay uses the historical
-height for these checks. See `crates/node/src/consensus_artifacts.rs:2138-2216`, `crates/node/src/execution_actions.rs:5487-5512`,
-`crates/types/src/shielded_bridge_governance.rs:2192-2202` and `crates/node/src/block_replay_wallet.rs:4270-4303`.
+Select the rules at the candidate height, including during replay.
+`check_pq_block_with_pricing` in `crates/node/src/consensus_artifacts.rs` selects
+`check_legacy_pq_block` before quota activation. The legacy path accumulates attempted
+proofs and bytes across batches. Under the active rule, a block containing a PQ payment
+must contain exactly one shielded batch, atomic and entirely PQ. The batch ID, permitted
+domain, activation and mode are checked before settlement. See
+`crates/execution/src/pq_proof_quota.rs` · `check_pq_block_v1` and
+`crates/node/src/tests/pq_quota_v1.rs` · `reject_split_mixed_and_nonatomic_before_crypto`.
 
-| Boundary | Limit or rule | Source |
+| Resource | Rule | Source |
 | --- | --- | --- |
-| JSON request | 1,048,576 bytes on the bounded input path | `crates/types/src/pq_payment.rs:8-10`, `crates/node/src/rpc_dispatch.rs:806-815` |
-| Binary inner | 150,998 bytes | `crates/types/src/pq_payment.rs:208-210` |
-| Per payment | 160,000 charged bytes including framing | `crates/types/src/pq_payment.rs:277-282`, `crates/node/src/consensus_artifacts.rs:2184-2200` |
-| Block | 4 proofs and 640,000 charged bytes | `crates/types/src/shielded_bridge_governance.rs:221-227`, `crates/node/src/consensus_artifacts.rs:2180-2206` |
-| Atomic batch builder | 4 actions if all PQ, otherwise 3 | `crates/node/src/consensus_artifacts.rs:2099-2125` |
-| Local verification slots | 4 consensus, 2 admission | `crates/node/src/pq_payment_actions.rs:37-59` |
-| Successful statement cache | 16 entries keyed by chain, genesis, protocol and body digest | `crates/node/src/pq_payment_actions.rs:98-131` |
+| Request, inner body, archived payment | 1,048,576, 150,998 and 160,000 bytes respectively | `crates/types/src/pq_payment.rs` · `REQUEST_LIMIT`, `INNER_LIMIT`, `ARCHIVE_LIMIT` |
+| Launch quota | 4 proofs, 640,000 archive bytes, 1,024 verification units | `crates/types/src/pq_proof_quota.rs` · `PQ_QUOTA_LAUNCH_PROOFS`, `PQ_QUOTA_LAUNCH_BYTES`, `PQ_QUOTA_LAUNCH_VERIFY_UNITS` |
+| Governed upper bounds | 16 proofs, 2,560,000 archive bytes, 4,096 verification units. The applicable quota can be lower. | Same file · `pq_block_quota_at`, `PqBlockMeter::charge` |
+| Per action | Internal and Exit cost 250 verification units and two account units. Shield costs 255 and three. Anchored effects also consume the account budget. | Same file · `PQ_VERIFY_UNITS_INTERNAL`, `PQ_VERIFY_UNITS_SHIELD` and `check_pq_block_v1` above |
+| Local verification | Consensus waits for a permit. Admission can return busy. Operator policy sets concurrency. | `crates/node/src/pq_payment_actions.rs` · `VerificationSlot::acquire` |
 
-Charging adds the binary body, the serialized single-reference archive entry, one byte if multiple actions share the batch, and 334
-bytes of storage overhead. The archive limit applies to each sum. Neither a short proof nor a cache hit buys a fifth slot. See
-`crates/types/src/core_chain.rs:1411-1432` and `crates/types/src/shielded_bridge_governance.rs:221-227`.
-
-**Why one proof per payment?** Each body can be checked as soon as it arrives. There is no dependency on an aggregator to create a
-settlement proof. The node checks encoding and exit policy, verifies a single payment directly or uses scoped threads with cooperative
-cancellation for siblings. Parallel checking saves no wire bytes. Work and archival demand still grow with payment count. Four per
-block is a ceiling, never a transactions-per-second measurement (`crates/node/src/consensus_artifacts.rs:2219-2315`).
+For example, four Shields consume 1,020 verification units. They still have to fit
+the proof count, charged archive size, shared account and transport budgets.
+`archive_charge` and `check_transport_budget` in `crates/types/src/pq_proof_quota.rs`
+count different encodings. The transport check adds the binary batch, encoded effects and a reserve of 65,536 plus 42,000 bytes per validator. Batch and frame ceilings are 3,000,000 and 4,194,304 bytes respectively. A cache hit buys no additional capacity. Verification
+can run concurrently, but it still requires one proof per payment.
 
 #### 5.2 Pool isolation and rollover
 
 The asset selector is public because `Coin` has no denomination. A reserve for another issue cannot back this payment. The node takes
 the read epoch from the action and the write epoch and index from that asset's head. It prepares a candidate pair, verifies the
 statement and publishes state only after account and fee checks. The precheck can reject conflicts without proof work
-(`crates/node/src/pq_pool_state.rs:9-54`, `crates/node/src/pq_pool_state.rs:63-88`, `crates/node/src/pq_payment_actions.rs:425-452`).
+(`crates/node/src/pq_pool_state.rs:10-74`, `crates/node/src/pq_pool_state.rs:83-108`, `crates/node/src/pq_payment_actions.rs:833-860`).
 
 | Invariant | Enforcement |
 | --- | --- |
-| Parent page and output position match the selected asset's current state | `crates/types/src/pq_tree.rs:195-208` |
-| The common anchor belongs to the specified current or frozen epoch | `crates/types/src/pq_tree.rs:209-220` |
-| Capacity for a pair, distinct fresh serials, distinct fresh nonzero commitments, valid envelope framing | `crates/types/src/pq_tree.rs:221-240` |
-| Global serial and commitment indexes include both slots across assets and epochs | `crates/types/src/pq_tree.rs:71-87`, `crates/types/src/pq_tree.rs:259-268` |
-| Pair roots, frontier, frozen history, reserves and index digests enter committed state | `crates/types/src/pq_tree.rs:270-315`, `crates/node/src/state_commitment.rs:2477-2527` |
+| Parent page and output position match the selected asset's current state | `crates/types/src/pq_tree.rs:586-599` |
+| The common anchor belongs to the specified current or frozen epoch | `crates/types/src/pq_tree.rs:600-611` |
+| Capacity for a pair, distinct fresh serials, distinct fresh nonzero commitments, valid envelope framing | `crates/types/src/pq_tree.rs:612-631` |
+| Global serial and commitment indexes include both slots across assets and epochs | `crates/types/src/pq_tree.rs:71-473`, `crates/types/src/pq_tree.rs:650-665` |
+| Pair roots, frontier, frozen history, reserves and index digests enter committed state | `crates/types/src/pq_tree.rs:667-712`, `crates/node/src/state_commitment.rs:2796-2846` |
 
 A depth-24 tree starts with a zero leaf and recursively hashed empty subtrees. Keep the latest 256 anchors, initially including the
 empty root. Only the root after the pair enters the window. At 16,777,216 leaves, freeze that window and advance to an empty successor.
 An old root can fund new outputs in a later epoch. Two notes from different epochs cannot supply separate roots in one payment. See
-`crates/types/src/pq_tree.rs:11-35`, `crates/types/src/pq_tree.rs:59-66`, `crates/types/src/pq_tree.rs:270-288` and
-`crates/privacy_binius_wallet/src/wallet.rs:741-783`.
+`crates/types/src/pq_tree.rs:11-35`, `crates/types/src/pq_tree.rs:59-66`, `crates/types/src/pq_tree.rs:667-685` and
+`crates/privacy_binius_wallet/src/wallet.rs:783-825`.
 
 The rollover test illustrates the distinction. The mixed-input vector passes proof verification but fails settlement with
 `pq_unknown_anchor`. A separate epoch-0 spend appends at index 0 of epoch 2 (`crates/node/src/tests/pq_pool_state.rs:257-275`).
@@ -397,7 +392,7 @@ The rollover test illustrates the distinction. The mixed-input vector passes pro
 
 For each asset, compute `outflow = exit + inner_fee` with checked u64 addition. Compute `reserve′ = reserve + mint − outflow` using
 u128 intermediates and checked conversion back to u64. Accumulate gross ingress, exits and fees separately. Reject underflow and
-overflow. See `crates/types/src/pq_payment.rs:290-300` and `crates/types/src/pq_tree.rs:241-258`.
+overflow. See `crates/types/src/pq_payment.rs:290-300` and `crates/types/src/pq_tree.rs:632-649`.
 
 | Mode | Public movement | Fee treatment |
 | --- | --- | --- |
@@ -406,25 +401,25 @@ overflow. See `crates/types/src/pq_payment.rs:290-300` and `crates/types/src/pq_
 | Issued Shield | Debit full issue amount from trustline | Public PFT fee burns, inner fee zero |
 | Issued Internal or Exit | Credit same issue only on Exit | Exact inner fee moves to that series' `collected_private_fees` |
 
-The base PFT minimum is one atom. A new native recipient adds the creation fee to the minimum and must meet reserve. Issued spends
+For pricing v1, `effective_pq_fee_requirements_v1` and `check_pq_fee_terms_v1` in `crates/execution/src/pq_proof_quota.rs` apply the mode multiplier to the base amount. The 32-block pricing epoch, eight-block grace and 20,000 basis point Exit multiplier ceiling are defined in `crates/types/src/pq_proof_quota.rs`. See `scaled_fees_and_epoch_bounds` in the execution module. A new native recipient adds the creation fee to the minimum and must meet reserve. Issued spends
 report zero PFT fees. Collector custody and shielded reserves count toward issued supply. See
-`crates/execution/src/entrypoints.rs:139`, `crates/execution/src/entrypoints.rs:2999-3035`,
-`crates/node/src/pq_payment_actions.rs:229-254`, `crates/node/src/pq_payment_actions.rs:346-452`,
-`crates/execution/src/issued_asset_ledger_helpers.rs:1616-1623` and `crates/node/src/state_commitment.rs:882-899`.
+`crates/execution/src/entrypoints.rs:139`, `crates/execution/src/entrypoints.rs:3026-3063`,
+`crates/node/src/pq_payment_actions.rs:538-563`, `crates/node/src/pq_payment_actions.rs:750-860`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1688-1701` and `crates/node/src/state_commitment.rs:1150-1167`.
 
 Shield requires a funded source, the next sequence and a matching key if already registered. The debit records the key. The stricter
-helper requiring an already pinned key exists, but `apply` calls the ordinary helper. The first debit therefore still depends on the
-20-byte address binding (`crates/node/src/pq_payment_actions.rs:352-356`, `crates/execution/src/entrypoints.rs:2954-2997`).
+helper requiring an already pinned key exists separately from the ordinary debit helper. The first debit therefore still depends on the
+20-byte address binding (`crates/node/src/pq_payment_actions.rs:762-766`, `crates/execution/src/entrypoints.rs:2981-3024`).
 
 Only `PQ_REHEARSAL_ISSUE` passes the settlement issue check. The archival fixture selector accepted for Shield fee checking does not
 pass that check. Validate family consistency, NAV status, disclosure policy, active route, bucket and exact source series. Backing must
-cover the larger of pre- and post-payment reserve plus collector custody. See `crates/types/src/shielded_bridge_governance.rs:218-220`,
-`crates/node/src/pq_payment_actions.rs:154-225`, `crates/node/src/pq_payment_actions.rs:239-246` and
-`crates/node/src/pq_payment_actions.rs:373-405`.
+cover the larger of pre- and post-payment reserve plus collector custody. See `crates/types/src/shielded_bridge_governance.rs:220-222`,
+`crates/node/src/pq_payment_actions.rs:463-534`, `crates/node/src/pq_payment_actions.rs:548-555` and
+`crates/node/src/pq_payment_actions.rs:783-813`.
 
 Issued debits and credits require a funded non-issuer holder and matching trustline. Enforce authorization when required, reject frozen
-lines and respect the credit limit (`crates/execution/src/issued_asset_ledger_helpers.rs:1370-1383`,
-`crates/execution/src/issued_asset_ledger_helpers.rs:1890-1924`).
+lines and respect the credit limit (`crates/execution/src/issued_asset_ledger_helpers.rs:1404-1417`,
+`crates/execution/src/issued_asset_ledger_helpers.rs:1971-2005`).
 
 **Worked example from the accounting test.** Shield 30 issued atoms and burn 3 public PFT atoms. Pay with a 2-atom
 issued fee, then exit 7 after the fee changes to 1. Reserve moves from 30 to 28 to 20 and the collector from 0 to 2 to 3.
@@ -436,9 +431,9 @@ The original 30 now consist of 20 in reserve, 3 in custody and 7 returned to a p
 The fee kind `pq_payment_rehearsal_v1:fee:<atoms>` (exposed in wallet/governance tooling as `pq_issued_fee`) requires canonical positive
 decimal u64 atoms (e.g., `1` atom = `0.000001 pfUSDC` on 6-decimal pfUSDC rehearsal runs for payerless `profile 2` issued Internal and Exit
 spends). The amendment value controls activation. After pricing, a bare nonzero replacement is rejected. Signed fee governance and subsequent bare schedules require registry
-checks. See `crates/types/src/shielded_bridge_governance.rs:181-193`, `crates/types/src/shielded_bridge_governance.rs:211-215`,
-`crates/types/src/shielded_bridge_governance.rs:2184-2214`, `crates/node/src/execution_actions.rs:2384-2392` and
-`crates/node/src/consensus_artifacts.rs:3831-3843`.
+checks. See `crates/types/src/shielded_bridge_governance.rs:183-195`, `crates/types/src/shielded_bridge_governance.rs:213-217`,
+`crates/types/src/shielded_bridge_governance.rs:2252-2282`, `crates/node/src/execution_actions.rs:2315-2323` and
+`crates/node/src/consensus_artifacts.rs:4124-4137`.
 
 | State at inclusion | Effect |
 | --- | --- |
@@ -448,19 +443,19 @@ checks. See `crates/types/src/shielded_bridge_governance.rs:181-193`, `crates/ty
 | Emergency exit freeze | Exit blocked through the specified height inclusive. Zero lifts the freeze |
 
 The freeze quorum for positive validator count `n` is `min(n, ⌊5n/6⌋ + 1)`. The end height may be at most 604,800 blocks past
-inclusion. See `crates/types/src/shielded_bridge_governance.rs:170-179`, `crates/types/src/shielded_bridge_governance.rs:2216-2325` and
-`crates/node/src/consensus_artifacts.rs:4151-4175`.
+inclusion. See `crates/types/src/shielded_bridge_governance.rs:172-181`, `crates/types/src/shielded_bridge_governance.rs:2284-2409` and
+`crates/node/src/consensus_artifacts.rs:4494-4518`.
 
 **Wind-down constraint.** A pause can stop deposits while exits continue to accrue issued fees during an unresolved wind-down. Governance withdrawal via
 `pq_private_fee_withdraw_v1:<recipient>` requires an active pool, usable route, collector balance and eligible line. The selector
 chooses the latest eligible route and fails at its expiry height. It has no reserve argument. A pause alone cannot finish the drain.
-See `crates/types/src/shielded_bridge_governance.rs:1839-1887`, `crates/node/src/execution_actions.rs:2466-2481` and
-`crates/node/src/pq_payment_actions.rs:259-312`.
+See `crates/types/src/shielded_bridge_governance.rs:1858-1906`, `crates/node/src/execution_actions.rs:2397-2412` and
+`crates/node/src/pq_payment_actions.rs:568-621`.
 
 Keep the original backing usable until both balances reach zero at a finalized paused tip. If reactivation is needed for withdrawal,
 check again for intervening deposits. With fee F a single note needs at least F + 1 atoms to exit one, provided the sum fits. Lost keys,
 any unavailable holder and isolated dust can prevent closure. Treat remaining custody as an unresolved liability
-(`crates/privacy_binius_wallet/src/wallet.rs:733-783`, `crates/types/src/pq_tree.rs:248-258`).
+(`crates/privacy_binius_wallet/src/wallet.rs:775-825`, `crates/types/src/pq_tree.rs:639-649`).
 
 ### 6. Deliver and recover a note
 
@@ -468,7 +463,7 @@ any unavailable holder and isolated dust can prevent closure. Treat remaining cu
 
 Recovery version 1 starts with 48 OS-random bytes, a birthday checkpoint, account, first index and count in 1…256. The network frame is
 the chain ID and 48-byte genesis, each prefixed by a big-endian u32 byte length. Define `F(x) = BE32(len(x)) || x`. See
-`crates/privacy_binius_wallet/src/wallet.rs:168-212` and `crates/types/src/pq_address.rs:25-35`.
+`crates/privacy_binius_wallet/src/wallet.rs:186-230` and `crates/types/src/pq_address.rs:25-35`.
 
 ```
 PRK  = HMAC-SHA-384("postfiat/pq-wallet/v1/hkdf-salt", seed)
@@ -481,7 +476,7 @@ HKDF expansion with `postfiat/pq-wallet/v1/spend` uses T1. SHAKE256 with `PFT-SH
 the 32-byte signature key seed and 48-byte `r_pk`. With `postfiat/pq-wallet/v1/kem`, split the first 64 bytes of `T1 || T2` into
 32-byte `d` and `z` for ML-KEM-1024 `keygen_from_seed`. See `crates/privacy_binius_wallet/src/keys.rs:7`,
 `crates/privacy_binius_wallet/src/keys.rs:26-68`, `tools/pft-binius-shielded-pq/rust-prover/src/shake256.rs:170-188`,
-`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:71-86` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:61-75`.
+`tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:115-130` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:61-75`.
 
 **Why Category 5?** Archived envelopes can be collected now for later decryption. [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)
 places ML-KEM-1024 in its highest security category. The cost is a large ciphertext on every output. Deterministic derivation lets a
@@ -505,7 +500,7 @@ Both encode and decode enforce the FIPS 203 §7.2 modulus condition. Each three-
 12-bit coefficients. Reject either at or above 3,329. The final 32 bytes are `rho`. A checksum cannot override this check. WASM
 `pq_check_address` calls the shared decoder. The native payment path also decodes before proving
 (`crates/types/src/pq_address.rs:5-23`, `crates/types/src/pq_address.rs:37-66`, `crates/wallet_wasm/src/lib.rs:1168-1192`,
-`crates/privacy_binius_wallet/src/keys.rs:73-76`, `crates/privacy_binius_wallet/src/wallet.rs:679-685`).
+`crates/privacy_binius_wallet/src/keys.rs:73-76`, `crates/privacy_binius_wallet/src/wallet.rs:721-727`).
 
 #### 6.3 Envelopes and trial decryption
 
@@ -526,7 +521,7 @@ nonce    = D("PFT-SH-KEM-NONCE-V2")[0:12]
 
 These V2 labels survive the PFSH03 wire change. Wallet HKDF and the envelope KDF are separate constructions. See
 `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:26-30`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:121-175` and
-`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:367-376`.
+`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:466-475`.
 
 Scanning parses the typed decapsulation key and ciphertext, decapsulates, authenticates, checks plaintext length and recomputes the
 coin with the local owner. Failure yields no note. The ledger checks envelope length and digest. Binding ciphertext bytes to a proof
@@ -539,36 +534,36 @@ cannot establish delivery. A sender can leave a valid commitment that the recipi
 The CLI reads a trusted validator checkpoint and can fetch pages separately. The wallet rebuilds frontiers, compares epoch and root
 coverage, trials local keys and indexes positive notes by serial. Witnesses are reconstructed locally. A matching root only
 authenticates history relative to the chosen checkpoint (`python/postfiat_rpc/pq_wallet.py:70-124`,
-`crates/privacy_binius_wallet/src/wallet.rs:314-376`, `crates/privacy_binius_wallet/src/wallet.rs:392-435`,
+`crates/privacy_binius_wallet/src/wallet.rs:347-419`, `crates/privacy_binius_wallet/src/wallet.rs:435-479`,
 `crates/privacy_binius_wallet/src/tree.rs:81-136`).
 
 For issued Pay or Unshield, the CLI requests the series fee and refuses a manual override. The node quotes for next-height Exit
 eligibility. A quote during a pause therefore says nothing about permission to Pay. See
-`crates/node/src/private_pool_reads.rs:519-544`, `crates/node/src/private_pool_reads.rs:637-652` and
+`crates/node/src/private_pool_reads.rs:555-600`, `crates/node/src/private_pool_reads.rs:706-726` and
 `python/postfiat_rpc/pq_wallet.py:252-265`.
 
 The wallet shuffles slots, proves with OS randomness, verifies locally and records the payment, serials, review terms and action hash.
 The service saves state before returning. The browser checks the receive address and compares the prepared public terms through WASM.
-See `crates/privacy_binius_wallet/src/wallet.rs:831-893`, `crates/privacy_binius_wallet/src/wallet.rs:928-946`,
+See `crates/privacy_binius_wallet/src/wallet.rs:873-947`, `crates/privacy_binius_wallet/src/wallet.rs:986-1004`,
 `crates/privacy_binius_wallet/src/service.rs:88-104`, `wallet-web/src/components/PqPayments.jsx:94-117` and
 `crates/wallet_wasm/src/lib.rs:1195-1219`.
 
 After a lost reply, poll the intent or retry the saved action by hash using its stored receipt capability. A replacement must share the required real inputs, and the ledger's spent serial rule permits at most one competing attempt to settle. Local
 admission reserves the unsigned statement, serials, outputs and any payer/sequence. Expiry of the 64-block queue reservation does not
-spend a serial. See `python/postfiat_rpc/pq_wallet.py:127-147`, `crates/privacy_binius_wallet/src/wallet.rs:590-628`,
-`crates/privacy_binius_wallet/src/wallet.rs:905-915`, `crates/node/src/private_action_admission.rs:262-306` and
-`crates/node/src/private_action_admission.rs:1216-1230`.
+spend a serial. See `python/postfiat_rpc/pq_wallet.py:127-147`, `crates/privacy_binius_wallet/src/wallet.rs:638-676`,
+`crates/privacy_binius_wallet/src/wallet.rs:959-970`, `crates/node/src/private_action_admission.rs:262-307` and
+`crates/node/src/private_action_admission.rs:1358-1372`.
 
 A retired issued spend imported from the old pending field is quarantined. Its serials stay excluded from selection.
 Reconcile the original order before treating a new transfer as independent (`crates/privacy_binius_wallet/src/wallet.rs:121-143`,
-`crates/privacy_binius_wallet/src/wallet.rs:257-274`, `crates/privacy_binius_wallet/src/wallet.rs:747-754`).
+`crates/privacy_binius_wallet/src/wallet.rs:289-306`, `crates/privacy_binius_wallet/src/wallet.rs:789-796`).
 
 Keep one current spending copy and preserve `wallet.enc` while attempts remain unresolved. The encrypted backup stores recovery data
 only. Restoring starts at the birthday with empty attempts and resets the change cursor. The store uses owner checks, an external
 32-byte wrapping key, AES-256-GCM with distinct state and recovery tags, and synced temporary-file replacement
 (`crates/privacy_binius_wallet/src/storage.rs:19-57`, `crates/privacy_binius_wallet/src/storage.rs:60-107`,
 `crates/privacy_binius_wallet/src/service.rs:8-13`, `crates/privacy_binius_wallet/src/service.rs:44-69`,
-`crates/privacy_binius_wallet/src/wallet.rs:214-250`).
+`crates/privacy_binius_wallet/src/wallet.rs:232-282`).
 
 ### 7. Security and formal verification boundaries
 
@@ -577,7 +572,7 @@ only. Restoring starts at the birthday with empty attempts and resets the change
 | Conservation | Extraction of a valid opening and correct ledger transition | Signatures cannot rule out counterfeit value if extraction fails. See `docs/security/peel-binius-shielded-pq-payments.md:889-897`, `formal/lean/PFSH02/ValueConservation.lean:177-185` |
 | Witness privacy | Joint distribution of masked responses, opened columns and compiled transcript | The written simulator conditions on exceptional challenges. See `docs/security/peel-binius-shielded-pq-payments.md:1850-1882` |
 | Recipient privacy | KEM confidentiality, recipient indistinguishability under active scanning (IK-CCA), HMAC PRF and authenticated encryption | FIPS 203 alone supplies no anonymity theorem for this envelope. See `docs/security/peel-binius-shielded-pq-payments.md:1002-1013`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:92-117` |
-| Unlinkability | Independent keys and sufficient activity in the selected series | Static addresses or wrapping the change cursor can repeat public spend keys. Asset, fee, anchor and public edges remain visible. See `crates/privacy_binius_wallet/src/wallet.rs:242-255`, `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:156-171`, `crates/types/src/pq_payment.rs:78-90` |
+| Unlinkability | Independent keys and sufficient activity in the selected series | Static addresses or wrapping the change cursor can repeat public spend keys. Asset, fee, anchor and public edges remain visible. See `crates/privacy_binius_wallet/src/wallet.rs:260-287`, `tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:156-171`, `crates/types/src/pq_payment.rs:78-90` |
 | Receipt access | Gateway capability binding on payerless submissions | The gateway still processes the wire and can observe timing. Protect its local records. See `wallet-proxy/private-actions.js:483-519`, `wallet-proxy/private-actions.js:667-691`, `wallet-proxy/private-actions.js:748-755` |
 
 | Observer | Directly observable fields |
@@ -644,8 +639,8 @@ check. It reports 42,444 Group C constraints in the Rust/Go/Python comparison. S
 
 | Regression question | Test source |
 | --- | --- |
-| Do dispatched E products match portable arithmetic on the sampled inputs? | `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:1360-1395` |
-| Does the initial transcript match the published hop? | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2255-2272` |
+| Do dispatched E products match portable arithmetic on the sampled inputs? | `tools/pft-binius-shielded-pq/rust-prover/src/field.rs:1485-1503` |
+| Does the initial transcript match the published hop? | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs:2340-2357` |
 | Does changing a signature, key or slot fail? | `tools/pft-binius-shielded-pq/rust-prover/src/main.rs:598-616` |
 | Does a valid checksum rescue an invalid KEM coefficient? | `crates/types/src/pq_address.rs:127-162`, `wallet-web/src/lib/wasm-pq-address-fips203.test.js:27-60` |
 | Can one batch reset the block quota? | `crates/node/src/tests/pq_payment_activation.rs:159-215` |
@@ -658,7 +653,7 @@ check. It reports 42,444 Group C constraints in the Rust/Go/Python comparison. S
 The Rust standalone benchmark warms up, constructs a two-real-input payment, serializes and parses it, then times `ledger.verify_tx` on
 the parsed transaction. Verification excludes parsing, L1 account settlement, persistence and networking. Each file reports ten trials.
 Times below are median / p95 / maximum in milliseconds, rounded to two decimals. See
-`tools/pft-binius-shielded-pq/rust-prover/src/main.rs:791-835` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:583-628`.
+`tools/pft-binius-shielded-pq/rust-prover/src/main.rs:791-835` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:690-735`.
 
 | Prover threads | Create payment | Verify on one core | Archived results |
 | ---: | ---: | ---: | --- |
@@ -676,6 +671,8 @@ qualify the present verifier or establish WAN throughput. See `docs/evidence/pq-
 `docs/evidence/pq-private-payments-m8/test-report.md:120-131` and `docs/evidence/pq-private-payments-m8/test-report.md:190-194`.
 
 ## Non-waivable pre-mainnet security and scaling gates
+
+**SPEC ONLY / NOT YET IMPLEMENTED** applies to proposed changes in this checklist. Unchecked reviews are outstanding evidence requirements.
 
 These are release criteria outside Testnet-1 scope. Each remains open until the evidence below exists for the same candidate. They
 assign no new wire version, deployment height, throughput or security guarantee.
@@ -697,9 +694,7 @@ assign no new wire version, deployment height, throughput or security guarantee.
 - [ ] **Envelope composition.** Review a versioned HKDF upgrade against [SP 800-227](https://csrc.nist.gov/pubs/sp/800/227/final).
   Require independent vectors, nonce analysis and recovery of historical V2 ciphertexts. Review recipient anonymity under active
   scanning and disclosure after key compromise separately from KEM confidentiality.
-- [ ] **Constant-time arithmetic.** Replace secret-indexed portable multiplication with reviewed constant-time SWAR or bit-sliced
-  arithmetic. Remove dependence on the 512 KiB tables in secret-bearing paths, including scaling and inversion. Verify equivalence and
-  audit generated code, decapsulation and trial-decryption timing on each supported architecture.
+- [ ] **Timing review.** Verify the new portable arithmetic against independent vectors and audit generated code, decapsulation and trial-decryption timing on each supported architecture.
 - [ ] **Independent verification.** Require a clean-room verifier from an independent team to reproduce the transcript, accept shared
   vectors and reject malformed encodings, changed domains and invalid openings. Resolve any disagreement before release.
 
@@ -722,3 +717,42 @@ assign no new wire version, deployment height, throughput or security guarantee.
 - [ ] **Release decision.** Replay exact retained archives across the upgrade, test signed snapshot recovery and verify both wallet
   surfaces. Require a green release suite, independent review and explicit activation approval. The historical
   [review package](../evidence/pq-private-payments-m8/external-review-package.md) records the earlier scope (`docs/evidence/pq-private-payments-m8/external-review-package.md:1-9`).
+
+## Interpreting verification and restart results
+
+The Rust verifier distinguishes a bad payment from an interrupted local job.
+`verify_l1_abortable_classified` in `crates/privacy_binius/src/lib.rs` reports
+encoding, public-flow, proof and abort outcomes. In `crates/node/src/pq_payment_actions.rs`,
+`finish` can retain a completed verdict even if an admission deadline expires.
+An abort returns `AdmissionTimeout` or `LocalUnavailable` without poisoning
+the invalid cache. See `l1_faults_and_abort` and
+`fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings` in the verifier crate.
+
+For a restart, `read_checkpoint` and `reusable_checkpoint` in
+`crates/storage/src/pq_pool.rs` concern local authenticated pool recovery.
+See `missing_tampered_truncated_checkpoints_fall_back_and_heal` and
+`missing_or_invalid_key_never_permits_checkpoint_reads_or_writes`.
+Price history has its own recovery path in `crates/execution/src/pq_proof_quota.rs`
+(`recover_pq_pricing`, `verify_pq_pricing_checkpoint`). A cache hit or fast
+reopen does not waive serial uniqueness, settlement or archival accounting.
+
+**SPEC ONLY / NOT YET IMPLEMENTED** — PFSH04 authorization and pool migration,
+proof aggregation, a separate clean-room consensus verifier and a demonstrated
+end-to-end post-quantum security bound for the compiled protocol. The
+arithmetic changes address the old lookup path. They do not establish a
+constant-time wallet, anonymous trial decryption or zero knowledge after
+conditioning on all public outputs and transcript challenges.
+
+## Appendix: Academic Literature & Standards
+
+1. [Succinct Arguments over Towers of Binary Fields (Binius)](https://eprint.iacr.org/2023/1784) — Benjamin E. Diamond, Jim Posen (2023).
+2. [FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) — National Institute of Standards and Technology (NIST) (2024).
+3. [Scalable, Transparent, and Post-Quantum Secure Computational Integrity (zk-STARKs)](https://eprint.iacr.org/2018/046) — Eli Ben-Sasson, Iddo Bentov, Yinon Horesh, Michael Riabzev (2018).
+4. [Lean Ethereum Post-Quantum Roadmap (leanVM & Hash-Based Aggregation)](https://leanroadmap.org/) — Ethereum Consensus Research (2025).
+
+| Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| 1. Binary-field proximity proofs depend on the actual code, opening distribution and transcript. | The verifier checks the project-specific Peel proof over a fixed relation. | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `verify_with_checkpoints`, `test_binius_shielded_prove_verify_roundtrip` | The paper supplies no automatic theorem for 52 queries, masking or grinding in this implementation. |
+| 2. ML-KEM key encodings must meet modulus and length conditions. | The address check rejects coefficients at or above 3,329. The sender derives AEAD material using separate HMAC labels. | `crates/types/src/pq_address.rs` · `rejects_non_canonical_ml_kem_1024_coefficients_at_start_middle_and_end` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs` · `derive_aead_key_nonce` | This covers neither certification of the randomness source nor recipient anonymity, every decapsulation key check or the KDF composition. |
+| 3. Transparent proof security depends on soundness of the reduction and challenge sampling. | The host verifies public flows and spend signatures before accepting an individual proof. | `crates/privacy_binius/src/lib.rs` · `verify_l1_abortable_classified` | The custom PCS is distinct from a STARK implementation. Quantum extraction and simulator error remain conditional. |
+| 4. Aggregation should reduce replicated work and preserve independent verification. | Shared quotas bound individual actions and transport without aggregating proofs. | `crates/execution/src/pq_proof_quota.rs` · `check_pq_block_v1` and `crates/node/src/tests/pq_quota_v1.rs` · `fastpay_and_pq_share_account_limit` | Bytes and verification still scale with individual payments. No aggregate failure localization or multi-client equivalence claim. |

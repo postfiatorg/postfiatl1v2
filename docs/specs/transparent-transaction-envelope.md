@@ -1,6 +1,6 @@
 # Transparent Transaction Envelope v1
 
-**Implementation reference for `c845b0632`.** A `transparent_transfer` moves native PFT between ordered accounts. **A rejected transfer can burn the full fee and consume the
+**Implementation reference for `db159c4e1`.** A `transparent_transfer` moves native PFT between ordered accounts. **A rejected transfer can burn the full fee and consume the
 sequence without paying the recipient.**
 
 ## Wallet procedure
@@ -23,12 +23,12 @@ ordering rules.
 | Path | Unit of authorization and ordering | Implementation |
 | --- | --- | --- |
 | Ordered account transfer | One sender, one destination, one exact next sequence. The node applies each input to the state left by its predecessors. | `crates/node/src/execution_actions.rs:428-517` |
-| Other ordered operations | Memo payments, assets including bridge operations, swaps, lane operations, escrows, NFTs and DEX offers have distinct payloads. Governance has its own batch. None extends the transfer field list. | `crates/node/src/execution_actions.rs:463-488`, `crates/node/src/execution_actions.rs:534-655`, `crates/node/src/execution_actions.rs:1733-1752` |
-| FastPay owned coins | A single owner can authorize spends of independent object versions without allocating consecutive transfer sequences. Validators reserve inputs before returning votes. Certificate checks cover the owner, committee, recovery domain and quorum. | `crates/node/src/fastpay_recovery_node.rs:2706-2737`, `crates/execution/src/owned_transfer_recovery.rs:724-767`, `crates/execution/src/owned_transfer.rs:933-961` |
+| Other ordered operations | Memo payments, assets including bridge operations, swaps, lane operations, escrows, NFTs and DEX offers have distinct payloads. Governance has its own batch. None extends the transfer field list. | `crates/node/src/execution_actions.rs:463-488`, `crates/node/src/execution_actions.rs:534-655`, `crates/node/src/execution_actions.rs:1753-1772` |
+| FastPay owned coins | A single owner can authorize spends of independent object versions without allocating consecutive transfer sequences. Validators reserve inputs before returning votes. Certificate checks cover the owner, committee, recovery domain and quorum. | `crates/node/src/fastpay_recovery_node.rs:2707-2738`, `crates/execution/src/owned_transfer_recovery.rs:797-853`, `crates/execution/src/owned_transfer.rs:933-961` |
 
 “Consensusless” describes obtaining FastPay votes without first ordering each payment in an L1 block. A node can hold an unanchored certificate and check its eligibility against
 the current window and on-chain record of reserved input versions. Local apply takes a lock. Independent authorization does not guarantee concurrent writes, permanent settlement
-or automatic routing of transfers. See `crates/node/src/fastpay_recovery_node.rs:3471-3537` and the ordered confirmation path in `crates/node/src/execution_actions.rs:345-377`.
+or automatic routing of transfers. See `crates/node/src/fastpay_recovery_node.rs:3472-3538` and the ordered confirmation path in `crates/node/src/execution_actions.rs:345-377`.
 
 Threats include ambiguous presentation, cross-chain replay, conflicting signatures and state changes after admission. Assume trusted genesis, certified order, secure keys and
 sound cryptography. The envelope cannot guarantee inclusion or confirm a recipient's human identity.
@@ -40,7 +40,7 @@ bytes. Quoted strings denote UTF-8 bytes. `H(d,x) = SHA3-384(d ⧺ 00 ⧺ x)` re
 (`crates/crypto_provider/src/lib.rs:241-266`).
 
 Compute `genesis_hash` as `hex(H("postfiat.genesis.v1", G))` where `G` is the result of serializing the typed genesis with `serde_json::to_string_pretty` and appending LF. Hashing
-the input file verbatim can give a different value. See `crates/types/src/core_chain.rs:929-933` and `crates/execution/src/tx_hashing.rs:80-85`.
+the input file verbatim can give a different value. See `crates/types/src/core_chain.rs:977-981` and `crates/execution/src/tx_hashing.rs:80-85`.
 
 ### Address grammar
 
@@ -75,17 +75,17 @@ provider fixes names, sizes and verification dispatch in `crates/crypto_provider
 
 The default genesis selection is ML-DSA-65. Option D requires `new-devnet-accounts` and a configured `genesis.root_account_hash`. A build lacking the feature refuses root genesis.
 Root genesis requires a validator profile, independent governance roster and state commitment v2. Ordinary transfers then use everyday schemes. The root authorizes controls
-separately. A transfer carries one signature. The root parameter set is **256s**. See `crates/types/src/core_chain.rs:741-785`, `crates/execution/src/entrypoints.rs:177-184`,
+separately. A transfer carries one signature. The root parameter set is **256s**. See `crates/types/src/core_chain.rs:780-824`, `crates/execution/src/entrypoints.rs:177-184`,
 `crates/types/src/root_accounts.rs:10-34`, `crates/crypto_provider/src/signature.rs:64-87` and `crates/crypto_provider/src/lib.rs:25-28`.
 
 - Legacy verification derives the sender address from the supplied key and verifies the exact message under the transaction context. Any existing ledger key must also match
-  (`crates/execution/src/entrypoints.rs:307-318`, `crates/execution/src/entrypoints.rs:598-610`).
+  (`crates/execution/src/entrypoints.rs:307-318`, `crates/execution/src/entrypoints.rs:599-611`).
 - Root controls check the root derivation and any stored root key, current epoch, independent everyday key and appointment consent. Consent uses
   `postfiat.account.appointment.consent.v1`. The appointment increments the epoch with checked arithmetic (`crates/execution/src/entrypoints.rs:293-304`,
-  `crates/execution/src/root_accounts.rs:9-108`, `crates/types/src/root_accounts.rs:59`, `crates/types/src/transactions_mempool_receipts.rs:4061-4068`).
+  `crates/execution/src/root_accounts.rs:9-108`, `crates/types/src/root_accounts.rs:59`, `crates/types/src/transactions_mempool_receipts.rs:4082-4089`).
 - Everyday verification looks up `from`. The declared chain hash and nonzero epoch must match genesis and the current appointment. The scheme and key must match the appointment
   and account. The transfer adds no lane suffix to the context. At the retirement cutoff ML-DSA-87 ceases to qualify. The successor also needs a matching effective schedule. See
-  `crates/execution/src/entrypoints.rs:205-225`, `crates/execution/src/entrypoints.rs:252-292` and `crates/types/src/market_nav_asset_types.rs:3949-3958`.
+  `crates/execution/src/entrypoints.rs:205-225`, `crates/execution/src/entrypoints.rs:252-292` and `crates/types/src/market_nav_asset_types.rs:3972-3981`.
 
 ## 3. Envelope and canonical bytes
 
@@ -93,7 +93,7 @@ separately. A transfer carries one signature. The root parameter set is **256s**
 
 `SignedTransfer` contains `unsigned: UnsignedTransfer` and the three outer strings below. All other rows are inside `unsigned`. Structural failures produce `bad_transfer_envelope`
 at execution. The table gives subsequent checks for well-formed values. See `crates/types/src/transactions_mempool_receipts.rs:1-117` and
-`crates/execution/src/entrypoints.rs:458-628`.
+`crates/execution/src/entrypoints.rs:459-629`.
 
 | Field | Rust type | Rule and rejection |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ sizes. See `crates/types/src/transactions_validation_helpers.rs:12-30`, `crates/
 `crates/types/src/transactions_validation_helpers.rs:449-466`, `crates/types/src/core_chain.rs:13-17` and `crates/types/src/core_chain.rs:287-307`.
 
 For canonical root senders, `SignedTransfer::validate` selects caps for the declared everyday scheme. Block execution uses the profile allowlist across both everyday schemes
-(`crates/types/src/core_chain.rs:1534-1544`, `crates/execution/src/entrypoints.rs:177-184`).
+(`crates/types/src/core_chain.rs:1582-1592`, `crates/execution/src/entrypoints.rs:177-184`).
 
 ### JSON transport
 
@@ -153,12 +153,12 @@ Append the following suffixes in order, without any other delimiters.
 
 1. If bound, append `"postfiat.transfer.orchard-deposit-binding.v1" ⧺ 00`, the 96 ASCII digits and LF. Only atomic Orchard funding to `FEE_COLLECTOR_ADDRESS` passes the binding
    gate. A standalone submission cannot consume this authorization (`crates/types/src/transactions_mempool_receipts.rs:17-30`, `crates/execution/src/entrypoints.rs:375-388`,
-   `crates/execution/src/entrypoints.rs:531-542`).
+   `crates/execution/src/entrypoints.rs:532-543`).
 2. Define `E = "postfiat.everyday.intent.v2" ⧺ 00 ⧺ tag ⧺ BE64(epoch)`, with one byte `0x00` for `SHA3-384` and `0x01` for `SHA-384`. Append `E` only for a present, nondefault
    everyday intent. Omitted intent on an everyday transfer means `(SHA3-384, 1)`. Explicit default produces the same bytes. Outside the everyday branch the intent must be absent
    after decoding. See `crates/types/src/root_accounts/address.rs:171-202` and `crates/execution/src/entrypoints.rs:253-267`.
 
-Sign **M itself** in the context from §2 (`crates/execution/src/entrypoints.rs:593-596`).
+Sign **M itself** in the context from §2 (`crates/execution/src/entrypoints.rs:594-597`).
 
 ### Transaction identity
 
@@ -193,7 +193,7 @@ The intent ID excludes the signature and public key. The appointment supplies ke
 Fixed labels, integer rendering, forbidden control characters and canonical hex prevent a validated field from injecting another LF-delimited line. An interior `=` remains data.
 JSON spacing, member order and equivalent escapes disappear during decoding. The outer and unsigned structs lack `deny_unknown_fields`, while `EverydayIntent` has it. Extra JSON
 members can therefore be unsigned and ignored. Never display them as authorized instructions. A new valid signature for the same legacy M changes B and normally changes the ID. An
-ID alone proves neither signature validity nor uniqueness of economic intent. Execution computes it even before shape validation (`crates/execution/src/entrypoints.rs:458-462`).
+ID alone proves neither signature validity nor uniqueness of economic intent. Execution computes it even before shape validation (`crates/execution/src/entrypoints.rs:459-463`).
 
 ## 4. From submission to ordered execution
 
@@ -201,18 +201,18 @@ ID alone proves neither signature validity nor uniqueness of economic intent. Ex
 
 The JSON endpoint caps input at 128 KiB before `serde_json::from_str`. Admission validates the envelope, checks destination syntax even before the legacy execution gate, checks
 the chain domain and enforces pending limits. A pending ID or pending `(from, sequence)` returns `AlreadyExists`. See `crates/node/src/lifecycle_queries.rs:16`,
-`crates/node/src/mempool_proposals.rs:126-138` and `crates/node/src/mempool_proposals.rs:241-304`.
+`crates/node/src/mempool_proposals.rs:128-140` and `crates/node/src/mempool_proposals.rs:243-308`.
 
 The node prechecks fee, sender, sequence and affordability against a view including pending transfers. It executes on a clone, refuses a failed dry run, checks state growth and
 later pending families, then appends the entry. Admission itself charges nothing. Pruning skips committed IDs and retains transfers that still execute successfully. It cannot
-invalidate another copy of an outstanding signature. See `crates/node/src/mempool_proposals.rs:305-390`, `crates/node/src/mempool_proposals.rs:1542-1561` and
-`crates/node/src/mempool_proposals.rs:3974-3990`.
+invalidate another copy of an outstanding signature. See `crates/node/src/mempool_proposals.rs:309-394`, `crates/node/src/mempool_proposals.rs:1555-1574` and
+`crates/node/src/mempool_proposals.rs:4010-4026`.
 
 ### Batch admission and resource limits
 
 The ordinary pool caps pending entries at 1,024 overall and 64 per sender. A pending atomic swap also blocks that sender. Selection skips committed IDs, respects byte limits and
 selects only accepted transfer dry runs (`crates/node/src/lifecycle_queries.rs:13-14`, `crates/node/src/admission_snapshot.rs:296-309`,
-`crates/node/src/mempool_proposals.rs:3175-3204`, `crates/node/src/mempool_proposals.rs:4328-4370`).
+`crates/node/src/mempool_proposals.rs:3209-3238`, `crates/node/src/mempool_proposals.rs:4366-4408`).
 
 For a transfer-only batch, bound the count at 1,024 and the compact JSON tuple `[chain_id,genesis_hash,protocol_version,transactions]` at 1 MiB. Its payload hash under
 `postfiat.mempool.payload.v2` binds the decoded, reserialized envelopes including witnesses. Unknown RPC fields do not propagate into that tuple. The batch ID binds domain,
@@ -232,7 +232,7 @@ successor pairs. These bounds apply to homogeneous batches. In one ordered pass 
 Legacy order is transfers, payments, assets, swaps, primary lane operations, escrows, NFTs and offers. Root accounts use a stable sort into three phases. Key replacements and
 eligible guard edits run first, then other root operations, then everyday operations. A guard edit enabling protection or tightening a spending limit can use earmarked protection
 fees. For direct confirmations or eligible edits, the node stages the ledger until the final budget check passes. See `crates/node/src/execution_actions.rs:186-223`,
-`crates/node/src/execution_actions.rs:285-380`, `crates/node/src/execution_actions.rs:428-488` and `crates/types/src/transactions_mempool_receipts.rs:4532-4550`.
+`crates/node/src/execution_actions.rs:285-380`, `crates/node/src/execution_actions.rs:428-488` and `crates/types/src/transactions_mempool_receipts.rs:4553-4571`.
 
 For each transfer run `execute_transfer_with_compatibility`, then `claim_rejected_transfer_fee` on its receipt. Carry the resulting state and receipt forward
 (`crates/node/src/execution_actions.rs:491-517`). The heightless `execute_transfer` helper alone omits this composition (`crates/execution/src/entrypoints.rs:367-373`).
@@ -243,38 +243,38 @@ precheck runs only for a structurally valid envelope. Before legacy activation, 
 
 | Check in execution order | Base rejection | Fee | Source |
 | --- | --- | --- | --- |
-| 1. Envelope shape | `bad_transfer_envelope` | Free | `crates/execution/src/entrypoints.rs:460-462` |
-| 2. Active legacy recipient format | §2 recipient codes | Conditional | `crates/execution/src/entrypoints.rs:419-426` |
-| 3. Root recipient format, always | `invalid_recipient_address` | Free | `crates/execution/src/entrypoints.rs:463-469` |
-| 4. Chain ID | `wrong_chain` | Free | `crates/execution/src/entrypoints.rs:471-480` |
-| 5. Genesis digest | `wrong_genesis` | Free | `crates/execution/src/entrypoints.rs:482-492` |
-| 6. Protocol version | `wrong_protocol_version` | Free | `crates/execution/src/entrypoints.rs:494-503` |
-| 7. Current appointment and intent | `sender_mismatch` | Free | `crates/execution/src/entrypoints.rs:505-508` |
-| 8. Address namespace | `wrong_address_namespace` | Free | `crates/execution/src/entrypoints.rs:509-518` |
-| 9. Transaction kind | `wrong_transaction_kind` | Free | `crates/execution/src/entrypoints.rs:520-529` |
-| 10. Standalone deposit binding | `orchard_deposit_binding_unexpected` | Free | `crates/execution/src/entrypoints.rs:531-542` |
-| 11. Allowed signed scheme | `unsupported_signature_algorithm` | Free | `crates/execution/src/entrypoints.rs:544-549` |
-| 12. Outer scheme equality | `signature_algorithm_mismatch` | Free | `crates/execution/src/entrypoints.rs:551-557` |
-| 13. Positive amount | `zero_amount` | Conditional | `crates/execution/src/entrypoints.rs:559-561` |
-| 14. Minimum fee | `fee_too_low` | Free | `crates/execution/src/entrypoints.rs:563-578` |
-| 15. Key decoding | `bad_public_key` | Free | `crates/execution/src/entrypoints.rs:580-585` |
-| 16. Signature decoding | `bad_signature` | Free | `crates/execution/src/entrypoints.rs:586-591` |
+| 1. Envelope shape | `bad_transfer_envelope` | Free | `crates/execution/src/entrypoints.rs:461-463` |
+| 2. Active legacy recipient format | §2 recipient codes | Conditional | `crates/execution/src/entrypoints.rs:420-427` |
+| 3. Root recipient format, always | `invalid_recipient_address` | Free | `crates/execution/src/entrypoints.rs:464-470` |
+| 4. Chain ID | `wrong_chain` | Free | `crates/execution/src/entrypoints.rs:472-481` |
+| 5. Genesis digest | `wrong_genesis` | Free | `crates/execution/src/entrypoints.rs:483-493` |
+| 6. Protocol version | `wrong_protocol_version` | Free | `crates/execution/src/entrypoints.rs:495-504` |
+| 7. Current appointment and intent | `sender_mismatch` | Free | `crates/execution/src/entrypoints.rs:506-509` |
+| 8. Address namespace | `wrong_address_namespace` | Free | `crates/execution/src/entrypoints.rs:510-519` |
+| 9. Transaction kind | `wrong_transaction_kind` | Free | `crates/execution/src/entrypoints.rs:521-530` |
+| 10. Standalone deposit binding | `orchard_deposit_binding_unexpected` | Free | `crates/execution/src/entrypoints.rs:532-543` |
+| 11. Allowed signed scheme | `unsupported_signature_algorithm` | Free | `crates/execution/src/entrypoints.rs:545-550` |
+| 12. Outer scheme equality | `signature_algorithm_mismatch` | Free | `crates/execution/src/entrypoints.rs:552-558` |
+| 13. Positive amount | `zero_amount` | Conditional | `crates/execution/src/entrypoints.rs:560-562` |
+| 14. Minimum fee | `fee_too_low` | Free | `crates/execution/src/entrypoints.rs:564-579` |
+| 15. Key decoding | `bad_public_key` | Free | `crates/execution/src/entrypoints.rs:581-586` |
+| 16. Signature decoding | `bad_signature` | Free | `crates/execution/src/entrypoints.rs:587-592` |
 | 17. Root profile account exists | `sender_mismatch` | Free | `crates/execution/src/entrypoints.rs:283-285` |
 | 18. Everyday scheme active | `everyday_scheme_retired` | Free | `crates/execution/src/entrypoints.rs:286-291` |
 | 19. Appointed key and scheme or legacy address match | `sender_mismatch` | Free | `crates/execution/src/entrypoints.rs:205-223`, `crates/execution/src/entrypoints.rs:307-309` |
 | 20. Signature verifies | `bad_signature` | Free | `crates/execution/src/entrypoints.rs:224-225`, `crates/execution/src/entrypoints.rs:310-317` |
-| 21. Sender exists | `missing_sender` | Free | `crates/execution/src/entrypoints.rs:598-600` |
-| 22. Stored key absent or equal | `sender_key_mismatch` | Free | `crates/execution/src/entrypoints.rs:602-610` |
-| 23. Next sequence representable | `sequence_overflow` | Free | `crates/execution/src/entrypoints.rs:612-618` |
-| 24. `sequence == stored + 1` | `bad_sequence` | Free | `crates/execution/src/entrypoints.rs:619-628` |
-| 25. Destination memo policy | `destination_memo_required` | Conditional | `crates/execution/src/entrypoints.rs:630-646`, `crates/execution/src/rejected_fee_claim.rs:52-74` |
-| 26. Checked amount plus fee | `amount_overflow` | Conditional | `crates/execution/src/entrypoints.rs:648-651` |
-| 27. Gross debit affordable, including self | `insufficient_funds` | Conditional | `crates/execution/src/entrypoints.rs:653-659` |
-| 28. Recipient credit fits | `balance_overflow` | Conditional | `crates/execution/src/entrypoints.rs:661-683` |
-| 29. Final sender reserve | `below_account_reserve` | Conditional | `crates/execution/src/entrypoints.rs:685-700` |
-| 30. Distinct recipient reserve | `below_account_reserve` | Conditional | `crates/execution/src/entrypoints.rs:702-715` |
-| 31. Sender available for mutation | `missing_sender` | Free | `crates/execution/src/entrypoints.rs:717-723` |
-| 32. Root spending meter | See meter below | Free | `crates/execution/src/entrypoints.rs:724-726` |
+| 21. Sender exists | `missing_sender` | Free | `crates/execution/src/entrypoints.rs:599-601` |
+| 22. Stored key absent or equal | `sender_key_mismatch` | Free | `crates/execution/src/entrypoints.rs:603-611` |
+| 23. Next sequence representable | `sequence_overflow` | Free | `crates/execution/src/entrypoints.rs:613-619` |
+| 24. `sequence == stored + 1` | `bad_sequence` | Free | `crates/execution/src/entrypoints.rs:620-629` |
+| 25. Destination memo policy | `destination_memo_required` | Conditional | `crates/execution/src/entrypoints.rs:631-647`, `crates/execution/src/rejected_fee_claim.rs:52-74` |
+| 26. Checked amount plus fee | `amount_overflow` | Conditional | `crates/execution/src/entrypoints.rs:649-652` |
+| 27. Gross debit affordable, including self | `insufficient_funds` | Conditional | `crates/execution/src/entrypoints.rs:654-660` |
+| 28. Recipient credit fits | `balance_overflow` | Conditional | `crates/execution/src/entrypoints.rs:662-684` |
+| 29. Final sender reserve | `below_account_reserve` | Conditional | `crates/execution/src/entrypoints.rs:686-701` |
+| 30. Distinct recipient reserve | `below_account_reserve` | Conditional | `crates/execution/src/entrypoints.rs:703-716` |
+| 31. Sender available for mutation | `missing_sender` | Free | `crates/execution/src/entrypoints.rs:718-724` |
+| 32. Root spending meter | See meter below | Free | `crates/execution/src/entrypoints.rs:725-727` |
 
 Given a correct domain, a missing account with a canonical root address and everyday algorithm fails row 7 because no appointment exists. Row 17 also covers a noncanonical source
 that skipped appointment lookup (`crates/execution/src/entrypoints.rs:253-267`). Rows 15–16 describe decode errors. Wrong decoded lengths can pass shape validation and fail later
@@ -287,7 +287,7 @@ A separate `payment_v2` can carry up to four memos totaling at most 512 decoded 
 **Meter and commit.** Root spending uses the gross debit. Usage resets each `floor((height-1)/width)` window, default width 100. Failures include `missing_account_authority`,
 `bad_guard_height`, `guard_meter_overflow` and `guard_limit_exceeded` (`crates/execution/src/entrypoints.rs:346-365`, `crates/types/src/root_accounts.rs:113-131`). After all
 checks, bind any unset key, debit, advance the sequence and set the recipient balance. Use zero as the prior balance for a new recipient or the post-debit balance for self. New
-accounts start at sequence zero (`crates/execution/src/entrypoints.rs:661-683`, `crates/execution/src/entrypoints.rs:727-742`,
+accounts start at sequence zero (`crates/execution/src/entrypoints.rs:662-684`, `crates/execution/src/entrypoints.rs:728-743`,
 `crates/types/src/account_owned_asset_types.rs:478-491`).
 
 ## 5. Fee law, receipts and conservation
@@ -303,13 +303,13 @@ minimum_fee = max(1, ceil(W / 512)) + V + X
 
 Use saturating fee arithmetic. Exclude JSON overhead and the labels in B. The fee's own decimal digits affect W. Recompute after choosing the fee. The account reserve is 10 except
 at the historical collector address, where it is zero. X prices state expansion separately from that reserve. See `crates/execution/src/fees_offer_planning.rs:1-43`,
-`crates/execution/src/entrypoints.rs:139-154`, `crates/types/src/root_accounts.rs:54` and `crates/execution/src/issued_asset_ledger_helpers.rs:1877-1886`.
+`crates/execution/src/entrypoints.rs:139-154`, `crates/types/src/root_accounts.rs:54` and `crates/execution/src/issued_asset_ledger_helpers.rs:1958-1967`.
 
 ### When a rejection costs money
 
 Recipient, memo and fee-claim gates require a configured activation height and `h >= activation`. The transparent block wrapper selects governance's
 `rejected_tx_fee_v2_activation_height()` for the claim gate. Do not infer activation on a particular network from this specification
-(`crates/execution/src/nft_escrow_asset_execution.rs:1393-1422`, `crates/node/src/execution_actions.rs:901-907`, `crates/node/src/execution_actions.rs:935-936`).
+(`crates/execution/src/nft_escrow_asset_execution.rs:1452-1481`, `crates/node/src/execution_actions.rs:901-907`, `crates/node/src/execution_actions.rs:935-936`).
 
 Successes and existing `tec_*` receipts pass through unchanged. For a conditional failure the claim checks the original state again. Require active claims, valid envelope and
 intent, no Orchard binding, correct domain and scheme, verified signature, matching payer key, next sequence and sufficient fee. Paying the fee alone must preserve reserve and fit
@@ -317,8 +317,8 @@ the root meter. Any failed check leaves the rejection free.
 
 The claim rechecks root destinations only. It skips the amount and memo tests. On success bind an unset key, meter the fee if applicable, debit and burn it, advance the sequence
 and return `tec_<original code>` with `accepted = false`. Guard exclusions include `guard_requires_root`, `guard_limit_exceeded`, `guard_meter_overflow` and `bad_guard_height`.
-See `crates/execution/src/rejected_fee_claim.rs:26-50`, `crates/execution/src/rejected_fee_claim.rs:101-206`, `crates/execution/src/rejected_fee_claim.rs:230-307` and
-`crates/execution/src/entrypoints.rs:2140-2144`.
+See `crates/execution/src/rejected_fee_claim.rs:26-50`, `crates/execution/src/rejected_fee_claim.rs:101-206`, `crates/execution/src/rejected_fee_claim.rs:230-308` and
+`crates/execution/src/entrypoints.rs:2166-2170`.
 
 ### Reconciliation
 
@@ -334,8 +334,8 @@ Write `A` for amount and `F` for the declared fee, including any excess over the
 A claim creates no destination account even if its floor included X. Neither success nor claim credits a validator, proposer or collector with F. Read `tx_id`, `code` and
 `message` as strings, `accepted` as a Boolean, and `fee_charged`, `fee_burned`, `minimum_fee`, `account_reserve` and `state_expansion_fee` as u64. Default rejection fee fields are
 zero, and some branches also report policy values. Reconcile `fee_burned` directly, never by inferring it from `minimum_fee` or `accepted`. See
-`crates/types/src/transactions_mempool_receipts.rs:6905-6945`, `crates/types/src/transactions_mempool_receipts.rs:6996-7010` and
-`crates/types/src/transactions_mempool_receipts.rs:7066-7080`.
+`crates/types/src/transactions_mempool_receipts.rs:6935-6975`, `crates/types/src/transactions_mempool_receipts.rs:7026-7040` and
+`crates/types/src/transactions_mempool_receipts.rs:7096-7110`.
 
 **Worked example.** Assume a valid next signature, an existing distinct recipient, a satisfied floor, no guard refusal and active claims. With 100 atoms, sequence 7 and F = 32,
 sending 50 leaves 18 and advances to 8. Sending 80 instead yields `tec_insufficient_funds`, leaves 68 and advances to 8. Starting with 41 makes the same failure free because 41 −
@@ -343,56 +343,56 @@ sending 50 leaves 18 and advances to 8. Sending 80 instead yields `tec_insuffici
 
 At block replay, require `live_after = live_before − Σ receipt.fee_burned` using checked `u128` arithmetic over all receipts. Live supply spans custody domains including accounts,
 escrows, offers, owned coins, lane reserves, external lane remainders and shielded state. The keyed account contribution includes protection fees when present
-(`crates/node/src/block_replay_wallet.rs:3718-3750`, `crates/types/src/keyed_ledger/identity.rs:59-71`, `crates/node/src/block_replay_wallet.rs:4006-4046`,
-`crates/node/src/keyed_ledger/certified.rs:312-324`).
+(`crates/node/src/block_replay_wallet.rs:3867-3899`, `crates/types/src/keyed_ledger/identity.rs:59-71`, `crates/node/src/block_replay_wallet.rs:4158-4198`,
+`crates/node/src/keyed_ledger/certified.rs:345-357`).
 
 `burned_fee_total` is a reporting aggregate. Start with the checkpoint's cumulative native burn or zero without a checkpoint. Add retained receipt burns excluding IDs pending
 pruning. Fail on missing checkpoint burn, checked addition overflow or conversion overflow to `u64`. No transfer writes a shared reward pool or cumulative metrics key
-(`crates/node/src/lifecycle_queries.rs:2927-2954`, `crates/node/src/rpc_dispatch.rs:2878`).
+(`crates/node/src/lifecycle_queries.rs:2922-2949`, `crates/node/src/rpc_dispatch.rs:2878`).
 
 ## 6. How nodes verify a keyed ledger commit
 
 The keyed profile stores account rows in a persistent vector. A parent clone shares the underlying collection until mutation and tracks edits in a journal. Replay repeats
-execution work without eagerly copying every account (`crates/types/src/lib.rs:39-46`, `crates/types/src/market_nav_asset_types.rs:3799-3800`,
+execution work without eagerly copying every account (`crates/types/src/lib.rs:45-52`, `crates/types/src/market_nav_asset_types.rs:3816-3817`,
 `crates/types/src/keyed_ledger/tracked.rs:1-3`, `crates/types/src/keyed_ledger/tracked.rs:127-141`).
 
 1. Account record identity is the address bytes. On the keyed path the node re-executes against a cloned parent and compares ledger changes, other domains, batch ID, height and
    receipts with the proposed journal. It previews the wrapped root and preflights evidence before producing redo (`crates/types/src/keyed_ledger/identity.rs:59-62`,
-   `crates/node/src/keyed_ledger/runtime.rs:985-1076`).
+   `crates/node/src/keyed_ledger/runtime.rs:1031-1122`).
 2. With the ledger engine configured, the node omits the monolithic ledger value and commits domain state, receipts and redo through transactional storage. The 256 MiB
    `MAX_CURRENT_STATE_BYTES` limit applies to individual redb current-state values such as the legacy ledger blob. The keyed engine uses separate staging budgets
-   (`crates/storage/src/transactional.rs:77`, `crates/storage/src/transactional.rs:4376-4409`, `crates/node/src/storage_commit.rs:2975-3019`).
+   (`crates/storage/src/transactional.rs:98`, `crates/storage/src/transactional.rs:4421-4454`, `crates/node/src/storage_commit.rs:3002-3053`).
 3. Engine staging validates identity, next height, parent, prior commitment, root schedule and budgets. For repeated keys keep the final edit. Reject distinct keys mapping to one
    path. When due, the signed root must equal the tree digest wrapped with chain, genesis and version (`crates/state_engine/src/codec.rs:92-112`,
    `crates/state_engine/src/codec.rs:119-174`, `crates/state_engine/src/codec.rs:339-350`).
 4. Publish the new view after journal sync and any witness advance. A matching nonzero tip retry with identical evidence checks readiness without advancing again. A stopped writer
    requires reconciliation. Redo links the two durability steps. Recovery can compare evidence, changes and receipts with the verified block
    (`crates/state_engine/src/store.rs:1109-1145`, `crates/state_engine/src/store.rs:1180-1223`, `crates/node/src/keyed_ledger/runtime.rs:39-80`,
-   `crates/node/src/keyed_ledger/runtime.rs:345-387`).
+   `crates/node/src/keyed_ledger/runtime.rs:361-403`).
 
-The node sets `due: true` for this keyed block and compares the combined state root to the certified header (`crates/node/src/keyed_ledger/certified.rs:382-416`). When installing
+The node sets `due: true` for this keyed block and compares the combined state root to the certified header (`crates/node/src/keyed_ledger/certified.rs:415-449`). When installing
 a committed suffix, an exact block and archive match permits reuse of the prepared result. Otherwise the node executes again. It compares receipt occurrences at that height before
-submitting to the engine (`crates/node/src/keyed_ledger/runtime.rs:643-711`).
+submitting to the engine (`crates/node/src/keyed_ledger/runtime.rs:679-747`).
 
 ## 7. Reproduction and assurance
 
 ### Canonical fixture
 
-Use only the public test seeds below. Never fund this account. The synthetic `to` fails the current recipient grammar. Use the printed genesis digest directly. The Rust test
-derives it using the fixture chain and validator count (`crates/types/src/core_chain.rs:681-734`). Both optional suffixes are absent. The wallet iterates its fee estimate, signs
-with fixed randomness and verifies the result (`crates/node/src/block_replay_wallet.rs:4864-4979`). The assertions are in
-`crates/node/src/tests/helpers_orchard_transfer_escrow.rs:5324-5391`.
+The following public fixture uses consecutive byte values. Never fund this account. The synthetic `to` fails the current recipient grammar. Use the printed genesis digest directly. The Rust test
+derives it using the fixture chain and validator count (`crates/types/src/core_chain.rs:717-773`). Both optional suffixes are absent. The wallet iterates its fee estimate, signs
+with fixed randomness and verifies the result (`crates/node/src/block_replay_wallet.rs:5037-5152`). The assertions are in
+`crates/node/src/tests/helpers_orchard_transfer_escrow.rs:5325-5392`.
 
 ```text
 validator_count = 5
 account_index = 0
-master_seed_hex = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-signature_seed_hex = 1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100
+fixture input = bytes 0 through 31 in ascending order
+signature randomness = the same bytes in descending order
 ```
 
 To reproduce the key, take the first 32 bytes of H with domain `postfiat.wallet.seed.v1` and compact JSON
-`["postfiat.wallet.seed.v1","ML-DSA-65","postfiat-vector-test",0,"transparent-spend","{master_seed_hex}"]` as input. Use those bytes for ML-DSA-65 key generation and the
-reverse-order public seed above for signing randomness (`crates/node/src/storage_commit.rs:40-69`, `crates/node/src/lifecycle_queries.rs:19-21`,
+`["postfiat.wallet.seed.v1","ML-DSA-65","postfiat-vector-test",0,"transparent-spend","{lowercase hex of fixture input}"]` as input. Use those bytes for ML-DSA-65 key generation and the
+descending bytes above for signing randomness (`crates/node/src/storage_commit.rs:40-69`, `crates/node/src/lifecycle_queries.rs:19-21`,
 `crates/crypto_provider/src/lib.rs:79-85`, `crates/crypto_provider/src/lib.rs:105-117`). Expected M is 408 bytes including the last LF.
 
 ```text
@@ -478,7 +478,7 @@ price is less programmability.
 
 Burning F makes the maximum charge explicit and removes the direct proposer payoff from inducing a rejection. Charging a bad signature or stale sequence would let a third party
 drain fees by forgery or replay. The node screens local candidates (§4), but a separately supplied batch goes through reference checks and ordered execution
-(`crates/node/src/mempool_proposals.rs:5492-5505`, `crates/node/src/mempool_proposals.rs:5537-5568`). Limits bound work per batch. They cannot recoup every failed verification or
+(`crates/node/src/mempool_proposals.rs:5532-5545`, `crates/node/src/mempool_proposals.rs:5585-5616`). Limits bound work per batch. They cannot recoup every failed verification or
 dynamically clear congestion.
 
 ### Sui object ownership
@@ -486,7 +486,7 @@ dynamically clear congestion.
 [Sui's object model](https://docs.sui.io/concepts/object-model) identifies resources by ID, ownership and version. FastPay applies that insight to coins. Distinct inputs can
 progress independently even for one owner. Duplicate, unknown, stale or foreign inputs fail. Native outputs plus fee must balance native inputs in a native transfer
 (`crates/execution/src/owned_transfer.rs:933-961`, `crates/execution/src/owned_transfer.rs:990-1004`). FastPay v3 signs the lock preimage and lock ID. That preimage binds the
-input IDs and versions, outputs, fee, validity window and optional `owner_key_epoch` (`crates/types/src/fastpay_recovery_types.rs:1967-2000`,
+input IDs and versions, outputs, fee, validity window and optional `owner_key_epoch` (`crates/types/src/fastpay_recovery_types.rs:2040-2073`,
 `crates/execution/src/owned_transfer_recovery.rs:22-29`). These fields belong to the owned order.
 
 For shared settlement one sequence ties XRPL-style fee claims, flags and memo checks to a single audit trail. A wallet can pipeline contiguous orders against the pending view
@@ -511,10 +511,42 @@ message (`crates/crypto_provider/src/lib.rs:134-148`, `crates/crypto_provider/sr
 
 ## 9. Open Code Gaps
 
-| Boundary | Remaining limitation and consequence at `c845b0632` |
+| Boundary | Remaining limitation and consequence at `db159c4e1` |
 | --- | --- |
 | Transfer lifetime and replacement (§3–§4) | No signed TTL, expiry or ordinary same-sequence fee bump. Local pruning cannot revoke a valid signature. Check the committed sequence and outstanding authorizations before resubmission. |
 | Encoding and identity (§3) | JSON has no unique spelling or uniform closed schema. Legacy IDs vary with the witness. Preserve v1 bytes and version any incompatible framing or identity change. |
 | Verification throughput (§4, §8) | No separate batch of verified transfer signatures feeds ordered apply. Any future precheck must bind scheme, context, key, M and signature, then recheck live appointments, retirement, balances and first-error precedence in order. |
 | Pricing (§5, §8) | No congestion adjustment or transfer-funded inclusion reward. The full signed fee is at risk on a claim, including excess over the floor. |
 | Proof coverage (§7) | The pinned `formal/lean` tree contains neither `execution-ledger` nor `crypto-provider`. The account model supplies no Rust refinement proof for parsing, PQ verification, transfer conservation, fee claims or durable publication. |
+
+For the byte-level root derivation and restart rules, see [ledger state by key](ledger-state-by-key-v1.md). For the appointment rules, see [signing authority](signatures-multischeme-v1.md).
+
+## What a rejected transaction commits
+
+A rejected status alone is insufficient to reconstruct the account. In
+`crates/execution/src/rejected_fee_claim.rs`, `claim_rejected_transfer_fee`
+rechecks the sender and transaction before allowing the separate debit.
+`rejection_code_is_fee_claimable` and `apply_fee_claim_debit` separate eligibility
+from mutation. Compare the receipt and the next sequence against the same parent.
+
+| Case | Observable effect | Test in `crates/execution/src/rejected_fee_claim_execution_tests.rs` |
+| --- | --- | --- |
+| Claimable effect failure after activation with a valid, funded sender | The payment fails, the fee burns and the sequence advances. | `post_activation_effect_rejection_claims_fee_burns_it_and_consumes_sequence` |
+| Invalid authentication, sequence or fee | The rejected transfer earns no fee claim. | `post_activation_authentication_sequence_and_fee_failures_are_never_charged` |
+
+The second class can still consume validation work. Rechecking a claim and replaying
+a certified block are separate costs. The signing digest, transaction ID, receipt and
+post-state root answer different questions. None measures verification cost or
+constitutes a storage rebate, an expiration instruction or a scheduler guarantee.
+
+## Appendix: Academic Literature & Standards
+
+1. [Block-STM: Scaling Blockchain Execution by Turning Ordering Curse to a Performance Blessing](https://arxiv.org/pdf/2203.06871) — Rati Gelashvili, Alexander Spiegelman, Zhuolun Xiang, George Danezis, Zekun Li, Dahlia Malkhi, Yu Xia, Runtian Zhou (2023).
+2. [Ethereum Yellow Paper: A Secure Decentralised Generalised Transaction Ledger](https://ethereum.github.io/yellowpaper/paper.pdf) — Gavin Wood (2024).
+3. [Sui Object Model & Ownership Semantics](https://docs.sui.io/concepts/object-model) — Mysten Labs (2024).
+
+| Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| 1. Parallel execution must reproduce the prescribed serial order. | The keyed verifier re-executes against the parent and checks the result. | `crates/node/src/keyed_ledger/certified.rs` · `execute`, `verify_with_genesis_hash` | A speculative read-set validator, conflict retries and wait-free scheduling are SPEC ONLY / NOT YET IMPLEMENTED on this path. |
+| 2. State transition rules distinguish invalid input from charged execution. | A gated rejection can burn the offered fee and consume sequence. | `crates/execution/src/rejected_fee_claim.rs` · `claim_rejected_transfer_fee`, `fee_claimed_receipt` | No gas refund, proposer tip or equivalence to EVM revert semantics. Hex transport and repeated checks still cost work. |
+| 3. Owned mutations depend on authenticated object identity and version. | FastPay validates referenced versions and ownership against ledger state. | `crates/execution/src/owned_transfer.rs` · `fastpay_input_owned` and `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` | An ID and version omit a Sui object digest and causal history. Ordered account transfers still use sender sequence. |
