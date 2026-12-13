@@ -421,3 +421,93 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         .unwrap();
     }
 }
+
+#[test]
+fn wc1_root_rollover_revokes_old_signer_and_onboards_after_retirement() {
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_control, Domain, EverydayBackup, Operation, RootBackup,
+    };
+    use postfiat_types::root_accounts::{EverydaySuccessor, ScheduledAccountParameters, SUCCESSOR};
+    let mut chain = Genesis::new("root-rollover");
+    chain.protocol_version = 2;
+    chain.root_account_hash = Some(ChainHash::Sha3_384);
+    let domain = Domain {
+        chain_id: chain.chain_id.clone(),
+        chain_hash: ChainHash::Sha3_384,
+        protocol_version: 2,
+        genesis: postfiat_crypto_provider::hex_to_bytes(&genesis_hash(&chain))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    let old = RootBackup::from_entropy(&domain, &[1; 32]).unwrap();
+    let fresh = RootBackup::from_entropy(&domain, &[2; 32]).unwrap();
+    let mut state = LedgerState::new(vec![
+        Account::new(old.address.to_string(), 1_000_000, None),
+        Account::new(fresh.address.to_string(), 1_000_000, None),
+    ]);
+    state.everyday_key_owners = Some(Default::default());
+    let sign = |root: &RootBackup, op: Operation, epoch| -> SignedAssetTransaction {
+        serde_json::from_slice(&sign_control(root, &domain, op, epoch + 1, epoch, 5000).unwrap())
+            .unwrap()
+    };
+    let consent = |epoch, seed| {
+        EverydayBackup::from_seed(&[seed; 32])
+            .unwrap()
+            .consent(&domain, old.address, epoch)
+            .unwrap()
+    };
+    let first = sign(&old, Operation::Appoint(consent(0, 3)), 0);
+    let apply = |ledger: &mut LedgerState, tx: &SignedAssetTransaction, h| {
+        let receipt = execute_asset_transaction(&chain, ledger, tx, h);
+        assert!(receipt.accepted, "{receipt:?}");
+    };
+    apply(&mut state, &first, 1);
+    let origin = old.public_key(&domain).unwrap().try_into().unwrap();
+    let mut op = consent(1, 4);
+    let next = RootBackup::from_entropy(&domain, &[5; 32])
+        .unwrap()
+        .accept_rotation(&domain, &origin, &origin, &mut op)
+        .unwrap();
+    let mut bad = op.clone();
+    bad.rotation
+        .as_mut()
+        .unwrap()
+        .acceptance_base64
+        .replace_range(0..4, "!!!!");
+    let forged = sign(&old, Operation::Replace(bad), 1);
+    assert!(!execute_asset_transaction(&chain, &mut state, &forged, 2).accepted);
+    let rotation = sign(&old, Operation::Replace(op), 1);
+    apply(&mut state, &rotation, 2);
+    assert!(!execute_asset_transaction(&chain, &mut state, &rotation, 3).accepted);
+    let third = consent(2, 6);
+    let revoked = sign(&old, Operation::Replace(third.clone()), 2);
+    assert!(!execute_asset_transaction(&chain, &mut state, &revoked, 3).accepted);
+    apply(&mut state, &sign(&next, Operation::Replace(third), 2), 3);
+    assert_eq!(
+        state
+            .account(&old.address.to_string())
+            .unwrap()
+            .root_authority
+            .as_ref()
+            .unwrap()
+            .active_root(),
+        postfiat_crypto_provider::bytes_to_hex(&next.public_key(&domain).unwrap())
+    );
+    state.everyday_retirement_height = Some(4);
+    state.account_parameters = Some(ScheduledAccountParameters {
+        nonce: 1,
+        successor: EverydaySuccessor {
+            scheme: SUCCESSOR.algorithm_id().into(),
+            effective_height: 5,
+        },
+    });
+    let successor = EverydayBackup::from_seed_for(SUCCESSOR.algorithm_id(), &[7; 32]).unwrap();
+    let onboard = sign(
+        &fresh,
+        Operation::Appoint(successor.consent(&domain, fresh.address, 0).unwrap()),
+        0,
+    );
+    assert!(!execute_asset_transaction(&chain, &mut state, &onboard, 4).accepted);
+    apply(&mut state, &onboard, 5);
+}

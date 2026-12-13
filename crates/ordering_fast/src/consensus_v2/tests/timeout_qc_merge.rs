@@ -801,6 +801,10 @@ fn bounded_tc_replays_with_one_qc_and_preserves_historical_resolution() {
         "aggregator must resolve each incoming QC"
     );
     let tc = build(&full).unwrap();
+    assert!(tc.permits_ancestry(std::slice::from_ref(&top)));
+    assert!(!tc.permits_ancestry(&[]));
+    assert!(!tc.permits_ancestry(&[top.clone(), top.clone()]));
+    assert_eq!(tc.votes.len(), validators.quorum);
     assert_eq!(tc.schema, CONSENSUS_V2_BOUNDED_TC_SCHEMA);
     assert_eq!(tc.required_qcs().collect::<Vec<_>>(), vec![&high]);
     let verify = |tc: &ConsensusV2TimeoutCertificate, graph: &ConsensusV2QcGraph| {

@@ -934,6 +934,7 @@ pub fn sign_message_key_binding_inner(
         return Err("Option D MessageKeyBinding requires an ML-DSA-87 everyday key".to_string());
     }
 
+    postfiat_crypto_provider::mlkem::check_xwing_public(&xwing_pk)?;
     let key_id: [u8; 32] = Sha256::digest(&xwing_pk).into();
     let preimage = compute_option_d_key_binding_preimage(
         &input.chain_id,

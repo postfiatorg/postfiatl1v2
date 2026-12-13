@@ -221,6 +221,7 @@
    "wrapped_navcoin_code_hash": "required"
   },
   "EverydayKeyAppointment": {
+   "rotation": "option",
    "everyday_scheme": "option",
    "initial_limit": "option",
    "account": "required",

@@ -1570,7 +1570,7 @@ fn apply_owned_deposit_for_profile(
             check_fastpay_suites(policy, first_spend, guarded)?;
         }
         let ok = if guarded {
-            hex_to_bytes(&auth.root_public_key_hex).is_ok_and(|pk| {
+            hex_to_bytes(auth.active_root()).is_ok_and(|pk| {
                 verify_signature(
                     ROOT,
                     &pk,

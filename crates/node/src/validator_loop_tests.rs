@@ -4066,6 +4066,9 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
         ))
     );
 
+    std::fs::write(requests_dir.join("h25.batch.json"), "{}").unwrap();
+    assert!(find_reproposal_batch(&runtime, 25, &h25_payload_hash).is_none());
+
     unregister_inbox(&data_dir);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -5722,4 +5725,121 @@ fn registered_members_of(
             )
         })
         .collect()
+}
+
+#[test]
+fn wc1_view_growth_and_isolated_timeout_queue() {
+    for v in [4, 17, 28, 40] {
+        assert_eq!(
+            validator_loop_view_timeout_ms(30_000, DEFAULT_MAX_VIEW_TIMEOUT_MS, v),
+            30_000 << v
+        );
+    }
+    assert_eq!(
+        validator_loop_view_timeout_ms(1, DEFAULT_MAX_VIEW_TIMEOUT_MS, 64),
+        u64::MAX
+    );
+    assert_eq!(reconnect_delay(0), Duration::ZERO);
+    assert_eq!(reconnect_delay(2), 2 * reconnect_delay(1));
+    assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(30));
+    let mut workers = PeerWorkers::default();
+    let (bulk, _rx) = mpsc::sync_channel(1);
+    let (priority, rx) = mpsc::sync_channel(1);
+    workers.senders.insert("v".into(), bulk);
+    workers.priority.insert("v".into(), priority);
+    for _ in 0..2 {
+        workers.send("v", PeerJob::Share(postfiat_types::MempoolState::empty()));
+    }
+    workers.broadcast_timeout(&ValidatorLoopTimeoutBody {
+        votes: vec![],
+        certificate: None,
+    });
+    assert!(matches!(rx.try_recv(), Ok(PeerJob::Timeout(_))));
+    assert_eq!(priority_lane(VALIDATOR_LOOP_TX_SHARE_SCHEMA), None);
+    assert_eq!(priority_lane(VALIDATOR_LOOP_TIMEOUT_SCHEMA), Some(0));
+    assert_eq!(priority_lane(PULL_SCHEMA), Some(1));
+}
+
+#[test]
+fn wc1_signed_pull_survives_endpoint_change_and_rejects_tampering() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK.lock().unwrap();
+    let mut net = LoopTestNet::create("authenticated-pull");
+    let topology = read_topology_file(&net.topology_file).unwrap();
+    let dir = &net.data_dirs[0];
+    let receiver = &net.data_dirs[1];
+    let batch = net.root.join("batch.json");
+    assert!(write_heartbeat_batch(dir, 1, &batch).unwrap());
+    let proposer = postfiat_ordering_fast::leader_for_view(&net.validator_ids, 1, 0).unwrap();
+    let leader = &net.data_dirs[net.index_of(&proposer)];
+    let proposal = propose_batch(BatchProposalOptions {
+        data_dir: leader.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".into()),
+        batch_file: batch.clone(),
+        key_file: Some(leader.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some(proposer),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: net.root.join("proposal.json"),
+    })
+    .unwrap();
+    let payload = std::fs::read_to_string(batch).unwrap();
+    let hash = postfiat_node::proposal_payload_commitment(dir, &proposal).unwrap();
+    let json = serde_json::to_string(&proposal).unwrap();
+    assert!(batch_pull::retain(dir, &hash, &json, "{}").is_err());
+    batch_pull::retain(dir, &hash, &json, &payload).unwrap();
+    let req = batch_pull::signed(
+        receiver,
+        &topology,
+        "validator-1",
+        "validator-0",
+        PULL_SCHEMA,
+        topic_for_schema(PULL_SCHEMA).unwrap(),
+        serde_json::to_string(&(1, &hash)).unwrap(),
+    )
+    .unwrap();
+    let local = status(NodeOptions {
+        data_dir: dir.clone(),
+    })
+    .unwrap();
+    let mut routes = topology.clone();
+    routes.peers[1].host = "192.0.2.1".into();
+    let mut out = Vec::new();
+    let dispatch = |out: &mut Vec<u8>, r: &ValidatorLoopEnvelope| {
+        handle_validator_loop_line(
+            out,
+            dir,
+            &routes,
+            &local,
+            &serde_json::to_string(r).unwrap(),
+        )
+    };
+    dispatch(&mut out, &req).unwrap();
+    let line = String::from_utf8(out).unwrap();
+    assert_eq!(
+        batch_pull::receive(receiver, &topology, &req, &line)
+            .unwrap()
+            .batch,
+        payload
+    );
+    let mut wire: serde_json::Value = serde_json::from_str(&line).unwrap();
+    wire[1] = "{}".into();
+    assert!(batch_pull::receive(receiver, &topology, &req, &wire.to_string()).is_err());
+    let mut forged = req;
+    forged.auth = None;
+    assert!(dispatch(&mut vec![], &forged).is_err());
+    // Exercise the production listener, framing, reply writer and client.
+    let config = loop_config(net.topology_file.clone(), 300_000, 30_000);
+    net.start(0, &config);
+    let result = batch_pull::fetch(
+        &net.data_dirs[1],
+        &topology,
+        "validator-1",
+        "validator-0",
+        serde_json::to_string(&(1, &hash)).unwrap(),
+        5000,
+    )
+    .unwrap();
+    assert_eq!(result.batch, payload);
+    net.stop(0);
 }

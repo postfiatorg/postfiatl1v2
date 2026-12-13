@@ -2943,6 +2943,9 @@ pub(super) fn append_account(bytes: &mut impl CanonicalSink, prefix: &str, accou
             append_canonical_u64(bytes, "account.epoch", row.epoch);
             append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
             append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            if let Some(root) = &row.rotated_root {
+                append_canonical_str(bytes, "account.epoch.rotated_root", root);
+            }
             append_canonical_bool(bytes, "account.epoch.guard", row.guard);
             append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
             append_canonical_bool(

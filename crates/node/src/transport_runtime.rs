@@ -920,6 +920,10 @@ fn local_apply_test_fault(height: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn peer_retry_ms(base: u64, attempt: usize) -> u64 {
+    base.saturating_mul(1u64 << attempt.saturating_sub(1).min(16)).min(30_000.max(base))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transport_batch_send_with_retries(
     data_dir: PathBuf,
@@ -970,7 +974,7 @@ pub(super) fn transport_batch_send_with_retries(
                     ));
                 }
                 if retry_backoff_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(retry_backoff_ms));
+                    std::thread::sleep(Duration::from_millis(peer_retry_ms(retry_backoff_ms, attempt)));
                 }
             }
         }
@@ -1399,7 +1403,7 @@ pub(super) fn transport_validator_serve_inner(
     let permits = |count| Arc::new((Mutex::new(count), Condvar::new()));
     let group_pools = [0, 1].map(|members| {
         let slots = transport_address_limits(members, topology.peers.len()).group_slots;
-        (permits(slots), permits(slots.min(max_connections)))
+        (permits(slots), permits(slots.min(max_connections)), [permits(2), permits(2)])
     });
 
     // Set once this pass accepts no more: connections waiting for their next
@@ -1506,7 +1510,7 @@ pub(super) fn transport_validator_serve_inner(
         let members = validators_by_address.get(&address).copied().unwrap_or(0);
         let known = members != 0;
         let limits = transport_address_limits(members, topology.peers.len());
-        let (frame_slots, in_flight_slots) = &group_pools[usize::from(known)];
+        let (frame_slots, in_flight_slots, priority_slots) = &group_pools[usize::from(known)];
         let (open_now, address_count, address_slots) = {
             let active = active_streams.lock().unwrap_or_else(|e| e.into_inner());
             let mut same_address = active.values().filter(|item| item.address == address);
@@ -1574,6 +1578,7 @@ pub(super) fn transport_validator_serve_inner(
         let active_streams_for_thread = Arc::clone(&active_streams);
         let request_slots = TransportValidatorRequestSlots {
             slots: Arc::clone(in_flight_slots),
+            priority_slots: priority_slots.clone(),
             frame_slots: Arc::clone(frame_slots),
             address_slots,
             address_frame_slots,
@@ -1810,6 +1815,7 @@ impl Drop for TransportValidatorOpenConnection {
 /// What a connection handler needs to hold a request slot only while it
 /// answers a request (N13).
 struct TransportValidatorRequestSlots {
+    priority_slots: [RequestPermits; 2],
     frame_slots: RequestPermits,
     address_slots: RequestPermits,
     address_frame_slots: RequestPermits,
@@ -2634,12 +2640,21 @@ fn handle_transport_validator_connection(
         // as `connection`: recorded and logged, but usually not delivered,
         // because the same step of the shutdown shuts its stream down. Waiting requests have no order: a
         // freed slot goes to whichever waiter wakes first, not to the oldest.
-        let _address_permit = acquire_transport_validator_in_flight_permit(
-            &request_slots.address_slots,
-            &request_slots.shutting_down,
-        )?;
+        // Classify only after the bounded frame read. A claimed priority
+        // topic still has to pass the normal signature and peer checks.
+        let priority = transport_envelope_schema(&line)
+            .ok()
+            .and_then(|s| crate::validator_loop::priority_lane(&s));
+        let _address_permit = if priority.is_some() {
+            None
+        } else {
+            acquire_transport_validator_in_flight_permit(
+                &request_slots.address_slots,
+                &request_slots.shutting_down,
+            )?
+        };
         let Some(_request_slot) = acquire_transport_validator_in_flight_permit(
-            &request_slots.slots,
+            priority.map_or(&request_slots.slots, |lane| &request_slots.priority_slots[lane]),
             &request_slots.shutting_down,
         )?
         else {
@@ -4658,7 +4673,7 @@ fn handle_transport_block_vote_line(
                             "transport consensus v2 prepare request carried prepare QC".to_string()
                         );
                     }
-                    create_consensus_v2_prepare_vote(
+                    let prepared = create_consensus_v2_prepare_vote(
                         data_dir,
                         &request.proposal,
                         request.timeout_certificate.as_ref(),
@@ -4667,7 +4682,15 @@ fn handle_transport_block_vote_line(
                     )
                     .map_err(|error| {
                         format!("transport consensus v2 prepare signing failed: {error}")
-                    })?
+                    })?;
+                    // Never release the signature until the payload is retrievable.
+                    crate::validator_loop::batch_pull::retain(
+                        data_dir,
+                        &request.proposal.block.payload_hash,
+                        &envelope.proposal_json,
+                        &envelope.batch_json,
+                    )?;
+                    prepared
                 }
                 postfiat_types::ConsensusV2Phase::Precommit => {
                     let prepare_qc = request.prepare_qc.as_ref().ok_or_else(|| {
@@ -6180,7 +6203,7 @@ fn transport_block_vote_request_with_retries(
                         retry_errors.join("; ")
                     ));
                 }
-                let backoff = Duration::from_millis(retry_backoff_ms.max(retry.min_backoff_ms))
+                let backoff = Duration::from_millis(peer_retry_ms(retry_backoff_ms.max(retry.min_backoff_ms), attempt))
                     .min(phase.map_or(Duration::MAX, PeerVotePhase::remaining));
                 if !backoff.is_zero() {
                     let sleep_start = Instant::now();
@@ -7480,6 +7503,20 @@ pub(super) fn transport_peer_certified_batch_round(
         .map_err(|error| format!("peer certified batch round quorum failed: {error}"))?;
     let required_remote_vote_count = vote_request_quorum.saturating_sub(1);
     let target_selection_ms = monotonic_elapsed_ms(target_selection_start);
+    // The coordinator is also a prepare voter. Make its copy available
+    // under the same commitment as the copies retained by remote voters.
+    if let Some(v2) = &consensus_v2_proposal {
+        let batch = read_transport_payload_file(
+            &options.batch_file,
+            transport_frame_limit(&options.data_dir),
+        )?;
+        crate::validator_loop::batch_pull::retain(
+            &options.data_dir,
+            &v2.block.payload_hash,
+            &serde_json::to_string(&proposal).map_err(|e| e.to_string())?,
+            &batch,
+        )?;
+    }
     let local_vote_file = vote_dir.join(format!("{}.block_vote.json", local_status.node_id));
     let local_vote_data_dir = options.data_dir.clone();
     let local_vote_key_file = options.key_file.clone();

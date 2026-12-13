@@ -468,7 +468,7 @@ mod pricing_v1 {
             )?,
             Asset::AppointEverydayKey(op) | Asset::ReplaceEverydayKey(op) => add(
                 ROOT_VERIFY_FEE,
-                op.everyday_scheme.as_deref().map_or(1, everyday_work),
+                op.everyday_scheme.as_deref().map_or(1, everyday_work) + op.rotation_work(),
             )?,
             _ if tx.unsigned.uses_root_authority() => add(
                 ROOT_VERIFY_FEE,
@@ -1518,6 +1518,7 @@ mod recovery_pricing_tests {
         bytes: usize,
     ) -> SignedAssetTransaction {
         let op = EverydayKeyAppointment {
+            rotation: None,
             everyday_scheme: Some(scheme.algorithm_id().into()),
             initial_limit: None,
             account: "alice".into(),

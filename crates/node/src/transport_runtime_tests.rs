@@ -1059,6 +1059,7 @@ mod request_slot_tests {
         // With one permit, a leak stalls the next request immediately and a
         // double release changes the final count. Use the production handler.
         let slots = TransportValidatorRequestSlots {
+            priority_slots: std::array::from_fn(|_| Arc::new((Mutex::new(2), Condvar::new()))),
             frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
             address_slots: Arc::new((Mutex::new(1), Condvar::new())),
             address_frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
@@ -3312,6 +3313,7 @@ mod validator_session_fixture {
     ) {
         let permits = || Arc::new((Mutex::new(1), Condvar::new()));
         let slots = TransportValidatorRequestSlots {
+            priority_slots: std::array::from_fn(|_| Arc::new((Mutex::new(2), Condvar::new()))),
             frame_slots: permits(),
             address_slots: permits(),
             address_frame_slots: permits(),
@@ -3371,6 +3373,7 @@ mod validator_session_fixture {
     ) {
         let permits = || Arc::new((Mutex::new(1), Condvar::new()));
         let slots = TransportValidatorRequestSlots {
+            priority_slots: std::array::from_fn(|_| Arc::new((Mutex::new(2), Condvar::new()))),
             frame_slots: permits(),
             address_slots: permits(),
             address_frame_slots: permits(),

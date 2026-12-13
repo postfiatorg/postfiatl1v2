@@ -4,15 +4,15 @@
 allow = []
 executables = ["fastpay_v3_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12: source digests reviewed for Wave C Batch 1 (base 117110071).
 [sources]
-"crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
+"crates/execution/src/owned_transfer.rs" = "960d31d64c2c8deb7225970612a9cdf8cbe9a30557d054e3527a6be326f6cce9"
 "crates/execution/src/owned_transfer_recovery.rs" = "a7b9eb59442ba3d6748e7ed4ef6025d8d4f369921bd5b24aaf6423a69ca855fe"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/root_accounts.rs" = "eb1acba73c804a8a787cec0234c79c9fc74054cc4789d21f6cdf852523e7a146"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
 "crates/types/src/core_chain.rs" = "ddfef59897053e2b119b4dd5d315fa95d71c69fbf4000a94ffe327c395d75a05"
 "crates/types/src/fastpay_recovery_types.rs" = "439e64b4c953d21cb7b1923c6cc2a63815602601a22b02292f6303f649ecbf0f"
-"crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
+"crates/types/src/root_accounts.rs" = "5642c95afa8ed8f3e7bdb942db1f01d423e46b117d8935415fd4dea861e3972e"
 
 [theorems]
 "FastPayV3.aboveInputs_strict" = "5d87b56bb69294e1722696479313371db4a5ed8be7023699b7983e05261e7c3e"

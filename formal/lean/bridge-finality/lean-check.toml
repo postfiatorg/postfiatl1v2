@@ -13,16 +13,16 @@
 allow = []
 executables = ["bridge_finality_check"]
 
-# Gate 12: modeled sources reviewed against fafcb55bd.
+# Gate 12: source digests reviewed for Wave C Batch 1 (base 117110071).
 [sources]
 "crates/bridge/src/lib.rs" = "7b26bc397c88878bd30200e793fa34e96bb31de7244284e5c96fab0069ec9068"
 "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol" = "cb0a6466005f3f39c546066f3c9dda80bec02260ed311b6c7581f4ff71deead4"
 "crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol" = "cb7144fbb3bb68732d0024f3c65ccdd187e018cfaeab9950d0e27b6b9d1fd00d"
 "crates/execution/src/issued_asset_ledger_helpers.rs" = "ba20f336dc41eef1df8172431d3fab62e476ebadb059b21e59982a8fb541b9ea"
-"crates/execution/src/nav_vault_asset_execution.rs" = "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c"
+"crates/execution/src/nav_vault_asset_execution.rs" = "c9d83b1870fe47d1f6394aca595a25c9567625865b4526f4271fd5c50a0777e2"
 "crates/execution/src/nft_escrow_asset_execution.rs" = "7b6276cc9e2046a15802fb8065f11f78091189e74b0a59eeba58850bb0c3fe0b"
 "crates/execution/src/pftl_uniswap_ethereum_verification.rs" = "83607322e3bb9acf5b7ed09ef9f943f56a55b350acf9de339d732d11afa22fff"
-"crates/execution/src/solana_bridge.rs" = "62b30628e3cd93bbb5c3b7ffdaa9a47e787e2e8bb9536358153d881c70bcf852"
+"crates/execution/src/solana_bridge.rs" = "d09de91b839e3b0a163e37476443d2154674155c101b12d2dcec5f642f086dfd"
 "crates/pftl_uniswap_proofs/src/lib.rs" = "6633d48e60864c7eae135c5445220fc166de57bcbd061f187bb5aead5cae2ad9"
 "crates/pfusdc_proofs/src/lib.rs" = "0af13cf9ba312e96e020dcf3f529211d464cca1c7348d78748a100663bd84556"
 "crates/types/src/external_lane_egress_types.rs" = "161aee4edd3db26e44132276d8e6d9f3b390198119ecc43b79c5dc3ec4c89f07"

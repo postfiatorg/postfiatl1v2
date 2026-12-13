@@ -4,6 +4,8 @@
 use super::*;
 use aws_lc_rs::{aead, digest, hkdf, kem};
 use base64::engine::general_purpose::STANDARD;
+use postfiat_crypto_provider::mlkem::MlKem;
+use zeroize::Zeroizing;
 
 pub(super) const HELLO: &str = "postfiat-validator-session-mlkem1024-v1";
 const REPLY: &str = "postfiat-validator-session-accept-v1";
@@ -279,21 +281,23 @@ impl Session {
             return Err("validator session plaintext exceeds limit".into());
         }
         let nonce = self.outgoing.next()?;
-        let mut record = plaintext.to_vec();
+        let mut record = Zeroizing::new(plaintext.to_vec());
         self.outgoing
             .key
             .seal_in_place_append_tag(
                 nonce,
                 aead::Aad::from(self.version.hello().as_bytes()),
-                &mut record,
+                &mut *record,
             )
             .map_err(|_| "validator session seal failed")?;
-        Ok(STANDARD.encode(record))
+        Ok(STANDARD.encode(&*record))
     }
     pub(super) fn open(&mut self, line: &str, limit: u64) -> Result<String, String> {
-        let mut record = STANDARD
-            .decode(line.trim_end())
-            .map_err(|_| "invalid validator session record")?;
+        let mut record = Zeroizing::new(
+            STANDARD
+                .decode(line.trim_end())
+                .map_err(|_| "invalid validator session record")?,
+        );
         if record.len() as u64 > limit.saturating_add(16) {
             return Err("validator session plaintext exceeds limit".into());
         }
@@ -304,7 +308,7 @@ impl Session {
             .open_in_place(
                 nonce,
                 aead::Aad::from(self.version.hello().as_bytes()),
-                &mut record,
+                &mut *record,
             )
             .map_err(|_| "validator session authentication failed")?;
         String::from_utf8(plaintext.to_vec())
@@ -342,6 +346,7 @@ pub(super) fn accept(
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
+    MlKem::Kem1024.check_public(&material)?;
     let key =
         kem::EncapsulationKey::new(&kem::ML_KEM_1024, &material).map_err(|e| e.to_string())?;
     let (ciphertext, secret) = key.encapsulate().map_err(|e| e.to_string())?;
@@ -379,6 +384,9 @@ pub(super) fn initiate(
     let version = mode.sends();
     // A non-member peer is refused at reply verification, after the hello is sent.
     let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(|e| e.to_string())?;
+    // AWS-LC generates the ephemeral key with its system-seeded CTR_DRBG.
+    // The provider owns and clears the private key and SharedSecret on drop.
+    MlKem::Kem1024.check_private(private.key_bytes().map_err(|e| e.to_string())?.as_ref())?;
     let public = private
         .encapsulation_key()
         .and_then(|k| k.key_bytes())
@@ -410,6 +418,7 @@ pub(super) fn initiate(
     let ciphertext = STANDARD
         .decode(&reply.material)
         .map_err(|e| e.to_string())?;
+    MlKem::Kem1024.check_ciphertext(&ciphertext)?;
     let secret = private
         .decapsulate(ciphertext.as_slice().into())
         .map_err(|e| e.to_string())?;
@@ -539,6 +548,22 @@ pub(super) fn reply_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wc1_fips203_provider_roundtrip() {
+        let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).unwrap();
+        MlKem::Kem1024
+            .check_private(private.key_bytes().unwrap().as_ref())
+            .unwrap();
+        let public = private.encapsulation_key().unwrap();
+        MlKem::Kem1024
+            .check_public(public.key_bytes().unwrap().as_ref())
+            .unwrap();
+        let (ct, secret) = public.encapsulate().unwrap();
+        MlKem::Kem1024.check_ciphertext(ct.as_ref()).unwrap();
+        let opened = private.decapsulate(ct).unwrap();
+        assert_eq!(secret.as_ref(), opened.as_ref());
+    }
+
     #[test]
     fn directional_records_bind_sequence_and_transcript() {
         let make = |client, t| {

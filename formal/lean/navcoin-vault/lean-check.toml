@@ -4,15 +4,15 @@
 allow = []
 executables = ["navcoin_vault_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12: source digests reviewed for Wave C Batch 1 (base 117110071).
 [sources]
 "crates/execution/src/b23_facility.rs" = "8ba53f2fbeba55c13d4216fd50a7c4272b4f9d25d561445f3ded1fa9543054a5"
-"crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
+"crates/execution/src/entrypoints.rs" = "8cc90991f9104c012ed259434cc08c00c9054c61bd734ef31c6ffc1910d84378"
 "crates/execution/src/market_policy.rs" = "9103b3607f4582d59aca3c66da69ec183f71a0289646c32eca4989e4ed814b42"
 "crates/execution/src/nav_sp1_verifier.rs" = "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac"
-"crates/execution/src/nav_vault_asset_execution.rs" = "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c"
+"crates/execution/src/nav_vault_asset_execution.rs" = "c9d83b1870fe47d1f6394aca595a25c9567625865b4526f4271fd5c50a0777e2"
 "crates/execution/src/nft_escrow_asset_execution.rs" = "7b6276cc9e2046a15802fb8065f11f78091189e74b0a59eeba58850bb0c3fe0b"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/root_accounts.rs" = "eb1acba73c804a8a787cec0234c79c9fc74054cc4789d21f6cdf852523e7a146"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
 "crates/types/src/market_nav_asset_types.rs" = "09f30961dea95d9ef10b9d36583e6eece8c533e4c458765a10b19a6f2750c9e9"
 

@@ -167,10 +167,13 @@ fn topology_with_peers(
         domain.chain_id.as_str(),
         domain.genesis_hash.as_str(),
         domain.protocol_version,
-        &peers,
+        peers
+            .iter()
+            .map(|peer| peer.node_id.as_str())
+            .collect::<Vec<_>>(),
     ))
     .map_err(|error| NetworkError::new(error.to_string()))?;
-    let topology_id = hash_hex("postfiat.network.topology.v1", &topology_bytes);
+    let topology_id = hash_hex("postfiat.network.membership.v2", &topology_bytes);
     Ok(NetworkTopology {
         topology_id,
         chain_id: domain.chain_id,
@@ -660,6 +663,24 @@ mod tests {
             genesis_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             protocol_version: 1,
         }
+    }
+
+    #[test]
+    fn endpoints_are_routes_not_membership() {
+        let domain = NetworkDomain {
+            chain_id: "chain".into(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+        };
+        let a = local_topology(domain.clone(), 4, 4500).unwrap();
+        let b =
+            remote_topology(domain.clone(), &vec!["example.org".into(); 4], 5500, 6500).unwrap();
+        assert_ne!(a.peers, b.peers);
+        assert_eq!(a.topology_id, b.topology_id);
+        assert_ne!(
+            a.topology_id,
+            local_topology(domain, 5, 4500).unwrap().topology_id
+        );
     }
 
     #[test]

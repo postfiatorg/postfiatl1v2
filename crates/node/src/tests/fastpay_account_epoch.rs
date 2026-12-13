@@ -995,6 +995,7 @@ fn exercise_epoch_mode(
         auth.everyday_scheme = scheme.into();
         let epoch = auth.epoch;
         auth.epochs.push(EverydayEpoch {
+            rotated_root: None,
             epoch,
             everyday_scheme: scheme.into(),
             public_key_hex: owner_hex,
