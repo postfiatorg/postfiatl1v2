@@ -2895,11 +2895,17 @@ fn apply_governance_batch_internal(
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
-    let verified_registry = if genesis.validator_profile.is_some() || crate::solana_exit_governance::needs_signatures(
-        &genesis,
-        &batch,
-        block_height,
-    ) || (historical_replay.is_none() && !allow_unsigned_test_fixture)
+    let cobalt_admission = crate::cobalt_handoff::requires_cobalt_admission(&governance, &batch)
+        && (historical_replay.is_none()
+            || !crate::block_replay_wallet::archived_pre_witness_cobalt_batch(
+                &genesis,
+                &batch,
+                block_height,
+            )?);
+    let verified_registry = if cobalt_admission
+        || genesis.validator_profile.is_some()
+        || crate::solana_exit_governance::needs_signatures(&genesis, &batch, block_height)
+        || (historical_replay.is_none() && !allow_unsigned_test_fixture)
         || postfiat_types::governance_bft_quorum_v1_active(&genesis, &governance, block_height)
         || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
             &governance,

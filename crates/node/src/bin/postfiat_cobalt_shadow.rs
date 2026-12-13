@@ -101,13 +101,32 @@ fn run() -> io::Result<()> {
                 &required_path(&args, "--validator-bindings")?,
                 4 * 1024 * 1024,
             )?;
-            let binding = build_registry_binding_manifest(
+            let mut binding = build_registry_binding_manifest(
                 required_flag(&args, "--registry-root")?,
                 validator_registry,
                 validator_bindings,
                 quorum,
                 activation_height,
             )?;
+            if let Some(parent) = optional_flag(&args, "--graph-parent") {
+                let graph = &binding.trust_graph;
+                let domain = postfiat_consensus_cobalt::CobaltDomain {
+                    chain_id: graph.chain_id.clone(),
+                    genesis_hash: graph.genesis_hash.clone(),
+                    protocol_version: graph.protocol_version,
+                };
+                let next = postfiat_node::cobalt_handoff::cobalt_successor_graph(
+                    &domain,
+                    &binding.registry_root,
+                    &binding.active_validators,
+                    activation_height,
+                    (parent != "foundation").then_some(parent),
+                )?;
+                if next.trust_views[0].essential_subsets[0].quorum != quorum {
+                    return Err(invalid("authority binding requires the block quorum"));
+                }
+                binding.trust_graph = next;
+            }
             serde_json::to_value(binding).map_err(json_error)?
         }
         "bind" => {
@@ -528,7 +547,7 @@ fn usage_text() -> &'static str {
   postfiat-cobalt-shadow init --data-dir PATH --node-id ID --chain-id ID --genesis-hash HASH [--protocol-version N] [--genesis-file PATH]
   postfiat-cobalt-shadow status --data-dir PATH
   postfiat-cobalt-shadow validator-binding --data-dir PATH --registry-root HASH --validator-key-file PATH
-  postfiat-cobalt-shadow build-binding --registry-root HASH --validator-registry PATH --validator-bindings PATH --quorum N --activation-height N
+  postfiat-cobalt-shadow build-binding --registry-root HASH --validator-registry PATH --validator-bindings PATH --quorum N --activation-height N [--graph-parent foundation|HASH]
   postfiat-cobalt-shadow bind --data-dir PATH --registry-binding PATH
   postfiat-cobalt-shadow authority-lineage-reset --data-dir PATH --node-data-dir PATH --registry-binding PATH --archive-dir PATH
   postfiat-cobalt-shadow registry-lineage-reset --data-dir PATH --node-data-dir PATH --previous-registry-binding PATH --registry-binding PATH --archive-dir PATH

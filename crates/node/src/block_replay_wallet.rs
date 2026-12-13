@@ -1605,6 +1605,40 @@ pub(super) fn parse_archived_payload<T: DeserializeOwned>(
     })
 }
 
+// These finalized WAN devnet batches predate the witness field. Recompute
+// the entire chain-bound batch ID (including the approvals and certificates)
+// before retaining their historical rules. No height-only or live exception.
+// Source: programs/pfusdc-eth-mainnet-ingress/tests/fixtures/block-1209-public-context.json
+pub(super) fn archived_pre_witness_cobalt_batch(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> io::Result<bool> {
+    let expected = match height {
+        916 => "4125ce0fab49ce01713eb852badc509f79b1b21b1fa12f529522cd97c3604bfdbe68781ed097924414f0bd892af150f9",
+        917 => "1a902a19cd214bb44202d691bb804ac2ee6a11230dda7f204508d8b84bede9b72079cd105fcfe0e8fbffe3b5d7c42afb",
+        920 => "5d5e20cb3719e168dcd63a4b3912118232b1b430cdd6b20ea8e6525dc2ef7d8e3df53d2a4ae8287f1e1cdb8fc0674d0c",
+        921 => "57ad8800e4d644ea699989844ac4e1f987659fd72f70cf2b8b33a3303c7632fd9e55a41bd225304d680237ac630986f4",
+        922 => "dfa9952af85750d7e17bc8eea8042190e3527f0f6c69a2a23bb05f24c170efe1778f40e24c1a955ba0e13bdce05c11cb",
+        923 => "433aa8232e19c00fe2f456c50bbf2efa9ae4040fd561420e7f6f287495efa3a8cbc15ecb04b33db100bd8bdda89360f0",
+        924 => "256323dc6b3feb2ce79f33a1ccf9500643992350dbdaeabc6770d2c1f1858d5655b19a26439603fcab780c928bfc4289",
+        _ => return Ok(false),
+    };
+    if genesis.chain_id != "postfiat-wan-devnet-2"
+        || batch.batch_id != expected
+        || batch.root_approval.is_some()
+        || batch.profile_approval.is_some()
+        || crate::cobalt_handoff::governance_batch_action_count(batch) != 1
+    {
+        return Ok(false);
+    }
+    consensus_artifacts::governance_action_batch_id_matches_genesis_hash(
+        genesis,
+        batch,
+        &genesis_hash(genesis),
+    )
+}
+
 pub(super) fn update_governance_for_certificate_replay(
     governance: &mut GovernanceState,
     registry: &ValidatorRegistry,
@@ -1616,7 +1650,9 @@ pub(super) fn update_governance_for_certificate_replay(
         return Ok(());
     }
     let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
-    if genesis.validator_profile.is_some()
+    if (crate::cobalt_handoff::requires_cobalt_admission(governance, &batch)
+        && !archived_pre_witness_cobalt_batch(genesis, &batch, block.header.height)?)
+        || genesis.validator_profile.is_some()
         || batch
             .amendments
             .iter()
@@ -4366,12 +4402,16 @@ pub(super) fn execute_block_payload(
                     .vault_bridge_route_profile_activations
                     .iter()
                     .any(|activation| !activation.amendment.signed_authorizations.is_empty());
+            let committee_check =
+                crate::cobalt_handoff::requires_cobalt_admission(state.governance, &batch)
+                    || policy.requires_committee_authorization(
+                        state.governance,
+                        state.validator_registry,
+                        &batch,
+                    )?;
             if !historical
-                || policy.requires_committee_authorization(
-                    state.governance,
-                    state.validator_registry,
-                    &batch,
-                )?
+                || (committee_check
+                    && !archived_pre_witness_cobalt_batch(genesis, &batch, block.header.height)?)
                 || has_v2_authorization
                 || crate::solana_exit_governance::needs_signatures(
                     genesis,
