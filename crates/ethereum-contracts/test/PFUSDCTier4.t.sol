@@ -232,6 +232,10 @@ contract Tier4HashedVerifier is ISP1Verifier {
     }
 }
 
+interface Tier4Clock {
+    function warp(uint256 time) external;
+}
+
 contract PFUSDCTier4Test {
     bytes private constant SCHEMA = "postfiat.pfusdc.egress_public_values.v1";
     bytes private constant CHECKPOINT_SCHEMA = "postfiat.pfusdc.checkpoint_public_values.v1";
@@ -307,13 +311,65 @@ contract PFUSDCTier4Test {
         return new PFTLFinalityVerifierV1(config);
     }
 
-    function testPermissionlessRefundChecksFinalityPaysOriginalDepositorOnlyOnce() public {
+    function _directVault() private returns (ERC20BridgeVaultV2) {
         IArbSysPfUsdcV1 direct = IArbSysPfUsdcV1(address(0));
         ERC20BridgeVaultV2 template = new ERC20BridgeVaultV2(token,
             IPFTLFinalityVerifierV1(address(verifier)), address(token).codehash, direct, address(ingressAnchor), address(this));
         PFTLFinalityVerifierV1 v = _verifier(address(template).codehash);
-        ERC20BridgeVaultV2 target = new ERC20BridgeVaultV2(token,
+        return new ERC20BridgeVaultV2(token,
             IPFTLFinalityVerifierV1(address(v)), address(token).codehash, direct, address(ingressAnchor), address(this));
+    }
+
+    function testExpiredNonAdmissionRequiresFinalExclusionAndPaysOnce() public {
+        ERC20BridgeVaultV2 target = _directVault();
+        Tier4Clock clock = Tier4Clock(address(uint160(uint256(keccak256("hevm cheat code")))));
+        bytes32 route = 0x7e85699a3d915d61597d4e060cb0eabf5a375452e07462794176c1852ad8cbb9;
+        // Shared with the Rust exit-root test.
+        bytes32 timeoutRoute = 0xb558889d56a39d99629cb909881902e1e36c2bdc878114507899be827657a2a7;
+        token.mint(address(this), 42);
+        token.approve(address(target), 42);
+        bytes32 id = target.depositV2(42, "alice", bytes32(uint256(1)), route);
+        uint256 expiry = target.depositExpiresAt(id);
+        require(expiry == block.timestamp + 7 days, "wrong deadline");
+        bytes memory checkpoint = _checkpointPublicValues(initialCheckpoint48, _h48(0x44), 11, _h48(0x41), bytes(""));
+        bytes memory values = abi.encodePacked("PFTL-ARC-REFUND-V1", route48, timeoutRoute, id, checkpoint);
+        Tier4MockOutbox caller = new Tier4MockOutbox();
+        bytes memory callData = abi.encodeCall(target.refundExpiredDeposit, (values, hex"4388a21c"));
+        clock.warp(expiry - 1);
+        (bool ok,) = caller.relay(address(target), callData);
+        require(!ok, "early refund");
+        (ok,) = caller.relay(address(target), abi.encodeCall(target.refundRejectedDeposit, (values, hex"4388a21c")));
+        require(!ok, "timeout bypass through cancellation");
+        clock.warp(expiry);
+        // A claimed deposit has no valid PFTL exclusion proof.
+        sp1.setReject(true);
+        (ok,) = caller.relay(address(target), callData);
+        require(!ok && token.balanceOf(address(target)) == 42, "paid without exclusion");
+        sp1.setReject(false);
+        target.setPaused(true);
+        (ok,) = caller.relay(address(target), callData);
+        require(ok && token.balanceOf(address(this)) == 42 && token.balanceOf(address(caller)) == 0, "wrong refund");
+        (ok,) = caller.relay(address(target), callData);
+        require(!ok && target.depositSeen(id), "replay");
+        bytes memory normal = abi.encodePacked("PFTL-ARC-REFUND-V1", route48, route, id, checkpoint);
+        (ok,) = caller.relay(address(target), abi.encodeCall(target.refundRejectedDeposit, (normal, hex"4388a21c")));
+        require(!ok, "second refund through cancellation");
+    }
+
+    function testDirectDepositAccumulatorBindsOrderAndExpiry() public {
+        ERC20BridgeVaultV2 target = _directVault();
+        token.mint(address(this), 2);
+        token.approve(address(target), 2);
+        bytes32 accumulator;
+        for (uint256 i; i < 2; ++i) {
+            bytes32 id = target.depositV2(1, "alice", bytes32(i), keccak256("route"));
+            accumulator = keccak256(abi.encode("PFTL-ARC-DEPOSITS-V1", accumulator, id, block.timestamp + 7 days));
+            require(target.depositAccumulator() == accumulator, "wrong accumulator");
+        }
+    }
+
+    function testPermissionlessRefundChecksFinalityPaysOriginalDepositorOnlyOnce() public {
+        ERC20BridgeVaultV2 target = _directVault();
         bytes32 route = keccak256("refund-route");
         token.mint(address(this), 42);
         token.approve(address(target), 42);

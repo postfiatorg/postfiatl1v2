@@ -1502,6 +1502,120 @@ fn apply_arc_header_sync(
         .map_err(|e| ("pfusdc_arc_finality_state_rejected", e))
 }
 
+/// Anyone can start the admission grace without an archival witness. A
+/// notice is replaceable by a full admission and cannot authorize credit.
+/// The second call seals non-admission in the same serial order as proposals.
+fn apply_arc_exclusion(
+    ledger: &mut LedgerState,
+    op: &postfiat_types::ArcDepositCancelOperation,
+    evidence: &VaultBridgeDepositEvidence,
+    height: u64,
+) -> Result<(), (&'static str, String)> {
+    use postfiat_types::{ARC_EXCLUDED, ARC_EXCLUSION_GRACE_BLOCKS, ARC_EXCLUSION_REQUESTED};
+    if vault_bridge_deposit_evidence_root(evidence).map_err(|e| ("bad_arc_notice", e))?
+        != op.evidence_root
+    {
+        return Err(("bad_arc_notice", "Arc notice evidence root mismatch".into()));
+    }
+    let state = ledger
+        .arc_finality_states
+        .iter()
+        .find(|s| {
+            s.deposit_refunds_enabled
+                && s.validator_era_floor.is_some()
+                && s.route_binding == evidence.route_binding
+                && s.arc_chain_id == evidence.source_chain_id
+                && s.vault_address == evidence.vault_address
+                && s.token_address == evidence.token_address
+        })
+        .ok_or((
+            "arc_deposit_not_refundable",
+            "missing timeout-enabled Arc route".into(),
+        ))?;
+    let asset = ledger
+        .nav_asset(&op.asset_id)
+        .ok_or(("missing_nav_asset", "missing Arc deposit asset".into()))?;
+    let profile = vault_bridge_profile_for_pinned_policy(
+        ledger,
+        asset,
+        &evidence.source_domain(),
+        &state.route_profile_hash,
+    )?;
+    if profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 {
+        return Err(("bad_arc_notice", "not an Arc ingress profile".into()));
+    }
+
+    let same = |e: &VaultBridgeDepositEvidence| {
+        e.route_binding == evidence.route_binding && e.deposit_id == evidence.deposit_id
+    };
+    let mut notice = None;
+    for (index, record) in ledger.vault_bridge_deposits.iter().enumerate() {
+        if !same(&record.evidence) {
+            continue;
+        }
+        // Reject *every* admission, including expired or already claimed
+        // records, regardless of asset, transaction hash or evidence root.
+        if record.status != ARC_EXCLUSION_REQUESTED
+            || record.asset_id != op.asset_id
+            || record.evidence_root != op.evidence_root
+            || record.policy_hash != state.route_profile_hash
+            || notice.is_some()
+        {
+            return Err((
+                "arc_deposit_already_used",
+                "deposit already recorded".into(),
+            ));
+        }
+        notice = Some(index);
+    }
+    let consumer = format!("vault_bridge_deposit_claim:{}", op.evidence_root);
+    if ledger
+        .vault_bridge_allocations
+        .iter()
+        .any(|a| a.consumer_id == consumer)
+        || ledger.vault_bridge_receipts.iter().any(|r| {
+            r.counted_at_height != 0 && r.bridge_deposit_evidence.as_ref().is_some_and(same)
+        })
+    {
+        return Err(("arc_deposit_already_used", "deposit already counted".into()));
+    }
+
+    if let Some(index) = notice {
+        let mut record = ledger.vault_bridge_deposits[index].clone();
+        if height < record.expires_at_height {
+            return Err((
+                "arc_exclusion_too_early",
+                "admission grace is still open".into(),
+            ));
+        }
+        record.status = ARC_EXCLUDED.into();
+        record.finalized_at_height = height;
+        record.validate().map_err(|e| ("bad_arc_notice", e))?;
+        ledger.vault_bridge_deposits[index] = record;
+    } else {
+        let deadline = height
+            .checked_add(ARC_EXCLUSION_GRACE_BLOCKS)
+            .ok_or(("bad_arc_notice", "Arc admission deadline overflow".into()))?;
+        let mut record = VaultBridgeDepositRecord::new(
+            &op.asset_id,
+            &op.evidence_root,
+            evidence.clone(),
+            &state.route_profile_hash,
+            "",
+            "",
+            "",
+            &op.submitter,
+            height,
+            deadline,
+        )
+        .map_err(|e| ("bad_arc_notice", e))?;
+        record.status = ARC_EXCLUSION_REQUESTED.into();
+        record.validate().map_err(|e| ("bad_arc_notice", e))?;
+        ledger.vault_bridge_deposits.push(record);
+    }
+    Ok(())
+}
+
 fn apply_arc_deposit_cancel(
     ledger: &mut LedgerState,
     op: &postfiat_types::ArcDepositCancelOperation,
@@ -1512,6 +1626,12 @@ fn apply_arc_deposit_cancel(
     if !compatibility.pfusdc_arc_recovery_v1_active(height) ||
         !compatibility.bridge_exit_root_activation_height.is_some_and(|h| h > 0 && height >= h) {
         return Err(("arc_recovery_inactive", "Arc refunds require the voted bridge exit root".into()));
+    }
+    if let Some(evidence) = &op.unadmitted {
+        if !compatibility.vault_bridge_deposit_liveness_v1_active(height) {
+            return Err(("arc_recovery_inactive", "Arc exclusion requires deposit liveness".into()));
+        }
+        return apply_arc_exclusion(ledger, op, evidence, height);
     }
     let record = ledger.vault_bridge_deposit(&op.asset_id, &op.evidence_root)
         .ok_or(("missing_vault_bridge_deposit", "unknown Arc deposit".into()))?;
@@ -1588,15 +1708,30 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                 .to_string(),
         ));
     }
-    // A `deposit_id` is single-use. From `vault_bridge_deposit_liveness_v1`
-    // the one exception is a record that expired before it was claimed: the
-    // same evidence may be proposed again and replaces that record in place.
+    // Only a previously admitted, expired and unclaimed deposit can be
+    // renewed. An exclusion request has never been admitted.
+    let mut notice_index = None;
     let mut renewed_index = None;
     for (index, record) in ledger.vault_bridge_deposits.iter().enumerate() {
-        if record.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
-            && record.evidence.route_binding == operation.evidence.route_binding
-            && record.evidence.deposit_id == operation.evidence.deposit_id {
-            return Err(("arc_deposit_cancelled", "Arc deposit permanently cancelled".into()));
+        if record.evidence.route_binding == operation.evidence.route_binding
+            && record.evidence.deposit_id == operation.evidence.deposit_id
+        {
+            if matches!(record.status.as_str(), postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
+                | postfiat_types::ARC_EXCLUDED)
+            {
+                return Err(("arc_deposit_cancelled", "Arc deposit permanently cancelled".into()));
+            }
+            if record.status == postfiat_types::ARC_EXCLUSION_REQUESTED {
+                // An unproved notice never qualifies for the renewal shortcut.
+                // Replace it only after the complete proof and R6 checks pass.
+                if record.policy_hash != operation.policy_hash
+                    || operation.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1
+                {
+                    return Err(("bad_arc_notice", "Arc notice route mismatch".into()));
+                }
+                notice_index = Some(index);
+                continue;
+            }
         }
         if record.asset_id != operation.asset_id
             || record.evidence.deposit_id != operation.evidence.deposit_id
@@ -1612,7 +1747,7 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
         ensure_vault_bridge_deposit_renewable(ledger, profile, record, operation, block_height)?;
         renewed_index = Some(index);
     }
-    if renewed_index.is_none()
+    if renewed_index.is_none() && notice_index.is_none()
         && ledger
             .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
             .is_some()
@@ -1758,7 +1893,7 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                     // every asset of the route; only the asset that holds the
                     // record may renew it (handled above).
                     if ledger.vault_bridge_deposits.iter().any(|record| {
-                        record.asset_id != operation.asset_id
+                        !record.is_arc_exclusion() && record.asset_id != operation.asset_id
                             && record.evidence.deposit_id == operation.evidence.deposit_id
                             && (record.policy_hash == operation.policy_hash
                                 || record.evidence.route_binding
@@ -1889,6 +2024,11 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
         } else {
             ledger.fast_ingress_campaigns.push(campaign);
         }
+    }
+    // A notice can have a different asset or log locator. Remove its old
+    // keyed-ledger identity before inserting the authenticated deposit.
+    if let Some(index) = notice_index {
+        ledger.vault_bridge_deposits.remove(index);
     }
     match renewed_index {
         // Same asset and evidence root, so the row keeps its ledger identity.
@@ -2293,7 +2433,7 @@ fn apply_vault_bridge_deposit_challenge(
                     .to_string(),
             )
         })?;
-    if record.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED {
+    if record.is_arc_exclusion() || record.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED {
         return Err(("arc_deposit_cancelled", "Arc deposit permanently cancelled".into()));
     }
     if record.status == VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED {
