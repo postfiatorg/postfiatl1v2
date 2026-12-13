@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { CHAIN_ID, ACCOUNT_INDEX, isValidAddress } from '../lib/utils.js';
+import { readVaultBackup } from '../lib/vault.js';
 import { getWasm } from '../lib/wasm-loader.js';
 
 export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup, existingVault }) {
@@ -71,7 +72,7 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
     setError('');
     setBusy(true);
     try {
-      const backup = JSON.parse(await file.text());
+      const backup = await readVaultBackup(file);
       if (!backup?.vault || !backup?.metadata) {
         throw new Error('Invalid backup file — missing encrypted vault or metadata');
       }

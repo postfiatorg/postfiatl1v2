@@ -26,6 +26,11 @@ Only `run_host.py` calls a model, on a GPU host. No GPU run has used it yet.
   check is `meets_strict_profile` of the step-3 mirror
   (`python/postfiat_rpc/validator_entry_profile.py`) under `interim_domain_only`.
   Absent domain evidence counts as not verified.
+- **Evidence.** Read `evidence_status` alongside the advisory flag. Only
+  `verified` means the model output was admissible and the domain verified.
+  Stale pins or inputs give `stale_input`. Other missing or inadmissible
+  evidence and unverified domains give `pending_evidence`. The CLI and
+  `flags.json` summarize these under `counts_by_evidence_status`.
 - **Admissible.** The slot must be byte-identical across four runs: two owners,
   two runs each. It must have finished with `stop`. It must match the schema
   exactly and echo the request's `validator_id` and `packet_sha256`.

@@ -31,7 +31,7 @@ DEFAULT_CORPUS = pipeline.HERE.parent / "validator-identity-packets-20260901"
 
 def load_round(path: Path, corpus: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     data = json.loads(path.read_text())
-    candidates = [{"validator_id": c["validator_id"], "domain_verified": c["domain_verified"]}
+    candidates = [{"validator_id": c["validator_id"], "domain_verified": c.get("domain_verified")}
                   for c in data["candidates"]]
     packets = []
     for row in data["candidates"]:

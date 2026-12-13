@@ -413,6 +413,7 @@ def build_flags(
     }
     operators = []
     counts = {name: 0 for name in ADMISSIBILITY_CLASSES}
+    evidence_counts = {"verified": 0, "pending_evidence": 0, "stale_input": 0}
     candidate_rows = sorted(candidates, key=lambda c: c["validator_id"])
     for candidate in candidate_rows:
         slot = by_validator.get(candidate["validator_id"])
@@ -422,11 +423,20 @@ def build_flags(
         parsed = slot["parsed"] if slot is not None and status == "admissible" else None
         met = strict_profile_met(round_info, candidate)
         flag = vep.identity_flag(parsed["classification"] if parsed else "none", met)
+        # The two-value advisory flag cannot distinguish abstention from clearance.
+        if status == "stale":
+            evidence_status = "stale_input"
+        elif parsed is None or not met:
+            evidence_status = "pending_evidence"
+        else:
+            evidence_status = "verified"
+        evidence_counts[evidence_status] += 1
         counts[status] += 1
         operators.append({
             "validator_id": candidate["validator_id"],
             "packet_sha256": slot["packet_sha256"] if slot else None,
             "identity_flag": flag,
+            "evidence_status": evidence_status,
             "model_classification": parsed["classification"] if parsed else None,
             "admissibility": status,
             "strict_profile_unmet": not met,
@@ -445,6 +455,7 @@ def build_flags(
             "packet_coverage": {"candidates": len(candidate_rows), "with_packet": with_packet,
                                 "missing_packet": len(candidate_rows) - with_packet},
             "counts_by_class": counts,
+            "counts_by_evidence_status": evidence_counts,
         },
         "operators": operators,
     }

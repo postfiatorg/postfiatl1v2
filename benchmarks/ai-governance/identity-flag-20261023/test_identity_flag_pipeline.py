@@ -552,7 +552,55 @@ def test_admissibility_cli_writes_both_artifacts(round28, tmp_path, capsys):
     assert admissibility.main(args) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["flags"] == 0 and printed["packet_coverage"]["missing_packet"] == 41
+    assert printed["counts_by_evidence_status"]["pending_evidence"] == 41
     assert printed["run_file_problems"] == [] and printed["counts_by_class"]["admissible"] == 20
     flags = json.loads((tmp_path / "out/flags.json").read_text())
     assert flags["shadow_only"] is True and len(flags["operators"]) == 61
     assert (tmp_path / "out/admissibility.json").exists()
+
+
+def test_missing_evidence_is_distinct_from_an_admissible_clear(worked):
+    packet = worked[3][0]
+    candidates = [{"validator_id": packet["validator_id"], "domain_verified": True},
+                  {"validator_id": "no-packet", "domain_verified": True}]
+    runs = make_runs(pl.build_requests([packet]), lambda _: "clear")
+    flags, _ = run_flags(candidates, [packet], runs)
+    ops = by_id(flags)
+    assert flagged(flags) == set()
+    assert ops[packet["validator_id"]]["evidence_status"] == "verified"
+    assert ops["no-packet"]["evidence_status"] == "pending_evidence"
+    assert flags["admissibility_summary"]["counts_by_evidence_status"] == {
+        "verified": 1, "pending_evidence": 1, "stale_input": 0,
+    }
+    for incomplete in (_drop(runs, 0), []):
+        flags, _ = run_flags(candidates, [packet], incomplete)
+        assert all(op["evidence_status"] == "pending_evidence" for op in flags["operators"])
+
+
+def test_stale_evidence_cannot_report_a_verified_clear(worked):
+    packet = worked[3][0]
+    candidates = [{"validator_id": packet["validator_id"], "domain_verified": True}]
+    runs = make_runs(pl.build_requests([packet]), lambda _: "clear")
+    for replay, options in ((runs, {"section": {}}), (runs, {"frozen_packet_set": []}),
+                            (_mutate(runs, 0, request_sha256="wrong"), {})):
+        flags, _ = run_flags(candidates, [packet], replay, **options)
+        op = flags["operators"][0]
+        assert op["identity_flag"] == "clear" and op["model_classification"] is None
+        assert op["evidence_status"] == "stale_input"
+        assert flags["admissibility_summary"]["counts_by_evidence_status"]["stale_input"] == 1
+
+
+@pytest.mark.parametrize("domain", [None, False, "true"])
+def test_unverified_domain_is_pending_even_with_admissible_model_clear(worked, domain, tmp_path):
+    packet = worked[3][0]
+    candidate = {"validator_id": packet["validator_id"]}
+    if domain is not None:
+        candidate["domain_verified"] = domain
+    path = tmp_path / "round.json"
+    path.write_text(json.dumps({"round": WORKED_ROUND, "candidates": [candidate]}))
+    _, candidates, _ = admissibility.load_round(path, CORPUS)
+    runs = make_runs(pl.build_requests([packet]), lambda _: "clear")
+    flags, _ = run_flags(candidates, [packet], runs)
+    op = flags["operators"][0]
+    assert op["admissibility"] == "admissible" and op["identity_flag"] == "clear"
+    assert op["evidence_status"] == "pending_evidence"

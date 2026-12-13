@@ -274,3 +274,25 @@ test('legacy signing requires an independent genesis pin and retains it on unloc
   assert.ok(element('walletNetwork').textContent.includes('11'.repeat(48)));
   assert.equal(stored.wallet_metadata.address, derived(legacy));
 });
+
+test('extension checks backup size before reading JSON and rejects malformed fields before staging', async t => {
+  await popup(t);
+  const file = new Blob([' '.repeat(65536)]);
+  const read = t.mock.method(file, 'text');
+  await element('importBackupFile').change({ target: { files: [file] } });
+  assert.equal(read.mock.callCount(), 0);
+  assert.match(element('backupError').textContent, /too large/i);
+  await element('importBackupFile').change({ target: { files: [new Blob(['{'])] } });
+  assert.match(element('backupError').textContent, /import failed/i);
+  const blob = await keystore.encrypt(seed, pass);
+  blob.ciphertext += ' ';
+  await importBackup({ blob, metadata: { address: derived(CHAIN_ID) } });
+  assert.match(element('backupError').textContent, /invalid encrypted/i);
+  assert.equal(messages.some(m => m.type === 'lock'), false);
+});
+
+test('extension keystore refuses to reopen a valid ciphertext paired with another account', async () => {
+  const blob = await keystore.encrypt(seed, pass);
+  const metadata = { address: derived(CHAIN_ID), chainId: CHAIN_ID, accountIndex: 1 };
+  await assert.rejects(keystore.reopen({ blob, metadata }, pass, wasm), /address mismatch/i);
+});
