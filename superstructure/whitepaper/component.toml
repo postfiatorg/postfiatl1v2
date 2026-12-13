@@ -1,4 +1,6 @@
 id = "whitepaper"
+layer = "proofs"
+stage = "spec"
 title = "Whitepaper"
 kind = "feature"
 core = true

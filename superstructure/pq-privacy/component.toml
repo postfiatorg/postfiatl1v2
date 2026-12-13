@@ -1,18 +1,22 @@
 id = "pq-privacy"
-title = "Quantum-safe private payments (PFSH02)"
+layer = "accounts"
+stage = "code"
+title = "Quantum-safe private payments (PFSH04 / Binius)"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Integrating PFSH02 private payments into Post Fiat L1"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+summary = "Phase 1 hardens the PFSH03 Binius prover, pool checkpoints and wallet signing. PFSH04 specifies in-circuit spend authorization and viewing keys and awaits activation."
 
 [spec]
+path = "docs/specs/pq-private-payments-v4-pfsh04.md"
+
+[[docs]]
 path = "docs/specs/pq-private-payments-integration.md"
 
 [code]
-paths = ["crates/privacy_binius", "crates/privacy_binius_wallet"]
-keywords = ["binius", "pfsh02"]   # source files that name one of these belong to this component
+paths = ["crates/privacy_binius", "crates/privacy_binius_wallet", "tools/pft-binius-shielded-pq"]
+keywords = ["binius", "pfsh04", "pfsh03", "pfsh02"]
 
 [[proofs]]
 package = "formal/lean/PFSH02"

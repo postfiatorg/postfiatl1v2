@@ -1,11 +1,12 @@
 id = "identity"
+layer = "accounts"
+stage = "spec"
 title = "On-chain identity"
 kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Identity flag pipeline: specification"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_acb2d2e7f9a61516fd48c50962b09fc5"]
 
 [spec]

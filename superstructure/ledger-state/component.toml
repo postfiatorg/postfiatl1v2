@@ -1,10 +1,12 @@
 id = "ledger-state"
+layer = "consensus"
+stage = "live"
 title = "Ledger state by key (new chain)"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Proposed keyed storage engine and ledger execution rules for the successor chain. Storage has independent test vectors. Execution and launch parameters have open questions."
+summary = "Validators and read replicas use the keyed ledger engine on postfiat-testnet-1, activated at height 1."
 depends_on = ["execution-and-state", "consensus"]
 proof_not_applicable = "No design is approved yet, so there is nothing to model. A proof requirement is set when the design is accepted."
 

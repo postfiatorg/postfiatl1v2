@@ -1,11 +1,12 @@
 id = "shielded-funding"
+layer = "payments"
+stage = "code"
 title = "Shielded perp venue funding"
 kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Shielded Perp-Venue Funding MVP Spec (Hyperliquid + Lighter), ETH-first"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+summary = "The local funding MVP uses a WETH vault and sponsored exits for Hyperliquid and Lighter. The pfETH route awaits activation on postfiat-testnet-1."
 tasks = ["task_7f7126b1ac1299b45a9d96ddfe874497"]
 
 [spec]
@@ -74,7 +75,7 @@ checked_by = "tests"
 detail = "These are left out of the written rules."
 
 [code]
-paths = []
+paths = ["crates/ethereum-contracts/src/WETHBridgeVaultL1.sol", "crates/ethereum-contracts/src/ExitExecutorV1.sol"]
 keywords = ["shielded_funding", "shielded-funding"]   # source files that name one of these belong to this component
 
 [[docs]]

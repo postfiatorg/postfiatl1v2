@@ -1,11 +1,12 @@
 id = "bridge-core"
+layer = "bridges"
+stage = "live"  # Bridge verification activated at height 1. Route readiness is separate.
 title = "Bridge state transitions and proofs"
 kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Shared bridge verification primitives, accounting state machines, proof adapter interface, and SP1 zkVM guest programs"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
 path = "docs/specs/bridge-core-v1.md"

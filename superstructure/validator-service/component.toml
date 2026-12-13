@@ -1,11 +1,12 @@
 id = "validator-service"
+layer = "consensus"
+stage = "live"
 title = "Validator service and signer"
 kind = "service"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "The validator block loop, the isolated signer and its double-sign record, validator keys and rotation, transport limits, restart and recovery, and the release and upgrade path"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 # Stated as for the other core boxes: the spec must be fact-checked, and consensus code must be code-reviewed.
 [assurance]

@@ -1,11 +1,12 @@
 id = "release-and-ops"
+layer = "proofs"
+stage = "live"
 title = "Release, replay and fleet operations"
 kind = "tooling"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Release Process"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 proof_not_applicable = "Release scripts, runbooks, operational Python tooling, and deployment records rather than a consensus or ledger state machine."
 
 [spec]

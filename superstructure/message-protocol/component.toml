@@ -1,11 +1,12 @@
 id = "message-protocol"
+layer = "network"
+stage = "code"
 title = "Message protocol"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Post Fiat Message Protocol v1 Specification (Contract C1)"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+summary = "Python and JavaScript implement the Contract C1 signed envelopes and pf.ptr v5 payment memos."
 tasks = ["task_725e36c267cff2de3b45c804f34eb42a"]
 
 [spec]
@@ -71,7 +72,7 @@ checked_by = "tests"
 detail = "Protobuf encoding, field ordering, unknown fields, the old v4 pointer format and the 256-byte limit on the whole encoded pointer are left out. scripts/test-message-protocol-vectors.py checks encodings against fixed examples."
 
 [code]
-paths = ["proto"]
+paths = ["proto", "python/postfiat_rpc/message_protocol.py", "wallet-proxy/message-protocol.js"]
 keywords = ["pf.msg", "pf.ptr", "message_protocol"]   # source files that name one of these belong to this component
 
 [[posts]]

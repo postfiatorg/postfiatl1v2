@@ -8,6 +8,62 @@ summary = "The Post Fiat Layer 1: consensus, payments, privacy, bridges, NAVCoin
 # Folders whose children are source code. The checker reports any child that no component claims.
 source_roots = ["crates"]
 
+[[layers]]
+id = "payments"
+title = "Payments & exchange"
+description = "FastPay, FastSwap, the order book, NAVCoins, NFTs and shielded venue funding."
+color = "#34d399"
+
+[[layers]]
+id = "consensus"
+title = "Consensus & state"
+description = "Validators order transactions, execute blocks and commit ledger state."
+color = "#60a5fa"
+
+[[layers]]
+id = "network"
+title = "Network & messaging"
+description = "Validator transport, signed messages and the PFNET overlay."
+color = "#22d3ee"
+
+[[layers]]
+id = "accounts"
+title = "Accounts & privacy"
+description = "Wallets, account keys, identity and private payments with Orchard or Binius."
+color = "#a78bfa"
+
+[[layers]]
+id = "bridges"
+title = "Bridges"
+description = "Cross-chain verification, asset backing and transfer routes for PFT and pfUSDC."
+color = "#fbbf24"
+
+[[layers]]
+id = "proofs"
+title = "Proofs & operations"
+description = "The protocol whitepaper, formal proofs, release verification and fleet operations."
+color = "#f472b6"
+
+# Deployment snapshot for postfiat-testnet-1 on 2026-12-13. The fleet ran
+# c845b0632 (r9), while the implementation review used db159c4e1.
+[[stages]]
+id = "live"
+label = "LIVE"
+color = "#34d399"
+background = "#0f241c"
+
+[[stages]]
+id = "code"
+label = "CODE"
+color = "#60a5fa"
+background = "#101e33"
+
+[[stages]]
+id = "spec"
+label = "SPEC ONLY"
+color = "#fbbf24"
+background = "#261f0d"
+
 # Where public posts about this product live.
 [[publications]]
 repository = "postfiatorg/postfiatorg.github.io"

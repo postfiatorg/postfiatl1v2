@@ -1,11 +1,12 @@
 id = "fastswap"
+layer = "payments"
+stage = "live"  # Committee activated at height 173. This does not establish a completed swap.
 title = "FastSwap"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Two-owner prefunded swaps, terminal effects, reserve checkpoints and recovery."
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_7eac304e42345d09ffe9a5d834cafe83"]
 
 [spec]

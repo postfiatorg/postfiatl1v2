@@ -1,10 +1,12 @@
 id = "nft"
+layer = "payments"
+stage = "code"  # The legacy profile migration runs in Task Node. Testnet-1 NFT activity is unconfirmed.
 title = "NFTs (assets, escrow and offers)"
 kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "NFT assets on the chain: escrow and offer execution, wallet signing and the metadata format. The move of profile NFTs from the old chain to this one is live in the Task Node app; that code, its relay service and its pull requests live in the Task Node repository."
+summary = "NFT minting, transfers, burns, wallet signing and metadata. The Task Node repository manages profile migration from the old chain."
 depends_on = ["execution-and-state", "wallet"]
 tasks = []
 

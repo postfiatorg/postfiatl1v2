@@ -1,4 +1,6 @@
 id = "closed-internet"
+layer = "network"
+stage = "spec"
 title = "Closed Internet (PFNET/1)"
 kind = "feature"
 core = false

@@ -1,11 +1,12 @@
 id = "wallet"
+layer = "accounts"
+stage = "live"
 title = "Wallet (web, extension, WASM)"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Seed and key derivation, the encrypted vault, what the WASM module signs and checks, what is trusted from the server, extension permissions, and exact integer amounts"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 proof_not_applicable = "Web UI, Chrome extension, WASM signing wrapper (crates/wallet_wasm, covered by tests only), and RPC client library; protocol state safety is modelled in validator execution, consensus, and wallet-proxy components."
 
 [spec]

@@ -1,11 +1,12 @@
 id = "navcoin"
+layer = "payments"
+stage = "live"
 title = "NAVCoin reserve protocol and vault"
 kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "NAV floor, backing and mint capacity, primary market rounding, PFTL-Uniswap route accounting, the reserve subscription overlay, and the PFTL-Uniswap receipt and checkpoint proof statements"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = [
   "task_eea4a7f9463cee08f7d3b64bafab8ade",
   "task_1011df094498ff19f2657b1e7ae61982",   # activate navcoin_vault_safety_v1 on devnet-2 (spec open item G7)

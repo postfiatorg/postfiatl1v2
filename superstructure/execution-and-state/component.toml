@@ -1,11 +1,12 @@
 id = "execution-and-state"
+layer = "consensus"
+stage = "live"
 title = "Execution and state"
 kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Transparent Transaction Envelope v1"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
 path = "docs/specs/transparent-transaction-envelope.md"

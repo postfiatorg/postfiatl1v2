@@ -1,11 +1,12 @@
 id = "consensus"
+layer = "consensus"
+stage = "live"
 title = "Consensus (Cobalt)"
 kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Consensus v2 finality and Cobalt validator-trust governance"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
 path = "docs/architecture/finality.md"

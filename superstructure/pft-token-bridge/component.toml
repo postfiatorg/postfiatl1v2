@@ -1,11 +1,12 @@
 id = "pft-token-bridge"
+layer = "bridges"
+stage = "code"
 title = "PFT ERC-20 bridge (Base)"
 kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Phase 2 design: ERC-20 PFT on Base into native PFT at genesis"
-depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
 path = "docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md"
