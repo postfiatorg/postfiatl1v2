@@ -318,8 +318,7 @@ jobs:
         run: |
           npm ci --prefix wallet-web
           npm ci --prefix wallet-proxy
-      # The workspace test includes lean_fastpay_v3_conformance.
-      - name: Install pinned Lean for the FastPay v3 trace checker
+      - name: Install pinned Lean for the FastPay and bridge trace checkers
         run: |
           cd "$RUNNER_TEMP"
           archive=lean-4.20.0-linux.tar.zst
