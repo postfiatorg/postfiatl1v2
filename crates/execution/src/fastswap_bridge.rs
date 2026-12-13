@@ -360,8 +360,20 @@ pub fn execute_fastlane_redeem(
     {
         return Err(FastLaneBridgeError::ExitClaimMismatch);
     }
-    if !committee_redemption_authorized {
-        return Err(FastLaneBridgeError::RetiredCommitteeNotCheckpointed);
+    // A retired signature alone cannot spend a migrated object. Require
+    // the exact original record as well as the original committee's QC.
+    let active = committee_redemption_authorized
+        && ledger
+            .fastswap_committees
+            .last()
+            .is_none_or(|current| current == committee);
+    if !active {
+        let carried = ledger.fastswap_committees.contains(committee)
+            && crate::fastswap_checkpoint::latest_handoff(ledger)
+                .is_some_and(|snapshot| snapshot.contains_claim(&signed.claim));
+        if !carried {
+            return Err(FastLaneBridgeError::RetiredCommitteeNotCheckpointed);
+        }
     }
     verify_fastlane_exit_certificate(committee, &signed.exit_effects_qc)?;
     if ledger
@@ -1222,8 +1234,13 @@ mod tests {
         assert_eq!(ledger, before);
     }
 
-    #[test]
-    fn certified_exit_redeems_exactly_once_and_preserves_solvency() {
+    fn certified_exit() -> (
+        LedgerState,
+        FastLaneStateV1,
+        FastSwapCommitteeV1,
+        Vec<Vec<u8>>,
+        SignedFastLaneRedeemV1,
+    ) {
         let owner = ml_dsa_65_keygen_from_seed(&[11; 32]);
         let owner_address = address_from_public_key(&owner.public_key);
         let native = FastAssetIdV1::native_pft();
@@ -1405,6 +1422,12 @@ mod tests {
             claim: effects.claim.clone(),
             exit_effects_qc: certificate,
         };
+        (ledger, fast_state, committee, private_keys, redeem)
+    }
+
+    #[test]
+    fn certified_exit_redeems_exactly_once_and_preserves_solvency() {
+        let (mut ledger, fast_state, committee, _, redeem) = certified_exit();
         let receipt =
             execute_fastlane_redeem(&mut ledger, &redeem, &committee, true).expect("redeem exit");
         assert!(receipt.accepted);
@@ -1418,6 +1441,153 @@ mod tests {
             Err(FastLaneBridgeError::ExitAlreadyRedeemed)
         );
         assert_eq!(ledger, after);
+    }
+
+    fn sign_handoff(
+        ledger: &LedgerState,
+        state: &FastLaneStateV1,
+        keys: &[Vec<u8>],
+    ) -> postfiat_types::FastLaneCheckpointCertificateV1 {
+        let previous = ledger
+            .fast_lane_checkpoint_anchors
+            .last()
+            .map(|c| c.votes[0].checkpoint.checkpoint_id().unwrap());
+        let checkpoint =
+            crate::fastswap_checkpoint::build_fastlane_checkpoint(state, ledger, previous, 1)
+                .unwrap();
+        let votes = keys
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, key)| {
+                let mut vote = postfiat_types::FastLaneCheckpointVoteV1 {
+                    checkpoint: checkpoint.clone(),
+                    validator_id: format!("validator-{i}"),
+                    signature: Vec::new(),
+                };
+                vote.signature = ml_dsa_65_sign_with_context(
+                    key,
+                    &vote.signing_bytes().unwrap(),
+                    postfiat_types::FASTLANE_CHECKPOINT_CONTEXT_V1,
+                )
+                .unwrap();
+                vote
+            })
+            .collect();
+        postfiat_types::FastLaneCheckpointCertificateV1 { votes }
+    }
+
+    #[test]
+    fn fastswap_handoff_preserves_live_value_and_original_exit_qc_across_epochs() {
+        use crate::fastlane_primary::execute_fastlane_primary_transaction;
+        use crate::fastswap_checkpoint::{anchor_fastlane_checkpoint, FastLaneCheckpointError};
+        use crate::fastswap_control::register_fastswap_committee;
+        use postfiat_types::{FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1};
+
+        let (mut ledger, mut lane, mut committee, keys, redeem) = certified_exit();
+        ledger.fastswap_committees.push(committee.clone());
+        let key = FastObjectKeyV1 {
+            object_id: FastObjectIdV1([71; 32]),
+            version: 1,
+        };
+        lane.objects.insert(
+            key,
+            FastAssetObjectV1 {
+                owner_address: None,
+                key,
+                owner_pubkey: redeem.claim.owner_pubkey.clone(),
+                asset_id: redeem.claim.asset_id,
+                asset_rule_hash: redeem.claim.asset_rule_hash,
+                amount_atoms: 30,
+                control_state: postfiat_types::FastAssetControlStateV1::Spendable,
+                origin: FastObjectOriginV1::Deposit {
+                    deposit_id: postfiat_types::FastSwapDepositIdV1([47; 48]),
+                },
+            },
+        );
+        ledger.fast_lane_reserves[0].amount_atoms += 30;
+        let tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::Redeem {
+                signed: redeem.clone(),
+            },
+        };
+        for epoch in [2, 3] {
+            let certificate = sign_handoff(&ledger, &lane, &keys);
+            let checkpoint = anchor_fastlane_checkpoint(&mut ledger, &certificate).unwrap();
+            let snapshot = checkpoint.handoff.unwrap();
+            assert_eq!(snapshot.objects, vec![lane.objects[&key].clone()]);
+            assert_eq!(snapshot.exit_claims, vec![redeem.claim.clone()]);
+            committee.domain.committee_epoch = epoch;
+            if epoch == 2 {
+                let mut stale = ledger.clone();
+                let newer = sign_handoff(&stale, &lane, &keys);
+                anchor_fastlane_checkpoint(&mut stale, &newer).unwrap();
+                let before = stale.clone();
+                assert!(register_fastswap_committee(
+                    &mut stale,
+                    committee.clone(),
+                    Some(&certificate)
+                )
+                .is_err());
+                assert_eq!(stale, before);
+                // Redemption between anchor and activation must not be undone.
+                let mut raced = ledger.clone();
+                assert!(execute_fastlane_primary_transaction(&mut raced, &tx, 10).accepted);
+                register_fastswap_committee(&mut raced, committee.clone(), Some(&certificate))
+                    .unwrap();
+                let before = raced.clone();
+                assert!(!execute_fastlane_primary_transaction(&mut raced, &tx, 11).accepted);
+                assert_eq!(raced, before);
+            }
+            register_fastswap_committee(&mut ledger, committee.clone(), Some(&certificate))
+                .unwrap();
+            lane.committee = committee.domain.clone();
+            verify_fastlane_solvency(&ledger, &lane).unwrap();
+            // A quorum cannot silently convert the inherited liability back
+            // into an object even when every aggregate still balances.
+            let mut omitted = lane.clone();
+            omitted.exit_claims.clear();
+            omitted.objects.get_mut(&key).unwrap().amount_atoms += 10;
+            let bad = sign_handoff(&ledger, &omitted, &keys);
+            let before = ledger.clone();
+            assert_eq!(
+                anchor_fastlane_checkpoint(&mut ledger, &bad),
+                Err(FastLaneCheckpointError::InvalidHandoff)
+            );
+            assert_eq!(ledger, before);
+        }
+        let mut bad_qc = redeem.clone();
+        bad_qc.exit_effects_qc.votes.pop();
+        let before = ledger.clone();
+        assert_eq!(
+            execute_fastlane_redeem(&mut ledger, &bad_qc, &before.fastswap_committees[0], false),
+            Err(FastLaneBridgeError::ExitCertificateBelowQuorum)
+        );
+        let mut substituted = redeem.clone();
+        substituted.claim.destination_address.push('x');
+        substituted.exit_effects_qc.effects.claim = substituted.claim.clone();
+        assert_eq!(
+            execute_fastlane_redeem(
+                &mut ledger,
+                &substituted,
+                &before.fastswap_committees[0],
+                true
+            ),
+            Err(FastLaneBridgeError::RetiredCommitteeNotCheckpointed)
+        );
+        assert_eq!(ledger, before);
+        let receipt = execute_fastlane_primary_transaction(&mut ledger, &tx, 12);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(ledger.accounts[0].balance, 15);
+        assert_eq!(ledger.fast_lane_reserves[0].amount_atoms, 30);
+        verify_fastlane_solvency(&ledger, &lane).unwrap();
+        let after = ledger.clone();
+        assert!(!execute_fastlane_primary_transaction(&mut ledger, &tx, 13).accepted);
+        assert_eq!(ledger, after);
+        let final_cert = sign_handoff(&ledger, &lane, &keys);
+        let last = anchor_fastlane_checkpoint(&mut ledger, &final_cert).unwrap();
+        assert!(last.handoff.unwrap().exit_claims.is_empty());
+        assert!(!execute_fastlane_primary_transaction(&mut ledger, &tx, 14).accepted);
     }
 
     #[cfg(feature = "new-devnet-accounts")]

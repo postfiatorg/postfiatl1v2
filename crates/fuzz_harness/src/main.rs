@@ -533,6 +533,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         redeemed_exit_claim_root: FastSwapOpaqueHashV1([39; 48]),
         drain_ready: false,
         fenced_policy_epochs: Vec::new(),
+        handoff: None,
     };
     let asset_control = SignedFastAssetControlCommandV1 {
         command: FastAssetControlCommandV1 {

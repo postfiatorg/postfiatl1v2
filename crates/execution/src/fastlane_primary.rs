@@ -268,11 +268,6 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                     "FastLane exit committee is not canonically registered",
                 );
             };
-            // V1 rotation requires the final drain checkpoint to contain no
-            // outstanding exit claims. Without a checkpoint membership proof,
-            // accepting an arbitrary retired-epoch claim could debit a reserve
-            // while its pre-exit object was migrated as live. Active-committee
-            // claims remain redeemable normally; retired claims fail closed.
             let authorized = fastlane_redemption_committee_active(ledger, &committee);
             match execute_fastlane_redeem(ledger, signed, &committee, authorized) {
                 Ok(receipt) if receipt.accepted && receipt.code == FASTLANE_EXIT_REDEEMED => {

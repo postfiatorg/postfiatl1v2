@@ -1,5 +1,5 @@
 use crate::fastswap_bridge::asset_definition_hash;
-use crate::fastswap_checkpoint::verify_fastlane_checkpoint_certificate;
+use crate::fastswap_checkpoint::{latest_handoff, verify_fastlane_checkpoint_certificate};
 use postfiat_types::{
     FastAssetIdV1, FastAssetRuleV1, FastHolderPermitV1, FastLaneCheckpointCertificateV1,
     FastLaneControlActionV1, FastLaneControlCertificateV1, FastLanePrepareFenceV1,
@@ -678,7 +678,8 @@ pub fn register_fastswap_committee(
         expected_fences.dedup();
         if checkpoint.committee != previous.domain
             || !checkpoint.drain_ready
-            || !checkpoint.exit_claim_totals.is_empty()
+            || (checkpoint.handoff.is_none()
+                && (!checkpoint.exit_claim_totals.is_empty() || latest_handoff(ledger).is_some()))
             || checkpoint.fenced_policy_epochs != expected_fences
             || !expected_fences.iter().all(|policy_epoch| {
                 ledger.fast_lane_prepare_fences.iter().any(|fence| {
@@ -689,7 +690,26 @@ pub fn register_fastswap_committee(
         {
             return Err(FastSwapControlError::NotDrained);
         }
-        if !ledger.fast_lane_checkpoint_anchors.iter().any(|anchor| {
+        // Legacy replay keeps the original root-only rule. Once a handoff
+        // is anchored, only the chain tip can authorize the next epoch.
+        if checkpoint.handoff.is_some() {
+            let mut policies = ledger
+                .fastswap_policy_snapshots
+                .iter()
+                .map(|policy| policy.policy_hash)
+                .collect::<Vec<_>>();
+            policies.sort();
+            if checkpoint.active_policy_hashes != policies
+                || ledger
+                    .fast_lane_checkpoint_anchors
+                    .last()
+                    .and_then(|cert| cert.votes.first())
+                    .map(|v| &v.checkpoint)
+                    != Some(&checkpoint)
+            {
+                return Err(FastSwapControlError::MissingFinalCheckpoint);
+            }
+        } else if !ledger.fast_lane_checkpoint_anchors.iter().any(|anchor| {
             anchor
                 .votes
                 .first()

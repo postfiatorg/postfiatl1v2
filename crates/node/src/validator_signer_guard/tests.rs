@@ -2780,6 +2780,7 @@ mod fastswap_rule {
                 redeemed_exit_claim_root: FastSwapOpaqueHashV1([0; 48]),
                 drain_ready: false,
                 fenced_policy_epochs: Vec::new(),
+                handoff: None,
             },
             validator_id: "validator-0".into(),
             signature: Vec::new(),

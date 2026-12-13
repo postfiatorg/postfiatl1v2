@@ -1,6 +1,6 @@
 # FastPay and FastSwap on Post Fiat
 
-**Version** v1.3 · **Date** 2026-12-12 · **Source** [public/main at db159c4e1](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1)
+**Version** v1.4 · **Date** 2026-12-13 · **Original source** [public/main at db159c4e1](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1)
 
 ## Decision brief
 
@@ -8,7 +8,7 @@
 
 **FastSwap** lets two owners exchange prefunded assets. Its three committee rounds lock the inputs, decide the trade and attest to the effects. A successful trade changes lane balances. Redeeming an exit claim changes the primary ledger (§3).
 
-**Read the chain settings first.** Option D is the root-key account profile. Its recovery **rules**, filing **format** and record **pruning** have separate switches. Check the activation heights for the chain you use (§6.1). The citations below refer to the pinned tree. The timing records in §4 describe earlier runs.
+**Read the chain settings first.** Option D is the root-key account profile. Its recovery **rules**, filing **format** and record **pruning** have separate switches. Check the activation heights for the chain you use (§6.1). Line references use the pinned tree. The FastSwap handoff update uses function names. The timing records in §4 describe earlier runs.
 
 | Decision from the December 6 brief | Implemented rule at this revision | Consequence |
 |---|---|---|
@@ -104,7 +104,11 @@ reserve = live objects + outstanding exit claims + pending fee burns
 
 The anchor checks the previous checkpoint, deposit and redemption roots, then debits the pending burns and records the certificate. These are FastSwap reserve rules. FastPay instead updates the owned objects and accounts in §2. See `crates/execution/src/fastswap_bridge.rs:240,347-379,475,785,1047,1226` and `crates/execution/src/fastswap_checkpoint.rs:230-310`.
 
-**Rotation.** Fence prepares under every old policy, resolve open work and clear outstanding claims. The outgoing committee's drain checkpoint must be anchored. The successor checks its starting state against that checkpoint. See `crates/execution/src/fastswap_checkpoint.rs:127-151`, `crates/execution/src/fastswap_control.rs:667-700` and `crates/node/src/fastswap_service.rs:1866-1890`.
+**Rotation.** Fence prepares under every outgoing policy and finish open work. The final fence also stops new exits and issuer operations that consume objects. Users need not redeem before rotation. A quorum signs a handoff checkpoint containing the ordered live objects, unpaid claims, imported deposit IDs and terminal decisions with their certificate digests. The primary ledger checks the records against the signed roots, per-asset totals and previous handoff. Activation requires the latest anchor and all policy fences.
+
+The successor rebuilds its base from the anchored records and ledger policies. It starts without old reservations, fences or pending burns. Each claim keeps its issuing committee, ID, destination and amount. A retired exit requires both its original ExitQC and an exact match in the latest handoff. The ledger spends the ID once across all epochs, including a redemption between anchor and activation. Later handoffs must retain each unpaid claim unchanged and omit spent IDs.
+
+Historical root-only certificates keep their original encoding and require zero outstanding claims for rotation. The first anchored handoff enables the new rule for subsequent rotations. See `FastLaneHandoffV1` in `crates/types/src/fastswap_types.rs`, `validate_handoff` in `crates/execution/src/fastswap_checkpoint.rs` and `handoff_base` in `crates/node/src/fastswap_committee_migration.rs`.
 
 ## 4. Speed and the receipt being timed
 
@@ -127,7 +131,7 @@ The run reports supply the timings. The code distinguishes the two HTTP policies
 
 **Storage boundary.** The node verifies certified evidence and replays the block against its parent. The state engine checks the evidence budget, recognizes an identical tip retry and rejects a height gap. Neither check promises indefinite lookup by certificate digest. See `crates/node/src/keyed_ledger/certified.rs:703-729` and `crates/state_engine/src/store.rs:1109-1129`.
 
-**FastSwap.** Repeat apply reads effects from the WAL by swap ID. A checkpoint authenticates totals and roots. Retain the evidence needed for repeat apply and exit queries when managing snapshots. See `crates/node/src/fastswap_service.rs:935-950`, `crates/storage/src/fastswap_store.rs:855-889` and `crates/execution/src/fastswap_checkpoint.rs:33-126`.
+**FastSwap.** Repeat apply reads effects from the WAL by swap ID. The handoff reconstructs the successor balances and claim records without the outgoing WAL. Keep original ExitQCs for redemption and archive the WAL for historical repeat apply. See `crates/node/src/fastswap_service.rs:935-950`, `crates/storage/src/fastswap_store.rs:855-889` and `crates/execution/src/fastswap_checkpoint.rs:33-126`.
 
 ### 5.2 Governed pruning
 
@@ -352,8 +356,8 @@ profiles in `crates/types/src/validator_profile.rs` does not itself constrain
 | Recovery question | Evidence | Remaining dependency |
 | --- | --- | --- |
 | Can another relayer finish? | `crates/node/src/fastswap_service.rs` · `replacement_relayer_recovers_expired_partial_prepare_via_rpc_evidence` | Reachable members must still supply evidence. |
-| Will repeat application return the same result? | `six_validator_three_wave_lifecycle_is_terminal_and_restart_idempotent` in the same file and `crates/storage/src/fastswap_store.rs` · `applied_effects` | Local WAL recovery does not demonstrate reconstruction from a bare checkpoint. |
-| Is rotation possible? | `crates/execution/src/fastswap_checkpoint.rs` · `fastlane_checkpoint_rotation_ready` and `register_fastswap_committee` | Draining reservations alone leaves the separate policy fence and empty exit claim checks. A delayed redeemer can hold up rotation. |
+| Will repeat application return the same result? | `six_validator_three_wave_lifecycle_is_terminal_and_restart_idempotent` in the same file and `crates/storage/src/fastswap_store.rs` · `applied_effects` | The handoff carries terminal decisions. Historical effects still require the WAL. |
+| Is rotation possible? | `crates/execution/src/fastswap_checkpoint.rs` · `fastlane_checkpoint_rotation_ready` and `register_fastswap_committee` | Resolve in-flight work, fence every old policy and anchor the handoff. Unpaid claims carry forward. |
 
 ## Appendix: Academic Literature & Standards
 
@@ -368,7 +372,7 @@ FastPay and FastSwap share the first two references. The third concerns FastPay 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A valid transfer certificate has a redemption path. | FastPay certifies before inclusion. FastSwap separately accounts for deposited reserves and exits. | `crates/execution/src/owned_transfer_recovery.rs` · `execute_fastpay_recovery_decision_v2` and `crates/execution/src/fastswap_checkpoint.rs` · `anchor_fastlane_checkpoint` | A missed filing window or unavailable exit evidence can delay or prevent credit. No unconditional one-round settlement. |
-| 2. Owned objects can use broadcast while shared effects require coordination and a safe epoch transition. | FastPay fences versions. FastSwap rotates after a drain checkpoint. | `crates/execution/src/owned_transfer_recovery.rs` · `prune_finalized_fastpay_records` and `crates/execution/src/fastswap_control.rs` · `register_fastswap_committee` | No common object pool, automatic unlock at epoch end or seamless rotation. |
+| 2. Owned objects can use broadcast while shared effects require coordination and a safe epoch transition. | FastPay fences versions. FastSwap carries balances and unpaid exits through an anchored handoff. | `crates/execution/src/owned_transfer_recovery.rs` · `prune_finalized_fastpay_records` and `crates/execution/src/fastswap_control.rs` · `register_fastswap_committee` | Rotation still needs fences, terminal decisions and a quorum. Snapshot size grows with lane state. |
 | 3. The number of authorized spenders changes the synchronization problem. | A single FastPay owner names versions. A swap needs reciprocal authorizations. | `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` and `crates/execution/src/fastswap.rs` · `validate_reciprocal` | The theorem supplies no per-owner progress guarantee under shared block and table limits. |
 | 4. Atomic exchange needs a completion or safe recovery argument for each participant. | A shared committee accepts a terminal Confirm or Cancel. Test `terminal_decision_cannot_change`. | `crates/execution/src/fastswap_decision.rs` · `accept_decision_qc`, `objective_cancel_valid` | Bilateral committee settlement offers no independent cross-chain timelock refund or general multi-party clearing. |
 | 5. DAG links can carry votes without separate certification of every block. | FastSwap uses explicit precommit, commit and apply evidence. | `crates/node/src/fastswap_service.rs` · `precommit_round`, `commit_round`, `apply` | Three sequential waves incur signature, storage and relay costs. Local timings give no WAN latency bound. |

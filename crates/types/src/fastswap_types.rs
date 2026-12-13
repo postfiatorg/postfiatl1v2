@@ -2063,6 +2063,57 @@ pub struct FastSwapPolicyResponseV1 {
     pub policy: Option<FastSwapPolicySnapshotV1>,
 }
 
+/// Canonical preimages of the four lane roots at a fenced epoch boundary.
+/// Primary controls and spent claim IDs remain authoritative on the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastLaneHandoffV1 {
+    pub objects: Vec<FastAssetObjectV1>,
+    pub exit_claims: Vec<FastLaneExitClaimV1>,
+    pub terminals: Vec<FastSwapTerminalTombstoneV1>,
+    pub imported_deposits: Vec<FastSwapDepositIdV1>,
+}
+
+impl FastLaneHandoffV1 {
+    /// Same framing and domains as the historical root-only checkpoint.
+    pub fn roots(&self) -> Result<[FastSwapOpaqueHashV1; 4], FastSwapCodecError> {
+        if !self.objects.windows(2).all(|p| p[0].key < p[1].key)
+            || !self.exit_claims.windows(2).all(|p| p[0].exit_claim_id < p[1].exit_claim_id)
+            || !self.terminals.windows(2).all(|p| p[0].swap_id < p[1].swap_id)
+            || !strictly_sorted_unique(&self.imported_deposits)
+        {
+            return Err(FastSwapCodecError::NonCanonical("handoff ordering"));
+        }
+        let mut bytes = Vec::new();
+        for object in &self.objects {
+            append_len_bytes(&mut bytes, &object.canonical_bytes()?)?;
+        }
+        let objects = hash48(b"postfiat.fastlane.live_objects.v1", &bytes);
+        bytes.clear();
+        for claim in &self.exit_claims {
+            append_len_bytes(&mut bytes, &claim.canonical_bytes()?)?;
+        }
+        let claims = hash48(b"postfiat.fastlane.exit_claims.v1", &bytes);
+        bytes.clear();
+        for row in &self.terminals {
+            bytes.extend_from_slice(&row.swap_id.0);
+            bytes.push(decision_code(row.decision));
+            bytes.extend_from_slice(&row.decision_certificate_digest.0);
+        }
+        let terminals = hash48(b"postfiat.fastlane.terminals.v1", &bytes);
+        bytes.clear();
+        for id in &self.imported_deposits {
+            bytes.extend_from_slice(&id.0);
+        }
+        let deposits = hash48(b"postfiat.fastlane.deposits.v1", &bytes);
+        Ok([objects, claims, terminals, deposits].map(FastSwapOpaqueHashV1))
+    }
+
+    pub fn contains_claim(&self, claim: &FastLaneExitClaimV1) -> bool {
+        self.exit_claims.binary_search_by_key(&claim.exit_claim_id, |row| row.exit_claim_id)
+            .is_ok_and(|index| self.exit_claims[index] == *claim)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLaneCheckpointV1 {
     pub previous_checkpoint_id: Option<FastLaneCheckpointIdV1>,
@@ -2079,6 +2130,8 @@ pub struct FastLaneCheckpointV1 {
     pub redeemed_exit_claim_root: FastSwapOpaqueHashV1,
     pub drain_ready: bool,
     pub fenced_policy_epochs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Box<FastLaneHandoffV1>>,
 }
 
 impl FastLaneCheckpointV1 {
@@ -2101,7 +2154,19 @@ impl FastLaneCheckpointV1 {
             return Err(FastSwapCodecError::NonCanonical("checkpoint ordering"));
         }
         let mut encoder = Encoder::new();
-        encoder.fixed(b"PFFASTLANECHECKPOINT")?;
+        // Bind presence to the signed domain. The existing roots bind every
+        // record without expanding the signing message by the snapshot size.
+        if let Some(handoff) = &self.handoff {
+            if !self.drain_ready || handoff.roots()? != [
+                self.live_object_root, self.exit_claim_root,
+                self.terminal_root, self.imported_deposit_root,
+            ] {
+                return Err(FastSwapCodecError::NonCanonical("handoff roots"));
+            }
+            encoder.fixed(b"PFFASTLANEHANDOFF1")?;
+        } else {
+            encoder.fixed(b"PFFASTLANECHECKPOINT")?;
+        }
         encoder.option_hash(self.previous_checkpoint_id.map(|value| value.0))?;
         encode_domain(&mut encoder, &self.committee)?;
         encoder.fixed(&self.live_object_root.0)?;
