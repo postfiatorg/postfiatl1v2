@@ -8,7 +8,7 @@
 | Compatibility | Wire-breaking against PFSH03. New pool domain and genesis-frozen parameters. PFSH03 bodies stay decodable and replayable; Phase 1 changes (§7.3) are wire-compatible and replay-identical. |
 | Authors | Claude Fable 5.2 × GPT Astra 6.3, PM-adjudicated (Appendix A) |
 
-Conventions: `‖` is byte concatenation; `LE64(x)` is 8-byte little-endian; `byte(i)` is the single byte `0x00` or `0x01`; `SHAKE256(m, 48)` is 48 output bytes. Historical line citations refer to the comparison commit. The implementation boundary and literature appendix refer to `db159c4e1`. MUST/SHOULD are RFC 2119 keywords. Every figure labelled *projected* is arithmetic from code constants or a scaling model, not a benchmark.
+Conventions: `‖` is byte concatenation; `LE64(x)` is 8-byte little-endian; `byte(i)` is the single byte `0x00` or `0x01`; `SHAKE256(m, 48)` is 48 output bytes. Historical line citations refer to the comparison commit. The historical implementation table refers to `db159c4e1`. The Round 34 analysis below uses the source pins in `formal/lean/PFSH02/lean-check.toml`. MUST/SHOULD are RFC 2119 keywords. Every figure labelled *projected* is arithmetic from code constants or a scaling model, not a benchmark.
 
 ## 1. Executive Summary
 
@@ -471,7 +471,7 @@ No document may state a single "N-bit quantum security" headline for PFSH04.
 
 ### 6.3 Lean 4 scope
 
-Lean 4 gates exactly three things:
+The proposed PFSH04 release requires the following three Lean gates. The [current proofs](#round-34-sampling-and-masked-reedsolomon-distance) cover the PFSH03 baseline only.
 
 - **Parameter arithmetic**: row counts, packing, `M_K`, degree bound, sampler capacity, query and rate arithmetic (`formal/lean/PFSH02/Params.lean`, extended for PFSH04).
 - **Wire serialization bounds**: `P(t, c, s)`, `s_max`, and every sum in §2.3 against the archive cap.
@@ -592,7 +592,7 @@ Two rounds of position papers and cross-examination, followed by PM Adjudication
 
 **Corrections that carried into the lock.** Astra's exact arithmetic replaced Fable's estimates: `462,528` rows (not `≈ 462,374`), 81 queries (not 80) for a 100-bit unique-decoding floor at `n = 2^21`, and the 72-query sampler limit. Astra's slot-separation requirement and five-obligation list define the MAC gate. The PM fixed the tag byte order (`byte(i)` before `ask_i`), set the limiter at 5% per `14,400` blocks (Fable proposed 10% per window; Astra 1% of the reserve ceiling per `86,400` blocks), kept `n = 2^21, t = 52` as the baseline, and recorded Astra's `n = 2^16, t = 82` set as the single pre-freeze evaluation option.
 
-## Implementation boundary at `db159c4e1`
+## Implementation boundary
 
 **SPEC ONLY / NOT YET IMPLEMENTED** applies to the PFSH04 wire, circuit,
 pool and migration throughout this proposal. No v2 activation follows from
@@ -607,10 +607,63 @@ the following checks take precedence over historical descriptions of Phase 1.
 | What limits a batch? | `crates/execution/src/pq_proof_quota.rs` · `check_pq_block_v1` meters individual actions when activated. `crates/node/src/tests/pq_quota_v1.rs` · `reject_split_mixed_and_nonatomic_before_crypto` tests shape rejection. | A quota is no aggregate proof. A new transcript would need independent negative vectors and isolation of mixed invalid inputs. |
 | Can a checkpoint replace verification? | `crates/storage/src/pq_pool.rs` · `read_checkpoint` authenticates local recovery data. See `missing_tampered_truncated_checkpoints_fall_back_and_heal`. | A local checkpoint confers no authority to migrate notes between pools. |
 
-The soundness estimates above remain conditional. The published proof systems
-do not validate this particular proximity test, grinding procedure, masking
-simulator or quantum extraction argument. A model of the statement also leaves
-the optimized prover, parser, abort handling and key lifecycle outside its scope.
+### Round 34 sampling and masked Reed–Solomon distance
+
+The PFSH03 baseline uses a custom masked Reed–Solomon PCS with Ligero-style column checks.
+Brakedown's theorem cannot be substituted for this protocol. In
+`tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs`, `DEG_BOUND = 512 + 52 + 1 = 565`.
+Two distinct polynomials of degree below 565 agree on at most 564 of the 2,097,152 distinct points.
+The minimum distance is at least 2,096,588. The verifier checks both batched polynomials at the
+authenticated columns. RS distance alone gives no distance guarantee for an arbitrary committed matrix.
+
+`eval_h_c4` concatenates SHA-512 of `byte(i) || "PFS-C4  " || tr_final[64] || nonce[48]`
+for i = 0, 1, 2. Bits are numbered low bit first per byte. Require bits [0,20) zero.
+Bits [24,1116) yield 52 independent 21-bit draws **with replacement** in the ideal oracle model.
+`verify_with_checkpoints` sorts and deduplicates only the openings. Repeated draws contribute
+to the sampling probability. `crates/privacy_binius/src/lib.rs::round34_matches_pfsh02_proximity`
+checks the constants and every draw against a separate bit decoder.
+
+For fixed challenges `lp = C33P`, `lo = C33O` and embedded row values `r_i` in a column x,
+require both equations in `PFSH02.Proximity.passes` for i = 0,…,162 summed in active-row order.
+
+```text
+v_prox(x) = b_prox(x) + lp · b_pcs(x) + Σ lp^(i+2) · r_i
+v_open(x) = b_pcs(x) + Σ lo · eq(r_row_p, active_rows[i]) · r_i
+```
+
+Two pairs passing on at least 1,048,859 columns each share at least 566 passing columns.
+Their two degree-bounded polynomials therefore coincide componentwise. At or below 1,048,858
+passing columns, the per-attempt joint event has probability below 2^-71 in the ideal model.
+This uniqueness argument alone cannot justify the stronger sampling claim below.
+
+There is also a **fixed-challenge list bound** for the two equations, independent of peeling.
+If 87 distinct polynomial pairs each passed on more than √(2Dn) columns, each would pass on
+at least 48,681. Two distinct pairs share at most 564 passing columns by the RS root bound.
+Their union would contain at least `87 · 48,681 − 3,741 · 564 = 2,125,323` columns, exceeding n.
+Thus at most 86 pairs escape the small-agreement estimate at any fixed challenges.
+This does not identify their underlying row witnesses across different challenges.
+
+Let A be the set of columns satisfying both equalities before the oracle draw.
+There are `|A|^52` successful prefix-and-index tuples among `2^20 · n^52`.
+Conditional on the Peel reduction giving `|A|² ≤ 2Dn`, a single attempt succeeds with probability
+at most `2^-20 · (2D/n)^26 < 2^-302`. A union bound for at most `2^27` such attempts is
+below `2^-275`. This last budget belongs to the honest prover. The verifier cannot enforce it against
+an adversary. The estimate excludes bad peeling, batching collisions, oracle compilation and extraction.
+
+| Claim | Pinned Lean declaration under `formal/lean/PFSH02/` | Assumptions |
+| --- | --- | --- |
+| Distance and sample space | `PFSH02.Proximity.masked_rs_distance`, `PFSH02.Proximity.round34_count` | Field, distinct domain, strict degree bound, fixed set |
+| Column test and unique decoding | `PFSH02.Proximity.passes`, `PFSH02.Proximity.unique_pair`, `PFSH02.Proximity.unique_radius_sampling` | Fixed matrix and challenges, degree bounds, ideal sampling for the probability interpretation |
+| At most 86 large-agreement pairs | `PFSH02.Proximity.fixed_challenge_list` | Distinct pairs, distinct domain points, same matrix and challenges |
+| Grinding and one-attempt arithmetic | `PFSH02.Proximity.round34_grind_bound`, `PFSH02.Params.p34_lt_inv_2_302` | Agreement inequality and uniform prefix/index tuples |
+| Candidate list and two openings | `PFSH02.Peel.pfsh02_peel_list_bound`, `PFSH02.DualBinding.lemma2_dual_binding` | Peel sequence and binding hypotheses, including exclusion of bad events |
+| Batching | `PFSH02.Params.eps_pt_lt_inv_2_349`, `PFSH02.DualBinding.lemma2_bad_pt_union_bound` | At most 86 candidates, degree 164, extension size 2^384 |
+
+The external correlated-agreement theorem, applicability to the actual masked matrix, full simulator,
+quantum extraction and Rust refinement remain review obligations. None of these results certifies the
+alternate 82-query candidate or the proposed PFSH04 relation. The historical security companion analyzes
+V2 envelopes. The live PFSH03 sender now uses [V3 derivation and randomized Encaps](pq-private-payments-integration.md#63-envelopes-and-trial-decryption).
+The KMAC profile in §4 remains a PFSH04 proposal.
 
 ## Appendix: Academic Literature & Standards
 
@@ -621,7 +674,7 @@ the optimized prover, parser, abort handling and key lifecycle outside its scope
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. Binary tower commitments need a checked reduction from the actual relation. | PFSH03 encodes its own statement and verifies the Peel construction. | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `encode_statement`, `verify_binius_proof_abortable_typed` | The proposed larger statement and authorizations require new vectors and analysis. No inherited proximity bound. |
-| 2. Encapsulation requires checked inputs and a defined randomness interface. | The address validator checks coefficients. The current sender calls seeded encapsulation and derives separate key and nonce material. | `crates/types/src/pq_address.rs` · `validate_ml_kem_1024_ek` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs` · `seal_stealth_envelope` | A versioned KDF is a separate proposal. Recipient anonymity, module validation and backup import checks need separate evidence. |
+| 1. Binary tower commitments need a checked reduction from the actual relation. | PFSH03 encodes its own statement and verifies the Peel construction. | `tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs` · `encode_statement`, `verify_binius_proof_abortable_typed` | The proposed larger statement and authorizations require new vectors and analysis. The sampling bound above is conditional. |
+| 2. Encapsulation requires checked inputs and a defined randomness interface. | The address validator checks coefficients. The live sender calls randomized Encaps and binds recipient, ciphertext and coin in V3. | `crates/types/src/pq_address.rs` · `validate_ml_kem_1024_ek` and `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs` · `seal_stealth_envelope` | V3 requires updated readers. Recipient anonymity, module validation and backup import checks need separate evidence. |
 | 3. Transparent arguments require a concrete low-degree or proximity bound and transcript analysis. | The PFSH03 verifier checks a custom statement with individual proofs. | `crates/privacy_binius/src/lib.rs` · `verify_l1_abortable_classified` | No equivalence to FRI or automatic quantum random-oracle extraction bound for this proposal. |
 | 4. Hash-based aggregation aims to amortize verification across participants. | The current meter accounts for proofs and both authorizations per spend. | `crates/types/src/pq_proof_quota.rs` · `PQ_VERIFY_UNITS_INTERNAL`, `PqBlockMeter::charge` | No leanVM integration, independent second verifier or recursive batch acceptance rule. |

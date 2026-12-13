@@ -144,8 +144,13 @@ fn family_fee_claim_debit(
         .ok()?;
     let public_key = hex_to_bytes(claim.public_key_hex).ok()?;
     let signature = hex_to_bytes(claim.signature_hex).ok()?;
-    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature, Some(block_height)).ok()?;
     let account = ledger.account(claim.payer)?;
+    // Do not pay for a first signature verification on a pre-auth rejection
+    // that cannot possibly fund a fee claim.
+    if claim.fee < claim.minimum_fee || account.balance < claim.fee {
+        return None;
+    }
+    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature, Some(block_height)).ok()?;
     if auth.is_some() && account.root_authority.as_ref().is_none_or(|a| a.epoch == 0) {
         return None;
     }

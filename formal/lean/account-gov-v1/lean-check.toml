@@ -6,10 +6,11 @@ executables = ["account_gov_v1_check"]
 
 # Gate 12: account controls, retirement policy and deposit authority.
 [sources]
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/deposit_authority.rs" = "c001e63082dda183d6d391baa1c6eff8b70bd24b0c19c19fd3867959732f7ffc"
-"crates/execution/src/entrypoints.rs" = "8cc90991f9104c012ed259434cc08c00c9054c61bd734ef31c6ffc1910d84378"
-"crates/execution/src/owned_transfer.rs" = "960d31d64c2c8deb7225970612a9cdf8cbe9a30557d054e3527a6be326f6cce9"
-"crates/execution/src/root_accounts.rs" = "eb1acba73c804a8a787cec0234c79c9fc74054cc4789d21f6cdf852523e7a146"
+"crates/execution/src/entrypoints.rs" = "8c3861a5f97009e9c3e6ab68a2fb6ec31cb5a6d0e73e9215f901d5c66d848f0f"
+"crates/execution/src/owned_transfer.rs" = "30f6d53f98daa24e3bf4b7e6e513dca14e5acb70ed8fcfb56bca0de3c15f7f5f"
+"crates/execution/src/root_accounts.rs" = "a1638b020f47eb39be36f6637cc90b2fbd9c851bd5fbb8425e03228af38b33f2"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
 "crates/types/src/market_nav_asset_types.rs" = "60de81227b550149b7193bd98b67ea87ed9f19ac18f60e07bf11f1be1251bb95"
 "crates/types/src/root_accounts.rs" = "5642c95afa8ed8f3e7bdb942db1f01d423e46b117d8935415fd4dea861e3972e"

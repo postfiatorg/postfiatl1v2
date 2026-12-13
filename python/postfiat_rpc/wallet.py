@@ -1424,7 +1424,7 @@ def unwrap_fastpay(
         "asset": asset,
         "fee": fee,
         "nonce": time.time_ns(),
-        "memos": [],
+        "memos": [_fastpay_input_commitment(selected_inputs, wallet.public_key_hex)],
     }
 
     started = time.monotonic()
@@ -1604,7 +1604,7 @@ def send_fastpay(
         "outputs": outputs,
         "fee": fee,
         "nonce": time.time_ns(),
-        "memos": [],
+        "memos": [_fastpay_input_commitment([input_object], wallet.public_key_hex)],
     }
 
     started = time.monotonic()
@@ -4656,6 +4656,33 @@ def _select_fastpay_input(
         raise ValueError("no FastPay owned object covers amount plus fee")
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1]
+
+
+def _fastpay_input_commitment(objects: Sequence[dict[str, Any]], owner: str) -> dict[str, str]:
+    """Commit the same ordered object fields as execution's fastpay_input_commitment."""
+    tag = b"postfiat.fastpay.inputs.v1"
+    digest = hashlib.sha3_384(tag + b"\0")
+
+    def integer(value: int) -> None:
+        digest.update(int(value).to_bytes(8, "little"))
+
+    def text(value: str) -> None:
+        encoded = value.encode("utf-8")
+        integer(len(encoded))
+        digest.update(encoded)
+
+    integer(len(objects))
+    for obj in objects:
+        text(obj["id"])
+        integer(obj["version"])
+        text(obj.get("owner_pubkey_hex", owner))
+        address = obj.get("owner_address")
+        digest.update(bytes([address is not None]))
+        if address is not None:
+            text(address)
+        integer(obj["value"])
+        text(obj["asset"])
+    return {"memo_type": tag.hex(), "memo_format": "", "memo_data": digest.hexdigest()}
 
 
 def _select_fastpay_inputs(

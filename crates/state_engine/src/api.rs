@@ -20,6 +20,20 @@ pub struct Limits {
     pub leases: usize,
     pub disk_reserve: u64,
 }
+/// Local work ceilings. Exhaustion is a host capacity error, never permission
+/// to omit a change or accept a different consensus root.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkLimits {
+    /// Includes repeated writes before last-write-wins reduction.
+    pub raw_changes: usize,
+    /// Allocation charges for reconstructed branches and packed buckets.
+    pub patch_bytes: usize,
+    /// Maximum distinct late paths to fold under the publication barrier.
+    pub final_paths: usize,
+    /// Yield the checkpoint worker between bounded WAL records or packed rows.
+    pub compaction_slice_bytes: u64,
+}
+
 /// The attested origin and local limits. Budgets are in octets.
 #[derive(Clone)]
 pub struct Config {
@@ -31,6 +45,7 @@ pub struct Config {
     pub(crate) mac: Hmac<Sha3_384>,
     pub(crate) record_budget: usize,
     pub(crate) stage_budget: usize,
+    pub(crate) work: WorkLimits,
     pub(crate) resident_limit: usize,
     pub(crate) lease_limit: usize,
     pub(crate) disk_reserve: u64,
@@ -73,6 +88,12 @@ impl Config {
             mac,
             record_budget,
             stage_budget,
+            work: WorkLimits {
+                raw_changes: (stage_budget / 512).max(1),
+                patch_bytes: stage_budget,
+                final_paths: (stage_budget / 128).max(1),
+                compaction_slice_bytes: 8 << 20,
+            },
             resident_limit,
             lease_limit,
             disk_reserve,
@@ -81,6 +102,17 @@ impl Config {
             hook: None,
             readers: None,
         })
+    }
+    pub fn with_work_limits(mut self, limits: WorkLimits) -> Result<Self> {
+        if limits.raw_changes == 0
+            || limits.patch_bytes == 0
+            || limits.final_paths == 0
+            || limits.compaction_slice_bytes == 0
+        {
+            return Err(bad("zero work limit"));
+        }
+        self.work = limits;
+        Ok(self)
     }
     pub fn with_anchor(mut self, anchor: Anchor) -> Self {
         self.anchor = Some(anchor);

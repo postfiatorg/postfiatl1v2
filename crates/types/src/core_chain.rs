@@ -428,6 +428,9 @@ pub struct Genesis {
     /// hashes and rules are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_compact_recovery_activation_height: Option<u64>,
+    /// Require the signed input commitment for FastPay v3 from genesis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fastpay_require_input_commitment: bool,
     /// Reclaim terminal FastPay obligations at and after this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_pruning_v1_activation_height: Option<u64>,
@@ -664,6 +667,7 @@ impl Genesis {
                 .and(self.fastpay_compact_recovery_activation_height),
             height,
         )
+        .with_input_commitment(self.fastpay_require_input_commitment)
     }
 
     /// Proposal and block files are read with the profile block limit
@@ -703,6 +707,7 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -767,6 +772,7 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,

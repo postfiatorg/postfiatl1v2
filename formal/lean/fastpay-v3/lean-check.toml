@@ -6,15 +6,17 @@ executables = ["fastpay_v3_check"]
 
 # Gate 12: Wave B execution, dispatch and block pruning reviewed at 117110071.
 [sources]
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
+"crates/execution/src/input_commitment.rs" = "0674b1b4ce494f2746171bc6b322e8e6977f3f556335845e33a8c9d71dcf39bf"
 "crates/execution/src/fastlane_primary.rs" = "b0d9f1b6ff6c1f5d2ef86d1db53360fa076a701224b09b1f61d70bac2fcf0210"
-"crates/execution/src/nft_escrow_asset_execution.rs" = "cb45ac90ecfef0c82f09de8f2935549c94d8a9c874ab767c971180566b6e1970"
-"crates/execution/src/owned_transfer.rs" = "960d31d64c2c8deb7225970612a9cdf8cbe9a30557d054e3527a6be326f6cce9"
-"crates/execution/src/owned_transfer_recovery.rs" = "a7b9eb59442ba3d6748e7ed4ef6025d8d4f369921bd5b24aaf6423a69ca855fe"
-"crates/execution/src/root_accounts.rs" = "eb1acba73c804a8a787cec0234c79c9fc74054cc4789d21f6cdf852523e7a146"
-"crates/node/src/execution_actions.rs" = "ef4c6e30372f1be6b7288f498f541f21f92499b0503ddd1ed3f830b4db66dafa"
+"crates/execution/src/nft_escrow_asset_execution.rs" = "f5273cd894404f92622e13a77714bfbcd807611530153575ccc4a57ab5ef53ac"
+"crates/execution/src/owned_transfer.rs" = "30f6d53f98daa24e3bf4b7e6e513dca14e5acb70ed8fcfb56bca0de3c15f7f5f"
+"crates/execution/src/owned_transfer_recovery.rs" = "46aefb05439177a3721dc3b36b1d20ebd99c2bb277795ffdffc1a6490160af94"
+"crates/execution/src/root_accounts.rs" = "a1638b020f47eb39be36f6637cc90b2fbd9c851bd5fbb8425e03228af38b33f2"
+"crates/node/src/execution_actions.rs" = "abb66d9242b25ae0c73aa25a1a829de45b0f765f2f25df294e439008e5abd930"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
-"crates/types/src/core_chain.rs" = "421753dd3713170cc6289b265e9f68794b5f0bf3ed75eb1762ad633cfdecdaaa"
-"crates/types/src/fastpay_recovery_types.rs" = "439e64b4c953d21cb7b1923c6cc2a63815602601a22b02292f6303f649ecbf0f"
+"crates/types/src/core_chain.rs" = "685eb3292a438e06e3ae9df1ae3c2b9828626de1b16e153cedf6004b89adba5c"
+"crates/types/src/fastpay_recovery_types.rs" = "50f82e80612e01a929c07d7241b18b31b2bf49d6ea89b346095b7da3ab38a9e4"
 "crates/types/src/root_accounts.rs" = "5642c95afa8ed8f3e7bdb942db1f01d423e46b117d8935415fd4dea861e3972e"
 
 [theorems]

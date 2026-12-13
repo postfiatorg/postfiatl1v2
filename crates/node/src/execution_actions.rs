@@ -261,6 +261,8 @@ pub(super) fn execute_transparent_batch_with_limits(
     shielded: &ShieldedState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    postfiat_mempool_dag::check_pre_execution_budget(batch)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
@@ -507,7 +509,7 @@ fn execute_transparent_input(
     compatibility: AssetExecutionCompatibility,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
 ) -> Receipt {
-    match input {
+    postfiat_execution::with_transaction_verification(|| match input {
         TransparentInput::Transfer(transfer) => {
             let receipt = execute_transfer_with_compatibility(
                 genesis,
@@ -645,7 +647,7 @@ fn execute_transparent_input(
                 compatibility,
             )
         }
-    }
+    })
 }
 
 fn governed_vault_bridge_route_rejection(
