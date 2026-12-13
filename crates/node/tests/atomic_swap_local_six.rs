@@ -208,6 +208,20 @@ fn activate_atomic_swaps_in_fresh_genesis(data_dir: &Path) {
         .expect("align initial chain tip with activated genesis");
 }
 
+// The qNAV and A666 proofs commit to the deployed genesis, including its activation heights.
+fn init_wan_devnet_2_rehearsal(data_dir: &Path) -> postfiat_types::Genesis {
+    postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+        data_dir: data_dir.to_path_buf(),
+        node_id: "validator-0".to_string(),
+        genesis_file: Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/pfeth-reserve-replay/genesis.json"),
+    })
+    .expect("initialize the archived WAN devnet genesis");
+    NodeStore::new(data_dir)
+        .read_genesis()
+        .expect("read WAN devnet genesis")
+}
+
 fn activate_consensus_v2_in_fresh_genesis(data_dir: &Path) {
     let store = NodeStore::new(data_dir);
     let mut genesis = store.read_genesis().expect("read genesis");
@@ -2314,17 +2328,7 @@ fn provider_neutral_qnav_proof_finalizes_and_survives_six_validator_restart() {
 
     let mut harness = Harness::new();
     let seed_dir = harness.root.join("qnav-seed");
-    init(InitOptions {
-        data_dir: seed_dir.clone(),
-        chain_id: QNAV_CHAIN_ID.to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: VALIDATORS as u32,
-    })
-    .expect("initialize qNAV six-validator seed");
-    activate_consensus_v2_in_fresh_genesis(&seed_dir);
-    let qualified_genesis = NodeStore::new(&seed_dir)
-        .read_genesis()
-        .expect("read qNAV genesis");
+    let qualified_genesis = init_wan_devnet_2_rehearsal(&seed_dir);
     assert_eq!(
         genesis_hash(&qualified_genesis),
         "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9"
@@ -3143,17 +3147,7 @@ fn a666_generate_pre_migration_network(inputs: &A666LifecycleInputs) -> A666Rehe
 
     let mut harness = Harness::new();
     let seed_dir = harness.root.join("a666-public-successor-seed");
-    init(InitOptions {
-        data_dir: seed_dir.clone(),
-        chain_id: A666_CHAIN_ID.to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: VALIDATORS as u32,
-    })
-    .expect("initialize exact A666 migration seed");
-    activate_consensus_v2_in_fresh_genesis(&seed_dir);
-    let qualified_genesis = NodeStore::new(&seed_dir)
-        .read_genesis()
-        .expect("read exact A666 genesis");
+    let qualified_genesis = init_wan_devnet_2_rehearsal(&seed_dir);
     assert_eq!(
         genesis_hash(&qualified_genesis),
         public_values.pftl_genesis_hash
