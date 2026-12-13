@@ -460,6 +460,12 @@ pub struct Genesis {
     /// so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Earliest sound circuit height. Absent on historical genesis files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
+    /// Bound Orchard work and retained roots from genesis. Preserve old replay domains.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orchard_resource_limits_v1: bool,
     /// Count completed DEX fills from this height. An absent field preserves legacy replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dex_fill_budget_v1_activation_height: Option<u64>,
@@ -622,6 +628,20 @@ pub fn orchard_ingress_binding_v1_activation_height(
     }
 }
 
+/// A governance amendment can advance, but never postpone, the genesis cutover.
+pub fn asset_orchard_sound_circuits_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    match (
+        genesis.asset_orchard_sound_circuits_v1_activation_height,
+        governance.asset_orchard_sound_circuits_v1_activation_height(),
+    ) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 impl Genesis {
     pub fn initial_governance(&self) -> GovernanceState {
         let mut state = GovernanceState::new(self.validator_count);
@@ -689,6 +709,8 @@ impl Genesis {
             navcoin_overlay_guardrails_v1_activation_height: None,
             nav_reserve_routes: Vec::new(),
             orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            orchard_resource_limits_v1: false,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
@@ -708,6 +730,9 @@ impl Genesis {
     /// pinned domains and fixtures, so keep their serialized form stable.
     pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
         Self {
+            orchard_ingress_binding_v1_activation_height: Some(1),
+            asset_orchard_sound_circuits_v1_activation_height: Some(1),
+            orchard_resource_limits_v1: true,
             dex_fill_budget_v1_activation_height: Some(1),
             orchard_deposit_binding_v1_activation_height: Some(1),
             fastpay_pruning_v1_activation_height: Some(1),
@@ -747,6 +772,8 @@ impl Genesis {
             navcoin_overlay_guardrails_v1_activation_height: None,
             nav_reserve_routes: Vec::new(),
             orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            orchard_resource_limits_v1: false,
             dex_fill_budget_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
@@ -898,6 +925,9 @@ impl Genesis {
         }
         if self.fastpay_pruning_v1_activation_height == Some(0) {
             return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());
+        }
+        if self.asset_orchard_sound_circuits_v1_activation_height == Some(0) {
+            return Err("genesis asset_orchard_sound_circuits_v1_activation_height must be positive".to_string());
         }
         if self.orchard_ingress_binding_v1_activation_height == Some(0) {
             return Err(
@@ -1196,7 +1226,7 @@ pub struct StatusReport {
     /// activation height, `true` at/after activation). Omitted while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ingress_binding_v1_active: Option<bool>,
-    /// Governed `asset_orchard_sound_circuits_v1_activation_height`. Absent while unset.
+    /// Effective `asset_orchard_sound_circuits_v1_activation_height`. Absent while unset.
     /// A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,

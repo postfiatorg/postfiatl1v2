@@ -4024,11 +4024,15 @@ mod tests {
     #[test]
     fn stale_private_primary_response_is_a_cache_miss() {
         let config = test_config("stale-private-primary");
-        postfiat_node::init(postfiat_node::InitOptions {
+        // Exercise both cache generations across a governance cutover on a legacy chain.
+        let mut genesis = postfiat_types::Genesis::for_new_chain("cache-test", 1);
+        genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+        let genesis_file = config.private_dir.join("cache-genesis.json");
+        write_private_json(&genesis_file, &genesis).unwrap();
+        postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
             data_dir: config.data_dir.clone(),
-            chain_id: "cache-test".into(),
+            genesis_file,
             node_id: "validator-0".into(),
-            validator_count: 1,
         })
         .unwrap();
         let store = NodeStore::new(&config.data_dir);

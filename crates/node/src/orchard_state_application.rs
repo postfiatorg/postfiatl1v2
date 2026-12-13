@@ -259,7 +259,7 @@ fn apply_verified_orchard_action_to_shielded_state_with_exit_policy_and_deposit_
                 )
             })?;
     }
-    append_orchard_current_root(pool)?;
+    append_orchard_root_for_genesis(genesis, pool)?;
 
     let mut receipt = Receipt::accepted(
         orchard_action_receipt_id(genesis, action, verified, "accepted")?,
@@ -1048,7 +1048,7 @@ fn apply_verified_shielded_swap_action_to_state(
     {
         pool.accepted_anchors.push(action_anchor);
     }
-    append_orchard_current_root(pool)?;
+    append_orchard_root_for_genesis(genesis, pool)?;
 
     verify_shielded_state(shielded)?;
     Ok(Receipt::accepted(
@@ -1210,7 +1210,7 @@ fn apply_verified_asset_orchard_swap_action_to_state(
         {
             pool.accepted_anchors.push(action_anchor);
         }
-        append_orchard_current_root(pool)?;
+        append_orchard_root_for_genesis(genesis, pool)?;
         Ok(())
     })();
     if let Err(error) = apply_result {
@@ -1305,6 +1305,10 @@ fn validate_asset_orchard_accounting_record_set(
                 records.len()
             ),
         ));
+    }
+    if label == "input" && records.iter().all(|r| r.output_commitment.is_empty()) {
+        // Points are parsed and summed by validate_asset_orchard_swap_accounting.
+        return Ok(());
     }
     if has_duplicate_strings(records.iter().map(|record| record.output_commitment.as_str())) {
         return Err((
@@ -1648,7 +1652,7 @@ fn apply_asset_orchard_ingress_action_to_state(
                 message,
             ));
         }
-        append_orchard_current_root(pool)?;
+        append_orchard_root_for_genesis(genesis, pool)?;
         log_ingress_timing!("append_current_root");
     }
     verify_shielded_state(&trial_shielded)?;
@@ -2243,7 +2247,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
                 output_commitment: verified.output_commitment.as_hex().to_string(),
                 encrypted_output: payload.encrypted_output.clone(),
             });
-        append_orchard_current_root(pool)?;
+        append_orchard_root_for_genesis(genesis, pool)?;
     }
     trial_ledger
         .validate_asset_state(&genesis.chain_id)
@@ -2458,6 +2462,24 @@ fn ensure_orchard_root_history_for_apply(pool: &mut OrchardPoolState) -> io::Res
         pool.root_history.push(record);
     }
     Ok(())
+}
+
+fn append_orchard_root_for_genesis(genesis: &Genesis, pool: &mut OrchardPoolState) -> io::Result<()> {
+    append_orchard_current_root(pool)?;
+    if genesis.orchard_resource_limits_v1 {
+        retain_recent_orchard_roots(pool, crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION as usize);
+    }
+    Ok(())
+}
+
+fn retain_recent_orchard_roots(pool: &mut OrchardPoolState, cap: usize) {
+    let excess = pool.root_history.len().saturating_sub(cap);
+    if excess != 0 {
+        // Accepted anchors must be a subset of the retained roots, including on restart.
+        let evicted: std::collections::BTreeSet<_> =
+            pool.root_history.drain(..excess).map(|r| r.root).collect();
+        pool.accepted_anchors.retain(|root| !evicted.contains(root));
+    }
 }
 
 fn append_orchard_current_root(pool: &mut OrchardPoolState) -> io::Result<()> {

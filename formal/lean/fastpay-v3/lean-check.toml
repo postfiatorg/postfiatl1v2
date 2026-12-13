@@ -10,7 +10,7 @@ executables = ["fastpay_v3_check"]
 "crates/execution/src/owned_transfer_recovery.rs" = "a7b9eb59442ba3d6748e7ed4ef6025d8d4f369921bd5b24aaf6423a69ca855fe"
 "crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
-"crates/types/src/core_chain.rs" = "33d491c3c874ade4cf09e9f1c62e87255c3882638e144cbc6868008091da0424"
+"crates/types/src/core_chain.rs" = "ddfef59897053e2b119b4dd5d315fa95d71c69fbf4000a94ffe327c395d75a05"
 "crates/types/src/fastpay_recovery_types.rs" = "439e64b4c953d21cb7b1923c6cc2a63815602601a22b02292f6303f649ecbf0f"
 "crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
 

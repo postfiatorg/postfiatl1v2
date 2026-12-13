@@ -2540,6 +2540,48 @@ pub(super) fn check_pq_shape(
     Ok(())
 }
 
+/// A shielded block has one logical batch. Meter it before splitting execution
+/// into account phases. Charge the maximum native bundle width, even for
+/// malformed JSON, so the meter never needs to decode an untrusted proof.
+pub(super) fn check_orchard_block_budget(
+    genesis: &Genesis,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if !genesis.orchard_resource_limits_v1 {
+        return Ok(());
+    }
+    const BLOCK_UNITS: usize = 128;
+    const ASSET_PROOF: usize = 16;
+    let mut remaining = BLOCK_UNITS;
+    for action in &batch.actions {
+        let cost = match action {
+            ShieldedAction::OrchardV1(_)
+            | ShieldedAction::OrchardDepositV1(_)
+            | ShieldedAction::OrchardWithdrawV1(_) => DEFAULT_MAX_ORCHARD_ACTIONS,
+            ShieldedAction::ShieldedSwapV1(_) | ShieldedAction::AssetOrchardPrivateEgressV1(_) => {
+                ASSET_PROOF
+            }
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(_)
+            | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(_) => 2 * ASSET_PROOF,
+            ShieldedAction::AssetOrchardIngressV1(_)
+            | ShieldedAction::AssetOrchardIngressV2(_)
+            | ShieldedAction::AssetOrchardEgressV1(_) => 1,
+            ShieldedAction::Mint(_)
+            | ShieldedAction::Spend(_)
+            | ShieldedAction::Migrate(_)
+            | ShieldedAction::PqPaymentV1(_)
+            | ShieldedAction::PqFixtureHop { .. } => 0,
+        };
+        remaining = remaining.checked_sub(cost).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "orchard_block_verification_budget_exceeded",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// The v1 caller has already checked the complete logical batch ID in the
 /// height-aware meter. Preserve legacy shape, ID and domain rules otherwise.
 pub(super) fn verify_shielded_for_height(
@@ -2549,6 +2591,7 @@ pub(super) fn verify_shielded_for_height(
     b: &ShieldedActionBatch,
     class: PqWorkClass,
 ) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
+    check_orchard_block_budget(g, b)?;
     pq_payment_fixture::check_batch_domain(g, b)?;
     check_pq_shape(g, gov, h, b)?;
     if !active_pq(g, gov, h, b) && g.root_account_hash.is_some() {

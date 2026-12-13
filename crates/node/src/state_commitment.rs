@@ -2705,6 +2705,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         fastpay_compact_recovery_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
+        asset_orchard_sound_circuits_v1_activation_height: _,
+        orchard_resource_limits_v1: _,
         dex_fill_budget_v1_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_deposit_binding_v1_activation_height: _,

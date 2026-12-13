@@ -995,7 +995,7 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
         .with_asset_orchard_sound_circuits_v1_activation_height(
-            governance.asset_orchard_sound_circuits_v1_activation_height(),
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -1085,7 +1085,7 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
         .with_asset_orchard_sound_circuits_v1_activation_height(
-            governance.asset_orchard_sound_circuits_v1_activation_height(),
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -2385,12 +2385,18 @@ fn apply_governance_amendments(
             ));
         } else if amendment.kind
             == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-            && governance
-                .asset_orchard_sound_circuits_v1_activation_height()
+            && genesis
+                .map(|g| {
+                    postfiat_types::asset_orchard_sound_circuits_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.asset_orchard_sound_circuits_v1_activation_height())
                 .is_some_and(|existing| u64::from(amendment.value) >= existing)
         {
-            let existing = governance
-                .asset_orchard_sound_circuits_v1_activation_height()
+            let existing = genesis
+                .map(|g| {
+                    postfiat_types::asset_orchard_sound_circuits_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.asset_orchard_sound_circuits_v1_activation_height())
                 .unwrap_or(0);
             receipts.push(Receipt::rejected(
                 amendment.amendment_id.clone(),
@@ -4288,10 +4294,12 @@ pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
 }
 
 pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    genesis: &Genesis,
     governance: &GovernanceState,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
-    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let mut current =
+        postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance);
     for amendment in &batch.amendments {
         if amendment.kind
             != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
@@ -5591,6 +5599,7 @@ pub(super) fn execute_shielded_batch_for_class(
     archive_replay: bool,
     class: pq_payment_actions::PqWorkClass,
 ) -> io::Result<Vec<Receipt>> {
+    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
     #[cfg(all(test, feature = "keyed-ledger"))]
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         use crate::keyed_ledger::fixture_audit as audit;
@@ -5706,6 +5715,7 @@ pub(super) fn execute_ordered_shielded_block(
     check_atomic: bool,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
     let active = consensus_artifacts::active_pq(genesis, governance, height, batch);
     if active {
         consensus_artifacts::check_pq_candidate(

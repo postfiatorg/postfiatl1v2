@@ -535,6 +535,44 @@ pub fn orchard_view_key_export(
     Ok(orchard_view_key_report(&options.view_key_file, &view_key))
 }
 
+/// Transparent funding has no Orchard FVK. Keep an independent sender OVK
+/// local to this wallet directory, separate from all replicated action files.
+fn native_output_ovk(data_dir: &Path) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+    use std::io::{Read, Write};
+    let path = data_dir.join("orchard-outgoing-viewing-key.bin");
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut *key)?;
+            file.write_all(&*key)?;
+            file.sync_all()?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() != 32 {
+                return Err(io::Error::other("invalid Orchard outgoing key file"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::other("Orchard outgoing key must be private"));
+                }
+            }
+            std::fs::File::open(path)?.read_exact(&mut *key)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(key)
+}
+
 pub fn create_orchard_output_action(
     options: OrchardOutputActionOptions,
 ) -> io::Result<OrchardOutputActionReport> {
@@ -558,6 +596,7 @@ pub fn create_orchard_output_action(
         &recipient_address_raw_hex,
         options.value,
         memo,
+        &*native_output_ovk(&options.data_dir)?,
     )
     .map_err(invalid_data)?;
     let verified =
@@ -857,6 +896,7 @@ fn build_orchard_deposit_action_file(
     };
     let domain = orchard_authorizing_domain(genesis, ORCHARD_DEFAULT_POOL_ID)?;
     let orchard_anchor = OrchardAnchor::parse_hex(anchor.clone()).map_err(invalid_data)?;
+    let ovk = native_output_ovk(&options.data_dir)?;
     let (action, funding_transfer, funding_transfer_id, external_binding_hash) = if bind_funding {
         // The transfer signs the unauthorized bundle and the bundle is then
         // authorized against the transfer, so neither can be re-paired.
@@ -869,6 +909,7 @@ fn build_orchard_deposit_action_file(
             &recipient_address_raw_hex,
             options.amount,
             memo,
+            &ovk,
             |funding_binding| {
                 let funding = sign_funding(Some(funding_binding.to_string())).map_err(|error| {
                     postfiat_privacy_orchard::OrchardVerificationError::new(
@@ -895,6 +936,7 @@ fn build_orchard_deposit_action_file(
             &recipient_address_raw_hex,
             options.amount,
             memo,
+            &ovk,
             Some(&external_binding_hash),
         )
         .map_err(invalid_data)?;
@@ -1415,7 +1457,7 @@ pub(crate) fn sound_circuits_v1_state_for_next_block(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let activation_height = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let activation_height = postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, &governance);
     let active = asset_execution_compatibility_for_genesis_and_governance(genesis, &governance)
         .asset_orchard_sound_circuits_v1_active(next_height);
     Ok((activation_height, next_height, active))
@@ -2078,16 +2120,21 @@ pub fn asset_orchard_scan(
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
     let mut encrypted_output_v1_count = 0usize;
+    let mut encrypted_output_v2_count = 0usize;
     let mut legacy_output_count = 0usize;
     let mut nonmatching_output_count = 0usize;
     let mut recovered = None;
     for record in &pool.asset_orchard_outputs {
         let encrypted_output = hex_to_bytes(&record.encrypted_output).map_err(invalid_data)?;
-        if !encrypted_output.starts_with(ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+        if !postfiat_privacy_orchard::is_asset_orchard_ciphertext(&encrypted_output) {
             legacy_output_count += 1;
             continue;
         }
-        encrypted_output_v1_count += 1;
+        if encrypted_output.starts_with(postfiat_privacy_orchard::ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+            encrypted_output_v2_count += 1;
+        } else {
+            encrypted_output_v1_count += 1;
+        }
         match decrypt_asset_orchard_wallet_note(
             &genesis.chain_id,
             genesis_hash_32,
@@ -2121,6 +2168,7 @@ pub fn asset_orchard_scan(
         pool_id: pool.pool_id.clone(),
         chain_output_count: pool.asset_orchard_outputs.len(),
         encrypted_output_v1_count,
+        encrypted_output_v2_count,
         legacy_output_count,
         nonmatching_output_count,
         output_commitment: note.output_commitment.as_hex().to_string(),
@@ -3655,10 +3703,10 @@ fn validate_asset_orchard_ingress_v2_payload(
         ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES * 2,
     )?;
     let encrypted_output = hex_to_bytes(&payload.encrypted_output).map_err(invalid_data)?;
-    if !encrypted_output.starts_with(ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC) {
+    if !postfiat_privacy_orchard::is_asset_orchard_ciphertext(&encrypted_output) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "AssetOrchard ingress v2 requires a PFAOENC1 authenticated note ciphertext",
+            "AssetOrchard ingress v2 requires a PFAOENC2 or historical PFAOENC1 authenticated note ciphertext",
         ));
     }
     let AssetTransactionOperation::AssetBurn(burn) =
