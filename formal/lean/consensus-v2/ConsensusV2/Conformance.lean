@@ -80,7 +80,8 @@ theorem mark_without_file_refuses_retry (d : Durable) (v : View)
     (empty : d.stored.find? (·.round == ⟨1, v⟩) = none) :
     (timeoutOnce d v false).2 = d ∧ (timeoutOnce d v false).1 ≠ "signed" := by
   by_cases hz : d.safety.currentHeight = 0 <;>
-    simp [timeoutOnce, empty, authorizeTimeoutVote, validateSafetyState, h, hz, Round.le_refl]
+    cases hr : reportsPrecommit d.safety d.safety.highQc <;>
+    simp [timeoutOnce, empty, authorizeTimeoutVote, validateSafetyState, h, hz, hr, Round.le_refl]
 
 def step (d : Durable) : Action → String × Durable
   | .restart => ("reopened", d)
