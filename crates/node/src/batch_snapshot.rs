@@ -115,19 +115,22 @@ pub(super) fn bridge_exit_root_for_block(
     }
 
     let leaves = bridge_exit_leaves_for_block(governance, ledger, receipts, block_height)?;
-    if !governance
+    let rejections = if governance
         .pfusdc_arc_recovery_v1_activation_height()
         .is_some_and(|h| h > 0 && block_height >= h)
     {
-        return postfiat_types::bridge_exit_merkle_root_v1(&leaves)
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-    }
-    let rejections = bridge_rejection_leaves_for_block(ledger, block_height)?;
-    bridge_settlement_commitments(&leaves, &rejections)
-        .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        bridge_rejection_leaves_for_block(ledger, block_height)?
+    } else {
+        Vec::new()
+    };
+    bridge_settlement_commitments(
+        &leaves,
+        &rejections,
+        &ledger.solana_exclusions_at(block_height),
+    )
+    .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
+    .map(Some)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// The most exports one block carries: the export root's leaf bound. A batch
@@ -257,6 +260,7 @@ pub(super) fn bridge_rejection_leaves_for_block(
 pub(super) fn bridge_settlement_commitments(
     exits: &[BridgeExitLeafV1],
     rejections: &[postfiat_types::BridgeDepositRejectionLeafV1],
+    exclusions: &[&postfiat_types::SolanaDepositExclusion],
 ) -> Result<Vec<String>, String> {
     exits
         .iter()
@@ -266,6 +270,7 @@ pub(super) fn bridge_settlement_commitments(
                 .iter()
                 .map(postfiat_types::BridgeDepositRejectionLeafV1::commitment),
         )
+        .chain(exclusions.iter().map(|leaf| leaf.commitment()))
         .collect()
 }
 
@@ -1219,6 +1224,7 @@ pub fn apply_bridge_batch_with_replay(
         .external_certificate
         .as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let mint_before = ledger.fastpay_mint_version;
     let fences_before = ledger.fastpay_version_fences.len();
     let reveals_before = ledger.fastpay_recovery_reveals.len();
     crate::state_commitment::checkpoint_nav_parent(
@@ -1262,6 +1268,10 @@ pub fn apply_bridge_batch_with_replay(
     // it only when the final ledger, after any root-account settlement,
     // differs from the stored parent; held effects can leave it unchanged.
     let fastpay_changed = (!fastpay_pre_state_effects.is_empty()
+        || (governance
+            .fastpay_redemption_v1_activation_height()
+            .is_some_and(|h| block_height >= h)
+            && ledger.fastpay_mint_version != mint_before)
         || ledger.fastpay_version_fences.len() != fences_before
         || ledger.fastpay_recovery_reveals.len() != reveals_before)
         && genesis.ledger_engine_activation_height.is_none()
@@ -4751,7 +4761,7 @@ fn arc_timeout_leaf_requires_terminal_exclusion_and_binds_vault_domain() {
         leaves[0].route_binding,
         "b558889d56a39d99629cb909881902e1e36c2bdc878114507899be827657a2a7"
     );
-    let hashes = bridge_settlement_commitments(&[], &leaves).unwrap();
+    let hashes = bridge_settlement_commitments(&[], &leaves, &[]).unwrap();
     let root = postfiat_types::bridge_settlement_root_v1(&hashes).unwrap();
     let mut proof =
         postfiat_types::bridge_settlement_proof_v1(&hashes, 0, leaves[0].clone()).unwrap();

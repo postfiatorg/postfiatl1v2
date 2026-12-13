@@ -331,7 +331,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
         Some(j.keys.iter().map(|&slot| &self.inner[slot]))
     }
 
-    pub(super) fn arm(&mut self, epoch: &Arc<()>, tag: u8) {
+    pub(crate) fn arm(&mut self, epoch: &Arc<()>, tag: u8) {
         self.parent_native = self.native_total().or_else(|| {
             self.iter()
                 .try_fold(0u128, |sum, row| sum.checked_add(row.native_atoms()?))

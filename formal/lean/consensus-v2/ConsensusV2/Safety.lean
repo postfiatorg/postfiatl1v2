@@ -2,6 +2,7 @@ import ConsensusV2.Types
 import ConsensusV2.Quorum
 import ConsensusV2.StateMachine
 import ConsensusV2.Invariants
+import ConsensusV2.TimeoutQc
 
 /-!
 # Consensus v2 BFT Safety & Cross-View Agreement
@@ -16,8 +17,8 @@ particular for Post Fiat's exact `q = (2*n)/3 + 1`, `f = (n-1)/3` for ALL `n ≥
    at the same `(H, v)`.
 3. **`cross_view_no_conflicting_prepare_qc`**: If a block `B` achieves a `Precommit` QC at
    `(H, v)`, then at EVERY later view `v' > v`, no conflicting block `B' ≠ B` can EVER achieve
-   a `Prepare` QC (proven by lexicographic strong induction on `(v', qcTime)` using honest
-   quorum intersection + durable `locked_qc` + `unlocks` rule + cross-phase monotonicity).
+   a `Prepare` QC (proven by strong induction on the later view using honest
+   quorum intersection + durable timeout reports + atomic view abort).
 4. **`bft_precommit_qc_agreement`**: No two distinct blocks can EVER achieve `Precommit` QCs
    at height `H` across any views `v1, v2`!
 5. **`bft_commit_agreement`** (THE MAIN BFT THEOREM): No two conflicting blocks can ever pass
@@ -147,6 +148,14 @@ structure SystemExecution where
       ∀ vqc cert, p.validQc = some vqc → graph.resolveVerified vqc = .ok cert →
       AuthenticQC cert ∧ qcTime cert < stepTime v idx
 
+  /-- Unforgeability for each signed timeout report used by an honest preparer. -/
+  authentic_timeout_votes : ∀ v, v ∈ c.validators → v ∉ Byz →
+    ∀ idx (hidx : idx < (traces v).length) p tc graph,
+      ((traces v)[idx]'hidx).act = .prepare p (some tc) graph →
+      ∀ t ∈ tc.votes, t.validator ∉ Byz →
+        ∃ j, ∃ hj : j < (traces t.validator).length, ∃ g,
+          ((traces t.validator)[j]'hj).act = .timeout t.round t.highQc g
+
 /-! ## Same-View Uniqueness Theorems -/
 
 /-- **Same-View Prepare QC Uniqueness:**
@@ -220,7 +229,7 @@ theorem same_view_precommit_qc_unique (exec : SystemExecution)
     rw [← hpb1, ← hpb2, huniq.2]
   injection hbeq
 
-/-! ## Cross-View Safety / Agreement (Strong Lexicographic Induction on `(view, qcTime)`) -/
+/-! ## Cross-View Safety / Agreement (Induction on view) -/
 
 private theorem round_eq_mk_of_height {r : Round} {h : Height} (hh : r.height = h) :
     r = ⟨h, r.view⟩ := by
@@ -239,209 +248,6 @@ private theorem toRef_fields {qc : QC} {ref : QcRef} (h : qc.toRef? = some ref) 
     simp only [Option.map_some, Option.some.injEq] at h
     rw [← h]
     exact ⟨rfl, rfl, rfl⟩
-
-/-- **Cross-View Safety Theorem (No Conflicting Prepare QC After a Precommit QC):**
-    If a block `B` achieves an authentic `Precommit` QC at `(H, v)`, then at EVERY later
-    view `v' > v`, NO conflicting block `B' ≠ B` can EVER achieve an authentic `Prepare` QC!
-
-    Proven by strong induction on `v'` (outer) and `qcTime qc'` (inner). -/
-theorem cross_view_no_conflicting_prepare_qc (exec : SystemExecution)
-    {pcQc : QC} {v : View} {B : BlockId}
-    (hpc : exec.AuthenticQC pcQc)
-    (hpc_r : pcQc.round = ⟨exec.H, v⟩)
-    (hpc_p : pcQc.phase = .precommit)
-    (hpc_b : pcQc.block = some B) :
-    ∀ v' : View, v < v' →
-      ∀ qc' : QC, ∀ B' : BlockId,
-        exec.AuthenticQC qc' →
-        qc'.round = ⟨exec.H, v'⟩ →
-        qc'.phase = .prepare →
-        qc'.block = some B' →
-        B' = B := by
-  -- Strong induction on `v'`
-  intro v'
-  refine Nat.strongRecOn (motive := fun v' => v < v' →
-      ∀ qc' : QC, ∀ B' : BlockId,
-        exec.AuthenticQC qc' →
-        qc'.round = ⟨exec.H, v'⟩ →
-        qc'.phase = .prepare →
-        qc'.block = some B' →
-        B' = B) v' ?_
-  intro v' ih_view hv_lt qc'
-  -- Inner strong induction on `t = exec.qcTime qc'`
-  have htime : ∀ t : Nat, ∀ qc' : QC, exec.qcTime qc' = t →
-      ∀ B' : BlockId,
-        exec.AuthenticQC qc' →
-        qc'.round = ⟨exec.H, v'⟩ →
-        qc'.phase = .prepare →
-        qc'.block = some B' →
-        B' = B := by
-    intro t
-    refine Nat.strongRecOn (motive := fun t => ∀ qc' : QC, exec.qcTime qc' = t →
-        ∀ B' : BlockId,
-          exec.AuthenticQC qc' →
-          qc'.round = ⟨exec.H, v'⟩ →
-          qc'.phase = .prepare →
-          qc'.block = some B' →
-          B' = B) t ?_
-    intro t ih_time qc' hqt B' hqc' hqc'_r hqc'_p hqc'_b
-    -- 1. Quorum intersection between `pcQc` (Precommit at v) and `qc'` (Prepare at v')
-    have hv_pc := verifyQC_spec (exec.authentic_verified pcQc hpc)
-    have hv_pr := verifyQC_spec (exec.authentic_verified qc' hqc')
-    rcases quorum_intersection_honest rfl hv_pc.2.1 hv_pr.2.1 hv_pc.2.2.2.1 hv_pr.2.2.2.1
-        hv_pc.2.2.1 hv_pr.2.2.1 exec.hByz_len exec.hBft with ⟨h, hh_pc, hh_pr, hh_hon⟩
-    rw [List.mem_map] at hh_pc hh_pr
-    rcases hh_pc with ⟨vt_pc, hvt_pc_in, hvt_pc_id⟩
-    rcases hh_pr with ⟨vt_pr, hvt_pr_in, hvt_pr_id⟩
-    have hvt_pc_sp := hv_pc.2.2.2.2 vt_pc hvt_pc_in
-    have hvt_pr_sp := hv_pr.2.2.2.2 vt_pr hvt_pr_in
-    have hh_mem : h ∈ exec.c.validators := hvt_pc_id ▸ hvt_pc_sp.2.2.2
-    have htr := exec.honest_traces h hh_mem hh_hon
-    -- 2. Honest validator `h` signed `Precommit(B, (H, v))` at step `i` and `Prepare(B', (H, v'))` at step `j`
-    rcases exec.authentic_precommit_votes pcQc hpc hpc_p vt_pc hvt_pc_in (hvt_pc_id.symm ▸ hh_hon)
-        B (hvt_pc_sp.2.2.1.trans hpc_b) with ⟨i, hi, pqc_v, hact_i, hpqc_r, hpqc_b, _⟩
-    rcases exec.authentic_prepare_votes qc' hqc' hqc'_p vt_pr hvt_pr_in (hvt_pr_id.symm ▸ hh_hon)
-        B' (hvt_pr_sp.2.2.1.trans hqc'_b) with ⟨j, hj, p', tc', g', hact_j, hp'_r, hp'_b, htime_j⟩
-    simp only [hvt_pc_id] at hi hact_i
-    simp only [hvt_pr_id] at hj hact_j htime_j
-    have hr_i : pqc_v.round = ⟨exec.H, v⟩ := hpqc_r.trans (hvt_pc_sp.1.trans hpc_r)
-    have hr_j : p'.round = ⟨exec.H, v'⟩ := hp'_r.trans (hvt_pr_sp.1.trans hqc'_r)
-    have hr_lt : pqc_v.round < p'.round := by
-      rw [hr_i, hr_j]
-      exact Round.same_height_lt_iff.mpr hv_lt
-    -- 3. By cross-phase monotonicity, `i < j`
-    have hij : i < j := honest_precommit_before_later_prepare htr hi hj hact_i hact_j hr_lt
-    -- 4. Extract `h`'s lock at step `i` (post-state) and propagate to step `j` (pre-state)
-    have hstep_i := htr.2.1 ((exec.traces h)[i]'hi) (List.getElem_mem hi)
-    rw [hact_i] at hstep_i
-    dsimp only [HonestStep] at hstep_i
-    unfold authorizePrecommitVote at hstep_i
-    cases hvqi : verifyQC exec.c pqc_v with
-    | error _ => rw [hvqi] at hstep_i; cases hstep_i
-    | ok _ =>
-      rw [hvqi] at hstep_i
-      rcases applyPrecommitVote_spec (htr.2.2.1 i hi).1 hstep_i with
-        ⟨bi, ref_i, hbi_eq, _, href_i, _, _, _, hpost_lqi, _⟩
-      have hbi_B : bi = B := by
-        have : some bi = some B := hbi_eq.symm.trans hpqc_b
-        injection this
-      have href_i_fields := toRef_fields href_i
-      have hmono_ij := trace_post_monotone_lt htr hij hj
-      rcases hmono_ij.locked_mono ref_i hpost_lqi with ⟨lq, hpre_lqj, hlq_ge, hlq_eq_b⟩
-      -- 5. Unpack step `j` (`Prepare(p')`)
-      have hstep_j := htr.2.1 ((exec.traces h)[j]'hj) (List.getElem_mem hj)
-      rw [hact_j] at hstep_j
-      dsimp only [HonestStep] at hstep_j
-      unfold authorizePrepareVote at hstep_j
-      cases hvp_j : verifyProposal exec.c g' p' tc' with
-      | error _ => rw [hvp_j] at hstep_j; cases hstep_j
-      | ok _ =>
-        rw [hvp_j] at hstep_j
-        have hinv_j := (htr.2.2.1 j hj).1
-        have hvqc_sp := verifyProposal_validQc_spec hvp_j
-        have hsp_j := applyPrepareVote_spec hinv_j (fun vqc h => by
-          rcases hvqc_sp vqc h with ⟨a, b, c, d, _⟩; exact ⟨a, b, c, d⟩) hstep_j
-        -- Establish `v ≤ lq.round.view ≤ v'` and `lq.round.height = exec.H`
-        rcases hinv_j.locked_valid lq hpre_lqj with ⟨_, hlq_h, hpc_eq_j⟩
-        have hsj_h : ((exec.traces h)[j]'hj).pre.currentHeight = exec.H := by
-          have h0 := trace_monotone_le htr (Nat.zero_le j) hj
-          have hinit := (htr.2.2.1 0 (Nat.lt_of_le_of_lt (Nat.zero_le j) hj)).2 rfl
-          unfold initialSafetyState at hinit
-          have hne : (exec.H == 0) = false := beq_false_of_ne (Nat.ne_of_gt exec.hH)
-          simp only [hne, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hinit
-          rw [h0.height_eq, ← hinit]
-        have hlq_H : lq.round.height = exec.H := hlq_h.trans hsj_h
-        have hlq_le_p' : lq.round ≤ p'.round := Round.le_of_lt (hsp_j.2.2.2.2.2.1 lq.round hpc_eq_j)
-        have hlq_v_ge : v ≤ lq.round.view := by
-          have h1 : Round.mk exec.H v ≤ Round.mk exec.H lq.round.view := by
-            have hrr := round_eq_mk_of_height hlq_H
-            rw [← hrr, ← hr_i, href_i_fields.1]; exact hlq_ge
-          exact Round.same_height_le_iff.mp h1
-        have hlq_v_le : lq.round.view ≤ v' := by
-          have h1 : Round.mk exec.H lq.round.view ≤ Round.mk exec.H v' := by
-            have hrr := round_eq_mk_of_height hlq_H
-            rw [← hrr, ← hr_j]; exact hlq_le_p'
-          exact Round.same_height_le_iff.mp h1
-        -- 6. First prove `lq.block = B` by case split on `lq.round.view`
-        have hlq_block_B : lq.block = B := by
-          by_cases hveq : lq.round.view = v
-          · have hreq : lq.round = ref_i.round := by
-              rw [← href_i_fields.1, hr_i]
-              cases hlqr : lq.round
-              simp only [hlqr] at hlq_H hveq
-              rw [hlq_H, hveq]
-            have hbi_ref : ref_i.block = bi := by
-              have : some ref_i.block = some bi := href_i_fields.2.2.symm.trans hbi_eq
-              injection this
-            exact (hlq_eq_b hreq).trans (hbi_ref.trans hbi_B)
-          · -- `v < lq.round.view ≤ v'`: trace `lq` to its earlier `Precommit(pqc_k)` step `k < j`
-            rcases honest_locked_qc_origin htr j hj lq hpre_lqj with ⟨k, hk_lt_j, pqc_k, hact_k, href_k⟩
-            have hk_len : k < (exec.traces h).length := Nat.lt_trans hk_lt_j hj
-            have hauth_k := exec.honest_precommit_consumes_authentic h hh_mem hh_hon k hk_len pqc_k hact_k
-            have hk_fields := toRef_fields href_k
-            have hstep_k := htr.2.1 ((exec.traces h)[k]'hk_len) (List.getElem_mem hk_len)
-            rw [hact_k] at hstep_k
-            dsimp only [HonestStep] at hstep_k
-            unfold authorizePrecommitVote at hstep_k
-            cases hvqk : verifyQC exec.c pqc_k with
-            | error _ => rw [hvqk] at hstep_k; cases hstep_k
-            | ok _ =>
-              rw [hvqk] at hstep_k
-              rcases applyPrecommitVote_spec (htr.2.2.1 k hk_len).1 hstep_k with
-                ⟨_, _, _, hpqc_k_phase, _, _⟩
-              have hpqc_k_r : pqc_k.round = ⟨exec.H, lq.round.view⟩ := by
-                rw [hk_fields.1]
-                cases hlqr : lq.round
-                simp only [hlqr] at hlq_H
-                rw [hlq_H]
-              by_cases hlt_v' : lq.round.view < v'
-              · -- Case 2: `v < lq.round.view < v'`: apply outer IH!
-                have hv_lt_lq : v < lq.round.view := Nat.lt_of_le_of_ne hlq_v_ge (Ne.symm hveq)
-                exact ih_view lq.round.view hlt_v' hv_lt_lq pqc_k lq.block
-                  hauth_k.1 hpqc_k_r hpqc_k_phase hk_fields.2.2
-              · -- Case 3: `lq.round.view = v'`: apply inner IH using strictly earlier `qcTime pqc_k < t`!
-                have hlq_eq_v' : lq.round.view = v' :=
-                  Nat.le_antisymm hlq_v_le (Nat.le_of_not_lt hlt_v')
-                have hpqc_k_r' : pqc_k.round = ⟨exec.H, v'⟩ := hlq_eq_v' ▸ hpqc_k_r
-                have ht_lt : exec.qcTime pqc_k < t := by
-                  have h1 : exec.qcTime pqc_k < exec.stepTime h k := hauth_k.2
-                  have h2 : exec.stepTime h k < exec.stepTime h j := exec.stepTime_mono h k j hk_lt_j
-                  omega
-                exact ih_time (exec.qcTime pqc_k) ht_lt pqc_k rfl lq.block
-                  hauth_k.1 hpqc_k_r' hpqc_k_phase hk_fields.2.2
-        -- 7. Now apply `h`'s durable lock/unlock rule at step `j`
-        rcases hsp_j.2.2.2.2.2.2.2 lq hpre_lqj with hmatch | ⟨vqc, hvqc_eq, hlq_lt_vqc, _, hvqc_b⟩
-        · -- Locked block directly matched: `B' = p'.block = lq.block = B`
-          rw [← hp'_b, hmatch, hlq_block_B]
-        · -- Unlocked by a strictly higher `Prepare` QC `vqc` with `v ≤ lq.round.view < vqc.round.view < v'`
-          rcases hvqc_sp vqc hvqc_eq with ⟨hvqc_p, hvqc_h, hvqc_v_lt, hvqc_blk, cert, hres, href_cert⟩
-          have hauth_cert := exec.honest_prepare_validQc_authentic h hh_mem hh_hon j hj p' tc' g'
-            hact_j vqc cert hvqc_eq hres
-          have hcert_fields := toRef_fields href_cert
-          have hvqc_H : vqc.round.height = exec.H := by
-            rw [hvqc_h, hr_j]
-          have hvqc_v_gt_lq : lq.round.view < vqc.round.view := by
-            have h1 : Round.mk exec.H lq.round.view < Round.mk exec.H vqc.round.view := by
-              have hrr1 := round_eq_mk_of_height hlq_H
-              have hrr2 := round_eq_mk_of_height hvqc_H
-              rw [← hrr1, ← hrr2]; exact hlq_lt_vqc
-            exact Round.same_height_lt_iff.mp h1
-          have hvqc_v_lt_v' : vqc.round.view < v' := by
-            rw [hr_j] at hvqc_v_lt; exact hvqc_v_lt
-          have hcert_r : cert.round = ⟨exec.H, vqc.round.view⟩ := by
-            rw [hcert_fields.1]
-            cases hvqr : vqc.round
-            simp only [hvqr] at hvqc_H
-            rw [hvqc_H]
-          have hcert_p : cert.phase = .prepare := hcert_fields.2.1.trans hvqc_p
-          have hv_lt_vqc : v < vqc.round.view := Nat.lt_of_le_of_lt hlq_v_ge hvqc_v_gt_lq
-          have hcert_B : vqc.block = B :=
-            ih_view vqc.round.view hvqc_v_lt_v' hv_lt_vqc cert vqc.block
-              hauth_cert.1 hcert_r hcert_p hcert_fields.2.2
-          rw [← hp'_b, ← hvqc_blk, hcert_B]
-  exact htime (exec.qcTime qc') qc' rfl
-
-/-! ## Main BFT Agreement Theorems -/
 
 /-- Helper: any authentic non-nil `Precommit` QC at `(H, v)` for block `B` implies the existence
     of an authentic `Prepare` QC at `(H, v)` for block `B` (via any honest signer in the quorum). -/
@@ -481,6 +287,216 @@ theorem precommit_qc_implies_prepare_qc (exec : SystemExecution)
     rw [hvq] at hstep
     rcases applyPrecommitVote_spec (htr.2.2.1 idx hidx).1 hstep with ⟨_, _, _, hpqc_phase, _⟩
     exact ⟨pqc, hauth, hpqc_r.trans (hvt_sp.1.trans hpc_r), hpqc_phase, hpqc_b⟩
+
+/-- Atomic abort orders a precommit before any timeout at or above its round.
+    The durable precommit floor then forces a nonempty, non-regressing report. -/
+theorem timeout_covers_precommit {c : Committee} {H : Height} {tr : List TraceEntry}
+    (ht : ValidValidatorTrace c H tr) {i j : Nat} (hi : i < tr.length) (hj : j < tr.length)
+    {qc : QC} {r : Round} {hq : Option QcRef} {g : QcGraph}
+    (hp : tr[i].act = .precommit qc) (ho : tr[j].act = .timeout r hq g)
+    (hr : qc.round ≤ r) : ∃ q, hq = some q ∧ qc.round ≤ q.round := by
+  have pi := ht.2.1 tr[i] (List.getElem_mem hi)
+  have tj := ht.2.1 tr[j] (List.getElem_mem hj)
+  rw [hp] at pi
+  rw [ho] at tj
+  change authorizeTimeoutVote _ _ _ _ = .ok _ at tj
+  have to_post := (authorizeTimeoutVote_spec (ht.2.2.1 j hj).1 tj).2.2.1
+  simp only [HonestStep, authorizePrecommitVote] at pi
+  split at pi
+  · cases pi
+  rcases applyPrecommitVote_spec (ht.2.2.1 i hi).1 pi with
+    ⟨_, _, _, _, _, _, _, pc_post, _, _, _, to_lt⟩
+  have hij : i < j := by
+    rcases Nat.lt_trichotomy i j with lt | eq | gt
+    · exact lt
+    · subst j; rw [hp] at ho; cases ho
+    · have mono := (trace_post_monotone_lt ht gt hi).timeout_mono
+      rw [to_post] at mono
+      cases h : tr[i].pre.highestTimeoutRound with
+      | none => rw [h] at mono; contradiction
+      | some old =>
+        rw [h] at mono
+        exact False.elim (Round.lt_irrefl _ (Round.lt_of_le_of_lt
+          (Round.le_trans hr (show r ≤ old from mono)) (to_lt old h)))
+  have mono := (trace_post_monotone_lt ht hij hj).precommit_mono
+  rw [pc_post] at mono
+  cases h : tr[j].pre.highestPrecommitRound with
+  | none => rw [h] at mono; contradiction
+  | some floor =>
+    rw [h] at mono
+    have ok : reportsPrecommit tr[j].pre hq = true := by
+      cases hh : reportsPrecommit tr[j].pre hq with
+      | true => rfl
+      | false =>
+        unfold authorizeTimeoutVote at tj
+        split at tj
+        · cases tj
+        simp [hh] at tj
+    cases hq with
+    | none => simp [reportsPrecommit, h] at ok
+    | some q =>
+      simp [reportsPrecommit, h] at ok
+      exact ⟨q, rfl, Round.le_trans (show qc.round ≤ floor from mono) ok⟩
+
+private theorem timeout_quorum {c : Committee} {g : QcGraph} {tc : TimeoutCertificate}
+    (ht : verifyTimeoutCertificate c g tc = .ok ()) :
+    (tc.votes.map (·.validator)).Nodup ∧
+    (tc.votes.map (·.validator)).length ≥ c.quorum ∧
+    (∀ x ∈ tc.votes.map (·.validator), x ∈ c.validators) ∧
+    (∀ t ∈ tc.votes, t.round = tc.round) := by
+  have aux : ∀ vs, checkTimeoutVotes c g tc vs = .ok () →
+      ∀ t ∈ vs, t.validator ∈ c.validators ∧ t.round = tc.round := by
+    intro vs
+    induction vs with
+    | nil => simp
+    | cons v rest ih =>
+      intro h t hm
+      unfold checkTimeoutVotes at h
+      split at h
+      · cases h
+      rename_i ok
+      simp [not_or, ne_eq] at ok
+      rcases List.mem_cons.mp hm with eq | mem
+      · subst t; exact ⟨ok.1, ok.2.1⟩
+      · exact ih h t mem
+  unfold verifyTimeoutCertificate at ht
+  split at ht
+  · cases ht
+  rename_i len
+  split at ht
+  · cases ht
+  rename_i asc
+  split at ht
+  · cases ht
+  rename_i chk
+  have members := aux _ chk
+  refine ⟨nodup_of_isStrictlyAscending (by simpa using asc),
+    by simpa using Nat.le_of_not_lt len, ?_, fun t hm => (members t hm).2⟩
+  intro x hx
+  rcases List.mem_map.mp hx with ⟨t, hm, rfl⟩
+  exact (members t hm).1
+
+private theorem later_prepare_tc {c : Committee} {g : QcGraph} {p : Proposal}
+    {opt : Option TimeoutCertificate} (hv : p.round.view ≠ 0)
+    (hp : verifyProposal c g p opt = .ok ()) :
+    ∃ tc, opt = some tc ∧ verifyTimeoutCertificate c g tc = .ok () ∧
+      tc.round.height = p.round.height ∧ tc.round.view + 1 = p.round.view ∧
+      p.validQc = tc.highQc := by
+  unfold verifyProposal at hp
+  simp only [beq_false_of_ne hv, Bool.false_eq_true, ↓reduceIte] at hp
+  split at hp
+  · cases hp
+  split at hp
+  · cases hp
+  split at hp
+  · cases hp
+  cases opt with
+  | none => cases hp
+  | some tc =>
+    dsimp only at hp
+    split at hp
+    · cases hp
+    rename_i chk
+    split at hp
+    · cases hp
+    rename_i target
+    split at hp
+    · cases hp
+    rename_i selected
+    simp [bne_iff_ne] at target selected
+    exact ⟨tc, rfl, chk, target.1.1.1, target.1.1.2, selected⟩
+
+/-- **Cross-View Safety Theorem (No Conflicting Prepare QC After a Precommit QC):**
+    If a block `B` achieves an authentic `Precommit` QC at `(H, v)`, then at EVERY later
+    view `v' > v`, NO conflicting block `B' ≠ B` can EVER achieve an authentic `Prepare` QC!
+
+    Proven by strong induction on `v'`. -/
+theorem cross_view_no_conflicting_prepare_qc (exec : SystemExecution)
+    {pcQc : QC} {v : View} {B : BlockId}
+    (hpc : exec.AuthenticQC pcQc)
+    (hpc_r : pcQc.round = ⟨exec.H, v⟩)
+    (hpc_p : pcQc.phase = .precommit)
+    (hpc_b : pcQc.block = some B) :
+    ∀ v' : View, v < v' →
+      ∀ qc' : QC, ∀ B' : BlockId,
+        exec.AuthenticQC qc' →
+        qc'.round = ⟨exec.H, v'⟩ →
+        qc'.phase = .prepare →
+        qc'.block = some B' →
+        B' = B := by
+  -- Strong induction on `v'`
+  intro v'
+  refine Nat.strongRecOn (motive := fun v' => v < v' →
+      ∀ qc' : QC, ∀ B' : BlockId,
+        exec.AuthenticQC qc' →
+        qc'.round = ⟨exec.H, v'⟩ →
+        qc'.phase = .prepare →
+        qc'.block = some B' →
+        B' = B) v' ?_
+  intro w ih later q b aq qr qp qb
+  have pr := verifyQC_spec (exec.authentic_verified q aq)
+  have pc := verifyQC_spec (exec.authentic_verified pcQc hpc)
+  have qn := Nat.le_trans pr.2.2.1 (nodup_subset_length_le pr.2.1 pr.2.2.2.1)
+  have qf : exec.c.quorum > exec.f := by have := exec.hBft; omega
+  -- An honest prepare must have verified the immediately preceding TC.
+  obtain ⟨a, ha, honest⟩ := quorum_has_honest pr.2.1 pr.2.2.1 exec.hByz_len qf
+  obtain ⟨vote, mem, rfl⟩ := List.mem_map.mp ha
+  have vs := pr.2.2.2.2 vote mem
+  obtain ⟨j, hj, p, opt, g, act, rp, bp, _⟩ :=
+    exec.authentic_prepare_votes q aq qp vote mem honest b (vs.2.2.1.trans qb)
+  have trace := exec.honest_traces vote.validator vs.2.2.2 honest
+  have step := trace.2.1 _ (List.getElem_mem hj)
+  rw [act] at step
+  simp only [HonestStep, authorizePrepareVote] at step
+  split at step
+  · cases step
+  rename_i verified
+  have round := rp.trans (vs.1.trans qr)
+  obtain ⟨tc, rfl, checked, height, view, selected⟩ :=
+    later_prepare_tc (by rw [round]; exact Nat.ne_of_gt (Nat.lt_of_le_of_lt (Nat.zero_le v) later)) verified
+  rw [round] at height view
+  -- The commit and this TC share an honest signer, even if the signer of
+  -- the later prepare is somebody else and never saw the commit.
+  obtain ⟨nd, len, sub, rounds⟩ := timeout_quorum checked
+  obtain ⟨x, hx, ht, good⟩ := quorum_intersection_honest rfl pc.2.1 nd pc.2.2.2.1 sub
+    pc.2.2.1 len exec.hByz_len exec.hBft
+  obtain ⟨pv, pm, rfl⟩ := List.mem_map.mp hx
+  obtain ⟨tv, tm, same⟩ := List.mem_map.mp ht
+  have ps := pc.2.2.2.2 pv pm
+  obtain ⟨i, hi, pq, pa, pqr, _, _⟩ :=
+    exec.authentic_precommit_votes pcQc hpc hpc_p pv pm good B (ps.2.2.1.trans hpc_b)
+  obtain ⟨k, hk, tg, ta⟩ := exec.authentic_timeout_votes vote.validator vs.2.2.2 honest
+    j hj p tc g act tv tm (same.symm ▸ good)
+  simp only [same] at hk ta
+  have pcr := pqr.trans (ps.1.trans hpc_r)
+  have le : pq.round ≤ tv.round := by
+    rw [pcr, rounds tv tm]
+    exact Or.inr ⟨height.symm, Nat.le_of_lt_succ (by change v < tc.round.view + 1; rw [view]; exact later)⟩
+  obtain ⟨report, reported, floor⟩ :=
+    timeout_covers_precommit (exec.honest_traces pv.validator ps.2.2.2 good) hi hk pa ta le
+  cases high : tc.highQc with
+  | none =>
+    rw [(tc_high_qc_none_iff checked).mp high tv tm] at reported
+    cases reported
+  | some hq =>
+    have rank := tc_high_qc_dominates_reported checked high tv tm report reported
+    have dom : report.round ≤ hq.round := rank.elim Round.le_of_lt (fun h => h.1 ▸ Round.le_refl _)
+    have min := Round.le_trans floor dom
+    rw [pcr] at min
+    have valid := selected.trans high
+    obtain ⟨phase, hh, lt, block, cert, res, ref⟩ := verifyProposal_validQc_spec verified hq valid
+    have auth := (exec.honest_prepare_validQc_authentic vote.validator vs.2.2.2 honest
+      j hj p _ g act hq cert valid res).1
+    rw [round] at hh lt
+    have heq := round_eq_mk_of_height hh
+    rw [heq] at min
+    obtain ⟨cr, cp, cb⟩ := toRef_fields ref
+    rw [← bp, ← block]
+    rcases Nat.eq_or_lt_of_le (Round.same_height_le_iff.mp min) with eq | gt
+    · obtain ⟨old, ao, ro, po, bo⟩ := precommit_qc_implies_prepare_qc exec hpc hpc_r hpc_p hpc_b
+      exact same_view_prepare_qc_unique exec auth ao (cr.trans heq) (by rw [ro, eq])
+        (cp.trans phase) po cb bo
+    · exact ih _ lt gt cert hq.block auth (cr.trans heq) (cp.trans phase) cb
 
 /-- **BFT Precommit QC Agreement (Across ALL Views):**
     No two distinct blocks `B1 ≠ B2` can EVER both achieve authentic `Precommit` QCs at the
@@ -570,10 +586,8 @@ theorem verifyCommit_implies_commitFromPrecommitQC
 
 /-- **BFT Commit Agreement via `verifyCommit` (`bft_verifyCommit_agreement`):**
     Applies `bft_commit_agreement` directly to two `verifyCommit` results at height `H`.
-    Safety holds independent of the timeout-certificate rule because `verifyCommit` checks
-    `commitFromPrecommitQC` on each authentic precommit QC
-    (`verifyCommit_implies_commitFromPrecommitQC`), and precommit-QC agreement depends only on
-    per-validator locking and quorum intersection. -/
+    Each result includes an authentic precommit QC. Cross-view agreement uses
+    signed timeout reports and the verified maximum at every later prepare. -/
 theorem bft_verifyCommit_agreement (exec : SystemExecution)
     {g1 g2 : QcGraph} {c1 c2 : Commit} {v1 v2 : View} {B1 B2 : BlockId}
     (hauth1 : exec.AuthenticQC c1.precommitQc)
@@ -709,6 +723,14 @@ theorem systemExecution_nonvacuous_commit_f0 :
           injection hact with hpqc
           subst hpqc
           exact ⟨Or.inl rfl, by decide⟩
+        | succ idx => simp [tr] at hidx; omega
+    authentic_timeout_votes := by
+      intro v _ _ idx hidx p tc graph hact
+      cases idx with
+      | zero => cases hact
+      | succ idx =>
+        cases idx with
+        | zero => cases hact
         | succ idx => simp [tr] at hidx; omega
     honest_prepare_validQc_authentic := by
       intro v _ _ idx hidx p tc? graph hact vqc cert hvqc _
@@ -875,6 +897,16 @@ theorem systemExecution_nonvacuous_commit_f1 :
           injection hact with hpqc
           subst hpqc
           exact ⟨Or.inl rfl, by decide⟩
+        | succ idx => simp [tr] at hidx; omega
+    authentic_timeout_votes := by
+      intro v _ hnot idx hidx p tc graph hact
+      have hne : (v == 3) = false := beq_false_of_ne (fun h => hnot (by simp [h]))
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at hidx hact
+      cases idx with
+      | zero => cases hact
+      | succ idx =>
+        cases idx with
+        | zero => cases hact
         | succ idx => simp [tr] at hidx; omega
     honest_prepare_validQc_authentic := by
       intro v _ hnot idx hidx p tc? graph hact vqc cert hvqc _

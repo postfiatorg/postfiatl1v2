@@ -699,6 +699,70 @@
       "program_vkey": "0x00c67e6e67088b48b8b81f4a5cf2af69adb7ea9d1b0fcdd1713ecc3d2ad9fbb0",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261213-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "545b5e74c77f081a1f8c32dfad4250fdb29813d1",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh at 545b5e74c after #723 and #726 changed linked types and Cobalt code. The PFT lane guest, manifest, lockfile and pinned SP1 image are unchanged.",
+      "runs": [
+        {
+          "run_id": 49075362964,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "545b5e74c77f081a1f8c32dfad4250fdb29813d1",
+          "artifact_id": 16660258951,
+          "artifact_digest": "sha256:2c1d11f3695a7a85a395fa45931a1531e45feff3ea2f5562903cbbdcddb05d1f"
+        },
+        {
+          "run_id": 49109654270,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "545b5e74c77f081a1f8c32dfad4250fdb29813d1",
+          "artifact_id": 16675575172,
+          "artifact_digest": "sha256:b67577e9c6f9ea2898b45b2b1c04afa2eadbf07c3cf7f7eadd92951cf3a58cc1"
+        }
+      ],
+      "elf_sha256": "b2fb27328c2bab9ec4efea5de06c430eaf57ec6914e905c2529df3980e1915b7",
+      "program_vkey": "0x007c289a2b0977d4506fa385aef8082a5baae02fd530637a5d15db75f2efe050",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261213-3",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Wave A+B updates linked types, ordering, Cobalt and pfUSDC proofs and synchronizes the Cobalt chrono dependency.",
+      "runs": [
+        {
+          "run_id": 49128219667,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+          "artifact_id": 16682584784,
+          "artifact_digest": "sha256:757b8ecd2f170903f8bcd8080b08680c12c99de115a66ad613df918f0f874921"
+        },
+        {
+          "run_id": 49128222735,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+          "artifact_id": 16682901444,
+          "artifact_digest": "sha256:8fdc03432813f31f16643c9ef8b7787e0d1b9e20405b20b1153a799d60ca7498"
+        }
+      ],
+      "elf_sha256": "d1b3e09ee41f9808ea796809bce206d887ca891dc8916c3b7e27fac693dfbccc",
+      "program_vkey": "0x0045c9e9628e9bdee69f81870dfb72b095741f82dca50aef0f09400dcb741956",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

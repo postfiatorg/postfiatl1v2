@@ -31,12 +31,11 @@
     }
 
     fn init_pricing_read_fixture(data_dir: &Path) -> String {
-        init(InitOptions {
-            data_dir: data_dir.to_owned(),
-            chain_id: "postfiat-asset-orchard-pricing-read".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        }).expect("init pricing read fixture");
+        lifecycle_queries::init_with_genesis(
+            data_dir.to_owned(),
+            "validator-0".to_string(),
+            pre_cutover_orchard_genesis("postfiat-asset-orchard-pricing-read", 1),
+        ).expect("init pricing read fixture");
         read_transfer_key_file(data_dir, None).expect("issuer key").address
     }
 

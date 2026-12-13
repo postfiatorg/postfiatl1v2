@@ -20,6 +20,7 @@ const REAL_ANCHOR_ID: &str = "355fe6080068e961ed1f295217d3f0f54a7b7b6a2fcb883824
 enum Shape {
     /// Validators 0–4: fence and anchor applied, compacted to a snapshot.
     Snapshot,
+    OutstandingExit,
     /// Fence and anchor applied as WAL records over base-state.json.
     BaseWal,
     /// Validator-5: base-state.json only, fence and anchor never applied.
@@ -86,7 +87,25 @@ fn collect(directory: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>
 }
 
 fn node(shape: Shape) -> Node {
-    let fixture = fixture();
+    let mut fixture = fixture();
+    if shape == Shape::OutstandingExit {
+        let key = *fixture.base.objects.keys().next().unwrap();
+        let object = fixture.base.objects.remove(&key).unwrap();
+        let id = postfiat_types::FastSwapExitClaimIdV1([67; 48]);
+        fixture.base.exit_claims.insert(
+            id,
+            postfiat_types::FastLaneExitClaimV1 {
+                owner_address: object.owner_address,
+                exit_claim_id: id,
+                committee: fixture.committee.domain.clone(),
+                owner_pubkey: object.owner_pubkey,
+                destination_address: "recipient".to_owned(),
+                asset_id: object.asset_id,
+                asset_rule_hash: object.asset_rule_hash,
+                amount_atoms: object.amount_atoms,
+            },
+        );
+    }
     let data_dir = fixture.root.join("validator-0");
     let store_dir = data_dir.join(FASTSWAP_DIRECTORY);
     fs::create_dir_all(&store_dir).expect("store dir");
@@ -115,6 +134,9 @@ fn node(shape: Shape) -> Node {
     let mut totals = BTreeMap::<FastAssetIdV1, u128>::new();
     for object in drained.objects.values() {
         *totals.entry(object.asset_id).or_default() += u128::from(object.amount_atoms);
+    }
+    for claim in drained.exit_claims.values() {
+        *totals.entry(claim.asset_id).or_default() += u128::from(claim.amount_atoms);
     }
     ledger.fast_lane_reserves = totals
         .into_iter()
@@ -157,7 +179,12 @@ fn node(shape: Shape) -> Node {
     next.domain.committee_epoch = 2;
     next.domain.committee_root = postfiat_types::FastSwapCommitteeRootV1::ZERO;
     next.domain.committee_root = next.computed_root().expect("next root");
-    ledger.fastswap_committees.push(next.clone());
+    postfiat_execution::fastswap_control::register_fastswap_committee(
+        &mut ledger,
+        next.clone(),
+        Some(&certificate),
+    )
+    .expect("rotate");
     let node_store = NodeStore::new(&data_dir);
     node_store.write_ledger(&ledger).expect("ledger");
     node_store
@@ -330,6 +357,52 @@ fn assert_migrates(node: &Node, expected_load_path: &str) -> FastSwapCommitteeMi
 }
 
 #[test]
+fn committee_migrate_reconstructs_claims_and_reopens_after_redemption() {
+    let node = node(Shape::OutstandingExit);
+    let store = NodeStore::new(&node.data_dir);
+    let mut ledger = store.read_ledger().unwrap();
+    // Rebuild from the ledger alone, before reading the outgoing store.
+    let checkpoint = &ledger.fast_lane_checkpoint_anchors[0].votes[0].checkpoint;
+    let expected =
+        committee_migration::handoff_base(checkpoint, &node.next.domain, &ledger).unwrap();
+    let claim = expected.exit_claims.values().next().unwrap().clone();
+    assert_eq!(claim.committee.committee_epoch, 1);
+    assert_eq!(expected.objects.len(), 3);
+    assert_migrates(&node, "base+wal");
+    let path = node.store().join(FASTSWAP_BASE_STATE);
+    assert_eq!(read_fastlane_base_state(&path).unwrap(), expected);
+    // The immutable base must still verify after the primary ledger moves.
+    ledger
+        .redeemed_fast_lane_exit_claims
+        .push(claim.exit_claim_id);
+    ledger
+        .fast_lane_reserves
+        .iter_mut()
+        .find(|r| r.asset_id == claim.asset_id)
+        .unwrap()
+        .amount_atoms -= u128::from(claim.amount_atoms);
+    store.write_ledger(&ledger).unwrap();
+    let service = assert_reopens(&node);
+    let next = build_fastlane_checkpoint(&service.state, &ledger, Some(node.anchor_id), 3).unwrap();
+    assert!(next.exit_claim_totals.is_empty());
+    assert_eq!(
+        next.live_object_root,
+        ledger.fast_lane_checkpoint_anchors[0].votes[0]
+            .checkpoint
+            .live_object_root
+    );
+    drop(service);
+    let mut edited = expected;
+    edited.exit_claims.clear();
+    fs::write(
+        path,
+        postfiat_storage::fastswap_store::encode_fastlane_state_file(&edited).unwrap(),
+    )
+    .unwrap();
+    assert!(FastSwapValidatorServiceV1::open(&node.data_dir, "validator-0").is_err());
+}
+
+#[test]
 fn committee_migrate_moves_drained_snapshot_store_to_epoch_two() {
     let node = node(Shape::Snapshot);
     let report = assert_migrates(&node, "snapshot");
@@ -467,6 +540,7 @@ fn committee_migrate_reads_the_real_release_packet_files() {
     .expect("real anchor");
     assert_eq!(bytes_to_hex(&anchor_id.0), REAL_ANCHOR_ID);
     let checkpoint = &certificate.votes[0].checkpoint;
+    assert!(checkpoint.handoff.is_none());
     assert_eq!(certificate.votes.len(), 5);
     assert!(checkpoint.drain_ready && checkpoint.exit_claim_totals.is_empty());
     assert!(checkpoint.pending_fee_burn_totals.is_empty());
@@ -543,8 +617,19 @@ fn committee_migrate_legacy_store_reopens_after_epoch_two_reservation() {
 
 #[test]
 fn committee_migrate_store_reopens_after_epoch_two_deposit_import() {
+    check_deposit_across_migration(false);
+}
+
+#[test]
+fn committee_migrate_preserves_a_deposit_imported_after_the_handoff_cut() {
+    check_deposit_across_migration(true);
+}
+
+fn check_deposit_across_migration(import_before_migration: bool) {
     let node = node(Shape::Snapshot);
-    assert_migrates(&node, "snapshot");
+    if !import_before_migration {
+        assert_migrates(&node, "snapshot");
+    }
     let node_store = NodeStore::new(&node.data_dir);
     let mut ledger = node_store.read_ledger().expect("ledger");
     let rule = ledger.fast_lane_asset_rules[0].clone();
@@ -571,6 +656,15 @@ fn committee_migrate_store_reopens_after_epoch_two_deposit_import() {
         .amount_atoms += 1;
     ledger.fast_lane_deposit_receipts.push(receipt.clone());
     node_store.write_ledger(&ledger).expect("ledger");
+    if import_before_migration {
+        let dir = node.store();
+        let base = read_fastlane_base_state(&dir.join(FASTSWAP_BASE_STATE)).unwrap();
+        let mut store = FastSwapStore::open(&dir).unwrap();
+        let mut state = store.replay(&base).unwrap();
+        store.import_deposit(&mut state, receipt.clone()).unwrap();
+        drop(store);
+        assert_migrates(&node, "snapshot");
+    }
     for _ in 0..2 {
         let service = assert_reopens(&node);
         assert!(service

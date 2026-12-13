@@ -2841,7 +2841,7 @@ pub fn owned_unwrap_sign_v3(
 /// Signs a FastPay cancel attestation for an expired owner-signed order
 /// (`FastPaySignedOrderV1` JSON). The attestation is itself a lock: before
 /// the signature leaves this node, the order's inputs are durably locked to
-/// its lock id under the attesting committee's registry, and the request is
+/// its reservation under the attesting committee's registry, and the request is
 /// refused if any input is already locked to another order. So this
 /// validator never both votes for a conflicting order and attests this
 /// cancellation (see `postfiat_types::FastPayCancelAttestationV1`).
@@ -2870,12 +2870,19 @@ pub fn owned_cancel_attest_v3_typed(
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
     let height = state.height;
-    check_fastpay_signing_height(
-        &store,
-        &state.genesis,
-        &state.ledger,
-        height.max(signed.recovery().recovery_closes_at_height),
-    )?;
+    // An attestation cannot be ordered at the already finalized tip. At
+    // activation, an old reservation would also block the correct retry.
+    let earliest = next_block_height(height).max(signed.recovery().recovery_closes_at_height);
+    let permanent = store
+        .read_governance()?
+        .fastpay_redemption_v1_activation_height()
+        .is_some_and(|h| h > 0 && earliest >= h);
+    let decision_height = if permanent {
+        earliest
+    } else {
+        height.max(signed.recovery().recovery_closes_at_height)
+    };
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, decision_height)?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
     let recovery = signed.recovery().clone();
     let order_committee = fastpay_recovery_committee(
@@ -2901,39 +2908,50 @@ pub fn owned_cancel_attest_v3_typed(
             format_fastpay_owned_transfer_error("FastPay cancel attestation refused", error),
         )
     })?;
-    // The chain accepts attestations only from the one committee that can
-    // still certify or reveal an order on these inputs at the decision
-    // height, which is at least the recovery close height.
-    let decision_height = height.max(recovery.recovery_closes_at_height);
-    let relevant = postfiat_execution::fastpay_cancel_relevant_committees(
-        &state.ledger,
-        &policy,
-        decision_height,
-    );
-    let [committee] = relevant.as_slice() else {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "FastPay cancellation must wait until exactly one committee can certify these inputs",
-        ));
+    let (committee, lock_id) = if permanent {
+        let committee =
+            postfiat_execution::fastpay_redemption_cancel_committee(&state.ledger, decision_height)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "FastPay cancellation lacks a common witness roster",
+                    )
+                })?;
+        (
+            committee,
+            postfiat_execution::fastpay_cancel_reservation_id(&recovery.lock_id),
+        )
+    } else {
+        let relevant = postfiat_execution::fastpay_cancel_relevant_committees(
+            &state.ledger,
+            &policy,
+            decision_height,
+        );
+        let [committee] = relevant.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "FastPay cancellation must wait until exactly one committee can certify these inputs",
+            ));
+        };
+        (*committee, recovery.lock_id.clone())
     };
-    let committee = (*committee).clone();
     committee.validate().map_err(fastpay_invalid_data)?;
-    let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
+    let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, committee)?;
     let mut attestation = postfiat_types::FastPayCancelAttestationV1 {
         schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
         domain,
         committee_epoch: committee.committee_epoch,
-        lock_id: recovery.lock_id.clone(),
+        lock_id,
         inputs: signed.inputs().to_vec(),
         validator_id: validator_id.to_string(),
         signature_hex: String::new(),
     };
     let signing_bytes = attestation.signing_bytes().map_err(fastpay_invalid_data)?;
     let payload_json = serde_json::to_string(&attestation).map_err(fastpay_invalid_data)?;
-    reserve_fastpay_vote_capacity(&store, &state.ledger, &recovery.lock_id)?;
+    reserve_fastpay_vote_capacity(&store, &state.ledger, &attestation.lock_id)?;
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
-        &committee,
+        committee,
         validator_id,
         &signing_bytes,
         postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
@@ -2948,6 +2966,9 @@ pub fn owned_cancel_attest_v3_typed(
         &attestation.lock_id,
         "owned-cancel-attest-v3",
     )?;
+    // Compact filings carry the original order lock. Both the SDK and the
+    // active executor derive the signed reservation from it.
+    attestation.lock_id = recovery.lock_id;
     attestation.signature_hex = bytes_to_hex(&signature);
     Ok(attestation)
 }

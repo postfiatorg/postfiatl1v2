@@ -3348,6 +3348,7 @@
             postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
@@ -5413,4 +5414,34 @@
         }
         assert_eq!(ratify(&kind, 0).unwrap_err(), postfiat_types::INVALID_BRIDGE_QUORUM_V2_BINDING);
         assert!(ratify(&kind.replace("ff", "00"), 1).is_err());
+    }
+
+    #[test]
+    fn dex_grid_signatures_bind_pair_lot_tick_and_height() {
+        let config = EssentialSubsetConfig::all_of(vec!["validator-0".into()]);
+        let domain = test_domain();
+        let ratify = |kind: &str, height| {
+            ratify_governance_amendment(&domain, &config, kind, height, config.validators.clone())
+        };
+        let asset = root('a');
+        let kind = format!("dex_tick_lot_v1:PFT:{asset}:10:2");
+        let signed = ratify(&kind, 10).unwrap();
+        verify_governance_amendment(&domain, &signed).unwrap();
+        assert!(ratify(&kind, 0).is_err());
+        for bad in [
+            format!("dex_tick_lot_v1:{asset}:PFT:10:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:1:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:10:0"),
+        ] {
+            assert!(ratify(&bad, 10).is_err());
+        }
+        for changed in [
+            format!("dex_tick_lot_v1:PFT:{}:10:2", root('b')),
+            format!("dex_tick_lot_v1:PFT:{asset}:20:2"),
+            format!("dex_tick_lot_v1:PFT:{asset}:10:3"),
+        ] {
+            let mut tampered = signed.clone();
+            tampered.kind = changed;
+            assert!(verify_governance_amendment(&domain, &tampered).is_err());
+        }
     }

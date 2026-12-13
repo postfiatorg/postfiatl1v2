@@ -194,6 +194,7 @@ const GROUP_B_KINDS: &[&str] = &[
     postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_SOLANA_EPOCH_HISTORY_BOUNDS_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VALUATION_SCALE_V1_ACTIVATION_HEIGHT,
@@ -629,7 +630,11 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         (GOVERNANCE_KIND_AUTHORITY_MODE, KindSemantics::LastWinsBinary),
         (GOVERNANCE_KIND_ORCHARD_POOL_PAUSE, KindSemantics::LastWinsBinary),
         (GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE, KindSemantics::LastWinsBinary),
-        // Amendment-log last-wins kinds (10 + PQ rehearsal family)
+        // Amendment-log last-wins kinds, including the most recent schedule for this grid.
+        (
+            "dex_tick_lot_v1:PFT:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:10:2",
+            KindSemantics::LastWins,
+        ),
         (
             GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT,
             KindSemantics::LastWins,
@@ -732,6 +737,7 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             KindSemantics::EarliestWins,
         ),
         (postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
+        (postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
         (
             postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
@@ -809,7 +815,8 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         classified.len()
     );
     let named_arm_count = match_body.matches("GOVERNANCE_KIND_").count()
-        + match_body.matches("is_pq_rehearsal_kind").count();
+        + match_body.matches("is_pq_rehearsal_kind").count()
+        + match_body.matches("DEX_GRID_PREFIX").count();
     assert_eq!(
         named_arm_count,
         classified.len(),

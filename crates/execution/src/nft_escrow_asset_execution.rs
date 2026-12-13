@@ -863,6 +863,7 @@ pub type AssetExecutionCompatibility = AssetExecutionRules<'static>;
 pub type AssetExecutionCacheKey = (
     AssetExecutionCompatibility,
     Vec<postfiat_types::GovernanceAmendmentActivationRecord>,
+    Vec<(String, u32)>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -947,6 +948,7 @@ pub struct AssetExecutionRules<'g> {
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    pub fastpay_redemption_v1_activation_height: Option<u64>,
     /// Genesis `fastpay_compact_recovery_activation_height` (root-key
     /// profile only), set by `with_account_profile`. `None` keeps the caps
     /// of 7 and 16 and the tag 6/7 filings.
@@ -986,6 +988,14 @@ impl ExternalLaneGovernedInputs {
 }
 
 impl<'g> AssetExecutionRules<'g> {
+    /// Both DEX grids and bridge quorums use the same committed snapshot.
+    pub fn with_governance_bindings<'a>(
+        self,
+        governance: &'a postfiat_types::GovernanceState,
+    ) -> AssetExecutionRules<'a> {
+        self.with_bridge_quorum_bindings(governance)
+    }
+
     pub fn with_bridge_quorum_bindings<'a>(
         self,
         governance: &'a postfiat_types::GovernanceState,
@@ -1009,7 +1019,12 @@ impl<'g> AssetExecutionRules<'g> {
             .flat_map(|g| g.bridge_quorum_bindings())
             .map(|(_, record)| record.clone())
             .collect();
-        (self.without_bridge_bindings(), records)
+        let grids = self.bridge_governance.into_iter()
+            .flat_map(|g| &g.amendments)
+            .filter(|am| am.kind.starts_with(postfiat_types::DEX_GRID_PREFIX))
+            .map(|am| (am.kind.clone(), am.value))
+            .collect();
+        (self.without_bridge_bindings(), records, grids)
     }
 
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
@@ -1100,6 +1115,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1157,6 +1173,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1214,6 +1231,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1271,6 +1289,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1328,6 +1347,7 @@ impl<'g> AssetExecutionRules<'g> {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -1699,6 +1719,19 @@ impl<'g> AssetExecutionRules<'g> {
 
     pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
         self.fastpay_recovery_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_redemption_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_redemption_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_redemption_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_redemption_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 
@@ -2611,6 +2644,11 @@ fn apply_asset_operation(
                     "nav_asset_register issuer does not match issued asset issuer".to_string(),
                 ));
             }
+            if genesis.nav_reserve_route(&operation.asset_id)
+                .is_some_and(|route| route.proof_profile != operation.proof_profile)
+            {
+                return Err(("nav_source_policy_mismatch", "NAV reserve route fixes the proof profile".into()));
+            }
             if compatibility.bridge_verification_rules_active(block_height)
                 && is_nav_profile_id_shaped(&operation.proof_profile)
             {
@@ -2752,6 +2790,18 @@ fn apply_asset_operation(
                 ));
             }
             let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
+            // Registration is issuer-controlled. A genesis route pins the actual
+            // profile and cannot be bypassed by switching to a legacy verifier.
+            let route = genesis.nav_reserve_route(&operation.asset_id);
+            let reserve_v1 = profile.as_ref().is_some_and(|p| {
+                p.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+            });
+            if route.is_some_and(|r| r.proof_profile != operation.proof_profile || !reserve_v1)
+                || (!genesis.nav_reserve_routes.is_empty() && reserve_v1 && (route.is_none() || nav_gate.is_none()))
+                || (route.is_none() && !operation.source_provenance.is_empty())
+            {
+                return Err(("nav_source_policy_mismatch", "NAV reserve route or overlay gate mismatch".into()));
+            }
             let mut decoded_reserve_public_values = None;
             let mut reserve_overlay_value = 0_u64;
             let mut cutoff_snapshot = None;

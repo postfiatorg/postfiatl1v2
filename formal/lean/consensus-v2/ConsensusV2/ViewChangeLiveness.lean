@@ -490,9 +490,13 @@ theorem verifyTimeoutCertificate_ok_of_authentic_votes (exec : SystemExecution)
     | cons v rest ih =>
       intro hvs
       rcases hvs v List.mem_cons_self with ⟨hvok, hvr, hvp⟩
-      unfold checkTimeoutVotes
-      rw [hvok]
-      simp only [tc, hvr, hvp, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      have hmem : v.validator ∈ exec.c.validators := by
+        apply Classical.byContradiction
+        intro h
+        simp [verifyTimeoutVote, h, bind, Except.bind, pure, Except.pure] at hvok
+        split at hvok <;> cases hvok
+      simp only [checkTimeoutVotes, tc, hvr, hvp, hmem, ne_eq, not_true_eq_false,
+        or_self, ↓reduceIte]
       exact ih (fun vt hvt => hvs vt (List.mem_cons_of_mem _ hvt))
   change verifyTimeoutCertificate exec.c graph tc = .ok ()
   unfold verifyTimeoutCertificate

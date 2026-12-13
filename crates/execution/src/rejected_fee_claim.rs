@@ -574,7 +574,6 @@ pub fn claim_rejected_offer_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
-    let compatibility = compatibility.without_bridge_bindings();
     if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
         &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
 
@@ -583,7 +582,7 @@ pub fn claim_rejected_offer_transaction_fee(
         && !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_)) {
         return receipt;
     }
-    if !fee_claim_requested(&receipt, block_height, compatibility)
+    if !fee_claim_requested(&receipt, block_height, compatibility.without_bridge_bindings())
         || transaction.validate().is_err()
     {
         return receipt;

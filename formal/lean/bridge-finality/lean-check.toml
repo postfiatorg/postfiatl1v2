@@ -13,21 +13,21 @@
 allow = []
 executables = ["bridge_finality_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12: modeled sources reviewed against fafcb55bd.
 [sources]
-"crates/bridge/src/lib.rs" = "f53c38203668fa0c98de225e229189651ce7f7735df103101934bc9d5d7de4de"
+"crates/bridge/src/lib.rs" = "7b26bc397c88878bd30200e793fa34e96bb31de7244284e5c96fab0069ec9068"
 "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol" = "cb0a6466005f3f39c546066f3c9dda80bec02260ed311b6c7581f4ff71deead4"
 "crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol" = "cb7144fbb3bb68732d0024f3c65ccdd187e018cfaeab9950d0e27b6b9d1fd00d"
-"crates/execution/src/issued_asset_ledger_helpers.rs" = "6f2d0eb855eac3b8e1a2e58bb327529bb54af5cca0007fdf8e36a2dc19f0b29b"
+"crates/execution/src/issued_asset_ledger_helpers.rs" = "ba20f336dc41eef1df8172431d3fab62e476ebadb059b21e59982a8fb541b9ea"
 "crates/execution/src/nav_vault_asset_execution.rs" = "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c"
-"crates/execution/src/nft_escrow_asset_execution.rs" = "3c53d9b86a6ec1fc61b0571e2cadb4ff01463229f6a6f925ca4878d9cea9b368"
-"crates/execution/src/pftl_uniswap_ethereum_verification.rs" = "13b7dd1f01480992bdd765cbe82bb8cbd71eb482ebf2868c963442303a7b2b40"
-"crates/execution/src/solana_bridge.rs" = "73eb66a82a532dd8fe038b76864007fe847286c7ea70eab066ad7dfcc68f69a6"
+"crates/execution/src/nft_escrow_asset_execution.rs" = "7b6276cc9e2046a15802fb8065f11f78091189e74b0a59eeba58850bb0c3fe0b"
+"crates/execution/src/pftl_uniswap_ethereum_verification.rs" = "83607322e3bb9acf5b7ed09ef9f943f56a55b350acf9de339d732d11afa22fff"
+"crates/execution/src/solana_bridge.rs" = "62b30628e3cd93bbb5c3b7ffdaa9a47e787e2e8bb9536358153d881c70bcf852"
 "crates/pftl_uniswap_proofs/src/lib.rs" = "6633d48e60864c7eae135c5445220fc166de57bcbd061f187bb5aead5cae2ad9"
-"crates/pfusdc_proofs/src/lib.rs" = "00f97366d83a4a026f24ec4ea09795e4ae660232b4fc1b15153616430a94c725"
+"crates/pfusdc_proofs/src/lib.rs" = "0af13cf9ba312e96e020dcf3f529211d464cca1c7348d78748a100663bd84556"
 "crates/types/src/external_lane_egress_types.rs" = "161aee4edd3db26e44132276d8e6d9f3b390198119ecc43b79c5dc3ec4c89f07"
 "crates/types/src/root_accounts/address.rs" = "36db5654d138915cec56e15bfe30d722a760bcfb40b7fcc799d7f5193ac33fa2"
-"crates/types/src/solana_bridge.rs" = "41a55fbb1bf9e63e997ae0525c2608e340fa364d50c3bd83f8c5bed849a87f56"
+"crates/types/src/solana_bridge.rs" = "1793f72b4cbbc57dbacc678469ad1cbf7add39ee9b9738cf743e244d6c447971"
 "programs/pfusdc-sol-ingress/src/lib.rs" = "27dd8aa2ee0146e3be61e14d328adba4802cdd8a0b0b6b80039dbae2e0d12c21"
 "solana/pfusdc-vault/src/lib.rs" = "f4c393b9dc82d199de1f2aa6331919e12ecec1225b3e0445312b37091cbb2edc"
 

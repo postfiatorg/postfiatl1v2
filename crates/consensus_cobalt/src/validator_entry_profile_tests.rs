@@ -163,24 +163,26 @@ fn validator_entry_profile_flag_only_withholds_a_new_seat() {
 }
 
 #[test]
-fn validator_entry_profile_missing_or_invalid_flag_input_is_no_flag() {
+fn validator_entry_profile_missing_or_invalid_flag_input_is_pending() {
     for name in [
-        "model_outage_no_artifact_resolves_to_no_flag",
-        "resolve_pin_mismatch_gives_none",
-        "resolve_wrong_schema_gives_none",
-        "resolve_non_shadow_artifact_gives_none",
-        "resolve_absent_operator_gives_none",
-        "resolve_duplicate_operator_gives_none",
-        "resolve_unknown_flag_value_gives_none",
+        "model_outage_resolves_to_pending",
+        "resolve_pin_mismatch_gives_pending",
+        "resolve_wrong_schema_gives_pending",
+        "resolve_non_shadow_artifact_gives_pending",
+        "resolve_absent_operator_gives_pending",
+        "resolve_duplicate_operator_gives_pending",
+        "resolve_unknown_flag_value_gives_pending",
     ] {
-        assert_eq!(run_case(&case(name)), "{\"flag\":\"none\"}", "{name}");
+        assert_eq!(
+            run_case(&case(name)),
+            "{\"flag\":\"unverified_pending\"}",
+            "{name}"
+        );
     }
-    let out: Value = serde_json::from_str(&run_case(&case(
-        "no_flag_input_selects_the_standard_profile",
-    )))
-    .unwrap();
-    assert_eq!(out["profile"], "standard");
-    assert_eq!(out["seat"], "may_take_new_seat");
+    let out: Value =
+        serde_json::from_str(&run_case(&case("missing_input_withholds_new_seat"))).unwrap();
+    assert_eq!(out["profile"], "pending");
+    assert_eq!(out["seat"], "new_seat_withheld");
 }
 
 #[test]
@@ -216,8 +218,8 @@ fn validator_entry_profile_worked_example_and_round_28_counts() {
             _ => {}
         }
     }
-    assert_eq!(flags["legitimacy_score_zero"], 13);
-    assert_eq!(flags["packet_not_established"], 0);
+    assert_eq!(flags["legitimacy_score_zero"], 33);
+    assert_eq!(flags["packet_not_established"], 10);
     let seat = |rule: &str, value: &str| {
         seats
             .get(&(rule.to_owned(), value.to_owned()))
@@ -238,5 +240,37 @@ fn validator_entry_profile_decision_is_marked_shadow_only() {
         if out.get("error").is_none() {
             assert_eq!(out["shadow_only"], true, "{}", case["name"]);
         }
+    }
+}
+
+#[test]
+fn incomplete_clear_cannot_select_standard_or_pass_on_a_verified_domain() {
+    let fixture = case("resolve_valid_clear");
+    for field in [
+        "packet_sha256",
+        "admissibility",
+        "model_classification",
+        "strict_profile_unmet",
+        "evidence_status",
+        "reason_codes",
+        "cited_fields",
+    ] {
+        let mut artifact = fixture["artifact"].clone();
+        artifact["operators"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert_eq!(
+            resolve_flag_input(Some(&artifact), &fixture["expected_pins"], "op-b"),
+            FlagInput::UnverifiedPending,
+            "{field}"
+        );
+    }
+    for flag in ["none", "unverified_pending"] {
+        let mut input = case("interim_rule_verified_domain_meets_without_history");
+        input["operator"]["flag"] = Value::from(flag);
+        let decision: Value = serde_json::from_str(&run_case(&input)).unwrap();
+        assert_eq!(decision["profile"], "pending");
+        assert_eq!(decision["seat"], "new_seat_withheld");
     }
 }

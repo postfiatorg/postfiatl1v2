@@ -4391,8 +4391,8 @@ fn handle_transport_block_vote_line(
                     .read_genesis()
                     .map_err(|e| e.to_string())?;
                 if genesis.validator_profile.is_some() {
-                    if request.prior_qcs.len() > timeout.validators.len() {
-                        return Err("too many profile timeout QCs".into());
+                    if !timeout.permits_ancestry(&request.prior_qcs) {
+                        return Err("invalid profile timeout QC ancestry".into());
                     }
                     let file = BlockTimeoutCertificateFile::from_profile_timeout(
                         timeout.clone(),

@@ -2245,6 +2245,8 @@ pub struct AssetOrchardScanReport {
     pub pool_id: String,
     pub chain_output_count: usize,
     pub encrypted_output_v1_count: usize,
+    #[serde(default)]
+    pub encrypted_output_v2_count: usize,
     pub legacy_output_count: usize,
     pub nonmatching_output_count: usize,
     pub output_commitment: String,

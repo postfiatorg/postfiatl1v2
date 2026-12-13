@@ -3924,6 +3924,20 @@ mod tests {
             .contains("request_id must match"));
     }
 
+    // These fixtures schedule the transition through governance. Normal init
+    // selects the sound circuit from block one and cannot exercise that history.
+    fn init_pre_cutover_service(root: &Path, config: &Config, chain_id: &str) {
+        let genesis_file = root.join("historical-genesis.json");
+        let genesis = postfiat_types::Genesis::try_new_with_validator_count(chain_id, 1).unwrap();
+        atomic_write_private_json(&genesis_file, &json!(genesis)).unwrap();
+        postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+            data_dir: config.data_dir.clone(),
+            node_id: "validator-0".into(),
+            genesis_file,
+        })
+        .unwrap();
+    }
+
     fn schedule_test_sound_circuits(store: &NodeStore, height: u32) {
         schedule_test_amendment(
             store,
@@ -3964,13 +3978,7 @@ mod tests {
     fn atomic_service_rejects_a_stale_swap_at_the_switch() {
         let root = asset_orchard_local_service_test_dir("atomic-switch");
         let config = asset_orchard_local_service_test_config(&root);
-        postfiat_node::init(postfiat_node::InitOptions {
-            data_dir: config.data_dir.clone(),
-            chain_id: "atomic-test".into(),
-            node_id: "validator-0".into(),
-            validator_count: 1,
-        })
-        .unwrap();
+        init_pre_cutover_service(&root, &config, "atomic-test");
         let store = NodeStore::new(&config.data_dir);
         schedule_test_amendment(
             &store,
@@ -4009,13 +4017,7 @@ mod tests {
         for operation in ["issue", "redeem"] {
             let root = asset_orchard_local_service_test_dir("primary_idempotent");
             let config = asset_orchard_local_service_test_config(&root);
-            postfiat_node::init(postfiat_node::InitOptions {
-                data_dir: config.data_dir.clone(),
-                chain_id: "cache-test".into(),
-                node_id: "validator-0".into(),
-                validator_count: 1,
-            })
-            .unwrap();
+            init_pre_cutover_service(&root, &config, "cache-test");
             let store = NodeStore::new(&config.data_dir);
             schedule_test_sound_circuits(&store, 2);
             let circuit = active_asset_orchard_private_egress_circuit_id(false);
@@ -4272,7 +4274,7 @@ mod tests {
             build_and_store_note(&config, &request).expect("build encrypted ingress note");
 
         assert!(wallet_note.get("note").is_some());
-        assert!(encrypted_output.starts_with("5046414f454e4331"));
+        assert!(encrypted_output.starts_with("5046414f454e4332"));
         assert_ne!(
             encrypted_output,
             bytes_to_hex(
@@ -4673,13 +4675,7 @@ mod tests {
     fn asset_orchard_local_service_swap_retry_recovers_cached_response_before_note_selection() {
         let root = asset_orchard_local_service_test_dir("swap_cached_response");
         let config = asset_orchard_local_service_test_config(&root);
-        postfiat_node::init(postfiat_node::InitOptions {
-            data_dir: config.data_dir.clone(),
-            chain_id: "swap-cache".into(),
-            node_id: "validator-0".into(),
-            validator_count: 1,
-        })
-        .unwrap();
+        init_pre_cutover_service(&root, &config, "swap-cache");
         let mut body = asset_orchard_local_service_swap_body(None, None);
         body["request_id"] = Value::String("pnok-fix-recovery-01".to_string());
         let request = parse_swap_action_request(&body).unwrap();
@@ -5143,13 +5139,7 @@ mod tests {
     fn local_readiness_reports_sound_circuits_before_at_and_after_cutover() {
         let root = asset_orchard_local_service_test_dir("sound_circuits_readiness");
         let config = asset_orchard_local_service_test_config(&root);
-        postfiat_node::init(postfiat_node::InitOptions {
-            data_dir: config.data_dir.clone(),
-            chain_id: "postfiat-local-service-test".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init node");
+        init_pre_cutover_service(&root, &config, "postfiat-local-service-test");
         let store = NodeStore::new(&config.data_dir);
 
         // Unset activation height -> pre-cutover circuits.
@@ -5574,13 +5564,7 @@ mod tests {
     fn prover_lifecycle_watcher_dead_request_path_reaches_active_eviction_and_metadata() {
         let root = asset_orchard_local_service_test_dir("watcher_dead_request_path");
         let config = asset_orchard_local_service_test_config(&root);
-        postfiat_node::init(postfiat_node::InitOptions {
-            data_dir: config.data_dir.clone(),
-            chain_id: "postfiat-local-watcher-dead-test".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init node");
+        init_pre_cutover_service(&root, &config, "postfiat-local-watcher-dead-test");
         let store = NodeStore::new(&config.data_dir);
 
         // No watcher thread is ever spawned in this test: every state transition is

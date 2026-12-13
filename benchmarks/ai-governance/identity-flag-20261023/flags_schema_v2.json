@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "postfiat.identity_flag.v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "shadow_only", "round", "pins", "strict_profile_rule", "replay_unreliable", "admissibility_summary", "operators"],
+  "properties": {
+    "schema": {"const": "postfiat.identity_flag.v2"},
+    "shadow_only": {"const": true},
+    "round": {"type": "object", "required": ["round_number"]},
+    "pins": {
+      "type": "object",
+      "required": ["profile_sha256", "prompt_sha256", "response_schema_sha256", "packet_set_sha256", "requests_sha256", "subscorer_sha256", "entry_profile_sha256"],
+      "additionalProperties": {"$ref": "#/$defs/digest"}
+    },
+    "strict_profile_rule": {"const": "interim_domain_only"},
+    "replay_unreliable": {"type": "boolean"},
+    "admissibility_summary": {
+      "type": "object",
+      "required": ["packet_coverage", "counts_by_class", "counts_by_evidence_status", "counts_by_identity_flag"],
+      "properties": {
+        "counts_by_identity_flag": {
+          "type": "object",
+          "required": ["flag", "clear", "unverified_pending"],
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "operators": {"type": "array", "items": {"$ref": "#/$defs/operator"}}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "operator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["validator_id", "packet_sha256", "identity_flag", "evidence_status", "model_classification", "admissibility", "strict_profile_unmet", "cited_fields", "reason_codes"],
+      "properties": {
+        "validator_id": {"type": "string", "minLength": 1},
+        "packet_sha256": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+        "identity_flag": {"enum": ["flag", "clear", "unverified_pending"]},
+        "evidence_status": {"enum": ["verified", "pending_evidence", "stale_input"]},
+        "model_classification": {"enum": ["flag", "clear", null]},
+        "admissibility": {"enum": ["admissible", "divergent", "missing", "truncated", "invalid", "wrong_echo", "stale", "outage"]},
+        "strict_profile_unmet": {"type": "boolean"},
+        "cited_fields": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "reason_codes": {"type": "array", "items": {"enum": ["identity_not_established", "institution_domain_contradiction"]}, "uniqueItems": true}
+      },
+      "if": {"properties": {"admissibility": {"const": "admissible"}}},
+      "then": {
+        "properties": {
+          "packet_sha256": {"$ref": "#/$defs/digest"},
+          "cited_fields": {"minItems": 1},
+          "model_classification": {"enum": ["flag", "clear"]}
+        },
+        "if": {"properties": {"model_classification": {"const": "flag"}}},
+        "then": {"properties": {"identity_flag": {"const": "flag"}, "reason_codes": {"minItems": 1}}},
+        "else": {
+          "properties": {"reason_codes": {"maxItems": 0}},
+          "if": {"properties": {"strict_profile_unmet": {"const": false}}},
+          "then": {"properties": {"identity_flag": {"const": "clear"}, "evidence_status": {"const": "verified"}}},
+          "else": {"properties": {"identity_flag": {"const": "unverified_pending"}, "evidence_status": {"const": "pending_evidence"}}}
+        }
+      },
+      "else": {
+        "properties": {
+          "identity_flag": {"const": "unverified_pending"},
+          "model_classification": {"type": "null"},
+          "evidence_status": {"enum": ["pending_evidence", "stale_input"]},
+          "reason_codes": {"maxItems": 0},
+          "cited_fields": {"maxItems": 0}
+        }
+      }
+    }
+  }
+}

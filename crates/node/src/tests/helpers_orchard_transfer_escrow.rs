@@ -1028,6 +1028,7 @@
             redeemed_exit_claim_root: FastSwapOpaqueHashV1([22; 48]),
             drain_ready: true,
             fenced_policy_epochs: vec![1],
+            handoff: None,
         };
 
         let mut cases = Vec::<(&str, LedgerState)>::new();

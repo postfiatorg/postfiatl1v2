@@ -43,30 +43,7 @@ fn install_committee(
         amendment_file: amendment_file.clone(),
         batch_file: dir.join("unsigned.json"),
     })?;
-    let mut authorizations = Vec::new();
-    for (validator, validator_key_file) in
-        super::consensus_history::write_split_validator_key_files(dir, keys)
-    {
-        let file = dir.join(format!("{validator}-auth.json"));
-        sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-            data_dir: dir.into(),
-            amendment_file: amendment_file.clone(),
-            validator,
-            validator_key_file,
-            proposal_slot: 1,
-            expires_at_height: 4,
-            authorization_file: file.clone(),
-        })?;
-        authorizations.push(file);
-    }
-    let signed_amendment_file = dir.join("signed.json");
-    assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-        data_dir: dir.into(),
-        amendment_file,
-        authorization_files: authorizations,
-        proposal_slot: 1,
-        output_file: signed_amendment_file.clone(),
-    })?;
+    let signed_amendment_file = sign_amendment(dir, keys, amendment_file, 1)?;
     let batch_file = dir.join("bootstrap.json");
     assemble_signed_fastpay_recovery_governance_bootstrap(
         SignedFastPayRecoveryGovernanceBootstrapOptions {
@@ -84,6 +61,39 @@ fn install_committee(
     })?;
     assert!(receipts[0].accepted, "{receipts:?}");
     Ok(committee)
+}
+
+fn sign_amendment(
+    dir: &Path,
+    keys: &ValidatorKeyFile,
+    amendment_file: PathBuf,
+    proposal_slot: u64,
+) -> io::Result<PathBuf> {
+    let mut authorizations = Vec::new();
+    for (validator, validator_key_file) in
+        super::consensus_history::write_split_validator_key_files(dir, keys)
+    {
+        let file = dir.join(format!("{validator}-auth.json"));
+        sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+            data_dir: dir.into(),
+            amendment_file: amendment_file.clone(),
+            validator,
+            validator_key_file,
+            proposal_slot,
+            expires_at_height: proposal_slot + 3,
+            authorization_file: file.clone(),
+        })?;
+        authorizations.push(file);
+    }
+    let signed_amendment_file = dir.join("signed.json");
+    assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+        data_dir: dir.into(),
+        amendment_file,
+        authorization_files: authorizations,
+        proposal_slot,
+        output_file: signed_amendment_file.clone(),
+    })?;
+    Ok(signed_amendment_file)
 }
 
 fn payment(
@@ -947,4 +957,79 @@ fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Resu
     .unwrap_err();
     assert!(error.to_string().contains(OMITTED), "{error}");
     forget_parents(&[&requester, &proposer])
+}
+
+#[test]
+fn fastpay_late_unwrap_through_governance_mempool_commit_and_replay() -> io::Result<()> {
+    let f = fixture()?;
+    let dir = &f.dir;
+    let mut cert = f.reversed_unwrap;
+    cert.canonicalize_votes();
+    let recipient = cert.order.to_address.clone();
+    let amount = cert.order.amount;
+    let close = cert.order.recovery.recovery_closes_at_height;
+    let tx = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Unwrap(cert),
+        },
+    };
+    let validators = local_validator_ids(6)?;
+    let amendment_file = dir.join("redemption.json");
+    ratify_governance(RatifyGovernanceOptions {
+        data_dir: dir.clone(),
+        validators: validators.clone(),
+        support: validators,
+        kind: GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT.into(),
+        value: (close + 1) as u32,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: amendment_file.clone(),
+    })?;
+    let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE))?;
+    let signed = sign_amendment(dir, &keys, amendment_file, f.store.read_chain_tip()?.height + 1)?;
+    let batch_file = dir.join("activate.json");
+    create_governance_batch(GovernanceBatchOptions {
+        data_dir: dir.clone(),
+        amendment_file: Some(signed),
+        registry_update_file: None,
+        batch_file: batch_file.clone(),
+    })?;
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: dir.clone(), batch_file, certificate_file: None,
+    })?;
+    assert!(receipts[0].accepted, "{receipts:?}");
+    while f.store.read_chain_tip()?.height + 1 < close {
+        apply_block(dir, &transfer_batch(dir, "advance")?, None, false)?;
+    }
+    let error = admit_fastlane_primary_to_mempool(dir, tx.clone()).unwrap_err();
+    assert!(error.to_string().contains("Expired"), "{error}");
+    apply_block(dir, &transfer_batch(dir, "close")?, None, false)?;
+    // At the last pre-activation tip, new attestations must already
+    // reserve against the rules of the first possible decision block.
+    let other = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+        order: f.other.order,
+        owner_pubkey_hex: f.other.owner_pubkey_hex,
+        owner_signature_hex: f.other.owner_signature_hex,
+    });
+    let options = NodeOptions { data_dir: dir.clone() };
+    let attestation = owned_cancel_attest_v3_typed(options.clone(), other, "validator-0")?;
+    let key = &keys.validators[0].public_key_hex;
+    assert!(postfiat_execution::verify_fastpay_cancel_reservation(&attestation, key));
+    assert!(!postfiat_execution::verify_fastpay_cancel_attestation_v1(&attestation, key));
+
+    let receipt = super::fastpay_payment_safety::commit_fastlane_primary_for_test(
+        dir, "late-unwrap", tx.clone(),
+    );
+    assert_eq!(receipt.code, "fastpay_recovery_confirmed", "{receipt:?}");
+    assert_eq!((receipt.fee_charged, receipt.fee_burned), (1, 1));
+    assert!(fastlane_primary_receipt_is_success(&tx.operation, &receipt));
+    assert_eq!(f.store.read_ledger()?.account(&recipient).unwrap().balance, amount);
+    assert!(admit_fastlane_primary_to_mempool(dir, tx.clone()).is_err());
+    apply_block(dir, &transfer_batch(dir, "prune")?, None, false)?;
+    assert!(f.store.read_ledger()?.fastpay_version_fences.is_empty());
+    assert!(admit_fastlane_primary_to_mempool(dir, tx).is_err());
+    verify_blocks(options.clone())?;
+    verify_state(options)?;
+    Ok(())
 }

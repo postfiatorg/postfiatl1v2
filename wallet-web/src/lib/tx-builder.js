@@ -489,7 +489,10 @@ export class TxBuilder {
       currentHeight = Math.max(rawCommitteeHeight, rawStatusHeight);
       compactFilings = rawActivation != null && statusNext >= rawActivation;
     }
-    if (currentHeight <= Number(recovery.expires_at_height)) {
+    // Admission evaluates the next block. A certificate can target the
+    // first recovery block as soon as the tip reaches expiry.
+    if (currentHeight < Number(recovery.expires_at_height)
+      || (!certificate && currentHeight === Number(recovery.expires_at_height))) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
         pending,
@@ -513,7 +516,9 @@ export class TxBuilder {
         );
       }
     };
-    if (certificate && currentHeight < Number(recovery.recovery_closes_at_height)) {
+    // Never request cancellation of a payment for which we hold a certificate.
+    // A historical node can refuse a late filing. Keep it pending for retry.
+    if (certificate && status?.status !== 'certificate_revealed') {
       const reveal = {
         operation: {
           kind: 'fast_pay_recovery_reveal',
@@ -548,6 +553,9 @@ export class TxBuilder {
       }
       const txId = submittedId(wasm, 'fastlane_primary', filingJson, submit.result);
       const receipt = await this.pollReceipt(txId, 30000);
+      if (receipt?.code === 'fastpay_recovery_confirmed' && hasAcceptedReceipt('decision', receipt, txId)) {
+        return { status: 'confirmed_by_recovery', recovery_status: status, receipt };
+      }
       if (!hasAcceptedReceipt('reveal', receipt, txId)) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal was not accepted: ${receipt?.code || 'unknown'}`,
@@ -564,6 +572,14 @@ export class TxBuilder {
     const submittedAtHeight = currentHeight + 1;
     if (!Number.isSafeInteger(submittedAtHeight)) {
       throw new Error('FastPay recovery decision height overflow');
+    }
+    if (status?.status === 'certificate_revealed' && submittedAtHeight < Number(recovery.recovery_closes_at_height)) {
+      return {
+        status: 'certificate_revealed',
+        recovery_status: status,
+        receipt: null,
+        next_action_height: recovery.recovery_closes_at_height,
+      };
     }
     const decision = {
       operation: {

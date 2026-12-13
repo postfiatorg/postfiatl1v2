@@ -1,4 +1,4 @@
-//! Strict entry profile rule module (Z2 step 3), `postfiat.validator_entry_profile.v1`.
+//! Strict entry profile rule module (Z2 step 3), `postfiat.validator_entry_profile.v2`.
 //!
 //! A pure, deterministic, integer-only rule module. It decides which entry
 //! profile applies to one operator in one round, and whether the operator may
@@ -12,14 +12,8 @@
 //! - A round is clean for an operator when it is present in that round's frozen
 //!   final scores, its domain was verified, and its final score is at or above
 //!   the round's cutoff. This is the proposed default, pending its decision line.
-//! - `identity_flag` is `flag` only when an admissible model classification is
-//!   `flag` and the strict profile is not met; otherwise `clear`.
-//! - `resolve_flag_input` gives `none` for a missing artifact, a wrong schema, a
-//!   non-shadow artifact, a pin mismatch, an absent or duplicated operator, or
-//!   an unknown flag value.
-//! - A flag input of `none` or `clear` selects the standard profile, and `flag`
-//!   selects the strict one. A flag never removes an incumbent and only
-//!   withholds a new seat.
+//! - Unavailable evidence withholds a simulated new seat even if the
+//!   domain check passes. Domain evidence never suppresses a model flag.
 //!
 //! The module is `SHADOW_ONLY`. No consensus path calls it, and the existing
 //! admission policy (`validator_admission_policy.rs`) is unchanged. Step 4 of
@@ -30,13 +24,13 @@
 
 use serde_json::Value;
 
-pub const VALIDATOR_ENTRY_PROFILE_SCHEMA: &str = "postfiat.validator_entry_profile.v1";
-pub const VALIDATOR_ENTRY_PROFILE_VERSION: u32 = 1;
+pub const VALIDATOR_ENTRY_PROFILE_SCHEMA: &str = "postfiat.validator_entry_profile.v2";
+pub const VALIDATOR_ENTRY_PROFILE_VERSION: u32 = 2;
 pub const VALIDATOR_ENTRY_PROFILE_DECISION_SCHEMA: &str =
-    "postfiat.validator_entry_profile.decision.v1";
+    "postfiat.validator_entry_profile.decision.v2";
 pub const VALIDATOR_ENTRY_PROFILE_PARAMETERS_SCHEMA: &str =
     "postfiat.validator_entry_profile.parameters.v1";
-pub const IDENTITY_FLAG_ARTIFACT_SCHEMA: &str = "postfiat.identity_flag.v1";
+pub const IDENTITY_FLAG_ARTIFACT_SCHEMA: &str = "postfiat.identity_flag.v2";
 
 /// A refused input; the payload is a stable error code shared with the mirror.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +83,7 @@ pub struct StrictProfileInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlagInput {
-    None,
+    UnverifiedPending,
     Clear,
     Flag,
 }
@@ -97,7 +91,7 @@ pub enum FlagInput {
 impl FlagInput {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::None => "none",
+            Self::UnverifiedPending => "unverified_pending",
             Self::Clear => "clear",
             Self::Flag => "flag",
         }
@@ -112,20 +106,7 @@ pub enum ModelClassification {
     Flag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentityFlag {
-    Clear,
-    Flag,
-}
-
-impl IdentityFlag {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Clear => "clear",
-            Self::Flag => "flag",
-        }
-    }
-}
+pub type IdentityFlag = FlagInput;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorRound {
@@ -137,6 +118,7 @@ pub struct OperatorRound {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
+    Pending,
     Standard,
     Strict,
 }
@@ -170,6 +152,7 @@ impl EntryProfileDecision {
         push_canonical_json_string(
             &mut out,
             match self.profile {
+                Profile::Pending => "pending",
                 Profile::Standard => "standard",
                 Profile::Strict => "strict",
             },
@@ -254,32 +237,76 @@ pub fn meets_strict_profile(
     }
 }
 
-/// The spec's flag rule: an admissible model `flag` and an unmet strict profile.
+/// Only complete evidence can clear a shadow review.
 pub fn identity_flag(model: ModelClassification, strict_profile_met: bool) -> IdentityFlag {
-    if model == ModelClassification::Flag && !strict_profile_met {
-        IdentityFlag::Flag
-    } else {
-        IdentityFlag::Clear
+    match model {
+        ModelClassification::Flag => IdentityFlag::Flag,
+        ModelClassification::Clear if strict_profile_met => IdentityFlag::Clear,
+        _ => IdentityFlag::UnverifiedPending,
     }
 }
 
-/// Step 3's flag input from a flags artifact. Any defect gives `none`.
+const REQUIRED_PINS: &[&str] = &[
+    "profile_sha256",
+    "prompt_sha256",
+    "response_schema_sha256",
+    "packet_set_sha256",
+    "requests_sha256",
+    "subscorer_sha256",
+    "entry_profile_sha256",
+];
+const CITED_FIELDS: &[&str] = &[
+    "activities",
+    "business_summary",
+    "claimed_domain_and_official_urls",
+    "estimated_public_profile_size",
+    "evidence",
+    "public_identity",
+    "public_x_handle",
+    "region_of_incorporation_and_operations",
+    "uncertainty_and_conflicts",
+    "validator_coordinates",
+];
+const REASON_CODES: &[&str] = &[
+    "identity_not_established",
+    "institution_domain_contradiction",
+];
+
+fn valid_codes(value: &Value, allowed: &[&str]) -> bool {
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| allowed.contains(&s)))
+        && items
+            .windows(2)
+            .all(|pair| pair[0].as_str() < pair[1].as_str())
+}
+
+/// Reject legacy artifacts and inconsistent clearance claims.
 pub fn resolve_flag_input(
     artifact: Option<&Value>,
     expected_pins: &Value,
     validator_id: &str,
 ) -> FlagInput {
     let Some(artifact) = artifact.and_then(Value::as_object) else {
-        return FlagInput::None;
+        return FlagInput::UnverifiedPending;
     };
-    if artifact.get("schema").and_then(Value::as_str) != Some(IDENTITY_FLAG_ARTIFACT_SCHEMA)
+    if validator_id.is_empty()
+        || expected_pins.as_object().is_none_or(|p| {
+            REQUIRED_PINS.iter().any(|key| !p.contains_key(*key))
+                || p.values().any(|v| !v.as_str().is_some_and(is_hex64))
+        })
+        || artifact.get("schema").and_then(Value::as_str) != Some(IDENTITY_FLAG_ARTIFACT_SCHEMA)
         || artifact.get("shadow_only") != Some(&Value::Bool(true))
         || artifact.get("pins") != Some(expected_pins)
     {
-        return FlagInput::None;
+        return FlagInput::UnverifiedPending;
     }
     let Some(operators) = artifact.get("operators").and_then(Value::as_array) else {
-        return FlagInput::None;
+        return FlagInput::UnverifiedPending;
     };
     let mut matches = operators.iter().filter(|row| {
         row.as_object()
@@ -288,12 +315,30 @@ pub fn resolve_flag_input(
             == Some(validator_id)
     });
     let (Some(only), None) = (matches.next(), matches.next()) else {
-        return FlagInput::None;
+        return FlagInput::UnverifiedPending;
     };
-    match only.get("identity_flag").and_then(Value::as_str) {
-        Some("clear") => FlagInput::Clear,
-        Some("flag") => FlagInput::Flag,
-        _ => FlagInput::None,
+    if only["admissibility"] != "admissible"
+        || !only["packet_sha256"].as_str().is_some_and(is_hex64)
+        || !valid_codes(&only["cited_fields"], CITED_FIELDS)
+    {
+        return FlagInput::UnverifiedPending;
+    }
+    match only["identity_flag"].as_str() {
+        Some("clear")
+            if only["model_classification"] == "clear"
+                && only["strict_profile_unmet"] == false
+                && only["evidence_status"] == "verified"
+                && only["reason_codes"].as_array().is_some_and(Vec::is_empty) =>
+        {
+            FlagInput::Clear
+        }
+        Some("flag")
+            if only["model_classification"] == "flag"
+                && valid_codes(&only["reason_codes"], REASON_CODES) =>
+        {
+            FlagInput::Flag
+        }
+        _ => FlagInput::UnverifiedPending,
     }
 }
 
@@ -305,20 +350,18 @@ pub fn evaluate(
     let clean_rounds =
         consecutive_clean_rounds(&operator.strict.history, operator.strict.current_round);
     let met = meets_strict_profile(parameters, &operator.strict);
-    let profile = if operator.flag == FlagInput::Flag {
-        Profile::Strict
-    } else {
-        Profile::Standard
+    let (profile, reason) = match operator.flag {
+        FlagInput::Clear if operator.strict.domain_verified => {
+            (Profile::Standard, "flag_clear_standard_profile")
+        }
+        FlagInput::Flag => (Profile::Strict, "flag_selects_strict_profile"),
+        _ => (Profile::Pending, "unverified_pending"),
     };
-    let mut reasons = vec![match operator.flag {
-        FlagInput::None => "no_flag_input_standard_profile",
-        FlagInput::Clear => "flag_clear_standard_profile",
-        FlagInput::Flag => "flag_selects_strict_profile",
-    }];
+    let mut reasons = vec![reason];
     let seat = if operator.incumbent {
         reasons.push("incumbent_keeps_seat");
         Seat::KeepsSeat
-    } else if profile == Profile::Standard || met {
+    } else if profile == Profile::Standard || (profile == Profile::Strict && met) {
         Seat::MayTakeNewSeat
     } else {
         Seat::NewSeatWithheld
@@ -470,10 +513,14 @@ pub fn parse_operator(value: &Value) -> Result<OperatorRound, EntryProfileError>
         value.get("domain_verified"),
         "operator_domain_verified_invalid",
     )?;
-    let flag = match value.get("flag").and_then(Value::as_str) {
-        Some("none") => FlagInput::None,
-        Some("clear") => FlagInput::Clear,
-        Some("flag") => FlagInput::Flag,
+    let flag = match value.get("flag").unwrap_or(&Value::Null) {
+        Value::Null => FlagInput::UnverifiedPending,
+        Value::String(flag) => match flag.as_str() {
+            "none" | "unverified_pending" => FlagInput::UnverifiedPending,
+            "clear" => FlagInput::Clear,
+            "flag" => FlagInput::Flag,
+            _ => return Err(EntryProfileError("operator_flag_unsupported")),
+        },
         _ => return Err(EntryProfileError("operator_flag_unsupported")),
     };
     let history = parse_history(value.get("history"), current_round)?;
@@ -490,6 +537,9 @@ pub fn parse_operator(value: &Value) -> Result<OperatorRound, EntryProfileError>
 }
 
 pub fn parse_model_classification(value: &Value) -> Result<ModelClassification, EntryProfileError> {
+    if value.is_null() {
+        return Ok(ModelClassification::None);
+    }
     match value.as_str() {
         Some("none") => Ok(ModelClassification::None),
         Some("clear") => Ok(ModelClassification::Clear),

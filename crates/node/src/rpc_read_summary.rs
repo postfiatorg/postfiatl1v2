@@ -164,8 +164,8 @@ fn build_rpc_read_summary(
             postfiat_types::orchard_deposit_binding_v1_activation_height(genesis, governance),
         orchard_ingress_binding_v1_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
-        asset_orchard_sound_circuits_v1_activation_height: governance
-            .asset_orchard_sound_circuits_v1_activation_height(),
+        asset_orchard_sound_circuits_v1_activation_height:
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         active_nav_profiles: active_nav_profile_statuses(ledger)?,
         // The registry this commit writes: `validator_registry.json` mirrors
         // it only after the commit, and a key rotation reaches the health

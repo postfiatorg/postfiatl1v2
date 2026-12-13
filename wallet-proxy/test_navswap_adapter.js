@@ -601,7 +601,7 @@ async function testShieldedNavswapSwapGateRequiresFreshOpaqueAction() {
         asset_id: 'aa'.repeat(48),
         amount: 7,
         output_commitment: 'bb'.repeat(32),
-        encrypted_output: `5046414f454e4331${'00'.repeat(64)}`,
+        encrypted_output: `5046414f454e4332${'00'.repeat(64)}`,
         burn_transaction: {
           unsigned: {
             source: 'pf0123456789abcdef0123456789abcdef01234567',

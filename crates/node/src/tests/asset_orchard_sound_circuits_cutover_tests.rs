@@ -2748,12 +2748,11 @@ fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce
 #[test]
 fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_way() {
     let data_dir = unique_test_dir("postfiat-sound-circuits-v1-gov");
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-sound-circuits-v1-gov".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 3,
-    })
+    lifecycle_queries::init_with_genesis(
+        data_dir.clone(),
+        "validator-0".to_string(),
+        pre_cutover_orchard_genesis("postfiat-sound-circuits-v1-gov", 3),
+    )
     .expect("init node");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("genesis");
@@ -2985,6 +2984,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         .expect("build two-amendment bad batch");
         let guard_err =
             crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+                &genesis,
                 &gov_at_500,
                 &two_bad_batch,
             )
@@ -3032,6 +3032,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
     )
     .expect("build two-amendment earlier pair");
     crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+        &genesis,
         &gov_at_500,
         &two_good_batch,
     )
@@ -3435,7 +3436,7 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
 
     // 1. Deriving prewarm from an already-read StatusReport adds zero DB opens.
     let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
-    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&report));
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&report));
     let mut zero_activation = report.clone();
     zero_activation.asset_orchard_sound_circuits_v1_activation_height = Some(0);
     assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&zero_activation));
@@ -3460,9 +3461,9 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
         sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
             .expect("sound circuits state");
     let after_unleased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
-    assert_eq!(activation_height, None);
+    assert_eq!(activation_height, Some(1));
     assert_eq!(next_height, 2);
-    assert!(!active);
+    assert!(active);
     assert_eq!(
         after_unleased.saturating_delta(before).database_opens,
         1,
@@ -3477,7 +3478,7 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
     let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
     let _ = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
         .expect("leased sound circuits state");
-    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys(
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &data_dir
     ));
     let after_leased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
@@ -3489,4 +3490,57 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
     );
 
     fs::remove_dir_all(&data_dir).expect("cleanup");
+}
+
+#[test]
+fn orchard_new_chain_enforces_cutovers_and_mixed_block_budget_before_verification() {
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    let governance = genesis.initial_governance();
+    let compat = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(compat.orchard_ingress_binding_v1_active(1));
+    assert!(compat.asset_orchard_sound_circuits_v1_active(1));
+    let native = ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
+        action_json: String::new(),
+    });
+    let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: String::new(),
+    });
+    let mut actions = vec![native.clone(); 8];
+    actions.extend(vec![swap; 4]);
+    let mut batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    assert!(!batch.atomic);
+    verify_shielded_action_batch_id(&genesis, &batch).unwrap();
+    batch.actions.push(native);
+    let error = verify_shielded_action_batch_id(&genesis, &batch).unwrap_err();
+    assert_eq!(error.to_string(), "orchard_block_verification_budget_exceeded");
+    batch.atomic = true;
+    assert!(consensus_artifacts::check_orchard_block_budget(&genesis, &batch).is_err());
+    let historical = Genesis::new("postfiat-local");
+    consensus_artifacts::check_orchard_block_budget(&historical, &batch).unwrap();
+}
+
+#[test]
+fn orchard_root_fifo_prunes_only_expired_anchors() {
+    let mut pool = OrchardPoolState::empty(ASSET_ORCHARD_POOL_ID_V1);
+    let cap = crate::lifecycle_queries::DEFAULT_ORCHARD_ROOT_RETENTION;
+    for i in 0..=cap {
+        pool.root_history.push(OrchardRootRecord { root: i.to_string(), output_count: i });
+    }
+    pool.accepted_anchors = vec!["0".to_owned(), "1".to_owned()];
+    retain_recent_orchard_roots(&mut pool, cap as usize);
+    assert_eq!(pool.root_history.len(), cap as usize);
+    assert_eq!(pool.root_history[0].output_count, 1);
+    assert_eq!(pool.root_history.last().unwrap().output_count, cap);
+    assert_eq!(pool.accepted_anchors, ["1"]);
+    assert!(!orchard_anchor_is_retained_for_apply(&pool, "0").unwrap());
+}
+
+#[test]
+fn orchard_native_output_ovk_survives_reopen() {
+    let dir = std::env::temp_dir().join(format!("orchard-ovk-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let first = native_output_ovk(&dir).unwrap();
+    let second = native_output_ovk(&dir).unwrap();
+    assert!(*first == *second);
+    std::fs::remove_dir_all(dir).unwrap();
 }

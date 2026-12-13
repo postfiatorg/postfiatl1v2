@@ -624,6 +624,7 @@ impl FastSwapValidatorServiceV1 {
                     .ok_or_else(|| invalid_data("applied asset control is missing effects"))?,
             }
         } else {
+            self.ensure_lane_input_open()?;
             postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
                 &self.state,
                 self.account_ledger.as_deref(),
@@ -1586,6 +1587,7 @@ impl FastSwapValidatorServiceV1 {
             }
             existing
         } else {
+            self.ensure_lane_input_open()?;
             let effects = postfiat_execution::fastswap_bridge::validate_fastlane_exit_at_height(
                 &self.state,
                 self.account_ledger.as_deref(),
@@ -1645,6 +1647,21 @@ impl FastSwapValidatorServiceV1 {
             drain_ready: fastlane_checkpoint_drain_ready(&self.state),
             rotation_ready: fastlane_checkpoint_rotation_ready(&self.state),
         })
+    }
+
+    // Exit creation and issuer operations also consume live objects. Once
+    // the final policy is fenced only retries and in-flight work may finish.
+    fn ensure_lane_input_open(&self) -> io::Result<()> {
+        if !self.state.policy_snapshots.is_empty()
+            && self
+                .state
+                .policy_snapshots
+                .values()
+                .all(|policy| self.state.prepare_fences.contains_key(&policy.policy_epoch))
+        {
+            return Err(invalid_input("FastSwap committee fenced for handoff"));
+        }
+        Ok(())
     }
 
     fn ensure_active(&self) -> io::Result<()> {
@@ -1874,6 +1891,9 @@ fn verify_migrated_committee_base(
         committee,
         &ledger.fastswap_policy_snapshots,
     )?;
+    if previous_checkpoint.handoff.is_some() {
+        return verify_handoff_base(state, ledger, &previous_checkpoint);
+    }
     let candidate = build_fastlane_checkpoint(state, ledger, Some(previous_checkpoint_id), 0)
         .map_err(|error| {
             invalid_data(&format!(
@@ -1885,6 +1905,22 @@ fn verify_migrated_committee_base(
     {
         return Err(invalid_data(
             "FastSwap migration base does not match the anchored drain checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+// Compare the frozen base with its signed preimages. A redemption after
+// anchoring must never change the base or make a restart fail.
+fn verify_handoff_base(
+    base: &FastLaneStateV1,
+    ledger: &LedgerState,
+    checkpoint: &postfiat_types::FastLaneCheckpointV1,
+) -> io::Result<()> {
+    let expected = committee_migration::handoff_base(checkpoint, &base.committee, ledger)?;
+    if *base != expected {
+        return Err(invalid_data(
+            "FastSwap migration base differs from the anchored handoff",
         ));
     }
     Ok(())
@@ -1910,6 +1946,9 @@ fn verify_migrated_base_at_open(
         // epoch 2 without an epoch-1 fence for the new policy epoch.
         &base.policy_snapshots.values().cloned().collect::<Vec<_>>(),
     )?;
+    if previous_checkpoint.handoff.is_some() {
+        return verify_handoff_base(base, ledger, &previous_checkpoint);
+    }
     let mut drain_view = LedgerState::empty();
     drain_view.fast_lane_reserves =
         postfiat_types::ledger_vec(previous_checkpoint.live_object_totals.clone());
@@ -1959,12 +1998,20 @@ fn migrated_base_drain_checkpoint(
         .ok_or_else(|| invalid_data("FastSwap migration drain checkpoint is absent or invalid"))?;
     let mut expected_fences = drained_policies
         .iter()
+        .filter(|policy| {
+            previous_checkpoint.handoff.is_none()
+                || previous_checkpoint
+                    .active_policy_hashes
+                    .binary_search(&policy.policy_hash)
+                    .is_ok()
+        })
         .map(|policy| policy.policy_epoch)
         .collect::<Vec<_>>();
     expected_fences.sort_unstable();
     expected_fences.dedup();
     if !previous_checkpoint.drain_ready
-        || !previous_checkpoint.exit_claim_totals.is_empty()
+        || (previous_checkpoint.handoff.is_none()
+            && !previous_checkpoint.exit_claim_totals.is_empty())
         || previous_checkpoint.fenced_policy_epochs != expected_fences
         || !expected_fences.iter().all(|policy_epoch| {
             ledger.fast_lane_prepare_fences.iter().any(|fence| {
@@ -3380,8 +3427,11 @@ mod tests {
                 },
             )
             .collect();
-        let checkpoint =
+        // Replay the historical root-only migration independently of the
+        // handoff cases in fastswap_committee_migration_tests.
+        let mut checkpoint =
             build_fastlane_checkpoint(&old_state, &ledger, None, 0).expect("drain checkpoint");
+        checkpoint.handoff = None;
         assert!(checkpoint.drain_ready);
         let votes = fixture
             .committee
@@ -4567,6 +4617,24 @@ mod tests {
             110,
         )
         .expect("restart");
+        let policy_epoch = restarted
+            .state
+            .policy_snapshots
+            .values()
+            .next()
+            .unwrap()
+            .policy_epoch;
+        restarted
+            .store
+            .persist_prepare_fence(&mut restarted.state, 1, policy_epoch, 110)
+            .unwrap();
+        let mut late = signed.clone();
+        late.intent.nonce[0] ^= 1;
+        assert!(restarted
+            .exit(&late)
+            .unwrap_err()
+            .to_string()
+            .contains("fenced for handoff"));
         let repeated = restarted.exit(&signed).expect("idempotent exit");
         assert_eq!(
             repeated.signing_bytes().expect("repeated bytes"),

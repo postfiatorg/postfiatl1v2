@@ -372,6 +372,7 @@ fn nav_asset_lifecycle_finalizes_mints_redeems_and_halts() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -817,6 +818,7 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         6,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -1463,6 +1465,7 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         4,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -3752,6 +3755,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         8,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: issuer.clone(),
             asset_id: nav_asset_id.clone(),
@@ -3896,6 +3900,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         12,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: issuer.clone(),
             asset_id: nav_asset_id.clone(),
@@ -4368,6 +4373,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         1,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: operator.clone(),
             asset_id: native_nav_asset_id.clone(),
@@ -7839,6 +7845,7 @@ fn primary_redeem_source_fixture(source_mode: bool) {
         &operator,
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer.clone(),
             submitter: operator.clone(),
             asset_id: native_nav_asset_id.clone(),
@@ -8466,6 +8473,7 @@ fn ar01_pfusdc_reserve_account_identity_and_balance_matches_production_fixture()
             .expect("pfUSDC source root from finalized bucket");
     let reserve_packet_hash = "f6".repeat(48);
     let reserve_operation = NavReserveSubmitOperation {
+        source_provenance: Vec::new(),
         issuer: issuer.clone(),
         submitter: issuer.clone(),
         asset_id: asset_id.clone(),
@@ -8958,6 +8966,7 @@ fn ar06_duplicate_submission_returns_typed_admission_or_finalized_rejection() {
 
     let packet_hash = "d6".repeat(48);
     let reserve_operation = NavReserveSubmitOperation {
+        source_provenance: Vec::new(),
         issuer: issuer.clone(),
         submitter: issuer.clone(),
         asset_id: asset_id.clone(),
@@ -9237,6 +9246,7 @@ fn ar07_reserve_fixture() -> Ar07ReserveFixture {
     )
     .expect("decode AR-07 public values");
     let operation = NavReserveSubmitOperation {
+        source_provenance: Vec::new(),
         issuer,
         submitter: operator.clone(),
         asset_id,

@@ -86,13 +86,11 @@ fn signed_offer_prune(
 #[test]
 fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
     let dir = review_test_dir("ratify");
-    init(InitOptions {
-        data_dir: dir.clone(),
-        chain_id: "postfiat-train-a-ratify".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 1,
-    })
-    .expect("initialize store");
+    let mut genesis = Genesis::for_new_chain("postfiat-train-a-ratify", 1);
+    // Let governance activate sound circuits at height 10 on this pre-cutover chain.
+    genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+    init_with_genesis(dir.clone(), "validator-0".to_string(), genesis)
+        .expect("initialize store");
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().expect("read genesis");
     let ratify = |kind: &str, value: u32, file: &str| {
@@ -115,6 +113,7 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
     ] {
@@ -165,6 +164,9 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             }
             postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => {
                 compatibility.fastpay_recovery_v2_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT => {
+                compatibility.fastpay_redemption_v1_active(height)
             }
             _ => compatibility.asset_gate_v1_active(height),
         };

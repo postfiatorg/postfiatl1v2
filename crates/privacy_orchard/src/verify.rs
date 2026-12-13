@@ -2133,6 +2133,7 @@ pub fn cached_orchard_verifying_key() -> &'static VerifyingKey {
     ORCHARD_VERIFYING_KEY.get_or_init(VerifyingKey::build)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn orchard_build_output_action(
     domain: &OrchardAuthorizingDomain,
     pool_id: impl Into<String>,
@@ -2141,6 +2142,7 @@ pub fn orchard_build_output_action(
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
+    ovk: &[u8; 32],
 ) -> Result<OrchardShieldedAction, OrchardVerificationError> {
     orchard_build_output_action_with_external_binding(
         domain,
@@ -2150,6 +2152,7 @@ pub fn orchard_build_output_action(
         recipient_address_raw_hex,
         value,
         memo,
+        ovk,
         None,
     )
 }
@@ -2163,6 +2166,7 @@ pub fn orchard_build_output_action_with_external_binding(
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
+    ovk: &[u8; 32],
     external_binding_hash: Option<&str>,
 ) -> Result<OrchardShieldedAction, OrchardVerificationError> {
     orchard_build_output_action_with_external_binding_rng(
@@ -2173,6 +2177,7 @@ pub fn orchard_build_output_action_with_external_binding(
         recipient_address_raw_hex,
         value,
         memo,
+        Some(ovk),
         |_| Ok(external_binding_hash.map(str::to_string)),
         OsRng,
         OsRng,
@@ -2194,6 +2199,7 @@ pub fn orchard_build_output_action_with_funding_binding<F>(
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
+    ovk: &[u8; 32],
     bind: F,
 ) -> Result<OrchardShieldedAction, OrchardVerificationError>
 where
@@ -2207,6 +2213,7 @@ where
         recipient_address_raw_hex,
         value,
         memo,
+        Some(ovk),
         |funding_binding| bind(funding_binding).map(Some),
         OsRng,
         OsRng,
@@ -2241,6 +2248,7 @@ pub fn orchard_build_output_action_test_vector(
         recipient_address_raw_hex,
         value,
         memo,
+        None, // preserve historical deterministic vectors
         |_| Ok(external_binding_hash.map(str::to_string)),
         StdRng::from_seed(build_seed),
         StdRng::from_seed(proof_seed),
@@ -2257,6 +2265,7 @@ fn orchard_build_output_action_with_external_binding_rng<Bind, BuildRng, ProofRn
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
+    ovk: Option<&[u8; 32]>,
     external_binding: Bind,
     mut build_rng: BuildRng,
     mut proof_rng: ProofRng,
@@ -2283,7 +2292,12 @@ where
     let recipient = orchard_address_from_raw_hex(recipient_address_raw_hex)?;
     let mut builder = Builder::new(BundleType::DEFAULT, anchor.to_orchard()?);
     builder
-        .add_output(None, recipient, NoteValue::from_raw(value), memo)
+        .add_output(
+            ovk.copied().map(Into::into),
+            recipient,
+            NoteValue::from_raw(value),
+            memo,
+        )
         .map_err(|error| OrchardVerificationError::new("add_output_failed", error.to_string()))?;
 
     let (unsigned_bundle, _) = builder
@@ -2358,6 +2372,7 @@ pub fn orchard_build_spend_action(
     }
     let spending_key = orchard_spending_key_from_bytes(&spending_key_bytes)?;
     let full_viewing_key = FullViewingKey::from(&spending_key);
+    let ovk = full_viewing_key.to_ovk(Scope::External);
     let spend_authorizing_key = SpendAuthorizingKey::from(&spending_key);
     let note = orchard_note_from_spend_note(spend_note)?;
     let merkle_path = orchard_merkle_path_from_spend_note(spend_note)?;
@@ -2400,7 +2415,12 @@ pub fn orchard_build_spend_action(
         .add_spend(full_viewing_key, note, merkle_path)
         .map_err(|error| OrchardVerificationError::new("add_spend_failed", error.to_string()))?;
     builder
-        .add_output(None, recipient, NoteValue::from_raw(recipient_value), memo)
+        .add_output(
+            Some(ovk.clone()),
+            recipient,
+            NoteValue::from_raw(recipient_value),
+            memo,
+        )
         .map_err(|error| OrchardVerificationError::new("add_output_failed", error.to_string()))?;
     if change_value > 0 {
         let change_address = orchard_address_from_raw_hex(change_address_raw_hex.ok_or_else(|| {
@@ -2411,7 +2431,7 @@ pub fn orchard_build_spend_action(
         })?)?;
         builder
             .add_output(
-                None,
+                Some(ovk),
                 change_address,
                 NoteValue::from_raw(change_value),
                 [0u8; ORCHARD_MEMO_BYTES],
@@ -2495,6 +2515,7 @@ pub fn orchard_build_withdraw_action(
 
     let spending_key = orchard_spending_key_from_bytes(&spending_key_bytes)?;
     let full_viewing_key = FullViewingKey::from(&spending_key);
+    let ovk = full_viewing_key.to_ovk(Scope::External);
     let spend_authorizing_key = SpendAuthorizingKey::from(&spending_key);
     let note = orchard_note_from_spend_note(spend_note)?;
     let merkle_path = orchard_merkle_path_from_spend_note(spend_note)?;
@@ -2542,7 +2563,7 @@ pub fn orchard_build_withdraw_action(
             })?)?;
         builder
             .add_output(
-                None,
+                Some(ovk),
                 change_address,
                 NoteValue::from_raw(change_value),
                 memo,

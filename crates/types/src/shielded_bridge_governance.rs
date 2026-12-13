@@ -135,6 +135,8 @@ pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
     "fastpay_recovery_v2_activation_height";
 pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_pruning_v1_activation_height";
+pub const GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_redemption_v1_activation_height";
 pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
     "escrow_security_v2_activation_height";
 /// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement gate.
@@ -390,10 +392,68 @@ impl ShieldedState {
     }
 }
 
+/// The sequence alone is consensus data. Keep historical insertion order (including
+/// duplicates for the state validator) and rebuild the lookup on deserialization.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct IndexedNullifiers {
+    ordered: Vec<String>,
+    #[serde(skip)]
+    index: std::collections::BTreeSet<String>,
+}
+
+impl IndexedNullifiers {
+    pub fn push(&mut self, value: String) {
+        self.index.insert(value.clone());
+        self.ordered.push(value);
+    }
+
+    pub fn contains(&self, value: &str) -> bool {
+        self.index.contains(value)
+    }
+}
+
+impl Extend<String> for IndexedNullifiers {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, values: I) {
+        for value in values {
+            self.push(value);
+        }
+    }
+}
+
+impl FromIterator<String> for IndexedNullifiers {
+    fn from_iter<I: IntoIterator<Item = String>>(values: I) -> Self {
+        let mut indexed = Self::default();
+        indexed.extend(values);
+        indexed
+    }
+}
+
+impl std::ops::Deref for IndexedNullifiers {
+    type Target = [String];
+    fn deref(&self) -> &Self::Target {
+        &self.ordered
+    }
+}
+
+impl<'a> IntoIterator for &'a IndexedNullifiers {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.ordered.iter()
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexedNullifiers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<String>::deserialize(deserializer).map(|values| values.into_iter().collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrchardPoolState {
     pub pool_id: String,
-    pub nullifiers: Vec<String>,
+    pub nullifiers: IndexedNullifiers,
     pub output_commitments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontier_cache: Option<OrchardFrontierCache>,
@@ -421,7 +481,7 @@ impl OrchardPoolState {
     pub fn empty(pool_id: impl Into<String>) -> Self {
         Self {
             pool_id: pool_id.into(),
-            nullifiers: Vec::new(),
+            nullifiers: IndexedNullifiers::default(),
             output_commitments: Vec::new(),
             frontier_cache: None,
             encrypted_outputs: Vec::new(),
@@ -438,7 +498,7 @@ impl OrchardPoolState {
     }
 
     pub fn is_nullified(&self, nullifier: &str) -> bool {
-        self.nullifiers.iter().any(|existing| existing == nullifier)
+        self.nullifiers.contains(nullifier)
     }
 }
 
@@ -2130,6 +2190,9 @@ impl GovernanceState {
     }
     pub fn fastpay_pruning_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT)
+    }
+    pub fn fastpay_redemption_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT)
     }
 
     pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {

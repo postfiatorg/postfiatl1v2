@@ -142,7 +142,7 @@
         encoded
     }
 
-    fn p0_ethereum_receipt_proof(
+    pub(super) fn p0_ethereum_receipt_proof(
         emitter: [u8; 20],
         topics: &[[u8; 32]],
         data: &[u8],
@@ -520,6 +520,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             3,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: nav_asset_id.clone(),

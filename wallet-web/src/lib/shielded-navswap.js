@@ -1084,9 +1084,9 @@ export function computeAssetOrchardDeliveryDigest({
     || encryptedOutput.length === 0
     || encryptedOutput.length % 2 !== 0
     || !/^[0-9a-f]+$/.test(encryptedOutput)
-    || !encryptedOutput.startsWith('5046414f454e4331')
+    || !/^5046414f454e433[12]/.test(encryptedOutput)
   ) {
-    throw new Error('Asset-Orchard delivery encrypted_output must be lowercase PFAOENC1 ciphertext hex');
+    throw new Error('Asset-Orchard delivery encrypted_output must be lowercase PFAOENC1 or PFAOENC2 ciphertext hex');
   }
   const canonicalOpening = canonicalizeAssetOrchardCommitmentOpening(commitmentOpening);
   // Exact match to Rust postfiat_types::asset_orchard_account_delivery:
@@ -1550,9 +1550,9 @@ export function buildAssetOrchardIngressPayload({
   if (
     encryptedOutput.length % 2 !== 0
     || !/^[0-9a-f]+$/.test(encryptedOutput)
-    || !encryptedOutput.startsWith('5046414f454e4331')
+    || !/^5046414f454e433[12]/.test(encryptedOutput)
   ) {
-    throw new Error('Asset-Orchard ingress encrypted output must be lowercase PFAOENC1 ciphertext hex');
+    throw new Error('Asset-Orchard ingress encrypted output must be lowercase PFAOENC1 or PFAOENC2 ciphertext hex');
   }
   const normalizedSeed = typeof noteSeedHex === 'string' && noteSeedHex.trim().length > 0
     ? noteSeedHex.trim().toLowerCase()

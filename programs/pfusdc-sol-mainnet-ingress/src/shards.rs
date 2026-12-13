@@ -137,7 +137,7 @@ pub fn canonical(witness: &[u8]) -> Result<Vec<u8>, DepositError> {
         Ok(())
     };
     walk().map_err(|e| DepositError::Block(BlockError::State(e)))?;
-    spans.sort_by(|a, b| a.0.cmp(&b.0));
+    spans.sort_by_key(|span| span.0);
     let mut out = witness[..start].to_vec();
     for (_, span) in spans { out.extend_from_slice(&records[span]); }
     Ok(out)

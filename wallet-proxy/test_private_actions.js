@@ -380,6 +380,17 @@ async function main() {
             const stored = JSON.parse(fs.readFileSync(path.join(storeDir, 'intents', `${vector.intent_id}.json`), 'utf8'));
             assert.strictEqual(stored.batch_json, vector.batch_json);
         }
+        // New swaps omit input labels. Keep legacy vectors and reject a mixed
+        // input schema or an output missing its commitment.
+        const outer = JSON.parse(positive.shielded_swap_v1.action_json);
+        const unlabeledSwap = JSON.parse(outer.swap_json);
+        const parseSwap = () => parsePublicAction(JSON.stringify({ ...outer, swap_json: JSON.stringify(unlabeledSwap) }), DOMAIN);
+        delete unlabeledSwap.accounting_inputs[0].output_commitment;
+        assert.throws(parseSwap, { code: 'private_swap_json_fields_refused' });
+        delete unlabeledSwap.accounting_inputs[1].output_commitment;
+        assert.equal(parseSwap().poolId, unlabeledSwap.pool_id);
+        delete unlabeledSwap.accounting_outputs[0].output_commitment;
+        assert.throws(parseSwap, { code: 'private_swap_json_fields_refused' });
         const ingress = positive.asset_orchard_ingress_v2;
 
         // The same body twice: the same intent, no second dispatch.

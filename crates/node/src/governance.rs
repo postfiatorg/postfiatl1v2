@@ -2934,7 +2934,7 @@ fn apply_governance_batch_internal(
     verify_storage_commitment_action_readiness(&store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
-    ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
+    ensure_asset_orchard_sound_circuits_v1_activation_earlier(&genesis, &governance, &batch)?;
     let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false)?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,

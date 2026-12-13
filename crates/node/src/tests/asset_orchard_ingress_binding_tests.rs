@@ -8,14 +8,23 @@ fn setup_two_asset_ingress_fixture(
         String,
         String,
     ) {
-        setup_two_asset_ingress_fixture_with_genesis(prefix, None)
+        setup_two_asset_ingress_fixture_on_genesis(
+            prefix, Some(pre_cutover_orchard_genesis("postfiat-local", 1)),
+        )
     }
 
-    /// A new chain without `orchard_deposit_binding_v1`, so its ingress burns sign no delivery
-    /// and edited payloads can stage legacy deposits.
+    // Recreate the pre-cutover genesis explicitly for tests of historical
+    // receipts and amendments. New chain initialization now enables both gates.
+    fn pre_cutover_orchard_genesis(chain_id: &str, validators: u32) -> Genesis {
+        let mut genesis = Genesis::for_new_chain(chain_id, validators);
+        genesis.orchard_ingress_binding_v1_activation_height = None;
+        genesis.asset_orchard_sound_circuits_v1_activation_height = None;
+        genesis.orchard_resource_limits_v1 = false;
+        genesis
+    }
+
     fn legacy_deposit_genesis(chain_id: &str) -> Genesis {
-        let mut genesis = Genesis::for_new_chain(chain_id, 1)
-            .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
+        let mut genesis = pre_cutover_orchard_genesis(chain_id, 1);
         genesis.orchard_deposit_binding_v1_activation_height = None;
         genesis
     }
@@ -1132,12 +1141,11 @@ fn setup_two_asset_ingress_fixture(
     #[test]
     fn orchard_ingress_binding_v1_governance_ratifies_strictly_future_and_one_way() {
         let data_dir = unique_test_dir("postfiat-orchard-ingress-binding-gov");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-orchard-ingress-binding-gov".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 3,
-        })
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".to_string(),
+            pre_cutover_orchard_genesis("postfiat-orchard-ingress-binding-gov", 3),
+        )
         .expect("init node");
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");

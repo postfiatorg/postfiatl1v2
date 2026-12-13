@@ -9,6 +9,9 @@ use postfiat_types::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "nav_provenance.rs"]
+mod provenance;
+
 type Error = (&'static str, String);
 type Check<T> = Result<T, Error>;
 const BACKING: &str = "nav_overlay_backing_invalid";
@@ -1036,6 +1039,7 @@ fn bind_submission(
     };
     validate_nav_statement(profile, &v, &ctx).map_err(proof_err)?;
     validate_nav_trust(profile, &v, &ctx).map_err(proof_err)?;
+    provenance::verify(genesis, op, &v, h)?;
     let mut s = derive_overlay(l, &v, gate, h, Some(op))?;
     if s.composite_source_root != op.source_root {
         return Err(proof_err(NavSp1VerifyError::SourceRootMismatch));

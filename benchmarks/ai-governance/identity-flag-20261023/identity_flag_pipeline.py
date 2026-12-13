@@ -1,21 +1,5 @@
-"""Identity flag pipeline skeleton (Z2 step 2), ``SHADOW_ONLY``.
-
-Implements the locked ``docs/specs/identity-flag-pipeline-spec-20261023.md``:
-
-- the typed ``identity_flag`` with exactly two values, ``clear`` and ``flag`` (§3);
-- the flag rule: an admissible model ``flag`` **and** an unmet strict profile
-  (§4). The strict check and the rule come from the strict entry profile
-  mirror (``python/postfiat_rpc/validator_entry_profile.py``), under the decided
-  ``interim_domain_only`` rule;
-- the pinned execution-profile record and the round-manifest section (§6);
-- the request builder, which reuses the 2026-09-03 replay layout: exact packet
-  bytes between markers, fixed batches of 32 and fixed padding slots;
-- the two-owner byte-convergent replay check and the per-slot checks (§5);
-- the failure table (§9), in which every failure gives no flag;
-- the ``SHADOW_ONLY`` guard (§8). Any binding use raises ``ShadowOnlyViolation``.
-
-No model is called here. The GPU host runner is the 2026-09-03 package's
-``run_host.py``. Its outputs are the run files this module compares.
+"""Offline advisory identity review. Only admissible, complete evidence can clear.
+The model cannot authorize any binding use.
 """
 
 from __future__ import annotations
@@ -32,7 +16,7 @@ sys.path.insert(0, str(REPO / "python"))
 
 from postfiat_rpc import validator_entry_profile as vep  # noqa: E402
 
-FLAGS_SCHEMA = "postfiat.identity_flag.v1"
+FLAGS_SCHEMA = vep.FLAGS_SCHEMA
 RESPONSE_SCHEMA_NAME = "postfiat.identity_flag.model_response.v1"
 PROFILE_SCHEMA = "postfiat.identity_flag.profile.v1"
 ADMISSIBILITY_SCHEMA = "postfiat.identity_flag.admissibility.v1"
@@ -45,8 +29,8 @@ ENTRY_PROFILE_PYTHON_PATH = REPO / "python/postfiat_rpc/validator_entry_profile.
 
 # Pinned values (spec §6; decisions of 2026-10-23 in the spec's appendix).
 SUBSCORER_V3_SHA256 = "f71f29ddf00c3825447fc19034340d4ef714b9668345c51e6872586a844c5dc5"
-ENTRY_PROFILE_RUST_SHA256 = "dd98970b92d284cace99efbc4992e1025600d04a74a045d45966576fed44c83f"
-ENTRY_PROFILE_PYTHON_SHA256 = "18191847385dc2f52b9479e9a6e822b43e4866b6570704e8239b47f594bcff00"
+ENTRY_PROFILE_RUST_SHA256 = "86a57c947ed49c4ca178982b7630fe6ed818cb5f390d8b11e9ec89f8e73dee39"
+ENTRY_PROFILE_PYTHON_SHA256 = "d7499e793d019a78e5d3743c67d29e3ca235033830ad5fc49eb8f28fa92435bb"
 STRICT_PROFILE_RULE = "interim_domain_only"
 STRICT_PARAMETERS = {
     "schema": "postfiat.validator_entry_profile.parameters.v1",
@@ -68,21 +52,10 @@ RUNS_PER_OWNER = 2
 BEGIN_MARK = "----- BEGIN FROZEN IDENTITY PACKET (exact bytes) -----\n"
 END_MARK = "\n----- END FROZEN IDENTITY PACKET -----\n"
 
-IDENTITY_FLAG_VALUES = ("clear", "flag")
+IDENTITY_FLAG_VALUES = vep.FLAG_INPUTS
 CLASSIFICATIONS = ("clear", "flag")
-REASON_CODES = ("identity_not_established", "institution_domain_contradiction")
-CITED_FIELDS = (
-    "activities",
-    "business_summary",
-    "claimed_domain_and_official_urls",
-    "estimated_public_profile_size",
-    "evidence",
-    "public_identity",
-    "public_x_handle",
-    "region_of_incorporation_and_operations",
-    "uncertainty_and_conflicts",
-    "validator_coordinates",
-)
+REASON_CODES = vep.REASON_CODES
+CITED_FIELDS = vep.CITED_FIELDS
 ADMISSIBILITY_CLASSES = (
     "admissible", "divergent", "missing", "truncated", "invalid", "wrong_echo", "stale", "outage",
 )
@@ -188,7 +161,9 @@ def manifest_section() -> dict[str, Any]:
     return {
         "module": "benchmarks/ai-governance/identity-flag-20261023/identity_flag_pipeline.py",
         "module_sha256": file_sha256(Path(__file__)),
-        "version": 1,
+        "version": 2,
+        "flags_schema_sha256": file_sha256(HERE / "flags_schema_v2.json"),
+        "runner_sha256": file_sha256(HERE / "run_host.py"),
         "schema": FLAGS_SCHEMA,
         "profile_sha256": profile_sha256(),
         "prompt_sha256": file_sha256(PROMPT_PATH),
@@ -272,6 +247,13 @@ def requests_sha256(requests: Sequence[Mapping[str, Any]]) -> str:
 
 # --- Per-slot checks and the replay comparison (spec §5) -------------------
 
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def check_response(request: Mapping[str, Any], content: str, finish_reason: str) -> tuple[str, dict | None]:
     """Admissibility class of one slot's content, plus the parsed response if admissible."""
     if finish_reason != "stop":
@@ -279,8 +261,8 @@ def check_response(request: Mapping[str, Any], content: str, finish_reason: str)
     if not isinstance(content, str):
         return "invalid", None
     try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
+        parsed = json.loads(content, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
         return "invalid", None
     if request["padding"]:
         return ("admissible", parsed) if content == PAD_CONTENT else ("invalid", None)
@@ -305,6 +287,43 @@ def check_response(request: Mapping[str, Any], content: str, finish_reason: str)
     return "admissible", parsed
 
 
+def run_file_problems(runs: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Spec §5: two distinct-owner hosts, two runs each, as the run files' ``host`` records state."""
+    problems = []
+    indexes: dict[str, list[Any]] = {}
+    hosts: dict[str, set[str]] = {}
+    for run in runs:
+        name, host = run.get("path", "run"), run.get("host")
+        if not isinstance(run.get("owner"), str) or not run["owner"].strip():
+            problems.append(f"{name}: missing owner")
+            continue
+        if not isinstance(host, dict):
+            problems.append(f"{name}: no host record")
+            continue
+        if host.get("owner") != run["owner"]:
+            problems.append(f"{name}: host.owner {host.get('owner')!r} is not the --run owner {run['owner']!r}")
+        index = host.get("run_index")
+        if type(index) is not int or not 1 <= index <= RUNS_PER_OWNER:
+            problems.append(f"{name}: run index {index!r} is not 1..{RUNS_PER_OWNER}")
+        elif index in indexes.setdefault(run["owner"], []):
+            problems.append(f"{name}: run index {index} repeats for owner {run['owner']!r}")
+        indexes.setdefault(run["owner"], []).append(index)
+        host_id = host.get("provider_host_id")
+        if not isinstance(host_id, str) or not host_id:
+            problems.append(f"{name}: no provider host ID")
+        else:
+            hosts.setdefault(run["owner"], set()).add(host_id)
+    owners = sorted(hosts)
+    for owner in owners:
+        if len(hosts[owner]) > 1:
+            problems.append(f"owner {owner!r} ran on more than one provider host: {sorted(hosts[owner])}")
+    for i, first in enumerate(owners):
+        for second in owners[i + 1:]:
+            for host_id in sorted(hosts[first] & hosts[second]):
+                problems.append(f"owners {first!r} and {second!r} share provider host {host_id!r}")
+    return problems
+
+
 def compare_runs(requests: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Per-slot admissibility across the four runs (spec §5).
 
@@ -316,23 +335,29 @@ def compare_runs(requests: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[s
     for run in runs:
         owners[str(run.get("owner"))] = owners.get(str(run.get("owner")), 0) + 1
     outage = (len(runs) != OWNERS_REQUIRED * RUNS_PER_OWNER
+              or bool(run_file_problems(runs))
               or sorted(owners.values()) != [RUNS_PER_OWNER] * OWNERS_REQUIRED)
     slots: dict[int, dict[str, Any]] = {}
     for request in requests:
         contents: list[tuple[Any, Any] | None] = []
         status = None
         for run in runs:
-            row = next((r for r in run.get("results", []) if r.get("slot") == request["slot"]), None)
-            if row is None:
+            results = run.get("results")
+            rows = [r for r in results if isinstance(r, Mapping) and type(r.get("slot")) is int
+                    and r["slot"] == request["slot"]] if isinstance(results, list) else []
+            if len(rows) > 1:
+                status = "invalid"
+            if not rows:
                 status = status or "missing"
                 contents.append(None)
                 continue
+            row = rows[0]
             if row.get("request_sha256") != request["request_sha256"]:
                 status = status or "stale"
             contents.append((row.get("content"), row.get("finish_reason")))
         if outage:
             status = "outage"
-        identical = bool(contents) and None not in contents and len(set(contents)) == 1
+        identical = bool(contents) and None not in contents and all(c == contents[0] for c in contents)
         if status is None and not identical:
             status = "divergent"
         parsed = None
@@ -388,7 +413,7 @@ def build_flags(
     frozen_packet_set: Iterable[str] | None = None,
     mode: str = "shadow",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return ``(flags.json, admissibility.json)`` for one round. Every failure gives no flag.
+    """Return ``(flags.json, admissibility.json)`` for one round. Every failure leaves evidence pending.
 
     ``candidates`` are ``{"validator_id", "domain_verified"}`` rows (the frozen
     candidate set); ``packets`` are ``{"validator_id", "network", "packet_sha256",
@@ -400,21 +425,30 @@ def build_flags(
     requests = build_requests(packets)
     comparison = compare_runs(requests, runs)
     by_validator = {s["validator_id"]: s for s in comparison["slots"].values() if not s["padding"]}
-    pins_stale = dict(expected_section) != manifest_section() or not deterministic_side_matches()
-    frozen = None if frozen_packet_set is None else set(frozen_packet_set)
-    pins = {
+    pins_stale = canonical(expected_section) != canonical(manifest_section()) or not deterministic_side_matches()
+    # Check runner metadata against the locally reconstructed round.
+    run_pins = {
         "profile_sha256": profile_sha256(),
         "prompt_sha256": file_sha256(PROMPT_PATH),
         "response_schema_sha256": response_schema_sha256(),
-        "packet_set_sha256": packet_set_sha256(packets),
         "requests_sha256": requests_sha256(requests),
+        "packet_set_sha256": packet_set_sha256(packets),
+    }
+    if not comparison["outage"] and any(run.get(key) != digest for run in runs for key, digest in run_pins.items()):
+        pins_stale = True
+    frozen = None if frozen_packet_set is None else set(frozen_packet_set)
+    pins = {
+        **run_pins,
         "subscorer_sha256": SUBSCORER_V3_SHA256,
         "entry_profile_sha256": ENTRY_PROFILE_RUST_SHA256,
     }
     operators = []
     counts = {name: 0 for name in ADMISSIBILITY_CLASSES}
+    flag_counts = dict.fromkeys(IDENTITY_FLAG_VALUES, 0)
     evidence_counts = {"verified": 0, "pending_evidence": 0, "stale_input": 0}
     candidate_rows = sorted(candidates, key=lambda c: c["validator_id"])
+    if len(by_validator) != len(packets) or len({c["validator_id"] for c in candidate_rows}) != len(candidate_rows):
+        raise ValueError("duplicate validator_id")
     for candidate in candidate_rows:
         slot = by_validator.get(candidate["validator_id"])
         status = "missing" if slot is None else slot["status"]
@@ -422,14 +456,14 @@ def build_flags(
             status = "stale"
         parsed = slot["parsed"] if slot is not None and status == "admissible" else None
         met = strict_profile_met(round_info, candidate)
-        flag = vep.identity_flag(parsed["classification"] if parsed else "none", met)
-        # The two-value advisory flag cannot distinguish abstention from clearance.
+        flag = vep.identity_flag(parsed["classification"] if parsed else None, met)
         if status == "stale":
             evidence_status = "stale_input"
         elif parsed is None or not met:
             evidence_status = "pending_evidence"
         else:
             evidence_status = "verified"
+        flag_counts[flag] += 1
         evidence_counts[evidence_status] += 1
         counts[status] += 1
         operators.append({
@@ -455,6 +489,7 @@ def build_flags(
             "packet_coverage": {"candidates": len(candidate_rows), "with_packet": with_packet,
                                 "missing_packet": len(candidate_rows) - with_packet},
             "counts_by_class": counts,
+            "counts_by_identity_flag": flag_counts,
             "counts_by_evidence_status": evidence_counts,
         },
         "operators": operators,

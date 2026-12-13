@@ -225,17 +225,26 @@ impl TransparentInput<'_> {
 pub(super) fn with_fastpay_block_pruning(
     ledger: &mut LedgerState,
     activation: Option<u64>,
+    redemption: Option<u64>,
     height: u64,
     effects: &[postfiat_types::FastPayVersionFenceV1],
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
 ) -> io::Result<Vec<Receipt>> {
+    // Redemption also requires the mint floor, even on chains without pruning v1.
+    let permanent = redemption.is_some_and(|start| start > 0 && height >= start);
+    let activation = if permanent { redemption } else { activation };
     if activation.is_none_or(|start| height < start) {
         return execute(ledger);
     }
-    // With no pending direct settlement, even a full legacy parent can admit
-    // ordered recovery in the activation block. Discard all edits on failure.
+    // Keep both collection passes atomic with phased execution.
     let mut staged = ledger.clone();
-    postfiat_execution::begin_fastpay_pruning_block(&mut staged, activation, height, effects);
+    postfiat_execution::begin_fastpay_pruning_block_with_redemption(
+        &mut staged,
+        activation,
+        height,
+        effects,
+        permanent,
+    );
     let receipts = execute(&mut staged)?;
     postfiat_execution::prune_finalized_fastpay_records(&mut staged, activation, height, effects);
     *ledger = staged;
@@ -255,6 +264,7 @@ pub(super) fn execute_transparent_batch_with_limits(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         block_height,
         effects,
         |ledger| {
@@ -985,10 +995,13 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
         .with_asset_orchard_sound_circuits_v1_activation_height(
-            governance.asset_orchard_sound_circuits_v1_activation_height(),
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_redemption_v1_activation_height(
+            governance.fastpay_redemption_v1_activation_height(),
         )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
@@ -1002,7 +1015,7 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
-        .with_bridge_quorum_bindings(governance)
+        .with_governance_bindings(governance)
         .with_bridge_quorum_policy_v2_activation_height(
             postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
         )
@@ -1072,10 +1085,13 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
         .with_asset_orchard_sound_circuits_v1_activation_height(
-            governance.asset_orchard_sound_circuits_v1_activation_height(),
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_redemption_v1_activation_height(
+            governance.fastpay_redemption_v1_activation_height(),
         )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
@@ -1089,7 +1105,7 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_navcoin_valuation_scale_v1_activation_height(
             postfiat_types::navcoin_valuation_scale_v1_activation_height(genesis, governance),
         )
-        .with_bridge_quorum_bindings(governance)
+        .with_governance_bindings(governance)
         .with_bridge_quorum_policy_v2_activation_height(
             postfiat_types::bridge_quorum_policy_v2_activation_height(genesis, governance),
         )
@@ -1170,6 +1186,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         block.header.height,
         &block.fastpay_pre_state_effects,
         |ledger| {
@@ -2368,12 +2385,18 @@ fn apply_governance_amendments(
             ));
         } else if amendment.kind
             == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-            && governance
-                .asset_orchard_sound_circuits_v1_activation_height()
+            && genesis
+                .map(|g| {
+                    postfiat_types::asset_orchard_sound_circuits_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.asset_orchard_sound_circuits_v1_activation_height())
                 .is_some_and(|existing| u64::from(amendment.value) >= existing)
         {
-            let existing = governance
-                .asset_orchard_sound_circuits_v1_activation_height()
+            let existing = genesis
+                .map(|g| {
+                    postfiat_types::asset_orchard_sound_circuits_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.asset_orchard_sound_circuits_v1_activation_height())
                 .unwrap_or(0);
             receipts.push(Receipt::rejected(
                 amendment.amendment_id.clone(),
@@ -3272,6 +3295,11 @@ fn execute_governance_actions(
                 if block_height >= activation.profile.expires_at_height {
                     return Err("Solana route already expired".into());
                 }
+                postfiat_execution::verify_solana_anchor(
+                    new,
+                    genesis.map_or("", |g| g.chain_id.as_str()),
+                    block_height,
+                )?;
                 if let Some(previous) = ledger
                     .solana_clients()
                     .filter(|r| r.profile.route_id == activation.profile.route_id)
@@ -3282,6 +3310,9 @@ fn execute_governance_actions(
                         .solana
                         .as_ref()
                         .ok_or("missing Solana predecessor pins")?;
+                    if old.safety.is_some() && new.safety.is_none() {
+                        return Err("cannot downgrade Solana ingress safety".into());
+                    }
                     if previous.profile.asset_id != activation.profile.asset_id
                         || previous.profile.source_domain() != activation.profile.source_domain()
                         || new.route_binding != old.route_binding
@@ -3380,6 +3411,7 @@ fn execute_governance_actions(
                         epoch_history.insert(pins.anchor.epoch, pins.anchor.clone());
                     }
                     let mut route = postfiat_types::SolanaRouteState {
+                        exclusions: Default::default(),
                         profile: activation.profile.clone(),
                         client,
                         epoch_history,
@@ -3856,6 +3888,17 @@ pub(super) fn governance_amendment_lifecycle_rejection(
     amendment: &GovernanceAmendment,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
+    if amendment.kind.starts_with(postfiat_types::DEX_GRID_PREFIX) {
+        if let Err(error) = postfiat_types::DexGrid::parse(&amendment.kind) {
+            return Some(("invalid_dex_grid", error));
+        }
+        if u64::from(amendment.value) <= block_height {
+            return Some((
+                "invalid_dex_grid_height",
+                "DEX grid must be scheduled after its amendment block".into(),
+            ));
+        }
+    }
     if (amendment
         .kind
         .starts_with(postfiat_types::BRIDGE_QUORUM_V2_PREFIX)
@@ -4115,6 +4158,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "fastpay-pruning-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_redemption_v1_activation_height",
+            "fastpay-redemption-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
             "invalid_escrow_security_v2_activation_height",
             "escrow-security-v2",
@@ -4246,10 +4294,12 @@ pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
 }
 
 pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    genesis: &Genesis,
     governance: &GovernanceState,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
-    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let mut current =
+        postfiat_types::asset_orchard_sound_circuits_v1_activation_height(genesis, governance);
     for amendment in &batch.amendments {
         if amendment.kind
             != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
@@ -4362,6 +4412,12 @@ fn same_amendment_family(left: &str, right: &str) -> bool {
 
 pub(super) fn governance_amendment_current_value(governance: &GovernanceState, kind: &str) -> u32 {
     match kind {
+        k if k.starts_with(postfiat_types::DEX_GRID_PREFIX) => governance
+            .amendments
+            .iter()
+            .rev()
+            .find(|am| am.kind == k)
+            .map_or(0, |am| am.value),
         GOVERNANCE_KIND_VALIDATOR_SET => governance.active_validator_count,
         GOVERNANCE_KIND_CRYPTO_POLICY => governance.crypto_policy_version,
         GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH => governance.bridge_witness_epoch,
@@ -4488,6 +4544,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT => governance
             .fastpay_pruning_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_redemption_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => governance
@@ -5539,6 +5599,7 @@ pub(super) fn execute_shielded_batch_for_class(
     archive_replay: bool,
     class: pq_payment_actions::PqWorkClass,
 ) -> io::Result<Vec<Receipt>> {
+    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
     #[cfg(all(test, feature = "keyed-ledger"))]
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         use crate::keyed_ledger::fixture_audit as audit;
@@ -5654,6 +5715,7 @@ pub(super) fn execute_ordered_shielded_block(
     check_atomic: bool,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
     let active = consensus_artifacts::active_pq(genesis, governance, height, batch);
     if active {
         consensus_artifacts::check_pq_candidate(
@@ -5664,6 +5726,7 @@ pub(super) fn execute_ordered_shielded_block(
     with_fastpay_block_pruning(
         ledger,
         postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        governance.fastpay_redemption_v1_activation_height(),
         height,
         effects,
         |ledger| {

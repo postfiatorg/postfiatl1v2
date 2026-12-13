@@ -1029,16 +1029,32 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         ("note seed", byte_forms(&note_seed)),
         ("note seed", byte_forms(&tampered_seed)),
     ];
-    for note in ["note.json", "tampered-note.json"] {
+    assert_eq!(
+        genesis.orchard_ingress_binding_v1_activation_height,
+        Some(1)
+    );
+    for (note, action) in [
+        ("note.json", &action_json),
+        ("tampered-note.json", &tampered_json),
+    ] {
         let opening: Value =
             serde_json::from_slice(&fs::read(harness.root.join(note)).expect("note"))
                 .expect("note json");
-        for field in ["rho", "psi", "rcm"] {
-            let value = opening["note"][field]
-                .as_str()
-                .expect("opening field")
-                .to_string();
-            secrets.push(("note opening field", hex_forms(&value)));
+        // Verified ingress publishes exactly these inputs to recompute the
+        // commitment. The diversifier, seeds and wallet keys stay private.
+        let ingress: Value = serde_json::from_str(action).expect("ingress action");
+        assert_eq!(ingress["kind"], "asset_orchard_ingress_v2");
+        let public = ingress["commitment_opening"]
+            .as_object()
+            .expect("verified opening");
+        let fields = ["g_d", "pk_d", "rho", "psi", "rcm"];
+        assert_eq!(public.len(), fields.len());
+        for field in fields {
+            let expected = opening["note"][field].as_str().expect("opening field");
+            assert!(
+                !expected.is_empty() && public.get(field).and_then(Value::as_str) == Some(expected),
+                "incorrect public commitment field {field} (values redacted)"
+            );
         }
         for field in ["nk", "rivk", "spend_auth_signing_key", "rseed"] {
             let value = opening[field]
@@ -1111,16 +1127,21 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         "condition: scanner positive control; observed: {planted_classes:?}; expected: all three planted classes found"
     );
     let mut findings = Vec::new();
-    for file in &scanned {
-        let Ok(bytes) = fs::read(file) else { continue };
+    let mut scan = |source: &str, bytes: &[u8]| {
         for (class, forms) in &secrets {
             if forms
                 .iter()
-                .any(|form| !form.is_empty() && contains(&bytes, form))
+                .any(|form| !form.is_empty() && contains(bytes, form))
             {
-                findings.push(format!("{}: {class}", file.display()));
+                findings.push(format!("{source}: {class}"));
             }
         }
+    };
+    scan("submitted ingress", action_json.as_bytes());
+    scan("tampered ingress", tampered_json.as_bytes());
+    for file in &scanned {
+        let Ok(bytes) = fs::read(file) else { continue };
+        scan(&file.to_string_lossy(), &bytes);
     }
     findings.sort();
     findings.dedup();
