@@ -402,6 +402,22 @@ pub struct OfferFeeEstimate {
     pub minimum_fee: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DexMatchRules {
+    fill_budget: bool,
+    limit_price: bool,
+}
+
+impl DexMatchRules {
+    fn at(genesis: &Genesis, compatibility: AssetExecutionCompatibility, height: u64) -> Self {
+        let active = |activation: Option<u64>| activation.is_some_and(|h| h > 0 && height >= h);
+        Self {
+            fill_budget: active(compatibility.dex_fill_budget_v1_activation_height(genesis)),
+            limit_price: active(compatibility.dex_limit_price_v1_activation_height),
+        }
+    }
+}
+
 pub fn offer_fee_estimate_with_compatibility(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -414,7 +430,7 @@ pub fn offer_fee_estimate_with_compatibility(
         ledger,
         transaction,
         block_height,
-        compatibility.dex_fill_budget_v1_activation_height(genesis),
+        DexMatchRules::at(genesis, compatibility, block_height),
     )
 }
 
@@ -422,14 +438,14 @@ fn offer_fee_estimate(
     ledger: &LedgerState,
     transaction: &SignedOfferTransaction,
     block_height: u64,
-    fill_budget_height: Option<u64>,
+    rules: DexMatchRules,
 ) -> OfferFeeEstimate {
     let (estimated_cross_count, will_create_residual_offer, state_expansion_fee) =
         match &transaction.unsigned.operation {
             OfferTransactionOperation::OfferCreate(operation) => {
                 // Fee planning has historically ignored maker eligibility.
                 let (cross_count, residual) =
-                    plan_offer_matches(ledger, operation, block_height, false, fill_budget_height)
+                    plan_offer_matches(ledger, operation, block_height, false, rules)
                         .map(|(plan, _)| (plan.fills.len(), offer_create_has_residual(&plan)))
                         .unwrap_or((0, true));
                 let expansion_fee = if residual
@@ -466,7 +482,7 @@ pub fn offer_transaction_state_expansion_fee(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, None).state_expansion_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).state_expansion_fee
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -475,7 +491,7 @@ pub fn offer_transaction_estimated_cross_count(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> usize {
-    offer_fee_estimate(ledger, transaction, block_height, None).estimated_cross_count
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).estimated_cross_count
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -484,7 +500,7 @@ pub fn offer_transaction_will_create_residual_offer(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> bool {
-    offer_fee_estimate(ledger, transaction, block_height, None).will_create_residual_offer
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).will_create_residual_offer
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -493,7 +509,7 @@ pub fn offer_transaction_match_fee(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, None).match_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).match_fee
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -502,7 +518,7 @@ pub fn minimum_offer_transaction_fee_for_ledger(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, None).minimum_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).minimum_fee
 }
 
 fn offer_maker_is_eligible_at_height(
@@ -766,7 +782,7 @@ fn apply_offer_operation(
                 operation,
                 block_height,
                 gate_active,
-                compatibility.dex_fill_budget_v1_activation_height(genesis),
+                DexMatchRules::at(genesis, compatibility, block_height),
             )?;
             // Inline DEX anti-poisoning: cancel & refund skipped ineligible makers inline so
             // cancellations persist even on partial fills or resting book!
@@ -774,6 +790,13 @@ fn apply_offer_operation(
                 cancel_offer_and_refund_gated(ledger, maker_idx, block_height)?;
             }
             let fills = apply_offer_fills(ledger, operation, &plan)?;
+            refund_offer_sell_side(
+                ledger,
+                &operation.owner,
+                &operation.taker_gets_asset_id,
+                plan.taker_sell_refund,
+                None,
+            )?;
             if offer_create_has_residual(&plan) {
                 lock_offer_reserve(ledger, &operation.owner, OFFER_OBJECT_RESERVE)?;
                 let mut offer = Offer::new(
@@ -811,13 +834,6 @@ fn apply_offer_operation(
                     fills,
                 })
             } else {
-                refund_offer_sell_side(
-                    ledger,
-                    &operation.owner,
-                    &operation.taker_gets_asset_id,
-                    plan.taker_gets_remaining,
-                    None,
-                )?;
                 if gate_active && operation.taker_gets_asset_id != NATIVE_PFT_ESCROW_ASSET_ID {
                     auto_prune_empty_implicit_trustline(
                         ledger,
@@ -948,7 +964,7 @@ fn plan_offer_matches(
     operation: &OfferCreateOperation,
     block_height: u64,
     gate_active: bool,
-    fill_budget_height: Option<u64>,
+    rules: DexMatchRules,
 ) -> Result<(OfferMatchPlan, Vec<usize>), (&'static str, String)> {
     use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
 
@@ -968,6 +984,9 @@ fn plan_offer_matches(
             && !offer_is_expired(offer, block_height)
             && offer.taker_gets_asset_id == operation.taker_pays_asset_id
             && offer.taker_pays_asset_id == operation.taker_gets_asset_id
+            // A legacy residual can already be worse than its signed limit.
+            // Ignore it before ranking: exact GCD lots preserve its entire rate.
+            && (!rules.limit_price || offer_respects_maker_limit(offer))
             && offer_is_crossable_at_taker_limit(offer, operation)
         {
             candidates.push(index);
@@ -985,10 +1004,9 @@ fn plan_offer_matches(
     let mut fills = Vec::new();
     let mut ineligible_to_cancel = Vec::new();
     // Before activation each eligible candidate consumes one cross, even on an integer skip.
-    let fill_budget_active = fill_budget_height.is_some_and(|h| h > 0 && block_height >= h);
     let mut eligible_candidates = 0;
     for offer_index in candidates {
-        let crosses = if fill_budget_active {
+        let crosses = if rules.fill_budget {
             fills.len()
         } else {
             eligible_candidates
@@ -1038,11 +1056,24 @@ fn plan_offer_matches(
         });
     }
 
+    // Keep the full budget during crossing. Only the final standing inventory
+    // is capped, rounding down in the owner's favor. Both operands are u64
+    // and the unmet target never exceeds the submitted target.
+    let resting_sell = if taker_pays_remaining == 0 {
+        0
+    } else if rules.limit_price && !fills.is_empty() {
+        let cap = u128::from(taker_pays_remaining) * u128::from(operation.taker_gets_amount)
+            / u128::from(operation.taker_pays_amount);
+        taker_gets_remaining.min(cap as u64)
+    } else {
+        taker_gets_remaining
+    };
     Ok((
         OfferMatchPlan {
             fills,
-            taker_gets_remaining,
+            taker_gets_remaining: resting_sell,
             taker_pays_remaining,
+            taker_sell_refund: taker_gets_remaining - resting_sell,
         },
         ineligible_to_cancel,
     ))
@@ -1181,6 +1212,11 @@ fn apply_offer_fills(
 
 fn offer_is_expired(offer: &Offer, block_height: u64) -> bool {
     offer.expiration_height != 0 && offer.expiration_height <= block_height
+}
+
+fn offer_respects_maker_limit(offer: &Offer) -> bool {
+    u128::from(offer.taker_gets_amount_remaining) * u128::from(offer.original_taker_pays_amount)
+        <= u128::from(offer.taker_pays_amount_remaining) * u128::from(offer.original_taker_gets_amount)
 }
 
 fn offer_is_crossable_at_taker_limit(offer: &Offer, operation: &OfferCreateOperation) -> bool {

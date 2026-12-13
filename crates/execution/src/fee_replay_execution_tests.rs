@@ -334,6 +334,7 @@
             fills: vec![],
             taker_gets_remaining: 1,
             taker_pays_remaining: 1,
+            taker_sell_refund: 0,
         };
         let filled = OfferMatchPlan {
             fills: vec![OfferFillPlan {
@@ -343,6 +344,7 @@
             }],
             taker_gets_remaining: 0,
             taker_pays_remaining: 0,
+            taker_sell_refund: 0,
         };
         for (genesis, rules, height, expected) in [
             (&legacy, strict, 10, &resting),
@@ -379,7 +381,7 @@
             );
 
             for gate_active in [false, true] {
-                let activation = rules.dex_fill_budget_v1_activation_height(genesis);
+                let activation = DexMatchRules::at(genesis, rules, height);
                 let (plan, cancellations) =
                     plan_offer_matches(&ledger, &taker, height, gate_active, activation).unwrap();
                 assert_eq!(
@@ -409,10 +411,12 @@
                 .collect(),
             taker_gets_remaining: 1,
             taker_pays_remaining: 1,
+            taker_sell_refund: 0,
         };
         for gate_active in [false, true] {
             let (plan, cancellations) =
-                plan_offer_matches(&ledger, &taker, 9, gate_active, Some(10)).unwrap();
+                plan_offer_matches(&ledger, &taker, 9, gate_active, DexMatchRules::default())
+                    .unwrap();
             assert_eq!(plan, expected);
             assert!(cancellations.is_empty());
         }
@@ -431,8 +435,17 @@
             quotes.push((1, 1));
             let (ledger, taker) = offer_planner_fixture(&quotes, 1);
             for gate_active in [false, true] {
-                let (plan, cancellations) =
-                    plan_offer_matches(&ledger, &taker, 2, gate_active, Some(1)).unwrap();
+                let (plan, cancellations) = plan_offer_matches(
+                    &ledger,
+                    &taker,
+                    2,
+                    gate_active,
+                    DexMatchRules {
+                        fill_budget: true,
+                        limit_price: false,
+                    },
+                )
+                .unwrap();
                 assert!(cancellations.is_empty());
                 let expected_fills = if should_fill {
                     vec![OfferFillPlan {
@@ -457,8 +470,17 @@
     fn offer_planner_stops_after_64_filled_makers() {
         let (ledger, taker) = offer_planner_fixture(&[(1, 1); 65], 65);
         for gate_active in [false, true] {
-            let (plan, cancellations) =
-                plan_offer_matches(&ledger, &taker, 2, gate_active, Some(1)).unwrap();
+            let (plan, cancellations) = plan_offer_matches(
+                &ledger,
+                &taker,
+                2,
+                gate_active,
+                DexMatchRules {
+                    fill_budget: true,
+                    limit_price: false,
+                },
+            )
+            .unwrap();
             assert!(cancellations.is_empty());
             assert_eq!(plan.fills.len(), 64);
             assert_eq!(plan.fills.first().unwrap().maker_offer_index, 64);
@@ -467,6 +489,304 @@
                 (plan.taker_gets_remaining, plan.taker_pays_remaining),
                 (1, 1)
             );
+        }
+    }
+
+    #[test]
+    fn offer_improved_entry_preserves_submitted_limit() {
+        let (ledger, mut bid) = offer_planner_fixture(&[(22, 198)], 100);
+        bid.taker_gets_amount = 1_000;
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        let genesis = Genesis::new("test");
+        let plan_at = |height| {
+            plan_offer_matches(
+                &ledger,
+                &bid,
+                height,
+                false,
+                DexMatchRules::at(&genesis, rules, height),
+            )
+            .unwrap()
+            .0
+        };
+        let old = plan_at(9);
+        assert_eq!(
+            (old.taker_gets_remaining, old.taker_pays_remaining),
+            (802, 78)
+        );
+        assert_eq!(old.taker_sell_refund, 0);
+        let plan = plan_at(10);
+        assert_eq!(plan.taker_sell_refund, 22);
+        assert_eq!(plan.fills[0].maker_sends_amount, 22);
+        assert_eq!(plan.fills[0].taker_sends_amount, 198);
+        assert_eq!(
+            (plan.taker_gets_remaining, plan.taker_pays_remaining),
+            (780, 78)
+        );
+    }
+
+    #[test]
+    fn offer_limit_price_refunds_surplus_and_protects_later_fills() {
+        let genesis = fixture_genesis("postfiat-local");
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        let seller = ml_dsa_65_keygen().unwrap();
+        let buyer = ml_dsa_65_keygen().unwrap();
+        let seller_id = fixture_address(&seller.public_key);
+        let buyer_id = fixture_address(&buyer.public_key);
+        let issuer = "pfissuer000000000000000000000000000000000";
+        let asset = AssetDefinition::new(&genesis.chain_id, issuer, "USD", 1, 6).unwrap();
+        let usd = asset.asset_id.as_str();
+        // Exercise both the native refund and the issued trustline refund.
+        for (x, y) in [(usd, "PFT"), ("PFT", usd)] {
+            let line = |owner: &str, balance| {
+                let mut line = TrustLine::new(owner, issuer, usd, 2_000, 10).unwrap();
+                line.balance = balance;
+                line
+            };
+            let mut ledger = LedgerState::new_with_assets(
+                vec![
+                    fixture_account(seller_id.clone(), 5_000, Some(fixture_public(&seller))),
+                    fixture_account(buyer_id.clone(), 5_000, Some(fixture_public(&buyer))),
+                ],
+                vec![asset.clone()],
+                vec![line(&seller_id, 100), line(&buyer_id, 1_000)],
+            );
+            let create = |key: &MlDsa65KeyPair, seq, sell: &str, gets, buy: &str, pays| {
+                signed_offer_transaction(
+                    &genesis,
+                    key,
+                    OFFER_CREATE_TRANSACTION_KIND,
+                    100,
+                    seq,
+                    OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                        owner: fixture_address(&key.public_key),
+                        taker_gets_asset_id: sell.into(),
+                        taker_gets_amount: gets,
+                        taker_pays_asset_id: buy.into(),
+                        taker_pays_amount: pays,
+                        expiration_height: 0,
+                    }),
+                )
+            };
+            let execute = |state: &mut LedgerState, tx: &SignedOfferTransaction, height| {
+                let receipt = execute_offer_transaction_with_compatibility(
+                    &genesis, state, tx, height, rules,
+                );
+                assert!(receipt.accepted, "{receipt:?}");
+                receipt
+            };
+            // A partial entry whose residual cannot fund one atom releases all
+            // unspent inventory. No taker object, reserve or expansion charge.
+            let mut dust = ledger.clone();
+            execute(&mut dust, &create(&seller, 1, x, 2, y, 1), 9);
+            let receipt = execute(&mut dust, &create(&buyer, 1, y, 2, x, 3), 10);
+            assert_eq!(receipt.code, "filled");
+            assert_eq!(receipt.state_expansion_fee, 0);
+            assert!(receipt.offer_id.is_none());
+            assert!(dust
+                .offers
+                .iter()
+                .all(|o| !o.is_open() && o.reserve_paid == 0));
+            assert_offer_conservation(&genesis, &dust, usd, 1_100, 9_800);
+
+            execute(&mut ledger, &create(&seller, 1, x, 22, y, 198), 7);
+            let bid = create(&buyer, 1, y, 1_000, x, 100);
+            let mut legacy = ledger.clone();
+            let old_id = execute(&mut legacy, &bid, 8).offer_id.unwrap();
+            let old = legacy.offer(&old_id).unwrap().clone();
+            assert_eq!(
+                (
+                    old.taker_gets_amount_remaining,
+                    old.taker_pays_amount_remaining
+                ),
+                (802, 78)
+            );
+            let take = create(&seller, 2, x, 39, y, 401);
+            let old_fill = execute(&mut legacy.clone(), &take, 9).offer_fills.remove(0);
+            assert_eq!(
+                (old_fill.maker_sends_amount, old_fill.taker_sends_amount),
+                (401, 39)
+            );
+            assert!(401 * old.original_taker_pays_amount > 39 * old.original_taker_gets_amount);
+
+            // The very same signed take cannot consume the old bid at activation.
+            let estimate =
+                offer_fee_estimate_with_compatibility(&genesis, &legacy, &take, 10, rules);
+            assert_eq!(estimate.estimated_cross_count, 0);
+            assert!(execute(&mut legacy, &take, 10).offer_fills.is_empty());
+            assert_eq!(legacy.offer(&old_id), Some(&old));
+
+            let id = execute(&mut ledger, &bid, 10).offer_id.unwrap();
+            let standing = ledger.offer(&id).unwrap();
+            assert_eq!(
+                (
+                    standing.original_taker_gets_amount,
+                    standing.original_taker_pays_amount
+                ),
+                (1_000, 100)
+            );
+            assert_eq!(
+                (
+                    standing.taker_gets_amount_remaining,
+                    standing.taker_pays_amount_remaining
+                ),
+                (780, 78)
+            );
+            if y == "PFT" {
+                assert_eq!(
+                    ledger.account(&buyer_id).unwrap().balance,
+                    5_000 - 100 - 978 - OFFER_OBJECT_RESERVE
+                );
+            } else {
+                assert_eq!(
+                    ledger
+                        .trustline_for_account_asset(&buyer_id, usd)
+                        .unwrap()
+                        .balance,
+                    22
+                );
+            }
+            assert_offer_conservation(&genesis, &ledger, usd, 1_100, 9_800);
+            for (seq, remaining) in [(2, 39), (3, 0)] {
+                let tx = create(&seller, seq, x, 39, y, 390);
+                let receipt = execute(&mut ledger, &tx, 9 + seq);
+                let fill = &receipt.offer_fills[0];
+                assert_eq!(fill.maker_offer_id, id);
+                assert_eq!(
+                    (fill.maker_sends_amount, fill.taker_sends_amount),
+                    (390, 39)
+                );
+                assert_eq!(
+                    (
+                        fill.maker_taker_gets_remaining,
+                        fill.maker_taker_pays_remaining
+                    ),
+                    (10 * remaining, remaining)
+                );
+                assert_offer_conservation(&genesis, &ledger, usd, 1_100, 9_800 - 100 * (seq - 1));
+            }
+            assert_eq!(ledger.offer(&id).unwrap().reserve_paid, 0);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_dust_quote_matches_planner() {
+        // Buy 3 for 2. Spending 1 for 2 leaves a target of 1 worth <1 sell atom.
+        let genesis = fixture_genesis("test");
+        let (ledger, mut bid) = offer_planner_fixture(&[(2, 1)], 3);
+        let key = ml_dsa_65_keygen().unwrap();
+        bid.owner = fixture_address(&key.public_key);
+        bid.taker_gets_amount = 2;
+        let tx = signed_offer_transaction(
+            &genesis,
+            &key,
+            OFFER_CREATE_TRANSACTION_KIND,
+            100,
+            1,
+            OfferTransactionOperation::OfferCreate(bid.clone()),
+        );
+        let rules = AssetExecutionCompatibility::strict()
+            .with_dex_limit_price_v1_activation_height(Some(10));
+        for (height, residual) in [(9, true), (10, false)] {
+            let quote =
+                offer_fee_estimate_with_compatibility(&genesis, &ledger, &tx, height, rules);
+            assert_eq!(quote.estimated_cross_count, 1);
+            assert_eq!(quote.will_create_residual_offer, residual);
+            assert_eq!(
+                quote.state_expansion_fee,
+                if residual {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                }
+            );
+            let (plan, _) = plan_offer_matches(
+                &ledger,
+                &bid,
+                height,
+                false,
+                DexMatchRules::at(&genesis, rules, height),
+            )
+            .unwrap();
+            assert_eq!(plan.taker_sell_refund, u64::from(!residual));
+            assert_eq!(offer_create_has_residual(&plan), residual);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_rounds_once_after_multiple_entry_fills() {
+        let rules = DexMatchRules {
+            fill_budget: true,
+            limit_price: true,
+        };
+        for (budget, target, quotes) in [
+            (7, 5, vec![(1, 1), (1, 1)]),
+            (u64::MAX, u64::MAX - 1, vec![(2, 1), (1, 1)]),
+            (u64::MAX - 1, u64::MAX, vec![(3, 1), (2, 1)]),
+        ] {
+            let (ledger, mut bid) = offer_planner_fixture(&quotes, target);
+            bid.taker_gets_amount = budget;
+            let (plan, _) = plan_offer_matches(&ledger, &bid, 2, false, rules).unwrap();
+            assert_eq!(plan.fills.len(), 2);
+            let sell = plan.taker_gets_remaining;
+            let buy = plan.taker_pays_remaining;
+            assert_eq!(sell + plan.taker_sell_refund, budget - 2);
+            let bound = u128::from(buy) * u128::from(budget);
+            assert!(u128::from(sell) * u128::from(target) <= bound);
+            assert!((u128::from(sell) + 1) * u128::from(target) > bound);
+        }
+    }
+
+    #[test]
+    fn offer_limit_price_small_atom_pairs_preserve_every_executable_lot() {
+        let rules = DexMatchRules {
+            fill_budget: true,
+            limit_price: true,
+        };
+        let (mut ledger, mut bid) = offer_planner_fixture(&[(1, 1)], 1);
+        for budget in 1..=12 {
+            for target in 2..=12 {
+                bid.taker_gets_amount = budget;
+                bid.taker_pays_amount = target;
+                for received in 1..target {
+                    for spent in 1..=budget {
+                        if spent * target > received * budget {
+                            continue;
+                        }
+                        let maker = &mut ledger.offers[0];
+                        maker.taker_gets_amount_remaining = received;
+                        maker.original_taker_gets_amount = received;
+                        maker.taker_pays_amount_remaining = spent;
+                        maker.original_taker_pays_amount = spent;
+                        let (plan, _) = plan_offer_matches(&ledger, &bid, 2, false, rules).unwrap();
+                        let sell = plan.taker_gets_remaining;
+                        let buy = plan.taker_pays_remaining;
+                        assert_eq!(sell + plan.taker_sell_refund + spent, budget);
+                        assert_eq!(buy + received, target);
+                        assert_eq!(sell, buy * budget / target);
+                        if sell == 0 {
+                            assert!(!offer_create_has_residual(&plan));
+                            continue;
+                        }
+                        let mut resting = ledger.offers[0].clone();
+                        resting.original_taker_gets_amount = budget;
+                        resting.original_taker_pays_amount = target;
+                        resting.taker_gets_amount_remaining = sell;
+                        resting.taker_pays_amount_remaining = buy;
+                        assert!(offer_respects_maker_limit(&resting));
+                        let divisor = gcd_u64(sell, buy);
+                        for lots in 1..=divisor {
+                            let size = lots * (sell / divisor);
+                            let (sent, paid) = integer_offer_fill_amounts(&resting, buy, size).unwrap();
+                            assert_eq!(sent, size);
+                            assert!(sent * target <= paid * budget);
+                            assert!((sell - sent) * target <= (buy - paid) * budget);
+                        }
+                    }
+                }
+            }
         }
     }
 

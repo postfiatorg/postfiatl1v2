@@ -922,6 +922,7 @@ pub struct AssetExecutionRules<'g> {
     pub nft_scaling_v1_activation_height: Option<u64>,
     pub asset_gate_v1_activation_height: Option<u64>,
     pub dex_fill_budget_v1_activation_height: Option<u64>,
+    pub dex_limit_price_v1_activation_height: Option<u64>,
     /// Governance `orchard_deposit_binding_v1_activation_height`. `None` keeps
     /// the historical unbound Orchard deposit and ingress-burn rules for replay.
     pub orchard_deposit_binding_v1_activation_height: Option<u64>,
@@ -1089,6 +1090,7 @@ impl<'g> AssetExecutionRules<'g> {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            dex_limit_price_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
@@ -1145,6 +1147,7 @@ impl<'g> AssetExecutionRules<'g> {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            dex_limit_price_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
@@ -1201,6 +1204,7 @@ impl<'g> AssetExecutionRules<'g> {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            dex_limit_price_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
@@ -1257,6 +1261,7 @@ impl<'g> AssetExecutionRules<'g> {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            dex_limit_price_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
@@ -1313,6 +1318,7 @@ impl<'g> AssetExecutionRules<'g> {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            dex_limit_price_v1_activation_height: None,
             orchard_deposit_binding_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
@@ -1570,6 +1576,14 @@ impl<'g> AssetExecutionRules<'g> {
         activation_height: Option<u64>,
     ) -> Self {
         self.dex_fill_budget_v1_activation_height = activation_height;
+        self
+    }
+
+    pub const fn with_dex_limit_price_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.dex_limit_price_v1_activation_height = activation_height;
         self
     }
 

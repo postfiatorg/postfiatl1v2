@@ -5,20 +5,20 @@
 | Field | Value |
 | --- | --- |
 | Status | Implementation reference for the controlled, authority-validated network. Activation depends on chain configuration. |
-| Baseline Commit | `db159c4e1` |
+| Baseline Commit | `db159c4e1` for historical line references. The limit-price amendment extends `b8794b597`. |
 | Scope | Signed offers, direct PFT and issued-asset books, custody, crossing, fees, admission, replay and reads. |
 | Out of Scope for Testnet-1 | AMM execution, hidden or shielded orders, payment routing through offers, synthetic books and public-market fairness guarantees. |
 
-An `offer_create` locks the entire sell amount, trades against resting offers
-at **their current rates**, then posts the unspent budget and unmet
-target if both are positive.
-A better fill can therefore [raise the resting bid](#price-improvement-and-the-residual).
+An `offer_create` locks the full sale and crosses at resting maker rates.
+Once the [limit-price amendment](#price-improvement-and-the-residual) is active,
+each trade respects both owners' submitted limits. The incoming owner keeps
+price improvement as a refund when an order rests.
 A displayed price is no guarantee of a fill, even for a fully funded order.
 
 This specification describes source behavior, without assuming live activation.
 For the controlled write policy see
-[DEX-003](xrpl-dex-order-fairness-policy.md). All source locations are relative
-to the repository root at the baseline commit.
+[DEX-003](xrpl-dex-order-fairness-policy.md). Numbered source ranges refer to the historical
+baseline. Links to the amendment refer to `175616599`.
 
 ## 1. Read an offer from its owner's side
 
@@ -217,7 +217,9 @@ once per create. Only a subsequent create can cross resting liquidity.
 
 1. Read the entire offer vector. Keep only open, unexpired, reverse-pair
    offers satisfying `P × T₀ ≤ S₀ × G`. The filter uses the submitted
-   limit throughout this pass. It contains no same-owner exclusion.
+   limit throughout this pass. With limit-price protection active, also require
+   `G × original_taker_pays_amount ≤ P × original_taker_gets_amount` before
+   ranking. There is no same-owner exclusion.
 2. Rank by ascending `P/G`, comparing `P₁ × G₂` with `P₂ × G₁`.
    Both comparisons widen to `u128` and use saturating multiplication.
    Two `u64` operands always fit, so saturation cannot change the result.
@@ -307,41 +309,66 @@ can persist.
 
 ### Price improvement and the residual
 
-Suppose the owner offers 1,000 Y for 100 X. A maker sells 22 X for 198 Y.
-The maker receives 9 Y/X, the incoming buyer's limit is 10, and the buyer
-saves 22 Y on this fill.
+The independent governance amendment `dex_limit_price_v1_activation_height`
+takes effect at the earliest positive committed value. The value must be
+strictly later than the amendment block. No genesis field or offer encoding
+changes. With no amendment or below that height, replay uses the historical
+subtraction rule, even when the fill-budget amendment is active.
+The node command `ratify-dex-limit-price-v1-activation-height` uses
+`--height` for the execution height. Creating a proposal alone leaves
+the rule inactive.
 
-| Quantity | Post Fiat result |
-| --- | --- |
-| Buyer after the fill | `S = 1,000 − 198 = 802` Y and `T = 100 − 22 = 78` X |
-| If no more makers fill | Rest **802 Y for 78 X**. Original fields remain 1,000 and 100. All 802 Y stay locked. |
-| Later execution as maker | The resting bid is now `802/78 ≈ 10.282` Y/X. Its smallest lot sells 401 Y for 39 X. A future taker can capture the earlier saving. |
-| If the initial maker instead sells 100 X for 900 Y | Target reached. Return 100 Y, create no object and take no object reserve. |
+After the last entry fill, let `S` be the unspent sell budget and `T` the
+unmet target. At and above activation the planner computes
 
-The [XRPL example](https://xrpl.org/docs/concepts/tokens/decentralized-exchange)
-rescales 78 remaining units at the original rate to 780. Rust subtracts
-**actual transfers**. In general `S × T₀ − T × S₀` increases by
-`aS₀ − bT₀` per fill. For a positive residual, strict improvement therefore
-raises the resting Y/X bid. The original rate limits entry fills. A later
-residual fill **can exceed that per-unit limit**. Total committed Y
-remains bounded by the original budget.
+```text
+resting sale R = min(S, floor(T × S₀ / T₀))
+refund         = S − R
+```
 
-`crates/execution/src/fees_offer_planning.rs:1018-1052`, `crates/execution/src/fees_offer_planning.rs:777-836`, `crates/execution/src/fees_offer_planning.rs:1186-1226`.
+The product uses `u128`. Since `T ≤ T₀` and `T₀ > 0`, the quotient fits
+in `u64`. The owner receives the refund in the sell asset before any
+object reserve is taken. Only positive `R` and `T` rest. For example, buying
+three atoms for two and obtaining two for one leaves one target atom
+worth less than one sell atom. The owner gets the last sell atom back.
+
+| A bid of 1,000 Y for 100 X buys 22 X for 198 Y | Historical replay | With protection |
+| --- | --- | --- |
+| Unspent budget and unmet target | 802 Y and 78 X | 802 Y and 78 X |
+| Resting sale and immediate refund | 802 Y locked, zero returned | 780 Y locked, 22 Y returned |
+| Later maker sale for 39 X | 401 Y, above the 10 Y/X limit | 390 Y, at the limit |
+
+Each improved fill increases `S × T₀ − T × S₀` by `aS₀ − bT₀`.
+Historically, that surplus became part of the next quote. Rescaling once
+after crossing gives `R × T₀ ≤ T × S₀`, matching the
+[XRPL example](https://xrpl.org/docs/concepts/tokens/decentralized-exchange)
+when the rate is exactly representable. Otherwise the owner sells slightly
+less for the same target. A maker fill and any positive remainder are both
+integer multiples of the same reduced lot, so both inherit the inequality.
+
+An older open offer that violates the inequality stays on the ledger and
+is excluded before the 128-candidate window. Its owner can cancel to recover
+inventory and reserve, then submit a new order. Activation itself performs
+no migration. Raw book reads can still display the old offer.
+
+See [matching and residual sizing](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/execution/src/fees_offer_planning.rs#L962-L1084)
+(`plan_offer_matches`), the [maker check](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/execution/src/fees_offer_planning.rs#L1217-L1268),
+[refund and posting](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/execution/src/fees_offer_planning.rs#L780-L857), the [governance accessor](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/types/src/shielded_bridge_governance.rs#L2080-L2082)
+and [node activation and replay](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/node/src/execution_actions.rs#L915-L1042).
 
 ## 5. Settlement and lifecycle
 
 | Result | State transition | Receipt code and ID |
 | --- | --- | --- |
 | No fills, both remainders positive | Store a funded open offer | `accepted`, new ID |
-| Fills, both positive | Store actual remainders and reserve | `partially_filled`, new ID |
-| Fills, either zero | Refund any unused sell amount and omit the taker object | `filled`, no offer ID |
+| Fills, positive resting sale and target | Store the funded sale and target, take the reserve | `partially_filled`, new ID |
+| Fills, zero resting sale or target | Refund all unused inventory, omit the object and reserve. A rounded-away sale can leave an unmet target. | `filled`, no offer ID |
 | Maker reaches zero on either side | Zero both fields, mark `filled`, refund and clear its reserve | Terminal maker state in the fill |
 | Owner cancel | Refund remaining inventory and reserve, mark `canceled` | `accepted`, canceled ID |
 | Successful explicit prune | Cancel and refund every listed object | `accepted`, first listed ID only |
 
-A one-atom remainder on each side is valid. There is no additional notional
-minimum, automatic dust sweep or dust rejection. An integer skip leaves the
-maker open. The type allows `unfunded`, but these paths do not emit an
+A funded one-atom remainder on each side is valid. There is no additional
+minimum notional. An integer skip leaves the maker open. The type allows `unfunded`, but these paths do not emit an
 `offer_unfunded` receipt.
 
 `crates/execution/src/fees_offer_planning.rs:773-882`, `crates/execution/src/fees_offer_planning.rs:911-942`, `crates/execution/src/fees_offer_planning.rs:1051-1053`,
@@ -401,8 +428,9 @@ or priority tier. The refundable object reserve is separate from expansion.
 `crates/execution/src/entrypoints.rs:139-152`, `crates/execution/src/entrypoints.rs:2962-2976`, `crates/execution/src/fees_offer_planning.rs:1-3`,
 `crates/execution/src/fees_offer_planning.rs:383-461`, `crates/types/src/root_accounts.rs:54-78`.
 
-The estimator uses the same fill-budget height as execution but passes
-`gate_active=false`. It counts `plan.fills.len()` even under legacy counting.
+The compatibility-aware estimator uses both DEX activation rules, including
+the maker limit filter and residual rounding. It passes `gate_active=false`
+for the independent asset eligibility check. It counts `plan.fills.len()` even under legacy counting.
 A planning error defaults to zero fills and a predicted residual. The
 expansion check uses the ordinary ID even where execution derives a root
 intent ID. Helpers without compatibility information pass no activation height
@@ -450,16 +478,12 @@ reserve. A quote cannot establish affordability or guarantee execution
    `crates/node/src/execution_actions.rs:186-222`, `crates/node/src/execution_actions.rs:332-362`, `crates/node/src/execution_actions.rs:428-489`,
    `crates/node/src/execution_actions.rs:1115-1147`, `crates/node/src/execution_actions.rs:1296-1312`.
 
-**Finality preview exception.** The `_finality` submit handler builds its
-pending view with store compatibility, then runs the candidate through
-`execute_offer_transaction` with `strict()`. That leaves the asset gate and
-governance fill-budget override unset. The genesis fill height still applies.
+**Finality preview.** The [preview handler](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/node/src/b23_facility_queries.rs#L300-L339)
+passes the same governance settings to pending replay and candidate execution.
 A preview rejection can return RPC success with `confirmed=false`, mode
 `mempool-admission-preview` and no block. A passing preview still goes through
-normal admission and a certified round.
-
-`crates/node/src/b23_facility_queries.rs:300-337`, `crates/execution/src/entrypoints.rs:2694-2707`, `crates/execution/src/nft_escrow_asset_execution.rs:1056-1091`,
-`crates/node/src/b23_facility_offer_rpc.rs:63-100`, `crates/node/src/b23_facility_offer_rpc.rs:127-146`.
+normal admission and a certified round
+(`crates/node/src/b23_facility_offer_rpc.rs:63-100`, `crates/node/src/b23_facility_offer_rpc.rs:127-146`).
 
 ### Rejections and fee claims
 
@@ -528,8 +552,9 @@ Use the confirmed transaction's receipt. An absent `offer_fills` means an
 empty vector. Each zero-based `fill_index` identifies the maker ID and owner,
 taker, both sent asset IDs and amounts, both maker remainders and optional
 terminal state. Sum `taker_sends_amount` and `maker_sends_amount` separately.
-Subtract them from the submitted budget and target to recover the immediate
-residual. A later `offer_info` may already reflect further fills.
+Subtract them from the submitted budget and target to recover `S,T`.
+Apply the [height-specific residual rule](#price-improvement-and-the-residual)
+to separate locked inventory from the refund. A later `offer_info` may already reflect further fills.
 
 `crates/types/src/transactions_mempool_receipts.rs:6945-6971`, `crates/types/src/transactions_mempool_receipts.rs:6988-7002`, `crates/execution/src/fees_offer_planning.rs:1165-1178`,
 `crates/node/src/node_types.rs:4072-4095`.
@@ -592,7 +617,7 @@ That agreement establishes no fact about which order arrived first.
 | [XRPL funding and trust](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/offers) | Lock the full sale so one balance cannot back overlapping quotes. Require existing lines and respect limits so a trade cannot silently expand an institution's exposure. This ties up capital and needs onboarding. |
 | [XRPL permissioned books](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/permissioned-dexes) | Enforce issuer policy per asset. Reuse each issuer's holder controls across pairs. Validator membership and edge authentication give no book-wide counterparty guarantee. |
 | [XRPL expiration](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/offers#offer-expiration) | Use ledger height instead of the previous ledger's close time. Replay needs only a height, while elapsed lifetime varies with block production. |
-| [XRPL DEX](https://xrpl.org/docs/concepts/tokens/decentralized-exchange) | Exact maker lots make conservation checkable in atoms. They can bypass the best price. Keeping actual residuals accounts for the whole budget but can give back price improvement. |
+| [XRPL DEX](https://xrpl.org/docs/concepts/tokens/decentralized-exchange) | Exact maker lots make conservation checkable in atoms. They can bypass the best price. The limit-price amendment refunds the surplus and rounds the standing sale down. |
 | [XRPL AMMs](https://xrpl.org/docs/concepts/tokens/decentralized-exchange/automated-market-makers) | A pure lit CLOB gives each fill a maker and a reconstructible price. It forgoes pooled depth and exposes standing inventory. There is no dark pool or shielded order flow. |
 | [Gould et al., *Limit Order Books*, pp. 2, 7](https://arxiv.org/pdf/1012.0349) | Use rational quotes and maker-specific lots. Height and deterministic tie breakers avoid local clocks but give weaker time priority than an arrival FIFO. Tiny price changes can jump the queue. |
 | [McMenamin et al., *FairTraDEX*, pp. 1, 8](https://arxiv.org/pdf/2202.06384) | Execute sequentially at maker rates without an auction or commit-reveal delay. The block has no uniform clearing price, pro-rata marginal allocation or corresponding protection against value extraction. |
@@ -646,19 +671,21 @@ history and replay. They exercise specific histories.
 
 ## How to interpret a partial execution
 
-A client comparing the submitted limit with a fill needs two checks. For the incoming
-order, compare each fill with the original ratio by cross multiplication. For the new
-maker order, read the actual remainders and repeat the comparison. In §4 the second
-check fails because `802 × 100 > 1,000 × 78`. The 22 Y difference remains committed.
-Preserving the original price by returning that surplus is **SPEC ONLY / NOT YET IMPLEMENTED**.
-A consensus change would have to define atom rounding and the disposition of dust
-for both the planner and the funded object.
+Check every fill using the owner's side of the receipt. For an owner who
+submitted `S₀` for `T₀`, verify `sent × T₀ ≤ received × S₀`. Use the
+same inequality on any open remainder. A terminal `filled` code can include
+a dust refund, so use the actual transfers to measure how much was acquired.
 
-`crates/execution/src/fee_replay_execution_tests.rs` covers
-`offer_create_partial_cross_leaves_residual_offer` and
-`offer_transactions_conserve_native_and_issued_assets_through_partial_fill_cancel_and_reject`.
-Conservation alone cannot establish that every later fill respects the original rate.
-Likewise `offer_fee_estimate_with_compatibility` in `crates/execution/src/fees_offer_planning.rs`
+The [Rust regression tests](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/execution/src/fee_replay_execution_tests.rs#L495-L791)
+reproduce the historical 401-for-39 fill and check the corrected sequence,
+native and issued refunds, fee quotes, atom-sized residuals and `u64` bounds.
+Run `cargo test -p postfiat-execution -- offer_limit_price offer_improved_entry`.
+The [signed governance test](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/node/src/tests/governance_bft_quorum.rs#L215-L247)
+checks activation in both execution paths and unchanged genesis. The
+[preview test](https://github.com/postfiatorg/postfiatl1v2/blob/1756165991ef18d031ef99488cccaac04c480709/crates/node/src/tests/escrow_offer_quote_native_lock.rs#L697-L756)
+checks that quote and preview agree when a dust residual disappears.
+
+`offer_fee_estimate_with_compatibility` in `crates/execution/src/fees_offer_planning.rs`
 provides a quote against a particular ledger. It cannot reserve a position in the scan
 window. Treat quantity at the displayed best price and executable quantity as distinct,
 especially when integer lots, eligibility or expiry remove candidates.
@@ -671,6 +698,6 @@ especially when integer lots, eligibility or expiry remove candidates.
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. A funded offer crosses available liquidity and can rest at its limit. | Entry subtracts both actual transfers. A positive residual becomes the new maker quantity pair. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches`, `offer_create_has_residual` | Price improvement can move the resting rate. No automatic PFT path or atomic amendment is implied. |
+| 1. A funded offer crosses available liquidity and can rest at its limit. | At activation the planner caps the standing sale at the submitted rate, returns surplus and skips unsafe historical quotes. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches`, `offer_create_has_residual` | Rounding can improve the owner’s rate or eliminate dust. Historical replay retains the old rule. |
 | 2. Priority and lot granularity determine executable depth. | The planner orders by price, height, owner sequence, ID and index, then searches exact lots. | `crates/execution/src/fees_offer_planning.rs` · `integer_offer_fill_amounts`, `compare_offer_price_for_taker` | Same-height sequence is local to an owner. The 128-candidate window bounds selection, not the full ledger traversal or a tick size. |
 | 3. Concealed orders and batch clearing limit the advantage of seeing order flow. | Sequential public offers cross at individual maker prices. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` and `crates/execution/src/fee_replay_execution_tests.rs` · `offer_create_fully_crosses_best_maker_and_emits_fill_receipt` | No commitment phase, uniform clearing price, maker competition guarantee or bound on extractable value. Bilateral escrow supplies no such guarantee either. |

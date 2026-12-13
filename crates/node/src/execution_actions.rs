@@ -949,6 +949,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_dex_fill_budget_v1_activation_height(
             governance.dex_fill_budget_v1_activation_height(),
         )
+        .with_dex_limit_price_v1_activation_height(
+            governance.dex_limit_price_v1_activation_height(),
+        )
         .with_orchard_deposit_binding_v1_activation_height(
             governance.orchard_deposit_binding_v1_activation_height(),
         )
@@ -1032,6 +1035,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_dex_fill_budget_v1_activation_height(
             governance.dex_fill_budget_v1_activation_height(),
+        )
+        .with_dex_limit_price_v1_activation_height(
+            governance.dex_limit_price_v1_activation_height(),
         )
         .with_orchard_deposit_binding_v1_activation_height(
             governance.orchard_deposit_binding_v1_activation_height(),
@@ -4041,6 +4047,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "dex-fill-budget-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+            "invalid_dex_limit_price_v1_activation_height",
+            "dex-limit-price-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
             "invalid_orchard_deposit_binding_v1_activation_height",
             "orchard-deposit-binding-v1",
@@ -4406,6 +4417,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT => governance
             .dex_fill_budget_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT => governance
+            .dex_limit_price_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT => governance

@@ -2291,6 +2291,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-dex-fill-budget-v1-activation-height"
+        | "ratify-dex-limit-price-v1-activation-height"
         | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
@@ -2366,6 +2367,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-dex-fill-budget-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
                     "--dex-fill-budget-v1-activation-height",
+                ),
+                "ratify-dex-limit-price-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+                    "--dex-limit-price-v1-activation-height",
                 ),
                 "ratify-orchard-deposit-binding-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,

@@ -693,3 +693,64 @@ fn issued_sell_native_buy_offer_quote_subtracts_no_native_lock() {
     assert!(receipts.len() == 1 && receipts[0].accepted, "{receipts:?}");
     fs::remove_dir_all(devnet.data_dir).expect("cleanup");
 }
+
+#[test]
+fn offer_limit_price_preview_and_quote_agree_on_dust_at_next_height() {
+    let devnet = init_devnet("dex-limit-price-preview");
+    let seller = keygen_holder();
+    let buyer = keygen_holder();
+    fund(&devnet, &seller.address, FUNDING, 1);
+    fund(&devnet, &buyer.address, FUNDING, 2);
+    let asset = setup_issued_holding(&devnet, &[&seller, &buyer]);
+    let ask = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: seller.address.clone(),
+        taker_gets_asset_id: asset.clone(),
+        taker_gets_amount: 2,
+        taker_pays_asset_id: "PFT".into(),
+        taker_pays_amount: 1,
+        expiration_height: 0,
+    });
+    submit_offer(&devnet, &sign_offer(&devnet, &seller, 2, &ask)).unwrap();
+    assert!(apply_pending(&devnet, "ask")[0].accepted);
+    let bid = OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+        owner: buyer.address.clone(),
+        taker_gets_asset_id: "PFT".into(),
+        taker_gets_amount: 2,
+        taker_pays_asset_id: asset,
+        taker_pays_amount: 3,
+        expiration_height: 0,
+    });
+    let signed = sign_offer(&devnet, &buyer, 2, &bid);
+    let preview = || {
+        b23_facility_offer_preview(SignedOfferTransactionJsonSubmitOptions {
+            data_dir: devnet.data_dir.clone(),
+            signed_offer_transaction_json: serde_json::to_string(&signed).unwrap(),
+        })
+        .unwrap()
+    };
+    let before = devnet.store.read_ledger().unwrap();
+    assert!(quote_offer(&devnet, &buyer.address, &bid).will_create_residual_offer);
+    assert_eq!(preview().code, "partially_filled");
+
+    // Supply the next-height governance snapshot without advancing the book.
+    let height = u32::try_from(devnet.store.read_chain_tip().unwrap().height + 1).unwrap();
+    let mut governance = devnet.store.read_governance().unwrap();
+    let mut amendment = super::vault_bridge_governed_route::amendment(
+        postfiat_types::GOVERNANCE_KIND_DEX_LIMIT_PRICE_V1_ACTIVATION_HEIGHT,
+        height,
+        0,
+    );
+    amendment.genesis_hash = genesis_hash(&devnet.genesis);
+    governance.amendments.push(amendment);
+    devnet.store.write_governance(&governance).unwrap();
+    let quote = quote_offer(&devnet, &buyer.address, &bid);
+    assert!(!quote.will_create_residual_offer);
+    assert_eq!(quote.offer_object_reserve, 0);
+    assert_eq!(quote.state_expansion_fee, 0);
+    let result = preview();
+    assert_eq!(result.code, "filled");
+    assert_eq!(result.state_expansion_fee, 0);
+    assert!(result.offer_id.is_none());
+    assert_eq!(devnet.store.read_ledger().unwrap(), before);
+    fs::remove_dir_all(devnet.data_dir).unwrap();
+}
