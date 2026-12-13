@@ -3593,7 +3593,7 @@ fn replay_vault_bridge_reserve_bundle_data(
     ledger.nav_assets.push(bundle.nav_asset.clone());
     ledger.trustlines = postfiat_types::ledger_vec(bundle.trustlines.clone());
     ledger.escrows = postfiat_types::ledger_vec(bundle.escrows.clone());
-    ledger.offers = postfiat_types::ledger_vec(bundle.offers.clone());
+    ledger.offers = bundle.offers.clone().into();
     ledger.fast_lane_reserves = postfiat_types::ledger_vec(bundle.fast_lane_reserves.clone());
     ledger.pftl_uniswap_routes = postfiat_types::ledger_vec(bundle.pftl_uniswap_routes.clone());
     ledger

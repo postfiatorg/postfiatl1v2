@@ -1932,12 +1932,8 @@ fn issued_asset_reserved_offer_total_for_account(
 ) -> Result<u64, (&'static str, String)> {
     ledger
         .offers
-        .iter()
-        .filter(|offer| {
-            offer.state == OFFER_STATE_OPEN
-                && offer.owner == account
-                && excluded_offer_id != Some(offer.offer_id.as_str())
-        })
+        .open_by_owner(account)
+        .filter(|offer| excluded_offer_id != Some(offer.offer_id.as_str()))
         .try_fold(0_u64, |total, offer| {
             let reserved = if offer.taker_gets_asset_id == asset_id {
                 offer.taker_gets_amount_remaining

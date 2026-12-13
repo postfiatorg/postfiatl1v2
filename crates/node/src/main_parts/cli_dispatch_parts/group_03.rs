@@ -2292,6 +2292,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-dex-fill-budget-v1-activation-height"
         | "ratify-dex-limit-price-v1-activation-height"
+        | "ratify-dex-tick-lot-v1"
         | "ratify-orchard-deposit-binding-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
@@ -2328,7 +2329,19 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             } else {
                 support
             };
+            let grid_kind;
             let (kind, command_specific_height_flag) = match command {
+                "ratify-dex-tick-lot-v1" => {
+                    grid_kind = format!("{}{}:{}:{}:{}",
+                        postfiat_types::DEX_GRID_PREFIX,
+                        flag_value(flags, "--base").ok_or("missing --base")?,
+                        flag_value(flags, "--quote").ok_or("missing --quote")?,
+                        flag_value(flags, "--lot").ok_or("missing --lot")?,
+                        flag_value(flags, "--tick").ok_or("missing --tick")?,
+                    );
+                    postfiat_types::DexGrid::parse(&grid_kind)?;
+                    (grid_kind.as_str(), "--height")
+                }
                 "ratify-atomic-swap-activation-height" => (
                     GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
                     "--atomic-swap-activation-height",

@@ -7,7 +7,7 @@ executables = ["account_gov_v1_check"]
 # Gate 12: modeled sources reviewed against db159c4e1.
 [sources]
 "crates/execution/src/deposit_authority.rs" = "9c9b31e8ad2ae841b2d622e36188b54be07f6139d65639452c15738f3cae19f8"
-"crates/execution/src/entrypoints.rs" = "5ca316b082e101a37a83f98b32dfc353cf0b56888147628f3d7566b7b13b5d8e"
+"crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
 "crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
 "crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"

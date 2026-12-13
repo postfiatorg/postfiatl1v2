@@ -863,6 +863,7 @@ pub type AssetExecutionCompatibility = AssetExecutionRules<'static>;
 pub type AssetExecutionCacheKey = (
     AssetExecutionCompatibility,
     Vec<postfiat_types::GovernanceAmendmentActivationRecord>,
+    Vec<(String, u32)>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -987,6 +988,14 @@ impl ExternalLaneGovernedInputs {
 }
 
 impl<'g> AssetExecutionRules<'g> {
+    /// Both DEX grids and bridge quorums use the same committed snapshot.
+    pub fn with_governance_bindings<'a>(
+        self,
+        governance: &'a postfiat_types::GovernanceState,
+    ) -> AssetExecutionRules<'a> {
+        self.with_bridge_quorum_bindings(governance)
+    }
+
     pub fn with_bridge_quorum_bindings<'a>(
         self,
         governance: &'a postfiat_types::GovernanceState,
@@ -1010,7 +1019,12 @@ impl<'g> AssetExecutionRules<'g> {
             .flat_map(|g| g.bridge_quorum_bindings())
             .map(|(_, record)| record.clone())
             .collect();
-        (self.without_bridge_bindings(), records)
+        let grids = self.bridge_governance.into_iter()
+            .flat_map(|g| &g.amendments)
+            .filter(|am| am.kind.starts_with(postfiat_types::DEX_GRID_PREFIX))
+            .map(|am| (am.kind.clone(), am.value))
+            .collect();
+        (self.without_bridge_bindings(), records, grids)
     }
 
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {

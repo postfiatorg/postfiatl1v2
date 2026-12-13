@@ -2714,7 +2714,6 @@ pub fn execute_offer_transaction_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
 ) -> Receipt {
-    let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
         ledger,
         transaction.unsigned.operation.transaction_kind(),
@@ -2849,6 +2848,9 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
+    if let Err((code, message)) = compatibility.validate_offer_grid(&transaction.unsigned.operation, block_height) {
+        return Receipt::rejected(tx_id, code, message);
+    }
     let OfferFeeEstimate {
         state_expansion_fee,
         minimum_fee,
