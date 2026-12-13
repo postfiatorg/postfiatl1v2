@@ -99,7 +99,7 @@ pub fn pfusdc_egress_witness(
             io::Error::new(io::ErrorKind::InvalidData, "withdrawal exit leaf is absent")
         })?;
     let rejections =
-        super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, block.header.height);
+        super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, block.header.height)?;
     let hashes = super::batch_snapshot::bridge_settlement_commitments(&leaves, &rejections)
         .map_err(io::Error::other)?;
     let merkle_proof =
@@ -191,7 +191,7 @@ pub fn pfusdc_refund_witness(
     let receipts = receipts_for_block(&store.read_receipts()?, &checkpoint.block.receipt_ids)?;
     let exits =
         bridge_exit_leaves_for_block(&store.read_governance()?, &ledger, &receipts, height)?;
-    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height);
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height)?;
     let index = rejections
         .iter()
         .position(|leaf| leaf.deposit_id == deposit_id)

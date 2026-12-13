@@ -58,6 +58,7 @@ contract ERC20BridgeVaultV2 {
         uint256 amount;
         bytes32 routeBinding;
     }
+    event DepositAccumulated(bytes32 indexed depositId, uint256 expiresAt, bytes32 accumulator);
     event RejectedDepositRefunded(bytes32 indexed depositId, address indexed depositor, uint256 amount);
     error RecipientTextEmpty();
     error RecipientTextTooLong(uint256 length);
@@ -93,6 +94,7 @@ contract ERC20BridgeVaultV2 {
     );
     event Tier4IngressCommitment(bytes32 indexed depositId, uint256 indexed outputIndex, address indexed anchor);
 
+    uint256 public constant DEPOSIT_WINDOW = 7 days;
     uint256 public constant MAX_PFTL_RECIPIENT_BYTES = 256;
 
     IERC20BridgeTokenV2 public immutable token;
@@ -111,6 +113,8 @@ contract ERC20BridgeVaultV2 {
 
     // The token is immutable for the lifetime of every deposit in this map.
     mapping(bytes32 => RefundableDeposit) public refundableDeposits;
+    mapping(bytes32 => uint256) public depositExpiresAt;
+    bytes32 public depositAccumulator;
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -196,6 +200,12 @@ contract ERC20BridgeVaultV2 {
         if (received != amount) revert UnexpectedTokenBalanceDelta(amount, received);
         _emitDeposit(depositId, recipientHash, pftlRecipient, amount, nonce, routeBinding);
         _commitDeposit(depositId, recipientHash, pftlRecipient, amount, nonce, routeBinding);
+        if (directIngress) {
+            uint256 expiry = block.timestamp + DEPOSIT_WINDOW;
+            depositExpiresAt[depositId] = expiry;
+            depositAccumulator = keccak256(abi.encode("PFTL-ARC-DEPOSITS-V1", depositAccumulator, depositId, expiry));
+            emit DepositAccumulated(depositId, expiry, depositAccumulator);
+        }
     }
 
     function _commitDeposit(
@@ -262,12 +272,27 @@ contract ERC20BridgeVaultV2 {
     }
 
     function refundRejectedDeposit(bytes calldata publicValues, bytes calldata proof) external nonReentrant {
+        _refund(publicValues, proof, false);
+    }
+
+    /// A timeout requires a finalized, permanent PFTL exclusion. An absence
+    /// at one checkpoint cannot rule out a later claim.
+    function refundExpiredDeposit(bytes calldata publicValues, bytes calldata proof) external nonReentrant {
+        _refund(publicValues, proof, true);
+    }
+
+    function _refund(bytes calldata publicValues, bytes calldata proof, bool timeout) private {
         (bytes32 route, bytes32 id) = IArcDepositRejectionVerifierV1(address(finalityVerifier))
             .verifyDepositRejection(publicValues, proof);
         RefundableDeposit storage deposit = refundableDeposits[id];
-        if (deposit.depositor == address(0) || deposit.refunded || deposit.routeBinding != route) {
-            revert DepositNotRefundable(id);
+        if (deposit.depositor == address(0) || deposit.refunded) revert DepositNotRefundable(id);
+        bytes32 expectedRoute = deposit.routeBinding;
+        if (timeout) {
+            uint256 expiry = depositExpiresAt[id];
+            if (expiry == 0 || block.timestamp < expiry) revert DepositNotRefundable(id);
+            expectedRoute = keccak256(abi.encodePacked("PFTL-ARC-TIMEOUT-V1", bytes1(0), expectedRoute));
         }
+        if (expectedRoute != route) revert DepositNotRefundable(id);
         deposit.refunded = true;
         _payExact(deposit.depositor, deposit.amount);
         emit RejectedDepositRefunded(id, deposit.depositor, deposit.amount);
