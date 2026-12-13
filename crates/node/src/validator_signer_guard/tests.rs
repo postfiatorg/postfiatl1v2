@@ -1,6 +1,6 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Barrier;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -168,34 +168,40 @@ fn waiter_past_poison_check_refuses_after_writer_sync_failure() {
 }
 
 #[test]
-fn guard_serializes_conflicting_concurrent_requests() {
+fn guard_resolves_concurrent_conflicts_and_reopens_with_only_the_winner() {
     let d = Directory::new();
-    let shared = Arc::new(Mutex::new(d.open(true)));
-    let barrier = Arc::new(Barrier::new(2));
-    let handles: Vec<_> = (0..2)
-        .map(|i| {
-            let shared = shared.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let mut v = vote(1, 0, ConsensusV2Phase::Prepare);
-                v.domain.committee_root = if i == 0 { "b" } else { "c" }.repeat(96);
+    let guard = d.open(true);
+    let votes = ["b", "c"].map(|root| {
+        let mut v = vote(1, 0, ConsensusV2Phase::Prepare);
+        v.domain.committee_root = root.repeat(96);
+        bytes(&v)
+    });
+    let barrier = Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let guard = &guard;
+        let barrier = &barrier;
+        let threads = votes.each_ref().map(|message| {
+            scope.spawn(move || {
+                // Only the guard itself may serialize these reservations.
                 barrier.wait();
-                shared
-                    .lock()
-                    .unwrap()
-                    .reserve(&public(), CONSENSUS_V2_VOTE_CONTEXT, &bytes(&v))
-                    .is_ok()
+                reserve_code(guard, CONSENSUS_V2_VOTE_CONTEXT, message)
             })
-        })
-        .collect();
-    assert_eq!(
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .filter(|v| *v)
-            .count(),
-        1
-    );
+        });
+        threads.map(|thread| thread.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    drop(guard);
+
+    let reopened = d.open(false);
+    for (message, result) in votes.iter().zip(results) {
+        if let Err(error) = &result {
+            assert!(error.contains("validator_signer_double_sign"), "{error}");
+        }
+        assert_eq!(
+            reserve_code(&reopened, CONSENSUS_V2_VOTE_CONTEXT, message),
+            result
+        );
+    }
 }
 
 #[test]

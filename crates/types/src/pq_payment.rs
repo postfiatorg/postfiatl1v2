@@ -521,3 +521,88 @@ mod pq_quota_v1 {
         assert_eq!(m.charge(Mode::Exit, 1, q), Err(PqQuotaError::MeterOverflow));
     }
 }
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    const EXIT: &[u8] =
+        include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pfusdc-exit.bin");
+    const SHIELD: &[u8] =
+        include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pfusdc-shield.bin");
+
+    #[test]
+    fn pq_frame_issued_spend_rejects_legacy_profile_and_public_payer() {
+        let payment = PqPayment::from_bytes(EXIT.to_vec()).unwrap();
+        let (terms, signature, _) = payment.parts().unwrap();
+        assert_eq!(terms.mode, Mode::Exit);
+        assert!(terms.account.is_none() && signature.is_none());
+        for (offset, error) in [
+            (5, "unsupported rehearsal issued spend with a public payer"),
+            (71, "wrong PQ public fee or authorization"),
+        ] {
+            let mut bytes = EXIT.to_vec();
+            bytes[offset] = 1;
+            assert_eq!(PqPayment::from_bytes(bytes), Err(error));
+        }
+    }
+
+    #[test]
+    fn pq_frame_issued_shield_requires_public_fee_and_zero_inner_fee() {
+        let payment = PqPayment::from_bytes(SHIELD.to_vec()).unwrap();
+        let (terms, signature, inner) = payment.parts().unwrap();
+        assert!(terms.public_fee > 0 && signature.is_some());
+        let mut bytes = SHIELD.to_vec();
+        bytes[63..71].fill(0);
+        assert_eq!(
+            PqPayment::from_bytes(bytes),
+            Err("wrong PQ public fee or authorization")
+        );
+        let mut inner = inner.to_vec();
+        inner[104] = 1;
+        assert_eq!(
+            PqPayment::encode(&terms, signature, &inner),
+            Err("inconsistent PQ public flow")
+        );
+    }
+
+    #[test]
+    fn pq_frame_exit_destination_requires_zero_padding_and_nonzero_id() {
+        PqPayment::from_bytes(EXIT.to_vec()).unwrap();
+        let mut bytes = EXIT.to_vec();
+        bytes[PREFIX + 72] = 1;
+        assert_eq!(PqPayment::from_bytes(bytes), Err("noncanonical PQ exit"));
+        let mut bytes = EXIT.to_vec();
+        bytes[PREFIX + 84..PREFIX + 104].fill(0);
+        assert_eq!(PqPayment::from_bytes(bytes), Err("zero PQ destination"));
+    }
+
+    #[test]
+    fn pq_frame_exit_plus_fee_is_checked_at_u64_max() {
+        let mut bytes = EXIT.to_vec();
+        bytes[PREFIX + 64..PREFIX + 72].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        bytes[PREFIX + 104..PREFIX + 112].copy_from_slice(&1_u64.to_le_bytes());
+        PqPayment::from_bytes(bytes.clone()).unwrap();
+        bytes[PREFIX + 104] = 2;
+        assert_eq!(
+            PqPayment::from_bytes(bytes),
+            Err("inconsistent PQ public flow")
+        );
+    }
+
+    #[test]
+    fn pq_frame_requires_one_nonempty_proof_and_exact_exhaustion() {
+        PqPayment::from_bytes(EXIT.to_vec()).unwrap();
+        let mut bytes = EXIT.to_vec();
+        bytes.push(0);
+        assert_eq!(PqPayment::from_bytes(bytes), Err("invalid PQ proof length"));
+        let mut bytes = EXIT[..EXIT.len() - 1].to_vec();
+        assert_eq!(
+            PqPayment::from_bytes(bytes.clone()),
+            Err("invalid PQ proof length")
+        );
+        bytes.truncate(PREFIX + INNER_PREFIX);
+        bytes[PREFIX + INNER_PREFIX - 4..].fill(0);
+        assert_eq!(PqPayment::from_bytes(bytes), Err("invalid PQ proof length"));
+    }
+}
