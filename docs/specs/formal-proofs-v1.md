@@ -75,8 +75,10 @@ The test kills and reopens the socket signer backed by `validator_signer_guard.r
 Consensus marks live in `state.json`. The separate `lanes.wal` covers other lanes.
 The test calls `create_consensus_v2_prepare_vote`, `create_consensus_v2_precommit_vote`
 and `create_consensus_v2_timeout_vote` in `consensus_v2_finality.rs`. It covers
-retries, conflicting votes, a stale view and two valid next-view proposals,
-only one of which respects the lock. With a stored timeout, recovery returns
+retries, conflicting votes, a stale view and two next-view proposals. A verified
+timeout quorum that excludes the lone lock permits a vote for the other block.
+The durable round floor then rejects a second prepare for the original block
+in that view. With a stored timeout, recovery returns
 the identical signed vote without accessing a signing key. If signing
 fails after the safety write, the mark alone prevents signing on retry.
 

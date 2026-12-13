@@ -731,6 +731,38 @@
       "program_vkey": "0x007c289a2b0977d4506fa385aef8082a5baae02fd530637a5d15db75f2efe050",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261213-3",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Wave A+B updates linked types, ordering, Cobalt and pfUSDC proofs and synchronizes the Cobalt chrono dependency.",
+      "runs": [
+        {
+          "run_id": 49128219667,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+          "artifact_id": 16682584784,
+          "artifact_digest": "sha256:757b8ecd2f170903f8bcd8080b08680c12c99de115a66ad613df918f0f874921"
+        },
+        {
+          "run_id": 49128222735,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "247a788fe6cd2fac3856c35c3a2bae7dbfcb2485",
+          "artifact_id": 16682901444,
+          "artifact_digest": "sha256:8fdc03432813f31f16643c9ef8b7787e0d1b9e20405b20b1153a799d60ca7498"
+        }
+      ],
+      "elf_sha256": "d1b3e09ee41f9808ea796809bce206d887ca891dc8916c3b7e27fac693dfbccc",
+      "program_vkey": "0x0045c9e9628e9bdee69f81870dfb72b095741f82dca50aef0f09400dcb741956",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
