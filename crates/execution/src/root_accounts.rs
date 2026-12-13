@@ -7,7 +7,8 @@ use postfiat_types::{
 };
 
 pub(super) fn verify_control_signature(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    use postfiat_crypto_provider::{hash_bytes, signature::verify, TX_SIGNATURE_CONTEXT};
+    use crate::verification::verify;
+    use postfiat_crypto_provider::{hash_bytes, TX_SIGNATURE_CONTEXT};
     use std::{collections::VecDeque, sync::Mutex};
 
     if key.len() != ROOT.public_key_len() || signature.len() != ROOT.signature_len() {
@@ -263,7 +264,7 @@ fn verify_payment_mode(
             let sig = postfiat_crypto_provider::hex_to_bytes(approval)
                 .map_err(|_| ("bad_signature", "invalid approval".into()))?;
             let unsigned = &tx.unsigned;
-            postfiat_crypto_provider::signature::verify(
+            crate::verification::verify(
                 postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)
                     .ok_or(("bad_key_epoch", "unrecognized appointment".into()))?,
                 &key,
@@ -434,7 +435,7 @@ pub(super) fn verify_business_approval(
             .map_err(|_| "bad_everyday_key")?;
             let sig =
                 postfiat_crypto_provider::hex_to_bytes(approval).map_err(|_| "bad_signature")?;
-            postfiat_crypto_provider::signature::verify(
+            crate::verification::verify(
                 scheme,
                 &pk,
                 b"postfiat.account.business.approval.v1",

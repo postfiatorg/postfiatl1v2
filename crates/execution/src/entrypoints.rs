@@ -2,9 +2,10 @@
 use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_verify,
-    signature::{verify as verify_signature, AllowedSchemes, SignatureScheme},
+    signature::{AllowedSchemes, SignatureScheme},
     TX_SIGNATURE_CONTEXT,
 };
+use verification::verify as verify_signature;
 use postfiat_types::{
     escrow_id, market_ops_asset_id, market_ops_evidence_root, market_ops_reserve_packet_hash,
     market_ops_supply_packet_hash, nav_redemption_id, nft_id, offer_id,

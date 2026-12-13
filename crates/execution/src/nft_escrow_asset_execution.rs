@@ -953,6 +953,7 @@ pub struct AssetExecutionRules<'g> {
     /// profile only), set by `with_account_profile`. `None` keeps the caps
     /// of 7 and 16 and the tag 6/7 filings.
     pub fastpay_compact_recovery_activation_height: Option<u64>,
+    pub fastpay_require_input_commitment: bool,
     /// Escrow v2 enforces hash conditions at creation and expiry at finish.
     pub escrow_security_v2_activation_height: Option<u64>,
     /// Solana bridge epoch-history pruning and `MAX_EPOCH_LAG` enforcement.
@@ -1031,6 +1032,7 @@ impl<'g> AssetExecutionRules<'g> {
         self.root_accounts_active = genesis.root_account_hash.is_some();
         self.deposit_account_hash = genesis.root_account_hash;
         self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
+        self.fastpay_require_input_commitment = genesis.fastpay_require_input_commitment;
         self.fastpay_compact_recovery_activation_height = genesis
             .root_account_hash
             .and(genesis.fastpay_compact_recovery_activation_height);
@@ -1044,6 +1046,7 @@ impl<'g> AssetExecutionRules<'g> {
             self.fastpay_compact_recovery_activation_height,
             block_height,
         )
+        .with_input_commitment(self.fastpay_require_input_commitment)
     }
 
     pub const fn with_external_lane_committees(
@@ -1117,6 +1120,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
@@ -1175,6 +1179,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
@@ -1233,6 +1238,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
@@ -1291,6 +1297,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,
@@ -1349,6 +1356,7 @@ impl<'g> AssetExecutionRules<'g> {
             fastpay_recovery_v2_activation_height: None,
             fastpay_redemption_v1_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
+            fastpay_require_input_commitment: false,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
             navcoin_valuation_scale_v1_activation_height: None,

@@ -902,6 +902,7 @@ fn prepare_fastpay_transfer(
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     validate_owned_memos(&order.memos)?;
+    input_commitment::check(ledger, &order.inputs, &order.memos, rules.requires_input_commitment())?;
     if cap_v2 {
         let output_owners = order
             .outputs
@@ -1219,6 +1220,7 @@ fn prepare_fastpay_unwrap(
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     validate_owned_memos(&order.memos)?;
+    input_commitment::check(ledger, &order.inputs, &order.memos, rules.requires_input_commitment())?;
 
     let mut input_value = 0u64;
     let mut fee_inputs = 0u64;
@@ -1726,6 +1728,70 @@ mod owned_transfer_tests {
             value,
             asset: asset.into(),
         }
+    }
+
+    #[test]
+    fn signed_input_commitment_detects_same_version_substitution() {
+        let mut ledger = LedgerState::empty();
+        let o = object("a", "alice", 42, "PFT");
+        let m = fastpay_input_commitment([&o].into_iter());
+        assert_eq!(m.memo_data, "48995e05d106bedb52beaf11b309a8b47819506e0c9fba3905b8b05752cb8d2ab7df5daf919ce28a9c1aa3d70b0663d9");
+        ledger.owned_objects.push(o.clone());
+        let mut order = postfiat_types::OwnedTransferOrder {
+            domain: domain(),
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: o.id,
+                version: 1,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: "alice".into(),
+                value: 42,
+                asset: "PFT".into(),
+            }],
+            fee: 0,
+            nonce: 7,
+            memos: vec![m.clone()],
+        };
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../node/testdata/wan-devnet-height-2-seed/genesis.json"
+        ))
+        .unwrap();
+        let rules = genesis.fastpay_profile_rules_at(1);
+        assert!(!rules.requires_input_commitment());
+        let mut strict = genesis.clone();
+        strict.fastpay_require_input_commitment = true;
+        assert_ne!(genesis_hash(&genesis), genesis_hash(&strict));
+        let strict_rules = strict.fastpay_profile_rules_at(1);
+        assert!(strict_rules.requires_input_commitment());
+        let signed = owned_transfer_signing_bytes(&order);
+        let mut valid = ledger.clone();
+        apply_owned_transfer(&mut valid, &order, "alice").unwrap();
+        ledger.owned_objects[0].owner_address = Some("different".into());
+        let before = ledger.clone();
+        assert_eq!(
+            apply_owned_transfer(&mut ledger, &order, "alice").unwrap_err(),
+            OwnedTransferError::InvalidDomain
+        );
+        assert_eq!(ledger, before);
+        order.memos.push(m);
+        assert!(apply_owned_transfer(&mut ledger, &order, "alice").is_err());
+        order.memos.clear();
+        ledger.owned_objects[0].owner_address = None;
+        assert_ne!(owned_transfer_signing_bytes(&order), signed);
+        assert!(prepare_fastpay_transfer(
+            &ledger,
+            &order,
+            "alice",
+            false,
+            false,
+            None,
+            None,
+            strict_rules
+        )
+        .is_err());
+        assert!(
+            prepare_fastpay_transfer(&ledger, &order, "alice", false, false, None, None, rules).is_ok()
+        );
     }
 
     #[test]

@@ -4,15 +4,16 @@
 allow = []
 executables = ["navcoin_vault_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12. Verification reuse and FastPay profile plumbing preserve vault checks and effects.
 [sources]
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/b23_facility.rs" = "8ba53f2fbeba55c13d4216fd50a7c4272b4f9d25d561445f3ded1fa9543054a5"
-"crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
+"crates/execution/src/entrypoints.rs" = "e8217c7ec7c44e59ecbb118ea29c41284d0291487a7d672710eb25322b3ae12a"
 "crates/execution/src/market_policy.rs" = "9103b3607f4582d59aca3c66da69ec183f71a0289646c32eca4989e4ed814b42"
 "crates/execution/src/nav_sp1_verifier.rs" = "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac"
 "crates/execution/src/nav_vault_asset_execution.rs" = "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c"
-"crates/execution/src/nft_escrow_asset_execution.rs" = "7b6276cc9e2046a15802fb8065f11f78091189e74b0a59eeba58850bb0c3fe0b"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/nft_escrow_asset_execution.rs" = "f92cc94f90d73280e251e17ed83e8fc5c3cfef63b58eb2cb52de0c8b0f03037c"
+"crates/execution/src/root_accounts.rs" = "a6186673a390f7746f8883ee847ebeeac55d13a91c4e2a270c700f9f4d02731d"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
 "crates/types/src/market_nav_asset_types.rs" = "09f30961dea95d9ef10b9d36583e6eece8c533e4c458765a10b19a6f2750c9e9"
 

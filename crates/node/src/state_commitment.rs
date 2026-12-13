@@ -2703,6 +2703,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         nav_reserve_routes: _, // Committed by genesis_hash.
         // Committed through the genesis hash; an execution gate only.
         fastpay_compact_recovery_activation_height: _,
+        fastpay_require_input_commitment: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
         asset_orchard_sound_circuits_v1_activation_height: _,

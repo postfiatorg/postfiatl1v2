@@ -1076,3 +1076,33 @@ fn native_guard_bounds_amount_and_fee_for_both_payment_carriers() {
     exercise!(transfer, execute_transfer_with_compatibility, claim_rejected_transfer_fee, transfer_tx_id);
     exercise!(payment, execute_payment_v2_with_compatibility, claim_rejected_payment_v2_fee, payment_v2_tx_id);
 }
+
+#[test]
+fn one_pq_check_per_rejected_payment_and_exact_preimage() {
+    let mut f = fee_claim_fixture(100);
+    let mut tx =
+        signed_transfer_with_minimum_fee(&f.genesis, &f.sender_key, f.recipient.clone(), 10000, 1);
+    let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
+    crate::verification::CALLS.set(0);
+    crate::with_transaction_verification(|| {
+        let mut ledger = f.ledger.clone();
+        assert!(
+            transfer_in_block(&f.genesis, &mut ledger, &tx, FEE_CLAIM_HEIGHT, rules)
+                .is_fee_claimed()
+        );
+        assert_eq!(crate::verification::CALLS.get(), 1);
+        tx.unsigned.amount += 1;
+        let before = f.ledger.clone();
+        assert!(
+            !transfer_in_block(&f.genesis, &mut f.ledger, &tx, FEE_CLAIM_HEIGHT, rules)
+                .is_fee_claimed()
+        );
+        assert_eq!(f.ledger, before);
+        assert_eq!(crate::verification::CALLS.get(), 2);
+    });
+    transfer_in_block(&f.genesis, &mut f.ledger, &tx, FEE_CLAIM_HEIGHT, rules);
+    assert!(crate::verification::CALLS.get() > 2);
+    for (bytes, expected) in [(0, 1), (512, 1), (513, 2), (1024, 2), (1025, 3)] {
+        assert_eq!(crate::transparent_fee_floor(bytes, "ML-DSA-65"), expected);
+    }
+}

@@ -20,12 +20,18 @@ pub fn transfer_weight_bytes(transfer: &SignedTransfer) -> usize {
         .saturating_add(transfer.signature_hex.len())
 }
 
-pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
-    let quanta = transfer_weight_bytes(transfer).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
+/// Consensus uses a fixed 1x congestion multiplier at every occupancy.
+/// Never consult a node's local queue or wall clock when replaying a block.
+pub fn transparent_fee_floor(weight_bytes: usize, algorithm: &str) -> u64 {
+    let quanta = weight_bytes.div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&transfer.algorithm_id))
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(algorithm))
+}
+
+pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
+    transparent_fee_floor(transfer_weight_bytes(transfer), &transfer.algorithm_id)
 }
 
 pub fn transfer_state_expansion_fee(ledger: &LedgerState, transfer: &SignedTransfer) -> u64 {
@@ -47,11 +53,7 @@ pub fn payment_v2_weight_bytes(payment: &SignedPaymentV2) -> usize {
 }
 
 pub fn minimum_payment_v2_fee(payment: &SignedPaymentV2) -> u64 {
-    let quanta = payment_v2_weight_bytes(payment).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
-    let byte_fee = u64::try_from(quanta)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&payment.algorithm_id))
+    transparent_fee_floor(payment_v2_weight_bytes(payment), &payment.algorithm_id)
 }
 
 pub fn payment_v2_state_expansion_fee(ledger: &LedgerState, payment: &SignedPaymentV2) -> u64 {

@@ -515,6 +515,48 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
     units.saturating_mul(2)
 }
 
+/// Reserve a slot even for unsigned, malformed or otherwise free rejections.
+/// Apply before cloning state for pruning, including on legacy chains.
+pub fn check_pre_execution_budget(batch: &TransactionBatch) -> Result<(), AvailabilityError> {
+    if batch.transaction_count() > MAX_BATCH_TRANSACTIONS {
+        return Err(AvailabilityError::new(
+            "pre-execution transaction budget exceeded",
+        ));
+    }
+    // A lower bound on the encoded payload, without allocating or decoding
+    // untrusted hex. Include both authorizations even if leg zero will fail.
+    // FastLane filings retain their separate shape and committee limits.
+    let mut remaining = MAX_BATCH_PAYLOAD_BYTES;
+    let mut reserve = |key: &str, signature: &str| -> Result<(), AvailabilityError> {
+        remaining = remaining
+            .checked_sub(key.len())
+            .and_then(|n| n.checked_sub(signature.len()))
+            .ok_or_else(|| AvailabilityError::new("pre-execution witness budget exceeded"))?;
+        Ok(())
+    };
+    macro_rules! reserve_witnesses {
+        ($($family:ident),+) => {
+            $(for tx in &batch.$family {
+                reserve(&tx.public_key_hex, &tx.signature_hex)?;
+            })+
+        };
+    }
+    reserve_witnesses!(
+        transactions,
+        payments_v2,
+        asset_transactions,
+        escrow_transactions,
+        nft_transactions,
+        offer_transactions
+    );
+    for tx in &batch.atomic_swap_transactions {
+        for leg in [&tx.authorization_0, &tx.authorization_1] {
+            reserve(&leg.public_key_hex, &leg.signature_hex)?;
+        }
+    }
+    Ok(())
+}
+
 // A selected profile reserves a paid edit and a ticket redemption in different
 // parts of the existing payload. Both still pay the full verification work.
 fn check_account_budget(
@@ -1951,6 +1993,20 @@ mod tests {
             public_key_hex: "00".to_string(),
             signature_hex: "11".to_string(),
         }
+    }
+
+    #[test]
+    fn pre_execution_counts_invalid_attempts_before_authentication() {
+        let mut tx = signed(1);
+        tx.signature_hex.clear();
+        let mut batch = TransactionBatch::new("bad", vec![tx; MAX_BATCH_TRANSACTIONS]);
+        assert!(check_pre_execution_budget(&batch).is_ok());
+        batch.atomic_swap_transactions.push(signed_atomic_swap());
+        assert!(check_pre_execution_budget(&batch).is_err());
+        batch.transactions.clear();
+        let swap = &mut batch.atomic_swap_transactions[0];
+        swap.authorization_1.signature_hex = "0".repeat(MAX_BATCH_PAYLOAD_BYTES);
+        assert!(check_pre_execution_budget(&batch).is_err());
     }
 
     #[test]

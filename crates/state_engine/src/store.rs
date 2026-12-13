@@ -1290,6 +1290,20 @@ impl Engine {
         {
             return Err(bad("stale checkpoint"));
         }
+        // Reject an over-budget late rebase before draining it or replacing
+        // CURRENT. The live tip and journal remain authoritative for a fresh cut.
+        if self
+            .overlay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            > self.view.config.work.final_paths
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "checkpoint late path budget",
+            ));
+        }
         let old_gen = Arc::downgrade(&self.view.generation);
         let rebased = merge_overlay(&packed.rebased, &self.overlay, &self.view.config)?;
         if rebased.digest() != self.view.root() {
@@ -1764,6 +1778,16 @@ impl Checkpoint {
         let _buffers = c.memory(c.record_budget.saturating_mul(3).saturating_add(4 << 20))?;
         let mut commitment = self.commitment;
         let mut replay = self.base;
+        let mut used = 0u64;
+        let mut charge = |bytes: u64| -> Result<()> {
+            if used != 0 && used.saturating_add(bytes) > c.work.compaction_slice_bytes {
+                c.event("compaction slice")?;
+                std::thread::yield_now();
+                used = 0;
+            }
+            used = used.saturating_add(bytes);
+            Ok(())
+        };
         for segment in self.closed {
             if replay.height.checked_add(1) != Some(segment.start) {
                 return Err(bad("closed segment gap"));
@@ -1782,6 +1806,7 @@ impl Checkpoint {
                 if n < 220 || n > c.record_budget as u64 || n > end - pos {
                     return Err(bad("closed WAL framing"));
                 }
+                charge(n)?;
                 let mut record = vec![0; n as usize];
                 segment.file.read_exact_at(&mut record, pos)?;
                 let e = codec::evidence(&record)?;
@@ -1825,6 +1850,7 @@ impl Checkpoint {
             &self.cut,
             Arc::new(StoreFile::Plain(File::open(&path)?)),
             |r, sealed, pos| {
+                charge(8 + r.key.len() as u64 + sealed.len() as u64)?;
                 rows.blob(&r.key)?;
                 rows.blob(sealed)?;
                 Ok(pos + 8 + r.key.len() as u64)

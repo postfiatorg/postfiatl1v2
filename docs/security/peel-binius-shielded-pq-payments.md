@@ -287,6 +287,11 @@ distinct NIST hash families (SHA-2 Merkle-Damgard vs. Keccak-f[1600] sponge):
       for fixed unkeyed SHAKE256); Theorems 3-5 retain explicit standard-model
       advantage terms for every SHAKE256 assumption.
 
+  Scope of (c) and the HMAC hybrid below: historical V2 and deterministic vectors.
+  Current PFSH03 senders use randomized Encaps and the V3 two-step schedule in
+  docs/specs/pq-private-payments-integration.md §6.3. The V2 hybrid does not
+  establish security of V3 or of dual-format scanning.
+
   (c) 0-Round Stealth Receive (FIPS-203 ML-KEM-1024 + HMAC-SHA-384 + AES-256-GCM):
       A recipient holds spend secret S <-$ {0,1}^{384} and ML-KEM-1024 keypair
       (ek, dk) <- ML-KEM-1024.KeyGen(d, z) (ek = 1,568 B, dk = 3,168 B). Static

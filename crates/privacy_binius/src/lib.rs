@@ -367,3 +367,41 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
     }
 }
+
+#[test]
+fn round34_matches_pfsh02_proximity() {
+    use pft_binius_shielded::binius_pcs::*;
+    use sha2::{Digest, Sha512};
+    assert_eq!(
+        (N_CODE, DEG_BOUND, NUM_QUERIES, POW_BITS, POW_MAX_ATTEMPTS),
+        (1 << 21, 565, 52, 20, 1 << 27)
+    );
+    assert_eq!(N_CODE - DEG_BOUND + 1, 2096588);
+    let mut nonce = [0; 48];
+    nonce[..8].copy_from_slice(&701663u64.to_le_bytes());
+    let (ok, draws) = eval_h_c4(&[0; 64], &nonce);
+    assert!(ok);
+    let bits: Vec<_> = (0u8..3)
+        .flat_map(|i| {
+            Sha512::new()
+                .chain_update([i])
+                .chain_update(b"PFS-C4  ")
+                .chain_update([0; 64])
+                .chain_update(nonce)
+                .finalize()
+        })
+        .flat_map(|v| (0..8).map(move |b| (v >> b) & 1))
+        .collect();
+    assert!(bits[..20].iter().all(|b| *b == 0));
+    for (index, chunk) in draws.iter().zip(bits[24..1116].chunks_exact(21)) {
+        assert_eq!(
+            *index,
+            chunk
+                .iter()
+                .rev()
+                .fold(0usize, |n, b| 2 * n + usize::from(*b))
+        );
+    }
+    nonce[47] ^= 1;
+    assert!(!eval_h_c4(&[0; 64], &nonce).0);
+}

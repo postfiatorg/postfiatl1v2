@@ -4,14 +4,16 @@
 allow = []
 executables = ["fastpay_v3_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12. A signed input digest restricts admission. Lock identity, quorum caps and settlement effects are unchanged.
 [sources]
-"crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
-"crates/execution/src/owned_transfer_recovery.rs" = "a7b9eb59442ba3d6748e7ed4ef6025d8d4f369921bd5b24aaf6423a69ca855fe"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
+"crates/execution/src/input_commitment.rs" = "0674b1b4ce494f2746171bc6b322e8e6977f3f556335845e33a8c9d71dcf39bf"
+"crates/execution/src/owned_transfer.rs" = "41444043f051c9e8a05700d4f3f8ba181464fcb16ffdab1b406e4e8cf713408d"
+"crates/execution/src/owned_transfer_recovery.rs" = "46aefb05439177a3721dc3b36b1d20ebd99c2bb277795ffdffc1a6490160af94"
+"crates/execution/src/root_accounts.rs" = "a6186673a390f7746f8883ee847ebeeac55d13a91c4e2a270c700f9f4d02731d"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
-"crates/types/src/core_chain.rs" = "ddfef59897053e2b119b4dd5d315fa95d71c69fbf4000a94ffe327c395d75a05"
-"crates/types/src/fastpay_recovery_types.rs" = "439e64b4c953d21cb7b1923c6cc2a63815602601a22b02292f6303f649ecbf0f"
+"crates/types/src/core_chain.rs" = "a3cf263dac1661e3bef7e2355239e6ccb812e07aa126751d2e6587a8aa230c62"
+"crates/types/src/fastpay_recovery_types.rs" = "50f82e80612e01a929c07d7241b18b31b2bf49d6ea89b346095b7da3ab38a9e4"
 "crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
 
 [theorems]

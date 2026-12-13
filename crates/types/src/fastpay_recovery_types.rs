@@ -92,19 +92,36 @@ pub const FASTPAY_COMPACT_INPUT_CAP: usize = 64;
 /// check takes its rule from here, so all validators agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastPayProfileRules {
+    require_input_commitment: bool,
     compact: bool,
 }
 
 impl FastPayProfileRules {
     /// The rules of every chain without the activation height: 7 validators,
     /// 16 inputs, filings in tags 6 and 7 only.
-    pub const LEGACY: Self = Self { compact: false };
+    pub const LEGACY: Self = Self {
+        compact: false,
+        require_input_commitment: false,
+    };
     /// From the activation height (root-key profile): 25 validators, 64
     /// inputs, filings in tags 9 and 10 only.
-    pub const COMPACT: Self = Self { compact: true };
+    pub const COMPACT: Self = Self {
+        compact: true,
+        require_input_commitment: false,
+    };
+
+    pub fn with_input_commitment(mut self, required: bool) -> Self {
+        self.require_input_commitment = required;
+        self
+    }
+
+    pub fn requires_input_commitment(self) -> bool {
+        self.require_input_commitment
+    }
 
     pub fn at(activation_height: Option<u64>, height: u64) -> Self {
         Self {
+            require_input_commitment: false,
             compact: activation_height.is_some_and(|a| a > 0 && height >= a),
         }
     }

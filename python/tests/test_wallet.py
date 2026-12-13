@@ -3283,6 +3283,18 @@ class FastPayClientMethodTests(unittest.TestCase):
 
 
 class FastPayFlowTests(unittest.TestCase):
+    def test_fastpay_commitment_matches_execution_vector(self):
+        obj = {"id": "a", "version": 1, "value": 42, "asset": "PFT"}
+        memo = wallet_module._fastpay_input_commitment([obj], "alice")
+        self.assertEqual(
+            memo["memo_data"],
+            "48995e05d106bedb52beaf11b309a8b47819506e0c9fba3905b8b05752cb8d2a"
+            "b7df5daf919ce28a9c1aa3d70b0663d9",
+        )
+        obj["owner_address"] = "changed"
+        self.assertNotEqual(wallet_module._fastpay_input_commitment([obj], "alice"), memo)
+
+
     """Tests for the full FastPay owned-transfer flow: sign → collect votes → apply."""
 
     def _make_order_json(self, input_id="obj1", input_version=1, amount=90, fee=10, nonce=1):

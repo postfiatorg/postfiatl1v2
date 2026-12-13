@@ -1,3 +1,5 @@
+pub mod pfnet;
+
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 

@@ -147,6 +147,11 @@ pub(crate) fn stage(
         return Err(bad("verified block metadata"));
     }
     // Bound the raw interpreter output (including repeated operations) before building any index or record.
+    if b.changes.len() > c.work.raw_changes {
+        return Err(std::io::Error::other(
+            "incremental commitment change budget",
+        ));
+    }
     let mut memory = evidence.len();
     let mut size = 8 + 6 + 8 + 48 + 48 + 8 + 48 + 2 + 4 + 4 + 4 + 32 + if b.due { 96 } else { 0 };
     size = checked(size, evidence.len())?;
@@ -329,8 +334,14 @@ pub(crate) fn stage(
     }
     c.event("record encoded")?;
     patch.sort_unstable_by_key(|x| x.0);
+    // Charge all prefix workers to one ceiling. Unchanged children retain
+    // their authenticated digests, including when a sibling is deleted.
+    let patch_left = std::sync::atomic::AtomicUsize::new(c.work.patch_bytes);
     let tree = parent.tree.patch(&patch, 0, &|bytes| {
         use std::sync::atomic::Ordering::Relaxed;
+        patch_left
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(bytes))
+            .map_err(|_| std::io::Error::other("incremental commitment patch budget"))?;
         remaining
             .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(bytes))
             .map(|_| ())

@@ -392,3 +392,124 @@ fn memory_budget_charges_overlay_entries_retained_for_a_checkpoint() {
     db.apply(&[42, 1]).unwrap();
     assert_eq!(db.memory_usage().overlay, 0, "nothing is retained at rest");
 }
+
+#[test]
+fn commitment_work_stops_before_publication_and_compaction_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded");
+    let limits = WorkLimits {
+        raw_changes: 2,
+        patch_bytes: 4096,
+        final_paths: 1,
+        compaction_slice_bytes: 1,
+    };
+    let slices = Arc::new(AtomicUsize::new(0));
+    let seen = slices.clone();
+    let c = limited()
+        .with_work_limits(limits)
+        .unwrap()
+        .with_io_hook(move |event| {
+            if event == "compaction slice" {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+    let mut db = Engine::create(&path, c, std::iter::empty(), tape, None).unwrap();
+    let before = db.verify_durable_tip().unwrap();
+    assert!(db
+        .apply(b"a1a2a3")
+        .unwrap_err()
+        .to_string()
+        .contains("change budget"));
+    assert_eq!(db.verify_durable_tip().unwrap(), before);
+    db.apply(b"X").unwrap();
+    let cut = db.begin_checkpoint(0).unwrap().build().unwrap();
+    assert!(slices.load(Ordering::Relaxed) > 0);
+    db.apply(b"b1c2").unwrap();
+    let tip = db.verify_durable_tip().unwrap();
+    assert_eq!(
+        db.finish_checkpoint(cut).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(db.installed_height(), 0);
+    assert_eq!(db.verify_durable_tip().unwrap(), tip);
+    // Return to the fixture's certified state (only "a") for the next cut.
+    db.apply(b"b\0c\0").unwrap();
+    db.apply(b"X").unwrap();
+    let tip = db.verify_durable_tip().unwrap();
+    let retry = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(retry).unwrap();
+    assert_eq!(db.installed_height(), db.view().unwrap().height());
+    assert_eq!(db.verify_durable_tip().unwrap(), tip);
+    drop(db);
+    let db = Engine::open(&path, limited(), tape, None).unwrap();
+    assert_eq!(db.verify_durable_tip().unwrap(), tip);
+    drop(db);
+    let strict = limited()
+        .with_work_limits(WorkLimits {
+            patch_bytes: 1,
+            ..limits
+        })
+        .unwrap();
+    let mut db = Engine::create(
+        &dir.path().join("branch"),
+        strict,
+        std::iter::empty(),
+        tape,
+        None,
+    )
+    .unwrap();
+    assert!(db
+        .apply(b"a1b2")
+        .unwrap_err()
+        .to_string()
+        .contains("patch budget"));
+    assert_eq!(db.view().unwrap().height(), 0);
+}
+
+#[cfg(feature = "work-counts")]
+#[test]
+#[ignore = "uses process-wide counters, run separately with --ignored"]
+fn incremental_commitment_work_sample() {
+    // Run in isolation so process-wide counters measure only this submission.
+    for n in [16, 2048, 16384] {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Rows = (0..n as u32)
+            .map(|i| (i.to_be_bytes().to_vec(), vec![1]))
+            .collect();
+        let root = independent(&rows);
+        let c = Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &root).unwrap(),
+            },
+            Limits {
+                record: 1 << 20,
+                stage: 8 << 20,
+                resident: 256 << 20,
+                leases: 4,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+        .unwrap();
+        let mut db =
+            Engine::create(&dir.path().join("sample"), c, rows.into_iter(), tape, None).unwrap();
+        let start = work::counters();
+        let clock = std::time::Instant::now();
+        db.apply(b"k2").unwrap();
+        let end = work::counters();
+        assert_eq!(end[2], start[2], "no full traversal");
+        assert!(end[0] - start[0] <= 384 * 2 + 4, "bounded path hashes");
+        println!(
+            "rows={n} hashes={} nodes={} visits={} time={:?}",
+            end[0] - start[0],
+            end[1] - start[1],
+            end[2] - start[2],
+            clock.elapsed()
+        );
+    }
+}

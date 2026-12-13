@@ -1,6 +1,6 @@
 # Transparent Transaction Envelope v1
 
-**Implementation reference for `db159c4e1`.** A `transparent_transfer` moves native PFT between ordered accounts. **A rejected transfer can burn the full fee and consume the
+**Implementation reference.** A `transparent_transfer` moves native PFT between ordered accounts. **A rejected transfer can burn the full fee and consume the
 sequence without paying the recipient.**
 
 ## Wallet procedure
@@ -219,13 +219,15 @@ For a transfer-only batch, bound the count at 1,024 and the compact JSON tuple `
 payload hash and count. Shape and domain checks alone establish no signature validity (`crates/mempool_dag/src/lib.rs:10-11`, `crates/mempool_dag/src/lib.rs:686-697`,
 `crates/mempool_dag/src/lib.rs:1330-1374`, `crates/mempool_dag/src/lib.rs:1608-1635`).
 
-For root accounts the default verification budget is 4,096 units. A transfer counts as one for ML-DSA-87 or 128 for the successor. For transfers alone with no external work, two
+For root accounts the default verification budget is 4,096 units. A transfer reserves two checks at one unit each for ML-DSA-87 or 128 each for the successor. For transfers alone with no external work, two
 control slots reserve 4 × 128 units and 128 KiB each. This leaves 4,096 − 2 × 512 = 3,072 units and 1,024 − 2 × 128 = 768 KiB. These weights budget admission work. Actual
 verification counts can differ (`crates/types/src/root_accounts.rs:54-68`, `crates/mempool_dag/src/lib.rs:360-380`, `crates/mempool_dag/src/lib.rs:535-559`,
 `crates/mempool_dag/src/lib.rs:601-616`).
 
 Even ignoring all other fields, 1,048,576 / 10,522 permits at most 99 valid-width legacy key/signature pairs. The root regular byte budget permits at most 54 ML-DSA-87 pairs or 13
-successor pairs. These bounds apply to homogeneous batches. In one ordered pass each transfer reaches at most one inline verification and one claim verification (sections 4–5).
+successor pairs. These bounds apply to homogeneous batches. `check_pre_execution_budget` also counts all transaction families before the pruning clone or signature work, including malformed entries. The execution boundary also sums account key and signature hex lengths against 1 MiB before decoding, including both swap legs. FastLane filings keep their separate bounds. A failed attempt consumes its slot and reserved verification units. A bad signature never authorizes a debit. Existing batch byte limits and the conservative two-check root reservation remain in force even when verification work is reused.
+
+`execute_transparent_input` encloses execution and fee claim in `with_transaction_verification` (`crates/execution/src/verification.rs`). At most two exact tuples of scheme, key, context, signing bytes and signature share the pure verification result, including failure. Each message is at most 1 MiB and key and signature widths must match the scheme. Larger or malformed entries bypass reuse. Scope ends on return or unwind. Ledger-dependent authorization, sequence, reserve and fee checks run again. No caller-supplied receipt or prior mempool check can authorize spending.
 
 ### Block order and first failure
 
@@ -304,6 +306,8 @@ minimum_fee = max(1, ceil(W / 512)) + V + X
 Use saturating fee arithmetic. Exclude JSON overhead and the labels in B. The fee's own decimal digits affect W. Recompute after choosing the fee. The account reserve is 10 except
 at the historical collector address, where it is zero. X prices state expansion separately from that reserve. See `crates/execution/src/fees_offer_planning.rs:1-43`,
 `crates/execution/src/entrypoints.rs:139-154`, `crates/types/src/root_accounts.rs:54` and `crates/execution/src/issued_asset_ledger_helpers.rs:1958-1967`.
+
+The congestion multiplier has minimum and maximum **1×**. `transparent_fee_floor` uses the same integer ceiling for transfers and PaymentV2. At 512 and 513 bytes the byte components are one and two atoms. Add the scheme charge and then the ledger-dependent expansion charge with saturation. Local occupancy can delay inclusion but cannot alter replay pricing. The signed fee bounds a successful charge or a fee claim. Excess goes to the burn, with no priority guarantee.
 
 ### When a rejection costs money
 
@@ -489,6 +493,10 @@ progress independently even for one owner. Duplicate, unknown, stale or foreign 
 input IDs and versions, outputs, fee, validity window and optional `owner_key_epoch` (`crates/types/src/fastpay_recovery_types.rs:2040-2073`,
 `crates/execution/src/owned_transfer_recovery.rs:22-29`). These fields belong to the owned order.
 
+**Authenticated inputs.** The Python wallet includes one reserved signed memo in new v3 transfers and unwraps. Type is lowercase hex of ASCII `postfiat.fastpay.inputs.v1`, format empty, data the lowercase SHA3-384 digest of that ASCII string, a zero byte, input count and each ledger object in input order. Encode each object as ID, version, owner public key hex, one presence byte (0 or 1), optional owner address, value and asset. Integers and UTF-8 byte lengths are LE64. Prefix every text field by its byte length. The 48-byte aggregate covers every input without changing lock identity for fencing by ID and version. It consumes one of four memo slots and contributes to signed weight.
+
+Owner and validator signatures cover the memo through the lock preimage. `input_commitment::check` recomputes it before consumption in `prepare_fastpay_transfer` and `prepare_fastpay_unwrap` and at recovery reveal. Reject duplicate tags, noncanonical encodings and mismatches. Genesis `fastpay_require_input_commitment = true` requires it for v3 from the first block. Omission defaults to false for historical chains. A supplied commitment is still checked. A compatible client update is required before selecting the strict profile. Existing genesis files are unchanged. This proves agreement with the referenced state, without a causal history proof.
+
 For shared settlement one sequence ties XRPL-style fee claims, flags and memo checks to a single audit trail. A wallet can pipeline contiguous orders against the pending view
 (§4). If sequence 8 fails free, 9 cannot execute. If 8 pays a claim, 9 becomes eligible even though the intended payment failed. Stop dependent payouts until reconciling the
 effect. Independent coins help only on the owned path.
@@ -505,13 +513,12 @@ input has one predecessor state and one observable receipt, with no speculative 
 shared ledger write (§5).
 
 PQ verification is a candidate for parallel work. The signature benchmark and whole-transfer loop measure different workloads and cannot establish that verification dominates
-production blocks (`crates/bench_harness/src/main.rs:87-127`, `crates/bench_harness/src/main.rs:273-300`). Admission checks do not replace inline block verification. A claim may
-verify again. Parallel key hashing in `crates/state_engine/src/codec.rs:96-111` occurs during state staging. Even the optional prepared ML-DSA-65 key cache still verifies each
+production blocks (`crates/bench_harness/src/main.rs:87-127`, `crates/bench_harness/src/main.rs:273-300`). Admission checks do not replace inline block verification. An identical claim check can reuse the execution result within the same call. Parallel key hashing in `crates/state_engine/src/codec.rs:96-111` occurs during state staging. Even the optional prepared ML-DSA-65 key cache still verifies each
 message (`crates/crypto_provider/src/lib.rs:134-148`, `crates/crypto_provider/src/lib.rs:217-233`).
 
 ## 9. Open Code Gaps
 
-| Boundary | Remaining limitation and consequence at `db159c4e1` |
+| Boundary | Remaining limitation and consequence |
 | --- | --- |
 | Transfer lifetime and replacement (§3–§4) | No signed TTL, expiry or ordinary same-sequence fee bump. Local pruning cannot revoke a valid signature. Check the committed sequence and outstanding authorizations before resubmission. |
 | Encoding and identity (§3) | JSON has no unique spelling or uniform closed schema. Legacy IDs vary with the witness. Preserve v1 bytes and version any incompatible framing or identity change. |
@@ -549,4 +556,4 @@ constitutes a storage rebate, an expiration instruction or a scheduler guarantee
 | --- | --- | --- | --- |
 | 1. Parallel execution must reproduce the prescribed serial order. | The keyed verifier re-executes against the parent and checks the result. | `crates/node/src/keyed_ledger/certified.rs` · `execute`, `verify_with_genesis_hash` | A speculative read-set validator, conflict retries and wait-free scheduling are SPEC ONLY / NOT YET IMPLEMENTED on this path. |
 | 2. State transition rules distinguish invalid input from charged execution. | A gated rejection can burn the offered fee and consume sequence. | `crates/execution/src/rejected_fee_claim.rs` · `claim_rejected_transfer_fee`, `fee_claimed_receipt` | No gas refund, proposer tip or equivalence to EVM revert semantics. Hex transport and repeated checks still cost work. |
-| 3. Owned mutations depend on authenticated object identity and version. | FastPay validates referenced versions and ownership against ledger state. | `crates/execution/src/owned_transfer.rs` · `fastpay_input_owned` and `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` | An ID and version omit a Sui object digest and causal history. Ordered account transfers still use sender sequence. |
+| 3. Owned mutations depend on authenticated object identity and version. | FastPay validates referenced versions and ownership against ledger state. | `crates/execution/src/owned_transfer.rs` · `fastpay_input_owned` and `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` | Legacy orders may omit the aggregate digest. Causal history is outside the commitment. Ordered account transfers still use sender sequence. |

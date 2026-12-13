@@ -9,6 +9,10 @@
 pub mod root_accounts;
 
 mod deposit_authority;
+mod input_commitment;
+mod verification;
+pub use input_commitment::fastpay_input_commitment;
+pub use verification::with_transaction_verification;
 pub mod pq_proof_quota;
 
 pub use postfiat_types::pftl_uniswap_route_state_hash;

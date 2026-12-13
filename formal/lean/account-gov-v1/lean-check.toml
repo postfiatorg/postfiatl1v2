@@ -4,12 +4,13 @@
 allow = []
 executables = ["account_gov_v1_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12. Exact verification reuse leaves authority checks intact. FastPay adds an input precondition.
 [sources]
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/deposit_authority.rs" = "9c9b31e8ad2ae841b2d622e36188b54be07f6139d65639452c15738f3cae19f8"
-"crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
-"crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/entrypoints.rs" = "e8217c7ec7c44e59ecbb118ea29c41284d0291487a7d672710eb25322b3ae12a"
+"crates/execution/src/owned_transfer.rs" = "41444043f051c9e8a05700d4f3f8ba181464fcb16ffdab1b406e4e8cf713408d"
+"crates/execution/src/root_accounts.rs" = "a6186673a390f7746f8883ee847ebeeac55d13a91c4e2a270c700f9f4d02731d"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
 "crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
 "crates/types/src/root_accounts/address.rs" = "36db5654d138915cec56e15bfe30d722a760bcfb40b7fcc799d7f5193ac33fa2"
