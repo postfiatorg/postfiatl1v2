@@ -5,6 +5,7 @@ fn sample_external_lane(id: &str, reserved_atoms: u64) -> GenesisExternalLane {
         release_window_blocks: 86_400,
         release_cap_bps: 200,
         policy: GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),
@@ -638,6 +639,7 @@ fn sample_release_operation() -> ExternalLaneReleaseOperationV1 {
         wrapped_navcoin_code_hash: [0x3c; 32],
     };
     ExternalLaneReleaseOperationV1 {
+        finality: None,
         submitter: "pf1111111111111111111111111111111111111111".to_string(),
         lane_id: "base-erc20".to_string(),
         source_chain_id: 8453,

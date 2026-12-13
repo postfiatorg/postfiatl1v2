@@ -1775,7 +1775,7 @@ fn pillar4_keyed_nft_migration_tombstones_issuer_burn_and_spam_guard() {
         r.accepted,
         "issuer burn with NFT_FLAG_ISSUER_BURNABLE must succeed: {r:?}"
     );
-    assert!(ledger.nfts_by_id.get(&legacy_id).unwrap().burned);
+    assert!(!ledger.nfts_by_id.contains_key(&legacy_id));
     assert!(ledger.used_nft_serials.contains_key(&legacy_id));
 
     // Burn-then-remint of the same serial MUST reject with `nft_serial_already_used`!
@@ -1816,7 +1816,7 @@ fn pillar4_keyed_nft_migration_tombstones_issuer_burn_and_spam_guard() {
             issuer: issuer.address.clone(),
             collection_id: "COL-A".to_string(),
             serial: plain_serial,
-            owner: owner.address.clone(),
+            owner: issuer.address.clone(),
             metadata_hash: "33".repeat(48),
             metadata_uri: "ipfs://plain-42".to_string(),
             flags: NFT_FLAG_TRANSFERABLE,
@@ -1845,7 +1845,7 @@ fn pillar4_keyed_nft_migration_tombstones_issuer_burn_and_spam_guard() {
         NFT_BURN_TRANSACTION_KIND,
         NftTransactionOperation::NftBurn(NftBurnOperation {
             nft_id: plain_id,
-            owner: owner.address.clone(),
+            owner: issuer.address.clone(),
             issuer: issuer.address.clone(),
         }),
     );
@@ -2186,7 +2186,7 @@ fn nft_burn_keeps_the_old_check_order_until_nft_scaling_is_active() {
 /// Current consensus permits both delivery paths. Changing either one or waiving
 /// the fee on return requires a separate activation height to preserve replay.
 #[test]
-fn burn_locked_nft_can_cost_more_to_return_than_the_recipient_holds() {
+fn burn_locked_nft_requires_consent_on_mint_and_gift() {
     use postfiat_types::{NftTransferOperation, NFT_TRANSFER_TRANSACTION_KIND};
 
     let genesis = test_genesis();
@@ -2238,50 +2238,98 @@ fn burn_locked_nft_can_cost_more_to_return_than_the_recipient_holds() {
         );
         let minted =
             execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &mint, 10, compat);
-        assert!(minted.accepted, "{minted:?}");
-        if initial_owner.address == issuer.address {
-            let gift = transfer(&issuer, &recipient, 2, 0);
-            let sent = execute_nft_transaction_with_compatibility(
-                &genesis,
-                &mut ledger,
-                &gift,
-                11,
-                compat,
-            );
-            assert!(sent.accepted, "{sent:?}");
+        if initial_owner.address != issuer.address {
+            assert_eq!(minted.code, "nft_mint_requires_consent");
+            assert!(ledger.nft(&id).is_none());
+            continue;
         }
-        assert_eq!(ledger.nft(&id).unwrap().owner, recipient.address);
-        assert_eq!(ledger.account(&recipient.address).unwrap().balance, 100_000);
+        assert!(minted.accepted, "{minted:?}");
+        let gift = transfer(&issuer, &recipient, 2, 0);
+        let before = ledger.clone();
+        let sent =
+            execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &gift, 11, compat);
+        assert_eq!(sent.code, "nft_transfer_requires_consent");
+        assert_eq!(ledger, before);
+    }
+}
 
-        let burn = sign_nft_tx(
+#[test]
+fn nft_offer_signed_atomic_direct_and_brokered_delivery() {
+    use postfiat_types::{NftOfferAction::*, NftOfferOperation};
+    let genesis = test_genesis();
+    let (issuer, buyer, broker) = (test_key(41), test_key(42), test_key(43));
+    let mut ledger = LedgerState::new(
+        [&issuer, &buyer, &broker]
+            .map(|k| funded_account(k, 10_000_000))
+            .to_vec(),
+    );
+    let rules =
+        AssetExecutionCompatibility::strict().with_nft_scaling_v1_activation_height(Some(1));
+    let mut nft = postfiat_types::NftDefinition::new(
+        &genesis.chain_id,
+        &issuer.address,
+        "ART",
+        1,
+        &issuer.address,
+        "12".repeat(48),
+    )
+    .unwrap();
+    nft.flags = NFT_FLAG_TRANSFERABLE;
+    let id = nft.nft_id.clone();
+    ledger.nfts_by_id.insert(id.clone(), nft);
+    let run = |state: &mut LedgerState, who: &TestKey, action| {
+        let seq = state.account(&who.address).unwrap().sequence + 1;
+        let tx = sign_nft_tx(
             &genesis,
-            &recipient,
-            1,
+            who,
+            seq,
             50_000,
-            NFT_BURN_TRANSACTION_KIND,
-            NftTransactionOperation::NftBurn(NftBurnOperation {
+            "nft_offer",
+            NftTransactionOperation::NftOffer(NftOfferOperation {
                 nft_id: id.clone(),
-                owner: recipient.address.clone(),
-                issuer: String::new(),
+                action,
             }),
         );
-        let before = ledger.clone();
-        for (tx, expected) in [
-            (burn, "nft_collection_burn_locked"),
-            (
-                transfer(&recipient, &issuer, 1, 0),
-                "nft_issuer_transfer_fee_mismatch",
-            ),
-            (
-                transfer(&recipient, &issuer, 1, exit_fee),
-                "insufficient_funds",
-            ),
-        ] {
-            let receipt =
-                execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &tx, 12, compat);
-            assert!(!receipt.accepted, "{receipt:?}");
-            assert_eq!(receipt.code, expected, "{receipt:?}");
-            assert_eq!(ledger, before);
-        }
+        let receipt = execute_nft_transaction_with_compatibility(&genesis, state, &tx, 10, rules);
+        (receipt, crate::nft_transaction_tx_id(&tx))
+    };
+    let create = |sell, price| Create {
+        sell,
+        price,
+        expires: 15,
+    };
+    let (r, order) = run(&mut ledger, &issuer, create(true, 500));
+    assert!(r.accepted, "{r:?}");
+    assert!(
+        !run(&mut ledger, &buyer, Cancel { id: order.clone() })
+            .0
+            .accepted
+    );
+    assert!(run(&mut ledger, &issuer, Cancel { id: order }).0.accepted);
+    let (_, ask) = run(&mut ledger, &issuer, create(true, 500));
+    let (_, bid) = run(&mut ledger, &buyer, create(false, 600));
+    let cross = |fee| Broker {
+        bid: bid.clone(),
+        ask: ask.clone(),
+        fee,
+    };
+    let before = ledger.clone();
+    assert!(!run(&mut ledger, &broker, cross(101)).0.accepted);
+    assert_eq!(ledger, before);
+    let r = run(&mut ledger, &broker, cross(80)).0;
+    assert!(r.accepted, "{r:?}");
+    assert_eq!(ledger.nft(&id).unwrap().owner, buyer.address);
+    assert!(ledger.nft(&id).unwrap().offers.is_empty());
+    for (k, delta) in [(&issuer, 520), (&buyer, -600), (&broker, 80 - 50_000)] {
+        assert_eq!(
+            ledger.account(&k.address).unwrap().balance as i64,
+            before.account(&k.address).unwrap().balance as i64 + delta
+        );
     }
+    assert!(!run(&mut ledger, &broker, cross(80)).0.accepted);
+    let (_, bid) = run(&mut ledger, &issuer, create(false, 900));
+    assert!(run(&mut ledger, &buyer, Accept { id: bid }).0.accepted);
+    let (_, ask) = run(&mut ledger, &issuer, create(true, 900));
+    assert!(run(&mut ledger, &buyer, Accept { id: ask }).0.accepted);
+    assert_eq!(ledger.nft(&id).unwrap().owner, buyer.address);
 }

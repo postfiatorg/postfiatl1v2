@@ -42,7 +42,10 @@ def test_workflow_policy():
     signer = jobs["attest"]
     assert signer["permissions"] == {**read_only, "id-token": "write", "attestations": "write"}
     assert signer["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-    assert signer["needs"] == "bundle"
+    assert set(signer["needs"]) == {"source", "bundle"}
+    source = jobs["source"]["steps"][-1]["run"]
+    assert 'test "$GITHUB_REF_PROTECTED" = true' in source
+    assert 'git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main' in source
     assert jobs["verify"]["needs"] == "attest"
     assert set(jobs["bundle"]["needs"]) == {"node", "replay", "lane-export-identity", "local-chains"}
     assert not any("actions/checkout@" in s.get("uses", "") for s in signer["steps"])
@@ -174,3 +177,30 @@ def test_attestation_refusals(release, tmp_path, change):
         gh.side_effect = lambda command: "[]"
     assert main() == 1
     gh.assert_called_once()
+
+
+def test_installer_checks_exact_arch_subject(release, tmp_path):
+    main, gh, statement = release
+    name = "postfiat-node-linux-x86_64"
+    candidate = tmp_path / name
+    sys.argv.extend(["--candidate", str(candidate), "--sha256", digest(candidate), "--arch", "linux-x86_64"])
+    assert main() == 0
+    assert str(candidate) in gh.call_args.args[0]
+    next(s for s in statement["subject"] if s["name"] == name)["digest"]["sha256"] = "11" * 32
+    assert main() == 1
+    candidate.write_bytes(b"different")
+    assert main() == 1
+    assert gh.call_count == 2
+
+
+def test_first_install_rechecks_staged_bytes_and_never_overwrites(tmp_path):
+    module = runpy.run_path(str(ROOT / "scripts/verify-release"))
+    candidate, dest = tmp_path / "candidate", tmp_path / "node"
+    candidate.write_bytes(b"verified")
+    with pytest.raises(module["NotVerified"]):
+        module["install_verified"](candidate, dest, "00" * 32)
+    assert not dest.exists()
+    module["install_verified"](candidate, dest, digest(candidate))
+    assert dest.read_bytes() == b"verified" and dest.stat().st_mode & 0o111
+    with pytest.raises(FileExistsError):
+        module["install_verified"](candidate, dest, digest(candidate))

@@ -15,6 +15,7 @@ fn sample_mainnet_lane(reserved_atoms: u64) -> GenesisExternalLane {
         release_window_blocks: 86_400,
         release_cap_bps: 200,
         policy: GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),

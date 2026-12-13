@@ -31,6 +31,8 @@ pub fn nft_transfer_issuer_fee_terms(
     Ok((nft.issuer.clone(), issuer_transfer_fee))
 }
 
+include!("nft_offers.rs");
+
 fn apply_nft_operation(
     genesis: &Genesis,
     ledger: &mut LedgerState,
@@ -43,6 +45,12 @@ fn apply_nft_operation(
         migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
     }
     match &transaction.unsigned.operation {
+        NftTransactionOperation::NftOffer(op) => {
+            if !scaling_active {
+                return Err(("nft_offer_inactive", "requires keyed NFT state".into()));
+            }
+            apply_nft_offer(genesis, ledger, transaction, op, block_height)
+        }
         NftTransactionOperation::NftMint(operation) => {
             if transaction.unsigned.transaction_kind != NFT_MINT_TRANSACTION_KIND {
                 return Err((
@@ -102,6 +110,9 @@ fn apply_nft_operation(
                         "cannot mint a burn-locked and non-transferable NFT to another account"
                             .to_string(),
                     ));
+                }
+                if operation.owner != operation.issuer {
+                    return Err(("nft_mint_requires_consent", "mint to issuer then obtain acceptance of an offer".into()));
                 }
                 let policy_key = postfiat_types::nft_collection_policy_key(
                     &nft.issuer,
@@ -269,6 +280,10 @@ fn apply_nft_operation(
                     format!("nft `{}` does not exist", operation.nft_id),
                 )
             })?;
+            if scaling_active && nft_mut.collection_flags & NFT_COLLECTION_FLAG_BURN_LOCKED != 0 {
+                return Err(("nft_transfer_requires_consent", "burn locked NFTs require DvP acceptance".into()));
+            }
+            nft_mut.offers.clear();
             nft_mut.owner = operation.to.clone();
             Ok(())
         }
@@ -332,8 +347,11 @@ fn apply_nft_operation(
                     ));
                 }
             }
-            // Mark burned; NEVER delete `used_nft_serials` tombstone.
-            nft.burned = true;
+            if scaling_active {
+                ledger.nfts_by_id.remove(&operation.nft_id);
+            } else {
+                nft.burned = true;
+            }
             Ok(())
         }
     }
@@ -1903,7 +1921,7 @@ pub fn migrate_nfts_to_keyed_state_if_needed(
             .used_nft_serials
             .entry(nft.nft_id.clone())
             .or_insert(0);
-        ledger.nfts_by_id.insert(nft.nft_id.clone(), nft);
+        if !nft.burned { ledger.nfts_by_id.insert(nft.nft_id.clone(), nft); }
     }
 }
 

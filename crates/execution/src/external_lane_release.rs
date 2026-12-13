@@ -6,8 +6,8 @@
 //! cloned ledger, and every check here precedes the first write, so a refused
 //! release changes nothing.
 //!
-//! The proof is design option (b) of section 4, chosen in section 10: a Base
-//! block checkpoint signed by a quorum of the bridge committee the lane's
+//! Release also requires an L1 seal of the Base output (see base_finality).
+//! Its receipt block must agree with the Base block checkpoint signed by a quorum of the bridge committee the lane's
 //! genesis policy names, and a receipt-inclusion proof of the lock contract's
 //! `Locked` event under that checkpoint's receipts root. The checkpoint reuses
 //! `EthereumFinalizedCheckpointV1`; for a lane its route fields carry the lane
@@ -450,7 +450,19 @@ pub(crate) fn apply_external_lane_export_with_caps(
         .iter()
         .position(|configured| configured.id == lane.id)
         .unwrap_or(usize::MAX);
-    if caps.cap_bps_at(lane_index, lane, block_height) == 0 {
+    if lane
+        .policy
+        .settlement
+        .as_ref()
+        .and_then(|s| s.export_freeze_height)
+        .is_some_and(|h| block_height >= h)
+    {
+        return Err((
+            EXTERNAL_LANE_EXPORT_HALTED,
+            "independent export freeze".into(),
+        ));
+    }
+    if lane.policy.settlement.is_none() && caps.cap_bps_at(lane_index, lane, block_height) == 0 {
         return Err((
             EXTERNAL_LANE_EXPORT_HALTED,
             format!(
@@ -557,6 +569,8 @@ pub(crate) fn execute_external_lane_release(
             ),
         ));
     }
+    crate::base_finality::verify(&genesis.external_lanes()[lane_index].policy, operation)
+        .map_err(|reason| ("external_lane_l1_finality_invalid", reason.to_string()))?;
     apply_external_lane_release(genesis, ledger, lock, block_height, caps)
 }
 
@@ -652,6 +666,7 @@ mod tests {
             release_window_blocks: 100,
             release_cap_bps: 200,
             policy: GenesisExternalLanePolicy {
+                settlement: None,
                 chain_id: 8453,
                 lock_contract_address: format!("0x{}", "1a".repeat(20)),
                 token_address: format!("0x{}", "2b".repeat(20)),
@@ -1119,6 +1134,56 @@ mod tests {
     /// The governed zero cap halts exports after the lane and lock-address
     /// checks and before any counter: nothing changes.
     #[test]
+    fn external_lane_export_freeze_is_independent_of_ingress() {
+        let mut genesis = export_genesis();
+        let mut policy = postfiat_types::BaseSettlement {
+            registry: [7; 20],
+            finalized_receipts_roots: vec![],
+            beacon: None,
+            export_freeze_height: None,
+        };
+        policy.export_freeze_height = Some(12);
+        genesis.external_lanes.as_mut().unwrap()[0]
+            .policy
+            .settlement = Some(policy);
+        let mut ledger = lane_ledger(&genesis);
+        apply_external_lane_release(
+            &genesis,
+            &mut ledger,
+            lock(1, 1000, "holder"),
+            10,
+            ExternalLaneReleaseCaps::genesis(),
+        )
+        .unwrap();
+        apply_external_lane_export(
+            &genesis,
+            &mut ledger,
+            &export_op("faucet", 1),
+            "faucet",
+            "tx".into(),
+            11,
+            amended_caps(&genesis, &[(0, 11)]),
+        )
+        .unwrap();
+        let before = ledger.clone();
+        assert_eq!(
+            apply_external_lane_export(
+                &genesis,
+                &mut ledger,
+                &export_op("faucet", 1),
+                "faucet",
+                "tx".into(),
+                12,
+                ExternalLaneReleaseCaps::genesis()
+            )
+            .unwrap_err()
+            .0,
+            EXTERNAL_LANE_EXPORT_HALTED
+        );
+        assert_eq!(ledger, before);
+    }
+
+    #[test]
     fn external_lane_export_is_halted_by_a_zero_active_cap() {
         let genesis = export_genesis();
         let mut ledger = lane_ledger(&genesis);
@@ -1392,6 +1457,9 @@ mod proof_tests {
         };
         signature::keygen_from_seed(scheme, &[seed; 32]).unwrap()
     }
+    mod l1 {
+        include!("../test_support/base_finality.rs");
+    }
     fn fixture_on(chain_id: u64) -> Fixture {
         let keys: Vec<_> = (0..6_u8).map(|index| committee_key(0x71 + index)).collect();
         let mut committee = FastSwapCommitteeV1 {
@@ -1420,6 +1488,25 @@ mod proof_tests {
         let mut genesis = lane_genesis();
         let lane = &mut genesis.external_lanes.as_mut().expect("lanes")[0];
         lane.policy.chain_id = chain_id;
+        let roots = [
+            (RECIPIENT.to_string(), 1000),
+            (
+                crate::tests::fixture_address(&keys[0].public_key),
+                crate::ACCOUNT_RESERVE + 100,
+            ),
+        ]
+        .into_iter()
+        .map(|(recipient, amount)| {
+            l1::seal(
+                chain_id,
+                500,
+                locked_receipt(LOCK, 7, &recipient, amount).0,
+                604800,
+            )
+            .l1_receipts_root
+        })
+        .collect();
+        lane.policy.settlement = Some(l1::config(roots));
         lane.policy.committee_root =
             format!("0x{}", bytes_to_hex(&committee.domain.committee_root.0));
         super::tests::register_for_fixture(&mut genesis);
@@ -1522,7 +1609,9 @@ mod proof_tests {
             route_config_digest: FastSwapOpaqueHashV1(lane.route_config_digest().expect("digest")),
             ethereum_chain_id: lane.policy.chain_id,
             block_number: 500,
-            block_hash: [0x6f; 32],
+            block_hash: ethereum_keccak256(
+                &l1::seal(lane.policy.chain_id, 500, receipts_root, 604800).output_header,
+            ),
             receipts_root,
             observed_head_number: 600,
             minimum_confirmations: 64,
@@ -1614,6 +1703,41 @@ mod proof_tests {
     }
 
     #[test]
+    fn external_lane_l1_seal_rejects_depth_only_forgery_and_early_games() {
+        let fx = fixture_on(8453);
+        let mut op = release_operation(&fx, proof(&fx));
+        let mut policy = fx.genesis.external_lanes()[0].policy.clone();
+        let witness = op.finality.take().unwrap();
+        assert!(crate::base_finality::verify(&policy, &op).is_err());
+        let early = l1::seal(
+            8453,
+            500,
+            op.proof.checkpoint_certificate.checkpoint.receipts_root,
+            604799,
+        );
+        policy
+            .settlement
+            .as_mut()
+            .unwrap()
+            .finalized_receipts_roots
+            .push(early.l1_receipts_root);
+        op.finality = Some(early);
+        assert_eq!(
+            crate::base_finality::verify(&policy, &op),
+            Err("unresolved challenge window")
+        );
+        op.finality = Some(witness);
+        crate::base_finality::verify(&policy, &op).unwrap();
+        op.proof.checkpoint_certificate.checkpoint.receipts_root[0] ^= 1;
+        assert!(crate::base_finality::verify(&policy, &op).is_err());
+        op.finality.as_mut().unwrap().l1_receipts_root[0] ^= 1;
+        assert_eq!(
+            crate::base_finality::verify(&policy, &op),
+            Err("untrusted L1 receipts root")
+        );
+    }
+
+    #[test]
     fn external_lane_lock_proof_of_either_base_source_verifies() {
         for chain_id in [8453, 84_532] {
             let fx = fixture_on(chain_id);
@@ -1628,7 +1752,13 @@ mod proof_tests {
             assert_eq!(verified.source_chain_id, chain_id);
             assert_eq!(verified.lock_nonce, 7);
             assert_eq!(verified.source_block_number, 500);
-            assert_eq!(verified.source_block_hash, format!("0x{}", "6f".repeat(32)));
+            assert_eq!(
+                verified.source_block_hash,
+                format!(
+                    "0x{}",
+                    bytes_to_hex(&proof(&fx).checkpoint_certificate.checkpoint.block_hash)
+                )
+            );
             let mut ledger = fx.ledger.clone();
             apply_external_lane_release(
                 &fx.genesis,
@@ -1789,6 +1919,12 @@ mod proof_tests {
     ) -> ExternalLaneReleaseOperationV1 {
         let policy = &fx.genesis.external_lanes()[0].policy;
         ExternalLaneReleaseOperationV1 {
+            finality: Some(l1::seal(
+                policy.chain_id,
+                500,
+                proof.checkpoint_certificate.checkpoint.receipts_root,
+                604800,
+            )),
             submitter: "faucet".to_string(),
             lane_id: LANE_ID.to_string(),
             source_chain_id: policy.chain_id,

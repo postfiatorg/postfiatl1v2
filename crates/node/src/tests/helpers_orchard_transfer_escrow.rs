@@ -5286,7 +5286,8 @@
         let key = read_key_file(&key_file).expect("wallet key file");
         let backup = read_wallet_backup_file(&backup_file).expect("wallet backup file");
         assert_eq!(backup.schema, WALLET_BACKUP_FILE_SCHEMA);
-        assert_eq!(backup.master_seed_hex, master_seed_hex);
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!fs::read_to_string(&backup_file).unwrap().contains(master_seed_hex));
         assert_eq!(key.address, report.address);
         assert_eq!(key.public_key_hex, report.public_key_hex);
 

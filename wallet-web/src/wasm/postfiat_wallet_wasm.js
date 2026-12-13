@@ -131,7 +131,7 @@ export function pq_review_payment(action_json) {
 }
 
 /**
- * Generate a random 32-byte master seed (64 hex chars).
+ * Generate a checksummed recovery code for a random 32-byte master seed.
  *
  * Uses getrandom with the `js` feature for browser-compatible randomness.
  * @returns {string}
@@ -262,6 +262,32 @@ export function root_wallet_keygen(chain_id, genesis_hash_hex, protocol_version,
     const ptr3 = passStringToWasm0(everyday_seed_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len3 = WASM_VECTOR_LEN;
     const ret = wasm.root_wallet_keygen(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, ptr3, len3);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Option D recovery from a checksummed 256-bit English phrase.
+ * @param {string} chain_id
+ * @param {string} genesis_hash_hex
+ * @param {number} protocol_version
+ * @param {string} mnemonic
+ * @param {string} passphrase
+ * @param {number} account_index
+ * @returns {any}
+ */
+export function root_wallet_keygen_from_mnemonic(chain_id, genesis_hash_hex, protocol_version, mnemonic, passphrase, account_index) {
+    const ptr0 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(genesis_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(mnemonic, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ret = wasm.root_wallet_keygen_from_mnemonic(ptr0, len0, ptr1, len1, protocol_version, ptr2, len2, ptr3, len3, account_index);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }

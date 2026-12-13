@@ -96,7 +96,7 @@ async function testS1() {
     fail('S1.3b', 'pendingSeed not properly scoped');
   }
 
-  // S1.4: Verify backup_json (contains master_seed_hex) is not sent over network
+  // S1.4: Verify backup_json (contains the signing child) is not sent over network
   // Check that sendMessage never includes seed or backup
   const sendMessageLines = popupJs.split('\n').filter(l => l.includes('sendMessage'));
   const seedInMessages = sendMessageLines.filter(l => l.includes('seed') || l.includes('backup'));
@@ -770,8 +770,8 @@ async function testS7() {
   }
 
   // Import wallet with empty seed
-  if (contains(popupJs, "!seed") || contains(popupJs, "seed.length !== 64")) {
-    ok('S7.2b: import wallet validates seed not empty (64 hex chars)');
+  if (contains(popupJs, "/^(?:[0-9a-f]{64}|pfseed1-[0-9a-f]{64}-[0-9a-f]{16})$/.test(seed)")) {
+    ok('S7.2b: import checks recovery code or legacy seed format');
   } else {
     fail('S7.2b', 'no seed validation');
   }

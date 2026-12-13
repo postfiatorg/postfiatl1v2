@@ -10,6 +10,7 @@ pub mod root_accounts;
 
 mod deposit_authority;
 pub mod pq_proof_quota;
+pub mod shielded_funding;
 
 pub use postfiat_types::pftl_uniswap_route_state_hash;
 
@@ -49,6 +50,7 @@ include!("nft_escrow_asset_state.rs");
 include!("tx_hashing.rs");
 include!("owned_transfer.rs");
 include!("owned_transfer_recovery.rs");
+pub mod base_finality;
 pub mod ethereum_beacon;
 mod external_lane_release;
 pub use external_lane_release::dry_run_external_lane_export;

@@ -6,6 +6,7 @@ executables = ["account_gov_v1_check"]
 
 # Gate 12: modeled sources reviewed against db159c4e1.
 [sources]
+# Wave C2 review. NFT, venue and Base proof encodings add no account governance actions.
 "crates/execution/src/deposit_authority.rs" = "9c9b31e8ad2ae841b2d622e36188b54be07f6139d65639452c15738f3cae19f8"
 "crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
 "crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
@@ -14,7 +15,7 @@ executables = ["account_gov_v1_check"]
 "crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
 "crates/types/src/root_accounts/address.rs" = "36db5654d138915cec56e15bfe30d722a760bcfb40b7fcc799d7f5193ac33fa2"
 "crates/types/src/root_accounts/deposit.rs" = "c06b860d8a897cad84e437992a730d1cea812a5d9fce6f49aeedb83f3b21a4de"
-"crates/types/src/transactions_mempool_receipts.rs" = "740265d3d54a24ff75a82825ccb9cae39176870f7a7887071dfde52f3c0a1520"
+"crates/types/src/transactions_mempool_receipts.rs" = "8b6a4bbd6ab40403a53bfa7818cfbde16fb2e628be7d966ac3c9141865c4cc98"
 
 [theorems]
 "AccountGovV1.allBoundsBefore_closeTail_append" = "e15dd8be83f0940bebd2dd9393d42e920f0fa208f77f7b952bdf3b0e5eddb5f3"

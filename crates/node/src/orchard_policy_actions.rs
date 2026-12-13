@@ -1545,6 +1545,21 @@ pub fn prewarm_asset_orchard_verifying_keys(
 pub fn create_asset_orchard_private_egress(
     options: AssetOrchardPrivateEgressCreateOptions,
 ) -> io::Result<AssetOrchardPrivateEgressReport> {
+    create_asset_orchard_private_egress_with_association(options, None)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedCommitments {
+    height: u64,
+    root_signature: Vec<u8>,
+    commitments: Vec<String>,
+}
+
+pub fn create_asset_orchard_private_egress_with_association(
+    options: AssetOrchardPrivateEgressCreateOptions,
+    association_file: Option<PathBuf>,
+) -> io::Result<AssetOrchardPrivateEgressReport> {
     let total_start = std::time::Instant::now();
     let mut timing = AssetOrchardPrivateEgressCreateTimingReport::default();
     let timing_file = private_egress_timing_report_path(&options.egress_file);
@@ -1589,21 +1604,25 @@ pub fn create_asset_orchard_private_egress(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_egress_action_with_cutover(
-        &genesis.chain_id,
-        genesis_hash_32,
-        genesis.protocol_version,
-        note,
-        &options.to,
-        &asset_id,
-        amount,
-        options.fee,
-        &options.policy_id,
-        &options.disclosure_hash,
-        &pool_output_commitments,
-        sound_circuits_active,
-    )
-    .map_err(invalid_data)?;
+    let approved: Option<ApprovedCommitments> = association_file.as_deref()
+        .map(|path| read_json_file(path, "approved commitments")).transpose()?;
+    let guarded = genesis.shielded_funding.as_ref().is_some_and(|p| p.asset_id == asset_id);
+    if guarded != approved.is_some() || guarded != (options.policy_id == "shielded-funding.v1")
+        || (guarded && !sound_circuits_active) {
+        return Err(invalid_data("funding requires the configured asset, sound circuits and --association-file"));
+    }
+    let prove = |input, commitments: &[String]| {
+        build_asset_orchard_private_egress_action_with_cutover(
+            &genesis.chain_id, genesis_hash_32, genesis.protocol_version, input,
+            &options.to, &asset_id, amount, options.fee, &options.policy_id,
+            &options.disclosure_hash, commitments, sound_circuits_active,
+        ).map_err(invalid_data)
+    };
+    let membership = approved.map(|set| {
+        prove(note.clone(), &set.commitments)
+            .map(|built| (set.height, set.root_signature, built.action))
+    }).transpose()?;
+    let built = prove(note, &pool_output_commitments)?;
     timing.action_build_ms = node_timing_elapsed_ms(stage_start);
     timing.action_build_breakdown = take_asset_orchard_private_egress_timings();
 
@@ -1626,13 +1645,31 @@ pub fn create_asset_orchard_private_egress(
 
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
-    let payload = asset_orchard_private_egress_payload_from_action(
+    let mut payload = asset_orchard_private_egress_payload_from_action(
         &built.action,
         options.to.clone(),
         asset_id.clone(),
         options.policy_id.clone(),
         options.disclosure_hash.clone(),
     );
+    if let Some((height, root_signature, proof)) = membership {
+        if proof.nullifier != built.action.nullifier || proof.exit_binding_hash != built.action.exit_binding_hash {
+            return Err(invalid_data("association proof differs from the spend"));
+        }
+        verify_serialized_asset_orchard_private_egress_action_with_cutover(
+            &proof, &domain, &payload.to, &asset_id, &payload.policy_id,
+            &payload.disclosure_hash, true,
+        ).map_err(invalid_data)?;
+        payload.association = Some(postfiat_types::AssociationProof {
+            root: proof.anchor.as_hex().to_string(),
+            root_signature,
+            randomized_verification_key: proof.randomized_verification_key.as_hex().to_string(),
+            proof: proof.proof.as_hex().to_string(),
+            spend_authorization_signature: proof.spend_authorization_signature.as_hex().to_string(),
+        });
+        postfiat_execution::shielded_funding::approved_tree(&genesis, "", &payload, height)
+            .map_err(invalid_data)?;
+    }
     validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
         &genesis,
         &payload,
@@ -2424,6 +2461,7 @@ fn asset_orchard_private_egress_payload_from_action(
     disclosure_hash: String,
 ) -> AssetOrchardPrivateEgressActionPayload {
     AssetOrchardPrivateEgressActionPayload {
+        association: None,
         version: action.version,
         schema: action.schema.clone(),
         pool_id: action.pool_id.clone(),

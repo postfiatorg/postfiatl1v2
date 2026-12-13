@@ -923,7 +923,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--epoch must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = vault_bridge_burn_to_redeem_bundle(VaultBridgeBurnToRedeemBundleOptions {
+            let report = postfiat_node::vault_bridge_burn_to_redeem_bundle_with_venue(VaultBridgeBurnToRedeemBundleOptions {
                 data_dir: PathBuf::from(data_dir),
                 owner: owner.to_string(),
                 issuer: flag_value(flags, "--issuer").map(str::to_string),
@@ -935,7 +935,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 destination_ref: destination_ref.to_string(),
                 bundle_dir: PathBuf::from(bundle_dir),
                 overwrite: flag_present(flags, "--overwrite"),
-            })
+            }, flag_value(flags, "--venue-file").map(PathBuf::from))
             .map_err(|error| format!("vault-bridge-burn-to-redeem-bundle failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("vault bridge burn-to-redeem bundle serialization failed: {error}")
@@ -1488,7 +1488,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .map(|value| value.split(',').map(str::to_string).collect())
                 .unwrap_or_default();
             let report =
-                create_asset_orchard_private_egress(AssetOrchardPrivateEgressCreateOptions {
+                postfiat_node::create_asset_orchard_private_egress_with_association(AssetOrchardPrivateEgressCreateOptions {
                     data_dir: PathBuf::from(data_dir),
                     note_file: PathBuf::from(note_file),
                     to,
@@ -1500,7 +1500,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     pending_output_commitments,
                     egress_file: PathBuf::from(egress_file),
                     overwrite: flag_present(flags, "--overwrite"),
-                })
+                }, flag_value(flags, "--association-file").map(PathBuf::from))
                 .map_err(|error| format!("asset-orchard-private-egress-create failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {
                 format!("AssetOrchard private egress report serialization failed: {error}")

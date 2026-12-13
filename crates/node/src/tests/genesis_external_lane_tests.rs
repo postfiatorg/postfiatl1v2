@@ -14,6 +14,7 @@ pub(super) fn lane_genesis(chain_id: &str, validator_count: u32) -> Genesis {
         release_window_blocks: 86_400,
         release_cap_bps: 200,
         policy: GenesisExternalLanePolicy {
+            settlement: None,
             chain_id: 8453,
             lock_contract_address: format!("0x{}", "1a".repeat(20)),
             token_address: format!("0x{}", "2b".repeat(20)),
@@ -1133,6 +1134,7 @@ pub(super) mod release_path {
     /// committee (validator ids `validator-0..3`, deterministic checkpoint
     /// keys). A signed FastSwap governance bootstrap registers it, so replay,
     /// prune and snapshots reproduce it.
+    mod l1 { include!("../../../execution/test_support/base_finality.rs"); }
     fn lane_chain(label: &str) -> Chain {
         lane_chain_with_window(label, 86_400)
     }
@@ -1208,7 +1210,23 @@ pub(super) mod release_path {
         let policy = &mut genesis.external_lanes.as_mut().expect("lanes")[0].policy;
         policy.committee_epoch = 1;
         policy.committee_root = format!("0x{}", bytes_to_hex(&committee.domain.committee_root.0));
+        genesis.external_lanes.as_mut().unwrap()[0].policy.settlement = Some(l1::config(Vec::new()));
         edit_genesis(&mut genesis);
+        // Pin only the synthetic finalized L1 receipts used by these release and export fixtures.
+        let recipient=address_from_public_key(&ml_dsa_65_keygen_from_seed(&[0x99;32]).public_key);
+        let lane=&genesis.external_lanes()[0];
+        let mut cases=vec![(1,ACCOUNT_RESERVE+1000),(2,lane.window_cap_atoms()),(1,lane.window_cap_atoms()+1),
+            (1,lane.window_cap_atoms_for_bps(100)+1),(2,lane.window_cap_atoms_for_bps(200)),(2,ACCOUNT_RESERVE+100)];
+        cases.extend([
+            (1, 1_000_000), (1, ACCOUNT_RESERVE + 100_000), (1, ACCOUNT_RESERVE + 2_000_000),
+            (2, ACCOUNT_RESERVE + 1_000), (2, 1_000), (3, 1_000),
+        ]);
+        cases.extend((1..=5).map(|i|(i,ACCOUNT_RESERVE+100*i)));
+        let roots=cases.into_iter().map(|(nonce,amount)| {
+            let root=unsigned_lock_proof(&genesis,&recipient,&committee,nonce,amount).checkpoint_certificate.checkpoint.receipts_root;
+            l1::seal(8453,1000+nonce,root,604800).l1_receipts_root
+        }).collect();
+        genesis.external_lanes.as_mut().unwrap()[0].policy.settlement.as_mut().unwrap().finalized_receipts_roots = roots;
         genesis.validate().expect("lane genesis");
         committee.domain.chain = FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
@@ -1388,7 +1406,7 @@ pub(super) mod release_path {
             route_config_digest: FastSwapOpaqueHashV1(lane.route_config_digest().expect("digest")),
             ethereum_chain_id: lane.policy.chain_id,
             block_number: 1_000 + nonce,
-            block_hash: [0x6f; 32],
+            block_hash: keccak(&l1::seal(8453,1000+nonce,keccak(&leaf),604800).output_header),
             receipts_root: keccak(&leaf),
             observed_head_number: 2_000 + nonce,
             minimum_confirmations: 64,
@@ -1448,6 +1466,7 @@ pub(super) mod release_path {
             sequence,
             operation: AssetTransactionOperation::ExternalLaneReleaseV1(
                 ExternalLaneReleaseOperationV1 {
+                    finality: Some(l1::seal(8453,1000+nonce,proof.checkpoint_certificate.checkpoint.receipts_root,604800)),
                     submitter: faucet.address.clone(),
                     lane_id: lane_id.to_string(),
                     source_chain_id: 8453,

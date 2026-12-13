@@ -144,6 +144,74 @@ struct RootOfferFields {
     operation: OfferTransactionOperation,
 }
 
+fn secret_input(hex: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    if hex.len() != 64 {
+        return Err("expected 256 bits".into());
+    }
+    let bytes = Zeroizing::new(hex_to_bytes(hex).map_err(|_| "invalid entropy encoding")?);
+    let mut out = Zeroizing::new([0; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+// A distinct role and hardened index per secret. Neither exported backup
+// contains the mnemonic seed or the other role's input.
+fn option_d_inputs(
+    phrase: &str,
+    passphrase: &str,
+    chain: &str,
+    account: u32,
+) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), String> {
+    use crate::unified_kdf::{bip39_seed64_from_nfkd, derive_role_key_bytes};
+    let seed = bip39_seed64_from_nfkd(phrase, passphrase)?;
+    const HARD: u32 = 1 << 31;
+    if account >= HARD {
+        return Err("child index exceeds 31 bits".into());
+    }
+    let child =
+        |role: &[u8]| derive_role_key_bytes(&seed[..], role, Some(chain), account | HARD, HARD, 32);
+    Ok((
+        child(b"postfiat/SLH-DSA-root/hardened/v2")?,
+        child(b"postfiat/ML-DSA-87/hardened/v2")?,
+    ))
+}
+
+/// Option D recovery from a checksummed 256-bit English phrase.
+#[wasm_bindgen]
+pub fn root_wallet_keygen_from_mnemonic(
+    chain_id: &str,
+    genesis_hash_hex: &str,
+    protocol_version: u32,
+    mnemonic: String,
+    passphrase: String,
+    account_index: u32,
+) -> Result<JsValue, JsValue> {
+    let phrase = Zeroizing::new(mnemonic);
+    let password = Zeroizing::new(passphrase);
+    let (root, everyday) = option_d_inputs(&phrase, &password, chain_id, account_index)
+        .map_err(|e| JsValue::from_str(&e))?;
+    root_wallet_keygen(
+        chain_id,
+        genesis_hash_hex,
+        protocol_version,
+        bytes_to_hex(&root),
+        bytes_to_hex(&everyday),
+    )
+}
+
+#[test]
+fn option_d_enforces_mnemonic_entropy_and_separates_roles() {
+    let weak = "abandon ".repeat(11) + "about";
+    assert!(option_d_inputs(&weak, "", "test", 0).is_err());
+    let strong = "abandon ".repeat(23) + "art";
+    let (root, everyday) = option_d_inputs(&strong, "", "test", 0).unwrap();
+    let (other, next) = option_d_inputs(&strong, "", "test", 1).unwrap();
+    assert_ne!(root.as_slice(), everyday.as_slice());
+    assert_ne!(other.as_slice(), root.as_slice());
+    assert_ne!(next.as_slice(), everyday.as_slice());
+    assert_eq!(everyday.len(), 32);
+}
+
 /// Deterministically derive an Option D SLH-DSA-SHA2-256s root account + ML-DSA-87 everyday key
 /// from 32-byte root entropy hex and 32-byte everyday seed hex.
 #[wasm_bindgen]
@@ -151,12 +219,17 @@ pub fn root_wallet_keygen(
     chain_id: &str,
     genesis_hash_hex: &str,
     protocol_version: u32,
-    root_entropy_hex: &str,
-    everyday_seed_hex: &str,
+    root_entropy_hex: String,
+    everyday_seed_hex: String,
 ) -> Result<JsValue, JsValue> {
+    let everyday_seed_hex = Zeroizing::new(everyday_seed_hex);
+    let root_entropy_hex = Zeroizing::new(root_entropy_hex);
     let domain = build_domain(chain_id, genesis_hash_hex, protocol_version)?;
-    let root_entropy = parse_fixed_hex::<32>("root_entropy", root_entropy_hex)?;
-    let everyday_seed = parse_fixed_hex::<32>("everyday_seed", everyday_seed_hex)?;
+    let root_entropy = secret_input(&root_entropy_hex).map_err(|e| JsValue::from_str(&e))?;
+    let everyday_seed = secret_input(&everyday_seed_hex).map_err(|e| JsValue::from_str(&e))?;
+    if *root_entropy == *everyday_seed {
+        return Err(JsValue::from_str("independent everyday entropy required"));
+    }
 
     let root = RootBackup::from_entropy(&domain, &root_entropy)
         .map_err(|e| JsValue::from_str(&format!("root keygen: {e}")))?;
@@ -170,20 +243,29 @@ pub fn root_wallet_keygen(
         .restore()
         .map_err(|e| JsValue::from_str(&format!("everyday public key: {e}")))?;
 
-    let root_backup_json = serde_json::to_string(&root)
-        .map_err(|e| JsValue::from_str(&format!("serialize root backup: {e}")))?;
-    let everyday_backup_json = serde_json::to_string(&everyday)
-        .map_err(|e| JsValue::from_str(&format!("serialize everyday backup: {e}")))?;
-
-    to_json_js_value(&serde_json::json!({
+    let root_json =
+        Zeroizing::new(serde_json::to_string(&root).map_err(|_| JsValue::from_str("root backup"))?);
+    let everyday_json = Zeroizing::new(
+        serde_json::to_string(&everyday).map_err(|_| JsValue::from_str("everyday backup"))?,
+    );
+    let output = to_json_js_value(&serde_json::json!({
         "address": root.address.to_string(),
         "checksummed_address": root.address.checksummed(),
         "root_public_key_hex": bytes_to_hex(&root_pk),
         "everyday_public_key_hex": bytes_to_hex(&everyday_kp.public_key),
-        "root_backup_json": root_backup_json,
-        "everyday_backup_json": everyday_backup_json,
         "chain_id": chain_id,
-    }))
+    }))?;
+    js_sys::Reflect::set(
+        &output,
+        &"root_backup_json".into(),
+        &JsValue::from_str(&root_json),
+    )?;
+    js_sys::Reflect::set(
+        &output,
+        &"everyday_backup_json".into(),
+        &JsValue::from_str(&everyday_json),
+    )?;
+    Ok(output)
 }
 
 /// Sign an initial `AppointEverydayKey` control transaction (sequence 1, epoch 0 -> 1)
@@ -193,15 +275,17 @@ pub fn root_wallet_appoint_everyday(
     chain_id: &str,
     genesis_hash_hex: &str,
     protocol_version: u32,
-    root_backup_json: &str,
-    everyday_backup_json: &str,
+    root_backup_json: String,
+    everyday_backup_json: String,
     fee: u64,
 ) -> Result<JsValue, JsValue> {
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let root_backup_json = Zeroizing::new(root_backup_json);
     check_wallet_fee(fee).map_err(|e| js_sys::Error::new(&e))?;
     let domain = build_domain(chain_id, genesis_hash_hex, protocol_version)?;
-    let root: RootBackup = serde_json::from_str(root_backup_json)
+    let root: RootBackup = serde_json::from_str(&root_backup_json)
         .map_err(|e| JsValue::from_str(&format!("root backup parse: {e}")))?;
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
 
     let consent = everyday
@@ -217,12 +301,13 @@ pub fn root_wallet_appoint_everyday(
 /// Sign an Option D native PFT transfer from a fee quote and reviewed intent using the ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_transfer(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     quote_json: &str,
     intent_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let quote: TransferFeeQuoteSummary = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("transfer quote parse: {e}")))?;
@@ -269,11 +354,12 @@ pub fn root_wallet_sign_transfer(
 /// Sign an Option D transfer from explicit fields using the ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_transfer_fields(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let fields: RootTransferFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("transfer fields parse: {e}")))?;
@@ -312,11 +398,12 @@ pub fn root_wallet_sign_transfer_fields(
 /// Sign an Option D PaymentV2 (with memos) from explicit fields using the ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_payment_v2(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let fields: RootPaymentV2Fields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("payment fields parse: {e}")))?;
@@ -355,11 +442,12 @@ pub fn root_wallet_sign_payment_v2(
 /// Sign an Option D asset transaction (e.g. TrustSet, AssetTransfer, bridge exit) using the ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_asset_fields(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let fields: RootAssetFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("asset fields parse: {e}")))?;
@@ -397,11 +485,12 @@ pub fn root_wallet_sign_asset_fields(
 /// Sign an Option D offer transaction using the ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_offer_fields(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     fields_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let fields: RootOfferFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("offer fields parse: {e}")))?;
@@ -439,12 +528,13 @@ pub fn root_wallet_sign_offer_fields(
 /// Generic escape hatch: sign any Option D everyday transaction family from unsigned JSON.
 #[wasm_bindgen]
 pub fn root_wallet_sign_everyday_tx(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     family: &str,
     unsigned_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let everyday: EverydayBackup = serde_json::from_str(everyday_backup_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let everyday: EverydayBackup = serde_json::from_str(&everyday_backup_json)
         .map_err(|e| JsValue::from_str(&format!("everyday backup parse: {e}")))?;
     let signed_bytes = sign_everyday_transaction_for_hash(
         &everyday,
@@ -501,11 +591,12 @@ pub fn sign_owned_deposit_inner(
 /// Sign an Option D FastPay owned deposit with the appointed ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_owned_deposit(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     deposit_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_owned_deposit_inner(everyday_backup_json, key_epoch, deposit_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_owned_deposit_inner(&everyday_backup_json, key_epoch, deposit_json)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -598,11 +689,12 @@ pub fn sign_fastpay_transfer_inner(
 /// Sign an Option D FastPay v3 owned transfer order with the appointed ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_fastpay_transfer(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     order_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_fastpay_transfer_inner(everyday_backup_json, key_epoch, order_json, false)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_fastpay_transfer_inner(&everyday_backup_json, key_epoch, order_json, false)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -610,11 +702,12 @@ pub fn root_wallet_sign_fastpay_transfer(
 /// Sign an Option D FastPay v3 transfer cancellation order with the appointed ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_fastpay_cancel_transfer(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     order_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_fastpay_transfer_inner(everyday_backup_json, key_epoch, order_json, true)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_fastpay_transfer_inner(&everyday_backup_json, key_epoch, order_json, true)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -653,11 +746,12 @@ pub fn sign_fastpay_unwrap_inner(
 /// Sign an Option D FastPay v3 owned unwrap order with the appointed ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_fastpay_unwrap(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     order_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_fastpay_unwrap_inner(everyday_backup_json, key_epoch, order_json, false)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_fastpay_unwrap_inner(&everyday_backup_json, key_epoch, order_json, false)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -665,11 +759,12 @@ pub fn root_wallet_sign_fastpay_unwrap(
 /// Sign an Option D FastPay v3 unwrap cancellation order with the appointed ML-DSA-87 everyday key.
 #[wasm_bindgen]
 pub fn root_wallet_sign_fastpay_cancel_unwrap(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     order_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_fastpay_unwrap_inner(everyday_backup_json, key_epoch, order_json, true)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_fastpay_unwrap_inner(&everyday_backup_json, key_epoch, order_json, true)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -991,12 +1086,13 @@ pub fn sign_message_key_binding_inner(
 /// the appointed ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`, `sender_key_epoch >= 1`).
 #[wasm_bindgen]
 pub fn root_wallet_sign_message_key_binding(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     binding_input_json: &str,
 ) -> Result<JsValue, JsValue> {
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
     let signed =
-        sign_message_key_binding_inner(everyday_backup_json, key_epoch, binding_input_json)
+        sign_message_key_binding_inner(&everyday_backup_json, key_epoch, binding_input_json)
             .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1100,11 +1196,12 @@ pub fn sign_envelope_mldsa87_inner(
 /// ML-DSA-87 everyday key (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`).
 #[wasm_bindgen]
 pub fn root_wallet_sign_envelope_mldsa87(
-    everyday_backup_json: &str,
+    everyday_backup_json: String,
     key_epoch: u64,
     envelope_input_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let signed = sign_envelope_mldsa87_inner(everyday_backup_json, key_epoch, envelope_input_json)
+    let everyday_backup_json = Zeroizing::new(everyday_backup_json);
+    let signed = sign_envelope_mldsa87_inner(&everyday_backup_json, key_epoch, envelope_input_json)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1551,4 +1648,16 @@ mod tests {
         .to_string();
         assert!(sign_envelope_mldsa87_inner(&everyday_json, 1, &legacy_input).is_err());
     }
+}
+
+#[test]
+fn option_d_secret_input_is_bounded_and_wiped() {
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+    fn on_drop<T: ZeroizeOnDrop>() {}
+    on_drop::<RootBackup>();
+    on_drop::<EverydayBackup>();
+    assert!(secret_input(&"ab".repeat(16)).is_err());
+    let mut secret = secret_input(&"ab".repeat(32)).unwrap();
+    secret.zeroize();
+    assert_eq!(*secret, [0; 32]);
 }

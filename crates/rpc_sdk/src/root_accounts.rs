@@ -68,9 +68,15 @@ mod display_address {
         Ok(a)
     }
 }
+impl Zeroize for RootBackup {
+    fn zeroize(&mut self) {
+        self.entropy.zeroize()
+    }
+}
+impl zeroize::ZeroizeOnDrop for RootBackup {}
 impl Drop for RootBackup {
     fn drop(&mut self) {
-        self.entropy.zeroize()
+        self.zeroize()
     }
 }
 fn root_seeds(entropy: &[u8; 32]) -> Zeroizing<[u8; 96]> {
@@ -193,9 +199,15 @@ pub struct EverydayBackup {
     seed: [u8; 32],
     public_hex: String,
 }
+impl Zeroize for EverydayBackup {
+    fn zeroize(&mut self) {
+        self.seed.zeroize()
+    }
+}
+impl zeroize::ZeroizeOnDrop for EverydayBackup {}
 impl Drop for EverydayBackup {
     fn drop(&mut self) {
-        self.seed.zeroize()
+        self.zeroize()
     }
 }
 impl EverydayBackup {

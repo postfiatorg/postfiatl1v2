@@ -1293,6 +1293,7 @@ mod tests {
     ) -> Result<(), Rejection> {
         let owner = ledger.trustlines[0].account.clone();
         let operation = VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: owner.clone(),
             issuer: ledger.nav_assets[0].issuer.clone(),
             asset_id: ledger.nav_assets[0].asset_id.clone(),

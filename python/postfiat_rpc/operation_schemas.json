@@ -36,6 +36,7 @@
   "nav_reserve_submit": "NavReserveSubmitOperation",
   "nft_burn": "NftBurnOperation",
   "nft_mint": "NftMintOperation",
+  "nft_offer": "NftOfferOperation",
   "nft_transfer": "NftTransferOperation",
   "offer_cancel": "OfferCancelOperation",
   "offer_create": "OfferCreateOperation",
@@ -126,6 +127,30 @@
    "requires_authorization": "bool",
    "freeze_enabled": "bool",
    "clawback_enabled": "bool"
+  },
+  "BaseBeaconProof": {
+   "slot": "required",
+   "beacon_root": "required",
+   "sync_committee_root": "required",
+   "block_number": "required",
+   "state_root": "required",
+   "parent_hash": "required",
+   "proof": "required"
+  },
+  "BaseFinalityProof": {
+   "l1_receipts_root": "required",
+   "beacon": [
+    "option",
+    "BaseBeaconProof"
+   ],
+   "receipt": [
+    "required",
+    "EthereumReceiptProofV1"
+   ],
+   "log_index": "required",
+   "output_header": "required",
+   "message_passer_storage_root": "required",
+   "parents": "required"
   },
   "BridgeChainDomain": {
    "chain_id": "required",
@@ -235,6 +260,10 @@
    "base_recipient": "required"
   },
   "ExternalLaneReleaseOperationV1": {
+   "finality": [
+    "option",
+    "BaseFinalityProof"
+   ],
    "submitter": "required",
    "lane_id": "required",
    "source_chain_id": "required",
@@ -588,6 +617,10 @@
    "collection_flags": "int",
    "issuer_transfer_fee": "int"
   },
+  "NftOfferOperation": {
+   "nft_id": "required",
+   "action": "required"
+  },
   "NftTransferOperation": {
    "nft_id": "required",
    "from": "required",
@@ -884,6 +917,10 @@
    "policy_hash": "required"
   },
   "VaultBridgeBurnToRedeemOperation": {
+   "venue": [
+    "option",
+    "VenueAdmission"
+   ],
    "owner": "required",
    "issuer": "required",
    "asset_id": "required",
@@ -1068,6 +1105,16 @@
    "tx_hash": "required",
    "log_index": "required",
    "confirmation_depth": "int"
+  },
+  "VenueAdmission": {
+   "dex": "required",
+   "market": "required",
+   "dex_index": "required",
+   "market_index": "required",
+   "asset_id": "required",
+   "halt_trading": "required",
+   "available": "required",
+   "signature": "required"
   },
   "WithdrawalObserverGrant": {
    "authority": [
