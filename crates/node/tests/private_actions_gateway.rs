@@ -1029,7 +1029,10 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         ("note seed", byte_forms(&note_seed)),
         ("note seed", byte_forms(&tampered_seed)),
     ];
-    assert_eq!(genesis.orchard_ingress_binding_v1_activation_height, Some(1));
+    assert_eq!(
+        genesis.orchard_ingress_binding_v1_activation_height,
+        Some(1)
+    );
     for (note, action) in [
         ("note.json", &action_json),
         ("tampered-note.json", &tampered_json),
