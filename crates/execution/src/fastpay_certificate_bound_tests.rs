@@ -356,6 +356,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
     auth.epoch = 2;
     auth.epochs[0].superseded_at_height = Some(100);
     auth.epochs.push(EverydayEpoch {
+        rotated_root: None,
         epoch: 2,
         public_key_hex: bytes_to_hex(&replacement.public_key),
         everyday_scheme: EVERYDAY.algorithm_id().into(),
@@ -496,6 +497,7 @@ mod certified_epoch_tests {
         let recipient = RootAddress::derive(ChainHash::Sha3_384, &[0x13; 64]).to_string();
         let public = bytes_to_hex(&old.public_key);
         let key = |guard, epoch, hex: &str, from, end| EverydayEpoch {
+            rotated_root: None,
             epoch,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: hex.into(),

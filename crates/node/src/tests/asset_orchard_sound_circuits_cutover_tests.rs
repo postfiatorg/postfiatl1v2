@@ -1714,6 +1714,7 @@ fn private_primary_and_swap_proofs_with_a_guarded_root_account() {
             ..Default::default()
         },
         epochs: vec![EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: key_hex,

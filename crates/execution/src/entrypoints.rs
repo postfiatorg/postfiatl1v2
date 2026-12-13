@@ -301,8 +301,19 @@ fn verify_account_signature(
         {
             return Err(SenderMismatch);
         }
-        return crate::root_accounts::verify_control_signature(public_key, signing_bytes, signature)
-            .then_some(()).ok_or(BadSignature);
+        // The envelope carries the immutable address key for intent IDs.
+        // Only the signing root committed at this epoch can authorize it.
+        let active = account.root_authority.as_ref()
+            .map(|a| hex_to_bytes(a.active_root()))
+            .transpose()
+            .map_err(|_| SenderMismatch)?;
+        return crate::root_accounts::verify_control_signature(
+            active.as_deref().unwrap_or(public_key),
+            signing_bytes,
+            signature,
+        )
+        .then_some(())
+        .ok_or(BadSignature);
     }
     let _ = (genesis, ledger, height);
     if address_from_public_key(public_key) != sender {

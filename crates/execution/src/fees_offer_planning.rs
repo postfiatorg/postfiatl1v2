@@ -81,11 +81,11 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
         postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref())
     } else { match transaction.unsigned.operation {
         // First appointment also prepays a future protective edit.
-        AssetTransactionOperation::AppointEverydayKey(_) => {
-            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
+        AssetTransactionOperation::AppointEverydayKey(ref op) => {
+            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee)
         }
         AssetTransactionOperation::RootPayment(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(op.everyday_approval.as_deref()),
-        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
+        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.rotation_work() + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
         AssetTransactionOperation::SetFastPayGuard(_) => {
             postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }

@@ -197,6 +197,7 @@ pub(crate) fn initialize_appointment_index(ledger: &mut LedgerState) {
             if auth.epoch == 1 && auth.epochs.is_empty() {
                 auth.epochs
                     .push(postfiat_types::root_accounts::EverydayEpoch {
+                        rotated_root: None,
                         epoch: 1,
                         everyday_scheme: auth.everyday_scheme.clone(),
                         public_key_hex: key.clone(),
@@ -1167,6 +1168,7 @@ mod appointment_invariants {
         let mut payer = bound(&RootAddress([21; 32]).to_string(), "12".repeat(2592));
         let auth = payer.root_authority.as_mut().unwrap();
         auth.epochs.push(postfiat_types::root_accounts::EverydayEpoch {
+            rotated_root: None,
             epoch: 1, everyday_scheme: EVERYDAY.algorithm_id().into(), public_key_hex: payer.public_key_hex.clone().unwrap(),
             guard: false, active_from_height: 1, superseded_at_height: None,
         });
@@ -1195,6 +1197,7 @@ mod appointment_invariants {
             ]);
             initialize_appointment_index(&mut ledger);
             let op = EverydayKeyAppointment {
+                rotation: None,
             everyday_scheme: None,
             initial_limit: None,
                 account: address.clone(), epoch, consent_signature_base64: String::new(),

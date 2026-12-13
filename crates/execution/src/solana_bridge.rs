@@ -2522,6 +2522,7 @@ mod tests {
             );
             account.root_authority = Some(postfiat_types::RootAuthority {
                 epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+                    rotated_root: None,
                     epoch: 1,
                     everyday_scheme: EVERYDAY.algorithm_id().into(),
                     public_key_hex: bytes_to_hex(&everyday.public_key),

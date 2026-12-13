@@ -545,10 +545,7 @@ pub(super) fn verify_object_authority(
     let Ok(w) = deposit::DepositWitness::decode_object(signature) else {
         return false;
     };
-    if !cfg!(feature = "new-devnet-accounts")
-        || w.epoch == 0
-        || postfiat_crypto_provider::bytes_to_hex(w.root_key) != authority.root_public_key_hex
-    {
+    if !cfg!(feature = "new-devnet-accounts") || w.epoch == 0 {
         return false;
     }
     let dual = w.everyday.is_some();
@@ -566,7 +563,14 @@ pub(super) fn verify_object_authority(
     else {
         return false;
     };
-    if row.epoch != w.epoch || height.is_some_and(|h| h < row.active_from_height) {
+    if postfiat_crypto_provider::bytes_to_hex(w.root_key)
+        != row
+            .rotated_root
+            .as_deref()
+            .unwrap_or(&authority.root_public_key_hex)
+        || row.epoch != w.epoch
+        || height.is_some_and(|h| h < row.active_from_height)
+    {
         return false;
     }
     if !dual && height.is_some_and(|h| !ledger.everyday_retired(h)) {
@@ -1386,6 +1390,7 @@ mod tests {
                     protection_fees: 0,
                     spending: Default::default(),
                     epochs: vec![EverydayEpoch {
+                        rotated_root: None,
                         epoch: 1,
                         everyday_scheme: EVERYDAY.algorithm_id().into(),
                         public_key_hex: bytes_to_hex(&days[i].public_key),

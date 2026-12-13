@@ -4079,6 +4079,8 @@ fn append_external_event_proof_commitment(
 #[serde(deny_unknown_fields)]
 pub struct EverydayKeyAppointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<root_accounts::RootRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyday_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_limit: Option<u64>,
@@ -4089,6 +4091,14 @@ pub struct EverydayKeyAppointment {
     pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
+    pub fn rotation_bytes(&self, chain: &str, genesis: &str, protocol: u32, current: &str, next: &str) -> Vec<u8> {
+        serde_json::to_vec(&(self.consent_bytes(chain, genesis, protocol), current, next)).expect("rotation tuple")
+    }
+
+    pub fn rotation_work(&self) -> u64 {
+        if self.rotation.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 0 }
+    }
+
     pub fn scheme(&self) -> Result<postfiat_crypto_provider::signature::SignatureScheme, String> {
         match self.everyday_scheme.as_deref() {
             None => Ok(root_accounts::EVERYDAY),
@@ -4127,6 +4137,12 @@ impl EverydayKeyAppointment {
         if self.epoch != 0 && self.initial_limit.is_some() {
             return Err("only first appointment can select a spending limit".into());
         }
+        if let Some(r) = &self.rotation {
+            if self.epoch == 0 || r.next_root_hex.len() != 2 * root_accounts::ROOT.public_key_len()
+                || r.acceptance_base64.len() != root_accounts::ROOT.signature_len().div_ceil(3) * 4 {
+                return Err("invalid root rotation epoch or width".into());
+            }
+        }
         validate_text_field("appointment.account", &self.account)?;
         if self.consent_signature_base64.len() != self.scheme()?.signature_len().div_ceil(3) * 4 {
             return Err("invalid appointment consent width".into());
@@ -4139,6 +4155,10 @@ impl EverydayKeyAppointment {
         if let Some(scheme) = &self.everyday_scheme {
             bytes.extend_from_slice(&(scheme.len() as u32).to_be_bytes());
             bytes.extend_from_slice(scheme.as_bytes());
+        }
+        if let Some(rotation) = &self.rotation {
+            bytes.extend_from_slice(root_accounts::ROTATION_CONTEXT);
+            bytes.extend(serde_json::to_vec(rotation).expect("rotation witness"));
         }
         bytes
     }
@@ -5269,7 +5289,10 @@ impl SignedAssetTransaction {
             let mut unsigned = self.unsigned.clone();
             match &mut unsigned.operation {
                 AssetTransactionOperation::AppointEverydayKey(key)
-                | AssetTransactionOperation::ReplaceEverydayKey(key) => key.consent_signature_base64.clear(),
+                | AssetTransactionOperation::ReplaceEverydayKey(key) => {
+                    key.consent_signature_base64.clear();
+                    if let Some(r) = &mut key.rotation { r.acceptance_base64.clear(); }
+                },
                 AssetTransactionOperation::RootPayment(pay) => {
                     if let Some(witness) = &mut pay.everyday_approval {
                         witness.clear();

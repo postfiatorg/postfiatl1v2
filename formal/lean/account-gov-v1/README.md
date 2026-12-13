@@ -8,6 +8,12 @@ revocation/rotation exclusivity, `SpendingMeter`, `FastPayGuardEdit`,
 `DepositWitness` R1 wrap-boundary guard, direct-deposit recovery exclusivity,
 and replay impossibility from `#556/#567/#568/#616`).
 
+**Model scope.** The pinned model covers the original first appointment with
+ML-DSA-87. The Rust implementation also permits an effective successor at
+first appointment after retirement and a countersigned replacement of the
+signing root. These transitions are outside the existing proofs. Source
+digests track the reviewed Rust files separately from theorem and definition pins.
+
 Run it with Lean 4.20.0:
 
 ```bash

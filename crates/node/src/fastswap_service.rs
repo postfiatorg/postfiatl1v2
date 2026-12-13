@@ -4493,6 +4493,7 @@ mod tests {
         authority
             .epochs
             .push(postfiat_types::root_accounts::EverydayEpoch {
+                rotated_root: None,
                 epoch: 1,
                 public_key_hex: bytes_to_hex(&old.public_key),
                 everyday_scheme: EVERYDAY.algorithm_id().into(),
@@ -5196,6 +5197,7 @@ mod tests {
                 protection_fees: 0,
                 spending: Default::default(),
                 epochs: vec![EverydayEpoch {
+                    rotated_root: None,
                     epoch: 1,
                     everyday_scheme: EVERYDAY.algorithm_id().into(),
                     public_key_hex: bytes_to_hex(&public),

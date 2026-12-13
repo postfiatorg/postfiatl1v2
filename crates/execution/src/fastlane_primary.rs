@@ -1170,6 +1170,7 @@ mod tests {
         let recipient = RootAddress::derive(ChainHash::Sha3_384, &[0x13; 64]).to_string();
         let public = bytes_to_hex(&old.public_key);
         let key = |guard, epoch, hex: &str, from, end| EverydayEpoch {
+            rotated_root: None,
             epoch,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: hex.into(),

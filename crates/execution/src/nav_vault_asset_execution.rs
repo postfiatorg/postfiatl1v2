@@ -2331,7 +2331,8 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
                 postfiat_types::RootBusinessAuthorization::approval_bytes(body.clone(), grant.authority.epoch))
                 .map_err(|code| (code, "observer approval refused".into()))?;
             let sig = hex_to_bytes(&attestation.signature_hex).map_err(|_| ("bad_signature", "invalid root witness".into()))?;
-            return verify_signature(ROOT, &key, b"postfiat.vault.withdrawal.observer.v1", &body, &sig)
+            let active = hex_to_bytes(current.active_root()).map_err(|_| ("bad_root_key","invalid observer signing root".into()))?;
+            return verify_signature(ROOT, &active, b"postfiat.vault.withdrawal.observer.v1", &body, &sig)
                 .map_err(|_| ("bad_signature", "invalid observer root signature".into()));
         }
         #[cfg(not(feature = "new-devnet-accounts"))]
