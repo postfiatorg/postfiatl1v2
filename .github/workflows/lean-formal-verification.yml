@@ -6,7 +6,7 @@ name: lean-models
 #   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
 #   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
 #
-# Note: The hand-written Lean models are not mechanically linked to Rust or Solidity.
+# rust-ci runs the consensus-v2 differential trace against the compiled Lean model.
 # Gate 12 surfaces modeled-source drift whenever tracked Rust/Solidity/spec files change.
 
 on:
@@ -30,7 +30,13 @@ on:
       - "crates/execution/src/owned_transfer_recovery.rs"
       - "crates/execution/src/pftl_uniswap_ethereum_verification.rs"
       - "crates/execution/src/solana_bridge.rs"
+      - "crates/node/src/consensus_v2_finality.rs"
+      - "crates/node/src/consensus_v2_store.rs"
+      - "crates/node/src/validator_signer.rs"
+      - "crates/node/src/validator_signer_guard.rs"
       - "crates/ordering_fast/src/consensus_v2.rs"
+      - "crates/ordering_fast/src/consensus_v2/compact.rs"
+      - "crates/types/src/compact_vote.rs"
       - "crates/privacy_binius/**"
       - "crates/privacy_binius_wallet/**"
       - "crates/types/src/solana_bridge.rs"

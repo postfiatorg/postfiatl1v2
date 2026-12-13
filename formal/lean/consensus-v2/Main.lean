@@ -23,7 +23,9 @@ private def assertTrue (label : String) (cond : Bool) : IO Unit :=
   else
     throw (IO.userError s!"[FAIL] {label}")
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if let ["--trace", path] := args then return ← Conformance.checkFile path
+  unless args.isEmpty do throw (IO.userError "usage: consensus_v2_check [--trace FILE]")
   IO.println "=== Post Fiat Consensus v2 Formal Verification Executable Harness ==="
 
   -- 1. Universal BFT Quorum Arithmetic Check (n = 1..100, far beyond Rust's n <= 20 bound)

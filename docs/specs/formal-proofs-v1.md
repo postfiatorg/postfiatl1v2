@@ -6,16 +6,15 @@ pins with the implementation, then check how inputs, errors and persistent
 effects correspond. A matching file hash establishes identity of bytes. It
 does not prove that the model is a refinement of those bytes.
 
-## Model inventory at `b8794b597`
+## Model inventory
 
-After [PR #716](https://github.com/postfiatorg/postfiatl1v2/pull/716),
-**44/44 source pins match** their SHA-256 digests. There are zero stale
-references. The five standalone packages account for 43 pins. The remaining
-pin binds PFSH02 to `docs/security/peel-binius-shielded-pq-payments.md`.
+The source check covers **48 SHA-256 pins**. The five standalone packages
+account for 47 pins. The remaining pin binds PFSH02 to
+`docs/security/peel-binius-shielded-pq-payments.md`.
 Shared files count once per manifest that references them.
 
 The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
-Their manifests match **588 theorems and 1,924 definitions**. All five
+Their manifests match **591 theorems and 1,977 definitions**. All five
 executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
 Mathlib build has a separate job and its declarations are excluded from those
 totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
@@ -24,14 +23,14 @@ totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
 | --- | ---: | ---: | ---: | --- |
 | `account-gov-v1` | 58 | 161 | 9/9 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
 | `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
-| `consensus-v2` | 185 | 396 | 3/3 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
+| `consensus-v2` | 188 | 449 | 7/7 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
 | `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
 | `navcoin-vault` | 104 | 265 | 9/9 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
 | `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
 
-These proofs cover hand-written Lean models. There is **no Rust refinement
-proof**. Review changes in the referenced files against the modeled assumptions
-before updating a pin. The PFSH02 source check covers its specification alone.
+These proofs cover hand-written Lean models. Review changes in the referenced
+files against the modeled assumptions before updating a pin. The PFSH02
+source check covers its specification alone.
 
 ## Reproducing and interpreting the checks
 
@@ -53,23 +52,56 @@ acceptance and examples. `check_pfsh02` has a separate Mathlib path. See
 definition cannot establish branch protection, successful execution or the
 results of an independent review.
 
+## Executable consensus conformance
+
+The node test job in `.github/workflows/rust-ci.yml` runs
+`crates/node/tests/lean_consensus_v2_conformance.rs` with Lean 4.20.0.
+To export and replay the same trace locally, run
+
+```sh
+CONSENSUS_V2_TRACE=/tmp/consensus.trace cargo test -p postfiat-node --test lean_consensus_v2_conformance
+(cd formal/lean/consensus-v2 && lake exe consensus_v2_check --trace /tmp/consensus.trace)
+```
+
+For one validator at height 1 in a four-member committee, the test records
+`pre_state|action|decision|post_state`. It reads the three round floors,
+lock, high QC, signer marks and stored timeout votes from disk. The compiled
+`ConsensusV2/Conformance.lean` starts from `initialSafetyState` and computes
+the entire expected sequence independently. Missing, extra or unequal rows
+fail the check. Two negative runs change one decision to allow equivocation
+or erase one recovered lock. Each must fail at the edited row.
+
+The test kills and reopens the socket signer backed by `validator_signer_guard.rs`.
+Consensus marks live in `state.json`. The separate `lanes.wal` covers other lanes.
+The test calls `create_consensus_v2_prepare_vote`, `create_consensus_v2_precommit_vote`
+and `create_consensus_v2_timeout_vote` in `consensus_v2_finality.rs`. It covers
+retries, conflicting votes, a stale view and two valid next-view proposals,
+only one of which respects the lock. With a stored timeout, recovery returns
+the identical signed vote without accessing a signing key. If signing
+fails after the safety write, the mark alone prevents signing on retry.
+
+The 33 rows include a signed compact QC checked on both sides of activation
+and 13 codec cases comparing wire bytes, profile limits, decoding and slot checks.
+The trace trusts the Rust exporter, signature verification, the compilers and
+the filesystem. It maps verified blocks and QCs to symbolic IDs and uses fixed
+signature bytes for codec cases. Lean does not verify cryptography or disk barriers.
+
 ## Where the model stops
 
 | Rust boundary | Repeatable observation | Obligation left open |
 | --- | --- | --- |
-| `crates/types/src/compact_vote.rs` · `CompactVoteDecodePolicy::for_profile` | `policies_and_ids` and `profile_cap_changes_only_at_v2` distinguish versions. | Relate every accepted and rejected byte string, including the v2 header, to the modeled decoder. |
-| `crates/node/src/consensus_v2_store.rs` · `consensus_v2_timeout_vote_once` | The safety mark precedes signing and a separate file write. `crates/node/tests/validator_loop_crash_restart_recovery.rs` exercises `c3_locked_pre_reproposal_and_c4_timeout_qc_recovery`. | An atomic persist-and-send model omits intermediate crashes. Model retries with only the mark durable, duplicate delivery and recovery of the QC graph. |
+| `crates/types/src/compact_vote.rs` · `CompactVoteDecodePolicy::for_profile` | Trace checks include V1, both V2 caps, malformed headers, positions, lengths and committee binding. | Relate every accepted and rejected byte string to the modeled decoder. |
+| `crates/node/src/consensus_v2_store.rs` · `consensus_v2_timeout_vote_once` | The trace distinguishes a mark alone from a stored vote and reopens the referenced prepare QC. | Cover every crash point, arbitrary QC graphs and network delivery. |
 | `crates/node/src/keyed_ledger/certified.rs` · `execute` and `crates/state_engine/src/store.rs` · `publish` | `crates/state_engine/tests/durability.rs` exercises `durable_tip_reads_the_published_record_after_reopen_and_at_a_cut`. | Relate the certified parent, ordered effects, rejected fees, journal sync and client-visible result through retries and epoch changes. |
 | `crates/execution/src/nav_overlay.rs` · `projected` | `crates/execution/src/nav_overlay_tests.rs` · `n21_same_block_gross_and_exposure` checks a concrete ordering. | A lemma on crediting an abstract map does not bound total liabilities across backing buckets. |
 | `crates/privacy_binius/src/lib.rs` · `verify_l1_abortable_classified` | `published_statements_verify_on_this_arithmetic_backend` exercises published inputs. | Neither vectors nor an abstract forgery reduction prove correspondence for optimized arithmetic, transcript parsing and abort paths. |
 
-**SPEC ONLY / NOT YET IMPLEMENTED** — an end-to-end refinement linking
-the deployed Rust handlers to the proved transitions, including marshaling,
-storage barriers, network faults, epoch handoff and external contracts.
-A compiled model oracle would still require agreement on invalid inputs and a
-relation between every observable trace and the specification. Liveness also
-needs explicit fairness, clock and recovery assumptions. Eventual delivery
-alone cannot force a stopped validator to take a step.
+**Full static Rust-to-Lean refinement remains future work.** The executable
+check establishes agreement on this corpus. Proof-producing extraction and
+a relation covering all inputs, storage faults, epoch handoffs and external
+contracts are still open. Liveness also needs explicit fairness, clock and
+recovery assumptions. Eventual delivery alone cannot force a stopped validator
+to take a step.
 
 ## Appendix: Academic Literature & Standards
 
