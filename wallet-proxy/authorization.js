@@ -2,6 +2,7 @@
 
 const { OPEN_PATH, INFO_PATH } = require('./native-session');
 const { LEGACY_ROUTES } = require('./legacy-shielded-certification');
+const roundtrip = require('./a666-roundtrip');
 
 const PUBLIC = 'public-read';
 const OPERATOR = 'operator-auth';
@@ -43,11 +44,11 @@ register('POST', PRINCIPAL, 'api',
     /^\/api\/navcoin\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/(export-jobs|return-jobs)$/,
     '/api/pnok-fix/jobs', '/api/navswap/runs', '/api/navswap/devnet-fund-pfusdc', '/api/navswap/atomic-templates');
 register('GET', OPERATOR, 'api',
-    '/api/a666-roundtrip/status', '/api/pftl-private-swap/readiness',
+    roundtrip.STATUS_PATH, '/api/pftl-private-swap/readiness',
     /^\/api\/pftl-private-swap\/jobs\/[A-Za-z0-9._:-]+$/,
     '/api/shielded-nav-swap/balances', '/api/shielded-nav-swap/note-capability');
 register('POST', OPERATOR, 'api',
-    '/api/a666-roundtrip/start', '/api/bridge/relay', '/api/pnok-fix/test-restore-jobs',
+    roundtrip.START_PATH, '/api/bridge/relay', '/api/pnok-fix/test-restore-jobs',
     '/api/pftl-private-swap/quotes', '/api/pftl-private-swap/jobs', ...LEGACY_ROUTES);
 
 function httpPolicy(method, pathname) {

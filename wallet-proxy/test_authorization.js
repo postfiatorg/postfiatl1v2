@@ -89,6 +89,7 @@ async function main() {
         assert.equal((await request(fixture, '/api/bridge/readiness', alice, {})).status, 405);
         assert.equal((await request(fixture, '/api/private/v1/pq/submit', null, {})).status, 401);
         assert.equal((await request(fixture, '/api/a666-roundtrip/status', alice)).status, 403);
+        assert.equal((await request(fixture, '/api/a666-roundtrip/start', alice, {})).status, 403);
         assert.equal((await request(fixture, base + '/readiness')).status, 200);
         for (const token of [null, 'wrong', alice.slice(1)]) {
             assert.equal((await request(fixture, endpoint, token)).status, 401);

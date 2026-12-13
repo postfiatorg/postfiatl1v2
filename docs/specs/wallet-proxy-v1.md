@@ -20,6 +20,8 @@ framing. Clients may omit the subprotocol. If offered, it must be exactly
 `postfiat-local-rpc-v1`. Credentials in query parameters are rejected.
 
 With explicit `ALLOWED_ORIGINS`, every upgrade needs an exact listed Origin.
+This includes non-browser clients making public reads such as
+`asset_fee_quote`. A bearer token cannot replace Origin.
 Include each web, extension and native origin in that list. Non-loopback
 listeners require a nonempty list and configured API tokens. Only the
 implicit local profile accepts originless reads and HTTP(S) origins matching
@@ -105,7 +107,11 @@ the operator. Even operators cannot read another principal's bound jobs.
 Use distinct stable principal IDs for tenants and keep IDs stable across
 token rotations. A shared token represents a single principal.
 
-Missing authentication returns 401 and a scope mismatch returns 403.
+On a protected route with an allowed Origin, missing authentication returns
+401 and a scope mismatch returns 403. For example, an unauthenticated
+`POST /api/navswap/devnet-fund-pfusdc` returns 401. The unregistered
+`POST /api/navswap/fund-pfusdc` returns 404 before authentication.
+
 Adapter exceptions return bounded codes and generic messages. Private
 action journals retain their own session or payerless capability checks.
 Wallet subscriptions belong to both the socket and the creating principal.
