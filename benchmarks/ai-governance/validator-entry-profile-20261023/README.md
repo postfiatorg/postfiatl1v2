@@ -1,11 +1,11 @@
 # Strict entry profile: shared fixtures (Z2 step 3)
 
-Rule module `postfiat.validator_entry_profile.v1`, version 1:
+Rule module `postfiat.validator_entry_profile.v2`, version 2:
 
 - Rust: `crates/consensus_cobalt/src/validator_entry_profile.rs`;
 - Python mirror, sharing no code with it: `python/postfiat_rpc/validator_entry_profile.py`.
 
-Both follow the locked
+Missing evidence resolves to `unverified_pending` and withholds a simulated new seat. Both follow the
 [identity flag pipeline specification](../../../docs/specs/identity-flag-pipeline-spec-20261023.md),
 sections 3, 4 and 7. Both are `SHADOW_ONLY`, and no consensus path calls them
 until step 4 of the
@@ -18,7 +18,7 @@ ASCII-escaped):
 | Group | Cases | Source of the expected output |
 | --- | ---: | --- |
 | `direction` | 31 | Written by hand: the direction's five cases, the boundaries (three clean rounds, a gap, a domain lost in round four, a below-cutoff round, an absent round, a flag that clears, the interim rule), the flag-input resolution and the refused inputs. The build refuses to write if the mirror disagrees with any of them |
-| `worked_example_20260903` | 110 | The spec's §4.1, from the committed corpus and replay outputs. It gives 13 flags with the score-0 stand-in and 0 with the "not established" stand-in |
+| `worked_example_20260903` | 110 | The spec's §4.1, from the committed corpus and replay outputs. It gives 33 flags with the score-0 stand-in and 10 with the "not established" stand-in |
 | `round_28` | 122 | The fork's testnet round 28 (61 operators, all hypothetically flagged, under both rules), from the SHA-256-pinned round files. Under `entry_profile_v1`: 25 incumbents keep their seats and 36 entrants are withheld. Under the interim rule: 24 entrants may take a seat and 12 are withheld |
 
 `fixtures/modules.json` pins the SHA-256 of both module files and of

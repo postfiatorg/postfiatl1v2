@@ -14,7 +14,7 @@ instead (no runs needed).
 
 Each run file's ``host`` record must name the ``--run`` owner and a run index of 1
 or 2, distinct within the owner. One owner's two runs must share a provider host ID,
-and the two owners' IDs must differ (spec §5). Any problem voids every run, so the round is an outage with zero flags.
+and the two owners' IDs must differ (spec §5). Any problem voids every run, so the round is an outage with all candidates unverified_pending.
 """
 
 from __future__ import annotations
@@ -29,54 +29,34 @@ import identity_flag_pipeline as pipeline
 DEFAULT_CORPUS = pipeline.HERE.parent / "validator-identity-packets-20260901"
 
 
+def read_evidence(path: Path) -> dict[str, Any]:
+    """An unreadable run fails host validation. An unreadable manifest fails pin validation."""
+    try:
+        data = json.loads(path.read_text(), object_pairs_hook=pipeline.unique_object)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def load_round(path: Path, corpus: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(), object_pairs_hook=pipeline.unique_object)
     candidates = [{"validator_id": c["validator_id"], "domain_verified": c.get("domain_verified")}
                   for c in data["candidates"]]
     packets = []
     for row in data["candidates"]:
         if row.get("packet_path"):
+            try:
+                text = (corpus / row["packet_path"]).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                # Keep the candidate but withhold its unavailable packet.
+                continue
             packets.append({
                 "validator_id": row["validator_id"],
                 "network": row["network"],
                 "packet_sha256": row["packet_sha256"],
-                "packet_text": (corpus / row["packet_path"]).read_text(encoding="utf-8"),
+                "packet_text": text,
             })
     return data["round"], candidates, packets
-
-
-def run_file_problems(runs: list[dict[str, Any]]) -> list[str]:
-    """Spec §5: two distinct-owner hosts, two runs each, as the run files' ``host`` records state."""
-    problems = []
-    indexes: dict[str, list[Any]] = {}
-    hosts: dict[str, set[str]] = {}
-    for run in runs:
-        name, host = run["path"], run.get("host")
-        if not isinstance(host, dict):
-            problems.append(f"{name}: no host record")
-            continue
-        if host.get("owner") != run["owner"]:
-            problems.append(f"{name}: host.owner {host.get('owner')!r} is not the --run owner {run['owner']!r}")
-        index = host.get("run_index")
-        if type(index) is not int or not 1 <= index <= pipeline.RUNS_PER_OWNER:
-            problems.append(f"{name}: run index {index!r} is not 1..{pipeline.RUNS_PER_OWNER}")
-        elif index in indexes.setdefault(run["owner"], []):
-            problems.append(f"{name}: run index {index} repeats for owner {run['owner']!r}")
-        indexes.setdefault(run["owner"], []).append(index)
-        host_id = host.get("provider_host_id")
-        if not isinstance(host_id, str) or not host_id:
-            problems.append(f"{name}: no provider host ID")
-        else:
-            hosts.setdefault(run["owner"], set()).add(host_id)
-    owners = sorted(hosts)
-    for owner in owners:
-        if len(hosts[owner]) > 1:
-            problems.append(f"owner {owner!r} ran on more than one provider host: {sorted(hosts[owner])}")
-    for i, first in enumerate(owners):
-        for second in owners[i + 1:]:
-            for host_id in sorted(hosts[first] & hosts[second]):
-                problems.append(f"owners {first!r} and {second!r} share provider host {host_id!r}")
-    return problems
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,18 +77,19 @@ def main(argv: list[str] | None = None) -> int:
     runs = []
     for spec in args.run:
         owner, _, path = spec.partition("=")
-        runs.append({**json.loads(Path(path).read_text()), "owner": owner, "path": path})
-    problems = run_file_problems(runs)
+        runs.append({**read_evidence(Path(path)), "owner": owner, "path": path})
+    problems = pipeline.run_file_problems(runs)
     flags, admissibility = pipeline.build_flags(
         round_info=round_info,
         candidates=candidates,
         packets=packets,
-        runs=[] if problems else runs,
-        expected_section=json.loads(args.section.read_text()),
+        runs=runs,
+        frozen_packet_set={p["packet_sha256"] for p in packets},
+        expected_section=read_evidence(args.section),
     )
     pipeline.write_artifacts(args.out, flags, admissibility)
     summary = flags["admissibility_summary"]
-    flagged = sum(op["identity_flag"] == "flag" for op in flags["operators"])
+    flagged = summary["counts_by_identity_flag"]["flag"]
     print(json.dumps({"flags": flagged, "replay_unreliable": flags["replay_unreliable"],
                       "run_file_problems": problems, **summary}, sort_keys=True))
     return 0
