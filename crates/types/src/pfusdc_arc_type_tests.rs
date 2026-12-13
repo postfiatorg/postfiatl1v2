@@ -500,3 +500,94 @@ fn arc_rotation_history_evicts_only_the_oldest_of_65_rotations() {
     }
     assert_eq!(state, pinned);
 }
+
+#[test]
+fn arc_validator_eras_reject_wrong_ranges_and_disconnected_history() {
+    let mut state = corrected_arc_bootstrap();
+    let floor = state.latest_block_height;
+    let legacy = state.state_commitment_bytes().unwrap();
+    state.validator_era_floor = Some(floor);
+    assert_ne!(state.state_commitment_bytes().unwrap(), legacy);
+    let mut deposit = corrected_arc_public_values();
+    let a = state.validator_set_commitment.clone();
+    let b = "ab".repeat(32);
+    let c = "cd".repeat(32);
+    for (end, next) in [(10, &b), (20, &c), (30, &a)] {
+        let transition = ArcHeaderSyncV1 {
+            chain_id: state.arc_chain_id,
+            height: floor + end,
+            hash: format!("{end:064x}"),
+            validators_in: state.validator_set_commitment.clone(),
+            validators_out: next.clone(),
+        };
+        state.sync_header(&transition, true).unwrap();
+        assert!(state.sync_header(&transition, true).is_err());
+    }
+    let pinned = state.clone();
+    for (offset, expected) in [(1, &a), (9, &a), (11, &b), (19, &b), (21, &c), (29, &c)] {
+        deposit.arc_block_height = floor + offset;
+        for signer in [&a, &b, &c] {
+            deposit.validator_set_commitment_in = signer.clone();
+            deposit.validator_set_commitment_out = signer.clone();
+            assert_eq!(state.verify_and_admit(&deposit).is_ok(), signer == expected);
+        }
+    }
+    deposit.validator_set_commitment_in = a.clone();
+    deposit.validator_set_commitment_out = a;
+    for offset in [0, 10, 20, 30] {
+        deposit.arc_block_height = floor + offset;
+        assert!(state.verify_and_admit(&deposit).is_err());
+    }
+    deposit.arc_block_height = floor + 10;
+    deposit.validator_set_commitment_out = b;
+    assert!(state.verify_and_admit(&deposit).is_err());
+    deposit.arc_block_hash = format!("{:064x}", 10);
+    state.verify_and_admit(&deposit).unwrap();
+    assert_eq!(state, pinned);
+
+    let mut overlap = pinned.clone();
+    overlap.authenticated_rotations[1].block_height = floor + 10;
+    assert!(overlap.validate().is_err());
+    let mut disconnected = pinned.clone();
+    disconnected.authenticated_rotations[1].validator_set_commitment_in = "ee".repeat(32);
+    assert!(disconnected.validate().is_err());
+    state.latest_block_hash = "ee".repeat(32);
+    assert!(state.validate().is_err());
+}
+
+#[test]
+fn arc_era_eviction_discards_the_whole_interval_even_if_the_set_returns() {
+    let mut state = corrected_arc_bootstrap();
+    let mut deposit = corrected_arc_public_values();
+    let floor = state.latest_block_height;
+    state.validator_era_floor = Some(floor);
+    for index in 1..=65 {
+        let next = if index == 65 {
+            deposit.validator_set_commitment_in.clone()
+        } else {
+            format!("{index:064x}")
+        };
+        state
+            .sync_header(
+                &ArcHeaderSyncV1 {
+                    chain_id: state.arc_chain_id,
+                    height: floor + 2 * index,
+                    hash: format!("{index:064x}"),
+                    validators_in: state.validator_set_commitment.clone(),
+                    validators_out: next,
+                },
+                true,
+            )
+            .unwrap();
+        if index == 64 {
+            state.verify_and_admit(&deposit).unwrap();
+        }
+    }
+    assert_eq!(state.authenticated_rotations.len(), 64);
+    assert_eq!(state.validator_era_floor, Some(floor + 2));
+    assert!(state.verify_and_admit(&deposit).is_err());
+    deposit.arc_block_height = floor + 3;
+    deposit.validator_set_commitment_in = format!("{:064x}", 1);
+    deposit.validator_set_commitment_out = deposit.validator_set_commitment_in.clone();
+    state.verify_and_admit(&deposit).unwrap();
+}

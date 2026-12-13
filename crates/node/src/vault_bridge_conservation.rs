@@ -669,7 +669,7 @@ pub fn vault_bridge_conservation_audit(
     for deposit in ledger
         .vault_bridge_deposits
         .iter()
-        .filter(|deposit| deposit.asset_id == options.asset_id)
+        .filter(|deposit| !deposit.is_arc_exclusion() && deposit.asset_id == options.asset_id)
     {
         let record = route_record_for_policy(&records, &deposit.policy_hash)?;
         ensure_deposit_matches_route(deposit, record)?;
@@ -879,7 +879,7 @@ fn build_vault_bridge_conservation_report(
     for deposit in ledger
         .vault_bridge_deposits
         .iter()
-        .filter(|deposit| deposit.asset_id == asset_id)
+        .filter(|deposit| !deposit.is_arc_exclusion() && deposit.asset_id == asset_id)
     {
         let facts = source_facts.get(&deposit.policy_hash).ok_or_else(|| {
             io::Error::new(

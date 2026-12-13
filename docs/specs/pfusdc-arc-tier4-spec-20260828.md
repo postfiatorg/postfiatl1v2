@@ -2,7 +2,7 @@
 
 ## 1. What a deposit proves
 
-**CODE at `384b0bf2c` for Arc Testnet (chain 5,042,002).** A successful deposit locks tokens in an Arc vault. To credit the holder on Post Fiat, someone must prove the event, get the proof admitted, finalize the record and claim it. Each step can succeed while the next one fails.
+**Source rules for Arc Testnet (chain 5,042,002).** A successful deposit locks tokens in an Arc vault. To credit the holder on Post Fiat, someone must prove the event, get the proof admitted, finalize the record and claim it. Each step can succeed while the next one fails.
 
 | What you have | What it establishes | What to check next |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ A **route** binds a source chain, vault and token to a governed policy. Its **pi
 
 Trust begins with the governance-approved route, initial pin and verification keys. It also requires sound proof verification, honest Arc quorum behavior, correct vault and token behavior, and Post Fiat finality. A prover can construct a consistent list of its own keys. Only a match to independently trusted state gives those keys authority. The guest authenticates the registry code and the log emitter's address. It does not re-prove vault and token code at every deposit.
 
-This is a source reference. It makes no **LIVE** claim about deployment, mainnet compatibility, available provers, cost or completion time. In particular, **a deposit that never reaches Post Fiat may have no refund path here**. Expiry alone cannot unlock the vault.
+This is a source reference. It makes no **LIVE** claim about deployment, mainnet compatibility, available provers, cost or completion time. New direct-ingress vaults support a timed refund for deposits that never reach admission. Expiry alone cannot unlock the vault. Post Fiat must permanently exclude the deposit first (§5). Existing deployments retain their original rules.
 
 ## 2. Build the Arc proof
 
@@ -91,20 +91,18 @@ All three integers are positive BE64. Match the first nine fields after the pref
 
 ### R6. Decide by Arc height
 
-Before `vault_bridge_deposit_liveness_v1`, require a strictly higher block signed by the pinned set. Advance the height, hash and set without recording rotation history. Once that feature activates on Post Fiat, use the first matching row below. A failed check rejects the proof. Never try a weaker row.
+Before `vault_bridge_deposit_liveness_v1`, require a strictly higher block signed by the pinned set. Historical liveness routes without `validator_era_floor` retain exact rotation checks and require the current set on both sides of any other lower block.
+
+For a new route, set `validator_era_floor` to the bootstrap height in the signed v2 amendment. Liveness must be active. The floor is exclusive and committed as tag 20. Together with the ordered rotation ends it encodes a bounded interval table. Each closed era runs from the previous end plus one (initially floor plus one) through its rotation block. Its signing set is the rotation input. The next interval uses the rotation output. Require strictly increasing ends no higher than the pin, linked commitments and agreement with the pinned transition. Reject heights at or below the floor before lookup.
 
 | Proven height relative to pin | Required evidence | Change on admission |
 | --- | --- | --- |
-| Higher | Input equals pinned set | Install height, hash and output set. Remember the input. Save the transition if sets differ. |
-| Equal | Same hash, recorded input and pinned output. If input was never recorded, require the pinned set for both. | None |
-| Lower, with a retained rotation at that height | Exact saved hash, input and output | None |
-| Other lower height | Both sets equal the current pinned set | None |
+| Higher | Input equals pinned set | Install height, hash, input and output. Close an era only when sets differ. |
+| Equal | Same hash, recorded input and pinned output | None |
+| Lower, at a retained rotation end | Exact saved hash, input and output | None |
+| Other lower height | Both sets equal the signing set of the first end above the height, or the open era's pinned set if no such end exists | None |
 
-A higher height can skip numbers. The check does not walk every parent hash. The last row does not recover a historical block hash from storage. The bridge relies on the signing assumptions in §1.
-
-**Example.** Start at 99 with set A. Admit a proof at 100 changing A to B. A second deposit in block 100 must show that same hash and A → B. A different hash fails even with a valid signature quorum. At 101, A can no longer advance the pin. Once B advances it, the exact saved transition at 100 can still admit another deposit.
-
-Only the last **64 rotations** are retained. The 65th evicts the oldest. A late first proof needing that evicted A → B transition fails. Even before eviction, a deposit from an ordinary earlier A → A block fails while B is pinned. The cache records transitions, not entire validator eras.
+**Example.** Bootstrap at 90 with A, rotate A → B at 100 and B → C at 110. Block 99 needs A → A, block 100 needs its exact A → B transition and block 101 needs B → B. The 65th rotation evicts the oldest of **64 closed eras** and moves the floor to its end, even if the old set later returns. R10 uses the same table. Higher proofs can skip heights. Ordinary historical hashes rely on honest Arc quorum behavior and R4, without a stored parent chain.
 
 ## 4. Follow one deposit on Post Fiat
 
@@ -130,11 +128,17 @@ Reverify the submitted proof. If policy, proof kind and public-values hash match
 
 **R10. Advance a missing rotation without a deposit.** Once `pfusdc_arc_recovery_v1` activates, use the separate `arc-header-sync-v1` verifier. The guest checks the header, quorum and registry. Its output is ASCII `PFTL-PFUSDC-ARC-HEADER-SYNC-V1` followed by 112 bytes for BE64(chain), BE64(height), hash, input and output. Require the route epoch's chain, higher height and pinned input. Unchanged-set sync requires liveness too. Sync mints nothing. A deposit proof cannot stand in for a sync proof.
 
-**R11. Cancel only an admitted, unused deposit.** Require active recovery, an active positive bridge exit root activation height and a refund-enabled route. Require pending or finalized Arc evidence. Reject another admission of the same route and ID, a claim allocation or backing already counted. The recorded recipient may abandon the claim. Any other submitter needs `issued_supply_cap_exceeded` or `issued_supply_overflow` from the claim supply calculation. For instance, adding 1,000,000 to 9,000,000 fits a 10,000,000 cap. A relayer cannot cancel on that basis. Lower the cap to 9,999,999 and the same addition exceeds it. Cancellation writes `cancelled` and the cancellation height, blocking both claim and renewal.
+**R11. Close the claim path.** For an admitted, unused deposit, omit `unadmitted` from `arc_deposit_cancel_v1`. Require active recovery, an active positive bridge exit root activation height and a refund-enabled route. Require pending or finalized Arc evidence. Reject another admission of the same route and ID, a claim allocation or backing already counted. The recorded recipient may abandon the claim. Any other submitter needs `issued_supply_cap_exceeded` or `issued_supply_overflow` from the claim supply calculation. For instance, adding 1,000,000 to 9,000,000 fits a 10,000,000 cap. A relayer cannot cancel on that basis. Lower the cap to 9,999,999 and the same addition exceeds it. Cancellation writes `cancelled` and the cancellation height, blocking both claim and renewal.
 
-**R12. Repay the original Arc depositor.** Prove the rejection leaf under the voted bridge exit root in a finalized Post Fiat checkpoint. Anyone may relay the proof. The vault requires the returned route and ID to identify an existing, unrefunded deposit. It marks it refunded and pays the stored depositor the stored amount. Both balance changes must be exact. Paying 41 on a deposit of 42 reverts the entire call, including the flag. A successful payment of 42 prevents a second refund.
+For **non-admission**, enable both the era floor and `deposit_refunds_enabled` on a route bound to the new vault runtime. The same recovery and exit-root gates apply. Anyone can submit `arc_deposit_cancel_v1` with `unadmitted` set to the deposit evidence and its matching `evidence_root`. Use a fresh unpredictable nonce when depositing. The first transaction checks the route and R3 preimage and records `arc_exclusion_requested`. This notice proves no receipt, creates no backing and requires no historical trie. A full admission can replace it, even with a different transaction locator.
 
-Retain receipt and registry proofs, signed header, validator lists, verification key identifiers and the record across retries. Historical state and enough receipts to rebuild a trie may disappear. Neither sync nor cancellation provides an automatic escape from missing evidence.
+At or after the notice height plus **100,800 Post Fiat blocks**, resubmit the notice. If any asset already admitted the route and ID, or the deposit was counted or claimed, exclusion fails. Otherwise write terminal `arc_excluded`, blocking all future admission and renewal. Execution order resolves a race with admission. Only the terminal record enters the voted exit root, at its finalization height.
+
+**R12. Repay the original Arc depositor.** A direct deposit stores `depositExpiresAt[id] = block.timestamp + 7 days`. Starting at zero, the vault emits each new accumulator value `keccak256(abi.encode("PFTL-ARC-DEPOSITS-V1", previous, id, expiresAt))`. This ordered hash supports auditing. R3 still needs receipt inclusion.
+
+Anyone can relay a finalized Post Fiat rejection proof. The existing 130-byte leaf keeps the profile hash and deposit ID. For admitted cancellations, `refundRejectedDeposit` requires the original route binding. For exclusions, `refundExpiredDeposit` requires `keccak256("PFTL-ARC-TIMEOUT-V1" || 0x00 || routeBinding)` in that field and a vault timestamp at or after expiry. The independent clocks cannot substitute for each other. Both calls share the refund flag, pay only the stored depositor and revert on inexact balance changes. Neither needs owner action or an unpaused vault.
+
+Retain the deposit preimage and notice for recovery. Claiming still depends on historical header, registry and receipt evidence. Refunding depends on Post Fiat progress, a finalized rejection witness, the refund prover and a transferable token.
 
 ## 6. Rule → code → test
 
@@ -145,11 +149,11 @@ G is `programs/pfusdc-arc-ingress/src/lib.rs`. E is `crates/execution/src/nav_va
 | R1–R2 | G `validate_bounds`, `verified_header`, `verify_validator_quorum` | G `live_golden_quorum_and_mutations`, `crates/arc-conformance/src/lib.rs` · `every_preimage_byte_is_authenticated` |
 | R3–R4 | G `verify_receipt_and_deposit`, `verify_arc_validator_transition_v1` | G `deposit_id_matches_solidity_vector`, `authenticated_registry_transition_and_mutations` |
 | R5 | E `ensure_vault_bridge_deposit_source_proof` | E `arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations` |
-| R6 | T `PfUsdcArcFinalityStateV1::verify_deposit_proof`, `advance_header` | T `arc_rotation_history_evicts_only_the_oldest_of_65_rotations` |
+| R6 | T `PfUsdcArcFinalityStateV1::verify_deposit_proof`, `advance_header` | T `arc_validator_eras_reject_wrong_ranges_and_disconnected_history`, `arc_era_eviction_discards_the_whole_interval_even_if_the_set_returns` |
 | R7–R9 | E `apply_vault_bridge_deposit_propose_with_genesis`, `apply_vault_bridge_deposit_finalize_with_compatibility`, `apply_vault_bridge_deposit_claim_with_orchard_and_holds`, `ensure_vault_bridge_deposit_renewable` | E `arc_deposit_is_single_use_across_assets_sharing_the_arc_route`, `arc_expired_deposit_is_renewed_after_a_later_validator_set_rotation` |
 | R10 | G `verify_arc_header_sync_v1`, E `apply_arc_header_sync` | G `deposit_free_header_rotates_then_new_set_signs_a_provable_deposit`, E `pfusdc_arc_header_sync_activation_and_proof_domain_fail_closed` |
-| R11 | E `apply_arc_deposit_cancel` | E `pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal` |
-| R12 | `crates/pfusdc_proofs/src/lib.rs` · `verify_arc_refund_v1`, `crates/ethereum-contracts/src/ERC20BridgeVaultV2.sol` · `refundRejectedDeposit` | `crates/pfusdc_proofs/src/tests.rs` · `arc_refund_binds_rejection_and_withdrawal_to_one_finalized_mixed_root`, `crates/ethereum-contracts/test/PFUSDCTier4.t.sol` · `testPermissionlessRefundChecksFinalityPaysOriginalDepositorOnlyOnce` (mock proof verifier) |
+| R11 | E `apply_arc_deposit_cancel`, `apply_arc_exclusion` | E `arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations` |
+| R12 | `crates/pfusdc_proofs/src/lib.rs` · `verify_arc_refund_v1`, `crates/ethereum-contracts/src/ERC20BridgeVaultV2.sol` · `refundRejectedDeposit`, `refundExpiredDeposit` | `crates/pfusdc_proofs/src/tests.rs` · `arc_refund_binds_rejection_and_withdrawal_to_one_finalized_mixed_root`, `crates/ethereum-contracts/test/PFUSDCTier4.t.sol` · `testExpiredNonAdmissionRequiresFinalExclusionAndPaysOnce` (mock proof verifier) |
 
 Run the guest fixtures with `cargo test --locked --manifest-path programs/pfusdc-arc-ingress/Cargo.toml --lib`. The comparisons below explain why registry storage proofs [1], optimistic settlement [2] and committee succession [3] answer different questions.
 
