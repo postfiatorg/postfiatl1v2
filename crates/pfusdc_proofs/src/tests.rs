@@ -1319,3 +1319,62 @@ fn arc_refund_binds_rejection_and_withdrawal_to_one_finalized_mixed_root() {
     refund.checkpoint.block.header.bridge_exit_root = Some("11".repeat(48));
     assert!(super::verify_arc_refund_v1(&refund).is_err());
 }
+
+#[test]
+fn solana_refund_binds_expired_receipt_and_trusted_checkpoint_in_mixed_root() {
+    let mut exit = fixture();
+    let (validators, keys) = committee();
+    let domain = exit
+        .block
+        .header
+        .consensus_v2_commit
+        .as_ref()
+        .unwrap()
+        .proposal
+        .domain
+        .clone();
+    let mut receipt = [7; 144];
+    receipt[..8].copy_from_slice(b"PFSOLRC2");
+    receipt[80..88].copy_from_slice(b"PFEXP001");
+    receipt[88..96].copy_from_slice(&10u64.to_le_bytes());
+    let reconstruct = |data: &[u8]| {
+        SolanaDepositExclusion::from_receipt(&"02".repeat(32), &"07".repeat(32), &[3; 32], data, 10)
+            .unwrap()
+    };
+    let leaf = reconstruct(&receipt);
+    let hashes = vec![
+        exit.merkle_proof.leaf.commitment().unwrap(),
+        leaf.commitment().unwrap(),
+    ];
+    exit.block = signed_block_record(
+        &domain,
+        &validators,
+        &keys,
+        10,
+        exit.prior_checkpoint_block_id.clone(),
+        "bb".repeat(48),
+        "cc".repeat(48),
+        Some(bridge_settlement_root_v1(&hashes).unwrap()),
+        "transactions",
+        "bb".repeat(48),
+        vec![exit.receipt.tx_id.clone()],
+    );
+    let mut refund = SolanaRefundWitness {
+        checkpoint: checkpoint_of(exit),
+        exclusion: bridge_settlement_proof_v1(&hashes, 1, leaf.clone()).unwrap(),
+    };
+    let genesis = refund.checkpoint.genesis_hash.clone();
+    let prior = refund.checkpoint.prior_checkpoint_block_id.clone();
+    let verify = |w: &SolanaRefundWitness, expected: &SolanaDepositExclusion, root: &str| {
+        super::verify_solana_refund_v1(w, expected, &genesis, &prior, root)
+    };
+    verify(&refund, &leaf, &validators.committee_root).unwrap();
+    assert!(verify(&refund, &leaf, &"00".repeat(48)).is_err());
+    receipt[112] ^= 1;
+    assert!(verify(&refund, &reconstruct(&receipt), &validators.committee_root).is_err());
+    refund.exclusion.siblings[0] = "21".repeat(48);
+    assert!(verify(&refund, &leaf, &validators.committee_root).is_err());
+    refund.exclusion.siblings[0] = hashes[0].clone();
+    refund.checkpoint.block.header.bridge_exit_root = Some("11".repeat(48));
+    assert!(verify(&refund, &leaf, &validators.committee_root).is_err());
+}

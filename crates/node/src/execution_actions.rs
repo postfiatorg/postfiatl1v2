@@ -3256,6 +3256,11 @@ fn execute_governance_actions(
                 if block_height >= activation.profile.expires_at_height {
                     return Err("Solana route already expired".into());
                 }
+                postfiat_execution::verify_solana_anchor(
+                    new,
+                    genesis.map_or("", |g| g.chain_id.as_str()),
+                    block_height,
+                )?;
                 if let Some(previous) = ledger
                     .solana_clients()
                     .filter(|r| r.profile.route_id == activation.profile.route_id)
@@ -3266,6 +3271,9 @@ fn execute_governance_actions(
                         .solana
                         .as_ref()
                         .ok_or("missing Solana predecessor pins")?;
+                    if old.safety.is_some() && new.safety.is_none() {
+                        return Err("cannot downgrade Solana ingress safety".into());
+                    }
                     if previous.profile.asset_id != activation.profile.asset_id
                         || previous.profile.source_domain() != activation.profile.source_domain()
                         || new.route_binding != old.route_binding
@@ -3357,6 +3365,7 @@ fn execute_governance_actions(
                         epoch_history.insert(pins.anchor.epoch, pins.anchor.clone());
                     }
                     let mut route = postfiat_types::SolanaRouteState {
+                        exclusions: Default::default(),
                         profile: activation.profile.clone(),
                         client,
                         epoch_history,

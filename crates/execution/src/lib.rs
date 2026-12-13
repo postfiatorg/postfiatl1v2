@@ -63,6 +63,7 @@ pub use pftl_uniswap_ethereum_verification::{
     resolve_ethereum_authority, weighted_bridge_authority, EthereumAuthority,
 };
 mod solana_bridge;
+pub use solana_bridge::verify_solana_anchor;
 
 #[cfg(test)]
 mod tests {

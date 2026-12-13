@@ -88,12 +88,14 @@ pub fn parent_leaf(parent_slot: u64, parent_block_id: &[u8; 32], erasure_sets: u
 }
 
 /// The erasure-set root one data shred commits to, with its data section and shred version.
-fn check_shred<'a>(
-    payload: &'a [u8],
+type CheckedShred<'a> = ([u8; 32], &'a [u8], u16, bool);
+
+fn check_shred(
+    payload: &[u8],
     slot: u64,
     index: usize,
     last: bool,
-) -> Result<([u8; 32], &'a [u8], u16, bool), ShredError> {
+) -> Result<CheckedShred<'_>, ShredError> {
     if payload.len() != SHRED_PAYLOAD {
         return Err(ShredError::WrongPayloadSize);
     }
@@ -137,7 +139,7 @@ fn check_shred<'a>(
         .into();
     let mut position = index - set_start;
     for entry in payload[proof_at..proof_at + PROOF_ENTRIES * NODE].chunks_exact(NODE) {
-        node = if position % 2 == 0 {
+        node = if position.is_multiple_of(2) {
             join(&node, entry)
         } else {
             join(entry, &node)
@@ -172,7 +174,7 @@ pub fn block_from_shreds(
     if shreds.is_empty() {
         return Err(ShredError::Empty);
     }
-    if shreds.len() % DATA_SHREDS_PER_SET != 0 {
+    if !shreds.len().is_multiple_of(DATA_SHREDS_PER_SET) {
         return Err(ShredError::IncompleteErasureSet);
     }
     let mut roots: Vec<[u8; 32]> = Vec::with_capacity(shreds.len() / DATA_SHREDS_PER_SET + 1);
@@ -185,7 +187,7 @@ pub fn block_from_shreds(
         if *shred_version.get_or_insert(version) != version {
             return Err(ShredError::MixedShredVersion);
         }
-        if index % DATA_SHREDS_PER_SET == 0 {
+        if index.is_multiple_of(DATA_SHREDS_PER_SET) {
             roots.push(root);
         } else if roots.last() != Some(&root) {
             return Err(ShredError::ErasureSetRootMismatch);

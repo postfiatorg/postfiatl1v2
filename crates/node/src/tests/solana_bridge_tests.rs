@@ -495,3 +495,146 @@ fn solana_proofs_from_an_appointed_everyday_key() {
     assert_eq!(ledger.solana_route.as_ref().unwrap().client.epoch, 1);
     assert!(ledger.trustlines.is_empty());
 }
+
+fn safety_profile() -> VaultBridgeRouteProfileV1 {
+    let mut candidate = profile();
+    candidate.activation_height = 32;
+    // Independent py_ecc G2ProofOfPossession.PopProve vectors for scalars 1, 2.
+    let pins = candidate.solana.as_mut().unwrap();
+    pins.anchor.validator_set_hash =
+        "039cb52b2242250d518dda5c5a538af2fabcd923cd2831b86283a1e4d548648f".into();
+    pins.anchor.known_key_table_hash =
+        "e913ff3506038867e327cf76a160d3bd16c385c68bfe1111a06d8080144da518".into();
+    pins.safety = Some(postfiat_types::SolanaIngressSafety {
+        ranked_pop_hex: concat!(
+            "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb4600000000000000abd367bf7fe788f30632c5d7e92a9958da6164eea2f0cc2d4678a1bcc281f1bede7fc92f5624c84718da7c203f8f69cc016b555c691666c80d48dbebdbb5985eff6618683e563660d926ab2e336376e011717f4d35754ba8cac2b33e0ab21f9a",
+            "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e1e00000000000000b9c8f3b4acd39eb4a9d1f9bf736202f76db8a1daccd74222b5ca83101fe6fa48c064c81279f3d068ab4cb087a20c317606a9354a75b0960210336f89eca4f7ee2595d5d77ba62d849c55f17fbdce7730766c4d252e5554eb50478ea41e08896e",
+        ).into(),
+        cumulative_atoms: 500_000_000,
+        rolling_atoms: 25_000_000,
+        window_blocks: 100,
+    });
+    candidate
+}
+
+#[test]
+fn governed_solana_anchor_requires_every_pop_and_both_commitments() {
+    let signer = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[81; 32]);
+    let (_, mut governance, ledger) = initial(&signer);
+    governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
+    let mut candidate = profile();
+    candidate.activation_height = 32;
+    let attempt = |p: &VaultBridgeRouteProfileV1| {
+        activate_route(&mut governance.clone(), &mut ledger.clone(), p).accepted
+    };
+    assert!(!attempt(&candidate));
+
+    let candidate = safety_profile();
+    assert!(attempt(&candidate));
+    let mut invalid = candidate.clone();
+    let rows = &mut invalid
+        .solana
+        .as_mut()
+        .unwrap()
+        .safety
+        .as_mut()
+        .unwrap()
+        .ranked_pop_hex;
+    let first = rows[112..304].to_owned();
+    rows.replace_range(416..608, &first);
+    assert!(!attempt(&invalid));
+    for field in ["set", "table", "total"] {
+        let mut invalid = candidate.clone();
+        let anchor = &mut invalid.solana.as_mut().unwrap().anchor;
+        match field {
+            "set" => anchor.validator_set_hash = "ff".repeat(32),
+            "table" => anchor.known_key_table_hash = "ff".repeat(32),
+            _ => anchor.total_stake = "101".into(),
+        }
+        assert!(!attempt(&invalid));
+    }
+}
+
+#[test]
+fn signed_solana_exclusion_enters_the_voted_exit_root_without_arc_recovery() {
+    use postfiat_types::{
+        GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT, SOLANA_EXCLUSION_PROOF,
+    };
+    let signer = ml_dsa_65_keygen().unwrap();
+    let (mut genesis, mut governance, mut ledger) = initial(&signer);
+    genesis.consensus_v2_activation_height = Some(1);
+    governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
+    governance.apply(amendment(
+        GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
+        32,
+        0,
+    ));
+    let mut candidate = safety_profile();
+    let pins = candidate.solana.as_mut().unwrap();
+    pins.route_binding = postfiat_types::solana_deposit_route_binding(
+        &genesis.chain_id,
+        &genesis_hash(&genesis),
+        &candidate.route_id,
+        &pins.genesis_hash,
+        &candidate.vault_address,
+    )
+    .unwrap();
+    let mut proof = vec![3; 144];
+    proof[..8].copy_from_slice(b"PFSOLRC2");
+    proof[8..40]
+        .copy_from_slice(&postfiat_crypto_provider::hex_to_bytes(&pins.route_binding).unwrap());
+    proof[80..88].copy_from_slice(b"PFEXP001");
+    proof[88..96].copy_from_slice(&33u64.to_le_bytes());
+    let expected = postfiat_types::SolanaDepositExclusion::from_receipt(
+        &candidate.vault_address,
+        &pins.route_binding,
+        &[4; 32],
+        &proof,
+        33,
+    )
+    .unwrap();
+    assert!(activate_route(&mut governance, &mut ledger, &candidate).accepted);
+    let submitter = address_from_public_key(&signer.public_key);
+    let tx = signed_asset_transaction_for_test(
+        &genesis,
+        &ledger,
+        &submitter,
+        &bytes_to_hex(&signer.public_key),
+        &bytes_to_hex(&signer.private_key),
+        "solana_bridge_proof_v1",
+        1,
+        AssetTransactionOperation::SolanaBridgeProof(SolanaProofOperation {
+            submitter: submitter.clone(),
+            profile_hash: candidate.profile_hash().unwrap(),
+            proof_kind: SOLANA_EXCLUSION_PROOF.into(),
+            proof,
+            public_values: vec![4; 32],
+        }),
+    );
+    let batch = TransactionBatch::new_with_asset_transactions(
+        "solana-exclusion",
+        Vec::new(),
+        Vec::new(),
+        vec![tx],
+    );
+    let receipts = execute_transparent_batch(
+        &genesis,
+        &governance,
+        &mut ledger,
+        &batch,
+        33,
+        AssetExecutionCompatibility::strict()
+            .with_pfusdc_arc_recovery_v1_activation_height(None, Some(32)),
+    );
+    assert!(receipts[0].accepted, "{:?}", receipts[0]);
+    let root = crate::batch_snapshot::bridge_exit_root_for_block(
+        &genesis,
+        &governance,
+        &ledger,
+        &receipts,
+        33,
+    )
+    .unwrap();
+    assert_eq!(root, Some(expected.commitment().unwrap()));
+    assert!(ledger.vault_bridge_receipts.is_empty());
+}

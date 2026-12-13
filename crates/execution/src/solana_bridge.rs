@@ -5,6 +5,175 @@ use postfiat_types::{
 
 type Rejection = (&'static str, String);
 
+/// The archived local proof fixtures execute at heights 10–13. Existing
+/// networks use a separate release boundary. Always check the executing
+/// block, never a backdated activation_height from a proposed profile.
+fn requires_safety(chain: &str, height: u64) -> bool {
+    match chain {
+        "postfiat-wan-devnet-2" | "postfiat-testnet-1" => height >= 4096,
+        "postfiat-local" | "" => height >= 32,
+        _ => true,
+    }
+}
+
+/// Run once on the signed governance transition, not on every profile hash.
+pub fn verify_solana_anchor(
+    pins: &postfiat_types::SolanaRoutePins,
+    chain: &str,
+    height: u64,
+) -> Result<(), String> {
+    use pfusdc_sol_ingress_program::{
+        certificate::{verify_possessions, Validator, ValidatorSet},
+        handoff::known_key_table_hash,
+    };
+    let Some(policy) = &pins.safety else {
+        return if requires_safety(chain, height) {
+            Err("missing governed Solana limits and BLS proofs of possession".into())
+        } else {
+            Ok(())
+        };
+    };
+    policy.validate()?;
+    pins.anchor.validate()?;
+    let bytes = hex_to_bytes(&policy.ranked_pop_hex).map_err(|_| "invalid Solana PoP rows")?;
+    let mut validators = Vec::new();
+    let mut proofs = Vec::new();
+    for row in bytes.chunks_exact(152) {
+        validators.push(Validator {
+            pubkey: row[..48].try_into().unwrap(),
+            stake: u64::from_le_bytes(row[48..56].try_into().unwrap()),
+        });
+        proofs.extend_from_slice(&row[56..]);
+    }
+    let total = pins
+        .anchor
+        .total_stake
+        .parse()
+        .map_err(|_| "invalid Solana stake")?;
+    let set =
+        ValidatorSet::new(validators, total).map_err(|e| format!("invalid Solana ranks: {e:?}"))?;
+    let mut keys: Vec<_> = set.validators.iter().map(|v| v.pubkey).collect();
+    keys.sort_unstable();
+    let table = known_key_table_hash(&keys).map_err(|_| "invalid Solana key table")?;
+    if bytes_to_hex(&set.hash()) != pins.anchor.validator_set_hash
+        || bytes_to_hex(&table) != pins.anchor.known_key_table_hash
+    {
+        return Err("Solana ranked witness does not open both governed commitments".into());
+    }
+    verify_possessions(set.validators.iter().map(|v| &v.pubkey), &proofs)
+        .map_err(|_| "invalid Solana proof of possession".into())
+}
+
+fn check_mint_limits(
+    ledger: &LedgerState,
+    profile: &postfiat_types::VaultBridgeRouteProfileV1,
+    policy: &postfiat_types::SolanaIngressSafety,
+    height: u64,
+    values: &SolanaDepositPublicValues,
+) -> Result<(), Rejection> {
+    // Gross credits (including holds), never net of burns. Source domain is
+    // stable across key, bucket, and anchor rotations. Include this whole
+    // batch before mutating any trustline or backing record.
+    let domain = profile.source_domain();
+    let overflow = || ("solana_mint_overflow", "Solana issuance overflow".into());
+    let mut cumulative = values.receipts.iter().try_fold(0u64, |sum, r| {
+        sum.checked_add(r.amount_atoms).ok_or_else(overflow)
+    })?;
+    let mut rolling = cumulative;
+    for r in ledger
+        .vault_bridge_receipts
+        .iter()
+        .filter(|r| r.solana_deposit_evidence.is_some() && r.source_domain == domain)
+    {
+        cumulative = cumulative
+            .checked_add(r.amount_atoms)
+            .ok_or_else(overflow)?;
+        let age = height
+            .checked_sub(r.created_at_height)
+            .ok_or_else(overflow)?;
+        if age < policy.window_blocks {
+            rolling = rolling.checked_add(r.amount_atoms).ok_or_else(overflow)?;
+        }
+    }
+    if cumulative > policy.cumulative_atoms {
+        return Err((
+            "solana_mint_cap",
+            "Solana cumulative mint cap exceeded".into(),
+        ));
+    }
+    if rolling > policy.rolling_atoms {
+        return Err((
+            "solana_mint_rate",
+            "Solana rolling mint cap exceeded".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn exclude_expired(
+    ledger: &mut LedgerState,
+    operation: &SolanaProofOperation,
+    route: &SolanaRouteState,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    secondary: bool,
+) -> Result<(), Rejection> {
+    let profile = &route.profile;
+    let pins = profile
+        .solana
+        .as_ref()
+        .ok_or(("invalid_solana_route", "missing pins".into()))?;
+    if pins.safety.is_none()
+        || height < profile.activation_height
+        || compatibility
+            .bridge_exit_root_activation_height
+            .is_none_or(|h| h == 0 || h > height)
+        || profile
+            .profile_hash()
+            .map_err(|e| ("invalid_solana_route", e))?
+            != operation.profile_hash
+    {
+        return Err((
+            "solana_exclusion_disabled",
+            "requires a governed safety profile and exit root".into(),
+        ));
+    }
+    // Permissionless even after supersession or route expiry. A preimage
+    // cannot release funds or prove existence. It can only retire this ID.
+    let leaf = postfiat_types::SolanaDepositExclusion::from_receipt(
+        &profile.vault_address,
+        &pins.route_binding,
+        &operation.public_values,
+        &operation.proof,
+        height,
+    )
+    .map_err(|e| ("invalid_solana_exclusion", e))?;
+    if ledger
+        .solana_clients()
+        .any(|r| r.exclusions.contains_key(&leaf.deposit_id))
+        || ledger.vault_bridge_receipts.iter().any(|r| {
+            r.solana_deposit_evidence
+                .as_ref()
+                .is_some_and(|e| e.deposit_id == leaf.deposit_id)
+        })
+    {
+        return Err((
+            "solana_deposit_consumed",
+            "deposit already credited or excluded".into(),
+        ));
+    }
+    let client = if secondary {
+        ledger
+            .additional_solana_routes
+            .get_mut(&operation.profile_hash)
+    } else {
+        ledger.solana_route.as_mut()
+    }
+    .expect("route loaded above");
+    client.exclusions.insert(leaf.deposit_id.clone(), leaf);
+    Ok(())
+}
+
 pub(super) fn apply_proof(
     genesis: &Genesis,
     ledger: &mut LedgerState,
@@ -27,6 +196,9 @@ pub(super) fn apply_proof(
             "Solana route has no activation".into(),
         ))?;
     let profile = &route.profile;
+    if operation.proof_kind == postfiat_types::SOLANA_EXCLUSION_PROOF {
+        return exclude_expired(ledger, operation, &route, height, compatibility, secondary);
+    }
     if ledger.solana_route_superseded(profile) {
         return Err((
             "solana_route_superseded",
@@ -52,6 +224,12 @@ pub(super) fn apply_proof(
         .solana
         .as_ref()
         .ok_or(("invalid_solana_route", "missing Solana pins".into()))?;
+    if pins.safety.is_none() && requires_safety(&genesis.chain_id, height) {
+        return Err((
+            "solana_safety_required",
+            "Solana route needs a PoP-verified anchor".into(),
+        ));
+    }
     let (verifier_kind, vkey) = match operation.proof_kind.as_str() {
         SOLANA_DEPOSIT_PROOF => (
             profile.verifier_kind.as_str(),
@@ -224,6 +402,29 @@ fn credit_verified(
             "Solana deposit already credited".into(),
         ));
     }
+    if ledger
+        .solana_clients()
+        .any(|r| ids.iter().any(|id| r.exclusions.contains_key(*id)))
+    {
+        return Err((
+            "solana_deposit_excluded",
+            "Solana deposit permanently excluded".into(),
+        ));
+    }
+    if let Some(policy) = &pins.safety {
+        for receipt in &values.receipts {
+            let nonce = hex_to_bytes(&receipt.nonce)
+                .map_err(|_| ("invalid_solana_nonce", "invalid nonce".into()))?;
+            if postfiat_types::solana_ingress_expiry(&nonce).is_some_and(|expiry| height >= expiry)
+            {
+                return Err((
+                    "solana_deposit_expired",
+                    "Solana ingress deadline passed".into(),
+                ));
+            }
+        }
+        check_mint_limits(ledger, profile, policy, height, &values)?;
+    }
     let family = ledger
         .asset_definition(&profile.asset_id)
         .cloned()
@@ -373,6 +574,180 @@ mod tests {
         Account, SolanaLightClient, SolanaRoutePins, VaultBridgeRouteProfileV1, SOLANA_USDC_ROUTE,
     };
 
+    fn limits() -> postfiat_types::SolanaIngressSafety {
+        postfiat_types::SolanaIngressSafety {
+            // Synthetic post-admission state. Governance vectors live in node tests.
+            ranked_pop_hex: "01".repeat(152),
+            cumulative_atoms: 10_000_000,
+            rolling_atoms: 5_000_000,
+            window_blocks: 3,
+        }
+    }
+
+    #[test]
+    fn solana_caps_span_revisions_and_include_the_entire_pending_batch() {
+        let (genesis, mut ledger, mut route, mut values) = setup();
+        route.profile.solana.as_mut().unwrap().safety = Some(limits());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
+        let submit = |state: &mut LedgerState, r: &SolanaRouteState, journal: &[u8], h| {
+            credit_verified(
+                &genesis,
+                state,
+                r,
+                &r.profile.profile_hash().unwrap(),
+                journal,
+                h,
+                AssetExecutionCompatibility::strict(),
+                &[],
+                &mut Vec::new(),
+            )
+        };
+        let mut batch = values.clone();
+        batch.extend_from_within(235..);
+        batch[227..231].copy_from_slice(&2u32.to_le_bytes());
+        batch[231..235].copy_from_slice(&2u32.to_le_bytes());
+        batch[235 + 156] ^= 1;
+        let before = ledger.clone();
+        assert_eq!(
+            submit(&mut ledger, &route, &batch, 10).unwrap_err().0,
+            "solana_mint_rate"
+        );
+        batch[319..327].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            submit(&mut ledger, &route, &batch, 10).unwrap_err().0,
+            "solana_mint_overflow"
+        );
+        assert_eq!(ledger, before);
+        submit(&mut ledger, &route, &values, 10).unwrap();
+        route.profile.route_epoch += 1;
+        route.profile.activation_height = 11;
+        ledger
+            .additional_solana_routes
+            .insert(route.profile.profile_hash().unwrap(), route.clone());
+        values[235] += 1;
+        assert_eq!(
+            submit(&mut ledger, &route, &values, 12).unwrap_err().0,
+            "solana_mint_rate"
+        );
+        submit(&mut ledger, &route, &values, 13).unwrap();
+        values[235] += 1;
+        assert_eq!(
+            submit(&mut ledger, &route, &values, 16).unwrap_err().0,
+            "solana_mint_cap"
+        );
+        assert_eq!(ledger.vault_bridge_receipts.len(), 2);
+    }
+
+    #[test]
+    fn solana_expiry_and_exclusion_are_mutually_exclusive_with_credit() {
+        let (genesis, mut ledger, mut route, mut values, _) = setup_root_genesis([0xab; 32]);
+        let pins = route.profile.solana.as_mut().unwrap();
+        pins.safety = Some(limits());
+        let mut receipt = b"PFSOLRC2".to_vec();
+        receipt.extend(hex_to_bytes(&pins.route_binding).unwrap());
+        receipt.extend_from_slice(&values[235 + 64..]);
+        receipt[80..88].copy_from_slice(b"PFEXP001");
+        receipt[88..96].copy_from_slice(&11u64.to_le_bytes());
+        values[235 + 104..235 + 136].copy_from_slice(&receipt[80..112]);
+        let address = [10; 32];
+        let id = pfusdc_sol_ingress_program::deposit_id(&[7; 32], &address, &receipt);
+        values[235..267].copy_from_slice(&id);
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
+        let op = SolanaProofOperation {
+            submitter: format!("pf{}", "ab".repeat(32)),
+            proof_kind: postfiat_types::SOLANA_EXCLUSION_PROOF.into(),
+            profile_hash: route.profile.profile_hash().unwrap(),
+            proof: receipt,
+            public_values: address.to_vec(),
+        };
+        op.validate().unwrap();
+        let rules = AssetExecutionCompatibility::strict()
+            .with_pfusdc_arc_recovery_v1_activation_height(None, Some(10));
+        let exclude = |l: &mut LedgerState, h, compatibility| {
+            apply_proof(&genesis, l, &op, h, compatibility, &[], &mut Vec::new())
+        };
+        let mut admitted = ledger.clone();
+        credit(&genesis, &mut admitted, &route, &values).unwrap();
+        assert_eq!(
+            exclude(&mut admitted, 11, rules).unwrap_err().0,
+            "solana_deposit_consumed"
+        );
+        assert_eq!(
+            exclude(&mut ledger, 10, rules).unwrap_err().0,
+            "invalid_solana_exclusion"
+        );
+        assert_eq!(
+            exclude(&mut ledger, 11, AssetExecutionCompatibility::strict())
+                .unwrap_err()
+                .0,
+            "solana_exclusion_disabled"
+        );
+        let submit = |l: &mut LedgerState, r: &SolanaRouteState| {
+            credit_verified(
+                &genesis,
+                l,
+                r,
+                &r.profile.profile_hash().unwrap(),
+                &values,
+                11,
+                rules,
+                &[],
+                &mut Vec::new(),
+            )
+        };
+        assert_eq!(
+            submit(&mut ledger, &route).unwrap_err().0,
+            "solana_deposit_expired"
+        );
+        exclude(&mut ledger, 11, rules).unwrap();
+        assert_eq!(
+            exclude(&mut ledger, 12, rules).unwrap_err().0,
+            "solana_deposit_consumed"
+        );
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+        let leaves = ledger.solana_exclusions_at(11);
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].deposit_id, bytes_to_hex(&id));
+        assert!(ledger.solana_exclusions_at(12).is_empty());
+        route.profile.route_epoch += 1;
+        assert_eq!(
+            submit(&mut ledger, &route).unwrap_err().0,
+            "solana_deposit_excluded"
+        );
+        assert!(ledger.vault_bridge_receipts.is_empty());
+    }
+
+    #[test]
+    fn solana_hardened_route_disallows_legacy_handoff_tags() {
+        let (_, _, mut route, _) = setup();
+        let pins = route.profile.solana.as_mut().unwrap();
+        assert!(verify_solana_anchor(pins, "postfiat-testnet-1", 4095).is_ok());
+        assert!(verify_solana_anchor(pins, "postfiat-testnet-1", 4096).is_err());
+        pins.safety = Some(limits());
+        let mut journal = pfusdc_sol_ingress_program::handoff::HandoffPublicValues {
+            context: pfusdc_sol_ingress_program::handoff::RecorderContext {
+                recorder_program: [6; 32],
+                slot: 1100,
+                shred_version: 50093,
+                slots_per_epoch: 100,
+                warmup: false,
+                epoch: 11,
+                trusted_set_hash: [4; 32],
+            },
+            new_set_hash: [7; 32],
+            new_total_stake: 900,
+            listed_stake: 720,
+            known_key_table_hash: [5; 32],
+        }
+        .encode();
+        route.handoff_successor(&journal).unwrap();
+        journal[7] = b'2';
+        assert!(route.handoff_successor(&journal).is_err());
+        journal[7] = b'1';
+        journal.drain(139..147);
+        assert!(route.handoff_successor(&journal).is_err());
+    }
+
     fn setup() -> (Genesis, LedgerState, SolanaRouteState, Vec<u8>) {
         setup_on("postfiat-local")
     }
@@ -415,6 +790,7 @@ mod tests {
             activation_height: 10,
             expires_at_height: 1000,
             solana: Some(SolanaRoutePins {
+                safety: None,
                 genesis_hash: "01".repeat(32),
                 route_binding: postfiat_types::solana_deposit_route_binding(
                     &genesis.chain_id,
@@ -452,6 +828,7 @@ mod tests {
         values.extend([12; 32]);
         values.extend([13; 32]);
         let route = SolanaRouteState {
+            exclusions: Default::default(),
             profile,
             client,
             epoch_history: Default::default(),
@@ -1967,6 +2344,7 @@ mod tests {
             activation_height: 10,
             expires_at_height: 1000,
             solana: Some(SolanaRoutePins {
+                safety: None,
                 genesis_hash: "01".repeat(32),
                 route_binding: postfiat_types::solana_deposit_route_binding(
                     &genesis.chain_id,
@@ -1986,6 +2364,7 @@ mod tests {
             }),
         };
         let route = SolanaRouteState {
+            exclusions: Default::default(),
             profile,
             client,
             epoch_history: Default::default(),
@@ -2296,6 +2675,7 @@ mod tests {
             activation_height: 10,
             expires_at_height: 1000,
             solana: Some(SolanaRoutePins {
+                safety: None,
                 genesis_hash: "01".repeat(32),
                 route_binding: postfiat_types::solana_deposit_route_binding(
                     &genesis.chain_id,
@@ -2315,6 +2695,7 @@ mod tests {
             }),
         };
         let route = SolanaRouteState {
+            exclusions: Default::default(),
             profile: profile.clone(),
             client,
             epoch_history: Default::default(),

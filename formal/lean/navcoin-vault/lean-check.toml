@@ -14,7 +14,7 @@ executables = ["navcoin_vault_check"]
 "crates/execution/src/nft_escrow_asset_execution.rs" = "3c53d9b86a6ec1fc61b0571e2cadb4ff01463229f6a6f925ca4878d9cea9b368"
 "crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
 "crates/types/src/account_owned_asset_types.rs" = "d5899cf3ca71c9cfb6b5a9b16789174ca9a7e2c5baf4d0bc0a28cb57f20467d7"
-"crates/types/src/market_nav_asset_types.rs" = "115ec40b7c46805fb7e72d2da5f00ef00ed0160fb62985e9028c30f1e57999cd"
+"crates/types/src/market_nav_asset_types.rs" = "62dc55d89c5c180c00117bf5780ebc4cccdd9c1dba3179ff6c2175c4ef9e8da5"
 
 [theorems]
 "NavcoinVault.AssocMap.allPosVals_credit" = "9da1b41ffc074d4bd365788a8f696b0295bb5e3f76ea8fb77ab3734ab31a86cd"

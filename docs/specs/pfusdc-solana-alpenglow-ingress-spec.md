@@ -14,13 +14,17 @@ A deposit becomes eligible for credit when a proof ties a newly written vault
 receipt to the executed state of a finalized Solana block. Post Fiat checks
 the signing epoch, route, recipient, replay history and backing before credit.
 **USDC can reach custody before any PFUSDC is credited.** Losing the witness
-can strand that deposit. The cancellation mechanism covers an exit burn only.
+can strand that deposit. Section 9 describes the new opt-in ingress exclusion
+proof. The deployed exit cancellation mechanism still covers burns only.
 See `programs/pfusdc-sol-mainnet-ingress/src/lib.rs:508-523`, `crates/execution/src/solana_bridge.rs:128-242` and `crates/execution/src/nav_vault_asset_execution.rs:8770-8809`.
 
 Source references below use repository paths and inclusive line numbers at
 `db159c4e1`. Byte ranges are zero-based, end-exclusive. Integers in the
 ingress layouts are unsigned little-endian. `||` and `‖` denote concatenation.
 Release gates are operational requirements unless the cited code enforces them.
+The safety profile, PoP journals and exclusion verifier below describe source
+changes after that baseline. The archived recorder ELFs and verifying keys
+do not implement them. Rebuild, review and govern the new keys before use.
 
 ## 1. Evidence and deployment scope
 
@@ -142,8 +146,8 @@ See `programs/pfusdc-sol-mainnet-ingress/Cargo.toml:11-19`, `programs/pfusdc-sol
 | `pfusdc-sol-ingress-program` | One complete deposit witness produces `PFSOLDP3` or `PFSOLDP4`. | `programs/pfusdc-sol-mainnet-ingress/src/main.rs:5-11` |
 | `pfusdc-sol-delta-shard` | One nonempty, strictly increasing run of addresses produces bounds, count, lattice delta and claims. | `programs/pfusdc-sol-mainnet-ingress/src/shard_guest.rs:4-8`, `programs/pfusdc-sol-mainnet-ingress/src/shards.rs:27-67` |
 | `pfusdc-sol-deposit-aggregate` | Verifies SP1 child proofs against `LEAF_KEY` and SHA-256 of each journal, then checks the deposit header and merged ranges. Same output ABI as the single guest. | `programs/pfusdc-sol-mainnet-ingress/src/aggregate_guest.rs:7-18`, `programs/pfusdc-sol-mainnet-ingress/src/shards.rs:115-120` |
-| `pfusdc-sol-key-table-proof` | Trusted-epoch recorder change yields `PFSOLKP1` and keys. | `programs/pfusdc-sol-mainnet-ingress/src/key_table_guest.rs:5-10`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:169-186` |
-| `pfusdc-sol-handoff-proof` | Next-epoch recorder change and signer overlap yield `PFSOLHP2`. | `programs/pfusdc-sol-mainnet-ingress/src/handoff_guest.rs:5-10`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:219-283` |
+| `pfusdc-sol-key-table-proof` | PoP-verified keys yield `PFSOLKP2` (archived `PFSOLKP1`). | `programs/pfusdc-sol-mainnet-ingress/src/key_table_guest.rs:5-10`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:169-186` |
+| `pfusdc-sol-handoff-proof` | Next-epoch ranks, PoPs and signer overlap yield `PFSOLHP3` (archived `PFSOLHP2`). | `programs/pfusdc-sol-mainnet-ingress/src/handoff_guest.rs:5-10`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:219-283` |
 
 The aggregate accepts 1–32 length-prefixed journals. It checks vault and
 binding, rejects overlapping or reversed ranges and zero counts, sums
@@ -279,9 +283,9 @@ The witness begins with total stake u128, count u32 and ordered rows of
 48-byte compressed BLS keys and u64 stakes. `ValidatorSet::new` accepts
 1–2,000 entries, each positive, with sum at most the denominator.
 Its hash is SHA-256 of `postfiat.pfusdc.solana.validator_set.v1` followed
-by those exact fields. This constructor checks neither canonical rank
-order nor uniqueness. The profile builder rejects duplicate BLS keys
-when deriving its sorted table (`ops/sol-live/profile.py:19-26`).
+by those exact fields. Both guest constructors reject a repeated key at
+any rank and require descending stake, breaking ties by ascending compressed
+key bytes. Reordering a submitted witness would change the bitmap meaning.
 See `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs:24-33`, `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs:68-92`
 and `programs/pfusdc-sol-mainnet-ingress/src/lib.rs:526-542`.
 
@@ -315,17 +319,22 @@ The checked decoders enforce subgroup membership. The dependency pinned at
 in [G1 compressed decoding](https://github.com/sp1-patches/bls12_381/blob/7726731d983f4fed29770fc5d328e8d9638768ed/src/g1.rs#L337-L342)
 and [G2 uncompressed decoding](https://github.com/sp1-patches/bls12_381/blob/7726731d983f4fed29770fc5d328e8d9638768ed/src/g2.rs#L320-L323).
 
-**Proof of possession (PoP) is an external precondition.** Neither the
-domain suffix nor subgroup membership proves control of a secret key.
-The recorder checks vote-program ownership and VoteStateV4 layout.
-It assumes registration verified PoP. The guest performs no registration
-PoP verification. Anchor reviewers must establish that provenance for every
-ranked key to exclude rogue-key aggregation.
-See `solana/pfusdc-recorder/src/lib.rs:24-41`, `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs:13-16` and `programs/pfusdc-sol-mainnet-ingress/src/recorder.rs:32-35`.
+**Proof of possession (PoP).** The signed `solana.safety.ranked_pop_hex`
+contains lowercase hex rows in rank order, each a compressed G1 key (48),
+stake (8) and compressed G2 proof (96). At activation,
+`crates/execution/src/solana_bridge.rs::verify_solana_anchor` opens the set
+hash with the governed denominator and the known-table hash with the same
+keys sorted by bytes. For each key, `certificate::verify_possessions`
+checks subgroup membership, rejects identity points and verifies
+`e(pk, H(pk)) = e(G1, proof)` using the compressed key and the
+[IETF PoP domain](https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html)
+`BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. A vote signature cannot
+substitute. The recorder still reads vote state. Provers supply these
+proofs separately, including for non-signers.
 
 **Why BLS inside SP1?** It binds the rank selection, signed block and
 state delta in one statement. Post Fiat checks a bounded Groth16 proof
-without implementing Solana bitmap parsing or BLS pairings in consensus.
+for each deposit. Native PoP pairings run on governed anchor admission.
 This shifts work to the prover and makes guest provenance a governance
 responsibility (`crates/execution/src/solana_bridge.rs:55-95`,
 `crates/execution/src/nav_sp1_verifier.rs:113-151`).
@@ -398,7 +407,8 @@ See `crates/types/src/solana_bridge.rs:177-205`, `crates/types/src/solana_bridge
 4. Derive the signing epoch as in section 7. Compare set hash and total
    stake. Recompute the binding, compare both bindings and shred version,
    then check every recipient, vault and slot. Reject duplicate deposit IDs
-   within the batch and across stored Solana receipts.
+   within the batch and across stored Solana receipts and permanent exclusions.
+   Check ingress expiry and both issuance caps before any credit.
    See `crates/execution/src/solana_bridge.rs:143-226`.
 5. Apply the entire receipt batch on the transaction's scratch ledger.
    Issuer credit fails. With the asset gate enabled, an eligible credit
@@ -433,6 +443,15 @@ boundary, ledger support alone cannot ensure a usable witness.
 See `ops/sol-public-node/agave-4.4.1-observer.patch:352-375` and `tools/pfusdc-sol-capture/src/public.rs:155-174`.
 
 ### 7.2 Governed anchors and recorder handoffs (Alpenglow DIV-4, SoK DIV-1)
+
+**Replay boundary.** The executing Post Fiat height controls admission.
+The safety profile is mandatory from 4096 on WAN devnet-2 and Testnet-1,
+from 32 on local fixtures, and immediately on other chains. These are
+proposed consensus cutovers. Deployment remains unverified. Until then,
+legacy profiles retain their old semantics. Safety profiles enforce all
+checks immediately and cannot downgrade. At cutover, legacy routes stop
+accepting proofs until governance installs a verified revision. Backdating
+the activation field cannot bypass this rule.
 
 **Option A.** Governance installs a slot floor, ranked set commitment,
 decimal total stake and known-key commitment. Revisions preserve family,
@@ -486,10 +505,15 @@ See `programs/pfusdc-sol-mainnet-ingress/src/recorder.rs:82-125` and `programs/p
 | Journal | Statement and transition |
 | --- | --- |
 | Common 99-byte prefix | Tag 8, recorder 32, slot u64, shred version u16, slots per epoch u64, warmup u8, epoch u64, trusted set hash 32 (`programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:27-51`). |
-| `PFSOLKP1` | Adds count u32 and deduplicated keys under trusted-set finality. Execution accepts only deposit and handoff kinds, so this journal cannot itself update the ledger table (`programs/pfusdc-sol-mainnet-ingress/src/recorder.rs:59-77`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:59-67`, `crates/types/src/solana_bridge.rs:349-364`). |
-| `PFSOLHP2` | Adds new set hash 32, total u64, listed stake u64 and known-table hash 32, totaling 179 bytes (`programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:70-88`). |
+| `PFSOLKP2` | Adds count u32 and deduplicated keys under trusted-set finality. This journal cannot by itself update the ledger table (`programs/pfusdc-sol-mainnet-ingress/src/recorder.rs:59-77`, `programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:59-67`, `crates/types/src/solana_bridge.rs:349-364`). |
+| `PFSOLHP3` | Adds new set hash 32, total u64, listed stake u64 and known-table hash 32, totaling 179 bytes (`programs/pfusdc-sol-mainnet-ingress/src/handoff.rs:70-88`). |
 | Legacy `PFSOLHP1` | 171 bytes without listed stake. Requires no prior ranked handoff and a pin different from `SOLANA_RELEASE_HANDOFF_VKEY` (`crates/types/src/solana_bridge.rs:453-466`). |
 
+Both new witnesses insert one PoP per trusted rank immediately after the
+trusted set, then a u32 count and that many 96-byte proofs. KP2 checks the
+sorted unique recorded keys. HP3 checks every new rank in order before
+accepting finality. Safety profiles reject both HP1 and the old 179-byte
+HP2. Archived proofs remain usable only on the legacy path.
 Every signer must be known. The new set verifies its own certificate.
 The fast signers, or the intersection of notarizers and finalizers on
 the slow path, must also carry at least `old_total − floor(old_total/3)`
@@ -553,8 +577,15 @@ family name. Bucket tests reject Ethereum collateral and a different Solana vaul
 test funds a NAVCoin subscription from a Solana series
 (`crates/execution/src/solana_bridge.rs:2105-2115`, `crates/execution/src/solana_bridge.rs:2472-2490`,
 `crates/execution/src/solana_bridge.rs:2552-2570`). A false proof could bypass the economic
-protection of the source vault limits. The ledger checks above impose no
-separate Solana-only mint ceiling or rolling issuance limit.
+protection of the source vault limits.
+
+**Destination limits.** Governance signs `0 < rolling_atoms ≤ cumulative_atoms
+≤ 500,000,000` and positive `window_blocks` in `solana.safety`. At Post Fiat
+height H, `check_mint_limits` adds the whole proposed batch to all gross
+Solana credits for this source domain and separately to credits at heights
+`H − window_blocks < h ≤ H`. Holds count. Burns, bucket changes and route
+revisions never reset usage. Overflow, a future receipt or either excess
+rejects the batch before any balance changes.
 
 **Privacy.** Anyone can join depositor, recipient, amount, nonce and receipt
 address across the public vault account and journal. The deposit ID, slot
@@ -585,6 +616,30 @@ of that coverage (`ops/sol-public-node/run-node.sh:13-32`,
   consensus parameters. Bridge polling cannot guarantee Repair or delivery.
   Preserve the original receipt and archive through delays. Never infer
   nonpayment from a timeout or ask a depositor to repeat a transfer.
+
+### Expired ingress and refund verification
+
+A depositor can use a PFSOLRC2 nonce of `PFEXP001 || expiry_height:u64 ||
+salt:16`. The deposit ID binds these bytes. Credit stops at the exclusive
+Post Fiat deadline. Legacy random nonces have no implicit timeout.
+
+With a safety profile and the voted bridge exit root active, anyone can
+submit `solana-expired-deposit-exclusion-v1` through `solana_bridge_proof_v1`.
+Use the 144 receipt bytes as `proof` and the 32-byte receipt address as
+`public_values`. Even after route retirement, `exclude_expired` checks the
+binding, recomputes the deposit ID and requires a nonzero, reached deadline
+and no credit or exclusion on any revision. The permanent exclusion
+prevents all subsequent credits. A preimage alone proves no custody.
+
+The node appends exclusions sorted by deposit ID after withdrawals and Arc
+cancellations in the voted root. Each SHA3-384 leaf binds route, deposit ID,
+deadline and exclusion height under `postfiat.solana.deposit_exclusion.v1`.
+`solana_refund_witness` reconstructs the path. In `crates/pfusdc_proofs`,
+`verify_solana_refund_v1` checks checkpoint finality against independent
+genesis, parent checkpoint and committee pins, then the exact receipt leaf
+and path at that height. A source payout still needs a vault-owned receipt
+check, one-time consumption and transfer to its recorded depositor. This
+verification path does not itself move SPL tokens.
 
 ## 10. Exit, cancellation and settlement
 
@@ -622,7 +677,8 @@ See `crates/types/src/solana_exit.rs:193-224`, `crates/types/src/external_lane_t
 
 These hand-written models abstract proof verification and use unbounded
 arithmetic. The single-route model assumes `HandoffProofSound`, simplifies
-the schedule and omits #664 lag enforcement. It does not establish Rust
+the schedule and omits #664 lag enforcement, PoPs, rolling limits and
+ingress exclusions. It does not establish Rust
 equivalence, BLS security, capture availability or end-to-end solvency
 (`formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:1-28`, `formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:344-379`,
 `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:15-37`).
@@ -644,7 +700,7 @@ rotation can reduce recurring votes only after the handoff checks hold under chu
 | Governed anchors remain a TTP. Recorder handoffs require known signers and old stake overlap (section 7). | Before lifting small caps, demonstrate independent set agreement and continuous authenticated rotation under churn. Qualify Option B end to end. Option C direct derivation from finalized vote and stake state is absent from this path. |
 | Execution binds certificate epochs. Lag 16 depends on activation and client progress (section 7). | Confirm activation and enforce freshness strictly inside verified unbonding limits even during a stall. Rehearse recovery for expired deposits without admitting stale certificates. |
 | Descendant proofs exist. Capture may use an earlier set. The parser lacks switch handling (sections 4–7). | Replay cross-epoch descendants and optimistic parent switches against the exact deployed Agave release. Verify ignored-slice semantics, padding and last flags with positive and negative vectors. |
-| Both finality paths admit the same amounts. Source and family limits differ (sections 5–8). | Before institutional exposure, enforce independent Solana issuance and rate limits and a governed fast-only threshold allowing a fast-certified descendant. Verify isolation under NAVCoin losses. |
+| Both finality paths admit the same amounts. Source and family limits differ (sections 5–8). | Before institutional exposure, activate the safety limits and add a governed fast-only threshold allowing a fast-certified descendant. Verify isolation under NAVCoin losses. |
 | Eager execution and stable formats are assumed (section 4). | On equivocation, conflicting finality, restart, unexpected fork or execution change, halt intake and credit, preserve evidence and reconcile custody against liabilities before governed resumption. Prove the halt works beyond the relay. |
 | The observer can miss a deposit. Exit cancellation cannot recover it (sections 9–10). | Demonstrate independent archival capture and restoration through standstill. Retain shreds, preimages, deltas, sets and paths until reconciliation. Require a tested recovery rule excluding later double credit. |
 | WAN payments are recorded. Testnet-1 exit completion remains unverified (sections 1, 10). | Verify the network-specific descriptor, keys, deployed program bytes and authorities. Demonstrate paid, cancelled, refunded and replay-rejected outcomes on that network before public admission. |
@@ -676,14 +732,13 @@ The following are separate review decisions before raising exposure.
 - **Exposure.** Model the weaker accepted path. Two 60% quorums can intersect
   in exactly 20% of stake. A strict honest overlap for that pair needs less
   than 20% adversarial stake. A separate 80% fast certificate does not raise
-  the slow-path bound. A future destination budget must track cumulative
-  outstanding exposure and rolling credits across route revisions, independent
-  of source counters. Refuse credits above either limit.
+  the slow-path bound. The safety profile bounds cumulative and rolling
+  credits across route revisions independently of source counters.
 - **Recovery.** Preserve the original deposit, descendant links and signing
   set before advancing history. Require an independent freshness observation
   before resuming after a standstill. Never treat the exit refund as evidence
-  of an ingress cancellation. A future ingress refund would need a finalized
-  exclusion of that receipt from credit and one-time source consumption.
+  of an ingress cancellation. Verify the finalized exclusion in section 9
+  and require one-time source consumption before releasing custody.
 
 Tests in `crates/execution/src/solana_bridge.rs` cover the existing decisions
 in `solana_bridge_descendant_epoch_selects_the_client_and_preserves_receipt_slot`,
@@ -703,4 +758,4 @@ The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page c
 | --- | --- | --- | --- |
 | [1] Finality depends on the voting path, executed block and correct ancestry | Check stake-weighted fast or slow certificates and authenticate descendant links | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_finality`, `verify_aggregate` | Source execution and parent-switch equivalence remain assumptions |
 | [2] Validator voting and data propagation have distinct roles | Reconstruct the block and extract the bank commitment before admission | `programs/pfusdc-sol-mainnet-ingress/src/shreds.rs` · `block_from_shreds`, `footer_bank_hash` | A signed tip cannot restore missing shreds or determine freshness by itself |
-| [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and no general ingress abort |
+| [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and source payout integration |
