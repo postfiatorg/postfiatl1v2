@@ -598,7 +598,7 @@ pub fn assemble_consensus_v2_commit(
         prior_references.push(reference);
     }
     if let Some(certificate) = timeout_certificate.as_ref() {
-        prior_references.extend(certificate.votes.high_qcs());
+        prior_references.extend(certificate.required_qcs());
     }
     prior_references.sort_by(|left, right| left.certificate_id.cmp(&right.certificate_id));
     prior_references.dedup_by(|left, right| left.certificate_id == right.certificate_id);

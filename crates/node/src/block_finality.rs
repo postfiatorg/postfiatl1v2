@@ -4244,6 +4244,9 @@ fn verify_consensus_v2_timeout_extension(
                 })?;
         let (domain, validators) =
             consensus_artifacts::vote_context_at(data_dir, genesis, certificate.block_height)?;
+        if !consensus_v2_certificate.permits_ancestry(&certificate.consensus_v2_high_qcs) {
+            return Err(invalid_data("excessive or unrelated timeout QC ancestry"));
+        }
         if genesis.validator_profile.is_some() {
             let mut ids = std::collections::HashSet::new();
             if certificate.consensus_v2_high_qcs.len() > validators.validators.len()
@@ -4282,8 +4285,7 @@ fn verify_consensus_v2_timeout_extension(
             &validators,
             consensus_v2_certificate.round,
             &consensus_v2_certificate
-                .votes
-                .high_qcs()
+                .required_qcs()
                 .collect::<Vec<_>>(),
             &certificate.consensus_v2_high_qcs,
             &format!(

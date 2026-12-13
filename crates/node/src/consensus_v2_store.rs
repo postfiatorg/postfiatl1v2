@@ -500,7 +500,7 @@ pub fn read_stored_consensus_v2_qc(
     }
 }
 
-/// Each distinct QC the votes of `certificate` name, in vote order, resolved
+/// Each distinct QC required by `certificate`, in vote order, resolved
 /// in `graph`. The timeout certificate file carries them.
 pub fn consensus_v2_timeout_certificate_high_qcs(
     graph: &ConsensusV2QcGraph,
@@ -509,7 +509,7 @@ pub fn consensus_v2_timeout_certificate_high_qcs(
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> Result<Vec<ConsensusV2QuorumCertificate>, postfiat_ordering_fast::OrderingError> {
     let mut qcs = Vec::new();
-    for reference in certificate.votes.high_qcs() {
+    for reference in certificate.required_qcs() {
         let qc = graph.resolve_verified(domain, validators, reference)?;
         if !qcs.contains(qc) {
             qcs.push(qc.clone());
@@ -678,10 +678,7 @@ pub fn read_consensus_v2_qc_graph_for_timeout_certificate(
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> io::Result<ConsensusV2QcGraph> {
-    let references = certificate
-        .high_qc
-        .iter()
-        .chain(certificate.votes.high_qcs());
+    let references = certificate.high_qc.iter().chain(certificate.required_qcs());
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -705,7 +702,7 @@ pub fn read_consensus_v2_qc_graph_for_proposal(
         .chain(
             timeout_certificate
                 .into_iter()
-                .flat_map(|certificate| certificate.votes.high_qcs()),
+                .flat_map(|certificate| certificate.required_qcs()),
         );
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
@@ -1463,7 +1460,17 @@ mod tests {
 
     #[test]
     fn a_timeout_certificate_carries_each_distinct_qc_its_votes_name() {
-        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        check_timeout_ancestry(None);
+    }
+
+    #[test]
+    fn compact_timeout_relay_only_needs_the_elected_qc() {
+        check_timeout_ancestry(Some(1));
+    }
+
+    fn check_timeout_ancestry(compact_height: Option<u64>) {
+        let (data_dir, domain, mut validators, keys) = carried_qc_test_chain();
+        validators.compact_vote_activation_height = compact_height;
         let first = test_qc(
             &domain,
             &validators,
@@ -1526,11 +1533,30 @@ mod tests {
             None,
         )
         .expect("timeout certificate");
-        assert_eq!(
+        let carried =
             consensus_v2_timeout_certificate_high_qcs(&graph, &domain, &validators, &certificate)
-                .expect("carried QCs"),
-            vec![first, second]
-        );
+                .expect("carried QCs");
+        if compact_height.is_some() {
+            assert_eq!(carried, vec![second.clone()]);
+            assert!(!certificate.permits_ancestry(&[]));
+            assert!(!certificate.permits_ancestry(std::slice::from_ref(&first)));
+            assert!(!certificate.permits_ancestry(&[first, second]));
+        } else {
+            assert_eq!(carried, vec![first, second]);
+        }
+        assert!(certificate.permits_ancestry(&carried));
+        let mut receiver = ConsensusV2QcGraph::default();
+        for qc in carried {
+            receiver.insert_verified(&domain, &validators, qc).unwrap();
+        }
+        postfiat_ordering_fast::verify_consensus_v2_timeout_certificate(
+            &domain,
+            &validators,
+            &certificate,
+            &receiver,
+            None,
+        )
+        .expect("a fresh receiver can verify with the carried ancestry alone");
         std::fs::remove_dir_all(data_dir).expect("cleanup carried QC chain");
     }
 

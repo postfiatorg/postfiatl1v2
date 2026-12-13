@@ -3,6 +3,8 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
+    "crates/types/src/consensus_v2_types.rs": "54a9c99c2b4e8d3bac0d78612fd9747ff6a7366313701227147a35a6da5c723e",
+    "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
     "crates/privacy_orchard/src/verify.rs": "97ff87b19dc77da471a3a16b057112ddfdc50d4f820a60d127637756fbb7c075",
@@ -1722,6 +1724,14 @@
     "sources": {
       "crates/types/src/external_lane_egress_types.rs": "PR #586 moves the genesis hash of external_lane_verifier_pins into Genesis::validated_hash, shared with the pfUSDC and Uniswap proofs, through one private hash helper; the pins keep their order of checks and their values.",
       "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
+    }
+  },
+  "bounded_timeout_source_refresh": {
+    "date": "2026-12-13",
+    "branch": "fix/consensus-v2-hotstuff-tc-unlock-and-bounded-tc",
+    "sources": {
+      "crates/ordering_fast/src/consensus_v2.rs": "The PFTL finality verifier used by bridge egress accepts a compact timeout certificate with one elected prepare QC. Historical certificates still require all referenced QCs. Public values are unchanged.",
+      "crates/types/src/consensus_v2_types.rs": "The private block witness can carry postfiat-consensus-tc-v3. Rebuild and register compatible guests before producing these certificates. This source refresh does not change any deployed key or ELF."
     }
   },
   "fastpay_compact_recovery_source_refresh": {

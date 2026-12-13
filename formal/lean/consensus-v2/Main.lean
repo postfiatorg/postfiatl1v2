@@ -95,6 +95,8 @@ def main (args : List String) : IO Unit := do
   let propRepropose : Proposal := {
     round := ⟨10, 1⟩, block := 500, validQc := prepQc10.toRef?, tcId := some 2001, proposer := 3
   }
+  expectErr "TC reporting the lock cannot justify a different block"
+    (authorizePrepareVote s2 c4 [prepQc10] { propRepropose with block := 999 } (some tc10))
   let s3 ← expectOk "view-1 re-proposal of locked block 500 accepted"
     (authorizePrepareVote s2 c4 [prepQc10] propRepropose (some tc10))
   expectErr "round regression to view 0 after view-1 prepare rejected"
@@ -186,7 +188,9 @@ def main (args : List String) : IO Unit := do
     (authorizePrepareVote b2s2 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
   let pc ← expectOk "Precommit with QC" (authorizePrecommitVote b2s0 bug2Committee bug2PrepQcA0)
   expectErr "Prepare after precommit" (authorizePrepareVote pc bug2Committee [] bug2PropA0 none)
-  let _ ← expectOk "Timeout after precommit" (authorizeTimeoutVote pc [] bug2R0 none)
+  expectErr "Timeout cannot conceal a prior precommit" (authorizeTimeoutVote pc [] bug2R0 none)
+  let _ ← expectOk "TC excluding a lone lock authorizes the next prepare"
+    (authorizePrepareVote pc bug2Committee [] bug2PropB1 (some bug2Tc0None))
   let timed ← expectOk "Timeout without prepare" (authorizeTimeoutVote b2s0 [] bug2R0 none)
   expectErr "Prepare after timeout" (authorizePrepareVote timed bug2Committee [] bug2PropA0 none)
 

@@ -397,12 +397,14 @@ fn delayed_certificate_quorum_schedules_preserve_unique_commit_for_n4_and_n6() {
                     let mut states = vec![initial; n];
                     for (i, state) in states.iter_mut().enumerate() {
                         if x_signers & (1 << i) != 0 && faulty & (1 << i) == 0 {
-                            *state = apply_consensus_v2_prepare_vote_to_safety(state, &proposal_x)
-                                .unwrap();
+                            *state =
+                                apply_consensus_v2_prepare_vote_to_safety(state, &proposal_x, None)
+                                    .unwrap();
                         }
                         if y_signers & (1 << i) != 0 && faulty & (1 << i) == 0 {
-                            *state = apply_consensus_v2_prepare_vote_to_safety(state, &proposal_y)
-                                .unwrap();
+                            *state =
+                                apply_consensus_v2_prepare_vote_to_safety(state, &proposal_y, None)
+                                    .unwrap();
                         }
                     }
                     let mut old_precommits = faulty.count_ones() as usize;

@@ -199,6 +199,8 @@ theorem authorizeTimeoutVote_spec {s s' : SafetyState} {graph : QcGraph}
   simp only [hpos, Bool.false_eq_true, ↓reduceIte] at hok
   split at hok
   · cases hok
+  split at hok
+  · cases hok
   rename_i hheq_not
   have hheq : round.height = s.currentHeight := by
     by_cases h : round.height = s.currentHeight
@@ -289,11 +291,12 @@ private theorem if_error_else_ok {α : Type} {c : Bool} {e : String} {x s' : α}
     preserves `SafetyInvariant`, satisfies `StateMonotone`, strictly advances
     `highestPrepareRound`, and enforces the durable lock/unlock rule. -/
 theorem applyPrepareVote_spec {s s' : SafetyState} {p : Proposal}
+    {verified : Option TimeoutCertificate}
     (hinv : SafetyInvariant s)
     (hvqc : ∀ vqc, p.validQc = some vqc →
       vqc.phase = .prepare ∧ vqc.round.height = p.round.height ∧ vqc.round.view < p.round.view ∧
       vqc.block = p.block)
-    (hok : applyPrepareVote s p = .ok s') :
+    (hok : applyPrepareVote s p verified = .ok s') :
     SafetyInvariant s' ∧
     StateMonotone s s' ∧
     s'.highestPrepareRound = some p.round ∧
@@ -302,7 +305,7 @@ theorem applyPrepareVote_spec {s s' : SafetyState} {p : Proposal}
     (∀ r, s.highestPrecommitRound = some r → r < p.round) ∧
     (∀ r, s.highestTimeoutRound = some r → r < p.round) ∧
     (∀ lq, s.lockedQc = some lq →
-      p.block = lq.block ∨
+      p.block = lq.block ∨ excludesCommit verified lq = true ∨
       ∃ vqc, p.validQc = some vqc ∧ lq.round < vqc.round ∧ vqc.phase = .prepare ∧ vqc.block = p.block) := by
   unfold applyPrepareVote validateSafetyState at hok
   have hpos : (s.currentHeight == 0) = false := beq_false_of_ne (Nat.ne_of_gt hinv.height_pos)
@@ -333,26 +336,27 @@ theorem applyPrepareVote_spec {s s' : SafetyState} {p : Proposal}
     have hlock_true : (match s.lockedQc with
         | none => true
         | some locked =>
-          p.block == locked.block ||
+          (p.block == locked.block ||
             match p.validQc with
             | none => false
-            | some vqc => decide (locked.round < vqc.round) && (vqc.phase == Phase.prepare) && (vqc.block == p.block)) = true := by
+            | some vqc => decide (locked.round < vqc.round) && (vqc.phase == Phase.prepare) && (vqc.block == p.block)) || excludesCommit verified locked) = true := by
       simpa [Bool.not_eq_false'] using hnot_lock_false
     have hlock_ok : ∀ lq, s.lockedQc = some lq →
-        p.block = lq.block ∨
+        p.block = lq.block ∨ excludesCommit verified lq = true ∨
         ∃ vqc, p.validQc = some vqc ∧ lq.round < vqc.round ∧ vqc.phase = .prepare ∧ vqc.block = p.block := by
       intro lq hlq
       rw [hlq] at hlock_true
       simp only [Bool.or_eq_true, beq_iff_eq] at hlock_true
-      rcases hlock_true with hbeq | hunlock
+      rcases hlock_true with (hbeq | hunlock) | htc
       · exact Or.inl hbeq
-      · refine Or.inr ?_
+      · refine Or.inr (Or.inr ?_)
         cases hv : p.validQc with
         | none => rw [hv] at hunlock; cases hunlock
         | some vqc =>
           rw [hv] at hunlock
           simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hunlock
           exact ⟨vqc, rfl, hunlock.1.1, hunlock.1.2, hunlock.2⟩
+      · exact Or.inr (Or.inl htc)
     have hhq_mono : OptionQcRankLe s.highQc
         (match p.validQc with | none => s.highQc | some vqc => updateHighQc s.highQc vqc) := by
       cases p.validQc with
@@ -960,6 +964,8 @@ theorem honest_locked_qc_origin {c : Committee} {H : Height} {tr : List TraceEnt
       dsimp only [HonestStep] at hstep
       have hsame : (tr[j]'hj').post.lockedQc = (tr[j]'hj').pre.lockedQc := by
         unfold authorizeTimeoutVote validateSafetyState at hstep
+        split at hstep
+        · cases hstep
         split at hstep
         · cases hstep
         split at hstep

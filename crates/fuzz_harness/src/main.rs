@@ -53,10 +53,11 @@ use postfiat_proofs::{
 };
 use postfiat_types::{
     Account, AssetDefinition, AssetOrchardAssetBalance, AtomicSwapAuthorization, AtomicSwapLeg,
-    BridgeState, BridgeWitnessAttestation, ConsensusV2Round, Escrow, EthereumReceiptProofV1,
-    FastAssetControlActionV1, FastAssetControlCommandV1, FastAssetIdV1, FastAssetRuleHashV1,
-    FastHolderPermitIdV1, FastHolderPermitV1, FastLaneCheckpointV1, FastLaneControlActionV1,
-    FastLaneDepositV1, FastLaneExitClaimV1, FastLaneExitIntentV1, FastObjectIdV1, FastObjectKeyV1,
+    BridgeState, BridgeWitnessAttestation, ConsensusV2Domain, ConsensusV2QcRef, ConsensusV2Round,
+    ConsensusV2SafetyState, Escrow, EthereumReceiptProofV1, FastAssetControlActionV1,
+    FastAssetControlCommandV1, FastAssetIdV1, FastAssetRuleHashV1, FastHolderPermitIdV1,
+    FastHolderPermitV1, FastLaneCheckpointV1, FastLaneControlActionV1, FastLaneDepositV1,
+    FastLaneExitClaimV1, FastLaneExitIntentV1, FastObjectIdV1, FastObjectKeyV1,
     FastPayRecoveryCommitteeV1, FastSwapAuthorizationV1, FastSwapCertificateV1,
     FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1, FastSwapDecisionV1,
     FastSwapEffectsDigestV1, FastSwapEffectsV1, FastSwapIntentV1, FastSwapOpaqueHashV1,
@@ -3338,10 +3339,69 @@ fn fuzz_fastpay_recovery_committee_window(
     Ok(report)
 }
 
+// Sign once per view so increasing the corpus does not repeat ML-DSA work.
+fn consensus_prepare_qcs(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    key: &MlDsa65KeyPair,
+    views: usize,
+) -> Result<(ConsensusV2QcGraph, Vec<ConsensusV2QcRef>), Box<dyn Error>> {
+    use postfiat_ordering_fast::{
+        certify_consensus_v2_votes, consensus_v2_block_ref, consensus_v2_vote_signing_bytes,
+        CONSENSUS_V2_VOTE_CONTEXT,
+    };
+    use postfiat_types::{
+        ConsensusV2Phase, ConsensusV2Signature, ConsensusV2Vote, CONSENSUS_V2_VOTE_SCHEMA,
+    };
+
+    let validator = &validators.validators[0];
+    let block =
+        consensus_v2_block_ref(domain, 1, "11".repeat(48), "22".repeat(48), "33".repeat(48))?;
+    let mut graph = ConsensusV2QcGraph::default();
+    let mut refs = Vec::with_capacity(views);
+    for view in 0..views {
+        let round = ConsensusV2Round {
+            height: 1,
+            view: view as u64,
+        };
+        let mut vote = ConsensusV2Vote {
+            schema: CONSENSUS_V2_VOTE_SCHEMA.into(),
+            domain: domain.clone(),
+            round,
+            phase: ConsensusV2Phase::Prepare,
+            block: Some(block.clone()),
+            validator: validator.validator_id.clone(),
+            signature: ConsensusV2Signature {
+                algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                signer: validator.validator_id.clone(),
+                public_key_hex: validator.public_key_hex.clone(),
+                signature_hex: "00".into(),
+            },
+        };
+        vote.signature.signature_hex = bytes_to_hex(&ml_dsa_65_sign_with_context_seed(
+            &key.private_key,
+            &consensus_v2_vote_signing_bytes(&vote)?,
+            CONSENSUS_V2_VOTE_CONTEXT,
+            &[view as u8; 32],
+        )?);
+        let qc = certify_consensus_v2_votes(
+            domain,
+            validators,
+            round,
+            vote.phase,
+            vote.block.clone(),
+            vec![vote],
+        )?;
+        refs.push(graph.insert_verified(domain, validators, qc)?);
+    }
+    Ok((graph, refs))
+}
+
 fn fuzz_consensus_round_monotonicity(
     iterations: usize,
 ) -> Result<FuzzTargetReport, Box<dyn Error>> {
-    let key_pair = ml_dsa_65_keygen()?;
+    const VIEWS: usize = 32;
+    let key_pair = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[1; 32]);
     let validators = ConsensusV2ValidatorSet::try_new(vec![ConsensusV2Validator {
         validator_id: "validator-fuzz".to_string(),
         public_key_hex: bytes_to_hex(&key_pair.public_key),
@@ -3353,13 +3413,14 @@ fn fuzz_consensus_round_monotonicity(
         1,
         &validators,
     );
+    let (graph, prepare_qcs) = consensus_prepare_qcs(&domain, &validators, &key_pair, VIEWS)?;
     let mut report = FuzzTargetReport::new("consensus-round-monotonicity", iterations, iterations);
 
     for index in 0..iterations {
         let mut state = initial_consensus_v2_safety_state(&domain, 1)?;
-        let prepare_view = (index.wrapping_mul(17).wrapping_add(3) % 32) as u64;
-        let precommit_view = (index.wrapping_mul(29).wrapping_add(5) % 32) as u64;
-        let timeout_view = (index.wrapping_mul(43).wrapping_add(7) % 32) as u64;
+        let prepare_view = (index.wrapping_mul(17).wrapping_add(3) % VIEWS) as u64;
+        let precommit_view = (index.wrapping_mul(29).wrapping_add(5) % VIEWS) as u64;
+        let timeout_view = (index.wrapping_mul(43).wrapping_add(7) % VIEWS) as u64;
         if index & 1 != 0 {
             state.highest_prepare_round = Some(ConsensusV2Round {
                 height: 1,
@@ -3380,7 +3441,7 @@ fn fuzz_consensus_round_monotonicity(
         }
         let attempted = ConsensusV2Round {
             height: 1,
-            view: (index.wrapping_mul(61).wrapping_add(11) % 32) as u64,
+            view: (index.wrapping_mul(61).wrapping_add(11) % VIEWS) as u64,
         };
         let prior_rounds = [
             state.highest_prepare_round,
@@ -3395,18 +3456,36 @@ fn fuzz_consensus_round_monotonicity(
             .highest_timeout_round
             .is_none_or(|prior| prior < attempted);
         let expected_accept = cross_phase_ok && same_phase_ok;
-        let result = authorize_consensus_v2_timeout_vote(
-            &state,
-            &domain,
-            &validators,
-            attempted,
-            None,
-            &ConsensusV2QcGraph::default(),
-        );
+        let authorize = |state: &ConsensusV2SafetyState, high_qc: Option<&ConsensusV2QcRef>| {
+            authorize_consensus_v2_timeout_vote(
+                state,
+                &domain,
+                &validators,
+                attempted,
+                high_qc,
+                &graph,
+            )
+        };
+        if let Some(round) = state.highest_precommit_round {
+            // The precommit watermark alone rules out an omitted or older report.
+            report.assert_invariant(authorize(&state, None).is_err());
+            if let Some(older) = prepare_qcs[..round.view as usize].last() {
+                report.assert_invariant(authorize(&state, Some(older)).is_err());
+            }
+
+            // Supply the matching verified prepare QC to isolate round monotonicity.
+            let qc = &prepare_qcs[round.view as usize];
+            state.locked_qc = Some(qc.clone());
+            state.high_qc = Some(qc.clone());
+        }
+        let result = authorize(&state, state.high_qc.as_ref());
         report.record_parse(result.is_ok());
         report.assert_invariant(result.is_ok() == expected_accept);
         if let Ok(next) = result {
+            report.assert_invariant(next.locked_qc == state.locked_qc);
+            report.assert_invariant(next.high_qc == state.high_qc);
             report.assert_invariant(next.highest_timeout_round == Some(attempted));
+            report.assert_invariant(authorize(&next, next.high_qc.as_ref()).is_err());
             report.assert_invariant(next.highest_prepare_round == state.highest_prepare_round);
             report.assert_invariant(next.highest_precommit_round == state.highest_precommit_round);
         }
