@@ -1,106 +1,61 @@
-# Networking Component Specification v1
+# Validator networking v1
 
-**Source baseline** — `postfiatl1v2`, `public/main` at `db159c4e1`. The behavior below depends on build features, stored genesis and runtime settings. Deployment status is outside scope.
+## 1. What does a successful check tell you?
 
-**Transport scope** — The node carries profile vote requests over persistent, authenticated ML-KEM-1024 sessions. Some requests still cross TCP in cleartext. See the [traffic matrix](#71-which-traffic-is-sealed) and [open gaps](#10-open-code-gaps).
+A validator receives a request to vote. The payload hash matches. **Can it vote?** It still needs to know who sent the request, whether that peer belongs to this round and whether the proposal passes consensus checks. Each check answers a different question.
 
-## 1. Scope and safety rules
-
-| Layer | Responsibility | Source |
+| Question | Where to look | What passing establishes |
 | --- | --- | --- |
-| `crates/network` | Construct endpoints, hash frames and simulate delivery faults in memory | `crates/network/src/lib.rs:87-181`, `crates/network/src/lib.rs:451-550`, `crates/network/src/lib.rs:552-651` |
-| `crates/node` | Select peers, authenticate requests, run TCP sessions, bound work and pull history | `crates/node/src/transport_protocol.rs:1936-1975`, `crates/node/src/transport_runtime.rs:1330-1379`, `crates/node/src/transport_session.rs:319-424` |
-| Consensus | Authorize votes and enforce quorum rules independently of delivery | `crates/node/src/consensus_v2_store.rs:232-340`, `crates/ordering_fast/src/lib.rs:336-351` |
+| Where should the request go? | Topology and roster (§2) | A configured endpoint for each validator due to participate at this height |
+| Did I receive the expected bytes? | Frame (§3) | The payload, length and chain domain agree with the supplied frame |
+| Who sent them? | Envelope or session (§4) | A signature or a protected connection binds the request to a registered key |
+| Can the node process it now? | Listener (§5) | The request fits the current byte, time and concurrency limits |
+| Has it already taken effect? | Operation history (§6) | The handler can distinguish a repeat from a conflicting action where it keeps durable evidence |
 
-The pure library has no sockets, discovery, gossip, keys or replay state. A valid hash alone says nothing about who sent a message. Four rules govern the boundary.
+**CODE at `384b0bf2c`.** The network library constructs peer lists, hashes messages and simulates delivery faults. The node opens TCP connections and verifies requests. Consensus decides whether to sign or apply a block. The networking component is cataloged as **LIVE**. The traffic choices below depend on the build, genesis and local settings. This document does not attest to the settings of any running fleet.
 
-| Rule | Required check | Rust evidence |
-| --- | --- | --- |
-| 1. Bind domain and payload | Recompute the payload hash, byte length and message ID. Reject any mismatch. | `crates/network/src/lib.rs:488-523` |
-| 2. Reject invalid domains | Validate at topology construction, framing and verification. | `crates/network/src/lib.rs:115`, `crates/network/src/lib.rs:461`, `crates/network/src/lib.rs:511`, `crates/network/src/lib.rs:525-550` |
-| 3. Allocate distinct ports | Check arithmetic and reject repeated exact `(host, port)` pairs across both services at construction. | `crates/network/src/lib.rs:116-146` |
-| 4. Authenticate before acting | For votes, certified batches and attendance, check schema, topology, route, payload and either the pinned session sender or the envelope signature. | `crates/node/src/transport_runtime.rs:487-496`, `crates/node/src/transport_runtime.rs:686-702`, `crates/node/src/transport_runtime.rs:4363-4379`, `crates/node/src/transport_protocol.rs:813-853` |
+**Trust boundary.** The node relies on correctly provisioned genesis, endpoint files, validator keys and governance history. Assume that traffic can be observed, changed, delayed or replayed. Even a registered validator can send bad proposals or remain silent. A signed request can be readable on the wire. An encrypted request can arrive twice after reconnect. Neither a socket count nor a successful handshake establishes quorum.
 
-## 2. Threat model and trust boundary
+## 2. Find the right peer
 
-Assume an adversary can observe, delay, replay or alter traffic, open connections, submit malformed frames and control registered validators.
-An authenticated peer can still withhold a vote or send invalid application data. The BFT helpers compute `f = floor((n - 1) / 3)` and quorum `floor(2n / 3) + 1` for nonempty sets (`crates/ordering_fast/src/lib.rs:336-351`). A socket count conveys no voting power.
+### R1. Build the address list
 
-Trust the local genesis, governance state, registry and topology provisioning. The listener checks local topology membership and matches chain ID, genesis hash and protocol version against local status.
-Reading topology JSON alone does less. It bounds the file and deserializes it without rerunning the constructor (G-M2).
-See `crates/node/src/transport_protocol.rs:15-55`, `crates/node/src/transport_runtime.rs:1335-1343` and `crates/node/src/transport_protocol.rs:1914-1934`.
+The **domain** is the chain ID, genesis hash and protocol version. The builder, framer and verifier require a chain ID that remains nonempty after trimming, a genesis hash of exactly 96 lowercase hexadecimal characters and a nonzero unsigned 32-bit version. The original chain ID, including any surrounding spaces, enters the hashes.
 
-### 2.1 Which key authenticates the peer?
+A **topology** is a list of named endpoints in that domain. The builder requires at least one peer. It assigns the name `validator-i` to input position i starting at zero. P2P is the validator connection. RPC is the separate application interface.
 
-`TransportEnvelopeAuth` signs the JSON tuple `(TRANSPORT_AUTH_SCHEMA, topology_id, chain_id, genesis_hash, protocol_version, frame)`.
-The frame includes the route, message ID, payload hash and length. The common schema is `postfiat-transport-auth-v1` (`crates/node/src/transport_protocol.rs:996-1009`, `crates/node/src/main_parts/cli_dispatch.rs:338`).
+| Builder | Host | P2P port | RPC port |
+| --- | --- | --- | --- |
+| `local_topology` | IPv4 loopback | base + 2i | P2P + 1 |
+| `remote_topology` | Input host at i | base + 2i | RPC base + i |
 
-| Path | Identity check | Source |
-| --- | --- | --- |
-| Legacy signed envelope | Require `signer == frame.from`, ML-DSA-65 and the matching algorithm and public key in `validator_registry.json`. Verify under `TRANSPORT_AUTH_CONTEXT`. | `crates/node/src/lifecycle_queries.rs:9`, `crates/node/src/transport_protocol.rs:717-796`, `crates/node/src/transport_protocol.rs:1011-1018`, `crates/node/src/transport_protocol.rs:1117-1126` |
-| Profile signed envelope or v1 handshake | Match the registered SLH-DSA-SHA2-256s link key and verify under `LINK_ENVELOPE_CONTEXT`. History reads have a separate registration rule (§7.4). | `crates/types/src/validator_profile.rs:224-236`, `crates/node/src/transport_protocol.rs:113-147`, `crates/node/src/transport_protocol.rs:503-553` |
-| Profile v2 handshake | Match signer, epoch scheme and public key, then verify under `TRANSPORT_AUTH_CONTEXT`. The active vote suite is ML-DSA-87. Retirement selects the emergency SLH key. | `crates/types/src/validator_profile.rs:224-226`, `crates/types/src/validator_profile.rs:258-263`, `crates/types/src/validator_profile/changes.rs:86-98`, `crates/node/src/transport_protocol.rs:473-500` |
+All index conversions and arithmetic must fit an unsigned 16-bit integer. The default base of 26,650 gives the first two local peers ports 26,650/26,651 and 26,652/26,653. With base 65,533 the second P2P port fits at 65,535 but its RPC port would be 65,536. Construction fails. Port zero itself passes the arithmetic check.
 
-The profile lookup checks genesis and resolves the next block's membership from the governance journal, using height 1 when there are no changes.
-A v2 signer uses the registered signer socket or the configured vote-key file, defaulting to `validator_keys.json`. Either path must match the epoch key (`crates/node/src/transport_protocol.rs:375-468`, `crates/node/src/validator_signer.rs:132`).
-PR #596 (`999cfb821`) makes the signer check reject a missing or mismatched profile link key (`crates/node/src/validator_signer.rs:2059-2083`).
-For link signatures the socket path evicts cached file keys. Where file identity is available, an eight-entry cache checks it and the registration before reuse (`crates/node/src/transport_protocol.rs:174-183`, `crates/node/src/transport_protocol.rs:237-240`, `crates/node/src/transport_protocol.rs:289-352`, `crates/node/src/transport_protocol.rs:587-615`).
+The builder rejects empty or untrimmed hosts, ASCII whitespace, slash and comma. A colon requires a valid IPv6 address. The P2P address takes the form `/ip4/address/tcp/port`, `/ip6/address/tcp/port` or `/dns4/host/tcp/port`. A repeated literal host/port pair fails even across services. Different host strings can still resolve to the same machine.
 
-## 3. Data structures and encodings
+### R2. Match the topology to the round
 
-The public Rust fields below use Serde's declared names (`crates/network/src/lib.rs:10-64`). Text fields are strings unless marked otherwise.
+After assigning endpoints, sort by textual node ID. At eleven peers the sequence begins 0, 1, 10, 2. Peer 10 keeps its original ports.
 
-| Type | Fields in declaration order |
-| --- | --- |
-| `NetworkDomain` | `chain_id`, `genesis_hash`, `protocol_version: u32` |
-| `PeerInfo` | `node_id`, `host`, `p2p_port: u16`, `rpc_port: u16`, `p2p_address` |
-| `NetworkTopology` | `topology_id`, the three domain fields, `peers: Vec<PeerInfo>` |
-| `FramedMessage` | `message_id`, `from`, `to: Option<String>`, `topic`, `payload_hash`, `payload_len: u64` |
-| `FaultPlan` | `drop_message_ids`, `duplicate_message_ids`, `delay_message_ids`, each a vector of strings |
-| `FaultDelivery` | `delivered: Vec<FramedMessage>` and string vectors `dropped_message_ids`, `duplicated_message_ids`, `delayed_message_ids` |
+Throughout this document, `H(tag, bytes)` is lowercase hex of SHA3-384 over the UTF-8 tag, one zero byte and the supplied bytes. The result has 96 characters. The topology ID is H with tag `postfiat.network.topology.v1` over the compact Serde JSON array `[chain_id, genesis_hash, protocol_version, peers]`. Each peer object emits fields in this order.
 
-Builders return `NetworkError` on failure. Verification returns a boolean. `NetworkTopology::peer` returns the first matching entry or `None` (`crates/network/src/lib.rs:35-39`, `crates/network/src/lib.rs:66-92`, `crates/network/src/lib.rs:488-508`).
-For all three network hashes, `hash_hex(tag, bytes)` returns 96 lowercase hex characters encoding `SHA3-384(UTF8(tag) || 0x00 || bytes)` (`crates/crypto_provider/src/lib.rs:246-266`).
+```text
+node_id, host, p2p_port, rpc_port, p2p_address
+```
 
-## 4. Domain validation and topology construction
+Changing one endpoint and rebuilding changes the topology ID for **every** peer. Two validators can agree on the chain and disagree on transport signatures after a partial rollout. Compare their topology IDs before investigating their signing keys.
 
-### 4.1 Domain rules
+The node's file reader bounds and deserializes the JSON. It does not repeat construction or recompute the ID. Lookup takes the first matching node ID. The listener checks its own membership and domain against local status. For a round, `active_transport_targets` obtains the roster effective at the block height, including membership changes due then. It requires local participation and an endpoint for every active ID. It excludes self and rejects an empty target list.
 
-`validate_domain` requires a nonblank `chain_id`, exactly 96 lowercase ASCII hex digits in `genesis_hash` and a nonzero `protocol_version`.
-Trimming tests emptiness without rewriting the chain ID (`crates/network/src/lib.rs:525-550`).
+With seven active validators, one sender has six targets. One broadcast by each yields 42 directed sends before retries. This cost explains the importance of connection reuse. There is no peer search when a configured address fails.
 
-### 4.2 Ports and multiaddresses
+## 3. Reproduce a frame
 
-`DEFAULT_BASE_PORT` is 26,650. `local_topology` repeats the IPv4 loopback address and `remote_topology` takes an ordered host slice. Both reject zero peers (`crates/network/src/lib.rs:8`, `crates/network/src/lib.rs:87-118`).
+A **frame** is metadata that travels with a payload. It contains the message ID, sender, optional recipient, topic, payload hash and payload length in that order. Anyone can compute it. A receiver must establish the sender separately.
 
-| For zero-based index `i` | Local | Remote |
-| --- | --- | --- |
-| P2P port | `base_port + 2*i` | `base_port + 2*i` |
-| RPC port | `p2p_port + 1` | `rpc_base_port + i` |
-| Node ID | `validator-{i}` | `validator-{i}` |
+### R3. Compute two hashes
 
-The index conversion, multiplication and additions are checked in `u16`. The builder rejects a collision between any two services on the same literal host (`crates/network/src/lib.rs:120-153`).
-Hosts must be nonempty and trimmed, without ASCII whitespace, slash or comma. A colon requires valid IPv6.
-The address prefixes are `/ip4/`, `/ip6/` or `/dns4/`, followed by the address and `/tcp/{port}` (`crates/network/src/lib.rs:183-213`).
-
-### 4.3 Ordering, endpoint changes and membership
-
-The builder assigns ports and IDs **before** sorting by textual `node_id`. At 11 peers, `validator-10` precedes `validator-2`.
-The ordering changes relative to numeric insertion at that point. The constructor accepts larger lists subject to port checks. Reordering distinct input hosts changes which endpoint receives each label (`crates/network/src/lib.rs:147-159`).
-
-`topology_id` hashes the Serde JSON tuple `(chain_id, genesis_hash, protocol_version, peers)` under `postfiat.network.topology.v1`.
-Rebuilding after a host or port edit changes the signed domain even for unchanged peers. Peers using different IDs reject each other's vote requests.
-A durable send job can survive a topology change with the same chain and identities. That recovery test does not establish interoperability between different active topology IDs
-(`crates/network/src/lib.rs:162-181`, `crates/node/src/transport_protocol.rs:996-1009`, `crates/node/src/transport_protocol.rs:2216-2218`, `crates/node/src/transport_protocol.rs:4742-4834`).
-
-For a round, `active_transport_targets` reads active IDs at the block height, checks local participation and requires a topology entry for every active ID.
-It excludes self and rejects an empty target list (`crates/node/src/transport_protocol.rs:1936-1975`).
-Profile governance can admit, remove or rotate a member independently of endpoint construction (`crates/types/src/validator_profile/changes.rs:64-103`, `crates/types/src/validator_profile/changes.rs:434-444`).
-
-## 5. Domain-bound message framing
-
-`frame_message` accepts arbitrary payload bytes. The following are hash inputs, separate from TCP line framing.
-Each displayed line ends in one LF. Braces denote substitutions. Decimal lengths count payload bytes (`crates/network/src/lib.rs:451-486`, `crates/network/src/lib.rs:510-523`).
+Use UTF-8 for labels and text, unsigned decimal integers without leading zeros, and one line feed (LF, byte 10) after **every** displayed line. Substitute the values without braces. Both hashes begin their data with this prefix.
 
 ```text
 chain_id={chain_id}
@@ -108,301 +63,148 @@ genesis_hash={genesis_hash}
 protocol_version={protocol_version}
 ```
 
-**Payload hash.** Append `payload_len={length}\n` to the common prefix, append the raw payload without an extra terminator, then hash under `postfiat.network.payload.v2`.
+For the **payload hash**, append the line `payload_len={length}` with its LF and then the raw payload bytes. Length counts bytes before JSON quoting. Do not add a terminator to the payload. Apply H with tag `postfiat.network.payload.v2`.
 
-**Message ID.** Append the following lines to the same common prefix and hash under `postfiat.network.message.v1`. An absent recipient renders as `*`.
+For the **message ID**, start again from the common prefix. Append the following lines, using the payload hash as hex text. Apply H with tag `postfiat.network.message.v1`.
 
 ```text
-from={from}
+from={sender}
 to={recipient_or_star}
 topic={topic}
 payload_hash={payload_hash}
 payload_len={length}
 ```
 
-**Verification.** Rebuild both hashes from the supplied domain, frame route and payload. Fail on an invalid domain, length mismatch or either hash mismatch (`crates/network/src/lib.rs:488-508`).
+An absent recipient renders as `*`. A literal recipient named `*` yields the same text. Free-form route fields can also contain line breaks. Consequently the ID alone cannot establish a unique route. The node checks the structured route and authenticates the frame.
 
-**Why length matters.** For two successful checks of one frame the payload lengths are equal. In equal preimages, take that many bytes from the end, then read back the length, decimal version and fixed-width genesis hash.
-The remainder fixes the chain ID. Under collision resistance this binds the domain and payload, even if the chain ID contains LF.
-This argument does not make the routing text unambiguous. `None` and `Some("*")` render alike, and adjacent free-text fields can absorb delimiters (G-M1).
+Verification checks length and reconstructs the complete frame from the expected domain, supplied routing fields and received payload. Any mismatch fails. The basic functions reject payloads of 134,217,728 bytes or more. They do not enforce all the wire limits below.
 
-## 6. Deterministic fault plans
+### R4. Count the whole message
 
-`apply_fault_plan` checks that input IDs are unique and nonblank. Each plan list must contain only known, nonblank IDs without repeats.
-Drop conflicts with both duplicate and delay. Duplicate and delay may overlap (`crates/network/src/lib.rs:552-571`, `crates/network/src/lib.rs:611-651`).
+A **profile** here selects a size ceiling. The caller of `frame_message_for_profile` or `verify_message_payload_for_profile` must supply a positive limit at most 4 MiB (4,194,304 bytes) for Legacy or 128 MiB (134,217,728 bytes) for Root. The convenience functions ending in `_bounded` use Root and assume no extra envelope fields.
 
-The function visits messages in input order. It records drops, appends each survivor to the immediate or delayed queue and places any second copy beside the first.
-The delayed queue comes last. Metadata follows input order. A duplicated, delayed message therefore appears twice in the tail (`crates/network/src/lib.rs:573-609`).
+These functions additionally bound the chain ID to 256 bytes and sender, topic and any present recipient to 1–255 bytes each. Both hash strings must be 96 lowercase hex characters. The raw payload must be strictly shorter than the limit. Count UTF-8 payloads as JSON strings including quotes and escapes. The library counts non-UTF-8 data as raw bytes. A caller encoding binary data must also budget its actual wire representation.
 
-```text
-delivered.len() + drop_message_ids.len() = messages.len() + duplicate_message_ids.len()
-```
+For the library's JSON wrapper, add 26 bytes for field names and punctuation, the serialized frame, any extra fields including separators, the serialized payload and one final LF. Reject arithmetic overflow. The complete line may equal the limit. `check_complete_wire_frame` requires exactly one LF at the end and none inside. This helper checks length and delimiters only. Callers must enforce the selected profile separately.
 
-Delay here changes order only. This model measures neither elapsed time nor TCP recovery.
+### Worked example — why 15 bytes need 358
 
-## 7. Validator transport, failure and recovery
-
-### 7.1 Which traffic is sealed?
-
-`new-devnet-accounts` compiles `transport_session`. The frame selector also requires a readable stored genesis with a validator profile.
-The vote and certified-send paths select sessions when the frame limit differs from the legacy limit (`crates/node/src/transport_cli.rs:4554-4558`, `crates/node/src/transport_protocol.rs:1145-1162`, `crates/node/src/transport_runtime.rs:753-758`, `crates/node/src/transport_runtime.rs:5007-5020`).
-
-| Outbound request | Profile path | Source |
-| --- | --- | --- |
-| Prepare and Precommit | Sealed round session. The non-profile path signs the request over plain TCP. | `crates/node/src/transport_runtime.rs:5007-5065`, `crates/node/src/transport_runtime.rs:5844-5867` |
-| Certified batch | Seal for a next-height member. For an earlier certified height where a now-removed recipient was a member, send a signed plain request. Otherwise reject. Both paths allow 90 s for the apply reply. | `crates/node/src/transport_runtime.rs:753-852` |
-| Late attendance | Signed one-shot TCP by default. Optional sealed relay session (§7.4). | `crates/node/src/transport_runtime.rs:3315-3327`, `crates/node/src/transport_runtime.rs:3466-3494` |
-| History reads | Signed requests over reusable plain TCP, with request IDs in replies. | `crates/node/src/validator_catch_up.rs:87-97`, `crates/node/src/validator_catch_up.rs:246-296`, `crates/node/src/validator_catch_up.rs:319-376` |
-| Remote proposal, health, block-clock fields | Signed requests outside the sealed session. Health also signs the response. | `crates/node/src/transport_runtime.rs:5201-5235`, `crates/node/src/transport_runtime.rs:5371-5429`, `crates/node/src/transport_runtime.rs:3736-3760`, `crates/node/src/transport_runtime.rs:3813-3828` |
-| Validator-loop transaction shares and timeout messages | Signed envelope over plain TCP. | `crates/node/src/validator_loop.rs:440-503`, `crates/node/src/validator_loop.rs:548-571` |
-
-**Receiver boundary.** The sealed channel admits only vote, batch and late-vote relay requests.
-Each must omit envelope `auth` and name the session peer as sender and the local validator as recipient.
-Without a session these handlers require a valid signed envelope. Even `v2-only` restricts hello versions, without imposing encryption on all incoming requests
-(`crates/node/src/transport_runtime.rs:2667-2678`, `crates/node/src/transport_runtime.rs:686-702`, `crates/node/src/transport_protocol.rs:820-852`, `crates/node/src/transport_session.rs:140-148`).
-
-### 7.2 Authenticated ML-KEM-1024 sessions
-
-PR #568 (`1d01597dc`) introduced the profile session. PR #630 (`afbebdb09`) added vote-key authentication.
-`POSTFIAT_VALIDATOR_SESSION_HELLO` selects a local send and accept policy. Invalid values fail parsing (`crates/node/src/transport_session.rs:8-14`, `crates/node/src/transport_session.rs:109-148`).
-
-| Setting | Sends | Accepts | Key pinned for that handshake version |
-| --- | --- | --- | --- |
-| `v1` or unset | v1 | v1 and v2 | v1 pins the registered link key |
-| `v2` | v2 | v1 and v2 | v2 pins the epoch vote scheme and key |
-| `v2-only` | v2 | v2 | Same v2 pin |
-
-The hello and reply are JSON objects with exactly `schema`, `from`, `material` and `auth`. Unknown fields fail.
-The signed frame payload is the JSON tuple `(topic, topology_id, parent, material)` with standard Base64 material (`crates/node/src/transport_session.rs:42-90`, `crates/node/src/transport_session.rs:151-201`).
+Take `frames_and_verifies_payloads` from the Rust tests. Use chain `postfiat-local`, genesis `0123456789abcdef` repeated six times, version 1, sender `validator-0`, recipient `validator-1`, topic `batch_reference` and the 15 bytes `{"batch":"abc"}`. The payload hash and message ID, respectively, are
 
 ```text
-Initiator                                      Responder
-fresh ML-KEM-1024 key pair
-     signed hello (encapsulation key)  ──────> verify sender, encapsulate
-     verify peer, schema and signature <────── signed reply (ciphertext)
-decapsulate                                    derive directional keys
-     sealed request                    ──────> open, check sender and request
-     open reply                        <────── sealed answer or typed refusal
+83fbf2e3ae2a6103a4899f6cced370dcec92956186277a323936dedc5181ee7c974718fe77d5c0197262dc703503a033
+51acc4433ba6eeb73279e97fc99fba008140d4ae41ae82e9db75a918e5facf051014a2d9cd827d3ec445a7b44c800338
 ```
 
-1. **Hello.** Generate an ephemeral decapsulation key through `aws_lc_rs::kem` and export its public key. The parent is empty. The v1 topic is `postfiat-validator-session-mlkem1024-v1` and v2 uses `postfiat-validator-session-mldsa-v2` (`crates/node/src/transport_session.rs:8-11`, `crates/node/src/transport_session.rs:379-396`).
-2. **Reply.** Reject a self-hello or disallowed version, reconstruct and verify the frame, then import the key and encapsulate. Sign the ciphertext with the hello message ID as parent under `postfiat-validator-session-accept-v1` or `postfiat-validator-session-accept-v2` (`crates/node/src/transport_session.rs:319-368`).
-3. **Derivation.** The initiator requires the expected peer and matching reply schema, verifies the signature, then decapsulates. Both sides salt HKDF-SHA384 with SHA-384 of the **reply frame's message ID text**. The hello schema and `initiator` or `responder` label select distinct AES-256-GCM keys (`crates/node/src/transport_session.rs:397-424`, `crates/node/src/transport_session.rs:238-262`, `crates/node/src/transport_session.rs:209-219`).
-4. **AEAD records.** Each direction starts at zero. The implicit 12-byte nonce is four zero bytes followed by a big-endian `u64` counter with checked increment. Associated data is the hello schema. Append the 16-byte tag, Base64-encode and delimit by LF. Opening requires the expected counter, valid tag and UTF-8 (`crates/node/src/transport_session.rs:221-227`, `crates/node/src/transport_session.rs:277-317`, `crates/node/src/transport_session.rs:438-456`).
+The four internal quotes each need an escape. Two outer quotes bring the serialized payload to 21 bytes. With no extra fields the total is **26 + 310 + 21 + 1 = 358**. A 358-byte limit accepts it. A 357-byte limit rejects it. Changing `abc` to `abd` keeps the size but breaks the original hash. A real signed envelope needs additional space for authentication.
 
-**Reuse and failure.** The pool key comprises data directory, topology ID, local ID, peer ID, address and purpose (`Round` or `Relay`).
-The dialer takes the entry out during use and retains up to 128 idle entries. It replaces closed, exhausted or hour-old entries on reuse.
-It checks the pinned identity before sending. The receiver rechecks before and after local commit recovery
-(`crates/node/src/transport_runtime.rs:5871-5915`, `crates/node/src/transport_runtime.rs:5933-5991`, `crates/node/src/transport_runtime.rs:2454-2457`, `crates/node/src/transport_runtime.rs:2523-2534`, `crates/node/src/main_parts/cli_dispatch.rs:370`).
+## 4. Authenticate the sender
 
-A stale **cached** stream or changed peer key gets one fresh-session resend. Record authentication failure ends the exchange.
-The receiver can continue after a fully written content or busy-store refusal. A broken answer, invalid record or disallowed sealed schema ends the connection.
-Application checks must tolerate redelivery across sessions (`crates/node/src/transport_runtime.rs:5684-5719`, `crates/node/src/transport_runtime.rs:5940-5982`, `crates/node/src/transport_runtime.rs:2668-2678`, `crates/node/src/transport_runtime.rs:2722-2727`, `crates/node/src/transport_runtime.rs:2927-2932`, `crates/node/src/transport_runtime.rs:3148-3151`).
+### R5. Identify which traffic is protected
 
-### 7.3 Admission and resource limits
+A **signed envelope** is a request with a signature over its frame and network context. A **sealed session** encrypts and authenticates successive records after a signed exchange. The node selects the validator profile only with the `new-devnet-accounts` feature and a readable stored genesis containing a validator profile.
 
-PR #492 (`ed1ec35fb`) separates open connections, frame reads and active requests.
-The validator service resolves topology hosts once per pass, counts matching peers by canonical IP and splits **inbound** resources into two groups.
-IP classification grants capacity only. Authentication still follows §2 (`crates/node/src/transport_runtime.rs:1385-1403`, `crates/node/src/transport_runtime.rs:1504-1544`).
+| Outbound operation | Transport selected by the node |
+| --- | --- |
+| Prepare and Precommit vote requests | Profile nodes share a sealed round session. Legacy nodes sign requests over plain TCP. |
+| Certified batch delivery | Profile nodes seal for a member of the next block's roster. For a removed member, signed plain delivery is allowed only for an earlier certified height at which it was a member. Other out-of-roster deliveries fail. Legacy delivery uses a signed envelope. |
+| Late attendance vote | Signed one-shot TCP by default. `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session` requires registered profile links and a v2 hello. It uses a separate session with a five-second deadline including setup. Failure does not trigger a plain retry. |
+| History reads, health and remote proposals | Signed requests outside the sealed channel. History replies rely on request matching and block verification. |
 
-| Source group | Open sockets | Frame slots | Request slots | Caps per IP |
-| --- | ---: | ---: | ---: | --- |
-| Configured addresses | 240 | 14 | 14 | Proportional share below |
-| Other addresses | 16 | 2 | 2 | 4 sockets, 1 frame, 1 request |
+For vote, batch and attendance requests the receiver checks schema, topology, topic, destination and payload. Outside a session it requires envelope authentication. Inside a session it requires the authenticated peer as sender and rejects an extra envelope signature. Those three request types are the only ones the sealed handler accepts.
 
-For `m` matching peers among `n` topology entries, the share is `floor(group_limit * m / n)` clamped to `[1, group_limit]`.
-Cap it again at `32*m` sockets and `2*m` slots per pool (`4*m` slots when all peers share the address).
-Each group's request pool is also limited by `--max-connections`, the accepted-connection budget per pass. Refusals do not consume that budget
-(`crates/node/src/main_parts/cli_dispatch.rs:347-354`, `crates/node/src/transport_runtime.rs:2084-2108`, `crates/node/src/transport_runtime.rs:1399-1403`, `crates/node/src/transport_runtime.rs:1465-1472`).
+### R6. Verify the right key
 
-| Stage | Enforcement | Source |
+The signed bytes are the compact Serde JSON encoding of this array, with the structured frame as the last element.
+
+```text
+["postfiat-transport-auth-v1", topology_id, chain_id, genesis_hash, protocol_version, frame]
+```
+
+Require the authentication schema, signer equal to frame sender, matching registered algorithm and public key, and a valid signature in the indicated context. A signature context is a fixed byte string that distinguishes uses of a key.
+
+| Use | Key | Context |
 | --- | --- | --- |
-| Overflow | Best-effort nonblocking `connection` refusal on capacity or worker creation failure. At most 32 lingering refusals, aged out at 1 s on accept polling. | `crates/node/src/transport_runtime.rs:9-20`, `crates/node/src/transport_runtime.rs:1608-1631`, `crates/node/src/transport_runtime.rs:2217-2236`, `crates/node/src/main_parts/cli_dispatch.rs:396-401` |
-| First byte | Idle sockets hold no request permit. Ordinary wait is the smaller of 60 s and the configured timeout, with a 1 ms floor. A confirmed session gets 2 h. | `crates/node/src/main_parts/cli_dispatch.rs:359-365`, `crates/node/src/transport_runtime.rs:1834-1860`, `crates/node/src/transport_runtime.rs:2572-2602` |
-| Whole frame | After first-byte readiness, acquiring address and group frame permits and reading the line share one timeout clamped to 1–10,000 ms. Require LF and UTF-8. | `crates/node/src/transport_runtime.rs:2116-2120`, `crates/node/src/transport_runtime.rs:2585-2611`, `crates/node/src/transport_protocol.rs:1301-1347` |
-| Request | Hold frame permits until the complete request obtains address and group request slots. No FIFO guarantee. A pass ending drains admitted work. Shutdown can interrupt the wait. | `crates/node/src/transport_runtime.rs:2632-2661`, `crates/node/src/transport_runtime.rs:1633-1648` |
-| Answer | Release the held store lease before socket output. Writes have a separate timeout capped at 10 s and a 1 s progress window. Pass end bounds stalled reads at 2 s and socket drain at 10 s, with immediate writes still possible. | `crates/node/src/transport_runtime.rs:1929-1954`, `crates/node/src/transport_runtime.rs:1985-2003`, `crates/node/src/transport_runtime.rs:2064-2074`, `crates/node/src/transport_runtime.rs:2143-2194`, `crates/node/src/main_parts/cli_dispatch.rs:388-395` |
-| Accounting | 4,096 requests per connection including the hello and opened requests later refused. Retain at most 1,024 summaries and 1 MiB of serialized entries. Bound rejection kind/detail to 128/1,024 bytes. | `crates/node/src/main_parts/cli_dispatch.rs:402-403`, `crates/node/src/transport_runtime.rs:2550-2562`, `crates/node/src/transport_runtime.rs:2690-2699`, `crates/node/src/transport_cli.rs:762-799`, `crates/node/src/transport_protocol.rs:1511-1545` |
+| Legacy envelope | Registry ML-DSA-65 | `postfiat-l1-v2/transport-auth/v1` |
+| Profile envelope or v1 hello and reply | Registered SLH-DSA-SHA2-256s link key | `postfiat-l1-v2/validator-link-envelope/v1` |
+| v2 hello and reply | Vote key for the current signing epoch, normally ML-DSA-87 or the emergency scheme after retirement | `postfiat-l1-v2/transport-auth/v1` |
 
-**Byte limits.** `MAX_NODE_TRANSPORT_FRAME_BYTES` is 4 MiB. The profile limit is twice 64 MiB, or 128 MiB.
-A plain line's LF counts toward the read limit. For sealed plaintext limit `L`, the wire cap is `4 * ceil((L + 16) / 3) + 2` bytes.
-The dialer bounds the handshake exchange to 96 KiB. The listener checks hello length in `accept` **after** reading the ordinary bounded line.
-Topology and registry file reads have a separate 8 MiB cap
-(`crates/node/src/lib.rs:326`, `crates/node/src/transport_cli.rs:37`, `crates/types/src/validator_profile.rs:13-16`, `crates/node/src/transport_session.rs:277-298`, `crates/node/src/transport_session.rs:315-329`, `crates/node/src/transport_runtime.rs:2603-2611`, `crates/node/src/transport_runtime.rs:5910-5914`, `crates/node/src/transport_protocol.rs:15-64`).
+A signing epoch is the period for which a roster and key selection apply. Session lookup uses the next block's membership. History reads have a separate admission check so a reader can demonstrate a historical or authorized admission while catching up.
 
-**Schema pre-check.** PR #605 (`6c80e2206`) reads one complete JSON value without constructing a `serde_json::Value` tree.
-`json_top_level_fields` keeps requested scalars, taking the last repeated key. `StrictDiscard` validates skipped content.
-The schema must be a nonblank string of at most 128 bytes (`crates/node/src/transport_protocol.rs:1511`). Vote checks also extract proposal height, view and batch kind and validate embedded JSON.
-The typed parse can still allocate before signature verification. Serde private marker keys have a documented edge case
-(`crates/node/src/transport_protocol.rs:1554-1608`, `crates/node/src/transport_protocol.rs:1676-1719`, `crates/node/src/transport_protocol.rs:2251-2279`, `crates/node/src/transport_runtime.rs:4363-4379`).
+### R7. Establish and use a session
 
-**Persistence.** PR #662 (`fbbf809df`) separates idle time from frame time and configures TCP keepalive after 60 s, at 10 s intervals with three retries on Linux and macOS.
-PR #676 (`d301c9214`) grants the long idle window only when the first sealed request opens with an allowed schema. A signed hello alone keeps the ordinary timeout. Confirmation precedes application acceptance
-(`crates/node/src/main_parts/cli_dispatch.rs:365-384`, `crates/node/src/transport_runtime.rs:5763-5775`, `crates/node/src/transport_runtime.rs:2553-2557`, `crates/node/src/transport_runtime.rs:2667-2697`).
+`POSTFIAT_VALIDATOR_SESSION_HELLO` selects which signature exchange the dialer sends and the listener accepts. Unset or `v1` sends v1 and accepts both. `v2` sends v2 and accepts both. `v2-only` sends and accepts only v2. Other settings fail parsing. **This setting controls hello versions.** It leaves signed plain requests available.
 
-**Event logs.** PR #674 (`35ac3164b`) makes session setup logging best effort on both ends. A failed listener log write after sending the reply emits a warning and preserves the session.
-Opening the configured log at startup and writing ordinary vote events can still propagate errors (`crates/node/src/transport_runtime.rs:1353-1357`, `crates/node/src/transport_runtime.rs:2752-2788`, `crates/node/src/transport_runtime.rs:5916-5932`, `crates/node/src/transport_runtime.rs:2892-2908`).
+1. The initiator generates a fresh ML-KEM-1024 key pair. This algorithm lets the parties establish a shared secret. The initiator sends a signed hello carrying its public encapsulation key.
+2. The listener rejects a hello over 96 KiB, a self-hello or a disallowed version. It verifies R6, imports the key and returns a signed ciphertext. The initiator checks the expected peer, reply version and signature before recovering the secret.
+3. Each side derives two AES-256-GCM keys, one per direction. This keeps the first request and first response under different keys even though both counters start at zero.
+4. The listener confirms the session when it opens its first protected request with an allowed schema. Application processing can still refuse that request.
 
-### 7.4 Replay, liveness and catch-up
+**Exchange bytes.** Hello and reply each require exactly `schema`, `from`, `material` and `auth`. The signed frame uses the JSON array `[schema, topology_id, parent, material]` as payload. The hello parent is the empty string. The reply parent is the hello message ID. Material is standard Base64 of the public key or ciphertext, each 1,568 bytes before encoding.
 
-Sequence numbers protect records within one direction of one session. They cannot identify the same request freshly sealed after reconnect. Plain frames have deterministic IDs (§5).
-
-| Operation | Additional check | Source |
+| Version | Hello schema | Reply schema |
 | --- | --- | --- |
-| Health and proposal | Match the health nonce and request ID. Check proposed height and parent height, hash and state root against local state. | `crates/node/src/transport_protocol.rs:926-994`, `crates/node/src/transport_protocol.rs:2338-2359` |
-| Vote | Bind proposal height/view, phase and payload. Match the response route, message ID, hash and round. Persist Prepare and Precommit authorizations. | `crates/node/src/transport_protocol.rs:2273-2329`, `crates/node/src/transport_protocol.rs:2496-2521`, `crates/node/src/consensus_v2_store.rs:232-340` |
-| Certified delivery | Require a certificate. Check an `already_applied` claim against stored block, certificate and archived payload. Reject conflicts. | `crates/node/src/transport_protocol.rs:2065-2071`, `crates/node/src/transport_protocol.rs:2845-2907`, `crates/node/src/transport_protocol.rs:2943-2961` |
-| Transaction sharing | Queue up to 16 share messages per peer (up to 256 entries each), 64 timeout votes and four certificates. Track up to 16,384 received transaction IDs to suppress repeated forwarding. | `crates/node/src/validator_loop.rs:89-93`, `crates/node/src/validator_loop.rs:109`, `crates/node/src/validator_loop.rs:583-638`, `crates/node/src/validator_loop.rs:912-913`, `crates/node/src/validator_loop.rs:1917-1926` |
+| v1 | `postfiat-validator-session-mlkem1024-v1` | `postfiat-validator-session-accept-v1` |
+| v2 | `postfiat-validator-session-mldsa-v2` | `postfiat-validator-session-accept-v2` |
 
-**Vote deadlines.** Early-quorum phases default to 20 s each. Parallel client workers request votes. Retry pauses respect the remaining phase time, with floors of 1 s for connection refusals and 50 ms for retryable vote refusals.
-A recorded conflicting vote is final. All-votes rounds use configured retry budgets and timeouts. The validator loop scales timeouts by view
-(`crates/node/src/transport_runtime.rs:6183-6260`, `crates/node/src/transport_runtime.rs:6412-6431`, `crates/node/src/transport_runtime.rs:7628-7646`, `crates/node/src/validator_loop.rs:175-200`).
+**Record bytes.** Apply HKDF-SHA384 to the 32-byte shared secret with SHA-384 of the reply message ID **text** as salt. The expansion input is the hello schema followed by `initiator` or `responder` for the sending direction. Use the hello schema as authenticated associated data. The 12-byte nonce consists of four zero bytes and the direction's unsigned 64-bit big-endian counter. Increment with overflow checking. The nonce is implicit.
 
-**Attendance.** After apply, a validator can send its own signed attendance vote concurrently to other topology peers.
-PR #677 (`bdbb11942`) adds `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session` alongside the `one-shot` default (2 s timeout).
-Session mode requires profile links and `v2` or `v2-only`. It reuses or opens a **separate relay session** with a 5 s deadline including setup and one in-flight relay per data directory and target.
-A failed session relay has no plaintext fallback
-(`crates/node/src/transport_cli.rs:27`, `crates/node/src/transport_runtime.rs:3311-3327`, `crates/node/src/transport_runtime.rs:3355-3395`, `crates/node/src/transport_runtime.rs:3484-3556`, `crates/node/src/transport_runtime.rs:3588-3640`).
+Append the 16-byte authentication tag to the ciphertext, encode in standard Base64 and end the line with LF. For plaintext limit L, the read cap is `4 × ceil((L + 16) / 3) + 2` bytes. The receiver enforces the decoded limit, authenticates with the next expected counter and requires UTF-8. Repeating record zero when the receiver expects one fails authentication and closes the session.
 
-The receiver accepts 1–64 votes, all from the sender. It skips occupied `(height, validator)` slots before charging the 600-vote per-sender minute budget and verifying signatures.
-The acknowledgement reports received and admitted counts. The sender checks its schema and node ID but does not compare the echoed request ID
-(`crates/node/src/transport_runtime.rs:3421-3429`, `crates/node/src/transport_protocol.rs:820-852`, `crates/node/src/block_clock.rs:40-42`, `crates/node/src/block_clock.rs:1014-1089`, `crates/node/src/transport_runtime.rs:3225-3242`).
+## 5. Bound work at the listener
 
-**Catch-up.** The worker rotates through peers and reuses a plain connection for up to 4,000 requests. It caps read timeouts at 60 s. Failed reads across a pass or a busy local store can trigger up to 30 retries at 2 s intervals.
-The server authenticates requests before checking ±120 s skew, a 65,536-entry nonce history and a per-sender bucket of one request/s with burst eight.
-One serving slot rests 600 ms between reads (`crates/node/src/validator_catch_up.rs:37-68`, `crates/node/src/validator_catch_up.rs:315-336`, `crates/node/src/validator_catch_up.rs:609-632`, `crates/node/src/validator_catch_up.rs:647-700`, `crates/node/src/validator_catch_up.rs:733-755`, `crates/node/src/validator_catch_up.rs:1148-1169`, `crates/node/src/validator_catch_up.rs:1235-1259`, `crates/node/src/validator_catch_up.rs:1353-1381`).
+### R8. Account for sockets, reads and requests separately
 
-A profile history reader can prove a genesis or historical admission binding, or present a verifiable council admission. The server still checks the topology route.
-The reply echoes the request ID without a transport signature. Catch-up checks the domain and reconstructs each block certificate before applying the batch
-(`crates/node/src/transport_protocol.rs:113-139`, `crates/node/src/validator_catch_up.rs:717-747`, `crates/node/src/validator_catch_up.rs:87-97`, `crates/node/src/validator_catch_up.rs:372-378`, `crates/node/src/rpc_cli.rs:5403`, `crates/node/src/rpc_cli.rs:5529-5550`).
+An idle socket occupies a connection. Reading a line needs a frame slot. Processing a complete request needs a request slot until the answer is written. The listener resolves configured hosts once per service pass and groups sources by canonical IP. An address match allocates capacity only.
 
-PR #613 (`6b2cf0c4f`) also covers local apply failure when local apply precedes certified delivery. The proposer attempts delivery to peers before returning the error so catch-up can recover the block if a peer stores it (`crates/node/src/transport_runtime.rs:8094-8134`).
+| Source | Open sockets | Concurrent frame reads | Concurrent requests |
+| --- | ---: | ---: | ---: |
+| Configured addresses together | 240 | 14 | 14 |
+| All other addresses together | 16 | 2 | 2 |
+| One other address | 4 | 1 | 1 |
 
-### 7.5 Vote processing, proposal staging and RPC limits
+For an address matching m of n topology entries, start with `floor(group limit × m / n)`, clamped between one and the group limit. Cap sockets at 32m and each slot pool at 2m, or 4m when all entries share the address. For one match among seven, the address gets at most min(34, 32) = 32 sockets and two slots in each pool. The pass's `--max-connections` also caps each group's request pool.
 
-- **Activation and storage.** PR #547 (`26e68ab6f`) gates compact vote evidence by height (`crates/node/src/transport_runtime.rs:4798-4846`). PR #587 (`8082f8a40`) puts the keyed-ledger publication check after lease acquisition for requests that take a store lease (`crates/node/src/transport_runtime.rs:2429-2472`).
-- **Vote policy.** Fresh embedded batches above 3,000,000 bytes including JSON escaping require a verified Precommit or high-QC reproposal exemption. PR #672 (`84a71dad5`) lets profile Precommit reuse a verified Prepare lock, with full validation on a miss. Late Prepare responders can still receive a Precommit request during the phase (`crates/node/src/lib.rs:325`, `crates/node/src/transport_runtime.rs:3869-3880`, `crates/node/src/transport_runtime.rs:4410-4445`, `crates/node/src/transport_runtime.rs:4552-4593`, `crates/node/src/transport_runtime.rs:6545-6560`).
-- **Proposal files.** PR #654 (`59e7e8891`) gives each `proposal-requests/` directory a message ID, PID and sequence. Removal on drop is best effort. At 1,024 real directories the sweep skips live owners and removes leftovers at least 600 s old. If still full, admission fails (`crates/node/src/transport_cli.rs:38`, `crates/node/src/transport_runtime.rs:3975-3981`, `crates/node/src/transport_runtime.rs:4015-4053`, `crates/node/src/transport_runtime.rs:4077-4107`).
-- **FastPay RPC v2.** PR #654 limits this TLS listener to 128 connections, 16 per IP. A guard holds the slot across the 5 s handshake deadline. The idle read timeout of at least 300 s applies only after success (`crates/node/src/fastpay_rpc_v2.rs:41-48`, `crates/node/src/fastpay_rpc_v2.rs:1640-1697`). Validator sessions use the independent limits in §7.3.
+An ordinary idle connection waits at most 60 seconds, subject to the configured timeout and a 1 ms floor. Only a confirmed session gets the two-hour idle window. Once data arrives, the frame permit wait and read share a timeout clamped to 1–10,000 ms. The hello's 96 KiB check runs after the listener reads the bounded line. A connection handles at most 4,096 requests including the hello and opened requests later refused.
 
-## 8. Tests and proof boundaries
+These limits bound concurrency. They provide no priority among topics, and some typed parsing precedes signature verification. A peer's ability to consume a slot does not imply that a vote will arrive before its deadline.
 
-| Evidence | Coverage | Source |
+## 6. Recover after a lost reply
+
+### R9. Check application state before treating a retry as success
+
+The dialer separates round and relay sessions by purpose, data directory, topology ID, local and peer IDs and address. On reuse it replaces closed, exhausted or hour-old sessions. It rechecks the peer key. A stale cached stream or changed key permits one resend on a fresh session. Record authentication failure ends the exchange.
+
+Suppose the receiver commits block 42 and the reply is lost. The fresh session starts at counter zero. Its record is valid even if the application request repeats. Which evidence matters now depends on the operation.
+
+| Operation | Repeat handling |
+| --- | --- |
+| Vote | The persisted vote authorization constrains a second request for that phase. A new connection cannot erase a conflicting vote. |
+| Certified batch | To return `already_applied`, compare against the stored block at 42, its certification and archived payload. A conflicting block fails even if the local tip is already 43. A differing consensus-v2 certificate for the same block requires independent verification. |
+| Missing history | The catch-up worker pulls through signed plain requests. The server enforces ±120 seconds of clock skew, remembers up to 65,536 nonces and permits one request per second per sender with burst eight. The reader checks the reply ID and verifies the chain and certificates before applying history. |
+
+### R10. Reproduce delivery order offline
+
+`apply_fault_plan` accepts distinct nonblank message IDs. Each drop, duplicate or delay list must contain distinct known IDs. Drop cannot overlap either other list. Duplicate and delay may overlap. Visit input order, omit drops and put each surviving message in the immediate or delayed list. Place a second copy beside its original. Append delayed messages last.
+
+For input A, B, C, D, drop C and both delay and duplicate B. The result is **A, D, B, B**. Delivered count plus drops equals input count plus duplicates (4 + 1 = 4 + 1). Asking to drop B as well rejects the plan. Delay models ordering only. It cannot predict elapsed time or recovery on a real link.
+
+## 7. Rule → code → test
+
+Run `cargo test --locked -p postfiat-network --lib` for the pure examples. Node tests cover different boundaries. Paths in the table are relative to `crates/`. A test in the implementation file is marked “same file”.
+
+| Rules | Implementation | Regression case |
 | --- | --- | --- |
-| Pure Rust | Nine unit tests for construction, rejection, domain binding and fault plans plus four frame boundary tests (`crates/network/src/lib.rs:915-1044`). Seeded `network-frame` and `network-faults` targets run under the 256-iteration CI command. | `crates/network/src/lib.rs:666-895`, `crates/fuzz_harness/src/main.rs:153-154`, `crates/fuzz_harness/src/main.rs:2173-2231`, `.github/workflows/rust-ci.yml:460-461` |
-| Admission and parsing | Idle slots, open cap, frame deadlines, summary budget and schema parity with a documented marker-key exception | `crates/node/src/transport_runtime_tests.rs:906-968`, `crates/node/src/transport_runtime_tests.rs:1148`, `crates/node/src/transport_runtime_tests.rs:1556`, `crates/node/src/transport_runtime_tests.rs:2608-2868` |
-| Sessions | Direction, counter, transcript, idle gating, log failures, rotation, removal, corruption, relay isolation and hello versions | `crates/node/src/transport_session.rs:543-565`, `crates/node/src/transport_runtime_tests.rs:3542-3842`, `crates/node/src/transport_runtime_tests.rs:4311-4350`, `crates/node/src/transport_runtime_tests.rs:4443-4569`, `crates/node/src/transport_runtime_tests.rs:5158-5362` |
+| R1–R2 | `network/src/lib.rs` · `topology_from_hosts`, `topology_with_peers` | Same file · `remote_topology_rejects_bad_hosts_and_same_host_port_collisions` |
+| R3 | `network/src/lib.rs` · `frame_message`, `verify_message_payload` | Same file · `frames_and_verifies_payloads`, `payload_hash_commits_to_chain_domain` |
+| R4 | `network/src/lib.rs` · `check_message_bounds`, `serialized_wire_frame_len` | Same file · `exact_wire_edges`, `legacy_cannot_select_root_limit`, `exact_escaping_and_spoofed_lengths` |
+| R5–R6 | `node/src/transport_protocol.rs` · `validate_transport_late_vote_relay`, `validate_session_auth` | `node/src/transport_runtime_tests.rs` · `a_session_relay_that_carries_auth_is_refused`, `a_v2_hello_needs_the_senders_vote_key` |
+| R7 | `node/src/transport_session.rs` · `initiate`, `accept`, `Session::open` | Same file · `directional_records_bind_sequence_and_transcript` |
+| R8 | `node/src/transport_runtime.rs` · `transport_address_limits`, `handle_transport_validator_connection` | `node/src/transport_runtime_tests.rs` · `transport_limits_address_share_and_frame_time`, `idle_open_connections_leave_request_slots_free` |
+| R9 | `node/src/transport_runtime.rs` · `profile_session_exchange`, `node/src/transport_protocol.rs` · `transport_already_applied_ack` | `node/src/transport_runtime_tests.rs` · `a_changed_peer_key_reopens_the_session_and_the_request_succeeds`, `node/src/transport_protocol.rs` · `transport_duplicate_certified_batch_rejects_conflicting_height` |
+| R10 | `network/src/lib.rs` · `apply_fault_plan` | Same file · `fault_plan_drops_duplicates_and_delays_messages`, `fault_plan_rejects_unknown_conflicting_and_duplicate_ids` |
 
-### Lean model provenance
-
-`formal/lean/network-framing/` is absent from the `db159c4e1` tree. The separate model at `1126b733b` predates the bounded frame helpers. Its historical results do not cover those checks.
-Only the citations in this subsection refer to that revision, relative to the model directory.
-`lean-check.toml:1-105` lists `network_framing_check` and pins **34 theorem statements** (20 public, 14 private) and **66 definitions**.
-
-| Model | Public / private | Representative theorems |
-| --- | ---: | --- |
-| `NetworkFraming/Topology.lean:83-313` | 7 / 2 | `buildPeers_local_ports`, `buildPeers_nodup_host_ports`, `buildPeers_ports_in_u16` |
-| `NetworkFraming/Framing.lean:91-156` | 6 / 0 | `invalid_domain_rejected_by_verify`, `frame_verify_roundtrip`, `verify_binds_domain_and_payload`, `verify_rejects_cross_domain_or_tampered_payload` |
-| `NetworkFraming/FaultPlan.lean:113-468` | 7 / 12 | `applyFaultPlan_delayed_partition`, `applyFaultPlan_exact_multiplicity`, `applyFaultPlan_length_conservation` |
-
-The domain-binding theorems assume `HashModel.EqualLenPayloadHashInjective` for the combined encoding and hash (`NetworkFraming/Framing.lean:47-61`, `NetworkFraming/Framing.lean:133-156`).
-The hand-written model abstracts text encoding and omits host parsing, endpoint sorting, authentication and socket behavior. It supplies no mechanical Rust equivalence or transport proof (`README.md:27-71`).
-
-## 9. Academic Conformance & Intentional Design Divergences
-
-### 9.1 NIST FIPS 203 and SP 800-227
-
-[FIPS 203 §§6–8](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) specifies the KEM. Peer signatures, transcript binding, record encryption and rollout policy are protocol choices (§7.2).
-Using ML-KEM-1024 keeps key establishment in category 5 alongside the active ML-DSA-87 vote suite. The larger exchange is amortized across requests.
-SHA3-384 binds network content. HKDF uses SHA-384. Neither the digest width nor the suite selection establishes a security rating for the entire protocol.
-
-| Primitive | Byte sizes before encoding | Evidence |
-| --- | --- | --- |
-| ML-KEM-1024 | Encapsulation key 1,568, expanded decapsulation key 3,168, ciphertext 1,568, shared secret 32. Only the public key and ciphertext travel as handshake material. | [FIPS 203 Table 3](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf#page=48), `crates/node/src/transport_session.rs:345-357`, `crates/node/src/transport_session.rs:381-415` |
-| ML-DSA-87 / ML-DSA-65 | Public key, private key, signature respectively 2,592 / 4,896 / 4,627 and 1,952 / 4,032 / 3,309. The legacy suite is category 3. | [FIPS 204](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf), `crates/crypto_provider/src/signature/tests.rs:27-49` |
-| SLH-DSA-SHA2-256s | Public key 64, private key 128, signature 29,792 | `crates/types/src/validator_profile.rs:225`, `crates/crypto_provider/src/signature/tests.rs:52-56` |
-
-**Address validation.** PR #666 (`ca25d7d93`) added `validate_ml_kem_1024_ek` on PQ address encode and decode.
-For a 1,568-byte key it unpacks two 12-bit coefficients per three bytes over the first 1,536 bytes and rejects any coefficient ≥ 3,329. The final 32-byte seed is unrestricted.
-Both native and WASM wallet wrappers use that path (`crates/types/src/pq_address.rs:5-23`, `crates/types/src/pq_address.rs:37-65`, `crates/types/src/pq_address.rs:94-174`, `crates/privacy_binius_wallet/src/keys.rs:70-75`, `crates/wallet_wasm/src/lib.rs:1161-1191`).
-
-**Validator boundary.** The handshake calls `aws-lc-rs` 1.18.2 directly. It generates the private key locally and passes the decoded peer key and ciphertext to the provider.
-The address helper never runs on this path. No separate Rust decapsulation-key hash check appears here (`crates/node/Cargo.toml:73`, `crates/node/src/transport_session.rs:341-347`, `crates/node/src/transport_session.rs:381-415`).
-FIPS 203 §7.3 requires the expected ciphertext and expanded key lengths and a match between the stored hash and SHA3-256 of the embedded encapsulation key. Algorithm 18 separately specifies implicit rejection for a ciphertext that fails re-encryption comparison.
-The Rust call sites alone establish neither provider-level validation nor FIPS certification.
-
-Successful authenticated encryption can demonstrate key possession under [SP 800-227 §4.4](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-227.pdf).
-The first sealed request supplies that evidence to the listener. A signed hello by itself cannot. Fixed parameters avoid a suite-selection exchange. Dual acceptance permits a staged signature migration, while incompatible KEM or chain-version changes still require coordination (§§4.3, 7.2–7.3).
-
-### 9.2 GossipSub — explicit peering and bounded committees
-
-[Vyzovitis et al., §§4.1.2–6.5](https://arxiv.org/pdf/2007.02754) describe explicit peering outside the mesh as well as a scored mesh with target degree `D=8`.
-The explicit-peering analogy fits institutional validators with known counterparties. Direct vote requests take one application hop. With more than eight counterparties a degree-eight mesh can require intermediaries, adding latency to quorum collection.
-Keeping the peer list explicit also avoids selecting consensus relays from a population of untrusted identities.
-
-**Committee size matters.** Six nodes appear in a delivery test. The roster digest accepts 1–35 sorted IDs. Neither number defines the active root-profile range.
-PR #604 (`ce065d2b1`) caps active validators at **7 before compact recovery and 25 from activation**. Genesis uses height 1 and admissions use their effective height
-(`crates/node/src/transport_protocol.rs:5429-5443`, `crates/types/src/validator_profile.rs:311-326`, `crates/types/src/validator_profile.rs:443-449`, `crates/types/src/fastpay_recovery_types.rs:57-82`, `crates/types/src/fastpay_recovery_types.rs:106-126`, `crates/types/src/validator_profile/changes.rs:434-444`).
-
-**Cost and recovery.** Sending to all other members costs `n - 1` sends per origin and `n(n - 1)` if everyone broadcasts once. The attendance loop illustrates this cost (`crates/node/src/transport_runtime.rs:3615-3634`).
-Direct retries repeat requests and history pulls recover certified blocks. Neither provides a sliding `mcache` or `IHAVE/IWANT` repair for missed pushes. Governed membership keeps transient WAN loss from changing voting rights. It leaves room for local resource controls against repeated misbehavior (G-M8).
-The address limits in §7.3 protect inbound capacity. They supply neither the paper’s P6 collocation penalty nor a reserved `D_out` outbound mesh quota. Separate relay connections reduce contention without providing per-topic bandwidth guarantees (G-M9).
-
-**Observers.** PR #671 (`7b85ac7c5`) routes eligible wallet reads round-robin to configured non-voting `RPC_READ_REPLICAS` and falls back to validators on transport failure, malformed replies or specified declines.
-This offloads committed-state reads. It supplies neither block subscriptions nor public peer discovery (`wallet-proxy/rpc-routing.js:1643-1667`, `wallet-proxy/rpc-routing.js:1695-1724`, `wallet-proxy/rpc-routing.js:1773-1785`).
-
-### 9.3 Kademlia — governed membership and configured endpoints
-
-[Maymounkov and Mazières, IPTPS 2002, §§2–4](https://cs.nyu.edu/~anirudh/CSCI-GA.2620-001/papers/kademlia.pdf) use 160-bit IDs, XOR distance, k-buckets and parallel lookup to find contacts under churn.
-For an authority-validated L1, proximity to a random ID provides no evidence of voting authority. The node starts from configured endpoints and joins them to the height-specific active set (§4.3).
-This is consistent with Cobalt's separate construction of a signature committee from registered keys and its rejection of unknown senders (`crates/consensus_cobalt/src/core_types.rs:490-505`, `crates/consensus_cobalt/src/core_types.rs:545-563`).
-
-Omitting permissionless XOR-DHT bootstrap via `FIND_NODE` and contact replacement removes that route for Sybil or eclipse attacks. It cannot prevent isolation through bad provisioning, DNS failure or a network partition.
-A validator can rotate its vote key without changing its ID. An endpoint move still requires compatible topology data.
-Parallel vote workers, keepalive and bounded retries address slow contacts without evicting authorities. The validator loop also has 64-job per-peer outbound queues that drop work when full (`crates/node/src/validator_loop.rs:110`, `crates/node/src/validator_loop.rs:1154-1210`). No stale-contact cache discovers alternate endpoints.
-
-## 10. Open Code Gaps
-
-M denotes a safety, availability or verification concern. L denotes a host or port policy issue. These are source-level limitations, without a live severity assessment.
-
-| ID | Remaining limitation at `db159c4e1` | Evidence and verification needed |
-| --- | --- | --- |
-| G-M1 | The raw framing API permits blank sender/topic. Bounded calls reject empty fields but do not disambiguate LF or the `*` sentinel. | `crates/network/src/lib.rs:461-474`, `crates/network/src/lib.rs:525-543`. Test canonical routing separately from equal-length payload binding. |
-| G-M2 | No `NetworkTopology::validate` on load. Duplicate IDs can shadow later entries. Local status checks do not recompute the ID or check all ports. | `crates/network/src/lib.rs:26-39`, `crates/node/src/transport_protocol.rs:51-55`, `crates/node/src/transport_protocol.rs:1914-1934`. Test tampered files. |
-| G-M3 / G-M4 | No direct crate test for port overflow or duplicate-plus-delay overlap, and no dedicated topology fuzz target. | `crates/network/src/lib.rs:666-895`, `crates/fuzz_harness/src/main.rs:180-181`. Exercise boundary ports, overlapping plans and host aliases. |
-| G-M5 | No pinned-baseline networking Lean package or Rust equivalence check. | §8. Compare concrete Rust preimages and delivery vectors before extending proof claims. |
-| G-M6 | Checks vary by handler. Typed parsing can precede authentication. Attendance acknowledgements lack a request-ID check (§7.4). | `crates/node/src/transport_runtime.rs:487-496`, `crates/node/src/transport_runtime.rs:4363-4379`, `crates/node/src/transport_protocol.rs:1581-1598`. Check every handler against both sender paths where applicable. |
-| G-M7 | Positional labels and endpoint-bound signatures complicate onboarding, failover and rolling changes. No signed endpoint exchange or chain-version negotiation. | §§4.3, 7.2. Test reorder, rotation and mixed topology IDs independently. |
-| G-M8 | No persistent P3a/P3b delivery or P4 invalid-message score, PRUNE cooldown, general per-peer reconnect backoff or pre-verification message-ID cache. Repeated requests can consume verification work. | §§7.3–7.4. Separate retry floors, per-operation deduplication and address quotas from behavioral controls. |
-| G-M9 | Inbound quotas do not reserve outbound capacity or enforce IP diversity. The cited controls and tests establish no general per-topic bandwidth guarantee or Byzantine WAN p99 bound. | §§7.3–8. Measure delay, jitter, loss, omissions and duplicate traffic against phase deadlines under load. |
-| G-M10 | Cleartext paths expose contents. Sealed paths still expose handshake identities, sizes and timing. No negotiated KEM upgrade. | §§7.1–7.2. Check confidentiality per request type and rollout mode. |
-| G-M11 | Provider validation and key lifecycle assurance remain outside the cited Rust evidence. | §9.1. Check [NIST errata](https://csrc.nist.gov/pubs/fips/203/final), key checks, randomness, constant-time implicit rejection and secret disposal before claiming conformance. |
-| G-L1 / G-L2 | Raw host comparison admits equivalent spellings. Port zero is allowed. | `crates/network/src/lib.rs:124-153`, `crates/network/src/lib.rs:183-213`. Test canonical IP/DNS forms and define the zero-port policy. |
-
-## Framing and authentication are separate decisions
-
-`crates/network/src/lib.rs` now exposes both the original hash functions and
-bounded entry points. A caller choosing `frame_message_for_profile` or
-`verify_message_payload_for_profile` supplies a profile and budget. Check the
-complete serialized length as well as the payload.
-
-| Layer | Acceptance condition | What remains outside it |
-| --- | --- | --- |
-| `check_frame_limit_for_profile` | Positive limit no greater than `MAX_LEGACY_NETWORK_FRAME_BYTES` (4 MiB) or `MAX_PROFILE_NETWORK_FRAME_BYTES` (128 MiB) | Selection of the authorized profile |
-| `check_message_bounds` | Chain ID at most 256 bytes, sender, topic and present recipient each 1–255 bytes, matching payload length, bounded JSON escaping for text | A sender identity proof or a unique encoding of arbitrary routing strings |
-| `check_frame_component_budget`, `check_complete_wire_frame` | Count prefix, envelope, serialized payload and final LF with checked sums. The complete line has exactly one LF at the end and may equal the limit. | Deduplication, bandwidth fairness and per-topic CPU quotas |
-
-`frame_bounds_tests::exact_wire_edges` checks the boundary and malformed delimiters.
-**SPEC ONLY / NOT YET IMPLEMENTED** — a general peer discovery service, a scored gossip mesh and authenticated endpoint replacement.
-
-The unbounded primitives and a topology read do not acquire those checks by
-construction. Similarly, `accept` in `crates/node/src/transport_session.rs` limits
-the hello to 96 KiB, verifies its signature, imports the encapsulation key through
-the provider and encapsulates. A successful provider call establishes neither
-independent validation of the provider's internal checks nor erasure of every copy
-of ephemeral material. `a_changed_peer_key_reopens_the_session_and_the_request_succeeds`
-in `crates/node/src/transport_runtime_tests.rs` exercises a key change within a
-configured peer relationship. It does not exercise endpoint discovery during a partition.
+The references below mark the limits of these results. Scored gossip [1] and automatic contact discovery [2] are **SPEC ONLY** comparisons. The session delegates key import and decapsulation to `aws_lc_rs::kem`. The Rust calls alone cannot establish provider validation, secret erasure or certification under [3].
 
 ## Appendix: Academic Literature & Standards
 

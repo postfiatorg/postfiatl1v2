@@ -128,10 +128,10 @@ def test_prompt_v1_hash_is_pinned_in_package_spec_and_plan():
     assert digest in SPEC.read_text() and digest in PLAN.read_text()
 
 
-def test_locked_spec_text_is_unchanged_above_the_decisions_appendix():
-    raw = SPEC.read_bytes()
-    locked = raw[: raw.index(b"\n## Appendix A. Decisions of 2026-10-23")]
-    assert hashlib.sha256(locked).hexdigest() == LOCKED_SPEC_SHA256
+def test_locked_spec_text_is_unchanged_and_linked_from_current_reference():
+    locked = pl.REPO / "docs/archive/identity-flag-pipeline-20261023.md"
+    assert hashlib.sha256(locked.read_bytes()).hexdigest() == LOCKED_SPEC_SHA256
+    assert f"](../archive/{locked.name})" in SPEC.read_text()
 
 
 def test_prompt_asks_the_two_questions_and_never_the_legitimacy_prompt():
