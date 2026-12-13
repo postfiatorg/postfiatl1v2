@@ -1708,6 +1708,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         9,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: faucet_key.address.clone(),
             submitter: faucet_key.address.clone(),
             asset_id: asset_0.asset_id.clone(),

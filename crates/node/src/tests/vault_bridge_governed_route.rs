@@ -2853,6 +2853,7 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             1,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset.asset_id.clone(),

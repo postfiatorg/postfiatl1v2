@@ -251,6 +251,8 @@ enum PacketCommand {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PacketTemplateV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_provenance: Vec<postfiat_types::NavSourceEvidenceV1>,
     schema: String,
     issuer: String,
     submitter: String,
@@ -831,6 +833,7 @@ fn prepare_packet_template(
     .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(nav_per_unit != 0, "derived NAV per unit is zero");
     let mut template = PacketTemplateV1 {
+        source_provenance: Vec::new(),
         schema: "postfiat.reserve_packet_template.v2".to_string(),
         issuer,
         submitter,
@@ -965,6 +968,7 @@ fn build_packet_operation(
         );
     }
     Ok(NavReserveSubmitOperation {
+        source_provenance: template.source_provenance,
         issuer: template.issuer,
         submitter: template.submitter,
         asset_id: values.nav_asset_id.clone(),
@@ -1277,6 +1281,7 @@ mod tests {
 
     fn packet_template(source_root: String) -> PacketTemplateV1 {
         PacketTemplateV1 {
+            source_provenance: Vec::new(),
             schema: "postfiat.reserve_packet_template.v1".to_string(),
             issuer: "pf1111111111111111111111111111111111111111".to_string(),
             submitter: "pf2222222222222222222222222222222222222222".to_string(),
@@ -1301,6 +1306,34 @@ mod tests {
             .expect("proof-only packet operation");
         assert_eq!(operation.source_root, values.source_observation_root);
         assert_eq!(operation.verified_net_assets, values.verified_net_assets);
+    }
+
+    #[test]
+    fn packet_builder_carries_source_evidence_from_template() {
+        let (values, bytes) = qualified_public_values();
+        let mut template = packet_template(values.source_observation_root.clone());
+        let evidence = postfiat_types::NavSourceEvidenceV1 {
+            tls_server_name: "custodian.example".into(),
+            query_template_hash: "aa".repeat(48),
+            response_context: "{}".into(),
+            timestamp: values.observation_not_after,
+            reserve_value: values.verified_net_assets,
+            signatures: vec![postfiat_types::NavSourceSignatureV1 {
+                key_index: 0,
+                transcript_hash: None,
+                signature: "ab".repeat(64),
+            }],
+        };
+        template.source_provenance.push(evidence.clone());
+        let json = serde_json::to_vec(&template).unwrap();
+        let op = build_packet_operation(
+            serde_json::from_slice(&json).unwrap(),
+            &values,
+            vec![1],
+            bytes,
+        )
+        .unwrap();
+        assert_eq!(op.source_provenance, vec![evidence]);
     }
 
     #[test]

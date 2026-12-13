@@ -4,14 +4,14 @@
 
 **How many shares may the vault issue against a finalized price?** Start with the inventory already issued. Then account for every subscription and redemption since the price observation. A second order in the same block can fail even when the first succeeded at exactly the same price.
 
-This is a **CODE** reference for the SP1 NAV reserve profile with the subscription overlay active at revision `384b0bf2c`. The overlay is the ledger's adjustment for eligible backing outside the proof's base observation. A **packet** proposes a price and supply for one valuation period, or epoch. A **snapshot** freezes the evidence and counters used to check that packet.
+This is a **CODE** reference for the SP1 NAV reserve profile with the subscription overlay active. The overlay is the ledger's adjustment for eligible backing outside the proof's base observation. A **packet** proposes a price and supply for one valuation period, or epoch. A **snapshot** freezes the evidence and counters used to check that packet.
 
 The guarantee is local. For covered writes the executor bounds issued inventory by authorized supply, checks the rounded claim against available value and limits the amount of activity permitted at one price. This assumes authenticated ledger history, the intended proof program, correct asset definitions and the complete inventory supplied to execution.
 
 | Question | Boundary |
 | --- | --- |
 | Is a particular deployment enforcing this? | No **LIVE** claim. Read genesis, effective rules, profile and packet at the execution height. Historical blocks can use different arithmetic. |
-| Does a proof establish economic solvency? | It authenticates the specified calculation. Omitted debts, stale market marks within the allowed window and collateral pledged to unrelated issuers can escape these checks. |
+| Does a proof establish economic solvency? | It authenticates the specified calculation. Omitted debts, stale market marks within the allowed window and pledges outside the governed account registry can escape these checks. |
 | Can a holder always redeem? | A recorded claim can outlive its price. Paying it still needs eligible settlement assets, evidence and capacity. Universal self-service exit and a global proof of creditor inclusion are **SPEC ONLY**. |
 
 A quote should identify the asset, epoch, packet hash, units, route, proposed amount, minimum proceeds and height. Recompute against the state immediately preceding execution. Never release funds on the strength of a quote.
@@ -56,6 +56,15 @@ The table follows `NavReservePublicValuesV1::encode`. Integers are big-endian. R
 | 440–583 | Quantity trust, valuation trust and disclosure roots, 48 bytes each |
 
 Require 1–64 sources. Each count triple must sum to the source count. Gross less liabilities must equal verified net assets R, as must the three value portions together. Match all six identifiers, scale, epoch, permitted observation span and age. The valuation trust root must match the packet attestor root. If controlled sources are forbidden, both controlled counts and controlled value must be zero.
+
+**N4a. Authenticate each source.** An empty genesis `nav_reserve_routes` preserves legacy submission and signing bytes. With routes configured, every SP1 NAV reserve submission requires the active overlay and a route pinning its asset and proof profile. An issuer cannot switch a pinned asset to a weaker profile. Genesis rejects duplicate asset IDs and any repeated 48-byte account commitment across all sources and issuers. Use one stable custodian account digest independent of issuer, signing key, server alias and epoch.
+
+Supply one `source_provenance` entry per source in route order. Reject controlled counts or value. The checked sum of signed net values must equal R before adding O.
+
+1. Match the exact lowercase TLS server name and governed query template hash. The template fixes endpoint, account, valuation unit and observation parameters. The timestamp is a block height within [b, c], at most `max_age_blocks` old at t.
+2. Match the whole response byte for byte against `{"account_commitment":"…","reserve_value":123,"timestamp":995,"valuation_unit_id":"…"}` with the governed account and proof unit as lowercase hex and the submitted integers in minimal decimal. This fixes the field paths and rejects duplicates, extra text and nested lookalikes.
+
+Use `NavSourceEvidenceV1::signing_digest` to bind the issuer, hash of all 584 public bytes, server, template hash, response context hash, timestamp, net value and optional TLS transcript hash. Sign with Ed25519 or ML-DSA-65 using `NAV_SOURCE_SIGNATURE_CONTEXT` for ML-DSA. Each zero-based key index selects a governed key. Accept one custodian signature without a transcript or at least the configured threshold of distinct TLS verifier keys (minimum two), each signing its three-party handshake transcript commitment. Verifiers must authenticate the server, request and response off chain. Consensus checks their attestations and does not execute the handshake.
 
 **N5. Add eligible backing once.** Select subscription allocations retired after b and route principal credited after b from the saved view at c. Limit age at cutoff to 100 blocks and the combined row count to 1,024 before removing zero-value rows. Require the disclosed liabilities to cover the view's pending liabilities. Reject missing history, conflicting backing or stale required receipts.
 
@@ -183,6 +192,7 @@ Paths are under `crates/`. Run `cargo test -p postfiat-execution --lib -- nav_ov
 | --- | --- | --- |
 | N1–N2 | `execution/src/nft_escrow_asset_execution.rs` gate and `execution/src/nav_vault_asset_execution.rs` · `vault_bridge_settlement_atoms_with_mode` | `execution/src/nav_overlay_tests.rs` · `private_price_gate_uses_genesis_first`, `execution/src/navcoin_vault_safety_tests.rs` · `public_redeem_rounding_follows_activation_height`, `split_redemption_cannot_extract_rounding_atoms_after_activation` |
 | N3–N4 | `execution/src/nav_overlay.rs` · `submit`, `derive_overlay` and `execution/src/nav_sp1_verifier.rs` · `verify_bounded_sp1_groth16` | `execution/src/nav_overlay_tests.rs` · `n17_lag_eviction_restore_corruption`. Separate proof fixtures in `execution/src/nav_sp1_verifier.rs` · `nav_sp1_known_good_fixture_verifies_and_binds`, `nav_sp1_rejects_tampered_proof` |
+| N4a | `types/src/nav_provenance.rs` · `validate_nav_reserve_routes` and `execution/src/nav_provenance.rs` · `verify` | `execution/src/nav_provenance_tests.rs` · `source_tests` and `types/src/nav_provenance.rs` · `legacy_nav_json_and_signing_bytes_are_unchanged` |
 | N5–N6 | `nav_reserve_protocol/src/lib.rs` · `nav_reserve_subscription_composite_source_root_v2` and `execution/src/nav_overlay.rs` · `bind_submission` | `nav_reserve_protocol/src/lib.rs` · `n01_canonical_policy_and_composite`, `n04_n05_independent_caps`, `n06_price_and_policy_bounds` |
 | N7–N9 | `execution/src/nav_overlay.rs` · `finalize`, `active`, `projected`, `account`, `capacity` | `execution/src/nav_overlay_tests.rs` · `n10_shared_bucket_order_and_orchard_capacity`, `n14_multi_issuance`, `n16_window_expiry_and_refresh`, `n21_same_block_gross_and_exposure` |
 | N10–N11 | `execution/src/nav_vault_asset_execution.rs` · `apply_nav_mint_vault_bridge_settlement`, `apply_nav_redeem_vault_bridge_settlement` and `execution/src/nav_overlay.rs` · `impair` | `execution/src/navcoin_vault_safety_tests.rs` · `b23_mint_route_rule_follows_activation_height`, `execution/src/nav_overlay_tests.rs` · `n22_claim_survives_refresh_settles_once`, `impaired_bucket_accepts_claim_and_resumes_same_series_after_reproof` |
@@ -196,7 +206,7 @@ Paths are under `crates/`. Run `cargo test -p postfiat-execution --lib -- nav_ov
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. Solvency compares assets with complete liabilities while preserving customer privacy. | The overlay bounds the rounded claim on projected supply and includes shielded inventory. | `crates/execution/src/nav_overlay.rs` · `issued`, `projected`, `capacity` | No holder-verifiable inclusion in a global liability set or cross-issuer proof of exclusive ownership. |
-| 2. An oracle must bind a disclosed value to an authenticated source and its context. | The packet binds source and policy commitments, units and epoch. | `crates/execution/src/nav_overlay.rs` · `submit`, `bind_submission` | The verifier depends on the admitted source manifest. A TLS provenance proof and independent corroboration are absent. |
+| 1. Solvency compares assets with complete liabilities while preserving customer privacy. | The overlay bounds projected claims and includes shielded inventory. Genesis reserves each governed account commitment once. | `crates/execution/src/nav_overlay.rs` · `projected` and `crates/types/src/nav_provenance.rs` · `validate_nav_reserve_routes` | No global liability inclusion proof. Custodians must identify accounts consistently across issuers. |
+| 2. An oracle must bind a disclosed value to an authenticated source and its context. | Governed routes require a custodian signature or a TLS verifier quorum over the canonical response and proof statement. | `crates/execution/src/nav_provenance.rs` · `verify`, `authenticate` | Attestor independence and correct off-chain TLS verification remain trust assumptions. Legacy routes lack this check. |
 | 3. DLT market infrastructure involves operator responsibilities and admission conditions. | Eligibility and settlement checks constrain local vault operations. | `crates/execution/src/nav_vault_asset_execution.rs` · `apply_nav_redeem_vault_bridge_settlement` | These checks establish no regulatory status, permission or legal finality. |
 | 4. Periodic uniform-price clearing reduces the advantage of continuous time priority. | The vault uses an epoch price and accumulates gross flows per write. | `crates/execution/src/nav_overlay.rs` · `finalize`, `account`, `projected` | An epoch observation is no batch auction. Transaction order can still determine who receives remaining capacity. |

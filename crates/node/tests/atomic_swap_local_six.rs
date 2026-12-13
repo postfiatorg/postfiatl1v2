@@ -1632,6 +1632,7 @@ fn finalize_nav_epoch(
         data_dir,
         issuer,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer_address.to_string(),
             submitter: issuer_address.to_string(),
             asset_id: asset_id.to_string(),
@@ -2457,6 +2458,7 @@ fn provider_neutral_qnav_proof_finalizes_and_survives_six_validator_restart() {
         &rpc_ports,
         &operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: issuer_id.address.clone(),
             submitter: operator_id.address.clone(),
             asset_id: QNAV_ASSET_ID.to_string(),
@@ -3379,6 +3381,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &reserve_operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: A666_ISSUER.to_string(),
             submitter: A666_RESERVE_OPERATOR.to_string(),
             asset_id: A666_ASSET_ID.to_string(),
@@ -3656,6 +3659,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &pfusdc_issuer,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: pfusdc_issuer.address.clone(),
             submitter: pfusdc_issuer.address.clone(),
             asset_id: PFUSDC_ASSET_ID.to_string(),
@@ -3961,6 +3965,7 @@ fn a666_successor_lifecycle_from_network(
         &rpc_ports,
         &reserve_operator,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+            source_provenance: Vec::new(),
             issuer: A666_ISSUER.to_string(),
             submitter: A666_RESERVE_OPERATOR.to_string(),
             asset_id: A666_ASSET_ID.to_string(),

@@ -1979,6 +1979,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -2006,6 +2007,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             4,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -2160,6 +2162,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),
@@ -2187,6 +2190,7 @@
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: asset_id.clone(),

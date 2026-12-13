@@ -2433,6 +2433,7 @@ mod tests {
             NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
             6,
             AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                source_provenance: Vec::new(),
                 issuer: issuer.clone(),
                 submitter: issuer.clone(),
                 asset_id: navcoin.asset_id.clone(),
