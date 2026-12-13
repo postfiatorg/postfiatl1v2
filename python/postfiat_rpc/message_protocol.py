@@ -19,6 +19,7 @@ import struct
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Sequence
 
 try:
@@ -1968,6 +1969,11 @@ def rotate_message_key_binding(
     )
 
 
+_BindingPins = dict[tuple[str, str], tuple[int, bytes]]
+_default_binding_pins: _BindingPins = {}
+_binding_pins_lock = Lock()
+
+
 def verify_message_key_binding(
     binding_or_bytes: MessageKeyBinding | bytes,
     *,
@@ -1975,9 +1981,14 @@ def verify_message_key_binding(
     expected_chain_id: str | None = None,
     expected_account: str | None = None,
     min_known_epoch: int = 0,
+    binding_pins: _BindingPins | None = None,
     enforce_canonical_order: bool = False,
 ) -> MessageKeyBinding:
-    """Verify MessageKeyBinding signature, address derivation, chain_id, and monotonic key_epoch anti-downgrade."""
+    """Authenticate a binding and pin its highest epoch and canonical SHA-256 digest.
+
+    Pins are process-local by default. Supply a wallet's own mapping from
+    (chain_id, account) to (epoch, digest) to isolate or persist trust across calls.
+    """
     binding = (
         MessageKeyBinding.decode(binding_or_bytes, enforce_canonical_order=enforce_canonical_order)
         if isinstance(binding_or_bytes, (bytes, bytearray))
@@ -2009,6 +2020,19 @@ def verify_message_key_binding(
         )
     if not verify_signature_fn(binding.signing_preimage(), binding.signature, binding.account_pubkey):
         raise MessageProtocolError("MessageKeyBinding ML-DSA-65 signature invalid")
+    pins = _default_binding_pins if binding_pins is None else binding_pins
+    scope = (binding.chain_id, binding.account)
+    digest = sha256(binding.encode())
+    # Concurrent verifications must compare and advance the pin atomically.
+    with _binding_pins_lock:
+        known = pins.get(scope)
+        if known is not None and binding.key_epoch < known[0]:
+            raise MessageProtocolError("MessageKeyBinding key_epoch rollback rejected")
+        if known is not None and binding.key_epoch == known[0]:
+            if digest != known[1]:
+                raise MessageProtocolError("MessageKeyBinding key_epoch conflict")
+        else:
+            pins[scope] = (binding.key_epoch, digest)
     return binding
 
 
@@ -2168,7 +2192,7 @@ def open_envelope(
     recipient_key_id: bytes | None = None,
     xwing_decap_fn: Callable[[bytes], bytes] | None = None,
     enforce_canonical_order: bool = False,
-    require_cek_commitment: bool = False,
+    require_cek_commitment: bool = True,
     max_sealed_wraps: int | None = DEFAULT_MAX_SEALED_SCAN_WRAPS,
 ) -> OpenedEnvelopeResult:
     """Verify CID + raw-byte ML-DSA-65 signature BEFORE decoding nested fields, enforce anchor/sender bindings, then decrypt if private/sealed."""
@@ -2235,6 +2259,14 @@ def open_envelope(
     if not hmac.compare_digest(enc_header.aad_context, expected_aad):
         raise MessageProtocolError("XWingEncryptionHeader.aad_context mismatch")
 
+    # Only explicit legacy mode permits a missing commitment. Always verify
+    # a present commitment against the unwrapped CEK before body decryption.
+    commitment = enc_header.cek_commitment
+    if not commitment and require_cek_commitment is not False:
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment missing")
+    if commitment and len(commitment) != 32:
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
+
     if xwing_decap_fn is None:
         raise MessageProtocolError("xwing_decap_fn is required to decrypt PRIVATE/SEALED")
 
@@ -2284,12 +2316,8 @@ def open_envelope(
         kdf_info=kdf_info,
     )
     cek = xchacha20_poly1305_decrypt(kek, matching_wrap.wrap_nonce, matching_wrap.wrapped_cek, expected_aad)
-    if enc_header.cek_commitment:
-        expected_commit = compute_cek_commitment(cek, expected_aad)
-        if len(enc_header.cek_commitment) != 32 or not hmac.compare_digest(enc_header.cek_commitment, expected_commit):
-            raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
-    elif require_cek_commitment:
-        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment missing")
+    if commitment and not hmac.compare_digest(commitment, compute_cek_commitment(cek, expected_aad)):
+        raise MessageProtocolError("XWingEncryptionHeader.cek_commitment mismatch")
     plaintext_body = xchacha20_poly1305_decrypt(cek, enc_header.aead_nonce, envelope.body_bytes, expected_aad)
     return OpenedEnvelopeResult(
         envelope=envelope,

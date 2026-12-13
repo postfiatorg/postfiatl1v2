@@ -1477,15 +1477,23 @@ async function rotateMessageKeyBinding({
   });
 }
 
+// Pins are process-local by default. Wallets can supply their own Map and
+// persist its entries across restarts, scoped to one trust domain.
+const defaultBindingPins = new Map();
+
 async function verifyMessageKeyBinding(
   bindingOrBytes,
-  { expectedChainId = null, expectedAccount = null, minKnownEpoch = 0 } = {}
+  { expectedChainId = null, expectedAccount = null, minKnownEpoch = 0, bindingPins = defaultBindingPins } = {}
 ) {
-  const binding = Buffer.isBuffer(bindingOrBytes) || bindingOrBytes instanceof Uint8Array
-    ? decodeMessageKeyBinding(bindingOrBytes)
-    : bindingOrBytes;
+  // Snapshot object inputs as well as wire inputs before the asynchronous module load.
+  const binding = decodeMessageKeyBinding(
+    bindingOrBytes instanceof Uint8Array ? bindingOrBytes : encodeMessageKeyBinding(bindingOrBytes)
+  );
   if (binding.signature_algorithm !== SignatureAlgorithm.ML_DSA_65) {
     throw new MessageProtocolError('MessageKeyBinding requires ML-DSA-65');
+  }
+  if (binding.xwing_public_key.length !== XWING_PUBKEY_BYTES) {
+    throw new MessageProtocolError(`MessageKeyBinding xwing_public_key must be ${XWING_PUBKEY_BYTES} bytes`);
   }
   const expectedKeyId = computeRecipientKeyId(binding.xwing_public_key);
   if (binding.key_id.length !== 32 || !crypto.timingSafeEqual(binding.key_id, expectedKeyId)) {
@@ -1516,6 +1524,19 @@ async function verifyMessageKeyBinding(
   const valid = mlDsa65.verify(asBuf(binding.signature), preimage, asBuf(binding.account_pubkey));
   if (!valid) {
     throw new MessageProtocolError('MessageKeyBinding ML-DSA-65 signature invalid');
+  }
+  // Compare and update synchronously after authentication. Hash the entire
+  // canonical binding so a change to signed metadata also conflicts.
+  const scope = JSON.stringify([binding.chain_id, binding.account]);
+  const digest = sha256(encodeMessageKeyBinding(binding)).toString('hex');
+  const known = bindingPins.get(scope);
+  if (known && binding.key_epoch < known.epoch) {
+    throw new MessageProtocolError('MessageKeyBinding key_epoch rollback rejected');
+  }
+  if (known && binding.key_epoch === known.epoch) {
+    if (known.digest !== digest) throw new MessageProtocolError('MessageKeyBinding key_epoch conflict');
+  } else {
+    bindingPins.set(scope, { epoch: binding.key_epoch, digest });
   }
   return binding;
 }
@@ -1661,7 +1682,7 @@ async function openEnvelope(
     recipientXWingSecretKey = null,
     xwingDecapFn = null,
     enforceCanonicalOrder = false,
-    requireCekCommitment = false,
+    requireCekCommitment = true,
     maxSealedWraps = DEFAULT_MAX_SEALED_SCAN_WRAPS,
   } = {}
 ) {
@@ -1757,6 +1778,16 @@ async function openEnvelope(
     throw new MessageProtocolError('XWingEncryptionHeader.aad_context mismatch');
   }
 
+  // Only an explicit legacy opt-out permits an absent commitment. A present
+  // commitment is always checked against the unwrapped CEK before body decryption.
+  const commitment = encryptionHeader.cek_commitment;
+  if (commitment.length === 0 && requireCekCommitment !== false) {
+    throw new MessageProtocolError('XWingEncryptionHeader.cek_commitment missing');
+  }
+  if (commitment.length !== 0 && commitment.length !== 32) {
+    throw new MessageProtocolError('XWingEncryptionHeader.cek_commitment mismatch');
+  }
+
   if (!recipientXWingSecretKey && !xwingDecapFn) {
     throw new MessageProtocolError('recipientXWingSecretKey (or xwingDecapFn) is required');
   }
@@ -1814,16 +1845,8 @@ async function openEnvelope(
     encryptionHeader.kdf_info || DOMAIN_XWING_WRAP_INFO
   );
   const cek = await xchacha20Poly1305Decrypt(kek, wrap.wrap_nonce, wrap.wrapped_cek, expectedAad);
-  if (encryptionHeader.cek_commitment && encryptionHeader.cek_commitment.length > 0) {
-    const expectedCommit = computeCekCommitment(cek, expectedAad);
-    if (
-      encryptionHeader.cek_commitment.length !== 32 ||
-      !crypto.timingSafeEqual(encryptionHeader.cek_commitment, expectedCommit)
-    ) {
-      throw new MessageProtocolError('XWingEncryptionHeader.cek_commitment mismatch');
-    }
-  } else if (requireCekCommitment) {
-    throw new MessageProtocolError('XWingEncryptionHeader.cek_commitment missing');
+  if (commitment.length && !crypto.timingSafeEqual(commitment, computeCekCommitment(cek, expectedAad))) {
+    throw new MessageProtocolError('XWingEncryptionHeader.cek_commitment mismatch');
   }
   const plaintextBody = await xchacha20Poly1305Decrypt(cek, encryptionHeader.aead_nonce, envelope.body_bytes, expectedAad);
   return {

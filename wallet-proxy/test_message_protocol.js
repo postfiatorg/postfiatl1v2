@@ -470,6 +470,45 @@ async function testKeyBindingIsSignedByTheNamedAccount() {
   await assert.rejects(() => mp.verifyMessageKeyBinding(tampered), /signature invalid/);
 }
 
+async function testEqualEpochBindingConflict() {
+  const { mlDsa65 } = await mp.loadPqModules();
+  const sender = mlDsa65.keygen(crypto.randomBytes(32));
+  const first = await mp.generateRotatableXWingKeypair();
+  const second = await mp.generateRotatableXWingKeypair();
+  const sign = (overrides = {}) => mp.signMessageKeyBinding({
+    chain_id: 'chain-a',
+    account: mp.deriveAccountAddress(sender.publicKey),
+    account_pubkey: sender.publicKey,
+    account_secret_key: sender.secretKey,
+    created_at_unix_ms: 123,
+    key_epoch: 0,
+    xwing_public_key: first.publicKey,
+    ...overrides,
+  });
+  const original = await sign();
+  const conflict = await sign({ xwing_public_key: second.publicKey });
+  const changedTime = await sign({ created_at_unix_ms: 124 });
+  await assert.rejects(mp.verifyMessageKeyBinding({
+    ...original.binding, xwing_public_key: first.publicKey.subarray(1),
+  }), /xwing_public_key must be 1216 bytes/);
+  await mp.verifyMessageKeyBinding(original.bytes);
+  await assert.rejects(mp.verifyMessageKeyBinding(conflict.bytes), /key_epoch conflict/);
+  await assert.rejects(mp.verifyMessageKeyBinding(changedTime.binding), /key_epoch conflict/);
+  // Neither conflict replaces the pin. Identical replay and independent chains still work.
+  await mp.verifyMessageKeyBinding(original.binding);
+  await mp.verifyMessageKeyBinding((await sign({ chain_id: 'chain-b' })).bytes);
+  const next = await sign({ key_epoch: 1, xwing_public_key: second.publicKey });
+  await assert.rejects(mp.verifyMessageKeyBinding({ ...original.binding, key_epoch: 1 }), /signature invalid/);
+  await mp.verifyMessageKeyBinding(next.bytes);
+  await assert.rejects(mp.verifyMessageKeyBinding(original.bytes), /key_epoch rollback/);
+
+  // A wallet can restore its own pins independently of the process default.
+  const bindingPins = new Map();
+  await mp.verifyMessageKeyBinding(original.bytes, { bindingPins });
+  const restored = new Map(JSON.parse(JSON.stringify([...bindingPins])));
+  await assert.rejects(mp.verifyMessageKeyBinding(conflict.bytes, { bindingPins: restored }), /key_epoch conflict/);
+}
+
 async function testCekCommitmentBlindedSealedAndEpochRotation() {
   const { mlDsa65, xwing } = await mp.loadPqModules();
   const sender = mlDsa65.keygen(crypto.randomBytes(32));
@@ -514,6 +553,21 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     requireCekCommitment: true,
   });
   assert.equal(opened.plaintextBody.toString('utf8'), 'js-blinded-sealed-hello');
+
+  for (const visibility of [mp.Visibility.PRIVATE, mp.Visibility.SEALED]) {
+    const legacy = await mp.sealEnvelope({
+      header: { ...header, visibility },
+      bodyPlaintext: Buffer.from('legacy'),
+      senderPubkey: sender.publicKey,
+      senderSecretKey: sender.secretKey,
+      recipients: [{ xwingPublicKey: bob.publicKey, account: 'bob' }],
+      emitCekCommitment: false,
+    });
+    const keys = { recipientKeyId: bob.keyId, recipientXWingSecretKey: bob.secretKey };
+    await assert.rejects(mp.openEnvelope(legacy.envelopeBytes, keys), /cek_commitment missing/);
+    const archived = await mp.openEnvelope(legacy.envelopeBytes, { ...keys, requireCekCommitment: false });
+    assert.equal(archived.plaintextBody.toString(), 'legacy');
+  }
 
   // Eve cannot open blinded SEALED envelope
   await assert.rejects(
@@ -562,15 +616,13 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     sender_pubkey: Buffer.from(sender.publicKey),
     signature: Buffer.from(mlDsa65.sign(preimage, sender.secretKey)),
   });
-  await assert.rejects(
-    () =>
-      mp.openEnvelope(forgedEnv, {
-        recipientKeyId: bob.keyId,
-        recipientXWingSecretKey: bob.secretKey,
-        requireCekCommitment: true,
-      }),
-    /cek_commitment mismatch/
-  );
+  for (const requireCekCommitment of [true, false]) {
+    await assert.rejects(mp.openEnvelope(forgedEnv, {
+      recipientKeyId: bob.keyId,
+      recipientXWingSecretKey: bob.secretKey,
+      requireCekCommitment,
+    }), /cek_commitment mismatch/);
+  }
 
   // 2b) Spec section 2.4: an unset (0) or unknown visibility is refused, even when the envelope
   // is correctly signed and carries a well-formed encryption header.
@@ -713,6 +765,7 @@ async function main() {
   testPaymentRefHashesAre48Bytes();
   await testRealPqRoundtrips();
   await testKeyBindingIsSignedByTheNamedAccount();
+  await testEqualEpochBindingConflict();
   await testCekCommitmentBlindedSealedAndEpochRotation();
   await testRecipientCapsAndChainIdNulGuard();
   console.log('test_message_protocol: all C1 vectors, real PQ, cek_commitment, blinded SEALED, epoch-rotation & DoS-cap tests passed');
