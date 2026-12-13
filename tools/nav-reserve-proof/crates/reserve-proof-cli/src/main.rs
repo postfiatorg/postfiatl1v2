@@ -1321,6 +1321,7 @@ mod tests {
             signatures: vec![postfiat_types::NavSourceSignatureV1 {
                 key_index: 0,
                 transcript_hash: None,
+                session: None,
                 signature: "ab".repeat(64),
             }],
         };

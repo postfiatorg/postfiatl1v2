@@ -169,7 +169,7 @@ An ordinary idle connection waits at most 60 seconds, subject to the configured 
 
 After bounded frame read, each address group reserves two handler slots for validator timeouts and two separate slots for prepared-batch pulls. A topic selects a queue only. It grants no authentication. Transaction sharing uses separate handler permits, admission queues and per-peer outbound workers. Saturating the share FIFO cannot evict a timeout. Socket and frame budgets are still shared, so this is isolation after framing (Appendix [1]). See `handle_transport_validator_connection` and `wc1_view_growth_and_isolated_timeout_queue`.
 
-Each peer worker delays reconnection after consecutive failures by 100 ms × 2^(failures − 1), capped at 30 seconds, resetting on success. Batch and vote retries double their configured base with a 30 second ceiling or the configured base if larger. The phase deadline still bounds vote sleeps. See `reconnect_delay` and `peer_retry_ms`.
+Each peer worker delays reconnection after consecutive failures by 100 ms × 2^(failures − 1), capped at 30 seconds, resetting on success. Batch and vote transport failures double their configured base with a 30 second ceiling or the configured base if larger. A transient vote reply resets the reconnect delay. Within a phase, the proposer retries that vote at the configured interval with a 50 ms floor. The phase deadline bounds all vote sleeps. See `reconnect_delay` and `peer_retry_ms`.
 
 ## 6. Recover after a lost reply
 

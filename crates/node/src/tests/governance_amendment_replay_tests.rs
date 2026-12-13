@@ -10,7 +10,7 @@ impl Drop for TestDirGuard {
     }
 }
 
-struct SignedGovernanceHarness {
+pub(super) struct SignedGovernanceHarness {
     _guard: TestDirGuard,
     data_dir: PathBuf,
     store: NodeStore,
@@ -41,9 +41,14 @@ impl SignedGovernanceHarness {
             })
             .expect("init node");
         }
+        Self::from_initialized_test_dir(data_dir)
+    }
+
+    /// Takes ownership of the temporary node directory and removes it on drop.
+    pub(super) fn from_initialized_test_dir(data_dir: PathBuf) -> Self {
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
-        let validators = local_validator_ids(3).expect("validators");
+        let validators = local_validator_ids(genesis.validator_count).expect("validators");
         let validator_keys =
             read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
         let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
@@ -111,7 +116,7 @@ impl SignedGovernanceHarness {
         Ok(batch_file)
     }
 
-    fn apply_signed_amendment(
+    pub(super) fn apply_signed_amendment(
         &self,
         name: &str,
         kind: &str,

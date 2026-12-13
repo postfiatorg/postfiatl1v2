@@ -6132,6 +6132,7 @@ fn transport_block_vote_request_with_retries(
     // Attempts that used the retry budget; an early-quorum phase retries a
     // refusal until its deadline without using it.
     let mut budgeted_attempts = 0usize;
+    let mut reconnect_failures = 0usize;
     let mut attempt = 0usize;
     loop {
         attempt += 1;
@@ -6203,7 +6204,18 @@ fn transport_block_vote_request_with_retries(
                         retry_errors.join("; ")
                     ));
                 }
-                let backoff = Duration::from_millis(peer_retry_ms(retry_backoff_ms.max(retry.min_backoff_ms), attempt))
+                // A transient vote reply proves the peer is reachable. Poll at
+                // the phase cadence even after earlier connection failures.
+                // Dead peers and full connection pools still back off exponentially.
+                let base = retry_backoff_ms.max(retry.min_backoff_ms);
+                let delay_ms = if error.starts_with(TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX) {
+                    reconnect_failures = 0;
+                    base
+                } else {
+                    reconnect_failures += 1;
+                    peer_retry_ms(base, reconnect_failures)
+                };
+                let backoff = Duration::from_millis(delay_ms)
                     .min(phase.map_or(Duration::MAX, PeerVotePhase::remaining));
                 if !backoff.is_zero() {
                     let sleep_start = Instant::now();

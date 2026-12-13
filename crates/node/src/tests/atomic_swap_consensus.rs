@@ -4,7 +4,7 @@ use postfiat_types::{
     NavEpochFinalizeOperation, NavReserveSubmitOperation, MARKET_OPS_FINALIZE_TRANSACTION_KIND,
     MARKET_OPS_POLICY_REGISTER_TRANSACTION_KIND, NAV_ASSET_REGISTER_TRANSACTION_KIND,
     NAV_EPOCH_FINALIZE_TRANSACTION_KIND, NAV_PROFILE_REGISTER_TRANSACTION_KIND,
-    NAV_PROFILE_VERIFIER_PLACEHOLDER, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+    NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
 };
 
 struct AtomicNodeFixture {
@@ -1490,29 +1490,48 @@ fn atomic_swap_pause_changes_governance_commitment_only_when_enabled() {
 
 #[test]
 fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
+    use super::governance_amendment_replay_tests::SignedGovernanceHarness;
+    use ed25519_dalek::{Signer, SigningKey};
+    use postfiat_types::{NavReservePublicValuesV1, NavSourceEvidenceV1, NavSourceSignatureV1};
+
+    // The Groth16 proof binds genesis, the issuer-derived asset ID and the
+    // profile. Keep those inputs stable while generating fresh swap owners.
     let seed_data_dir = unique_test_dir("postfiat-atomic-swap-journal-seed");
-    init(InitOptions {
-        data_dir: seed_data_dir.clone(),
-        chain_id: "postfiat-local".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 1,
-    })
+    let faucet_key = atomic_node_dev_key_file(
+        &postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[76; 32]),
+    );
+    let custodian = SigningKey::from_bytes(&[77; 32]);
+    let public_values =
+        hex_to_bytes(include_str!("../../testdata/atomic-journal-nav/public-values.hex").trim())
+            .unwrap();
+    let values = NavReservePublicValuesV1::decode(&public_values).unwrap();
+    let genesis = Genesis::from_json(include_str!("../../testdata/atomic-journal-nav/genesis.json"))
+        .expect("authenticated journal genesis");
+    assert_eq!(genesis.nav_authentication_height, Some(1));
+    assert_eq!(genesis_hash(&genesis), values.pftl_genesis_hash);
+    let route = genesis.nav_reserve_route(&values.nav_asset_id).unwrap();
+    let source = &route.sources[0];
+    assert_eq!(route.proof_profile, values.proof_profile_id);
+
+    fs::create_dir_all(&seed_data_dir).unwrap();
+    let public = seed_data_dir.join("journal-issuer.json");
+    fs::write(
+        &public,
+        serde_json::to_vec(&serde_json::json!({
+            "address": faucet_key.address,
+            "public_key_hex": faucet_key.public_key_hex,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    crate::lifecycle_queries::init_with_genesis_and_faucet(
+        seed_data_dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::PublicAccountFile(public),
+    )
     .expect("init atomic journal seed node");
     let seed_store = NodeStore::new(&seed_data_dir);
-    let mut genesis = seed_store.read_genesis().expect("read seed genesis");
-    genesis.atomic_swap_activation_height = Some(2);
-    seed_store
-        .write_genesis(&genesis)
-        .expect("activate atomic swaps in seed genesis");
-    let mut genesis_tip = seed_store.read_chain_tip().expect("read genesis chain tip");
-    genesis_tip.genesis_hash = genesis_hash(&genesis);
-    genesis_tip.state_root =
-        current_replicated_state_root(&seed_store, &genesis).expect("compute genesis state root");
-    seed_store
-        .write_chain_tip(&genesis_tip)
-        .expect("write activated genesis chain tip");
-
-    let faucet_key = read_transfer_key_file(&seed_data_dir, None).expect("read faucet key");
     let owner_0_key = ml_dsa_65_keygen().expect("owner 0 key");
     let owner_1_key = ml_dsa_65_keygen().expect("owner 1 key");
     let owner_0_file = atomic_node_dev_key_file(&owner_0_key);
@@ -1554,7 +1573,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             version: 1,
             precision: 0,
             display_name: "Journal Asset A".to_string(),
-            max_supply: Some(1_000),
+            max_supply: Some(1_000_000),
             requires_authorization: false,
             freeze_enabled: false,
             clawback_enabled: false,
@@ -1575,7 +1594,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             version: 1,
             precision: 0,
             display_name: "Journal Asset B".to_string(),
-            max_supply: Some(1_000),
+            max_supply: Some(1_000_000),
             requires_authorization: false,
             freeze_enabled: false,
             clawback_enabled: false,
@@ -1622,49 +1641,34 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     );
     assert!(execute_asset_transaction(&genesis, &mut setup_ledger, &issue_1, 1).accepted);
 
+    assert_eq!(asset_0.asset_id, values.nav_asset_id);
     let profile_operation = NavProfileRegisterOperation {
         registrant: faucet_key.address.clone(),
-        verifier_kind: NAV_PROFILE_VERIFIER_PLACEHOLDER.to_string(),
+        verifier_kind: NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1.to_string(),
         source_class: "atomic-journal-price-nav".to_string(),
-        max_snapshot_age_blocks: 0,
+        max_snapshot_age_blocks: 10,
         challenge_window_blocks: 0,
-        max_epoch_gap_blocks: 0,
+        max_epoch_gap_blocks: 10,
         settle_deadline_blocks: 0,
         min_challenge_bond: 0,
         min_attestations: 0,
         tolerance_bp: 0,
         bridge_observer_min_confirmations: 0,
-        valuation_policy_hash: String::new(),
+        valuation_policy_hash: values.valuation_policy_hash.clone(),
         vault_bridge_route_policy_hash: String::new(),
-        sp1_program_vkey: String::new(),
-        sp1_proof_encoding: String::new(),
-        max_proof_bytes: 0,
-        max_public_values_bytes: 0,
-        public_values_schema: String::new(),
-        source_manifest_hash: String::new(),
-        valuation_unit_id: String::new(),
-        max_observation_span_blocks: 0,
+        sp1_program_vkey: "0x000c7271e0711abce0c61d293222fd4a144599a779db8cadadc4df35e31a4100"
+            .into(),
+        sp1_proof_encoding: "groth16".into(),
+        max_proof_bytes: 4096,
+        max_public_values_bytes: postfiat_types::NAV_RESERVE_PUBLIC_VALUES_V1_BYTES as u64,
+        public_values_schema: values.schema.clone(),
+        source_manifest_hash: values.source_manifest_hash.clone(),
+        valuation_unit_id: values.valuation_unit_id.clone(),
+        max_observation_span_blocks: 10,
         allow_controlled_sources: false,
     };
-    let profile_id = NavProofProfile::new(
-        profile_operation.registrant.clone(),
-        profile_operation.verifier_kind.clone(),
-        profile_operation.source_class.clone(),
-        profile_operation.max_snapshot_age_blocks,
-        profile_operation.challenge_window_blocks,
-        profile_operation.max_epoch_gap_blocks,
-        profile_operation.settle_deadline_blocks,
-        profile_operation.min_challenge_bond,
-        profile_operation.min_attestations,
-        profile_operation.tolerance_bp,
-        profile_operation.valuation_policy_hash.clone(),
-        profile_operation.sp1_program_vkey.clone(),
-        profile_operation.sp1_proof_encoding.clone(),
-        profile_operation.max_proof_bytes,
-        profile_operation.max_public_values_bytes,
-    )
-    .expect("derive journal price-NAV profile")
-    .profile_id;
+    let profile_id = profile_operation.to_profile().unwrap().profile_id;
+    assert_eq!(profile_id, values.proof_profile_id);
     let register_profile = signed_asset_transaction_for_test(
         &genesis,
         &setup_ledger,
@@ -1675,9 +1679,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         7,
         AssetTransactionOperation::NavProfileRegister(profile_operation),
     );
-    assert!(
-        execute_asset_transaction(&genesis, &mut setup_ledger, &register_profile, 1).accepted
-    );
+    assert!(execute_asset_transaction(&genesis, &mut setup_ledger, &register_profile, 1).accepted);
     let register_nav_asset = signed_asset_transaction_for_test(
         &genesis,
         &setup_ledger,
@@ -1691,13 +1693,111 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             asset_id: asset_0.asset_id.clone(),
             reserve_operator: faucet_key.address.clone(),
             proof_profile: profile_id.clone(),
-            valuation_unit: "usd_e8".to_string(),
+            valuation_unit: "usd_1e8".to_string(),
             redemption_account: faucet_key.address.clone(),
         }),
     );
     assert!(
         execute_asset_transaction(&genesis, &mut setup_ledger, &register_nav_asset, 1).accepted
     );
+    // The NAV observation must refer to an already committed parent.
+    let apply_setup = |transfers: Vec<SignedTransfer>, assets: Vec<SignedAssetTransaction>| {
+        let count = transfers.len() + assets.len();
+        let batch = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
+            &mempool_batch_domain(&genesis),
+            transfers,
+            Vec::new(),
+            assets,
+        )
+        .expect("build atomic journal setup batch")
+        .batch;
+        let batch_file = seed_data_dir.join(format!("{}.json", batch.batch_id));
+        write_batch_file(&batch_file, &batch).unwrap();
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: seed_data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("commit atomic journal setup batch");
+        assert_eq!(receipts.len(), count);
+        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    };
+    apply_setup(
+        vec![funding_0, funding_1],
+        vec![
+            create_a,
+            create_b,
+            issue_0,
+            issue_1,
+            register_profile,
+            register_nav_asset,
+        ],
+    );
+    setup_ledger.fastpay_mint_version = Some(1);
+    assert_eq!(seed_store.read_ledger().unwrap(), setup_ledger);
+
+    // Commit the prerequisites in order so replay sees the same governance
+    // and height-1 cutoff as the reserve submission.
+    const RESERVE_HEIGHT: u64 = 5;
+    const SWAP_HEIGHT: u64 = RESERVE_HEIGHT + 1;
+    let harness = SignedGovernanceHarness::from_initialized_test_dir(seed_data_dir.clone());
+    for kind in [
+        postfiat_types::GOVERNANCE_KIND_BRIDGE_QUORUM_POLICY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_BRIDGE_CANCEL_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+    ] {
+        let receipts = harness
+            .apply_signed_amendment(kind, kind, RESERVE_HEIGHT as u32, 0)
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+    }
+    let rules = seed_store.read_governance().unwrap();
+    let execute_setup = |ledger: &mut LedgerState, tx: &SignedAssetTransaction| {
+        let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+            &genesis,
+            ledger,
+            tx,
+            RESERVE_HEIGHT,
+            asset_execution_compatibility_for_genesis_and_governance(&genesis, &rules),
+        );
+        assert!(receipt.accepted, "{receipt:?}");
+    };
+    setup_ledger = seed_store.read_ledger().unwrap();
+    let parent = seed_store.read_chain_tip().unwrap();
+    assert_eq!(parent.height + 1, RESERVE_HEIGHT);
+    postfiat_execution::checkpoint_nav_cutoff(
+        &mut setup_ledger,
+        &[],
+        parent.height,
+        &parent.state_root,
+        1,
+    );
+    let overlay = postfiat_execution::nav_subscription_reserve_overlay_v2(
+        &setup_ledger,
+        &values,
+        1,
+        RESERVE_HEIGHT,
+    )
+    .unwrap();
+    let mut evidence = NavSourceEvidenceV1 {
+        tls_server_name: source.tls_server_name.clone(),
+        query_template_hash: source.query_template_hash.clone(),
+        response_context: String::new(),
+        timestamp: values.observation_not_after,
+        reserve_value: values.verified_net_assets,
+        signatures: Vec::new(),
+    };
+    let response = evidence.canonical_response(&source.account_commitment, &values.valuation_unit_id);
+    evidence.response_context = evidence.disclose(response.as_bytes(), [78; 32]).unwrap();
+    let digest = evidence.signing_digest(&faucet_key.address, &public_values, None);
+    evidence.signatures.push(NavSourceSignatureV1 {
+        key_index: 0,
+        transcript_hash: None,
+        session: None,
+        signature: bytes_to_hex(&custodian.sign(&digest).to_bytes()),
+    });
+
     let reserve_packet_hash = "a6".repeat(48);
     let submit_nav_reserve = signed_asset_transaction_for_test(
         &genesis,
@@ -1708,26 +1808,27 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
         9,
         AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
-            source_provenance: Vec::new(),
+            source_provenance: vec![evidence],
             issuer: faucet_key.address.clone(),
             submitter: faucet_key.address.clone(),
             asset_id: asset_0.asset_id.clone(),
             epoch: 1,
             nav_per_unit: 500_000_000,
             circulating_supply: 1_000_000,
-            verified_net_assets: 500_000_000_000_000,
+            verified_net_assets: overlay.total_assets,
             proof_profile: profile_id,
-            source_root: "01".repeat(48),
-            attestor_root: "02".repeat(48),
+            source_root: overlay.composite_source_root,
+            attestor_root: values.valuation_trust_root,
             reserve_packet_hash: reserve_packet_hash.clone(),
             reserve_accounts: Vec::new(),
-            sp1_proof_bytes: Vec::new(),
-            sp1_public_values: Vec::new(),
+            sp1_proof_bytes: hex_to_bytes(
+                include_str!("../../testdata/atomic-journal-nav/proof-calldata.hex").trim(),
+            )
+            .unwrap(),
+            sp1_public_values: public_values,
         }),
     );
-    assert!(
-        execute_asset_transaction(&genesis, &mut setup_ledger, &submit_nav_reserve, 1).accepted
-    );
+    execute_setup(&mut setup_ledger, &submit_nav_reserve);
     let finalize_nav = signed_asset_transaction_for_test(
         &genesis,
         &setup_ledger,
@@ -1743,7 +1844,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             reserve_packet_hash: reserve_packet_hash.clone(),
         }),
     );
-    assert!(execute_asset_transaction(&genesis, &mut setup_ledger, &finalize_nav, 1).accepted);
+    execute_setup(&mut setup_ledger, &finalize_nav);
     let market_policy = atomic_node_market_ops_policy(0x31);
     let register_market_policy = signed_asset_transaction_for_test(
         &genesis,
@@ -1759,9 +1860,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             policy: market_policy,
         }),
     );
-    assert!(
-        execute_asset_transaction(&genesis, &mut setup_ledger, &register_market_policy, 1).accepted
-    );
+    execute_setup(&mut setup_ledger, &register_market_policy);
     let market_finalize_operation = atomic_node_market_ops_operation(
         &faucet_key.address,
         &asset_0.asset_id,
@@ -1779,41 +1878,17 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         12,
         AssetTransactionOperation::MarketOpsFinalize(market_finalize_operation),
     );
-    assert!(
-        execute_asset_transaction(&genesis, &mut setup_ledger, &finalize_market, 1).accepted
-    );
+    execute_setup(&mut setup_ledger, &finalize_market);
 
-    let setup_batch = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
-        &mempool_batch_domain(&genesis),
-        vec![funding_0, funding_1],
+    apply_setup(
         Vec::new(),
         vec![
-            create_a,
-            create_b,
-            issue_0,
-            issue_1,
-            register_profile,
-            register_nav_asset,
             submit_nav_reserve,
             finalize_nav,
             register_market_policy,
             finalize_market,
         ],
-    )
-    .expect("build atomic journal setup batch")
-    .batch;
-    let setup_batch_file = seed_data_dir.join("atomic-journal-setup-batch.json");
-    write_batch_file(&setup_batch_file, &setup_batch).expect("write atomic journal setup batch");
-    let setup_receipts = apply_batch(ApplyBatchOptions {
-        data_dir: seed_data_dir.clone(),
-        batch_file: setup_batch_file,
-        certificate_file: None,
-    })
-    .expect("commit atomic journal setup batch");
-    assert_eq!(setup_receipts.len(), 12);
-    assert!(setup_receipts.iter().all(|receipt| receipt.accepted));
-    // From fastpay_pruning_v1 (height 1 on a new chain) every block enables fence-aware minting.
-    setup_ledger.fastpay_mint_version = Some(1);
+    );
     assert_eq!(
         seed_store.read_ledger().expect("read setup ledger"),
         setup_ledger
@@ -1891,12 +1966,20 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     let batch = available.batch;
     let governance = seed_store.read_governance().expect("read setup governance");
     let mut post_ledger = setup_ledger.clone();
+    let pre_tip = seed_store.read_chain_tip().expect("read setup chain tip");
+    postfiat_execution::checkpoint_nav_cutoff(
+        &mut post_ledger,
+        &[],
+        pre_tip.height,
+        &pre_tip.state_root,
+        1,
+    );
     let receipts = execute_transparent_batch(
         &genesis,
         &governance,
         &mut post_ledger,
         &batch,
-        2,
+        SWAP_HEIGHT,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
     );
     assert_eq!(receipts.len(), 1);
@@ -1910,7 +1993,6 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         2
     );
 
-    let pre_tip = seed_store.read_chain_tip().expect("read setup chain tip");
     let pre_receipts = seed_store.read_receipts().expect("read setup receipts");
     let pre_ordered = seed_store
         .read_ordered_batches()
@@ -1932,7 +2014,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         ordered_history: None,
         shielded: &shielded,
         bridge: &bridge,
-        block_height: 2,
+        block_height: SWAP_HEIGHT,
         parent_hash: pre_tip.block_hash.clone(),
         batch_kind: BATCH_KIND_TRANSPARENT,
         batch_id: &batch.batch_id,
@@ -1961,7 +2043,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         validator_registry: Some(validator_registry.clone()),
     })
     .expect("build production atomic swap delta journal");
-    assert_eq!(journal.block.header.height, 2);
+    assert_eq!(journal.block.header.height, SWAP_HEIGHT);
     assert!(!journal.block.header.block_hash.is_empty());
     assert!(!journal.block.header.state_root.is_empty());
     assert!(!journal.block.header.certificate_id.is_empty());
@@ -2117,7 +2199,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         })
         .expect("verify recovered atomic swap state");
         assert!(verification.verified, "{verification:?}");
-        assert_eq!(verification.block_log.block_count, 2);
+        assert_eq!(verification.block_log.block_count, SWAP_HEIGHT as usize);
         assert_eq!(
             verification.block_log.tip_hash,
             journal.block.header.block_hash
@@ -2128,7 +2210,6 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         );
         fs::remove_dir_all(data_dir).expect("remove atomic journal directory");
     }
-    fs::remove_dir_all(seed_data_dir).expect("remove atomic journal seed directory");
 }
 
 /// Once the asset gate is active, the asset fee quote prices a new asset
