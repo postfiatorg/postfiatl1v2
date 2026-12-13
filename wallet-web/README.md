@@ -31,7 +31,7 @@ npm run preview
 ## Features
 
 - **Self-custody:** ML-DSA-65 keygen and signing in WASM, keys never leave the browser
-- **Encrypted vault:** AES-256-GCM with PBKDF2 (310k iterations), stored in IndexedDB
+- **Encrypted vault:** AES-256-GCM with Argon2id (64 MiB, three passes, four lanes) in IndexedDB. Legacy PBKDF2 vaults upgrade on verified unlock.
 - **PFT transfers:** Send PFT to any address
 - **Asset transfers:** Send pfUSDC, A666, and other issued assets
 - **Swap:** Transparent and private (Asset-Orchard shielded) swap modes

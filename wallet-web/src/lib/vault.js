@@ -1,18 +1,17 @@
 // Encrypted vault using Web Crypto API + IndexedDB.
-// Master seed encrypted with AES-256-GCM, key derived from passphrase via PBKDF2.
-
+// Both wallets use the same Argon2id v2 profile and AES-256-GCM envelope.
+import { encryptSeed, decryptSeed, upgradeVault, validateVault } from '../../../wallet-extension/lib/keystore.js';
 import {
   clearCustodyMaterialRegistry,
   registerCustodyMaterial,
 } from './custody-boundary.js';
 import { ACCOUNT_INDEX, CHAIN_ID, LEGACY_CHAIN_IDS } from './utils.js';
 import {
-  decodeVaultBlob, deriveVerifiedWallet, readBackupText, validateVaultIdentity,
+  deriveVerifiedWallet, readBackupText, validateVaultIdentity,
 } from '../../../wallet-extension/lib/vault-format.js';
 
-const SALT_BYTES = 16;
-const IV_BYTES = 12;
-const PBKDF2_ITERATIONS = 310000;
+export { upgradeVault };
+
 const DB_NAME = 'postfiat-wallet';
 const DB_VERSION = 1;
 const STORE_VAULTS = 'vaults';
@@ -215,23 +214,9 @@ export function clearAutoLock() {
 
 // --- Encryption ---
 
-function bytesToBase64(bytes) {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function decodeWebVault(blob) {
-  const decoded = decodeVaultBlob(blob);
-  if (Object.hasOwn(blob, 'iterations') && blob.iterations !== PBKDF2_ITERATIONS) {
-    throw new Error('Unsupported encrypted vault KDF parameters');
-  }
-  return decoded;
-}
-
 export async function readVaultBackup(file) {
   const backup = JSON.parse(await readBackupText(file));
-  decodeWebVault(backup?.vault);
+  validateVault(backup?.vault, { legacyWeb: true });
   return backup;
 }
 
@@ -251,69 +236,26 @@ function ensureWebCrypto() {
   }
 }
 
-export async function encryptVault(masterSeedHex, passphrase) {
+export async function encryptVault(masterSeedHex, passphrase, metadata) {
   ensureWebCrypto();
-  const enc = new TextEncoder();
-  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
-  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
-
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
-  );
-  const key = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt']
-  );
-
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    enc.encode(masterSeedHex)
-  );
-
-  return {
-    salt: bytesToBase64(salt),
-    iv: bytesToBase64(iv),
-    ciphertext: bytesToBase64(new Uint8Array(ciphertext)),
-  };
+  return encryptSeed(masterSeedHex, passphrase, metadata);
 }
 
-export async function decryptVault(blob, passphrase) {
+export async function decryptVault(blob, passphrase, metadata) {
   ensureWebCrypto();
-  const { salt, iv, ciphertext } = decodeWebVault(blob);
-  const enc = new TextEncoder();
-
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
-  );
-  const key = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt']
-  );
-
   try {
-    const plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv },
-      key,
-      ciphertext
-    );
-    return new TextDecoder().decode(plaintext);
-  } catch (e) {
-    throw new Error('Incorrect passphrase');
+    return await decryptSeed(blob, passphrase, metadata, { legacyWeb: true });
+  } catch (error) {
+    if (error.name === 'OperationError') throw new Error('Incorrect passphrase or damaged backup');
+    throw error;
   }
 }
 
 export async function reopenVault({ blob, metadata }, passphrase, wasm) {
   const { address, account_index: index = ACCOUNT_INDEX, chain_id: chainId } = metadata || {};
   validateVaultIdentity(address, index);
-  const seed = await decryptVault(blob, passphrase);
-  const domains = [CHAIN_ID, ...LEGACY_CHAIN_IDS, chainId];
+  const seed = await decryptVault(blob, passphrase, metadata);
+  const domains = blob.version === 2 ? [chainId] : [CHAIN_ID, ...LEGACY_CHAIN_IDS, chainId];
   return { seed, ...deriveVerifiedWallet(wasm, seed, address, index, domains) };
 }
 
@@ -344,19 +286,28 @@ function withStore(storeName, mode, callback) {
       let result;
       tx.oncomplete = () => { db.close(); resolve(result); };
       tx.onerror = () => { db.close(); reject(tx.error); };
+      tx.onabort = () => { db.close(); reject(tx.error || new Error('Wallet changed during update')); };
       result = callback(store);
     });
   });
 }
 
-export async function saveVault(accountId, blob, metadata) {
+export async function saveVault(accountId, blob, metadata, previousBlob) {
   await withStore(STORE_VAULTS, 'readwrite', (store) => {
-    store.put({
+    const put = () => store.put({
       accountId,
       vault: blob,
       metadata,
       updatedAt: new Date().toISOString(),
     });
+    if (!previousBlob) return put();
+    // Compare and replace in a single transaction after the slow KDF. A second
+    // tab may have removed or rotated the vault while the worker was running.
+    const read = store.get(accountId);
+    read.onsuccess = () => {
+      if (read.result?.vault?.ciphertext !== previousBlob.ciphertext) store.transaction.abort();
+      else put();
+    };
   });
 }
 

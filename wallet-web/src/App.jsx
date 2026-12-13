@@ -3,7 +3,7 @@ import { initWasm, getWasm } from './lib/wasm-loader.js';
 import { FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT, RpcClient } from './lib/rpc-client.js';
 import { TxBuilder } from './lib/tx-builder.js';
 import {
-  loadVault, saveVault, removeVault, encryptVault, reopenVault,
+  loadVault, saveVault, removeVault, encryptVault, reopenVault, upgradeVault,
   saveSettings, loadSettings, normalizeRpcEndpoint,
   clearSensitiveMemory, getDecryptedSeed, getDecryptedBackup, setDecryptedState,
   setAutoLockMinutes, resetAutoLock, clearAutoLock, setupUnloadCleanup,
@@ -326,8 +326,8 @@ function AccountWallet() {
       const result = wasm.wallet_keygen(CHAIN_ID, seed, ACCOUNT_INDEX);
       const { address, backup_json } = result;
 
-      const blob = await encryptVault(seed, passphrase);
       const metadata = { address, public_key_hex: result.public_key_hex, chain_id: CHAIN_ID, created_at: new Date().toISOString() };
+      const blob = await encryptVault(seed, passphrase, metadata);
       await saveVault('default', blob, metadata);
 
       setDecryptedState(seed, backup_json);
@@ -356,8 +356,8 @@ function AccountWallet() {
       const result = wasm.wallet_keygen(CHAIN_ID, seedHex, ACCOUNT_INDEX);
       const { address, backup_json } = result;
 
-      const blob = await encryptVault(seedHex, passphrase);
       const metadata = { address, public_key_hex: result.public_key_hex, chain_id: CHAIN_ID, created_at: new Date().toISOString() };
+      const blob = await encryptVault(seedHex, passphrase, metadata);
       await saveVault('default', blob, metadata);
 
       setDecryptedState(seedHex, backup_json);
@@ -379,10 +379,10 @@ function AccountWallet() {
     const vault = pendingRestore || await loadVault();
     if (!vault) throw new Error('No wallet found');
     const { seed, domain, result } = await reopenVault(vault, passphrase, getWasm());
-    if (pendingRestore) {
-      await saveVault('default', vault.blob, {
-        ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex,
-      });
+    if (pendingRestore || vault.blob.version !== 2) {
+      const metadata = { ...vault.metadata, chain_id: domain, public_key_hex: result.public_key_hex };
+      const blob = await upgradeVault(vault.blob, seed, passphrase, metadata);
+      await saveVault('default', blob, metadata, pendingRestore ? undefined : vault.blob);
       setPendingRestore(null);
     }
     setWalletNotice(domain === CHAIN_ID ? '' : `This wallet retains its original address and signing domain ${domain}.`);
@@ -410,11 +410,15 @@ function AccountWallet() {
     if (String(newPassphrase || '').length < 10) throw new Error('New passphrase must be at least 10 characters');
     const vault = await loadVault();
     if (!vault) throw new Error('The browser wallet is missing');
-    const blob = await encryptVault(seed, newPassphrase);
+    const { chain_id, account_index = ACCOUNT_INDEX, address } = vault.metadata;
+    if (address !== walletAddress || getWasm().wallet_keygen(chain_id, seed, account_index).address !== address) {
+      throw new Error('Stored wallet changed. Unlock it again before changing the passphrase.');
+    }
+    const blob = await encryptVault(seed, newPassphrase, vault.metadata);
     await saveVault('default', blob, {
       ...vault.metadata,
       passphrase_changed_at: new Date().toISOString(),
-    });
+    }, vault.blob);
     resetAutoLock(handleLock);
   };
 

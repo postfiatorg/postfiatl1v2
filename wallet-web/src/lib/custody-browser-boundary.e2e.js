@@ -191,7 +191,7 @@ async function startCaptureServer(capture) {
       response.end(fixtureHtml());
       return;
     }
-    if (['reviewed-signing.js', 'tx-builder.js', 'units.js', 'vault-format.js'].some(name => url.pathname === '/wallet-extension/lib/' + name)) {
+    if (['reviewed-signing.js', 'tx-builder.js', 'units.js', 'vault-format.js', 'keystore.js', 'vault-worker.js', 'noble-argon2id.js'].some(name => url.pathname === '/wallet-extension/lib/' + name)) {
       response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
       response.end(await readFile(join(WALLET_ROOT, '..', url.pathname)));
       return;

@@ -15,11 +15,11 @@ function decodeField(value, size, field) {
   // atob accepts whitespace, missing padding and nonzero unused bits.
   if (typeof value !== 'string' || value.length !== 4 * Math.ceil(size / 3)
       || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
-    throw new Error('Invalid encrypted vault ' + field);
+    throw new Error('Invalid encrypted blob ' + field);
   }
   const binary = atob(value);
   if (binary.length !== size || btoa(binary) !== value) {
-    throw new Error('Invalid encrypted vault ' + field);
+    throw new Error('Invalid encrypted blob ' + field);
   }
   return Uint8Array.from(binary, c => c.charCodeAt(0));
 }
