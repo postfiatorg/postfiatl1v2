@@ -449,16 +449,18 @@ pub struct PfUsdcArcFinalityStateV1 {
     /// exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_block_validator_set_commitment_in: Option<String>,
-    /// Bounded history of authenticated rotating blocks (`A -> B`) observed
-    /// under `vault_bridge_deposit_liveness_v1`, pinning exact `(block_height,
-    /// block_hash, in, out)` so a delayed second deposit from a rotating block
-    /// stays admissible even after a later `B -> B` block advances the head,
-    /// without allowing a retired validator set to forge arbitrary blocks.
+    /// Each rotation closes one era, including its exact terminal transition.
+    /// The next era starts at the following height. Legacy pins lack a floor
+    /// and interpret these entries as single-block transitions only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authenticated_rotations: Vec<PfUsdcArcValidatorRotationV1>,
     /// Opt in only for a governed vault deployment implementing rejection refunds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deposit_refunds_enabled: bool,
+    /// Exclusive lower bound of the retained interval table. Initialized to
+    /// the governed bootstrap height, advanced only when evicting an era.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_era_floor: Option<u64>,
 }
 
 impl PfUsdcArcFinalityStateV1 {
@@ -513,19 +515,43 @@ impl PfUsdcArcFinalityStateV1 {
         if self.authenticated_rotations.len() > MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
             return Err("pfUSDC Arc finality state exceeds authenticated rotation limit".to_string());
         }
-        let mut prev_height = 0_u64;
+        let eras = self.validator_era_floor.is_some();
+        let mut prev_height = self.validator_era_floor.unwrap_or_default();
+        if eras && (prev_height == 0 || prev_height > self.latest_block_height) {
+            return Err("invalid Arc validator era floor".into());
+        }
+        let mut previous_output = None;
         for rotation in &self.authenticated_rotations {
             rotation.validate()?;
             if rotation.block_height <= prev_height || rotation.block_height > self.latest_block_height {
                 return Err("pfUSDC Arc authenticated rotations must be strictly ordered and <= latest_block_height".to_string());
             }
+            if eras && previous_output.is_some_and(|out| out != &rotation.validator_set_commitment_in) {
+                return Err("disconnected Arc validator eras".into());
+            }
+            previous_output = Some(&rotation.validator_set_commitment_out);
             prev_height = rotation.block_height;
+        }
+        if let Some(floor) = self.validator_era_floor {
+            let terminal = self.authenticated_rotations.last()
+                .filter(|r| r.block_height == self.latest_block_height);
+            let expected_input = (floor < self.latest_block_height).then_some(
+                terminal.map_or(&self.validator_set_commitment, |r| &r.validator_set_commitment_in)
+            );
+            if previous_output.is_some_and(|out| out != &self.validator_set_commitment)
+                || terminal.is_some_and(|r| r.block_hash != self.latest_block_hash)
+                || self.latest_block_validator_set_commitment_in.as_ref() != expected_input {
+                return Err("Arc validator eras conflict with pinned header".into());
+            }
         }
         Ok(())
     }
 
     pub fn sync_header(&mut self, header: &ArcHeaderSyncV1, liveness: bool) -> Result<(), String> {
         self.validate()?;
+        if !liveness && self.validator_era_floor.is_some() {
+            return Err("Arc validator eras require deposit liveness".into());
+        }
         if header.chain_id != self.arc_chain_id || header.height <= self.latest_block_height
             || header.validators_in != self.validator_set_commitment {
             return Err("Arc header does not extend the pinned validator set".into());
@@ -550,7 +576,10 @@ impl PfUsdcArcFinalityStateV1 {
                 Some(input.to_owned());
             if input != output {
                 if self.authenticated_rotations.len() >= MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
-                    self.authenticated_rotations.remove(0);
+                    let evicted = self.authenticated_rotations.remove(0);
+                    if self.validator_era_floor.is_some() {
+                        self.validator_era_floor = Some(evicted.block_height);
+                    }
                 }
                 self.authenticated_rotations.push(PfUsdcArcValidatorRotationV1 {
                     block_height: height,
@@ -577,8 +606,8 @@ impl PfUsdcArcFinalityStateV1 {
     /// signed it. A proof for the pinned block itself is admitted when it
     /// carries that block's hash and exactly its recorded validator-set
     /// transition, so a block that rotated the set does not strand its other
-    /// deposits. A proof for an older block is admitted when it is signed by
-    /// the pinned validator set and does not rotate it. Neither moves the
+    /// deposits. Older ordinary blocks require the set covering that height
+    /// (the current set on legacy pins) on both sides. Neither moves the
     /// pinned state, so the pinned height never decreases. Replay protection
     /// is per `deposit_id` and is enforced by the deposit ledger, not by this
     /// height.
@@ -624,6 +653,11 @@ impl PfUsdcArcFinalityStateV1 {
         if !self.binds_route_of(values) {
             return Err("pfUSDC Arc proof does not match its pinned route state".to_string());
         }
+        if let Some(floor) = self.validator_era_floor {
+            if !admit_settled_heights || values.arc_block_height <= floor {
+                return Err("Arc proof outside retained validator eras".into());
+            }
+        }
         if !admit_settled_heights || values.arc_block_height > self.latest_block_height {
             if !signed_by_pinned_set {
                 return Err("pfUSDC Arc proof does not match its pinned route state".to_string());
@@ -659,31 +693,27 @@ impl PfUsdcArcFinalityStateV1 {
             }
             return Ok(());
         }
-        if let Some(rotation) = self
-            .authenticated_rotations
-            .iter()
-            .find(|r| r.block_height == values.arc_block_height)
-        {
+        // Closed intervals are (previous end, end]. The first end >= H
+        // selects the only possible era. Never fall back to today's set for
+        // a height covered by an older era, even if a set later recurs.
+        let end = self.authenticated_rotations.iter()
+            .find(|r| r.block_height >= values.arc_block_height);
+        if let Some(rotation) = end.filter(|r| r.block_height == values.arc_block_height) {
             if values.arc_block_hash != rotation.block_hash
                 || values.validator_set_commitment_in != rotation.validator_set_commitment_in
                 || values.validator_set_commitment_out != rotation.validator_set_commitment_out
             {
-                return Err(
-                    "pfUSDC Arc proof does not match the recorded rotating block".to_string(),
-                );
+                return Err("pfUSDC Arc proof does not match the recorded rotating block".into());
             }
             return Ok(());
         }
-        if !signed_by_pinned_set {
-            return Err("pfUSDC Arc proof does not match its pinned route state".to_string());
+        let expected = end.filter(|_| self.validator_era_floor.is_some())
+            .map_or(&self.validator_set_commitment, |r| &r.validator_set_commitment_in);
+        if &values.validator_set_commitment_in != expected {
+            return Err("pfUSDC Arc proof does not match its pinned route state".into());
         }
-        // An older block cannot change the validator set: the pinned
-        // commitment already reflects every rotation up to the pinned height.
-        if values.validator_set_commitment_out != self.validator_set_commitment {
-            return Err(
-                "pfUSDC Arc proof for a settled block must not rotate the validator set"
-                    .to_string(),
-            );
+        if &values.validator_set_commitment_out != expected {
+            return Err("pfUSDC Arc proof for a settled block must not rotate the validator set".into());
         }
         Ok(())
     }
@@ -729,6 +759,9 @@ impl PfUsdcArcFinalityStateV1 {
         }
         if self.deposit_refunds_enabled {
             pfusdc_append_u64(&mut out, 19, 1);
+        }
+        if let Some(floor) = self.validator_era_floor {
+            pfusdc_append_u64(&mut out, 20, floor);
         }
         Ok(out)
     }
@@ -2012,6 +2045,18 @@ impl PfUsdcEgressPublicValuesV1 {
         }
         Ok(())
     }
+}
+
+/// The PFTL admission grace and the source vault timer are independent.
+pub const ARC_EXCLUSION_GRACE_BLOCKS: u64 = 100_800;
+pub const ARC_EXCLUSION_REQUESTED: &str = "arc_exclusion_requested";
+pub const ARC_EXCLUDED: &str = "arc_excluded";
+
+/// Distinguish non-admission from admitted cancellations within the existing
+/// refund guest's fixed-size leaf. The actual deposit ID remains unchanged.
+pub fn arc_timeout_route(route_binding: &str) -> Result<String, String> {
+    validate_lower_hex_len("arc_timeout_route", route_binding, 64)?;
+    Ok(pfusdc_keccak_commitment("PFTL-ARC-TIMEOUT-V1", &pfusdc_decode_hex(route_binding)?))
 }
 
 /// A terminal rejection commits the governed profile and exact source deposit.

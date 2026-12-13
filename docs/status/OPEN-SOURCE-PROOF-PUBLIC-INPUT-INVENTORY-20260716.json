@@ -101,8 +101,8 @@
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
-    "crates/types/src/pfusdc_tier4_types.rs": "165ce660c82c237c6c8cd2abc50e80d63742b2dd85dfdb8bf5e9c21522062982",
-    "crates/execution/src/nav_vault_asset_execution.rs": "92b3f4f5c713f290a82058f52b870ef3b8c977bb990acf3d25827a40fc875aa1",
+    "crates/types/src/pfusdc_tier4_types.rs": "2e29cf705d07938aff86837ba2aaba472c09d06c47c1b801226dbbcd922570ee",
+    "crates/execution/src/nav_vault_asset_execution.rs": "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -115,11 +115,11 @@
     "programs/pfusdc-eth-mainnet-ingress/Cargo.lock": "06d5e683afcf1f0b708dacab9e43ce5a8ffac1b46dcc1ce82c933a65053c0082",
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
-    "crates/types/src/account_owned_asset_types.rs": "d5899cf3ca71c9cfb6b5a9b16789174ca9a7e2c5baf4d0bc0a28cb57f20467d7",
-    "crates/types/src/market_nav_asset_types.rs": "115ec40b7c46805fb7e72d2da5f00ef00ed0160fb62985e9028c30f1e57999cd",
+    "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
+    "crates/types/src/market_nav_asset_types.rs": "e72ed322fcbd16bec9862701ff1c649fd0ef4189fe777cd45fbcf7d353875658",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "4df8299ef251453a254b906cbd0de569dff2ece3348d03f8f46670e53baa307b"
+    "crates/node/src/execution_actions.rs": "fc107171433e6eadf67850932e542e3a13db4a75ab00c517bb0b80599360db06"
   },
   "systems": [
     {
@@ -1743,6 +1743,18 @@
       "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "#658 adds the new verifyDepositRejection(bytes,bytes) view and the public ARC_REFUND_PROGRAM_VKEY getter. The view checks the refund prefix and checkpoint, and verifies all bytes under 0x00715b7fb990295ea83cbcf6fbba3eb5537c3ee7b04a974385c78b1605c046c9. It does not consume the deposit or advance the checkpoint. Refunds need a newly deployed verifier and a refund-capable vault with corresponding governed route bindings. Existing withdrawal and checkpoint methods, programVKey, events and verifier storage are unchanged.",
       "crates/types/src/market_nav_asset_types.rs": "#655 validates a lowercase escrow-condition digest; #658 admits cancelled deposit status; #659 adds an optional committed FastPay mint-version floor to the state-root preimage. Update nodes and state readers so they agree on that state at activation. The chain/token route allowlist does not change.",
       "crates/execution/src/nav_vault_asset_execution.rs": "#656 changes deposit admission/renewal. #658 adds native header-sync verification under the header-sync program key 0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee and gated cancellation of unconsumed Arc deposits. Use the dedicated recovery guests and updated prover; header sync does not replace the governed deposit key. #664's activated NAV valuation scale changes packet overlays and settlement amounts: affected settlement proofs and reserve packets are recomputed."
+    }
+  },
+  "arc_era_and_non_admission_source_refresh": {
+    "date": "2026-12-13",
+    "branch": "fix/pfusdc-validator-era-table-and-refunds",
+    "scope": "Arc only. The 314-byte ingress and 142-byte header statements are unchanged. The 130-byte rejection leaf retains its layout and uses a distinct route digest for non-admission. The refund guest checks inclusion under the finalized exit root. No guest rebuild or deployment is asserted.",
+    "sources": {
+      "crates/types/src/pfusdc_tier4_types.rs": "Tag 20 commits the exclusive validator era floor. The timeout route digest is Keccak-256 of PFTL-ARC-TIMEOUT-V1, a zero byte and the raw route binding.",
+      "crates/types/src/account_owned_asset_types.rs": "Exclusion notices and terminal exclusions carry no ingress proof or claim authority. The grace is 100800 Post Fiat blocks.",
+      "crates/types/src/market_nav_asset_types.rs": "Recognize both exclusion statuses. Neither contributes finalized backing.",
+      "crates/execution/src/nav_vault_asset_execution.rs": "Admission supersedes a notice only after full verification. A sealed exclusion blocks admission across assets. Any admitted deposit blocks exclusion.",
+      "crates/node/src/execution_actions.rs": "Resolve notices against the authorized route and require deposit liveness for new era bootstraps."
     }
   }
 }

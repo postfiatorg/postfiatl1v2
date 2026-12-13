@@ -792,7 +792,23 @@ fn governed_vault_bridge_route_target(
             }
         }
         AssetTransactionOperation::ArcDepositCancel(op) => {
-            deposit_target(&op.asset_id, &op.evidence_root)?
+            if let Some(evidence) = op.unadmitted.as_ref() {
+                let state = ledger
+                    .arc_finality_states
+                    .iter()
+                    .find(|state| state.route_binding == evidence.route_binding)
+                    .ok_or("missing Arc exclusion route")?;
+                GovernedVaultBridgeRouteTarget {
+                    asset_id: op.asset_id.clone(),
+                    policy_hash: state.route_profile_hash.clone(),
+                    source_domain: evidence.source_domain(),
+                    evidence: Some(*evidence.clone()),
+                    withdrawal_packet: None,
+                    require_active: false,
+                }
+            } else {
+                deposit_target(&op.asset_id, &op.evidence_root)?
+            }
         }
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
             deposit_target(&operation.asset_id, &operation.evidence_root)?
@@ -3311,6 +3327,13 @@ fn execute_governance_actions(
                 }
             }
             if let Some(state) = activation.arc_finality_bootstrap.as_ref() {
+                if state.validator_era_floor.is_some()
+                    && governance
+                        .vault_bridge_deposit_liveness_v1_activation_height()
+                        .is_none_or(|h| h == 0 || h > block_height)
+                {
+                    return Err("Arc validator eras require active deposit liveness".into());
+                }
                 if state.deposit_refunds_enabled
                     && [
                         governance.pfusdc_arc_recovery_v1_activation_height(),

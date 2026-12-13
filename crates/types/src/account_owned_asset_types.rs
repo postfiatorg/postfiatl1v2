@@ -1840,6 +1840,10 @@ pub struct VaultBridgeDepositRecord {
 }
 
 impl VaultBridgeDepositRecord {
+    pub fn is_arc_exclusion(&self) -> bool {
+        matches!(self.status.as_str(), ARC_EXCLUSION_REQUESTED | ARC_EXCLUDED)
+    }
+
     pub fn new(
         asset_id: impl Into<String>,
         evidence_root: impl Into<String>,
@@ -1972,6 +1976,17 @@ impl VaultBridgeDepositRecord {
             );
         }
         match self.status.as_str() {
+            ARC_EXCLUSION_REQUESTED | ARC_EXCLUDED => {
+                if !self.source_proof_kind.is_empty() || self.evidence.route_binding.is_empty()
+                    || !self.challenger.is_empty() || !self.challenge_hash.is_empty()
+                    || self.challenge_bond != 0 || !self.attestations.is_empty()
+                    || self.submitted_at_height.checked_add(ARC_EXCLUSION_GRACE_BLOCKS) != Some(self.expires_at_height)
+                    || (self.status == ARC_EXCLUSION_REQUESTED && self.finalized_at_height != 0)
+                    || (self.status == ARC_EXCLUDED && self.finalized_at_height < self.expires_at_height)
+                {
+                    return Err("invalid Arc non-admission record".into());
+                }
+            }
             VAULT_BRIDGE_DEPOSIT_STATUS_PENDING => {
                 if self.finalized_at_height != 0 {
                     return Err(
