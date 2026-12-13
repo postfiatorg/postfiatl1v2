@@ -727,10 +727,10 @@ especially when integer lots, eligibility or expiry remove candidates.
 
 1. [XRPL Decentralized Exchange Architecture](https://xrpl.org/docs/concepts/tokens/decentralized-exchange) — XRPL Foundation (2024).
 2. [Limit Order Books](https://arxiv.org/pdf/1012.0349) — Martin D. Gould, Mason A. Porter, Stacy Williams, Mark McDonald, Daniel J. Fenn, Sam D. Howison (2013).
-3. [FairTraDEX: A Decentralised Exchange Preventing Value Extraction](https://arxiv.org/pdf/2202.06384) — Conor McMenamin, Vanesa Daza, Matthias Fitzi, Padraic O'Donoghue (2022).
+3. [The Design and Regulation of Exchanges: A Formal Approach](https://arxiv.org/pdf/2210.05447) — Mohit Garg, Suneel Sarswat (2022).
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A funded offer crosses available liquidity and can rest at its limit. | At activation the planner caps the standing sale at the submitted rate, returns surplus and skips unsafe historical quotes. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches`, `offer_create_has_residual` | Rounding can improve the owner’s rate or eliminate dust. Historical replay retains the old rule. |
 | 2. Priority and lot granularity determine executable depth. | Open directional books preserve exact price and tie order. Governed pairs trade in whole base lots at integer ticks. | `crates/types/src/offer_book.rs` · `Priority` and `crates/types/src/dex_grid.rs` · `DexGrid::units` | Same-height sequence remains owner-local. Expired open keys can increase traversal. Valid orders can still fill the 128-candidate window. |
-| 3. Concealed orders and batch clearing limit the advantage of seeing order flow. | Sequential public offers cross at individual maker prices. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` and `crates/execution/src/fee_replay_execution_tests.rs` · `offer_create_fully_crosses_best_maker_and_emits_fill_receipt` | No commitment phase, uniform clearing price, maker competition guarantee or bound on extractable value. Bilateral escrow supplies no such guarantee either. |
+| 3. Each continuous auction step respects price-time priority, conserves orders and leaves no matchable pair (§3). | The planner crosses at resting rates, accounts for residuals and limits the candidate scan. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` | Lot constraints can skip a better quote. Height and owner-local sequence cannot establish arrival order or prevent proposer reordering (§9). |

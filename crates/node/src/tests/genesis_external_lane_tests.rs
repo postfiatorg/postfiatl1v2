@@ -1400,6 +1400,7 @@ pub(super) mod release_path {
             wrapped_navcoin_code_hash: lane_bytes(&lane.policy.token_runtime_code_hash),
         };
         EthereumExternalEventProofV1 {
+            inbound: None,
             checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes: vec![] },
             receipt_proof: EthereumReceiptProofV1 {
                 transaction_index: 0,

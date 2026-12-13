@@ -168,7 +168,7 @@ Let `S` be the earliest genesis or governed `asset_orchard_sound_circuits_v1_act
 | --- | --- | --- | --- | --- |
 | Live, `S` unset or height below `S` | v4 | v2 | v2 | `crates/privacy_orchard/src/verify.rs:818-834`, `crates/privacy_orchard/src/verify.rs:926-961` |
 | Archive policy below cutover | v4 or v3 | v2 or v1 | v2 | `crates/privacy_orchard/src/verify.rs:869-876`, `crates/privacy_orchard/src/verify.rs:915-961` |
-| Height at or above `S`, including replay | v5 | v3 | v3 | `crates/privacy_orchard/src/verify.rs:836-855`, `crates/privacy_orchard/src/verify.rs:879-899`, `crates/privacy_orchard/src/verify.rs:926-945` |
+| Height at or above `S`, including replay | v5 or split v1 | v3 | v3 | `crates/privacy_orchard/src/verify.rs:836-855`, `crates/privacy_orchard/src/verify.rs:879-899`, `crates/privacy_orchard/src/verify.rs:926-945` |
 
 Two exceptions require archive replay and a listed `postfiat-wan-devnet-2` height and batch ID.
 Pre-pricing swaps have separate application logic. Pre-repin exits use the recorded anchor and
@@ -186,6 +186,8 @@ Halo2 reconstructs keys from pinned assemblies. Each asset proof uses `SingleVer
 
 | Key | Runtime pinned VK fingerprint | Source |
 | --- | --- | --- |
+| Split v1 leg 0 | `418a93b84a21e43db1b8bc45924889983fc980e496b92e98f7dd1ebf0cbd6101cddfa9d07d77c05d934b2c70422f039d` | `crates/privacy_orchard/src/split_swap.rs` |
+| Split v1 leg 1 | `2518e4bccd90ccc445c11463df98bb891b85d8fcd4d4f77323e080777b2e2bca0885250eab4c3bcf57a46831e0bb4b25` | `crates/privacy_orchard/src/split_swap.rs` |
 | Swap v5 | `bb7b76d052d63ddf3ad1ca7ca08a2a81959e65a99460c4eef01101e7781db0494c7d3c8d9c1ae8bebd434ad9115972f2` | `crates/privacy_orchard/src/asset_orchard_circuit.rs:119-120` |
 | Swap v4 | `1b38a9d9906cbfce9addf9a500a1b4bec720a33118507946f427a628772fac48f1786bffa390a5254db215fadf7f3460` | `crates/privacy_orchard/src/asset_orchard_circuit.rs:123-124` |
 | Swap v3 | `0cd57d13af7cd85965c4be283b40243d0fb582b7d5c99d77237b7f72dd18529879eb776b4ac0cd04bbe2198393c4eb97` | `crates/privacy_orchard/src/asset_orchard_circuit.rs:127-128` |
@@ -311,8 +313,18 @@ Amounts are integer atoms.
 | --- | --- | --- | --- |
 | Deposit | `A > 0`, `b = −A`, inner fee zero, transfer amount `A + f` to `FEE_COLLECTOR_ADDRESS` | Funding debit includes `t`. Remove `A + f` from the sink, add a deposit event and credit `A` to the shielded budget. Receipt fees are `f + t`. | `crates/node/src/orchard_policy_actions.rs:3529-3547`, `crates/node/src/orchard_state_application.rs:481-526`, `crates/node/src/orchard_state_application.rs:558-605`, `crates/node/src/orchard_state_application.rs:840-914` |
 | Plain bundle, zero fee | `b ≤ 0` | Zero net flow or consume `−b` from unused target-pool deposit/migration budget. No external debit in this path. | `crates/node/src/orchard_state_application.rs:1-36`, `crates/node/src/orchard_state_application.rs:140-186`, `crates/node/src/orchard_state_application.rs:308-327` |
-| Private spend, positive fee | `b = f > 0` within issued value and at least the resource minimum | Burn `f` from the pool. The one-note builder pays the chosen recipient and sends any remainder to change. | `crates/node/src/orchard_state_application.rs:328-381`, `crates/privacy_orchard/src/verify.rs:2353-2456` |
+| Private spend, positive fee | `b = f > 0` within issued value and at least the resource minimum | Burn `f` from the pool. The native builder merges inputs, splits payments and returns shielded change. | `crates/node/src/orchard_state_application.rs:328-381`, `crates/privacy_orchard/src/verify.rs:2353-2456` |
 | Withdrawal | `b = A + f > 0` within issued value, `A > 0`, matching inner and outer fees | Burn `f`, credit `A` to the bound transparent destination after pool acceptance. The builder supports shielded change. | `crates/node/src/orchard_state_application.rs:615-722`, `crates/node/src/orchard_state_application.rs:778-804`, `crates/privacy_orchard/src/verify.rs:2483-2579` |
+
+**Native composition.** `orchard_build_multi_spend_action` accepts 1–8 distinct
+positive notes controlled by the same spending key at one anchor. Check each
+path. Sum inputs with checked arithmetic through the signed 64-bit maximum.
+Pay one or more positive outputs. Subtract the fee and payments exactly once.
+Reject a deficit. For a positive remainder require a shielded change address
+and add exactly one change note with a zero memo. Omit zero change. Payments
+and change together may not exceed eight outputs. Verify the resulting
+bundle's public value balance equals the fee. For example, inputs of 10 and
+10 fund payments of 12 and 6, change of 1 and a fee of 1.
 
 For a deposit, execution checks the transfer domain, signature, next sequence, minimum transfer
 fee, funds and reserve. The node rejects a repeated turnstile event. It applies the transfer and
@@ -494,17 +506,33 @@ constants would change replay inputs. `crates/privacy_orchard/src/asset_orchard.
 
 ### Swap verification and application
 
-In `crates/privacy_orchard/src/asset_orchard_action_builders.rs`, each party locally calls
-`AssetOrchardSwapLeg::prepare` with its input, original on-chain v2 ciphertext and expected receipt.
-It authenticates the ciphertext before exporting a contribution. Legacy viewing witnesses can
-open a v1 wallet, so never contribute legacy inputs or reuse seeds. Send the confidential
-contribution to the joint prover and retain a local copy. `prove_asset_orchard_swap` constructs
-one proof at a common anchor. Each party calls `authorize` locally to check the price, domain,
-circuit, nullifier, randomized key and both recoverable outputs before signing the same digest.
-Only signatures return to `assemble_asset_orchard_swap`, which verifies both. Consensus verifies
-the proof. The prover sees openings, paths and viewing witnesses, including `nk`, `rivk` and
-randomizers. It receives neither signing keys nor output seeds. The convenience builder and
-existing CLI that take both wallet files are for a single custodian only.
+**Independent proving.** For separate owners, use `asset_orchard.swap.split.v1`
+under the sound-circuit policy. The wallet API is in
+[split_swap.rs](../../crates/privacy_orchard/src/split_swap.rs). The two-wallet
+convenience builder and CLI remain for a single custodian.
+
+1. Each wallet calls `AssetOrchardSwapLeg::prepare` locally with the original
+   v2 ciphertext, its note and a fresh seed for its own receipt. Keep the
+   opening, Merkle witness, `rseed`, `nk`, viewing and spend keys local.
+   Exchange only `SplitInput` (anchor, nullifier, randomized verification
+   key and blinded accounting commitment). Require a common anchor.
+2. Derive each receipt rho from the common domain, anchor, ordered nullifiers,
+   randomized keys and position. Exchange `SplitOutput` (commitment and
+   ciphertext). The receiving wallet encrypts its own output. Construct the
+   same proposal with the agreed pricing claim. Share a fresh independent
+   nonzero field blind over an authenticated private channel.
+3. Each wallet proves its own spend and receipt at k=15. Both circuits enforce
+   pricing and conservation and expose the same extra instance field at row
+   28. It commits the blind and the twelve ordered input and output tag/value
+   fields under `postfiat.asset_orchard.split.values.v1` with Poseidon.
+   This equality binds the private terms across the proofs. Public accounting
+   points alone cannot establish equality of the note openings.
+4. Concatenate the two equal-width contributions in role order. Each starts
+   with the 32-byte binding. Require equal bindings, both pinned verification
+   keys and complete proof consumption. Each owner verifies the proofs,
+   domain, agreed price, local spend and decrypted receipt before signing.
+   Assemble both signatures over the same action. Reject reordered signatures,
+   altered terms and pre-cutover use. Neither peer needs the other's witness.
 
 1. **Conservation.** One Boolean `s` is equality-constrained across the low tag, high tag and
    value rows. For each component `out0 = in0 + s(in1 − in0)` and `out1 = in1 + s(in0 − in1)`.
@@ -652,10 +680,11 @@ the earlier v4 swap. A current review must identify the actual generation and pi
 above establish no audit verdict. `docs/security/orchard-h-action-binding-audit-scope.md:3-27`, `docs/security/orchard-h-action-binding-audit-scope.md:52-77`,
 `docs/security/orchard-h-action-binding-audit-scope.md:143-161`.
 
-**Pre-Mainnet Gates for v2 circuits.** Full multi-note split, merge and shielded change,
-hiding ingress proofs, independent per-leg proving and in-circuit per-asset value commitments
-remain deferred. The current k=15 circuits retain fixed arity. A new statement requires
-reviewed constraints, new pins, a versioned cutover and archive replay.
+**Pre-Mainnet gates.** Native Orchard supports variable arity. AssetOrchard
+swaps still exchange two whole notes. General variable-arity issued-asset
+change, hiding ingress proofs and in-circuit per-asset accounting points
+require separate constraints and reviewed pins. The split proof pair also
+requires independent review and release qualification before deployment.
 
 ### Pre-Mainnet Security Gates
 
@@ -700,6 +729,6 @@ The entries retain the reference list’s bylines and dates. The current ZIP 226
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. Orchard separates spending, viewing and note recovery capabilities. | Native bundles use the Orchard verifier. AssetOrchard v2 separates reporting from signing. | `crates/privacy_orchard/src/verify.rs` · `verify_authorized_bundle` and `crates/privacy_orchard/src/asset_orchard.rs` · `AssetOrchardWalletNote` | An asset note seed is unsuitable as a reporting credential. Native and asset actions share a pool slot. |
-| 2. Shielded asset transfers and burns need asset-specific conservation. | Asset swaps check accounting commitments. Egress debits the selected balance. | `crates/node/src/orchard_state_application.rs` · `validate_asset_orchard_swap_accounting`, `debit_asset_orchard_balance` | Fixed swap legs and whole-note exits do not provide general split, merge and hidden change semantics. |
+| 2. Shielded asset transfers and burns need asset-specific conservation. | Asset swaps check accounting commitments. Egress debits the selected balance. | `crates/node/src/orchard_state_application.rs` · `validate_asset_orchard_swap_accounting`, `debit_asset_orchard_balance` | Native split and merge support does not change issued-asset swap or exit arity. |
 | 3. Recursive composition verifies earlier proofs within a new proof. | Separate proofs use pinned circuit generations and individual verification. | `crates/privacy_orchard/src/asset_orchard_circuit.rs` · `ASSET_ORCHARD_SWAP_V1_K`, `ASSET_ORCHARD_PRIVATE_EGRESS_V1_K`, `verify_proof` | Both parameters are 15. Block weights limit work without recursive amortization. |
 | 4. A spend proves membership and enforces freshness without revealing its source note. | State checks anchors and nullifiers. New input records omit leaf labels. | `crates/node/src/orchard_state_application.rs` · `apply_verified_asset_orchard_swap_action_to_state` and `crates/privacy_orchard/src/asset_orchard.rs` · `asset_orchard_swap_accounting_records` | Historical labels, entry openings and public policy metadata limit unlinkability. No general private-payment security theorem follows. |

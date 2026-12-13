@@ -835,6 +835,7 @@ pub fn build_external_lane_lock_proof(
         amount_atoms: event.amount_atoms,
         recipient,
         proof: EthereumExternalEventProofV1 {
+            inbound: None,
             checkpoint_certificate: certificate,
             receipt_proof: built.proof,
             log_index,

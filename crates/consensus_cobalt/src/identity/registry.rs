@@ -11,8 +11,23 @@ pub struct TrustedIssuersRegistry(BTreeMap<String, BTreeSet<String>>);
 #[derive(Default)]
 pub struct ClaimTopicsRegistry(BTreeSet<String>);
 
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
+pub enum AgentRole {
+    Issuer,
+    Compliance,
+}
+
 #[derive(Serialize)]
 pub enum Mutation {
+    Delegate {
+        agent: String,
+        role: AgentRole,
+        enabled: bool,
+    },
+    Cache {
+        account: String,
+        claims: Vec<Credential>,
+    },
     Bind {
         account: String,
         did: String,
@@ -60,6 +75,10 @@ struct StatusList {
 pub struct IdentityRegistry {
     owner: String,
     sequence: u64,
+    guardians: BTreeSet<String>,
+    threshold: usize,
+    agents: BTreeSet<(String, AgentRole)>,
+    cache: BTreeMap<String, Vec<Credential>>,
     accounts: BTreeMap<String, String>,
     issuers: TrustedIssuersRegistry,
     required: ClaimTopicsRegistry,
@@ -67,11 +86,28 @@ pub struct IdentityRegistry {
 }
 
 impl IdentityRegistry {
-    pub fn new(dids: &DidRegistry, owner: &str) -> Result<Self, Error> {
-        dids.resolve(owner)?;
+    pub fn new(
+        dids: &DidRegistry,
+        owner: &str,
+        guardians: BTreeSet<String>,
+        threshold: usize,
+    ) -> Result<Self, Error> {
+        let mut keys = BTreeSet::from([&dids.resolve(owner)?.keys.capability_invocation]);
+        if threshold < 2 || threshold > guardians.len() || guardians.len() > 32 {
+            return Err(Error::InvalidDocument);
+        }
+        for guardian in &guardians {
+            if !keys.insert(&dids.resolve(guardian)?.keys.capability_invocation) {
+                return Err(Error::InvalidKey);
+            }
+        }
         Ok(Self {
             owner: owner.into(),
             sequence: 0,
+            guardians,
+            threshold,
+            agents: BTreeSet::new(),
+            cache: BTreeMap::new(),
             accounts: BTreeMap::new(),
             issuers: TrustedIssuersRegistry::default(),
             required: ClaimTopicsRegistry::default(),
@@ -81,6 +117,61 @@ impl IdentityRegistry {
 
     pub fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    pub fn recovery_bytes(&self, successor: &str, sequence: u64) -> Vec<u8> {
+        serde_json::to_vec(&(
+            &self.owner,
+            &self.guardians,
+            self.threshold,
+            successor,
+            sequence,
+        ))
+        .unwrap()
+    }
+
+    /// No signature or live DID is required from the lost owner.
+    pub fn recover(
+        &mut self,
+        dids: &DidRegistry,
+        successor: &str,
+        sequence: u64,
+        approvals: &[(String, String)],
+        now: i64,
+    ) -> Result<(), Error> {
+        if self.sequence.checked_add(1) != Some(sequence)
+            || successor == self.owner
+            || self.guardians.contains(successor)
+            || !(self.threshold..=self.guardians.len()).contains(&approvals.len())
+        {
+            return Err(Error::Conflict);
+        }
+        let next = dids.resolve(successor)?;
+        if timestamp(&next.updated)? > now {
+            return Err(Error::OutsideValidity);
+        }
+        let mut keys = BTreeSet::from([&next.keys.capability_invocation]);
+        let bytes = self.recovery_bytes(successor, sequence);
+        for (id, sig) in approvals {
+            let doc = dids.resolve(id)?;
+            if !self.guardians.contains(id)
+                || !keys.insert(&doc.keys.capability_invocation)
+                || timestamp(&doc.updated)? > now
+            {
+                return Err(Error::InvalidProof);
+            }
+            verify(
+                &doc.keys.capability_invocation,
+                &bytes,
+                b"postfiat/identity/recovery/v1",
+                sig,
+            )?;
+        }
+        self.owner = successor.into();
+        self.agents.clear();
+        self.cache.clear();
+        self.sequence = sequence;
+        Ok(())
     }
 
     /// The owner controls policy. Only a trusted issuer can publish its own
@@ -98,7 +189,28 @@ impl IdentityRegistry {
         }
         let signer = match &change.mutation {
             Mutation::Publish { issuer, .. } => issuer,
-            _ => &self.owner,
+            mutation => {
+                let owner = dids.resolve(&self.owner)?;
+                if timestamp(&owner.updated)? > now {
+                    return Err(Error::OutsideValidity);
+                }
+                if change.method == owner.method("capabilityInvocation") {
+                    &self.owner
+                } else {
+                    let role = match mutation {
+                        Mutation::Bind { .. }
+                        | Mutation::Remove { .. }
+                        | Mutation::Cache { .. } => AgentRole::Compliance,
+                        Mutation::Trust { .. } => AgentRole::Issuer,
+                        _ => return Err(Error::InvalidProof),
+                    };
+                    let agent = change.method.split_once('#').ok_or(Error::InvalidProof)?.0;
+                    if !self.agents.contains(&(agent.to_owned(), role)) {
+                        return Err(Error::InvalidProof);
+                    }
+                    agent
+                }
+            }
         };
         let doc = dids.resolve(signer)?;
         if change.method != doc.method("capabilityInvocation") || now < timestamp(&doc.updated)? {
@@ -111,6 +223,28 @@ impl IdentityRegistry {
             signature,
         )?;
         match change.mutation {
+            Mutation::Delegate {
+                agent,
+                role,
+                enabled,
+            } => {
+                if enabled {
+                    if agent == self.owner
+                        || self.guardians.contains(&agent)
+                        || timestamp(&dids.resolve(&agent)?.updated)? > now
+                    {
+                        return Err(Error::InvalidDocument);
+                    }
+                    self.agents.insert((agent, role));
+                } else {
+                    self.agents.remove(&(agent, role));
+                }
+            }
+            Mutation::Cache { account, claims } => {
+                let holder = self.accounts.get(&account).ok_or(Error::Unregistered)?;
+                self.check_claims(dids, holder, &claims, now)?;
+                self.cache.insert(account, claims);
+            }
             Mutation::Bind { account, did } => {
                 if account.is_empty()
                     || account.len() > postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
@@ -119,10 +253,12 @@ impl IdentityRegistry {
                     return Err(Error::InvalidDocument);
                 }
                 dids.resolve(&did)?;
+                self.cache.remove(&account);
                 self.accounts.insert(account, did);
             }
             Mutation::Remove { account } => {
                 self.accounts.remove(&account).ok_or(Error::Unregistered)?;
+                self.cache.remove(&account);
             }
             Mutation::Trust {
                 issuer,
@@ -257,10 +393,39 @@ impl IdentityRegistry {
             &Presentation::challenge(account, nonce),
             now,
         )?;
+        self.check_claims(dids, &vp.holder, &vp.verifiable_credential, now)
+    }
+
+    /// Passive receipt checks current signed claims, never a cached boolean.
+    pub fn is_eligible(&self, dids: &DidRegistry, account: &str, now: i64) -> Result<(), Error> {
+        let holder = self.accounts.get(account).ok_or(Error::Unregistered)?;
+        if timestamp(&dids.resolve(&self.owner)?.updated)? > now
+            || timestamp(&dids.resolve(holder)?.updated)? > now
+        {
+            return Err(Error::OutsideValidity);
+        }
+        self.check_claims(
+            dids,
+            holder,
+            self.cache.get(account).ok_or(Error::MissingClaim)?,
+            now,
+        )
+    }
+
+    fn check_claims(
+        &self,
+        dids: &DidRegistry,
+        holder: &str,
+        claims: &[Credential],
+        now: i64,
+    ) -> Result<(), Error> {
+        if claims.is_empty() || claims.len() != self.required.0.len() {
+            return Err(Error::MissingClaim);
+        }
         let mut seen = BTreeSet::new();
         let mut ids = BTreeSet::new();
-        for vc in &vp.verifiable_credential {
-            let topic = self.verify_credential(dids, vc, &vp.holder, now)?;
+        for vc in claims {
+            let topic = self.verify_credential(dids, vc, holder, now)?;
             if !self.required.0.contains(topic) || !seen.insert(topic) || !ids.insert(&vc.id) {
                 return Err(Error::MissingClaim);
             }

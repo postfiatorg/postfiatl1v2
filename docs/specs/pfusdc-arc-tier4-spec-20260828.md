@@ -99,10 +99,14 @@ For a new route, set `validator_era_floor` to the bootstrap height in the signed
 | --- | --- | --- |
 | Higher | Input equals pinned set | Install height, hash, input and output. Close an era only when sets differ. |
 | Equal | Same hash, recorded input and pinned output | None |
-| Lower, at a retained rotation end | Exact saved hash, input and output | None |
-| Other lower height | Both sets equal the signing set of the first end above the height, or the open era's pinned set if no such end exists | None |
+| Lower, at a retained rotation end | Exact saved hash, input and output within the lookback | None |
+| Other lower height | Exact ordinary header recorded during forward progress, with both sets equal to that era’s signing set | None |
 
-**Example.** Bootstrap at 90 with A, rotate A → B at 100 and B → C at 110. Block 99 needs A → A, block 100 needs its exact A → B transition and block 101 needs B → B. The 65th rotation evicts the oldest of **64 closed eras** and moves the floor to its end, even if the old set later returns. R10 uses the same table. Higher proofs can skip heights. Ordinary historical hashes rely on honest Arc quorum behavior and R4, without a stored parent chain.
+**Expiry.** Require `pin − height ≤ 256` for every historical proof, including a rotation end. Commit the ordered ordinary header pins with tags 21 and 22. Advance only from the pinned output. Never fill a skipped height retrospectively. Evict expired hashes and anything at or below the exclusive floor. Closing a 65th era moves the floor to the end of the oldest retained era. Reuse of a validator key cannot reopen a discarded interval. R10 uses the same checks.
+
+**Example.** Bootstrap at 90 with A. Observe 99 under A, rotate A → B at 100 and B → C at 110. Only the observed hash at 99 and the recorded transition at 100 qualify. An unseen 101 fails even with B signatures. At 356 the transition at 100 still qualifies. At 357 it expires.
+
+The EVM consumer [PfUsdcArcIngressVerifier](../../crates/ethereum-contracts/src/PfUsdcArcIngressVerifier.sol) pins the SP1 verifier runtime, program key, route and bootstrap. It verifies the same 314-byte ingress journal, advances from the current set and retains transition hashes keyed by height modulo 257. Historical admission checks the exact hash, age and rotation distance. A deposit ID can succeed only once. This consumer is separate from the source vault's custody and refund methods.
 
 ## 4. Follow one deposit on Post Fiat
 

@@ -839,7 +839,7 @@ fn validate_asset_orchard_swap_vk_policy(
 ) -> Result<(), OrchardVerificationError> {
     match policy {
         AssetOrchardVkVerificationPolicy::LiveCurrent => match circuit_id {
-            ASSET_ORCHARD_CIRCUIT_ID_V5 => Ok(()),
+            ASSET_ORCHARD_CIRCUIT_ID_V5 | crate::asset_orchard_circuit::SPLIT_ID => Ok(()),
             ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY | ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
                 Err(OrchardVerificationError::new(
                     "asset_orchard_legacy_circuit_replay_only",
@@ -973,7 +973,7 @@ pub fn verify_serialized_asset_orchard_swap_action_with_cutover(
 }
 
 /// Verifies a consensus swap action under the governed sound-circuits cutover.
-/// At or after the activation height (`sound_circuits_active == true`), ONLY `v5` is
+/// At or after the activation height (`sound_circuits_active == true`), `v5` and the split proof pair are
 /// accepted on every path (live, catch-up, and archive replay). Before the height (or
 /// while unset), `v5` is refused identically to `public/main`, `v4` is accepted on
 /// every path, and oldest `v3` keeps `public/main`'s exact archive-replay-only allowance.
@@ -1058,31 +1058,39 @@ fn verify_serialized_asset_orchard_swap_action_with_policy(
     log_timing!("public_instance");
     let proof = action.proof.to_bytes()?;
     log_timing!("proof_bytes");
-    let verifying_key = match vk_policy {
-        AssetOrchardVkVerificationPolicy::LiveCurrent => AssetOrchardSwapVerifyingKey::cached()?,
-        AssetOrchardVkVerificationPolicy::LivePreSoundCutover
-        | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => {
-            AssetOrchardSwapVerifyingKey::cached_for_archive_replay(&action.circuit_id)?
+    if action.circuit_id == crate::asset_orchard_circuit::SPLIT_ID {
+        crate::asset_orchard_circuit::verify_split_proof(&proof, &public_instance)?;
+    } else {
+        let verifying_key = match vk_policy {
+            AssetOrchardVkVerificationPolicy::LiveCurrent => {
+                AssetOrchardSwapVerifyingKey::cached()?
+            }
+            AssetOrchardVkVerificationPolicy::LivePreSoundCutover
+            | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => {
+                AssetOrchardSwapVerifyingKey::cached_for_archive_replay(&action.circuit_id)?
+            }
+        };
+        log_timing!("verifying_key_cached");
+        verifying_key.metadata().validate_release_pin()?;
+        log_timing!("release_pin");
+        let proof_verify_start = std::time::Instant::now();
+        if let Err(error) = verifying_key.verify_proof(&proof, &public_instance) {
+            record_asset_orchard_swap_proof_verify_timing(
+                AssetOrchardSwapProofVerifyTimingReport {
+                    schema: "postfiat.asset_orchard_swap.proof_verify_timing.v1".to_string(),
+                    halo2_verify_proof_ms: asset_orchard_timing_elapsed_ms(proof_verify_start),
+                    result: "error".to_string(),
+                },
+            );
+            return Err(error.into());
         }
-    };
-    log_timing!("verifying_key_cached");
-    verifying_key.metadata().validate_release_pin()?;
-    log_timing!("release_pin");
-    let proof_verify_start = std::time::Instant::now();
-    if let Err(error) = verifying_key.verify_proof(&proof, &public_instance) {
         record_asset_orchard_swap_proof_verify_timing(AssetOrchardSwapProofVerifyTimingReport {
             schema: "postfiat.asset_orchard_swap.proof_verify_timing.v1".to_string(),
             halo2_verify_proof_ms: asset_orchard_timing_elapsed_ms(proof_verify_start),
-            result: "error".to_string(),
+            result: "ok".to_string(),
         });
-        return Err(error.into());
+        log_timing!("verify_proof");
     }
-    record_asset_orchard_swap_proof_verify_timing(AssetOrchardSwapProofVerifyTimingReport {
-        schema: "postfiat.asset_orchard_swap.proof_verify_timing.v1".to_string(),
-        halo2_verify_proof_ms: asset_orchard_timing_elapsed_ms(proof_verify_start),
-        result: "ok".to_string(),
-    });
-    log_timing!("verify_proof");
     let _ = timing_stage;
 
     Ok(VerifiedAssetOrchardSwap {
@@ -2353,6 +2361,31 @@ pub fn orchard_build_spend_action(
     change_address_raw_hex: Option<&str>,
     memo: [u8; ORCHARD_MEMO_BYTES],
 ) -> Result<OrchardShieldedAction, OrchardVerificationError> {
+    orchard_build_multi_spend_action(
+        domain,
+        pool_id,
+        fee,
+        anchor,
+        spending_key_bytes,
+        std::slice::from_ref(spend_note),
+        &[(recipient_address_raw_hex, recipient_value, memo)],
+        change_address_raw_hex,
+    )
+}
+
+/// One native Orchard bundle with a common anchor and spending authority.
+/// The optional change address receives exactly the positive residual.
+#[allow(clippy::too_many_arguments)]
+pub fn orchard_build_multi_spend_action(
+    domain: &OrchardAuthorizingDomain,
+    pool_id: impl Into<String>,
+    fee: u64,
+    anchor: OrchardAnchor,
+    spending_key_bytes: [u8; 32],
+    inputs: &[OrchardSpendNote],
+    payments: &[(&str, u64, [u8; ORCHARD_MEMO_BYTES])],
+    change_address_raw_hex: Option<&str>,
+) -> Result<OrchardShieldedAction, OrchardVerificationError> {
     domain.validate()?;
     let pool_id = pool_id.into();
     if pool_id != domain.pool_id {
@@ -2364,64 +2397,82 @@ pub fn orchard_build_spend_action(
             ),
         ));
     }
-    if spend_note.witness_anchor != anchor.as_hex() {
-        return Err(OrchardVerificationError::new(
-            "anchor_mismatch",
-            "Orchard spend witness anchor does not match requested action anchor",
-        ));
-    }
     let spending_key = orchard_spending_key_from_bytes(&spending_key_bytes)?;
     let full_viewing_key = FullViewingKey::from(&spending_key);
     let ovk = full_viewing_key.to_ovk(Scope::External);
     let spend_authorizing_key = SpendAuthorizingKey::from(&spending_key);
-    let note = orchard_note_from_spend_note(spend_note)?;
-    let merkle_path = orchard_merkle_path_from_spend_note(spend_note)?;
-    let path_root = merkle_path.root(note.commitment().into());
-    if bytes_to_hex(&path_root.to_bytes()) != anchor.as_hex() {
-        return Err(OrchardVerificationError::new(
-            "anchor_mismatch",
-            "Orchard spend note witness does not resolve to requested anchor",
-        ));
-    }
 
-    let output_value = spend_note.value.checked_sub(fee).ok_or_else(|| {
-        OrchardVerificationError::new(
-            "fee_exceeds_note_value",
-            format!(
-                "Orchard spend fee {fee} exceeds input note value {}",
-                spend_note.value
-            ),
-        )
-    })?;
-    if recipient_value > output_value {
-        return Err(OrchardVerificationError::new(
-            "recipient_value_exceeds_spendable_value",
-            format!(
-                "Orchard spend recipient value {recipient_value} exceeds input value {} minus fee {fee}",
-                spend_note.value
-            ),
-        ));
-    }
-    let change_value = output_value - recipient_value;
-    if change_value > 0 && change_address_raw_hex.is_none() {
-        return Err(OrchardVerificationError::new(
-            "missing_change_address",
-            "Orchard spend requires a change address when recipient value is below input minus fee",
-        ));
-    }
-    let recipient = orchard_address_from_raw_hex(recipient_address_raw_hex)?;
     let mut builder = Builder::new(BundleType::DEFAULT, anchor.to_orchard()?);
-    builder
-        .add_spend(full_viewing_key, note, merkle_path)
-        .map_err(|error| OrchardVerificationError::new("add_spend_failed", error.to_string()))?;
-    builder
-        .add_output(
-            Some(ovk.clone()),
-            recipient,
-            NoteValue::from_raw(recipient_value),
-            memo,
+    let invalid = || {
+        OrchardVerificationError::new(
+            "invalid_orchard_composition",
+            "duplicate, empty, oversized or overflowing Orchard composition",
         )
-        .map_err(|error| OrchardVerificationError::new("add_output_failed", error.to_string()))?;
+    };
+    if !(1..=DEFAULT_MAX_ORCHARD_ACTIONS).contains(&inputs.len())
+        || !(1..=DEFAULT_MAX_ORCHARD_ACTIONS).contains(&payments.len())
+    {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    for spend_note in inputs {
+        if spend_note.value == 0 || !seen.insert(&spend_note.commitment) {
+            return Err(invalid());
+        }
+        total = total
+            .checked_add(spend_note.value)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(invalid)?;
+        if spend_note.witness_anchor != anchor.as_hex() {
+            return Err(OrchardVerificationError::new(
+                "anchor_mismatch",
+                "Orchard spend witness anchor does not match requested action anchor",
+            ));
+        }
+        let note = orchard_note_from_spend_note(spend_note)?;
+        let merkle_path = orchard_merkle_path_from_spend_note(spend_note)?;
+        let path_root = merkle_path.root(note.commitment().into());
+        if bytes_to_hex(&path_root.to_bytes()) != anchor.as_hex() {
+            return Err(OrchardVerificationError::new(
+                "anchor_mismatch",
+                "Orchard spend note witness does not resolve to requested anchor",
+            ));
+        }
+
+        builder
+            .add_spend(full_viewing_key.clone(), note, merkle_path)
+            .map_err(|error| {
+                OrchardVerificationError::new("add_spend_failed", error.to_string())
+            })?;
+    }
+    let mut change_value = total.checked_sub(fee).ok_or_else(|| {
+        OrchardVerificationError::new("fee_exceeds_note_value", "fee exceeds input total")
+    })?;
+    for (address, value, memo) in payments {
+        if *value == 0 {
+            return Err(invalid());
+        }
+        change_value = change_value.checked_sub(*value).ok_or_else(|| {
+            OrchardVerificationError::new(
+                "recipient_value_exceeds_spendable_value",
+                "payments exceed input total minus fee",
+            )
+        })?;
+        builder
+            .add_output(
+                Some(ovk.clone()),
+                orchard_address_from_raw_hex(address)?,
+                NoteValue::from_raw(*value),
+                *memo,
+            )
+            .map_err(|error| {
+                OrchardVerificationError::new("add_output_failed", error.to_string())
+            })?;
+    }
+    if change_value > 0 && payments.len() >= DEFAULT_MAX_ORCHARD_ACTIONS {
+        return Err(invalid());
+    }
     if change_value > 0 {
         let change_address = orchard_address_from_raw_hex(change_address_raw_hex.ok_or_else(|| {
             OrchardVerificationError::new(
@@ -4204,6 +4255,75 @@ mod tests {
                 .code(),
             "shielded_swap_proof_verifier_unimplemented"
         );
+    }
+
+    #[test]
+    fn native_multi_spend_merges_splits_and_returns_exact_change() {
+        let domain = test_domain();
+        let key = [7u8; 32];
+        let address = orchard_default_address_from_spending_key(key).unwrap();
+        let pk = ProvingKey::build();
+        let vk = VerifyingKey::build();
+        let mut tree = vec![];
+        let mut inputs = vec![];
+        for _ in 0..2 {
+            let bundle = generated_output_bundle(&pk, &domain);
+            let context = OrchardVerificationContext::for_bundle(&domain, 1, &bundle).unwrap();
+            let v = verify_authorized_bundle(&bundle, &vk, &context).unwrap();
+            let n = orchard_scan_encrypted_outputs_with_spending_key(
+                key,
+                &v.nullifiers,
+                &v.encrypted_outputs,
+            )
+            .unwrap()
+            .remove(0);
+            inputs.push(OrchardSpendNote {
+                output_index: tree.len() + n.output_index,
+                commitment: n.commitment,
+                address_raw_hex: n.address_raw_hex,
+                value: n.value,
+                rho: n.rho,
+                rseed: n.rseed,
+                merkle_position: 0,
+                witness_anchor: String::new(),
+                witness_auth_path: vec![],
+            });
+            tree.extend(v.output_commitments);
+        }
+        for n in &mut inputs {
+            let w = orchard_merkle_witness_from_commitments(&tree, n.output_index).unwrap();
+            n.merkle_position = w.position;
+            n.witness_anchor = w.anchor;
+            n.witness_auth_path = w.auth_path;
+        }
+        let build = |notes: &[OrchardSpendNote], change| {
+            orchard_build_multi_spend_action(
+                &domain,
+                "orchard-v1",
+                1,
+                OrchardAnchor::parse_hex(inputs[0].witness_anchor.clone()).unwrap(),
+                key,
+                notes,
+                &[(&address, 12, [0; 512]), (&address, 6, [0; 512])],
+                change,
+            )
+        };
+        assert!(build(&inputs, None).is_err());
+        assert!(build(&[inputs[0].clone(), inputs[0].clone()], Some(&address)).is_err());
+        let action = build(&inputs, Some(&address)).unwrap();
+        let spent = verify_serialized_orchard_action_with_built_key(&action, &domain).unwrap();
+        assert_eq!(spent.value_balance, 1);
+        let mut values = orchard_scan_encrypted_outputs_with_spending_key(
+            key,
+            &spent.nullifiers,
+            &spent.encrypted_outputs,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|n| n.value)
+        .collect::<Vec<_>>();
+        values.sort();
+        assert_eq!(values, [1, 6, 12]);
     }
 
     fn generated_output_bundle(

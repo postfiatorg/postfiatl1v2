@@ -538,6 +538,7 @@ pub(crate) fn execute_external_lane_release(
         amount_atoms: operation.amount_atoms,
         recipient: &operation.recipient,
     };
+    crate::ethereum_beacon::require_inbound(genesis, block_height, Some(&operation.proof))?;
     let lock = verify_external_lane_lock(genesis, ledger, &claim, &operation.proof, selector)?;
     if !governed.caps {
         return Err((
@@ -1576,6 +1577,7 @@ mod proof_tests {
         let mut checkpoint = checkpoint(fx, root);
         edit(&mut checkpoint);
         EthereumExternalEventProofV1 {
+            inbound: None,
             checkpoint_certificate: certify(fx, checkpoint, signers),
             receipt_proof,
             log_index: 0,
@@ -1611,6 +1613,18 @@ mod proof_tests {
             ExternalLaneCommitteeSelector::Genesis,
         )
         .unwrap_err()
+    }
+
+    #[test]
+    fn inbound_sunset_rejects_valid_committee_only_proofs() {
+        for chain in [1, 8453] {
+            let fx = fixture_on(8453);
+            let mut g = fx.genesis.clone();
+            g.inbound_proof_height = Some(50);
+            let p = proof_with(&fx, LOCK, 7, 1000, |c| c.ethereum_chain_id = chain, 5);
+            assert!(crate::ethereum_beacon::require_inbound(&g, 49, Some(&p)).is_ok());
+            assert!(crate::ethereum_beacon::require_inbound(&g, 50, Some(&p)).is_err());
+        }
     }
 
     #[test]
@@ -1753,6 +1767,7 @@ mod proof_tests {
         let amount = crate::ACCOUNT_RESERVE + 100;
         let (root, receipt_proof) = locked_receipt(LOCK, 7, &recipient, amount);
         let proof = EthereumExternalEventProofV1 {
+            inbound: None,
             checkpoint_certificate: certify(&fx, checkpoint(&fx, root), 5),
             receipt_proof,
             log_index: 0,

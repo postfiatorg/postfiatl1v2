@@ -748,14 +748,14 @@ and `a_paid_burn_cannot_be_refunded`.
 
 ## Appendix: Academic Literature & Standards
 
-The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page credits Quentin Kniep, **Jakub Sliwinski** and Roger Wattenhofer. Use that versioned PDF for thresholds. The Anza link is a companion reference.
+The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page credits Quentin Kniep, **Jakub Sliwinski** and Roger Wattenhofer. Use that versioned PDF for thresholds. Entry 2 pins the proof-of-possession draft used above.
 
 1. [Solana Alpenglow Consensus Whitepaper (v1.1)](https://github.com/rogerANZA/Alpenglow-White-Paper/blob/main/Alpenglow-v1.1.pdf) — Quentin Kniep, Kobi Sliwinski, Roger Wattenhofer (2025).
-2. [Anza Alpenglow v1.1 Architecture & Release Overview](https://www.anza.xyz/alpenglow-1-1) — Anza Engineering (2025).
+2. [BLS Signatures](https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html) — D. Boneh, J. Bradley, S. Gorbunov, R. Wahby, H. Wee, C. Wood, Z. Zhang (2025).
 3. [SoK: Communication Across Distributed Ledgers](https://eprint.iacr.org/2019/1128) — Alexei Zamyatin, Mustafa Al-Bassam, Dionysis Zindros, Eleftherios Kokoris-Kogias, Pedro Moreno-Sanchez, Aggelos Kiayias, William J. Knottenbelt (2021).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] Finality depends on the voting path, executed block and correct ancestry | Check stake-weighted fast or slow certificates and authenticate descendant links | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_finality`, `verify_aggregate` | Source execution and parent-switch equivalence remain assumptions |
-| [2] Validator voting and data propagation have distinct roles | Reconstruct the block and extract the bank commitment before admission | `programs/pfusdc-sol-mainnet-ingress/src/shreds.rs` · `block_from_shreds`, `footer_bank_hash` | A signed tip cannot restore missing shreds or determine freshness by itself |
+| [2] Fast aggregate verification requires a valid proof of possession for every public key (§3.3). | The safety profile checks a proof for each ranked key under a separate domain before accepting the table for vote aggregation. | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_possessions`, `verify_aggregate` | Possession alone establishes neither stake nor epoch membership. The caller must authenticate the validator set. |
 | [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and source payout integration |

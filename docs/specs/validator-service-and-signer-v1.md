@@ -401,14 +401,12 @@ separate open requirements.
 
 ## Appendix: Academic Literature & Standards
 
-Bibliographic correction for entry 1. The supplied title and authors identify the forensics comparison. The supplied URL resolves to [Ebb-and-Flow Protocols](https://arxiv.org/abs/2009.04987) by Joachim Neu, Ertem Nusret Tas and David Tse. The distinct work on attribution is [BFT Protocol Forensics](https://arxiv.org/abs/2010.06785) by Sheng et al. (2021). Section 7.3 applies each result separately.
-
-1. [Accountable Safety in BFT Consensus (Forensic Support / Tendermint Accountability)](https://arxiv.org/pdf/2009.04987) — Peiyao Sheng, Gerui Wang, Kartik Nayak, Sreeram Kannan, Pramod Viswanath (2021).
+1. [BFT Protocol Forensics](https://arxiv.org/pdf/2010.06785) — Peiyao Sheng, Gerui Wang, Kartik Nayak, Sreeram Kannan, Pramod Viswanath (2021).
 2. [HotStuff: BFT Consensus with Linearity and Responsiveness](https://arxiv.org/pdf/1803.05069) — Maofan Yin, Dahlia Malkhi, Michael K. Reiter, Guy Golan Gueta, Ittai Abraham (2019).
-3. [Horcrux: Threshold Signing for Tendermint/CometBFT Validators](https://github.com/strangelove-ventures/horcrux) — Strangelove Ventures (2024).
+3. [Validator Signing](https://raw.githubusercontent.com/tendermint/tendermint/v0.34.24/spec/consensus/signing.md) — Tendermint Core contributors (2022).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] A finalized prefix and progress during partitions are different properties. Forensics additionally requires retained signed evidence | Require a commit quorum and inspect signed votes under their registry | `verify_consensus_v2_commit_for_block` and `validator_loop.rs::prune_old_loop_artifacts` | No second dynamically available ledger or complete forensic archive |
+| [1] Attribution after a safety violation requires retained signed evidence. | The equivocation commands check supplied conflicting votes or proposals against the registry (§7.3). | `crates/node/src/block_finality.rs` and `validator_loop.rs` · `prune_old_loop_artifacts` | The latest signer marks cannot reconstruct a complete voting history. Pruning can remove evidence. |
 | [2] Safe leader replacement requires a lock rule and sufficient certificate evidence | The node verifies reproposals and persists authorizations | `consensus_v2_required_reproposal` and `consensus_v2_store.rs` | Two voting phases and timeout broadcast do not inherit HotStuff linearity or optimistic responsiveness |
-| [3] Distributed signing separates key shares and coordinates watermarks | Reserve a local signing slot durably before using a key | `validator_signer_guard.rs` · `SignerGuard::reserve` | No threshold shares, replicated watermark or automatic cross-host fencing |
+| [3] The signer checks height, round and message type against prior signing state to prevent conflicting signatures. | R23 reserves a height, view and digest per signing family before signing. | `crates/node/src/validator_signer_guard.rs` · `SignerGuard::reserve` | A per-phase mark cannot enforce cross-phase lock rules alone. Recovery requires fencing and authoritative state (§7.2). |

@@ -89,13 +89,13 @@ For example, a one-input payment creating two outputs with 5,120 signing bytes c
 
 ## 3. FastSwap rules on main
 
-A quorum certificate (QC) binds one phase of one swap. The committee domain admits 4–64 members and requires `floor(2n/3)+1` votes. A signed vote binds the phase, round, decision, justification, effects and receipt fields. The intent limit is 128 KiB, with at most 16 asset inputs and four fee inputs per party and eight outputs. See `crates/types/src/fastswap_types.rs:21-24,167-173,1510-1524`.
+A quorum certificate (QC) binds one phase of one swap. The committee domain admits 4–25 members and requires `floor(2n/3)+1` votes. A signed vote binds the phase, round, decision, justification, effects and receipt fields. The intent limit is 128 KiB, with at most 16 asset inputs and four fee inputs per party and eight outputs. See `crates/types/src/fastswap_types.rs:21-24,167-173,1510-1524`.
 
 | Step | Rule | Source |
 |---|---|---|
 | Activate | Governance bootstraps the committee and policies. The service checks activation before voting. | `crates/execution/src/fastswap_control.rs:40-97` · `crates/node/src/fastswap_service.rs:1650,3048` |
 | Admit | Verify both owners, reciprocal terms, policy, assets, input versions and conservation. On the account profile each leg has its own authority. An explicit everyday leg requires an unguarded epoch. Dual and recovery modes check the root witness. | `crates/execution/src/fastswap.rs:131-185,627-690,942` |
-| Lock | Reserve the inputs together before returning the precommit vote. The store syncs its write-ahead log (WAL) before publishing the new state. A quorum yields the LockQC. | `crates/node/src/fastswap_service.rs:544-576` · `crates/storage/src/fastswap_store.rs:659-685,1000-1024` |
+| Lock | Reserve the inputs together, including a native fee deposit of at least one atom per party. Confirmation burns the signed fee. Cancellation releases the deposit. Persist the reservation before returning the precommit vote. The store syncs its write-ahead log (WAL) before publishing the new state. A quorum yields the LockQC. | `crates/node/src/fastswap_service.rs:544-576` · `crates/storage/src/fastswap_store.rs:659-685,1000-1024` |
 | Decide | Check the LockQC and persist the decision lock before voting Commit. A quorum yields the DecisionQC. | `crates/node/src/fastswap_service.rs:839-889` · `crates/execution/src/fastswap_decision.rs:342-399` |
 | Apply | Require a matching Confirm decision, intent and lock. Verify the effects digest, persist the result and sign the effects and receipt digests. A Cancel follows its own apply path. | `crates/node/src/fastswap_service.rs:892-973,1326` · `crates/storage/src/fastswap_store.rs:740-789` |
 | Recover | A higher round carries a new-round certificate and respects the highest justified lock. Primary height past expiry or a dual-owner abort can justify Cancel. Expiry cannot reverse a terminal decision. | `crates/execution/src/fastswap_decision.rs:242-335,372-407` · `crates/node/src/fastswap_service.rs:4144,4283` |
@@ -110,9 +110,13 @@ reserve = live objects + outstanding exit claims + pending fee burns
 
 The anchor checks the previous checkpoint, deposit and redemption roots, then debits the pending burns and records the certificate. These are FastSwap reserve rules. FastPay instead updates the owned objects and accounts in §2. See `crates/execution/src/fastswap_bridge.rs:240,347-379,475,785,1047,1226` and `crates/execution/src/fastswap_checkpoint.rs:230-310`.
 
-**Rotation.** Fence prepares under every outgoing policy and finish open work. The final fence also stops new exits and issuer operations that consume objects. Users need not redeem before rotation. A quorum signs a handoff checkpoint containing the ordered live objects, unpaid claims, imported deposit IDs and terminal decisions with their certificate digests. The primary ledger checks the records against the signed roots, per-asset totals and previous handoff. Activation requires the latest anchor and all policy fences.
+**Wallet fee input.** For each party index `i` (0 or 1), supply `--fee-object-i-id`, `--fee-object-i-version` and `--fee-object-i-amount` to `fastswap_wallet_payload intent`, replacing `i` with the index. Use a separate native object. The helper reserves the full amount, burns one atom on confirmation and returns the remainder as change.
 
-The successor rebuilds its base from the anchored records and ledger policies. It starts without old reservations, fences or pending burns. Each claim keeps its issuing committee, ID, destination and amount. A retired exit requires both its original ExitQC and an exact match in the latest handoff. The ledger spends the ID once across all epochs, including a redemption between anchor and activation. Later handoffs must retain each unpaid claim unchanged and omit spent IDs.
+**Rotation.** Fence every outgoing policy before the handoff. The final fence also stops new exits and issuer operations that consume objects. Quorum can carry outstanding reservations across activation. A local timeout never releases an input. Once the carryover is finalized, the outgoing service stops processing swaps. The successor reconstructs objects, claims, terminal decisions, imported deposit IDs, reservations and pending swaps from the latest anchored checkpoint. It preserves the intent, effects and decision locks. Pending burns still require reconciliation. Unrelated objects can proceed under the new rules.
+
+**Bounded transfer.** Encode each sorted section as pages of eight rows except its final page. Reject empty pages, more than 4,096 rows per section, a tagged page over 128 KiB or an aggregate over 2 MiB. A certificate carries one shared checkpoint plus ordered signers. In section order hash compact JSON triples of section number, zero-based page index and rows under `fastlane.page.v2`. Hash adjacent left and right digests under `fastlane.branch.v2`, duplicating an odd last child. Hash the BE32 leaf count and top digest (empty for zero leaves) under `fastlane.manifest.v2`. Sign this root with `PFFASTLANEHANDOFF2` alongside the four state roots. Validate every page, lock reference, asset total and previous handoff before activation. The pages travel together. Oversize transfers fail closed.
+
+A retired exit needs its original ExitQC and an exact claim match in the latest handoff. The ledger spends the ID once across all epochs, including a redemption between anchor and activation. Later handoffs retain unpaid claims unchanged and omit spent IDs.
 
 Historical root-only certificates keep their original encoding and require zero outstanding claims for rotation. The first anchored handoff enables the new rule for subsequent rotations. See `FastLaneHandoffV1` in `crates/types/src/fastswap_types.rs`, `validate_handoff` in `crates/execution/src/fastswap_checkpoint.rs` and `handoff_base` in `crates/node/src/fastswap_committee_migration.rs`.
 
@@ -199,7 +203,7 @@ These are count bounds. Byte limits also apply. Each transfer allows eight outpu
 
 The cancellation adds eight bytes for submission height, two header flags and one flag per signer. The bound covers the modeled quorum shape. A different attesting domain or epoch adds fields. All 25 votes at 64 inputs can exceed the limit. The full apply frame fits but misses the fixture's 10% margin. See `crates/node/tests/fastpay_profile_limits.rs:267-275,617-662,717-786`, `crates/types/src/fastpay_recovery_types.rs:63-87`, `crates/types/src/fastpay_compact_filing.rs:292-328,431-440` and §6.6.
 
-**Keep the limits separate.** The canonical filing limit is 128 KiB. The SDK's FastLane primary JSON parameter limit is 256 KiB. The existing direct TLS Protobuf RPC v2 frame limit is 65,536 B for the default suite and 131,072 B for the everyday suite. None of those sizes measures a block or the ledger body. See `crates/types/src/fastswap_types.rs:21`, `crates/rpc_sdk/src/protocol_requests.rs:222-228` and `crates/node/src/fastpay_rpc_v2.rs:1,31-40`.
+**Keep the limits separate.** The canonical filing limit is 128 KiB. The SDK's FastLane primary JSON parameter limit is 8 MiB. The existing direct TLS Protobuf RPC v2 frame limit is 65,536 B for the default suite and 131,072 B for the everyday suite. None of those sizes measures a block or the ledger body. See `crates/types/src/fastswap_types.rs:21`, `crates/rpc_sdk/src/protocol_requests.rs:222-228` and `crates/node/src/fastpay_rpc_v2.rs:1,31-40`.
 
 ### 6.4 Key and guard changes (Decision 1)
 
@@ -302,7 +306,7 @@ The central distinction is between agreement on an order and the recipient's abi
 
 **DIV-3 · Shared capacity.** One owner controls a FastPay coin version. Consensus v2 orders the root ledger's shared effects. Two-owner FastSwap runs its own lock, decision and effects rounds, with L1 deposits, redemptions and checkpoints. Requiring a verifiable primary history limits direct payments to the available inline work and at most 64 effects per block. Compact filing reduces recovery bytes without removing this limit or the validator cap (`crates/types/src/fastpay_recovery_types.rs:52-87`, `crates/node/src/consensus_v2_finality.rs:772-784`, `crates/node/src/fastswap_service.rs:892-973`).
 
-**DIV-4 · Equivocation and epoch change.** A previous committee's admission interval can end while a signed order is still recoverable. Automatically forgetting the reservation would let a later order compete with that evidence. Instead the node retains the conflict check across registry changes and requires confirmation or a version-advancing cancellation. For example, two pairs of a four-member committee locked to different orders cannot supply three attestations for either. That lock can stall. FastSwap instead drains the old committee (§3). See `crates/node/src/consensus_artifacts.rs:6285-6312` and `crates/execution/src/owned_transfer_recovery.rs:2243-2264`.
+**DIV-4 · Equivocation and epoch change.** A previous committee's admission interval can end while a signed order is still recoverable. Automatically forgetting the reservation would let a later order compete with that evidence. Instead the node retains the conflict check across registry changes and requires confirmation or a version-advancing cancellation. For example, two pairs of a four-member committee locked to different orders cannot supply three attestations for either. That lock can stall. FastSwap carries fenced reservations (§3). See `crates/node/src/consensus_artifacts.rs:6285-6312` and `crates/execution/src/owned_transfer_recovery.rs:2243-2264`.
 
 **DIV-5 · Path parity.** The account verification budget and once-per-lock checks apply to both transfer and unwrap voting on the root path. The missing unwrap count check and the different fee and growth switches in §8 are implementation gaps. They are unnecessary for the owned/shared split. See `crates/node/src/fastpay_recovery_node.rs:2668-2674,2718,2768-2774,2818`.
 
@@ -347,19 +351,15 @@ for a decision. A local timer cannot refund escrow. Even an eligible cancellatio
 needs a driver and a quorum. An option premium or penalty for an abandoned lock
 does not follow from a fee on a confirmed exchange.
 
-For 64 members, 43 ML-DSA-87 signatures alone occupy 198,961 bytes per QC, or
-596,883 across three phases before headers. This is arithmetic at the codec limit,
-not a measured transport capacity. `FastSwapCommitteeDomainV1` sizing is checked in
-`crates/types/src/fastswap_types.rs` by `committee_domain_requires_exact_bft_quorum_for_every_supported_size`.
-The separate `ValidatorProfileLimits::resolve` auxiliary cap of 25 for unified root
-profiles in `crates/types/src/validator_profile.rs` does not itself constrain
-`register_fastswap_committee` in `crates/execution/src/fastswap_control.rs`.
+**Certificate sizing.** Registration and decoding enforce a FastSwap roster of 4–25 and validator IDs of at most 255 bytes. At 25 members a quorum contains 17. Budget for all 25 signatures using the larger ML-DSA-87 width. The vote budget is `64 + 25 × (32,768 + 8 + 4,627) = 935,139` bytes. Each row includes its signing bytes, two length prefixes and one signature. Checkpoint admission reserves room for the longest signer ID. Primary certificate operations allow an additional 128 KiB envelope. This bound leaves the 128 KiB intent and FastPay filing limits intact.
+
+FastPay text registration admits at most seven ML-DSA-65 members. The legacy wire parser retains its historical decode bound. Compact root registration uses the 25-member profile and its exact quorum encoding (§6.3). The history limit of 64 counts committees over time.
 
 | Recovery question | Evidence | Remaining dependency |
 | --- | --- | --- |
 | Can another relayer finish? | `crates/node/src/fastswap_service.rs` · `replacement_relayer_recovers_expired_partial_prepare_via_rpc_evidence` | Reachable members must still supply evidence. |
 | Will repeat application return the same result? | `six_validator_three_wave_lifecycle_is_terminal_and_restart_idempotent` in the same file and `crates/storage/src/fastswap_store.rs` · `applied_effects` | The handoff carries terminal decisions. Historical effects still require the WAL. |
-| Is rotation possible? | `crates/execution/src/fastswap_checkpoint.rs` · `fastlane_checkpoint_rotation_ready` and `register_fastswap_committee` | Resolve in-flight work, fence every old policy and anchor the handoff. Unpaid claims carry forward. |
+| Is rotation possible? | `crates/execution/src/fastswap_checkpoint.rs` · `fastlane_checkpoint_rotation_ready` and `register_fastswap_committee` | Fence every old policy and anchor the handoff including unresolved locks. Unpaid claims carry forward. |
 
 ## Appendix: Academic Literature & Standards
 
@@ -374,7 +374,7 @@ FastPay and FastSwap share the first two references. The third concerns FastPay 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. A valid transfer certificate has a redemption path. | FastPay certifies before inclusion. FastSwap separately accounts for deposited reserves and exits. | `crates/execution/src/owned_transfer_recovery.rs` · `redeem_fastpay_certificate` and `crates/execution/src/fastswap_checkpoint.rs` · `anchor_fastlane_checkpoint` | After activation FastPay removes the filing deadline. L1 inclusion and valid unspent inputs remain necessary. FastSwap exits still need evidence. |
-| 2. Owned objects can use broadcast while shared effects require coordination and a safe epoch transition. | FastPay fences versions. FastSwap carries balances and unpaid exits through an anchored handoff. | `crates/execution/src/owned_transfer_recovery.rs` · `prune_finalized_fastpay_records` and `crates/execution/src/fastswap_control.rs` · `register_fastswap_committee` | Rotation still needs fences, terminal decisions and a quorum. Snapshot size grows with lane state. |
+| 2. Owned objects can use broadcast while shared effects require coordination and a safe epoch transition. | FastPay fences versions. FastSwap carries balances and unpaid exits through an anchored handoff. | `crates/execution/src/owned_transfer_recovery.rs` · `prune_finalized_fastpay_records` and `crates/execution/src/fastswap_control.rs` · `register_fastswap_committee` | Rotation still needs fences and a quorum. Excess state exceeds the bounded transfer budget. |
 | 3. The number of authorized spenders changes the synchronization problem. | A single FastPay owner names versions. A swap needs reciprocal authorizations. | `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` and `crates/execution/src/fastswap.rs` · `validate_reciprocal` | The theorem supplies no per-owner progress guarantee under shared block and table limits. |
 | 4. Atomic exchange needs a completion or safe recovery argument for each participant. | A shared committee accepts a terminal Confirm or Cancel. Test `terminal_decision_cannot_change`. | `crates/execution/src/fastswap_decision.rs` · `accept_decision_qc`, `objective_cancel_valid` | Bilateral committee settlement offers no independent cross-chain timelock refund or general multi-party clearing. |
 | 5. DAG links can carry votes without separate certification of every block. | FastSwap uses explicit precommit, commit and apply evidence. | `crates/node/src/fastswap_service.rs` · `precommit_round`, `commit_round`, `apply` | Three sequential waves incur signature, storage and relay costs. Local timings give no WAN latency bound. |

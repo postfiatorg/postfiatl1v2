@@ -3,7 +3,23 @@ pub use BridgeChainDomain as FastSwapChainDomainV1;
 pub use BridgeCommitteeRoot as FastSwapCommitteeRootV1;
 pub use BridgeOpaqueHash48 as FastSwapOpaqueHashV1;
 pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
-pub const FASTSWAP_MAX_VALIDATORS: usize = 64;
+pub const FASTSWAP_MAX_VALIDATORS: usize =
+    crate::validator_profile::PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT;
+pub const FASTLANE_SIGNED_ROW_BYTES: usize = 32 * 1024;
+pub const FASTLANE_QC_BYTES: usize = 64
+    + FASTSWAP_MAX_VALIDATORS
+        * (FASTLANE_SIGNED_ROW_BYTES + 8 + postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES);
+const _: () = assert!(
+    postfiat_crypto_provider::ML_DSA_65_SIGNATURE_BYTES
+        <= postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+);
+fn fastlane_encoder() -> Encoder {
+    Encoder {
+        bytes: Vec::new(),
+        limit: FASTLANE_QC_BYTES + BRIDGE_MAX_CANONICAL_BYTES,
+    }
+}
+
 pub const FASTSWAP_MAX_STRING_BYTES: usize = 4096;
 
 pub const FASTSWAP_SCHEMA_VERSION_V1: u32 = 1;
@@ -99,7 +115,10 @@ impl FastSwapCommitteeV1 {
             bytes.push(crate::compact_vote::compact_scheme_tag(scheme));
         }
         for validator in &self.validators {
-            if scheme == crate::validator_profile::ACTIVE && validator.public_key.len() != scheme.public_key_len() {
+            if validator.validator_id.is_empty()
+                || validator.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || validator.public_key.len() != scheme.public_key_len()
+            {
                 return Err(FastSwapCodecError::NonCanonical("validator key width"));
             }
             append_len_bytes(&mut bytes, validator.validator_id.as_bytes())?;
@@ -744,7 +763,10 @@ pub struct FastLaneExitCertificateV1 {
 
 impl FastLaneExitCertificateV1 {
     pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
-        if self.votes.is_empty()
+        if self.votes.iter().any(|v| {
+            v.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || v.signature.len() > postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+        }) || self.votes.is_empty()
             || self.votes.len() > FASTSWAP_MAX_VALIDATORS
             || !self
                 .votes
@@ -986,7 +1008,10 @@ pub struct FastLaneControlCertificateV1 {
 
 impl FastLaneControlCertificateV1 {
     pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
-        if self.votes.is_empty()
+        if self.votes.iter().any(|v| {
+            v.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || v.signature.len() > postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+        }) || self.votes.is_empty()
             || self.votes.len() > FASTSWAP_MAX_VALIDATORS
             || !self
                 .votes
@@ -1006,7 +1031,13 @@ pub struct FastLanePrimaryTransactionV1 {
 
 impl FastLanePrimaryTransactionV1 {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
-        let mut encoder = Encoder::new();
+        let mut encoder = match &self.operation {
+            FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
+            | FastLanePrimaryOperationV1::Control { .. }
+            | FastLanePrimaryOperationV1::IssuerControl { .. }
+            | FastLanePrimaryOperationV1::Redeem { .. } => fastlane_encoder(),
+            _ => Encoder::new(),
+        };
         encoder.fixed(b"PFFASTLANEPRIMARY")?;
         match &self.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
@@ -1578,7 +1609,10 @@ pub struct FastSwapNewRoundCertificateV1 {
 
 impl FastSwapNewRoundCertificateV1 {
     pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
-        if self.votes.is_empty()
+        if self.votes.iter().any(|v| {
+            v.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || v.signature.len() > postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+        }) || self.votes.is_empty()
             || self.votes.len() > FASTSWAP_MAX_VALIDATORS
             || !self
                 .votes
@@ -1608,7 +1642,12 @@ impl FastSwapNewRoundCertificateV1 {
 
 impl FastSwapCertificateV1 {
     pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
-        if self.votes.is_empty() || self.votes.len() > FASTSWAP_MAX_VALIDATORS {
+        if self.votes.iter().any(|v| {
+            v.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || v.signature.len() > postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+        }) || self.votes.is_empty()
+            || self.votes.len() > FASTSWAP_MAX_VALIDATORS
+        {
             return Err(FastSwapCodecError::LengthExceeded("certificate votes"));
         }
         if !self
@@ -2063,14 +2102,24 @@ pub struct FastSwapPolicyResponseV1 {
     pub policy: Option<FastSwapPolicySnapshotV1>,
 }
 
+pub mod fastlane_pages;
+
 /// Canonical preimages of the four lane roots at a fenced epoch boundary.
 /// Primary controls and spent claim IDs remain authoritative on the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLaneHandoffV1 {
+    #[serde(with = "fastlane_pages")]
     pub objects: Vec<FastAssetObjectV1>,
+    #[serde(with = "fastlane_pages")]
     pub exit_claims: Vec<FastLaneExitClaimV1>,
+    #[serde(with = "fastlane_pages")]
     pub terminals: Vec<FastSwapTerminalTombstoneV1>,
+    #[serde(with = "fastlane_pages")]
     pub imported_deposits: Vec<FastSwapDepositIdV1>,
+    #[serde(with = "fastlane_pages")]
+    pub reservations: Vec<(FastObjectKeyV1, FastSwapReservationV1)>,
+    #[serde(with = "fastlane_pages")]
+    pub pending: Vec<FastSwapRecordV1>,
 }
 
 impl FastLaneHandoffV1 {
@@ -2157,13 +2206,21 @@ impl FastLaneCheckpointV1 {
         // Bind presence to the signed domain. The existing roots bind every
         // record without expanding the signing message by the snapshot size.
         if let Some(handoff) = &self.handoff {
-            if !self.drain_ready || handoff.roots()? != [
-                self.live_object_root, self.exit_claim_root,
-                self.terminal_root, self.imported_deposit_root,
-            ] {
+            handoff.check_locks()?;
+            let root = handoff.page_root()?;
+            if self.drain_ready != handoff.pending.is_empty()
+                || handoff.roots()?
+                    != [
+                        self.live_object_root,
+                        self.exit_claim_root,
+                        self.terminal_root,
+                        self.imported_deposit_root,
+                    ]
+            {
                 return Err(FastSwapCodecError::NonCanonical("handoff roots"));
             }
-            encoder.fixed(b"PFFASTLANEHANDOFF1")?;
+            encoder.fixed(b"PFFASTLANEHANDOFF2")?;
+            encoder.fixed(&root)?;
         } else {
             encoder.fixed(b"PFFASTLANECHECKPOINT")?;
         }
@@ -2187,7 +2244,15 @@ impl FastLaneCheckpointV1 {
         for epoch in &self.fenced_policy_epochs {
             encoder.u64(*epoch);
         }
-        Ok(encoder.finish())
+        let bytes = encoder.finish();
+        if bytes.len() + 4 + crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+            > FASTLANE_SIGNED_ROW_BYTES
+        {
+            return Err(FastSwapCodecError::LengthExceeded(
+                "checkpoint voting bytes",
+            ));
+        }
+        Ok(bytes)
     }
 
     pub fn checkpoint_id(&self) -> Result<FastLaneCheckpointIdV1, FastSwapCodecError> {
@@ -2213,7 +2278,7 @@ impl FastLaneCheckpointVoteV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastLaneCheckpointCertificateV1 {
     pub votes: Vec<FastLaneCheckpointVoteV1>,
 }
@@ -2229,7 +2294,10 @@ pub struct FastLaneCheckpointStatusV1 {
 
 impl FastLaneCheckpointCertificateV1 {
     pub fn validate_canonical_order(&self) -> Result<(), FastSwapCodecError> {
-        if self.votes.is_empty()
+        if self.votes.iter().any(|v| {
+            v.validator_id.len() > crate::validator_profile::MAX_VALIDATOR_ID_BYTES
+                || v.signature.len() > postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES
+        }) || self.votes.is_empty()
             || self.votes.len() > FASTSWAP_MAX_VALIDATORS
             || !self
                 .votes
@@ -2243,7 +2311,8 @@ impl FastLaneCheckpointCertificateV1 {
 
     pub fn state_commitment_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
         self.validate_canonical_order()?;
-        let mut encoder = Encoder::new();
+        let mut encoder = fastlane_encoder();
+        encoder.limit = FASTLANE_QC_BYTES;
         encoder.fixed(b"PFFASTLANECHECKPOINTCERT")?;
         encoder.u16(len_u16(self.votes.len(), "checkpoint votes")?);
         for vote in &self.votes {
@@ -2664,7 +2733,7 @@ mod fastswap_types_tests {
             );
         }
 
-        for validator_count in [0u16, 1, 2, 3, 65, u16::MAX] {
+        for validator_count in [0u16, 1, 2, 3, 26, 64, 65, u16::MAX] {
             let mut domain = intent().domain;
             domain.validator_count = validator_count;
             domain.quorum = 1;

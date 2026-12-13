@@ -513,6 +513,20 @@ fn arc_validator_eras_reject_wrong_ranges_and_disconnected_history() {
     let b = "ab".repeat(32);
     let c = "cd".repeat(32);
     for (end, next) in [(10, &b), (20, &c), (30, &a)] {
+        for offset in [end - 9, end - 1] {
+            state
+                .sync_header(
+                    &ArcHeaderSyncV1 {
+                        chain_id: state.arc_chain_id,
+                        height: floor + offset,
+                        hash: deposit.arc_block_hash.clone(),
+                        validators_in: state.validator_set_commitment.clone(),
+                        validators_out: state.validator_set_commitment.clone(),
+                    },
+                    true,
+                )
+                .unwrap();
+        }
         let transition = ArcHeaderSyncV1 {
             chain_id: state.arc_chain_id,
             height: floor + end,
@@ -571,6 +585,18 @@ fn arc_era_eviction_discards_the_whole_interval_even_if_the_set_returns() {
             .sync_header(
                 &ArcHeaderSyncV1 {
                     chain_id: state.arc_chain_id,
+                    height: floor + 2 * index - 1,
+                    hash: deposit.arc_block_hash.clone(),
+                    validators_in: state.validator_set_commitment.clone(),
+                    validators_out: state.validator_set_commitment.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        state
+            .sync_header(
+                &ArcHeaderSyncV1 {
+                    chain_id: state.arc_chain_id,
                     height: floor + 2 * index,
                     hash: format!("{index:064x}"),
                     validators_in: state.validator_set_commitment.clone(),
@@ -590,4 +616,31 @@ fn arc_era_eviction_discards_the_whole_interval_even_if_the_set_returns() {
     deposit.validator_set_commitment_in = format!("{:064x}", 1);
     deposit.validator_set_commitment_out = deposit.validator_set_commitment_in.clone();
     state.verify_and_admit(&deposit).unwrap();
+}
+
+#[test]
+fn arc_retired_header_requires_exact_precommit_and_expires() {
+    let mut s = corrected_arc_bootstrap();
+    s.validator_era_floor = Some(s.latest_block_height);
+    let mut d = corrected_arc_public_values();
+    s.verify_and_admit(&d).unwrap();
+    let h = d.arc_block_height;
+    let mut sync = ArcHeaderSyncV1 {
+        chain_id: s.arc_chain_id,
+        height: h + MAX_RETIRED_ERA_AGE,
+        hash: "aa".repeat(32),
+        validators_in: s.validator_set_commitment.clone(),
+        validators_out: "bb".repeat(32),
+    };
+    s.sync_header(&sync, true).unwrap();
+    s.verify_and_admit(&d).unwrap();
+    let hash = d.arc_block_hash.clone();
+    d.arc_block_hash = "ff".repeat(32);
+    assert!(s.verify_and_admit(&d).is_err());
+    d.arc_block_hash = hash;
+    sync.height += 1;
+    sync.validators_in = sync.validators_out.clone();
+    s.sync_header(&sync, true).unwrap();
+    assert!(s.verify_and_admit(&d).is_err());
+    assert!(!s.authenticated_headers.contains_key(&h));
 }

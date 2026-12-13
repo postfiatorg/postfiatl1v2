@@ -3,7 +3,7 @@
 use crate::verify_bounded_sp1_groth16_with_config;
 pub use postfiat_bridge::ethereum_beacon::{BeaconAnchor, BeaconHeader};
 use postfiat_bridge::{
-    ethereum_state::{verify_account, verify_parent_header, VerifiedAccount},
+    ethereum_state::{verify_account, verify_contract, verify_parent_header, VerifiedAccount},
     verify_ethereum_receipt_log, EthereumLogV1, EthereumProofError, EthereumReceiptProofV1,
 };
 use postfiat_crypto_provider::bytes_to_hex;
@@ -170,3 +170,114 @@ impl BeaconHeaderRegistry {
 
 #[cfg(test)]
 mod tests;
+
+/// Independently authenticate the same roots as the route certificate.
+/// Never treat a committee signature as evidence of Beacon finality.
+pub(crate) fn require_inbound(
+    genesis: &postfiat_types::Genesis,
+    height: u64,
+    event: Option<&postfiat_types::EthereumExternalEventProofV1>,
+) -> Result<(), (&'static str, String)> {
+    if !genesis.inbound_required(height) {
+        return Ok(());
+    }
+    let invalid = || {
+        (
+            "inbound_finality_required",
+            "missing or invalid finalized header and state proof".to_string(),
+        )
+    };
+    let event = event.ok_or_else(invalid)?;
+    let p = event.inbound.as_deref().ok_or_else(invalid)?;
+    let b = genesis.inbound_bootstrap.as_ref().ok_or_else(invalid)?;
+    event.validate_bounds().map_err(|_| invalid())?;
+    let prior = BeaconAnchor {
+        slot: b.slot,
+        beacon_root: b.root,
+        sync_committee_root: b.committee,
+    };
+    let mut header = BeaconHeader {
+        finalized: BeaconAnchor {
+            slot: p.slot,
+            beacon_root: p.root,
+            sync_committee_root: p.committee,
+        },
+        block_number: p.number,
+        state_root: p.state,
+        receipts_root: p.receipts,
+        parent_hash: p.parent,
+    };
+    if !valid_anchor(&prior)
+        || !valid_anchor(&header.finalized)
+        || p.slot <= b.slot
+        || p.number == 0
+        || b.program_key == [0; 32]
+    {
+        return Err(invalid());
+    }
+    let kind = "sp1-ethereum-mainnet-beacon-v1";
+    verify_bounded_sp1_groth16_with_config(
+        kind,
+        kind,
+        &format!("0x{}", bytes_to_hex(&b.program_key)),
+        4096,
+        283,
+        &p.groth16,
+        &header.public_values(&prior),
+    )
+    .map_err(|_| invalid())?;
+    let c = &event.checkpoint_certificate.checkpoint;
+    match c.ethereum_chain_id {
+        1 if c.observed_head_number == p.number
+            && p.settlement.is_empty()
+            && p.finalized_hash.is_empty() => {}
+        8453 => {
+            let base = b.base.as_ref().ok_or_else(invalid)?;
+            let contract = verify_contract(p.state, base.address, &p.settlement, base.code_hash)
+                .map_err(|_| invalid())?;
+            let mut key = [0; 64];
+            key[24..32].copy_from_slice(&c.observed_head_number.to_be_bytes());
+            key[32..].copy_from_slice(&base.mapping_slot);
+            header.parent_hash = contract
+                .verify_storage(postfiat_bridge::ethereum_keccak256(&key), &p.finalized_hash)
+                .map_err(|_| invalid())?;
+            header.block_number = c.observed_head_number.checked_add(1).ok_or_else(invalid)?;
+        }
+        _ => return Err(invalid()),
+    }
+    for encoded in &p.headers {
+        if header.block_number.checked_sub(1) == Some(c.block_number)
+            && header.parent_hash != c.block_hash
+        {
+            return Err(invalid());
+        }
+        header = verify_parent_header(&header, encoded).map_err(|_| invalid())?;
+    }
+    if header.block_number != c.block_number || header.receipts_root != c.receipts_root {
+        return Err(invalid());
+    }
+    for (address, proof, code) in [
+        (
+            c.handoff_controller,
+            &p.controller,
+            c.handoff_controller_code_hash,
+        ),
+        (
+            c.wrapped_navcoin_token,
+            &p.token,
+            c.wrapped_navcoin_code_hash,
+        ),
+    ] {
+        verify_contract(header.state_root, address, proof, code).map_err(|_| invalid())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inbound_sunset_is_inclusive_and_new_chains_fail_closed() {
+    let mut g = postfiat_types::Genesis::for_new_chain("test", 4);
+    assert!(require_inbound(&g, 1, None).is_err());
+    g.inbound_proof_height = Some(20);
+    assert!(require_inbound(&g, 19, None).is_ok());
+    assert!(require_inbound(&g, 20, None).is_err());
+}

@@ -122,18 +122,22 @@ fn append_len_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BridgeCode
 }
 
 struct Encoder {
+    limit: usize,
     bytes: Vec<u8>,
 }
 
 impl Encoder {
     fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            limit: BRIDGE_MAX_CANONICAL_BYTES,
+        }
     }
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
     fn fixed(&mut self, value: &[u8]) -> Result<(), BridgeCodecError> {
-        if self.bytes.len().saturating_add(value.len()) > BRIDGE_MAX_CANONICAL_BYTES {
+        if self.bytes.len().saturating_add(value.len()) > self.limit {
             return Err(BridgeCodecError::LengthExceeded("canonical bytes"));
         }
         self.bytes.extend_from_slice(value);

@@ -2700,6 +2700,9 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         bridge_quorum_policy_v2_activation_height: _,
         bridge_cancel_v2_activation_height: _,
         navcoin_overlay_guardrails_v1_activation_height: _,
+        inbound_proof_height: _,
+        inbound_bootstrap: _,
+        nav_authentication_height: _,
         nav_reserve_routes: _, // Committed by genesis_hash.
         // Committed through the genesis hash; an execution gate only.
         fastpay_compact_recovery_activation_height: _,
