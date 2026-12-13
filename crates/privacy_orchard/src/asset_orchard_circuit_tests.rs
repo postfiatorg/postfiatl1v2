@@ -3165,3 +3165,117 @@ fn proving_key_cutover_memory_and_latency_measurement() {
 
 #[path = "asset_orchard_soundness_review_tests.rs"]
 mod soundness_review_tests;
+
+#[test]
+fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
+    let chain = "split-custody";
+    let genesis = [7; 32];
+    let seed = |byte: u8| bytes_to_hex(&[byte; 32]);
+    let alice = build_asset_orchard_wallet_note(chain, genesis, 1, "a651", 5, &seed(1)).unwrap();
+    let bob = build_asset_orchard_wallet_note(chain, genesis, 1, "pfUSDC", 9, &seed(2)).unwrap();
+    let encrypt = |note| {
+        crate::encrypt_asset_orchard_wallet_note(chain, genesis, 1, note)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+    };
+    let alice_bytes = encrypt(&alice);
+    let bob_bytes = encrypt(&bob);
+    let prepare_alice = |bytes: &[u8]| {
+        AssetOrchardSwapLeg::prepare(chain, genesis, 1, &alice, bytes, "pfUSDC", 9, &seed(3))
+    };
+    assert!(prepare_alice(b"PFAOENC1").is_err());
+    assert!(prepare_alice(&bob_bytes).is_err());
+    let a = prepare_alice(&alice_bytes).unwrap();
+    let b = AssetOrchardSwapLeg::prepare(chain, genesis, 1, &bob, &bob_bytes, "a651", 5, &seed(4))
+        .unwrap();
+    let pool = [&alice, &bob].map(|n| n.output_commitment.as_hex().to_owned());
+    let wire = serde_json::to_string(&[&a, &b]).unwrap();
+    for key in [
+        alice.spend_auth_signing_key.as_str(),
+        bob.spend_auth_signing_key.as_str(),
+        &seed(3),
+        &seed(4),
+    ] {
+        assert!(!wire.contains(key));
+    }
+    let contributions = serde_json::from_str(&wire).unwrap();
+    // Exercise assembly and actual signatures independently of release-scale proving.
+    let proposal = prepare_swap_proposal(
+        chain,
+        genesis,
+        1,
+        &contributions,
+        &pool,
+        test_pricing_claim(),
+        true,
+        |_| Ok(vec![1; 64]),
+    )
+    .unwrap();
+    let json = serde_json::to_value(&proposal).unwrap();
+    for input in json["accounting_inputs"].as_array().unwrap() {
+        assert!(input.get("output_commitment").is_none());
+    }
+    assert!(a
+        .authorize(
+            chain,
+            genesis,
+            1,
+            0,
+            &alice,
+            &seed(4),
+            &test_pricing_claim(),
+            &proposal,
+            true
+        )
+        .is_err());
+    let (left, receipt) = a
+        .authorize(
+            chain,
+            genesis,
+            1,
+            0,
+            &alice,
+            &seed(3),
+            &test_pricing_claim(),
+            &proposal,
+            true,
+        )
+        .unwrap();
+    let (right, _) = b
+        .authorize(
+            chain,
+            genesis,
+            1,
+            1,
+            &bob,
+            &seed(4),
+            &test_pricing_claim(),
+            &proposal,
+            true,
+        )
+        .unwrap();
+    assert!(assemble_asset_orchard_swap(
+        chain,
+        genesis,
+        1,
+        proposal.clone(),
+        [right.clone(), left.clone()]
+    )
+    .is_err());
+    let signed = assemble_asset_orchard_swap(chain, genesis, 1, proposal, [left, right]).unwrap();
+    let sender = crate::AssetOrchardViewingKey::from_seed(&seed(2)).unwrap();
+    let bytes = signed.encrypted_outputs[0].to_bytes().unwrap();
+    let cmx = receipt.output_commitment.as_hex();
+    assert!(sender
+        .incoming(chain, genesis, 1, cmx, &bytes)
+        .unwrap()
+        .is_none());
+    assert!(
+        sender
+            .outgoing(chain, genesis, 1, cmx, &bytes)
+            .unwrap()
+            .unwrap()
+            == (&receipt).into()
+    );
+}

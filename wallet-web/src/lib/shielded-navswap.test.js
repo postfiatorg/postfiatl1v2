@@ -688,7 +688,7 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
     },
     signature_hex: '77',
   };
-  const ciphertext = `5046414f454e4331${'00'.repeat(64)}`;
+  const ciphertext = `5046414f454e4332${'00'.repeat(64)}`;
 
   // Omitting all status/readiness/height arguments fails closed (explicit null means unset).
   assert.throws(

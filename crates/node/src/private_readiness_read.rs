@@ -602,7 +602,10 @@ fn readiness_report(
     );
     let sound_circuits = activation(
         GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-        governance.asset_orchard_sound_circuits_v1_activation_height(),
+        postfiat_types::asset_orchard_sound_circuits_v1_activation_height(
+            &snapshot.genesis,
+            governance,
+        ),
         next_height,
     );
     let mut routes = governed_routes(&snapshot.ledger);

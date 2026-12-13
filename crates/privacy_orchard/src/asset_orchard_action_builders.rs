@@ -1767,12 +1767,15 @@ fn build_asset_orchard_private_primary_action(
             "private-primary output commitment already exists in the pool",
         ));
     }
-    let encrypted_output = crate::encrypt_asset_orchard_wallet_note(
-        chain_id,
-        genesis_hash,
-        protocol_version,
-        &output_note,
-    )?;
+    let encrypted_output =
+        crate::asset_orchard_note_encryption::encrypt_asset_orchard_wallet_note_with_rng(
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            &output_note,
+            &crate::asset_orchard_note_encryption::outgoing_key(&input_note),
+            &mut OsRng,
+        )?;
     let witness_preparation_ns = private_primary_elapsed_ns(witness_start);
     // Prove the newly encrypted NAV output in a synthetic singleton tree.
     // Validators independently derive this tree's anchor from the public
@@ -1968,42 +1971,308 @@ pub fn build_asset_orchard_swap_action_with_cutover(
             "asset-orchard swap inputs must be distinct notes",
         ));
     }
-    let pool_domain =
-        AssetOrchardSwapAction::expected_pool_domain(chain_id, genesis_hash, protocol_version)?;
-    for note in &input_notes {
-        validate_wallet_note_for_swap(note, pool_domain)?;
+    // Convenience adapter for a wallet that owns both notes. Counterparties
+    // exchange only the contributions below and authorize on separate hosts.
+    let leg = |i: usize| {
+        let other = &input_notes[1 - i];
+        AssetOrchardSwapLeg::prepare_local(
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            &input_notes[i],
+            &other.asset_id,
+            other.value,
+            output_note_seed_hexes[i],
+        )
+    };
+    let legs = [leg(0)?, leg(1)?];
+    let proposal = prove_asset_orchard_swap(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        &legs,
+        pool_output_commitments,
+        pricing_claim.clone(),
+        sound_circuits_active,
+    )?;
+    let sign = |i: usize| {
+        legs[i].authorize(
+            chain_id,
+            genesis_hash,
+            protocol_version,
+            i,
+            &input_notes[i],
+            output_note_seed_hexes[i],
+            &pricing_claim,
+            &proposal,
+            sound_circuits_active,
+        )
+    };
+    let [(sig0, out0), (sig1, out1)] = [sign(0)?, sign(1)?];
+    let action = assemble_asset_orchard_swap(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        proposal,
+        [sig0, sig1],
+    )?;
+    Ok(AssetOrchardSwapBuildResult {
+        anchor: action.anchor.clone(),
+        action,
+        output_notes: [out0, out1],
+    })
+}
+
+/// Confidential contribution to a joint proof. Send only to the selected prover.
+/// The prover learns the input opening, viewing witnesses and intended receipt.
+/// Neither the input signing key nor the recipient's seed is part of the message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetOrchardSwapLeg {
+    input: crate::AssetOrchardPublicNoteOpening,
+    ak: AssetOrchardPoint,
+    alpha: crate::asset_orchard::AssetOrchardSecret<String>,
+    nk: crate::asset_orchard::AssetOrchardSecret<AssetOrchardFieldElement>,
+    rivk: crate::asset_orchard::AssetOrchardSecret<String>,
+    ovk: crate::asset_orchard::AssetOrchardSecret<[u8; 32]>,
+    transmission: AssetOrchardPoint,
+    receipt: crate::AssetOrchardViewedNote,
+}
+
+impl AssetOrchardSwapLeg {
+    /// Supply the original ciphertext from the accepted chain record. A joint
+    /// prover learns the viewing witnesses, which would unlock a legacy wallet
+    /// plaintext. Use fresh, never-reused seeds for v2 notes.
+    pub fn prepare(
+        chain: &str,
+        genesis: [u8; 32],
+        version: u32,
+        input: &AssetOrchardWalletNote,
+        input_ciphertext: &[u8],
+        receive_asset: &str,
+        receive_amount: u64,
+        receive_seed: &str,
+    ) -> Result<Self, AssetOrchardError> {
+        let recovered = crate::AssetOrchardViewingKey::from_wallet_note(input)?.incoming(
+            chain,
+            genesis,
+            version,
+            input.output_commitment.as_hex(),
+            input_ciphertext,
+        )?;
+        if recovered.as_ref() != Some(&crate::AssetOrchardViewedNote::from(input)) {
+            return Err(AssetOrchardError::new(
+                "asset_orchard_swap_requires_v2_input",
+                "split custody requires the matching on-chain v2 input ciphertext",
+            ));
+        }
+        Self::prepare_local(chain, genesis, version, input, receive_asset, receive_amount, receive_seed)
     }
 
-    let (anchor, merkle_witnesses) = asset_orchard_merkle_witnesses_from_commitments(
+    fn prepare_local(
+        chain: &str,
+        genesis: [u8; 32],
+        version: u32,
+        input: &AssetOrchardWalletNote,
+        receive_asset: &str,
+        receive_amount: u64,
+        receive_seed: &str,
+    ) -> Result<Self, AssetOrchardError> {
+        validate_wallet_note_for_swap(
+            input,
+            AssetOrchardSwapAction::expected_pool_domain(chain, genesis, version)?,
+        )?;
+        let authority =
+            spend_authority_from_wallet_note(input, &asset_orchard_spend_signing_key(input)?)?;
+        let receipt = build_asset_orchard_wallet_note(
+            chain,
+            genesis,
+            version,
+            receive_asset,
+            receive_amount,
+            receive_seed,
+        )?;
+        Ok(Self {
+            input: input.note.clone(),
+            ak: AssetOrchardPoint::from_affine(*authority.ak)?,
+            alpha: crate::asset_orchard::AssetOrchardSecret::new(bytes_to_hex(&*Zeroizing::new(
+                authority.alpha.to_repr(),
+            ))),
+            nk: input.nk.clone(),
+            rivk: input.rivk.clone(),
+            ovk: crate::asset_orchard_note_encryption::outgoing_key(input),
+            transmission: crate::asset_orchard_note_encryption::transmission_key(&receipt)?,
+            receipt: (&receipt).into(),
+        })
+    }
+
+    fn witness(
+        &self,
+        pool: pallas::Base,
+        path: AssetOrchardMerkleWitness,
+    ) -> Result<AssetOrchardSwapNoteWitness, AssetOrchardError> {
+        Ok(AssetOrchardSwapNoteWitness::from_note_with_nk(
+            pool,
+            self.input.to_note_opening()?,
+            self.nk.to_field()?.into(),
+        )?
+        .with_merkle_witness(path)
+        .with_spend_authority(AssetOrchardSpendAuthorityWitness {
+            ak: self.ak.to_affine()?.into(),
+            alpha: scalar_from_hex("swap_alpha", &self.alpha)?.into(),
+            rivk: scalar_from_hex("swap_rivk", &self.rivk)?.into(),
+        }))
+    }
+
+    fn output(
+        &self,
+        rho: pallas::Base,
+    ) -> Result<crate::AssetOrchardViewedNote, AssetOrchardError> {
+        let mut out = self.receipt.clone();
+        let rseed = crate::asset_orchard::fixed_lower_hex_array::<32>("swap_rseed", &out.rseed)?;
+        let mut opening = out.note.to_note_opening()?;
+        opening.rho = rho.into();
+        opening.psi = crate::orchard_psi(&rseed, rho)?.into();
+        opening.rcm = crate::orchard_rcm(&rseed, rho)?.into();
+        out.note = crate::AssetOrchardPublicNoteOpening::from_note(&opening)?;
+        Ok(out)
+    }
+
+    /// Run on the owner's host using the locally retained contribution.
+    /// Check the exact price, debit and recoverable receipt before signing.
+    /// Only the signature leaves this host. Keep the returned wallet note local.
+    pub fn authorize(
+        &self,
+        chain: &str,
+        genesis: [u8; 32],
+        version: u32,
+        index: usize,
+        input: &AssetOrchardWalletNote,
+        receive_seed: &str,
+        price: &crate::AssetOrchardPricingClaim,
+        proposal: &AssetOrchardSwapAction,
+        sound: bool,
+    ) -> Result<(AssetOrchardSpendAuthSignature, AssetOrchardWalletNote), AssetOrchardError> {
+        let mismatch = || {
+            AssetOrchardError::new(
+                "asset_orchard_swap_leg_mismatch",
+                "proposal differs from local swap terms",
+            )
+        };
+        proposal.validate_domain_binding(chain, genesis, version)?;
+        proposal.validate_for_sound_circuits(sound)?;
+        if index >= ASSET_ORCHARD_LEG_COUNT
+            || &proposal.pricing_claim != price
+            || proposal.circuit_id != crate::active_asset_orchard_swap_circuit_id(sound)
+            || self.input != input.note
+            || proposal.nullifiers[index]
+                != crate::asset_orchard_wallet_note_nullifier(chain, genesis, version, input)?
+        {
+            return Err(mismatch());
+        }
+        let output = crate::decrypt_asset_orchard_wallet_note(
+            chain,
+            genesis,
+            version,
+            receive_seed,
+            proposal.output_commitments[index].as_hex(),
+            &proposal.encrypted_outputs[index].to_bytes()?,
+        )?
+        .ok_or_else(mismatch)?;
+        if output.value != self.receipt.note.value
+            || output.asset_id != self.receipt.asset_id
+            || output.note.pk_d != self.receipt.note.pk_d
+        {
+            return Err(mismatch());
+        }
+        let paid = 1 - index;
+        let outgoing = crate::AssetOrchardViewingKey::from_wallet_note(input)?
+            .outgoing(
+                chain,
+                genesis,
+                version,
+                proposal.output_commitments[paid].as_hex(),
+                &proposal.encrypted_outputs[paid].to_bytes()?,
+            )?
+            .ok_or_else(mismatch)?;
+        if outgoing.asset_id != input.asset_id || outgoing.note.value != input.value {
+            return Err(mismatch());
+        }
+        let key = asset_orchard_spend_signing_key(input)?
+            .randomize(&scalar_from_hex("swap_alpha", &self.alpha)?);
+        let rk = spend_auth_verification_key_affine(&VerificationKey::from(&key))?;
+        if proposal.randomized_verification_keys[index].to_affine()? != rk {
+            return Err(mismatch());
+        }
+        let digest = proposal.sighash(chain, genesis, version)?;
+        Ok((
+            AssetOrchardSpendAuthSignature::from_orchard(&key.sign(OsRng, &digest)),
+            output,
+        ))
+    }
+}
+
+/// Verify both authorizations against the same chain-bound proposal.
+pub fn assemble_asset_orchard_swap(
+    chain: &str,
+    genesis: [u8; 32],
+    version: u32,
+    mut proposal: AssetOrchardSwapAction,
+    signatures: [AssetOrchardSpendAuthSignature; 2],
+) -> Result<AssetOrchardSwapAction, AssetOrchardError> {
+    proposal.spend_authorization_signatures = Vec::from(signatures);
+    proposal.verify_spend_authorizations(chain, genesis, version)?;
+    Ok(proposal)
+}
+
+/// Construct the joint proof with empty signature slots. No spending key is required.
+pub fn prove_asset_orchard_swap(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    legs: &[AssetOrchardSwapLeg; 2],
+    pool_output_commitments: &[String],
+    pricing_claim: crate::AssetOrchardPricingClaim,
+    sound_circuits_active: bool,
+) -> Result<AssetOrchardSwapAction, AssetOrchardError> {
+    prepare_swap_proposal(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        legs,
+        pool_output_commitments,
+        pricing_claim,
+        sound_circuits_active,
+        |circuit| {
+            AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active)?
+                .create_proof(circuit, OsRng)
+        },
+    )
+}
+
+fn prepare_swap_proposal(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    legs: &[AssetOrchardSwapLeg; 2],
+    pool_output_commitments: &[String],
+    pricing_claim: crate::AssetOrchardPricingClaim,
+    sound_circuits_active: bool,
+    prove: impl FnOnce(&AssetOrchardSwapConservationCircuit) -> Result<Vec<u8>, AssetOrchardError>,
+) -> Result<AssetOrchardSwapAction, AssetOrchardError> {
+    let pool_domain =
+        AssetOrchardSwapAction::expected_pool_domain(chain_id, genesis_hash, protocol_version)?;
+    let (anchor, paths) = asset_orchard_merkle_witnesses_from_commitments(
         pool_output_commitments,
         [
-            input_notes[0].output_commitment.as_hex(),
-            input_notes[1].output_commitment.as_hex(),
+            legs[0].input.cmx(pool_domain)?.as_hex(),
+            legs[1].input.cmx(pool_domain)?.as_hex(),
         ],
     )?;
-    let input_signing_keys = [
-        asset_orchard_spend_signing_key(&input_notes[0])?,
-        asset_orchard_spend_signing_key(&input_notes[1])?,
-    ];
+    let [left, right] = paths;
     let input_witnesses = [
-        wallet_note_to_swap_witness(
-            pool_domain,
-            &input_notes[0],
-            Some(merkle_witnesses[0].clone()),
-            Some(spend_authority_from_wallet_note(
-                &input_notes[0],
-                &input_signing_keys[0],
-            )?),
-        )?,
-        wallet_note_to_swap_witness(
-            pool_domain,
-            &input_notes[1],
-            Some(merkle_witnesses[1].clone()),
-            Some(spend_authority_from_wallet_note(
-                &input_notes[1],
-                &input_signing_keys[1],
-            )?),
-        )?,
+        legs[0].witness(pool_domain, left)?,
+        legs[1].witness(pool_domain, right)?,
     ];
     let anchor_field = anchor.to_field()?;
     let input_nullifiers = asset_orchard_input_nullifiers(pool_domain, &input_witnesses)?;
@@ -2024,62 +2293,45 @@ pub fn build_asset_orchard_swap_action_with_cutover(
             1,
         )?,
     ];
-    let output_notes = [
-        build_asset_orchard_wallet_note_with_rho(
-            chain_id,
-            genesis_hash,
-            protocol_version,
-            &input_notes[1].asset_id,
-            input_notes[1].value,
-            output_note_seed_hexes[0],
-            output_rhos[0],
-        )?,
-        build_asset_orchard_wallet_note_with_rho(
-            chain_id,
-            genesis_hash,
-            protocol_version,
-            &input_notes[0].asset_id,
-            input_notes[0].value,
-            output_note_seed_hexes[1],
-            output_rhos[1],
-        )?,
+    let outputs = [
+        legs[0].output(output_rhos[0])?,
+        legs[1].output(output_rhos[1])?,
     ];
-    if output_notes[0].output_commitment == output_notes[1].output_commitment {
+    let output_witnesses = [
+        AssetOrchardSwapNoteWitness::from_note(pool_domain, outputs[0].note.to_note_opening()?)?,
+        AssetOrchardSwapNoteWitness::from_note(pool_domain, outputs[1].note.to_note_opening()?)?,
+    ];
+    if output_witnesses[0].cmx == output_witnesses[1].cmx {
         return Err(AssetOrchardError::new(
             "duplicate_asset_orchard_output_note",
             "asset-orchard swap outputs must be distinct notes",
         ));
     }
-    for output in &output_notes {
-        if pool_output_commitments
-            .iter()
-            .any(|existing| existing == output.output_commitment.as_hex())
-        {
+    for output in &output_witnesses {
+        if pool_output_commitments.contains(
+            &AssetOrchardFieldElement::from_field(output.cmx)
+                .as_hex()
+                .to_string(),
+        ) {
             return Err(AssetOrchardError::new(
                 "asset_orchard_output_already_exists",
                 "asset-orchard swap output commitment already exists in the pool",
             ));
         }
     }
-    let output_witnesses = [
-        wallet_note_to_swap_witness(pool_domain, &output_notes[0], None, None)?,
-        wallet_note_to_swap_witness(pool_domain, &output_notes[1], None, None)?,
-    ];
-    let encrypted_outputs = [
-        crate::encrypt_asset_orchard_wallet_note(
+    let encrypt = |i: usize| {
+        crate::asset_orchard_note_encryption::encrypt_view(
             chain_id,
             genesis_hash,
             protocol_version,
-            &output_notes[0],
-        )?,
-        crate::encrypt_asset_orchard_wallet_note(
-            chain_id,
-            genesis_hash,
-            protocol_version,
-            &output_notes[1],
-        )?,
-    ];
-    let public_fields = asset_orchard_public_fields_from_witnesses(
+            &outputs[i],
+            &legs[i].transmission,
+            &legs[1 - i].ovk,
+            &mut OsRng,
+        )
+    };
+    let encrypted_outputs = [encrypt(0)?, encrypt(1)?];
+    let fields = asset_orchard_public_fields_from_witnesses(
         pool_domain,
         anchor_field,
         &input_witnesses,
@@ -2091,29 +2343,56 @@ pub fn build_asset_orchard_swap_action_with_cutover(
         input_witnesses.clone(),
         output_witnesses,
         true,
-        &public_fields,
+        &fields,
     )?;
-    let proof_key = AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active)?;
-    let proof = proof_key.create_proof(&circuit, OsRng)?;
-    let action = signed_asset_orchard_action_from_witnesses(
-        chain_id,
-        genesis_hash,
-        protocol_version,
-        &input_witnesses,
-        &input_notes,
-        &output_notes,
-        public_fields,
-        encrypted_outputs,
-        [&input_signing_keys[0], &input_signing_keys[1]],
-        proof,
+    let proof = prove(&circuit)?;
+    let circuit_id =
+        crate::asset_orchard::active_asset_orchard_swap_circuit_id(sound_circuits_active);
+    let rk_points = [
+        randomized_verification_key_point(&input_witnesses[0])?,
+        randomized_verification_key_point(&input_witnesses[1])?,
+    ];
+    let binding = AssetOrchardSwapBindingHash::from_bytes(&swap_binding_hash(&fields)?);
+    let (accounting_inputs, accounting_outputs) =
+        crate::asset_orchard::swap_accounting_from_openings(
+            pool_domain,
+            legs.each_ref().map(|leg| &leg.input),
+            outputs.each_ref().map(|out| &out.note),
+        )?;
+    let placeholder = AssetOrchardSpendAuthSignature::parse_hex("00".repeat(64))?;
+    let action = AssetOrchardSwapAction {
+        version: ASSET_ORCHARD_ACTION_VERSION_V1,
+        schema: ASSET_ORCHARD_ACTION_SCHEMA_V1.to_string(),
+        pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
+        proof_system_id: ASSET_ORCHARD_PROOF_SYSTEM_ID_V1.to_string(),
+        circuit_id: circuit_id.to_string(),
+        pool_domain: AssetOrchardFieldElement::from_field(fields.pool_domain),
+        anchor: AssetOrchardFieldElement::from_field(fields.anchor),
+        nullifiers: fields
+            .nullifiers
+            .into_iter()
+            .map(AssetOrchardFieldElement::from_field)
+            .collect(),
+        randomized_verification_keys: rk_points
+            .into_iter()
+            .map(AssetOrchardPoint::from_affine)
+            .collect::<Result<Vec<_>, _>>()?,
+        output_commitments: fields
+            .output_commitments
+            .into_iter()
+            .map(AssetOrchardFieldElement::from_field)
+            .collect(),
+        encrypted_outputs: encrypted_outputs.to_vec(),
+        accounting_inputs,
+        accounting_outputs,
         pricing_claim,
-        sound_circuits_active,
-    )?;
-    Ok(AssetOrchardSwapBuildResult {
-        action,
-        output_notes,
-        anchor,
-    })
+        swap_binding_hash: binding,
+        fee: 0,
+        proof: AssetOrchardProofBytes::from_bytes(&proof)?,
+        spend_authorization_signatures: vec![placeholder.clone(), placeholder],
+    };
+    action.validate_for_sound_circuits(sound_circuits_active)?;
+    Ok(action)
 }
 
 fn validate_wallet_note_for_swap(
@@ -2521,86 +2800,6 @@ fn randomized_verification_key_point(
         )
     })?;
     Ok((pallas::Point::from(*authority.ak) + asset_spend_auth_g() * *authority.alpha).to_affine())
-}
-
-fn signed_asset_orchard_action_from_witnesses(
-    chain_id: &str,
-    genesis_hash: [u8; 32],
-    protocol_version: u32,
-    inputs: &[AssetOrchardSwapNoteWitness; ASSET_ORCHARD_LEG_COUNT],
-    input_notes: &[AssetOrchardWalletNote; ASSET_ORCHARD_LEG_COUNT],
-    output_notes: &[AssetOrchardWalletNote; ASSET_ORCHARD_LEG_COUNT],
-    fields: AssetOrchardActionPublicFields,
-    encrypted_outputs: [AssetOrchardBoundedBytes; ASSET_ORCHARD_LEG_COUNT],
-    signing_keys: [&SigningKey<SpendAuth>; ASSET_ORCHARD_LEG_COUNT],
-    proof: Vec<u8>,
-    pricing_claim: crate::asset_orchard::AssetOrchardPricingClaim,
-    sound_circuits_active: bool,
-) -> Result<AssetOrchardSwapAction, AssetOrchardError> {
-    let circuit_id =
-        crate::asset_orchard::active_asset_orchard_swap_circuit_id(sound_circuits_active);
-    let rk_points = [
-        randomized_verification_key_point(&inputs[0])?,
-        randomized_verification_key_point(&inputs[1])?,
-    ];
-    let binding = AssetOrchardSwapBindingHash::from_bytes(&swap_binding_hash(&fields)?);
-    let (accounting_inputs, accounting_outputs) =
-        asset_orchard_swap_accounting_records(input_notes, output_notes)?;
-    let placeholder = AssetOrchardSpendAuthSignature::from_orchard(
-        &signing_keys[0].sign(OsRng, b"asset-orchard-placeholder"),
-    );
-    let mut action = AssetOrchardSwapAction {
-        version: ASSET_ORCHARD_ACTION_VERSION_V1,
-        schema: ASSET_ORCHARD_ACTION_SCHEMA_V1.to_string(),
-        pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
-        proof_system_id: ASSET_ORCHARD_PROOF_SYSTEM_ID_V1.to_string(),
-        circuit_id: circuit_id.to_string(),
-        pool_domain: AssetOrchardFieldElement::from_field(fields.pool_domain),
-        anchor: AssetOrchardFieldElement::from_field(fields.anchor),
-        nullifiers: fields
-            .nullifiers
-            .into_iter()
-            .map(AssetOrchardFieldElement::from_field)
-            .collect(),
-        randomized_verification_keys: rk_points
-            .into_iter()
-            .map(AssetOrchardPoint::from_affine)
-            .collect::<Result<Vec<_>, _>>()?,
-        output_commitments: output_notes
-            .iter()
-            .map(|note| note.output_commitment.clone())
-            .collect(),
-        encrypted_outputs: encrypted_outputs.to_vec(),
-        accounting_inputs,
-        accounting_outputs,
-        pricing_claim,
-        swap_binding_hash: binding,
-        fee: 0,
-        proof: AssetOrchardProofBytes::from_bytes(&proof)?,
-        spend_authorization_signatures: vec![placeholder.clone(), placeholder],
-    };
-    let sighash = action.sighash(chain_id, genesis_hash, protocol_version)?;
-    action.spend_authorization_signatures = signing_keys
-        .into_iter()
-        .zip(inputs.iter())
-        .map(|(key, input)| {
-            let alpha = &input
-                .spend_authority
-                .as_ref()
-                .ok_or_else(|| {
-                    AssetOrchardError::new(
-                        "missing_asset_orchard_spend_authority",
-                        "asset-orchard input witness is missing spend authority",
-                    )
-                })?
-                .alpha;
-            Ok(AssetOrchardSpendAuthSignature::from_orchard(
-                &key.randomize(alpha).sign(OsRng, &sighash),
-            ))
-        })
-        .collect::<Result<Vec<_>, AssetOrchardError>>()?;
-    action.validate_for_sound_circuits(sound_circuits_active)?;
-    Ok(action)
 }
 
 #[cfg(test)]

@@ -5043,3 +5043,32 @@ fn pftl_refund_signed_height_group_preserves_legacy_bytes() {
         }
     }
 }
+
+#[test]
+fn orchard_new_genesis_and_legacy_round_trip() {
+    let new = Genesis::for_new_chain("new", 4);
+    let gov = new.initial_governance();
+    assert_eq!(orchard_ingress_binding_v1_activation_height(&new, &gov), Some(1));
+    assert_eq!(asset_orchard_sound_circuits_v1_activation_height(&new, &gov), Some(1));
+    assert!(new.orchard_resource_limits_v1);
+    let old = Genesis::new("archive");
+    let json = serde_json::to_string(&old).unwrap();
+    assert!(!json.contains("orchard_resource_limits_v1"));
+    assert!(!json.contains("asset_orchard_sound_circuits"));
+    let restored: Genesis = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, old);
+    assert_eq!(asset_orchard_sound_circuits_v1_activation_height(&restored, &gov), None);
+    assert_eq!(orchard_ingress_binding_v1_activation_height(&restored, &gov), None);
+}
+
+#[test]
+fn orchard_nullifier_index_preserves_wire_order_and_rebuilds() {
+    let mut pool = OrchardPoolState::empty("orchard-v1");
+    pool.nullifiers.extend(["z".to_owned(), "a".to_owned(), "a".to_owned()]);
+    let json = serde_json::to_string(&pool).unwrap();
+    assert!(json.contains(r#""nullifiers":["z","a","a"]"#));
+    let restored: OrchardPoolState = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, pool);
+    assert!(restored.is_nullified("a"));
+    assert!(!restored.is_nullified("b"));
+}

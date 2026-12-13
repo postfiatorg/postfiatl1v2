@@ -289,12 +289,11 @@
     #[test]
     fn asset_orchard_ingress_and_disclosed_egress_round_trip_issued_asset() {
         let data_dir = unique_test_dir("postfiat-asset-orchard-ingress-test");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
+        lifecycle_queries::init_with_genesis(
+            data_dir.clone(),
+            "validator-0".to_string(),
+            pre_cutover_orchard_genesis("postfiat-local", 1),
+        )
         .expect("init node");
 
         let store = NodeStore::new(&data_dir);
@@ -1422,7 +1421,8 @@
         .expect("recover output A from chain-only ciphertext");
         assert!(scan_report.recovered);
         assert_eq!(scan_report.chain_output_count, 4);
-        assert_eq!(scan_report.encrypted_output_v1_count, 4);
+        assert_eq!(scan_report.encrypted_output_v1_count, 0);
+        assert_eq!(scan_report.encrypted_output_v2_count, 4);
         assert_eq!(scan_report.legacy_output_count, 0);
         let recovered_output_a: AssetOrchardWalletNote =
             read_json_file(&recovered_output_a_file, "recovered output A")

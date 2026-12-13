@@ -215,7 +215,6 @@ const ACCOUNTING_VALUE_COMMITMENT_G_DST: &str =
     "postfiat.asset_orchard.swap_accounting.value_commitment_g.v1";
 const ACCOUNTING_VALUE_COMMITMENT_H_DST: &str =
     "postfiat.asset_orchard.swap_accounting.value_commitment_h.v1";
-const ACCOUNTING_BLINDING_DST: &[u8] = b"postfiat.asset_orchard.swap_accounting.blinding.v1";
 const NOTE_VERSION_CONST_NAME: &str = "asset_orchard_note_version_1";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN: usize = 13;
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_H_ACTION_FIELD_COUNT: usize = 16;
@@ -1181,6 +1180,8 @@ impl AssetOrchardPricingClaim {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardSwapAccountingRecord {
+    // Only outputs and historical input records carry a commitment label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output_commitment: String,
     pub value_commitment: AssetOrchardPoint,
 }
@@ -1540,7 +1541,27 @@ impl AssetOrchardSwapAction {
             self.accounting_outputs.len(),
             ASSET_ORCHARD_LEG_COUNT,
         )?;
-        validate_accounting_record_set("accounting input", &self.accounting_inputs)?;
+        let unlabelled = self
+            .accounting_inputs
+            .iter()
+            .all(|r| r.output_commitment.is_empty());
+        if unlabelled {
+            for record in &self.accounting_inputs {
+                record.value_commitment.to_affine()?;
+            }
+        } else {
+            if self
+                .encrypted_outputs
+                .iter()
+                .any(|output| output.as_hex().starts_with("5046414f454e4332"))
+            {
+                return Err(AssetOrchardError::new(
+                    "asset_orchard_input_label",
+                    "v2 swap inputs cannot label spent leaves",
+                ));
+            }
+            validate_accounting_record_set("accounting input", &self.accounting_inputs)?;
+        }
         validate_accounting_record_set("accounting output", &self.accounting_outputs)?;
         for (index, (record, commitment)) in self
             .accounting_outputs
@@ -2237,77 +2258,62 @@ pub fn asset_orchard_swap_accounting_records(
     ),
     AssetOrchardError,
 > {
-    let mut input_blindings = Vec::with_capacity(ASSET_ORCHARD_LEG_COUNT);
-    let mut input_blinding_total = pallas::Scalar::ZERO;
-    for (index, note) in input_notes.iter().enumerate() {
-        let blinding = accounting_blinding_from_note("input", index, note)?;
-        input_blindings.push(blinding);
-        input_blinding_total += blinding;
-    }
+    let pool = input_notes[0].pool_domain.to_field()?;
+    swap_accounting_from_openings(
+        pool,
+        input_notes.each_ref().map(|note| &note.note),
+        output_notes.each_ref().map(|note| &note.note),
+    )
+}
 
-    let mut output_blindings = vec![pallas::Scalar::ZERO; ASSET_ORCHARD_LEG_COUNT];
-    let mut output_blinding_total = pallas::Scalar::ZERO;
-    for (index, note) in output_notes
-        .iter()
-        .enumerate()
-        .take(ASSET_ORCHARD_LEG_COUNT.saturating_sub(1))
-    {
-        let blinding = accounting_blinding_from_note("output", index, note)?;
-        output_blindings[index] = blinding;
-        output_blinding_total += blinding;
-    }
-    output_blindings[ASSET_ORCHARD_LEG_COUNT - 1] = input_blinding_total - output_blinding_total;
-
-    let accounting_inputs = input_notes
-        .iter()
-        .zip(input_blindings)
-        .map(|(note, blinding)| {
-            let tag = wallet_note_asset_tag(note)?;
-            asset_orchard_accounting_record(&note.output_commitment, tag, note.value, blinding)
-        })
-        .collect::<Result<Vec<_>, AssetOrchardError>>()?;
-    let accounting_outputs = output_notes
-        .iter()
-        .zip(output_blindings)
-        .map(|(note, blinding)| {
-            let tag = wallet_note_asset_tag(note)?;
-            asset_orchard_accounting_record(&note.output_commitment, tag, note.value, blinding)
-        })
-        .collect::<Result<Vec<_>, AssetOrchardError>>()?;
-    Ok((accounting_inputs, accounting_outputs))
+pub(crate) fn swap_accounting_from_openings(
+    pool: pallas::Base,
+    inputs: [&AssetOrchardPublicNoteOpening; 2],
+    outputs: [&AssetOrchardPublicNoteOpening; 2],
+) -> Result<
+    (
+        Vec<AssetOrchardSwapAccountingRecord>,
+        Vec<AssetOrchardSwapAccountingRecord>,
+    ),
+    AssetOrchardError,
+> {
+    let a = random_pallas_scalar_nonzero();
+    let b = random_pallas_scalar_nonzero();
+    let c = random_pallas_scalar_nonzero();
+    let records = |notes: [&AssetOrchardPublicNoteOpening; 2],
+                   blindings: [pallas::Scalar; 2],
+                   label: bool| {
+        notes
+            .into_iter()
+            .zip(blindings)
+            .map(|(note, blinding)| {
+                let tag = AssetTag {
+                    lo: note.asset_tag_lo,
+                    hi: note.asset_tag_hi,
+                };
+                Ok(AssetOrchardSwapAccountingRecord {
+                    output_commitment: if label {
+                        note.cmx(pool)?.as_hex().to_owned()
+                    } else {
+                        String::new()
+                    },
+                    value_commitment: asset_orchard_accounting_value_commitment(
+                        tag, note.value, blinding,
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>, AssetOrchardError>>()
+    };
+    Ok((
+        records(inputs, [a, b], false)?,
+        records(outputs, [c, a + b - c], true)?,
+    ))
 }
 
 pub fn asset_orchard_accounting_commitment_sum(
     records: &[AssetOrchardSwapAccountingRecord],
 ) -> Result<[u8; ASSET_ORCHARD_POINT_BYTES], AssetOrchardError> {
     accounting_sum(records)
-}
-
-fn wallet_note_asset_tag(note: &AssetOrchardWalletNote) -> Result<AssetTag, AssetOrchardError> {
-    let tag = AssetTag {
-        lo: note.note.asset_tag_lo,
-        hi: note.note.asset_tag_hi,
-    };
-    tag.validate()?;
-    Ok(tag)
-}
-
-fn accounting_blinding_from_note(
-    role: &str,
-    index: usize,
-    note: &AssetOrchardWalletNote,
-) -> Result<pallas::Scalar, AssetOrchardError> {
-    validate_canonical_text("asset_orchard_accounting_role", role, 32)?;
-    let mut payload = Vec::new();
-    append_len_bytes_vec(&mut payload, role.as_bytes())?;
-    payload.extend_from_slice(&(index as u32).to_le_bytes());
-    append_len_bytes_vec(&mut payload, note.output_commitment.as_hex().as_bytes())?;
-    append_len_bytes_vec(&mut payload, note.rseed.expose_secret().as_bytes())?;
-    hash_to_field::<pallas::Scalar>(
-        HASH_TO_PALLAS_SCALAR_DOMAIN,
-        ACCOUNTING_BLINDING_DST,
-        &payload,
-    )
 }
 
 #[derive(Debug, Clone)]
@@ -3331,10 +3337,12 @@ fn append_asset_orchard_accounting_record(
     payload: &mut Vec<u8>,
     record: &AssetOrchardSwapAccountingRecord,
 ) -> Result<(), AssetOrchardError> {
-    fixed_lower_hex_array::<ASSET_ORCHARD_FIELD_BYTES>(
-        "asset_orchard_accounting_output_commitment",
-        &record.output_commitment,
-    )?;
+    if !record.output_commitment.is_empty() {
+        fixed_lower_hex_array::<ASSET_ORCHARD_FIELD_BYTES>(
+            "asset_orchard_accounting_output_commitment",
+            &record.output_commitment,
+        )?;
+    }
     record.value_commitment.to_affine()?;
     append_len_bytes_vec(payload, record.output_commitment.as_bytes())?;
     append_len_bytes_vec(payload, record.value_commitment.as_hex().as_bytes())?;
@@ -4484,7 +4492,7 @@ fn parse_lower_hex(
 
 /// Decodes fixed-size lowercase hex into an owner that wipes on drop: the value may be a key or note
 /// secret (issue #181). Callers that need a plain array copy it out at the point of use.
-fn fixed_lower_hex_array<const N: usize>(
+pub(crate) fn fixed_lower_hex_array<const N: usize>(
     label: &'static str,
     value: &str,
 ) -> Result<Zeroizing<[u8; N]>, AssetOrchardError> {

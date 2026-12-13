@@ -110,7 +110,15 @@
                 overwrite: false,
             })
             .expect("create victim deposit");
-            read_orchard_deposit_action_file(&deposit_file).expect("read victim deposit")
+            let file = read_orchard_deposit_action_file(&deposit_file).expect("read victim deposit");
+            let bundle = postfiat_privacy_orchard::orchard_bundle_from_action(&file.action)
+                .expect("reconstruct native deposit");
+            let ovk = native_output_ovk(&data_dir).expect("reopen sender OVK");
+            let recovered = bundle.recover_outputs_with_ovks(&[(*ovk).into()]);
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].2.value().inner(), file.amount);
+            assert!(bundle.recover_outputs_with_ovks(&[[0; 32].into()]).is_empty());
+            file
         };
         let payload = |file: &OrchardDepositActionFile, action: &OrchardShieldedAction| {
             ShieldedAction::OrchardDepositV1(OrchardDepositActionPayload {
@@ -133,6 +141,7 @@
                 &attacker_address,
                 file.amount,
                 [0u8; ORCHARD_MEMO_BYTES],
+                &[11; 32],
                 Some(&file.external_binding_hash),
             )
             .expect("build attacker action");

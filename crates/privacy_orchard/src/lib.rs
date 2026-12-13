@@ -66,21 +66,22 @@ pub use asset_orchard::{
     ASSET_ORCHARD_SPEND_AUTH_SIGNATURE_BYTES, ASSET_ORCHARD_SWAP_BINDING_HASH_BYTES,
 };
 pub use asset_orchard_circuit::{
-    asset_orchard_single_commitment_anchor, build_asset_orchard_private_egress_action,
+    assemble_asset_orchard_swap, asset_orchard_single_commitment_anchor,
+    build_asset_orchard_private_egress_action,
     build_asset_orchard_private_egress_action_with_cutover,
     build_asset_orchard_private_primary_issue_action,
     build_asset_orchard_private_primary_issue_action_with_cutover,
     build_asset_orchard_private_primary_redeem_action,
     build_asset_orchard_private_primary_redeem_action_with_cutover,
     build_asset_orchard_swap_action, build_asset_orchard_swap_action_with_cutover,
-    AssetOrchardPrivateEgressBuildResult, AssetOrchardPrivateEgressCircuit,
-    AssetOrchardPrivateEgressPinnedMetadata, AssetOrchardPrivateEgressProvingKey,
-    AssetOrchardPrivateEgressVerifyingKey, AssetOrchardPrivatePrimaryIssueBuildResult,
-    AssetOrchardPrivatePrimaryProofTimingV1, AssetOrchardSwapBuildResult,
-    AssetOrchardSwapConservationCircuit, AssetOrchardSwapConservationConfig,
-    AssetOrchardSwapPinnedMetadata, AssetOrchardSwapPrivateLeg, AssetOrchardSwapProvingKey,
-    AssetOrchardSwapVerifyingKey, ASSET_ORCHARD_PRIVATE_EGRESS_V1_K,
-    ASSET_ORCHARD_PRIVATE_EGRESS_V1_MERKLE_PARAMETER_HASH,
+    prove_asset_orchard_swap, AssetOrchardPrivateEgressBuildResult,
+    AssetOrchardPrivateEgressCircuit, AssetOrchardPrivateEgressPinnedMetadata,
+    AssetOrchardPrivateEgressProvingKey, AssetOrchardPrivateEgressVerifyingKey,
+    AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardPrivatePrimaryProofTimingV1,
+    AssetOrchardSwapBuildResult, AssetOrchardSwapConservationCircuit,
+    AssetOrchardSwapConservationConfig, AssetOrchardSwapLeg, AssetOrchardSwapPinnedMetadata,
+    AssetOrchardSwapPrivateLeg, AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey,
+    ASSET_ORCHARD_PRIVATE_EGRESS_V1_K, ASSET_ORCHARD_PRIVATE_EGRESS_V1_MERKLE_PARAMETER_HASH,
     ASSET_ORCHARD_PRIVATE_EGRESS_V1_NOTE_MESSAGE_LAYOUT_HASH,
     ASSET_ORCHARD_PRIVATE_EGRESS_V1_PARAMS_HASH,
     ASSET_ORCHARD_PRIVATE_EGRESS_V1_POSEIDON_PARAMETER_HASH,
@@ -99,6 +100,7 @@ pub use asset_orchard_circuit::{
 };
 pub use asset_orchard_note_encryption::{
     decrypt_asset_orchard_wallet_note, encrypt_asset_orchard_wallet_note,
+    is_asset_orchard_ciphertext, AssetOrchardViewedNote, AssetOrchardViewingKey,
     ASSET_ORCHARD_NOTE_CIPHERTEXT_MAGIC,
 };
 pub use timing::{

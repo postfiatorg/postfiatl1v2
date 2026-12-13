@@ -3,9 +3,9 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
-    "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
-    "crates/privacy_orchard/src/verify.rs": "97ff87b19dc77da471a3a16b057112ddfdc50d4f820a60d127637756fbb7c075",
+    "crates/privacy_orchard/src/asset_orchard.rs": "476f242e315f32e1e295f352a8c2969de49d22167715825569595577cbb93404",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "03e79d31adba5dca7aee1bf226a7705b6dd483b6ed68d15f8b5950bac5bb3802",
+    "crates/privacy_orchard/src/verify.rs": "d55de77a6684ad4d8168d9affcb7bd9c235989de5ad8c60bc791a377f83f4752",
     "crates/execution/src/nav_sp1_verifier.rs": "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac",
     "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "115ec40b7c46805fb7e72d2da5f00ef00ed0160fb62985e9028c30f1e57999cd",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "ab4e95d8cabb6c733ced6ef3504851dd11bb8ed432f248519f4a123506b8ab33"
+    "crates/node/src/execution_actions.rs": "b80046bb1e17438002ad4b5857a860ec2074b8bf54204d93fa754f638ede6631"
   },
   "systems": [
     {

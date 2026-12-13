@@ -231,10 +231,13 @@ function parsePublicAction(actionJson, domain) {
         let swap;
         try { swap = JSON.parse(value.swap_json); } catch (_) { throw refusal(400, 'private_swap_json_malformed'); }
         if (!swap || typeof swap !== 'object' || Array.isArray(swap)) throw refusal(400, 'private_swap_json_malformed');
-        const records = [...(Array.isArray(swap.accounting_inputs) ? swap.accounting_inputs : [null]),
-            ...(Array.isArray(swap.accounting_outputs) ? swap.accounting_outputs : [null])];
+        const inputs = swap.accounting_inputs;
+        const outputs = swap.accounting_outputs;
         if (!exactKeys(swap, SWAP_FIELDS) || !exactKeys(swap.pricing_claim, PRICING_CLAIM_FIELDS)
-            || !records.every((record) => exactKeys(record, SWAP_RECORD_FIELDS))) {
+            || !Array.isArray(inputs) || !Array.isArray(outputs)
+            || !(inputs.every(record => exactKeys(record, ['value_commitment']))
+                || inputs.every(record => exactKeys(record, SWAP_RECORD_FIELDS)))
+            || !outputs.every(record => exactKeys(record, SWAP_RECORD_FIELDS))) {
             throw refusal(400, 'private_swap_json_fields_refused');
         }
         poolId = swap.pool_id;

@@ -1292,9 +1292,9 @@ wss } = runtime;
             || encryptedOutput.length === 0
             || encryptedOutput.length % 2 !== 0
             || !/^[0-9a-f]+$/.test(encryptedOutput)
-            || !encryptedOutput.startsWith('5046414f454e4331')
+            || !/^5046414f454e433[12]/.test(encryptedOutput)
         ) {
-            const err = new Error('encrypted_output must be lowercase PFAOENC1 ciphertext hex');
+            const err = new Error('encrypted_output must be lowercase PFAOENC1 or PFAOENC2 ciphertext hex');
             err.code = 'shielded_ingress_encrypted_output_invalid';
             throw err;
         }
@@ -1726,9 +1726,9 @@ wss } = runtime;
         if (
             !/^[0-9a-f]+$/.test(encryptedOutput)
             || encryptedOutput.length % 2 !== 0
-            || !encryptedOutput.startsWith('5046414f454e4331')
+            || !/^5046414f454e433[12]/.test(encryptedOutput)
         ) {
-            const err = new Error('ingress_payload.encrypted_output must be lowercase PFAOENC1 ciphertext hex');
+            const err = new Error('ingress_payload.encrypted_output must be lowercase PFAOENC1 or PFAOENC2 ciphertext hex');
             err.code = 'shielded_ingress_encrypted_output_invalid';
             throw err;
         }

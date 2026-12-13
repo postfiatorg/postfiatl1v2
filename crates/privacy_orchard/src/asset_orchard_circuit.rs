@@ -69,9 +69,8 @@ use crate::timing::{
 use crate::asset_orchard::{
     asset_derive_nullifier, asset_derive_nullifier_poseidon_inputs, asset_note_message_segments,
     asset_orchard_private_egress_exit_binding_hash,
-    asset_orchard_private_primary_issue_binding_hash, asset_orchard_swap_accounting_records,
-    asset_output_rho, asset_output_rho_poseidon_inputs, build_asset_orchard_wallet_note,
-    build_asset_orchard_wallet_note_with_rho, encrypted_output_hash,
+    asset_orchard_private_primary_issue_binding_hash, asset_output_rho,
+    asset_output_rho_poseidon_inputs, build_asset_orchard_wallet_note, encrypted_output_hash,
     h_action_poseidon_inputs_from_public_instance,
     private_egress_h_action_poseidon_inputs_from_public_instance, random_pallas_scalar_nonzero,
     swap_binding_hash, AssetNoteMessageSource, AssetNoteOpening, AssetOrchardActionPublicFields,

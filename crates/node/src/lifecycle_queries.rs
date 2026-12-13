@@ -1743,8 +1743,8 @@ pub(super) fn status_with_pending_count(
             postfiat_types::orchard_deposit_binding_v1_activation_height(&genesis, &governance),
         governance_orchard_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
-        governance_sound_circuits_activation_height: governance
-            .asset_orchard_sound_circuits_v1_activation_height(),
+        governance_sound_circuits_activation_height:
+            postfiat_types::asset_orchard_sound_circuits_v1_activation_height(&genesis, &governance),
         state,
         deployment_identity,
         active_nav_profiles,
