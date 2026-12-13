@@ -1,6 +1,6 @@
 # Wallet Specification v1 (web, extension, WASM)
 
-**Source pin** · `public/main` at `c845b063211e3fe728813d6d34cfa17b9f028632`. All line references use this tree. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
+**Source pin** · `public/main` at `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. All line references use this tree. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
 
 ## 1. Scope and guarantees
 
@@ -63,7 +63,7 @@ Locations identify the implementation and the assertions to inspect. A source in
 | R1 | `crates/wallet_wasm/src/lib.rs:1133-1138`, `crates/wallet_wasm/Cargo.toml:28` | `wallet-proxy/test_full_pipeline.js:22-24` checks format. `wallet-web/src/lib/public-route-smoke.e2e.js:273-282` checks displayed seed. |
 | R2 | `crates/rpc_sdk/src/wallet_sdk.rs:1916-1965`, `crates/crypto_provider/src/signature.rs:727-754` | `crates/rpc_sdk/src/response_validation_tests.rs:5601-5716` checks backup, scheme and signing. `wallet-proxy/test_full_pipeline.js:49-57` checks repeatability. Fixed outputs in §3.2. |
 | R3 | `crates/crypto_provider/src/lib.rs:241-256`, `crates/crypto_provider/src/address.rs:27-36,232,242,271,303,386,437-491` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418` checks identity. `crates/rpc_sdk/src/root_accounts.rs:973-1004` pins both root address hashes. |
-| R4 | `crates/rpc_sdk/src/protocol_requests.rs:282-285,2544-2571`, `crates/rpc_sdk/src/wallet_sdk.rs:169-190,1865-1913,1967-1985` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418,5665-5730` covers normalization, scheme rejection and redaction. W13 tracks remaining negatives. |
+| R4 | `crates/rpc_sdk/src/protocol_requests.rs:293-296,2671-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:169-190,1865-1913,1967-1985` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418,5665-5730` covers normalization, scheme rejection and redaction. W13 tracks remaining negatives. |
 | R5 | `wallet-web/src/lib/vault.js:9-12,243-306`, `wallet-extension/lib/keystore.js:3-84` | `wallet-web/src/lib/vault.test.js:102` checks unavailable Web Crypto. `wallet-web/src/lib/public-route-smoke.e2e.js:379-390` and `wallet-extension/lib/popup-wallet.test.mjs:60-74` cover unlock. |
 | R6 | `wallet-web/src/components/Onboard.jsx:97-108`, `wallet-web/src/App.jsx:418-429`, `wallet-extension/lib/keystore.js:9-26` | `wallet-extension/lib/security-regression.test.mjs:38` checks write policy. Web minimum remains a source check here. |
 | R7 | `wallet-extension/lib/keystore.js:15-20,55-84`, `wallet-extension/popup/popup.js:637-658` | `wallet-extension/lib/popup-wallet.test.mjs:60-74,94-119` checks count retention, stripped files and invalid counts. |
@@ -92,9 +92,9 @@ Locations identify the implementation and the assertions to inspect. A source in
 
 ### 3.1 V1 recovery contract
 
-`WalletBackupFile` is plaintext signing material. The fixed fields are `schema = "postfiat-wallet-backup-v1"`, `algorithm_id = "ML-DSA-65"`, `kdf = "sha3-384-domain-truncate32"`, `derivation_domain = "postfiat.wallet.seed.v1"` and `key_role = "transparent-spend"`. Supply `chain_id`, `account_index` and `master_seed_hex`. The KDF label describes account derivation. The vault password KDF lives in §4 (`crates/rpc_sdk/src/protocol_requests.rs:282-285,2544-2571`, `crates/rpc_sdk/src/wallet_sdk.rs:1865-1924`).
+`WalletBackupFile` is plaintext signing material. The fixed fields are `schema = "postfiat-wallet-backup-v1"`, `algorithm_id = "ML-DSA-65"`, `kdf = "sha3-384-domain-truncate32"`, `derivation_domain = "postfiat.wallet.seed.v1"` and `key_role = "transparent-spend"`. Supply `chain_id`, `account_index` and `master_seed_hex`. The KDF label describes account derivation. The vault password KDF lives in §4 (`crates/rpc_sdk/src/protocol_requests.rs:293-296,2671-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:1865-1924`).
 
-Chain IDs must be nonempty, trimmed, free of control characters and at most 256 UTF-8 bytes (`crates/types/src/transactions_validation_helpers.rs:8-30`, `crates/types/src/core_chain.rs:287,787`). The SDK decodes exactly 32 seed bytes and re-encodes lowercase. For the derivation payload, reproduce `serde_json::to_vec` on this ordered tuple as a compact UTF-8 JSON array. Use JSON string escaping, an unquoted decimal `u32` index and no formatting whitespace or trailing newline (`crates/rpc_sdk/src/wallet_sdk.rs:1943-1985`).
+Chain IDs must be nonempty, trimmed, free of control characters and at most 256 UTF-8 bytes (`crates/types/src/transactions_validation_helpers.rs:8-30`, `crates/types/src/core_chain.rs:287,826`). The SDK decodes exactly 32 seed bytes and re-encodes lowercase. For the derivation payload, reproduce `serde_json::to_vec` on this ordered tuple as a compact UTF-8 JSON array. Use JSON string escaping, an unquoted decimal `u32` index and no formatting whitespace or trailing newline (`crates/rpc_sdk/src/wallet_sdk.rs:1943-1985`).
 
 ```text
 payload  = JSON([derivation_domain,algorithm_id,chain_id,account_index,key_role,master_seed_hex])
@@ -127,9 +127,9 @@ The reference is [NIST FIPS 204 Final, 13 August 2024](https://csrc.nist.gov/pub
 | ML-DSA-87 | 2,592 / 4,896 / 4,627 | `third_party/fips204/src/lib.rs:729-733` |
 | SLH-DSA-SHA2-256s | 64 / 128 / 29,792 | [FIPS 205 Final](https://csrc.nist.gov/pubs/fips/205/final), `third_party/fips205/src/lib.rs:962-983` |
 
-The provider uses the workspace **`fips204` 0.4.6** fork. A second registry 0.4.6 entry supplies the provider's test reference. The root profile enables the patched **`fips205` 0.5.0**. These are the algorithm implementations behind the provider names (`Cargo.toml:74,92`, `Cargo.lock:1550-1580`, `crates/crypto_provider/Cargo.toml:14-17,25-32`, `crates/crypto_provider/src/signature.rs:20-35`).
+The provider uses the workspace **`fips204` 0.4.6** fork. A second registry 0.4.6 entry supplies the provider's test reference. The root profile enables the patched **`fips205` 0.5.0**. These are the algorithm implementations behind the provider names (`Cargo.toml:74,92`, `Cargo.lock:1551-1581`, `crates/crypto_provider/Cargo.toml:14-17,25-32`, `crates/crypto_provider/src/signature.rs:20-35`).
 
-The lockfile also lists `fips203` 0.4.3 (`Cargo.lock:1538-1539`). A package-name search of the same lockfile finds no `ml-dsa`, `slh-dsa`, `argon2` or `pbkdf2` package. The mnemonic loop is local Rust (§3.4) and the vault uses Web Crypto (§4).
+The lockfile also lists `fips203` 0.4.3 (`Cargo.lock:1539-1540`). A package-name search of the same lockfile finds no `ml-dsa`, `slh-dsa`, `argon2` or `pbkdf2` package. The mnemonic loop is local Rust (§3.4) and the vault uses Web Crypto (§4).
 
 **Pure, hedged ML-DSA.** Normal signing selects `try_sign(message, context)`. `OsRng` fills a fresh 32-byte `rnd` and propagates failure. Seed-based key generation is reproducible. The separate seeded signature interface supports deterministic fixtures. The wallet does not select HashML-DSA by hashing a transaction ID first (`crates/crypto_provider/src/signature.rs:587-675`, `crates/crypto_provider/src/lib.rs:91-116`, `third_party/fips204/src/traits.rs:150-151`, `third_party/fips204/src/lib.rs:268-292`, `wallet-web/src/wasm/postfiat_wallet_wasm.js:2151`).
 
@@ -142,7 +142,7 @@ Let `T` be ASCII `postfiat-l1-v2/tx/v1` and `E(e)` be ASCII `postfiat.account.ev
 | SDK transfer, payment v2, asset, escrow, NFT, offer | Legacy `T` or appointed `E(e)` over typed signing bytes. Appointed transactions carry intent including epoch and chain hash. | Sign then verify with the same key, context and message. `crates/rpc_sdk/src/wallet_sdk.rs:54-76,127-150,364-394` and R14. |
 | Root control / everyday consent | Root uses `T` over unsigned asset signing bytes. Consent uses `postfiat.account.appointment.consent.v1`. | Control construction verifies consent. Root signing returns the resulting witness without a second root verification. `crates/rpc_sdk/src/root_accounts.rs:240-272,286-319,433-462` |
 | Dedicated Option D account wrappers | `E(e)` over typed signing bytes via `sign_account_input`. | Checks scheme, source, epoch and destinations. This branch calls `signature::sign` directly. `crates/rpc_sdk/src/root_accounts.rs:510-580,650-698` |
-| Owned deposit / v3 transfer / v3 unwrap | `L` is `postfiat-l1-v2/owned-deposit/v1`, `postfiat-l1-v2/owned-transfer/v3` or `postfiat-l1-v2/owned-unwrap/v3`. Appointed context is `E(e) ‖ L`. | SDK account signing verifies. Root deposit cosign verifies the everyday signature before root approval. Dedicated Option D orders sign directly. `crates/types/src/fastswap_types.rs:6`, `crates/execution/src/owned_transfer_recovery.rs:1-2`, `crates/rpc_sdk/src/fastswap_signing.rs:79-111`, `crates/rpc_sdk/src/wallet_sdk.rs:1592-1603,1654-1665`, `crates/rpc_sdk/src/root_accounts.rs:582-635,733-774` |
+| Owned deposit / v3 transfer / v3 unwrap | `L` is `postfiat-l1-v2/owned-deposit/v1`, `postfiat-l1-v2/owned-transfer/v3` or `postfiat-l1-v2/owned-unwrap/v3`. Appointed context is `E(e) ‖ L`. | SDK account signing verifies. Root deposit cosign verifies the everyday signature before root approval. Dedicated Option D orders sign directly. `crates/types/src/fastswap_types.rs:14`, `crates/execution/src/owned_transfer_recovery.rs:1-2`, `crates/rpc_sdk/src/fastswap_signing.rs:79-111`, `crates/rpc_sdk/src/wallet_sdk.rs:1592-1603,1654-1665`, `crates/rpc_sdk/src/root_accounts.rs:582-635,733-774` |
 | Legacy WASM owned v2 / swap intent | `postfiat-l1-v2/owned-transfer/v2`, `postfiat-l1-v2/owned-unwrap/v2` or `postfiat.pftl_swap.intent.v1` | Direct signing without self-verification. The native SDK v2 order functions do verify. `crates/wallet_wasm/src/lib.rs:40-41,326-360,583-672`, `crates/rpc_sdk/src/wallet_sdk.rs:1462-1476,1523-1537` |
 | Message and NFT envelopes | Option D message binding and envelope use empty `ctx` with domain-prefixed messages (§3.6). V1 NFT envelopes additionally use the envelope domain as `ctx`. | Both verify before return. `crates/wallet_wasm/src/root_account_signing.rs:938-951,1057-1067`, `crates/wallet_wasm/src/nft_signing.rs:28,229-253,726-732,796-802` |
 | Identity and credential proofs | Identity dual binding uses `postfiat-l1-v2/identity-set-binding/v1` in the preimage and context. Rotation, controller link, self-unlink and delegated acceptance use their respective domain constants as contexts. | Dual binding self-verifies. The four individual proof constructors sign directly. `crates/wallet_wasm/src/identity_signing.rs:41-46,667-689,890-896,923-929,949-955`, `crates/wallet_wasm/src/pillar78_builders.rs:59,655-667` |
@@ -153,7 +153,7 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 
 ### 3.4 English BIP-39 derivation
 
-**#542 implemented validation and normalization together.** Both exported derivations call the same Rust helper. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD (`crates/wallet_wasm/Cargo.toml:17-18`, `Cargo.lock:662-669,5741-5742`, `crates/wallet_wasm/src/lib.rs:1239-1288`).
+**#542 implemented validation and normalization together.** Both exported derivations call the same Rust helper. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD (`crates/wallet_wasm/Cargo.toml:17-18`, `Cargo.lock:663-670,5743-5744`, `crates/wallet_wasm/src/lib.rs:1239-1288`).
 
 1. NFKD-normalize both inputs in Rust. Split the phrase on whitespace, require 12, 15, 18, 21 or 24 words and cap the normalized passphrase at 4,096 UTF-8 bytes. Join words with one space and lowercase the phrase. `Mnemonic::parse_in_normalized(English, …)` rejects unknown words and a bad SHA-256 checksum before stretching (`crates/wallet_wasm/src/unified_kdf.rs:189-204`, `wallet-web/src/lib/wasm-lossless.test.js:205-212,234-242`).
 2. Run the local PBKDF2-HMAC-SHA-512 implementation for 2,048 rounds with the canonical phrase as password and UTF-8 `"mnemonic" ‖ normalized_passphrase` as salt. XOR the chain for block index `00000001` to obtain 64 bytes. Empty passphrase is valid. A different passphrase changes the derived identity (`crates/wallet_wasm/src/unified_kdf.rs:44,156-218`).
@@ -185,7 +185,7 @@ For the next two messages, `F(x) = u32be(byte_length(x)) ‖ x`. Both use ML-DSA
 
 The protocol assigns algorithm 2 and sender epoch fields 10 (binding) and 17 (header). JS and Python append a positive binding epoch, preserving the zero-epoch legacy encoding. Tests cover round trips, zero epoch, wrong key width, legacy address and header epoch mismatch (`proto/postfiat/message/v1/message.proto:92,233,334`, `wallet-proxy/message-protocol.js:575-593,876,1108`, `python/postfiat_rpc/message_protocol.py:517-533,989,1424`, `crates/wallet_wasm/src/root_account_signing.rs:1425-1554`).
 
-**#666 / #670** enforce the [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) §7.2 modulus check on shielded address encode and decode. The 1,568-byte ML-KEM-1024 encapsulation key contains 1,024 packed 12-bit coefficients in the first 1,536 bytes. Each must be below 3,329. The trailing 32-byte `rho` is unrestricted. This is separate from X-Wing binding. Rust covers both coefficient slots at multiple offsets. Packaged WASM accepts 3,328, rejects 3,329 even with a recomputed address checksum and allows changed `rho` (`Cargo.lock:1538-1539`, `crates/types/src/pq_address.rs:5-23,37-65,94-160`, `crates/wallet_wasm/src/lib.rs:1147-1192,1868`, `wallet-web/src/lib/wasm-pq-address-fips203.test.js:27-60`).
+**#666 / #670** enforce the [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) §7.2 modulus check on shielded address encode and decode. The 1,568-byte ML-KEM-1024 encapsulation key contains 1,024 packed 12-bit coefficients in the first 1,536 bytes. Each must be below 3,329. The trailing 32-byte `rho` is unrestricted. This is separate from X-Wing binding. Rust covers both coefficient slots at multiple offsets. Packaged WASM accepts 3,328, rejects 3,329 even with a recomputed address checksum and allows changed `rho` (`Cargo.lock:1539-1540`, `crates/types/src/pq_address.rs:5-23,37-65,94-160`, `crates/wallet_wasm/src/lib.rs:1147-1192,1868`, `wallet-web/src/lib/wasm-pq-address-fips203.test.js:27-60`).
 
 ## 4. Storage, import and unlock
 
@@ -241,19 +241,19 @@ Web defaults to 15 minutes idle. A lease suppresses idle locking until the last 
 - **Committee (#649).** `fastPayValidatorContext` requires 4–128 distinct validators, exact advertised count and quorum `floor(2n/3)+1`. Six need five. Reject empty or untrimmed IDs, malformed hex and duplicate IDs or case-normalized keys. When a domain is present, require a 96-lowercase-hex registry ID. Apply verification rechecks map size and quorum, counts distinct valid signatures and compares domain, epoch, lock and certificate digest plus agreement on order and terminal-state digests. The registry format check does not bind the RPC roster to a trusted registry (`wallet-web/src/lib/tx-builder.js:37-51,249-306,347-389`, `wallet-web/src/lib/tx-builder.test.js:2132-2344`, `crates/rpc_sdk/src/response_validation_tests.rs:1263`).
 - **Option D orders (#622).** Deposit signing and root cosigning are separate. For ordinary v3 transfer and unwrap a missing owner epoch is populated. Cancellation can use a later signer epoch than the original lock. The dispatcher calculates an empty lock ID and checks the resulting lock and epoch. Host tests cover deposit, transfer, unwrap and cancellation (`crates/wallet_wasm/src/root_account_signing.rs:479-673,1185,1270,1339`, `crates/rpc_sdk/src/root_accounts.rs:582-649,733-774`).
 - **Recovery (#604, `1699e9b97`, #691).** Web checks committee and status heights before choosing legacy reveal/decision tags 6/7 or compact 9/10 at the next-height activation. Conflicting sides of the activation boundary leave recovery pending. Root-profile caps change from 7 validators/16 inputs to 25/64 at compact activation, separately from the JS roster bounds. Cancellation can seek a later attesting committee. Already confirmed/cancelled status returns without a new filing (`crates/types/src/core_chain.rs:421-428`, `wallet-web/src/lib/tx-builder.js:419-499,579-615`).
-- **Filing versus confirmation.** The SDK validates committee and domain, lowercases collected signature text, sorts responses and selects a distinct verifying quorum for a reveal or cancellation. Confirmation of an already revealed order accepts a root-profile decision without cancel attestations. Both WASM encoders default to legacy when the compact argument is omitted. Web checks the operation form, local filing ID and specific receipt code (`crates/rpc_sdk/src/fastpay_filing.rs:12-68,85-171,181-201`, `crates/wallet_wasm/src/lib.rs:784-845`, `wallet-web/src/lib/tx-builder.js:502-555,603-653`, `wallet-extension/lib/reviewed-signing.js:183-191`).
+- **Filing versus confirmation.** The SDK validates committee and domain, lowercases collected signature text, sorts responses and selects a distinct verifying quorum for a reveal or cancellation. Confirmation of an already revealed order accepts a root-profile decision without cancel attestations. Both WASM encoders default to legacy when the compact argument is omitted. Web checks the operation form, local filing ID and specific receipt code (`crates/rpc_sdk/src/fastpay_filing.rs:12-106,123-215,225-245`, `crates/wallet_wasm/src/lib.rs:784-845`, `wallet-web/src/lib/tx-builder.js:502-555,603-653`, `wallet-extension/lib/reviewed-signing.js:183-191`).
 - **Evidence.** Host tests exercise both encoders. JS tests cover rotation, rejection, boundary disagreement and missing wrappers. The packaged test checks export presence and legacy/compact confirmation serialization with synthetic data. It supplies no ledger proof (`crates/wallet_wasm/src/lib.rs:1904-2033`, `wallet-web/src/lib/tx-builder.test.js:1396-1628`, `wallet-web/src/lib/wasm-fastpay-recovery.test.js:6-41`).
 
 ### 5.3 Orchard client checks
 
-**Delivery (#660 / #682).** The native transfer's optional `orchard_deposit_binding` and an Asset-Orchard burn's `orchard_delivery` are different fields. Ordinary SDK transfers leave the former absent. Status reports the root delivery hash, effective deposit-binding activation and current activation state. The SDK validates the status fields (`crates/types/src/transactions_mempool_receipts.rs:17-44`, `crates/rpc_sdk/src/wallet_sdk.rs:377`, `crates/types/src/core_chain.rs:529-540,1116-1134`, `crates/node/src/lifecycle_queries.rs:1886-1892`, `crates/rpc_sdk/src/response_validation.rs:32-50`).
+**Delivery (#660 / #682).** The native transfer's optional `orchard_deposit_binding` and an Asset-Orchard burn's `orchard_delivery` are different fields. Ordinary SDK transfers leave the former absent. Status reports the root delivery hash, effective deposit-binding activation and current activation state. The SDK validates the status fields (`crates/types/src/transactions_mempool_receipts.rs:17-44`, `crates/rpc_sdk/src/wallet_sdk.rs:377`, `crates/types/src/core_chain.rs:535-546,1164-1182`, `crates/node/src/lifecycle_queries.rs:1882-1888`, `crates/rpc_sdk/src/response_validation.rs:32-50`).
 
 1. Resolve the **next** height from supplied status, readiness, preflight and explicit inputs. Reject inconsistent activation heights, flags or block context. A root delivery hash requires binding independently of height. Browser computation supports SHA3-384 and refuses SHA-384. With no specified deposit-binding state the merge returns inactive for next height (`wallet-web/src/lib/shielded-navswap.js:1105-1264,1266-1356`).
 2. Before activation omit delivery and reject a supplied digest. When active, compute `H("postfiat.account.orchard.delivery.v1", JSON([pool_id,asset_id,amount,output_commitment,encrypted_output,opening]))` locally before signing. Require pool `asset-orchard-v1`, normalized 96-hex asset, positive safe-integer atoms, lowercase 64-hex commitment and lowercase even hex ciphertext beginning with `PFAOENC1` bytes. Opening is null or the ordered five-field object in step 3. Reject disagreement with preflight or signed burn on payload construction (`wallet-web/src/lib/shielded-navswap.js:5-7,1006-1103,1367-1505,1601-1638`).
 3. The separate **ingress** activation setting governs disclosure. When configured, require `g_d`, `pk_d`, `rho`, `psi` and `rcm` as 64 lowercase hex digits each. Reject reused seed or recipient pair against available history. The local prover also remembers pairs per instance. The shielded-material guard permits matching ingress containers and top-level preflight openings on their respective routes. The custody guard remains active (`wallet-web/src/lib/shielded-navswap.js:171-198,240-273,921-957,1512-1607`, `wallet-web/src/lib/swap-server.js:26-34`).
 4. With no root hash, the proxy distinguishes an explicitly null activation height from an omitted field. It refuses the latter to avoid building an unbound burn against mixed-version status. Tests compare the activation boundary with a Rust digest (`wallet-proxy/navswap-shielded.js:1335-1398`, `wallet-proxy/test_navswap_adapter.js:4790-4802,4993-5028`). The proxy checks preflight shape and digest and compares the submitted burn with delivery data. The browser helper test exercises preflight through real WASM and rejects tampering. This evidence covers helper integration, without establishing a live screen-to-ledger transfer (`wallet-proxy/navswap-config-bridge.js:1140-1156,1194-1202`, `wallet-proxy/navswap-shielded.js:1424,1613-1620,1666-1684,1783`, `wallet-proxy/private-actions.js:79-80,258-296`, `wallet-web/src/lib/shielded-navswap.test.js:1268`).
 
-**Circuit selection (#482, #497, #519).** Swap/private egress switch from v4/v2 to v5/v3 when `block_height + 1` reaches sound-circuit activation. Readiness needs chain context and consistent prover generation and IDs. Capabilities supply missing chain status when neither caller nor prover provides it. Standalone verifiers prefer explicit IDs, derive from cutover context when available and skip ID comparison without either. CLI `shield_batch_swap --swap-file` validates bounded local input with a batch file and requires block height for Asset-Orchard format (`wallet-web/src/lib/shielded-navswap.js:9-12,469-507,715-770,835-916,1924-1945,2022-2058`, `crates/rpc_sdk/src/protocol_requests.rs:1222`, `crates/rpc_sdk/src/main.rs:689-706,1431-1455,4589`).
+**Circuit selection (#482, #497, #519).** Swap/private egress switch from v4/v2 to v5/v3 when `block_height + 1` reaches sound-circuit activation. Readiness needs chain context and consistent prover generation and IDs. Capabilities supply missing chain status when neither caller nor prover provides it. Standalone verifiers prefer explicit IDs, derive from cutover context when available and skip ID comparison without either. CLI `shield_batch_swap --swap-file` validates bounded local input with a batch file and requires block height for Asset-Orchard format (`wallet-web/src/lib/shielded-navswap.js:9-12,469-507,715-770,835-916,1924-1945,2022-2058`, `crates/rpc_sdk/src/protocol_requests.rs:1336`, `crates/rpc_sdk/src/main.rs:689-706,1431-1455,4589`).
 
 ## 6. Browser and service boundaries
 
@@ -261,7 +261,7 @@ Web defaults to 15 minutes idle. A lease suppresses idle locking until the last 
 
 The custody guard checks names and registered seed/backup content, including nested JSON. Its limits are depth 64 and 1,048,576 string units for JSON inspection. Registration follows unlock and is cleared on lock (`wallet-web/src/lib/custody-boundary.js:6-7,125`, `wallet-web/src/lib/vault.js:137-156`). In addition to RPC, the guarded HTTP paths include `wallet-web/src/lib/swap-server.js:33`, `wallet-web/src/lib/bridge-relay.js:183`, `wallet-web/src/lib/pnok-fix.js:38`, `wallet-web/src/lib/navcoin-export-relay.js:120` and `wallet-web/src/lib/navcoin-return-relay.js:100`. This is a check at specific call sites.
 
-**Extension.** The popup initializes the bundled module with `initSync`. Its CSP allows self and WASM evaluation and disables objects. The worker rejects foreign sender IDs and unknown messages. The popup ignores the returned lock state for access and clears its own secret references independently. Settings default to `ws://127.0.0.1:8080`. Endpoint changes refresh height (`wallet-extension/popup/popup.js:33-104,562-586`, `wallet-extension/lib/keystore.js:108-111`, R18–R19).
+**Extension.** The popup initializes the bundled module with `initSync`. Its CSP allows self and WASM evaluation and disables objects. The worker rejects foreign sender IDs and unknown messages. The popup ignores the returned lock state for access and clears its own secret references independently. Settings default to an unencrypted loopback WebSocket endpoint. Endpoint changes refresh height (`wallet-extension/popup/popup.js:33-104,562-586`, `wallet-extension/lib/keystore.js:108-111`, R18–R19).
 
 **Adjacent changes affecting wallet clients**
 
@@ -303,7 +303,7 @@ The standards address different layers. Their conformance questions are distinct
 
 The Final profile, context frame, randomized signing and known answers are specified in §3.3. The wallet can authenticate the bytes it signed even when a caller supplied the wrong economic terms. Fee policy, request matching, network selection and receipt identity therefore need separate evidence (R11–R16, R26). Neither NIST's signature algorithm nor a successful self-check establishes informed review. W5, W8 and W24 identify entry points with weaker caller guarantees. W29 tracks verification and artifact integrity.
 
-**Secret lifetime.** The SDK wipes the parsed backup seed on drop and redacts debugging output. The decoded seed, canonical hex, JSON payload, hash and derived 32-byte signing seed use `Zeroizing`. Provider private vectors and signing key arrays also use wiping wrappers (`crates/rpc_sdk/src/protocol_requests.rs:2555-2571`, `crates/rpc_sdk/src/wallet_sdk.rs:1943-1975`, `crates/crypto_provider/src/signature.rs:298-310,616-654,727-746`). #665 moved v1 WASM seed and backup inputs to owned strings wrapped directly or by `parse_browser_backup`. Random bytes and their hex encoding are wrapped. Root and everyday backup structures wipe their secret fields, but several Option D exports still take borrowed strings. Neither JS strings, every temporary copy nor the browser's native KDF working memory has a demonstrated wipe guarantee (`crates/wallet_wasm/src/lib.rs:272-285,307-315,365-373,481,516,554,1133-1138,1229-1235`, `crates/rpc_sdk/src/root_accounts.rs:72-82,197-200`, `crates/wallet_wasm/src/root_account_signing.rs:150-186,192-205,441-449,554,702`).
+**Secret lifetime.** The SDK wipes the parsed backup seed on drop and redacts debugging output. The decoded seed, canonical hex, JSON payload, hash and derived 32-byte signing seed use `Zeroizing`. Provider private vectors and signing key arrays also use wiping wrappers (`crates/rpc_sdk/src/protocol_requests.rs:2682-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:1943-1975`, `crates/crypto_provider/src/signature.rs:298-310,616-654,727-746`). #665 moved v1 WASM seed and backup inputs to owned strings wrapped directly or by `parse_browser_backup`. Random bytes and their hex encoding are wrapped. Root and everyday backup structures wipe their secret fields, but several Option D exports still take borrowed strings. Neither JS strings, every temporary copy nor the browser's native KDF working memory has a demonstrated wipe guarantee (`crates/wallet_wasm/src/lib.rs:272-285,307-315,365-373,481,516,554,1133-1138,1229-1235`, `crates/rpc_sdk/src/root_accounts.rs:72-82,197-200`, `crates/wallet_wasm/src/root_account_signing.rs:150-186,192-205,441-449,554,702`).
 
 ### 8.2 RFC 9106 — password stretching
 
@@ -331,7 +331,7 @@ The fixed devnet strings keep existing vectors reproducible. Changing them silen
 
 The Lean model distinguishes appointment and standalone revocation. It proves root authorization and consent for appointment, rejects everyday self-appointment, requires root authority for revocation and excludes revoked epochs from transaction authorization (`formal/lean/account-gov-v1/AccountGovV1/Types.lean:221-222`, `formal/lean/account-gov-v1/AccountGovV1/StateMachine.lean:108-145,180-205`, `formal/lean/account-gov-v1/AccountGovV1/Safety.lean:1126,1216,1231,1270`).
 
-The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire names are `appoint_everyday_key` and `replace_everyday_key`. The root CLI supports replacement. The browser appointment wrapper constructs the initial control only (`crates/rpc_sdk/src/root_accounts.rs:34-37,286-319`, `crates/types/src/transactions_mempool_receipts.rs:4173-4177,4332-4339`, `crates/rpc_sdk/src/bin/root_account.rs:1096-1102`, `crates/wallet_wasm/src/root_account_signing.rs:192-214`). The Lean revoke transition supplies no evidence of a standalone Rust `RevokeKey` transaction. These theorems do not prove browser custody, parsing, WASM correctness or refinement of Rust to the model.
+The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire names are `appoint_everyday_key` and `replace_everyday_key`. The root CLI supports replacement. The browser appointment wrapper constructs the initial control only (`crates/rpc_sdk/src/root_accounts.rs:34-37,286-319`, `crates/types/src/transactions_mempool_receipts.rs:4194-4198,4353-4360`, `crates/rpc_sdk/src/bin/root_account.rs:1096-1102`, `crates/wallet_wasm/src/root_account_signing.rs:192-214`). The Lean revoke transition supplies no evidence of a standalone Rust `RevokeKey` transaction. These theorems do not prove browser custody, parsing, WASM correctness or refinement of Rust to the model.
 
 ## 10. Open items and findings
 
@@ -452,5 +452,63 @@ JS
 | #649 `157d7d4a8` | Canonical BFT threshold and apply guard, `wallet-web/src/lib/tx-builder.js:37-51,249-306,347-389`. |
 | #665 `cacc851c4` | Quote binding, duplicate refusal and owned input buffers, `crates/wallet_wasm/src/b23_signing.rs:171-200,369-563`, `crates/wallet_wasm/src/lib.rs:1229-1235`. See §6 for proxy and Caddy changes. |
 | #666 `ca25d7d93` / #670 `779afd93f` | ML-KEM modulus check and packaged regression, `crates/types/src/pq_address.rs:14-23`, `wallet-web/src/lib/wasm-pq-address-fips203.test.js:27-60`. Separate fixture classification in `scripts/test-public-artifact-policy:122-124`. |
-| #682 `797bd1040` | Delivery status and preflight through submission, `crates/node/src/lifecycle_queries.rs:1886-1892`, `wallet-web/src/lib/shielded-navswap.js:1367-1505,1601-1638`. |
+| #682 `797bd1040` | Delivery status and preflight through submission, `crates/node/src/lifecycle_queries.rs:1882-1888`, `wallet-web/src/lib/shielded-navswap.js:1367-1505,1601-1638`. |
 | #691 `c845b0632` | Feature-enabled release, byte comparison, recovery test and extension ZIP size check, `scripts/build-wallet-wasm-release:18-36`, `wallet-proxy/test_gate8.js:76-82`. |
+
+## 13. Recovery decisions at `db159c4e1`
+
+Restoring an address, unlocking local storage and authorizing a transaction
+are separate operations. A correct password proves only that a ciphertext
+can be opened with that input.
+
+| Input | Result to check before use | Implementation |
+| --- | --- | --- |
+| Existing web vault | Recover seed, reconstruct address and compare against an independently saved address and chain. | `wallet-web/src/lib/vault.js` · `decryptVault` uses the fixed `PBKDF2_ITERATIONS` value of 310,000. |
+| Existing extension vault | Check the stored iteration count and rederive the address. Preserve the original record through a successful restore. | `wallet-extension/lib/keystore.js` · `vaultIterations` permits 100,000 and 310,000. Missing metadata selects the legacy path. `KeyStore` also handles an unlabelled newer record. |
+| English mnemonic and passphrase | Confirm the intended derivation version and index. A different passphrase can yield a valid but unintended account. | `crates/wallet_wasm/src/unified_kdf.rs` · `bip39_seed64_from_nfkd`, `derive_ml_dsa_master_seed_from_bip39` and `derive_pq_root_seed_from_bip39`. |
+| Appointed everyday key | Check its current appointment, epoch and limits against authenticated chain state before review. | `crates/wallet_wasm/src/root_account_signing.rs` · `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx`. An everyday key cannot recover its root. |
+
+`ML_DSA_BIP39_DEFAULT_CHAIN_ID`, `ML_DSA_BIP39_DEFAULT_PROFILE` and
+`ML_DSA_BIP39_DEFAULT_PATH` are part of the legacy seed preimage. Replacing
+a test-network label in place changes every derived key. The separate PQ
+root path frames chain, genesis and account index. The five golden vectors in
+`crates/wallet_wasm/src/w3_signing_tests.rs` ·
+`unified_bip39_kdf_matches_all_five_golden_vectors` protect those mappings.
+They cannot turn raw hex into a checksummed backup. A 12-word phrase carries
+128 bits of initial entropy and a 15-word phrase 160. Expanding to a 32-byte
+seed cannot increase that entropy without additional independent input.
+
+### Proposed migration gate
+
+Require a versioned vault with a bounded Argon2id parameter set, random salt
+and fresh IV. Authenticate the canonical version, cost parameters, chain,
+account and derivation profile with the ciphertext. Bound memory, iterations
+and parallelism before any allocation. Unlock the legacy record once, verify
+its address, write a separate new record, reopen it, and compare the derived
+identity before committing the replacement. Abort without losing the old
+record on quota failure, interruption or address mismatch. Reject unknown
+versions and never attempt legacy decryption after a new-format authentication
+failure. Validate against RFC 9106 vectors and measure peak memory and unlock
+time on the least capable supported device.
+
+For signing, compare the reviewed recipient, asset, amount, fee ceiling,
+domain and sequence against the signing input. Test the packaged module
+against independent signature vectors and verify the returned signature
+over those bytes before broadcast. A self-check cannot detect user-interface
+substitution before signing. `wallet-web/src/lib/vault.test.js` exercises
+missing Web Crypto and auto-lock leases. Neither that coverage nor dropping
+a JavaScript reference guarantees memory erasure.
+
+## Appendix: Academic Literature & Standards
+
+1. [RFC 9106: Argon2 Memory-Hard Function for Password Hashing and Key Derivation](https://datatracker.ietf.org/doc/html/rfc9106) — Alex Biryukov, Daniel Dinu, Dmitry Khovratovich, Simon Josefsson (2021).
+2. [BIP-32: Hierarchical Deterministic Wallets](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki) — Pieter Wuille (2012).
+3. [BIP-39: Mnemonic Code for Generating Deterministic Keys](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) — Marek Palatinus, Pavol Rusnak, Aaron Voisine, Sean Bowe (2013).
+4. [FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf) — National Institute of Standards and Technology (NIST) (2024).
+
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] Argon2id prices password guesses in memory and time | Both browser vaults currently derive AES keys with PBKDF2 | `wallet-web/src/lib/vault.js:243-299` and `wallet-extension/lib/keystore.js:5-83` | No memory-hard vault or authenticated migration envelope |
+| [2] Derivation trees distinguish watching, signing and hardened children | Separate appointed keys by authorization rather than elliptic-curve child derivation | `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx` | No BIP-32 extended public key, watch-only tree or delegated v1 subtree |
+| [3] Checksum entropy and derive the seed from normalized inputs | Support English derivation helpers and fixed versioned inputs | `unified_kdf.rs` · `bip39_seed64_from_nfkd` | Default hex restore has no mnemonic checksum or account discovery |
+| [4] ML-DSA verification applies to exact message bytes, parameter set and context | Separate legacy ML-DSA-65 and appointed ML-DSA-87 paths | `crates/wallet_wasm/src/lib.rs` · `wallet_sign_transfer_fields` and `root_account_signing.rs` · `root_wallet_sign_transfer_fields` | A signature cannot certify review, adequate seed entropy, erasure or module validation |

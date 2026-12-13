@@ -3,7 +3,7 @@
 | Scope | Baseline |
 | --- | --- |
 | Component | `solana-bridge` · `solana-mainnet-usdc-v1` |
-| Source | `c845b063211e3fe728813d6d34cfa17b9f028632` · 12 December 2026 review |
+| Source | `db159c4e1ab2c84f4ade3bad07a0671ba6effac1` · 13 December 2026 review |
 | Admission | SP1 Groth16 deposit and handoff proofs, governed route and epoch client (`crates/types/src/solana_bridge.rs:1-39`) |
 | Recipient | Bridge v3, Option D root accounts, #571 (`9f5dac1f2`) |
 | Hardening | Epoch history and finality decoding, #664 (`602cc19d6`) |
@@ -15,10 +15,10 @@ receipt to the executed state of a finalized Solana block. Post Fiat checks
 the signing epoch, route, recipient, replay history and backing before credit.
 **USDC can reach custody before any PFUSDC is credited.** Losing the witness
 can strand that deposit. The cancellation mechanism covers an exit burn only.
-See `programs/pfusdc-sol-mainnet-ingress/src/lib.rs:508-523`, `crates/execution/src/solana_bridge.rs:128-242` and `crates/execution/src/nav_vault_asset_execution.rs:8689-8728`.
+See `programs/pfusdc-sol-mainnet-ingress/src/lib.rs:508-523`, `crates/execution/src/solana_bridge.rs:128-242` and `crates/execution/src/nav_vault_asset_execution.rs:8770-8809`.
 
 Source references below use repository paths and inclusive line numbers at
-`c845b0632`. Byte ranges are zero-based, end-exclusive. Integers in the
+`db159c4e1`. Byte ranges are zero-based, end-exclusive. Integers in the
 ingress layouts are unsigned little-endian. `||` and `‖` denote concatenation.
 Release gates are operational requirements unless the cited code enforces them.
 
@@ -44,7 +44,7 @@ route at height 173 (`docs/handoffs/2026-12-09___postfiatchad__navcoins_b24_bmnr
 **Separate Testnet-1 report, outside the baseline.** The December 11 handoff
 at `1eb9b780e` reports governance batch 7 at height 1612, six approvals,
 route revision 2, Solana mainnet epoch **1111** and anchor slot **479952000**.
-It also reports relay health. This handoff is absent from `c845b0632`.
+It also reports relay health. This handoff is absent from `db159c4e1`.
 Treat it as a dated operator report. It does not establish a v3 credit,
 current anchor freshness, activation of #664 or a Testnet-1 withdrawal.
 See the report at `1eb9b780e:docs/handoffs/2026-12-11___antigravity__fastpay_solbridge_orchard_tasknode_live_to_dravlic.md:21-35`.
@@ -56,7 +56,7 @@ motivates identifying who supplies each fact and who can block completion.
 The classifications below describe this route. They are independent of the
 generic simulation labels in `crates/bridge/src/lib.rs:12-17`.
 The asset transaction enters execution through
-`crates/execution/src/nft_escrow_asset_execution.rs:1721-1744`.
+`crates/execution/src/nft_escrow_asset_execution.rs:1864-1915`.
 
 | Party or assumption | Authority and consequence of failure | Boundary |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ The asset transaction enters execution through
 | Solana voters and runtime | Correct finality, eager execution and possession-checked vote keys are required. A valid signature over an unexecuted commitment would be insufficient. | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs:3-16`, `solana/pfusdc-recorder/src/lib.rs:24-41` |
 | Vault and program authorities | The vault controls receipt writes. A change to its code or mint configuration can invalidate the economic meaning of a receipt. Verify deployed bytes, authority and mint separately. | `solana/deploy/bridge.py:196-216`, `crates/types/src/solana_bridge.rs:140-164` |
 | Observer, relay and prover | Supply data and computation. They can delay or withhold a witness. An approved guest key and valid proof are required even for a trusted operator. | `ops/sol-live/mainnet-capture.py:98-156`, `crates/execution/src/solana_bridge.rs:55-95` |
-| Post Fiat execution and governance | Select guest keys and enforce accounting. An incorrectly approved program can change the statement accepted under the same proof kind. | `crates/execution/src/nav_sp1_verifier.rs:106-144`, `crates/node/src/execution_actions.rs:3111-3144` |
+| Post Fiat execution and governance | Select guest keys and enforce accounting. An incorrectly approved program can change the statement accepted under the same proof kind. | `crates/execution/src/nav_sp1_verifier.rs:113-151`, `crates/node/src/execution_actions.rs:3240-3273` |
 | Exit reviewers and pause authority | Settlement relies on validator reports of finalized Solana state. The pause authority can stop payouts and cancel proven burns. Token transfer failure can block payment. | `crates/types/src/solana_exit.rs:175-185`, `solana/pfusdc-egress-verifier/src/lib.rs:163-185`, `solana/pfusdc-egress-verifier/src/lib.rs:501-522` |
 
 **Safety is conditional.** A proof cannot repair a false trust root, source safety
@@ -328,7 +328,7 @@ state delta in one statement. Post Fiat checks a bounded Groth16 proof
 without implementing Solana bitmap parsing or BLS pairings in consensus.
 This shifts work to the prover and makes guest provenance a governance
 responsibility (`crates/execution/src/solana_bridge.rs:55-95`,
-`crates/execution/src/nav_sp1_verifier.rs:106-144`).
+`crates/execution/src/nav_sp1_verifier.rs:113-151`).
 
 ### 5.3 What the thresholds protect
 
@@ -375,7 +375,7 @@ or 1 regardless of activation height. `SolanaDepositEvidence` stores the
 deposit slot and ID fields but omits the certificate slot and fast flag.
 Retain the verified journal for later finality analysis.
 See `crates/types/src/solana_bridge.rs:177-205`, `crates/types/src/solana_bridge.rs:217-220`,
-`crates/types/src/solana_bridge.rs:285-306` and `crates/types/src/account_owned_asset_types.rs:2075-2084`.
+`crates/types/src/solana_bridge.rs:285-306` and `crates/types/src/account_owned_asset_types.rs:2087-2096`.
 
 ### Admission order
 
@@ -383,13 +383,13 @@ See `crates/types/src/solana_bridge.rs:177-205`, `crates/types/src/solana_bridge
    reject supersession, enforce `activation_height ≤ height < expires_at_height`
    and match its hash. Select `sp1-solana-alpenglow-finality-v1` or
    `sp1-solana-alpenglow-handoff-v1` and the corresponding key.
-   See `crates/execution/src/nft_escrow_asset_execution.rs:1730-1744`,
+   See `crates/execution/src/nft_escrow_asset_execution.rs:1901-1915`,
    `crates/types/src/solana_bridge.rs:1-4` and `crates/execution/src/solana_bridge.rs:17-70`.
 2. Verify nonempty, bounded proof and journal before either transition.
    The profile builder supplies 4,096 and 16,384 byte limits respectively.
    These are profile values. The latter fits at most 96 v3 receipts even
    with an 8-byte tail. See `ops/sol-live/profile.py:148-164`,
-   `crates/execution/src/solana_bridge.rs:71-106` and `crates/execution/src/nav_sp1_verifier.rs:115-144`.
+   `crates/execution/src/solana_bridge.rs:71-106` and `crates/execution/src/nav_sp1_verifier.rs:122-151`.
 3. For deposits, require root format iff `genesis.root_account_hash` is set.
    The decoder renders `pf` plus 64 lowercase hex digits for Option D.
    Canonical syntax does not prove recipient control.
@@ -404,7 +404,7 @@ See `crates/types/src/solana_bridge.rs:177-205`, `crates/types/src/solana_bridge
    Issuer credit fails. With the asset gate enabled, an eligible credit
    reaches a trustline, a hold decision records a bridge hold, and
    return-only or rejected movements fail.
-   See `crates/execution/src/solana_bridge.rs:109-112` and `crates/execution/src/solana_bridge.rs:268-365`.
+   See `crates/execution/src/solana_bridge.rs:109-112` and `crates/execution/src/solana_bridge.rs:268-366`.
 
 ## 7. Epoch authentication and expiry
 
@@ -415,7 +415,7 @@ or with an overflowing next power of two. It uses
 `EpochSchedule::custom(slots_per_epoch, slots_per_epoch, epoch_warmup)`.
 The anchor must have no predecessor and `epoch(anchor_slot) = anchor.epoch`.
 The route revision, Solana epoch and Post Fiat activation height are separate
-coordinates (`crates/types/src/solana_bridge.rs:117-164`, `crates/node/src/execution_actions.rs:3090-3144`).
+coordinates (`crates/types/src/solana_bridge.rs:117-164`, `crates/node/src/execution_actions.rs:3219-3273`).
 
 | Boundary | Check |
 | --- | --- |
@@ -426,7 +426,7 @@ coordinates (`crates/types/src/solana_bridge.rs:117-164`, `crates/node/src/execu
 
 **Cross-epoch example.** In the 100-slot test, deposit 1011 uses the
 certificate at 1101 and needs the epoch 11 client. The receipt keeps 1011.
-A tip at 1201 is too late (`crates/execution/src/solana_bridge.rs:1599-1629`).
+A tip at 1201 is too late (`crates/execution/src/solana_bridge.rs:1600-1630`).
 The observer writes ranks for its own slot and the exporter loads the
 target's `set.bin` even for a descendant. If the set changes across that
 boundary, ledger support alone cannot ensure a usable witness.
@@ -439,8 +439,8 @@ decimal total stake and known-key commitment. Revisions preserve family,
 source domain and binding. Except for deposit-key rotation, the anchor slot
 must advance and its epoch cannot precede the current client. Higher
 revisions supersede lower ones for the same route.
-See `crates/types/src/solana_bridge.rs:14-74`, `crates/node/src/execution_actions.rs:3111-3144`
-and `crates/types/src/market_nav_asset_types.rs:3966-3973`.
+See `crates/types/src/solana_bridge.rs:14-74`, `crates/node/src/execution_actions.rs:3240-3273`
+and `crates/types/src/market_nav_asset_types.rs:3989-3996`.
 
 The re-anchor tool handles rollover without a proved handoff. It checks for unfinished prior deposits, can use the new
 epoch's first slot as floor, compares observer PoH and parent against
@@ -510,13 +510,13 @@ The keys differ. Use the governed pin for verification.
 `MAX_EPOCH_LAG = 16`. Genesis takes precedence over governance. A positive
 activation height applies inclusively. `Genesis::for_new_chain` sets height 1.
 Historical replay can leave `solana_epoch_history_bounds_v1_activation_height` unset.
-See `crates/types/src/shielded_bridge_governance.rs:143-144`, `crates/types/src/solana_bridge.rs:5-7`, `crates/types/src/core_chain.rs:555-562`,
-`crates/types/src/core_chain.rs:649-677` and `crates/execution/src/nft_escrow_asset_execution.rs:1648-1657`.
+See `crates/types/src/shielded_bridge_governance.rs:139-140`, `crates/types/src/solana_bridge.rs:5-7`, `crates/types/src/core_chain.rs:561-568`,
+`crates/types/src/core_chain.rs:682-713` and `crates/execution/src/nft_escrow_asset_execution.rs:1707-1716`.
 
 - A deposit-key-only revision carries the client and history forward and
   inserts the anchor. Other revisions start from their anchor. A forward
   handoff saves the outgoing client only if history is already nonempty
-  (`crates/types/src/solana_bridge.rs:373-385`, `crates/node/src/execution_actions.rs:3211-3234`,
+  (`crates/types/src/solana_bridge.rs:373-385`, `crates/node/src/execution_actions.rs:3340-3363`,
   `crates/types/src/solana_bridge.rs:436-445`).
 - With bounds active, reject certificate and historical handoff epochs
   strictly below `client.epoch.saturating_sub(16)`. At epoch 30, epoch 14
@@ -527,8 +527,8 @@ See `crates/types/src/shielded_bridge_governance.rs:143-144`, `crates/types/src/
 - Prune on bounded handoff and route installation. Preserve the anchor for
   validation even when too old to sign an admissible deposit. Activation
   alone does not sweep the map (`crates/types/src/solana_bridge.rs:387-400`,
-  `crates/types/src/solana_bridge.rs:432-445`, `crates/node/src/execution_actions.rs:3229-3234`,
-  `crates/types/src/market_nav_asset_types.rs:4524-4543`).
+  `crates/types/src/solana_bridge.rs:432-445`, `crates/node/src/execution_actions.rs:3358-3363`,
+  `crates/types/src/market_nav_asset_types.rs:4531-4550`).
 
 **Expiry gap.** Lag measures distance from the ledger client. A stopped
 client never ages by this rule. Neither this bound nor profile expiry in
@@ -543,16 +543,16 @@ an in-window deposit. There is no stale-proof override in this admission path.
 | Solana custody | The deployment helper sets 25,000,000 atoms per deposit and 500,000,000 cumulatively (25 and 500 USDC). A historical config at slot 472845687 encodes those limits. Current headroom requires a fresh read (`solana/deploy/bridge.py:34`, `solana/deploy/bridge.py:201-216`, `ops/sol-live/fixtures/mainnet-vault.json:2-16`). |
 | Counter | Checked addition enforces both limits. Release leaves the cumulative counter unchanged, so withdrawals do not replenish capacity (`solana/pfusdc-vault/src/lib.rs:183-189`, `solana/pfusdc-vault/src/lib.rs:227`, `solana/pfusdc-egress-verifier/src/vault.rs:29-78`). |
 | Source isolation | `spl:<genesis>:<vault>:<mint>` and `erc20_bridge_vault:…` use distinct domains. Family, domain and profile hash select a bucket. Chain, family and bucket select the Solana series (`crates/types/src/account_owned_asset_types.rs:369-393`, `crates/types/src/solana_bridge.rs:9-12`, `crates/execution/src/solana_bridge.rs:227-239`). |
-| Reserve allocation | Count the receipt 1:1, allocate its value to supply, require an active bucket and increase counted and outstanding atoms (`crates/execution/src/nav_vault_asset_execution.rs:3330-3379`, `crates/execution/src/nav_vault_asset_execution.rs:3434-3483`). |
-| Family exposure | Supply includes Orchard balances and respects optional family `max_supply`. Growth above the NAV circulating cap cannot exceed this receipt. A checkpoint raises the cap to the new supply (`crates/execution/src/nav_vault_asset_execution.rs:3228-3272`, `crates/execution/src/solana_bridge.rs:241-267`, `crates/execution/src/nav_vault_asset_execution.rs:3170-3188`). |
+| Reserve allocation | Count the receipt 1:1, allocate its value to supply, require an active bucket and increase counted and outstanding atoms (`crates/execution/src/nav_vault_asset_execution.rs:3339-3388`, `crates/execution/src/nav_vault_asset_execution.rs:3443-3496`). |
+| Family exposure | Supply includes Orchard balances and respects optional family `max_supply`. Growth above the NAV circulating cap cannot exceed this receipt. A checkpoint raises the cap to the new supply (`crates/execution/src/nav_vault_asset_execution.rs:3236-3280`, `crates/execution/src/solana_bridge.rs:241-267`, `crates/execution/src/nav_vault_asset_execution.rs:3178-3196`). |
 
 Ring-fencing preserves the origin of each claim and keeps Solana redemptions
 against Solana custody. No Ethereum liquidity backstop follows from a shared
 family name. Bucket tests reject Ethereum collateral and a different Solana vault
 (`crates/types/src/tests.rs:4046-4079`). The family can still transmit economic risk. A synthetic credit
 test funds a NAVCoin subscription from a Solana series
-(`crates/execution/src/solana_bridge.rs:2104-2114`, `crates/execution/src/solana_bridge.rs:2471-2489`,
-`crates/execution/src/solana_bridge.rs:2551-2569`). A false proof could bypass the economic
+(`crates/execution/src/solana_bridge.rs:2105-2115`, `crates/execution/src/solana_bridge.rs:2472-2490`,
+`crates/execution/src/solana_bridge.rs:2552-2570`). A false proof could bypass the economic
 protection of the source vault limits. The ledger checks above impose no
 separate Solana-only mint ceiling or rolling issuance limit.
 
@@ -596,11 +596,11 @@ buckets in the same pinned Solana custody (`crates/types/src/solana_exit.rs:17-3
 
 | Transition | Checks and effect |
 | --- | --- |
-| Burn | Require governance opening, reconciled full backing and canonical series. The second release checks the destination key and governed minimum (default 300,000 atoms). Debit the line and move outstanding value to the redemption queue (`crates/execution/src/nav_vault_asset_execution.rs:8214-8278`, `crates/execution/src/nav_vault_asset_execution.rs:8350-8366`, `crates/execution/src/nav_vault_asset_execution.rs:8395-8446`, `crates/types/src/solana_exit.rs:186-191`). |
+| Burn | Require governance opening, reconciled full backing and canonical series. The second release checks the destination key and governed minimum (default 300,000 atoms). Debit the line and move outstanding value to the redemption queue (`crates/execution/src/nav_vault_asset_execution.rs:8294-8358`, `crates/execution/src/nav_vault_asset_execution.rs:8430-8446`, `crates/execution/src/nav_vault_asset_execution.rs:8475-8526`, `crates/types/src/solana_exit.rs:186-191`). |
 | Prove | Payout tag 2 and cancel tag 10 both refuse while paused. Check chain, known prior checkpoint and committee, result and Groth16 proof. Checkpoint-only updates require the latest prior. The Post Fiat egress committee builder requires active ML-DSA-65 entries (`crates/pfusdc_proofs/src/lib.rs:518-544`, `solana/pfusdc-egress-verifier/src/values.rs:81-106`, `solana/pfusdc-egress-verifier/src/lib.rs:323-381`, `solana/pfusdc-egress-verifier/src/lib.rs:501-522`, `solana/pfusdc-egress-verifier/src/groth16.rs:17-50`). |
 | Pay or cancel | Both check route and aliases and create the same PDA seeded by `egress-burn` and SHA-256 of the burn. Paid byte 1 accompanies vault release. Cancelled byte 2 requires the destination owner or pause authority to sign and moves no tokens. Existing markers prevent replay (`solana/pfusdc-egress-verifier/src/lib.rs:18-26`, `solana/pfusdc-egress-verifier/src/lib.rs:175-185`, `solana/pfusdc-egress-verifier/src/lib.rs:384-495`). |
 | Review | Signer tooling checks the pending burn, finalized marker owner and byte, single top-level verifier instruction, burn fields and, for payment, token deltas. An inner verifier call fails review (`ops/sol-live/exit_review.py:66`, `ops/sol-live/exit_review.py:284-343`). |
-| Settle | `solana_exit_r8_paid:<packet>:<slot>:<index>:<signature>` retires queue, counted reserves and allocations. `solana_exit_refund:<packet>:<slot>:<signature>` restores the burner's same-series line and bucket outstanding, reduces queue and leaves reserves unchanged (`crates/types/src/solana_exit.rs:292-357`, `crates/execution/src/nav_vault_asset_execution.rs:8612-8665`, `crates/execution/src/nav_vault_asset_execution.rs:8689-8749`, `crates/execution/src/nav_vault_asset_execution.rs:8769-8833`). |
+| Settle | `solana_exit_r8_paid:<packet>:<slot>:<index>:<signature>` retires queue, counted reserves and allocations. `solana_exit_refund:<packet>:<slot>:<signature>` restores the burner's same-series line and bucket outstanding, reduces queue and leaves reserves unchanged (`crates/types/src/solana_exit.rs:292-357`, `crates/execution/src/nav_vault_asset_execution.rs:8693-8746`, `crates/execution/src/nav_vault_asset_execution.rs:8770-8830`, `crates/execution/src/nav_vault_asset_execution.rs:8850-8914`). |
 
 Settlement is **validator-attested**. The first release requires unanimity.
 Under the second, paid and refund decisions require at least
@@ -630,8 +630,8 @@ equivalence, BLS security, capture availability or end-to-end solvency
 Regression evidence includes six-replica legacy proof fixtures, ranked
 handoffs, root-format admission, lag 16 versus 17 and both settlement orders
 (`crates/node/src/tests/solana_bridge_tests.rs:110-205`,
-`crates/execution/src/solana_bridge.rs:1691-1748`, `crates/execution/src/solana_bridge.rs:2022-2101`,
-`crates/execution/src/solana_bridge.rs:2619-2776`, `crates/execution/src/solana_bridge.rs:1191-1300`).
+`crates/execution/src/solana_bridge.rs:1692-1749`, `crates/execution/src/solana_bridge.rs:2023-2102`,
+`crates/execution/src/solana_bridge.rs:2620-2777`, `crates/execution/src/solana_bridge.rs:1192-1301`).
 The pause-key rehearsal uses a local test key (`solana/pfusdc-egress-verifier/tests/pause_cancel_rehearsal_LOCAL_TEST_KEY.py:168-176`).
 
 ## 12. Out of Scope for Testnet-1 / Tracked Engineering Follow-Ups
@@ -648,3 +648,59 @@ rotation can reduce recurring votes only after the handoff checks hold under chu
 | Eager execution and stable formats are assumed (section 4). | On equivocation, conflicting finality, restart, unexpected fork or execution change, halt intake and credit, preserve evidence and reconcile custody against liabilities before governed resumption. Prove the halt works beyond the relay. |
 | The observer can miss a deposit. Exit cancellation cannot recover it (sections 9–10). | Demonstrate independent archival capture and restoration through standstill. Retain shreds, preimages, deltas, sets and paths until reconciliation. Require a tested recovery rule excluding later double credit. |
 | WAN payments are recorded. Testnet-1 exit completion remains unverified (sections 1, 10). | Verify the network-specific descriptor, keys, deployed program bytes and authorities. Demonstrate paid, cancelled, refunded and replay-rejected outcomes on that network before public admission. |
+
+## 13. Admission decisions at `db159c4e1`
+
+Follow a receipt through two different clocks. Its slot identifies the
+deposit. The certified tip can be later and determines the signing epoch.
+`crates/execution/src/solana_bridge.rs` · `apply_proof` checks profile
+activation, expiry, supersession, verification key and size bounds.
+`credit_verified` decodes `SolanaDepositPublicValues` and checks account
+format. It uses `SolanaRoutePins::slot_epoch` on `certificate_slot`,
+then `SolanaRouteState::client_at` to authenticate set hash and total stake.
+
+With `solana_epoch_history_bounds_v1` active and client epoch 100, epoch 83
+is too old. Epoch 84 passes only the lag comparison under `MAX_EPOCH_LAG = 16`
+(`crates/types/src/solana_bridge.rs`). It still needs retained history, an
+active route and valid evidence. If the client stalls at 100, this comparison
+does not get stricter as real time passes.
+
+The following are separate review decisions before raising exposure.
+
+- **Source semantics.** Check the actual voter rule for eager execution,
+  signer-key uniqueness and proof of possession against the pinned source
+  release. `ValidatorSet::new` checks list and weight bounds. Its hash commits
+  to the supplied ranks without independently certifying their provenance.
+  Replay a first-slot parent change against the source client and compare
+  the final bank and receipt set. Halt on an unsupported format or divergence.
+- **Exposure.** Model the weaker accepted path. Two 60% quorums can intersect
+  in exactly 20% of stake. A strict honest overlap for that pair needs less
+  than 20% adversarial stake. A separate 80% fast certificate does not raise
+  the slow-path bound. A future destination budget must track cumulative
+  outstanding exposure and rolling credits across route revisions, independent
+  of source counters. Refuse credits above either limit.
+- **Recovery.** Preserve the original deposit, descendant links and signing
+  set before advancing history. Require an independent freshness observation
+  before resuming after a standstill. Never treat the exit refund as evidence
+  of an ingress cancellation. A future ingress refund would need a finalized
+  exclusion of that receipt from credit and one-time source consumption.
+
+Tests in `crates/execution/src/solana_bridge.rs` cover the existing decisions
+in `solana_bridge_descendant_epoch_selects_the_client_and_preserves_receipt_slot`,
+`solana_epoch_history_bounds_v1_rejects_stale_deposits_and_preserves_pre_activation_replay`,
+`solana_bridge_verified_receipt_credits_the_source_series_and_rejects_replay`
+and `a_paid_burn_cannot_be_refunded`.
+
+## Appendix: Academic Literature & Standards
+
+The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page credits Quentin Kniep, **Jakub Sliwinski** and Roger Wattenhofer. Use that versioned PDF for thresholds. The Anza link is a companion reference.
+
+1. [Solana Alpenglow Consensus Whitepaper (v1.1)](https://github.com/rogerANZA/Alpenglow-White-Paper/blob/main/Alpenglow-v1.1.pdf) — Quentin Kniep, Kobi Sliwinski, Roger Wattenhofer (2025).
+2. [Anza Alpenglow v1.1 Architecture & Release Overview](https://www.anza.xyz/alpenglow-1-1) — Anza Engineering (2025).
+3. [SoK: Communication Across Distributed Ledgers](https://eprint.iacr.org/2019/1128) — Alexei Zamyatin, Mustafa Al-Bassam, Dionysis Zindros, Eleftherios Kokoris-Kogias, Pedro Moreno-Sanchez, Aggelos Kiayias, William J. Knottenbelt (2021).
+
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] Finality depends on the voting path, executed block and correct ancestry | Check stake-weighted fast or slow certificates and authenticate descendant links | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_finality`, `verify_aggregate` | Source execution and parent-switch equivalence remain assumptions |
+| [2] Validator voting and data propagation have distinct roles | Reconstruct the block and extract the bank commitment before admission | `programs/pfusdc-sol-mainnet-ingress/src/shreds.rs` · `block_from_shreds`, `footer_bank_hash` | A signed tip cannot restore missing shreds or determine freshness by itself |
+| [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and no general ingress abort |

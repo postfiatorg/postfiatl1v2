@@ -1,10 +1,15 @@
 # Post Fiat Message Protocol v1 Specification (Contract C1)
 
-Baseline Commit: c845b0632
+Source baseline · `db159c4e1`
 
-Status: Frozen v1 wire contract · Testnet-1
+Frozen v1 wire contract · Testnet-1
 
 Scope: `pf.msg.v1` signed artifacts and `pf.ptr` v5 payment memos
+
+**SPEC ONLY / NOT YET LIVE** for the complete interoperable security profile.
+`db159c4e1` contains v1 codecs, signing helpers and vectors. The contract below
+describes stored artifacts. It does not establish a live secure chat service,
+a prekey directory or group membership consensus.
 
 ## 1. What an anchor proves
 
@@ -155,8 +160,8 @@ See `crates/types/src/core_chain.rs:308-312`, `crates/types/src/transactions_val
 |---|---|
 | `payment_v2` | Nonzero amount, memo validation and signing bytes in `crates/types/src/transactions_mempool_receipts.rs:206-263`. |
 | `issued_payment_v2` | Count, fields, aggregate and signing bytes in `crates/types/src/transactions_mempool_receipts.rs:478-522`. |
-| FastPay `OwnedTransferOrderV3` | The lock preimage includes the ordered memo strings. Owner signing covers that preimage. See `crates/types/src/fastpay_recovery_types.rs:1127-1136`, `crates/types/src/fastpay_recovery_types.rs:1989-1996`, `crates/execution/src/owned_transfer_recovery.rs:22-29`. |
-| FastPay admission | Memo copies reach the shared validator via `crates/execution/src/owned_transfer_recovery.rs:349-360`, `crates/execution/src/owned_transfer_recovery.rs:543-572`, `crates/execution/src/owned_transfer.rs:883-904`, `crates/execution/src/owned_transfer.rs:1260-1278`. |
+| FastPay `OwnedTransferOrderV3` | The lock preimage includes the ordered memo strings. Owner signing covers that preimage. See `crates/types/src/fastpay_recovery_types.rs:1177-1186`, `crates/types/src/fastpay_recovery_types.rs:2062-2069`, `crates/execution/src/owned_transfer_recovery.rs:22-29`. |
+| FastPay admission | Memo copies reach the shared validator via `crates/execution/src/owned_transfer_recovery.rs:372-383`, `crates/execution/src/owned_transfer_recovery.rs:578-607`, `crates/execution/src/owned_transfer.rs:883-904`, `crates/execution/src/owned_transfer.rs:1260-1278`. |
 
 These Rust paths validate the payment container. They do not parse a `Pointer`, fetch
 IPFS data or verify an envelope. The application must do all three for CID targets.
@@ -513,6 +518,48 @@ These are review criteria. They confer no additional guarantees on existing arti
 | Retention claims | Forbid `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` on static-key envelopes. The validators still permit both. Neither deletes a ciphertext or a key. Keep the public INLINE x402 case separate (§5.2). `wallet-proxy/message-protocol.js:627-637`, `python/postfiat_rpc/message_protocol.py:573-580` |
 | Reader parity | Require signed zero/unknown visibility refusals, suite consistency, nonzero signed Option D epochs and appointment verification across readers. Retain negative cases for wrong payer, missing commitments under strict policy and oversized scans (§§2.4, 4.2, 4.6). `wallet-proxy/test_message_protocol.js:575-597`, `crates/wallet_wasm/src/root_account_signing.rs:1036-1048`, `python/postfiat_rpc/message_protocol.py:2212-2236` |
 
+### Proposed strict reader and publisher policy
+
+Apply these checks together at the application boundary. They tighten local
+acceptance without changing v1 bytes. Preserve incompatible archival records
+as unverified input. Never silently retry with weaker options.
+
+1. Pin the finalized chain, payer, sender appointment, recipient account and
+   allowed suite before processing. Persist the highest binding epoch and
+   canonical binding digest per chain and account. Accept an equal epoch only
+   for the identical binding. Require a fresh authenticated status snapshot
+   and reject expiry, revocation or conflicting bindings. The JS verifier
+   rejects `key_epoch < minKnownEpoch`, permitting equality
+   (`wallet-proxy/message-protocol.js:1480-1517`). Its ML-DSA-65 check cannot
+   verify an Option D appointment. Refuse unsupported profiles.
+2. Enforce §4 lengths and component validity before invoking a provider.
+   Pin the KDF label and suite to the protocol version. Generate a fresh
+   content key and nonce per encryption, including retries that change bytes.
+   Reserve caller-selected material for deterministic tests. Require the
+   signed 32-byte CEK commitment on encrypted records, recompute after unwrap,
+   then verify the body before release. JS `sealEnvelope` defaults to emitting
+   it, while `openEnvelope` defaults `requireCekCommitment` to false
+   (lines 1536, 1664, 1817–1826). Two readers should reject a missing
+   commitment even when their individual wraps authenticate.
+3. For default SEALED interoperability, send at most 16 wraps. Reject 17
+   before decapsulation under that policy. The structural limit is 64
+   (`MAX_ENVELOPE_RECIPIENTS`, `DEFAULT_MAX_SEALED_SCAN_WRAPS`, lines 21–22).
+   Do not split a message into linkable subsets while claiming anonymity.
+   Refuse chat, deletion promises and disappearing-message flags in this profile.
+
+A successor needs independently random, revocable device keys. Changing an
+epoch integer alone reproduces the same wallet-derived secret. Bind both
+account identities, device keys, epochs, role, suite and chain to each
+authenticated wrap in a new version, keeping private names out of public
+headers. Reject downgrade and test key substitution across accounts. A chat
+protocol also needs authenticated prekey expiry and depletion behavior,
+atomic one-time use, bounded skipped-key storage, erasure and recovery after
+device removal. For groups, select a reviewed MLS profile with authenticated
+proposals, authorized membership changes, a common revocation snapshot and
+epoch confirmation, including on reinitialization. None can be inferred from
+a successful v1 round trip. See `python/tests/test_message_protocol.py`,
+`test_cek_commitment_blinded_sealed_and_epoch_rotation`, for the narrower test.
+
 ## 9. Deterministic worked hex test vectors
 
 The marked block is machine input. V1 points to V4. V2A exercises a memo budget.
@@ -648,3 +695,17 @@ python3 scripts/test-message-protocol-vectors.py --require-protoc
 node wallet-proxy/test_message_protocol.js
 PYTHONPATH=python python3 -m pytest -q -p no:cacheprovider python/tests/test_message_protocol*.py
 ```
+
+## Appendix: Academic Literature & Standards
+
+1. [The PQXDH Key Agreement Protocol](https://signal.org/docs/specifications/pqxdh/) — Ehren Kret, Rolfe Schmidt (2023).
+2. [The Double Ratchet Algorithm](https://signal.org/docs/specifications/doubleratchet/) — Trevor Perrin, Moxie Marlinspike (2016).
+3. [RFC 9420: The Messaging Layer Security (MLS) Protocol](https://datatracker.ietf.org/doc/html/rfc9420) — Richard Barnes, Benjamin Beurdouche, Raphael Robert, Jon Millican, Emad Omara, Katriel Cohn-Gordon (2023).
+4. [X-Wing: General-Purpose Hybrid Post-Quantum KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) — Deirdre Connolly, Peter Schwabe, Bas Westerbaan (2024).
+
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] Authenticate identities and prekey material before asynchronous key agreement | Authenticate the account binding before wrapping a record | `wallet-proxy/message-protocol.js` · `verifyMessageKeyBinding` | No signed expiring prekey bundle or one-time key consumption |
+| [2] Advance and erase message keys, injecting fresh secrets for recovery | Restrict static envelopes to durable records | `deriveMessageKemSeed` and `openEnvelope` | No sending or receiving chains, forward secrecy or post-compromise recovery |
+| [3] Group membership and secrets evolve together in authenticated epochs | One encrypted body has independent recipient wraps | `sealEnvelope` and `encodeRecipientWrap` | No MLS group, removal security or transcript consensus |
+| [4] Validate component inputs and use the specified hybrid combiner | Suite 2 wraps a content key after X-Wing encapsulation | `deriveXWingWrapKek` and `python/postfiat_rpc/message_protocol.py` · `seal_envelope` | Wrapping is application-specific. Callback parity and constant-time behavior remain unproven |
