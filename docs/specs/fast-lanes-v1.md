@@ -1,6 +1,6 @@
 # FastPay and FastSwap on Post Fiat
 
-**Version** v1.3 · **Date** 2026-12-12 · **Source** [public/main at db159c4e1](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1)
+**Version** v1.4 · **Date** 2026-12-13 · **Baseline** [public/main at db159c4e1](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1)
 
 ## Decision brief
 
@@ -8,11 +8,11 @@
 
 **FastSwap** lets two owners exchange prefunded assets. Its three committee rounds lock the inputs, decide the trade and attest to the effects. A successful trade changes lane balances. Redeeming an exit claim changes the primary ledger (§3).
 
-**Read the chain settings first.** Option D is the root-key account profile. Its recovery **rules**, filing **format** and record **pruning** have separate switches. Check the activation heights for the chain you use (§6.1). The citations below refer to the pinned tree. The timing records in §4 describe earlier runs.
+**Read the chain settings first.** Option D is the root-key account profile. Its recovery **rules**, filing **format** and record **pruning** have separate switches. Check the activation heights for the chain you use (§6.1). Numbered source lines refer to the pinned baseline. Redemption v1 references use function names in the updated tree. The timing records in §4 describe earlier runs.
 
 | Decision from the December 6 brief | Implemented rule at this revision | Consequence |
 |---|---|---|
-| 1 · Change a key or guard | Check the current epoch for a vote and the epoch at the signed start for a certificate (§6.4). | Rotation cannot revoke a valid earlier certificate. The settlement deadlines still apply. |
+| 1 · Change a key or guard | Check the current epoch for a vote and the epoch at the signed start for a certificate (§6.4). | Rotation cannot revoke a valid earlier certificate. After redemption v1 activates, missing close no longer forfeits the claim. |
 | 2 · Guard spending | A guarded wrap needs the root. An ordinary FastPay spend uses the everyday key (§6.2). | Limit what you wrap to what you can risk under the online key. |
 | 3 · Size the committee | With compact recovery active, the root profile permits **25 validators, quorum 17** (§6.3). | The same cap constrains validator admission. |
 | 4 · Retain evidence | Keyed rows share a certificate body. Governed pruning can retire terminal records (§5). | Save the signed evidence you need for audit. A live lookup can disappear. |
@@ -25,7 +25,7 @@
 |---|---|---|
 | FastPay certificate | Distinct committee members approved the same owner-signed order. Within one committee, two conflicting orders cannot both reach quorum under the fault and locking assumptions below. | Keep the order and votes. Check the committee, versions and deadlines before relying on recovery. |
 | FastPay apply receipt | One signer recorded that certificate and its local result. A non-signing holder may report `Held`. | Count only signed, matching replies from distinct members. Check the domain, epoch, lock, order, certificate and terminal-state digest. |
-| Certified FastPay settlement | The block includes the direct effect or accepts the recovery confirmation. | Check the resulting output or account credit. A reveal alone leaves a decision outstanding. |
+| Certified FastPay settlement | The block includes the direct effect or accepts the recovery confirmation. | Check the resulting output or account credit. A reveal receipt leaves a decision outstanding. A confirmation receipt settles the payment. |
 | FastSwap Confirm EffectsQC | A quorum attested to the effects of the agreed trade. | Match the intent, LockQC, Confirm DecisionQC and resulting effects. Use the exit process to return funds to the primary ledger. |
 
 The FastPay checks are in `crates/execution/src/owned_transfer_recovery.rs:791-853`, `crates/node/src/fastpay_recovery_node.rs:2955-3005` and `crates/node/src/fastpay_recovery_node.rs:3388-3414`. Block settlement and swap evidence are traced in §§2–3.
@@ -55,9 +55,13 @@ On the root profile, the parent must already contain the inputs. The parent heig
 
 ### 2.3 Recover a missed payment
 
-**Example.** With expiry 110 and close 120, get the certificate **included** at 111–119 if the payment missed its direct anchor. Request the decision at 120 or later, setting `submitted_at_height` to the executing block. A submission sitting in a queue at 120 has missed the reveal window. A one-block gap between expiry and close leaves no reveal height. See `crates/types/src/fastpay_recovery_types.rs:1136-1154` and `crates/execution/src/owned_transfer_recovery.rs:2335-2353,2461-2484`.
+**Redemption v1.** Governance schedules a positive future block with `fastpay_redemption_v1_activation_height`. The earliest ratified height wins. The switch applies at execution, including to older orders whose inputs remain live. It leaves signing, direct anchoring and the signed order format unchanged. Anyone holding the complete certificate can submit the existing recovery reveal to L1 without the original proposer or a fresh owner signature.
 
-Root accounts select recovery v2 even before compact filings activate. Other chains use the recovery-v2 height. Legacy recovery v1 can strand a certificate through competing cancellation or different signer subsets. Check the rule at execution before accepting this risk. See `crates/execution/src/fastlane_primary.rs:384-402,416-499` and `crates/execution/src/fastpay_recovery_v2_tests.rs:292,554`.
+For expiry 110 and close 120, the web wallet can submit at tip 110 for block 111. Blocks 111–119 retain a verified reveal. Request confirmation at 120 or later with `submitted_at_height` equal to the executing block. **From block 120 onward**, an unfiled certificate presented under redemption v1 settles in the filing block, without allocating a reveal row. Check for `fastpay_recovery_confirmed`. A rejected filing leaves the ledger unchanged.
+
+`redeem_fastpay_certificate` in `crates/execution/src/owned_transfer_recovery.rs` verifies the original committee, owner, signed window and quorum through the ordinary recovery settlement checks. The verification height is the signed expiry. The fee rule follows the signed start. Execution checks current ownership, exact versions, fences, applicable suite and asset restrictions, conservation and capacity. It records the real decision height and rejects repeat spends. No past consumption or cancellation is reversed.
+
+**Historical replay.** With the switch absent or before activation, a reveal at or after close fails. Root accounts select recovery v2, other chains use their recovery-v2 height. Redemption v1 uses v2 reveal selection on both profiles. See `execute_fastlane_primary_transaction_with_policy` in `crates/execution/src/fastlane_primary.rs`.
 
 **Recovery v2** records a reveal, then resolves the lock by confirmation or cancellation.
 
@@ -65,7 +69,9 @@ Root accounts select recovery v2 even before compact filings activate. Other cha
 - **Confirm.** Authenticate the request, including retries. A matching reveal settles using the recorded certificate. An overlapping reveal for another lock blocks cancellation. See `crates/execution/src/owned_transfer_recovery.rs:2477-2500,2507-2545`.
 - **Cancel.** Recheck the owner and order, then verify the cancellation evidence. Cancellation advances the inputs' versions while preserving owner and value. A cancel attestation itself locks the inputs. Neither an attestation nor expiry alone releases them. See `crates/execution/src/owned_transfer_recovery.rs:1384-1399,2546-2601` and `crates/node/src/fastpay_recovery_node.rs:2841-2847,2925-2953`.
 
-**Which committee can cancel?** Count committees whose admission has begun and whose last admission height plus both maximum spans has yet to pass. With two or more, wait. With one, supply its quorum. With none, a non-root ledger can accept empty evidence. A root ledger falls back to the most recently started committee and still requires a quorum. See `crates/execution/src/owned_transfer_recovery.rs:2177-2212,2243-2264`.
+**Cancellation under redemption v1.** A quorum must reserve the inputs exclusively for cancellation. The wire lock stays unchanged. Signers and verifiers derive the reservation by hashing the lowercase order lock text under `postfiat.fastpay.cancel-reservation.v1`. A prior vote for that payment conflicts with this reservation. The latest started committee witnesses cancellation only if all started rosters and thresholds match. A roster change without a lock handoff can stall cancellation. Empty evidence and historical same-lock attestations cannot defeat an unseen certificate.
+
+**Historical cancellation.** Count committees whose admission has begun and whose last admission height plus both maximum spans has yet to pass. With two or more, wait. With one, supply its quorum. With none, a non-root ledger can accept empty evidence. A root ledger falls back to the most recently started committee and still requires a quorum. See `crates/execution/src/owned_transfer_recovery.rs:2177-2212,2243-2264`.
 
 ### 2.4 Fees and capacity
 
@@ -77,7 +83,7 @@ When fee v1 applies, the minimum in native atoms is
 
 For example, a one-input payment creating two outputs with 5,120 signing bytes costs at least 1,036 atoms. An unwrap counts only a change object. Direct fee-v1 capacity checks allow up to 10 million objects globally and apply a 4,096-object soft cap per account. The older growth check, also used for deposits, limits the total to 100,000. See `crates/types/src/core_chain.rs:315-325`, `crates/execution/src/owned_transfer.rs:57-175,905-923,1621` and `crates/execution/src/owned_transfer_recovery.rs:445-479`.
 
-**Accounting.** Direct root effects settle in the payload phase. The keyed verifier checks parent inputs and measures supply before that phase, avoiding a second burn. A newly confirmed root-profile recovery reports the signed native fee as charged and burned for transfers and unwraps, including issued principal. Replaying an existing fence adds no burn. Legacy receipt bytes remain pinned. See `crates/node/src/keyed_ledger/certified.rs:287-317`, `crates/node/src/account_direct.rs:38-65`, `crates/execution/src/fastlane_primary.rs:489-531` and `crates/execution/src/fastpay_recovery_receipt_pin_tests.rs:74-84`.
+**Accounting.** Direct root effects settle in the payload phase. The keyed verifier checks parent inputs and measures supply before that phase, avoiding a second burn. A newly confirmed root-profile recovery reports the signed native fee as charged and burned for transfers and unwraps, including issued principal. Replaying an existing fence adds no burn. Legacy receipt bytes remain pinned before activation. Redemption v1 also reports native burns on legacy accounts. See `crates/node/src/keyed_ledger/certified.rs:287-317`, `crates/node/src/account_direct.rs:38-65`, `crates/execution/src/fastlane_primary.rs:489-531` and `crates/execution/src/fastpay_recovery_receipt_pin_tests.rs:74-84`.
 
 **Admission.** The block cap is 64 pending direct effects. Root-profile signing budgets verification work and counts outstanding local locks against reveal space. For fence space it counts distinct obligations, including retained reveals, so a retry does not reserve twice. A signed deposit needs room for a fresh lock at admission. These checks provide no guaranteed block slot by a deadline. See `crates/types/src/fastpay_recovery_types.rs:48-55`, `crates/node/src/account_block_budget.rs:38-55`, `crates/node/src/fastpay_recovery_node.rs:2528-2569`, `crates/execution/src/owned_transfer_recovery.rs:1310-1354` and `crates/node/src/mempool_proposals.rs:9-34`.
 
@@ -131,12 +137,12 @@ The run reports supply the timings. The code distinguishes the two HTTP policies
 
 ### 5.2 Governed pruning
 
-**65,536 fences and 4,096 reveals are occupancy limits.** The genesis pruning height takes precedence over a governed height. `Genesis::for_new_chain` sets height one. With neither height, historical execution keeps the old behavior. See `crates/types/src/core_chain.rs:526-533,703-710`, `crates/types/src/fastpay_recovery_types.rs:48-55` and `crates/node/src/execution_actions.rs:225-244`.
+**65,536 fences and 4,096 reveals are occupancy limits.** The genesis pruning height takes precedence over a governed height. `Genesis::for_new_chain` sets height one. Redemption v1 also enables the mint floor and pruning if pruning v1 has not started. See `crates/types/src/core_chain.rs:526-533,703-710`, `crates/types/src/fastpay_recovery_types.rs:48-55` and `crates/node/src/execution_actions.rs:225-244`.
 
 At an activated ordered block boundary, the following rules apply.
 
-1. Enable the mint-version floor, initially one. If this block carries direct effects, defer collection so phased execution and rollback can still use them.
-2. Retire a terminal fence only when every input is absent or has a strictly newer live version. Preserve current-height ordered decisions, empty input lists and fences whose maximum input version cannot be incremented.
+1. Enable the mint-version floor, initially one. Under redemption v1, collect before execution on every block, including blocks with direct effects. Protect the supplied direct lock IDs for phased execution and rollback. Pruning v1 alone skips this first pass on busy blocks. Both rules collect again after execution. The staged changes commit together.
+2. Retire a terminal fence only when every input is absent or has a strictly newer live version. Eligible rows from height H leave by the start of H+1 under redemption v1. Preserve current-height ordered decisions, empty input lists and fences whose maximum input version cannot be incremented.
 3. Remove reveals for decided locks and those that overlap a retired input version. Leave other unresolved reveals in place.
 4. Raise the global mint floor to at least one above every retired input version. A surviving fence for a reused ID can raise its next version further. A stale certificate cannot spend the reminted coin.
 
@@ -152,10 +158,10 @@ Save the authenticated committee, signed order, certificate, receipts and certif
 
 | Question | Selection rule | Source |
 |---|---|---|
-| How does recovery decide? | Root accounts use v2. Otherwise check the recovery-v2 activation. | `crates/execution/src/fastlane_primary.rs:384-402,416-499` |
+| How does recovery decide? | Check redemption v1 first (§2.3), then the root profile or recovery-v2 activation. | `crates/execution/src/fastlane_primary.rs:384-402,416-499` |
 | Which filing can enter a block? | A positive `fastpay_compact_recovery_activation_height` requires the root profile. From that height only compact filings pass there. | `crates/types/src/core_chain.rs:631-642,888-892` · `crates/types/src/fastswap_types.rs:1081-1102` |
 | Which limits apply when signing? | Check the next block's profile rules. The admission and proposal paths also check the filing form. | `crates/node/src/fastpay_recovery_node.rs:2689-2700,2789-2800` · `crates/node/src/mempool_proposals.rs:965-1015,5066-5093` |
-| When can records leave the ledger? | Check `fastpay_pruning_v1_activation_height` independently (§5.2). | `crates/types/src/core_chain.rs:526-533` |
+| When can records leave the ledger? | Check the pruning v1 and redemption v1 heights (§5.2). | `crates/types/src/core_chain.rs:526-533` |
 
 ### 6.2 Everyday keys inside the lane (Decision 2)
 
@@ -255,13 +261,13 @@ The Rust counterparts exercise both filing forms and malformed inputs (`crates/n
 
 | Boundary | What can still go wrong |
 |---|---|
-| Timely inclusion | Local reservations and a retained reveal's fence slot cannot force another proposer to include a reveal before close. Blocks carrying direct effects defer collection. Unresolved records can still fill either table (§§2.3–2.4, 5.2). |
-| Epoch handoff | Split locks can leave no attestation quorum for any one cancellation. Multiple relevant committees delay cancellation. Root accounts still need a witness committee after its horizon. Neither a roster change nor elapsed time ensures progress (§§2.3, 6.4). |
+| Timely inclusion | A holder can retry past close under redemption v1. Eventual credit requires L1 inclusion and sufficient capacity. Unresolved records can still fill either table (§§2.3–2.4, 5.2). |
+| Epoch handoff | Split locks can leave no attestation quorum for any one cancellation. Redemption v1 requires a common witness roster across started epochs. Neither a roster change nor elapsed time ensures progress (§§2.3, 6.4). |
 | Committee history | Fence and reveal pruning leaves the separate 64-committee history bound in place. Rotation appends a committee and refuses a 65th. A long-running deployment needs a way to preserve historical verification while making room for successors. `crates/execution/src/owned_transfer_recovery.rs:2866-2895` · `crates/types/src/fastpay_recovery_types.rs:21-25,53` |
 | Unwrap capacity | Transfer signing checks the pending-effect count. Unwrap signing checks account work and reservation space but skips that count. Unwrap apply checks it, so a vote can precede an apply refusal at 64. `crates/node/src/fastpay_recovery_node.rs:2655,2753-2774,2818-2838,3684-3691` |
-| Fee and growth parity | Direct apply uses the tip's fee switch. Replay uses the fence's signed start height. Ordered recovery passes `false` for fee v1, selecting the older growth check. A growing transfer can therefore face different limits. The accounting fixes do not align admission. `crates/node/src/fastpay_recovery_node.rs:1542-1548,3553-3559` · `crates/node/src/block_replay_wallet.rs:3296-3306` · `crates/execution/src/owned_transfer_recovery.rs:978-986,1041-1061,2507-2531` |
+| Fee and growth parity | Direct apply uses the tip's fee switch. Replay uses the fence's signed start height. Redemption v1 follows replay. Historical recovery uses the older growth check. A growing transfer can therefore face different limits. The accounting fixes do not align admission. `crates/node/src/fastpay_recovery_node.rs:1542-1548,3553-3559` · `crates/node/src/block_replay_wallet.rs:3296-3306` · `crates/execution/src/owned_transfer_recovery.rs:978-986,1041-1061,2507-2531` |
 | Client coverage | The authenticated x402 verifier cited in §7 still checks ML-DSA-65. Its committee registry accepts any threshold in range. Pin the canonical quorum in configuration. `tools/x402-facilitator/facilitator.js:447-465` · `tools/x402-facilitator/chain-adapter.js:367-369,552` |
-| Short recovery windows | The web recovery builder waits until the observed height exceeds expiry. With expiry 110 and close 112, the only legal reveal block is 111. Waiting for tip 111 leaves no time to include it. `wallet-web/src/lib/tx-builder.js:492-496,516-542` · `crates/execution/src/owned_transfer_recovery.rs:2345-2351` |
+| Short recovery windows | Before activation a certificate can still miss its last reveal block. The web wallet submits for the first eligible block and retains a refused certificate for retry. See `recoverFastPay` in `wallet-web/src/lib/tx-builder.js`. |
 | Historical retrieval | A pruned FastPay body may disappear from the live lookup. FastSwap repeat apply still reads the WAL. Prove retrieval and repair from an empty replica before treating either checkpoint as a substitute for served evidence (§§5.1–5.3). |
 
 ## 9. Academic Conformance & Intentional Design Divergences
@@ -272,15 +278,15 @@ The central distinction is between agreement on an order and the recipient's abi
 
 [Baudet, Danezis and Sonnino, *FastPay*, ACM AFT 2020](https://arxiv.org/pdf/2003.11506) separate certificate collection from dissemination. Propositions 5.2 and 5.3 give valid certificates a redemption path to the primary system or eventual credit within FastPay.
 
-**DIV-1 · Finality and redemption.** One round gives Byzantine-consistent approval of the order under §1's assumptions. That is the scope of certificate finality. No L1 vote is needed to form the certificate. A second committee round produces apply receipts. The #689 push follows application and saves a polling delay. It adds no votes. A recipient still depends on a direct anchor or a timely reveal and later confirmation. If both windows close without inclusion, the certificate alone cannot secure redemption. The root profile deliberately requires a certified parent before respending so a reversal cannot propagate through a chain of provisional coins (`crates/node/src/fastpay_recovery_node.rs:2578-2587`, `wallet-proxy/rpc-routing.js:2692-2736`).
+**DIV-1 · Finality and redemption.** One round gives Byzantine-consistent approval of the order under §1's assumptions. That is the scope of certificate finality. No L1 vote is needed to form the certificate. A second committee round produces apply receipts. The #689 push follows application and saves a polling delay. It adds no votes. Under redemption v1 an omitted certificate remains redeemable after close. The holder must retain it and obtain L1 inclusion. The root profile deliberately requires a certified parent before respending so a reversal cannot propagate through a chain of provisional coins (`crates/node/src/fastpay_recovery_node.rs:2578-2587`, `wallet-proxy/rpc-routing.js:2692-2736`).
 
-**DIV-2 · Per-payment anchoring.** Recovery is optional when direct anchoring succeeds. Durable settlement still consumes block capacity per payment. The direct path carries the certificate with the effect, and recovery orders the reveal and decision separately. This gives an institutional operator one replayable account history for debits, credits and burns at the cost of a shared throughput limit. FastSwap's reserve checkpoint amortizes a different obligation (§3). It cannot stand in for a FastPay anchor. See `crates/node/src/block_replay_wallet.rs:3789-3835` and `crates/node/src/account_direct.rs:30-66`.
+**DIV-2 · Per-payment anchoring.** Recovery is optional when direct anchoring succeeds. Durable settlement still consumes block capacity per payment. The direct path carries the certificate with the effect, and a late redemption carries it in one ordered filing. Earlier reveals still need a decision. This gives an institutional operator one replayable account history for debits, credits and burns at the cost of a shared throughput limit. FastSwap's reserve checkpoint amortizes a different obligation (§3). It cannot stand in for a FastPay anchor. See `crates/node/src/block_replay_wallet.rs:3789-3835` and `crates/node/src/account_direct.rs:30-66`.
 
 **DIV-3 · Authority and scale.** The normal genesis design uses the active validator roster for FastPay. At 25 members two quorums of 17 intersect in at least nine, exceeding the eight-fault budget. For comparison, a seven-member subset could issue five receipts while the other 18 validators alone form a block quorum. The recipient would have no honest receipt signer in that quorum to insist on inclusion. A subset also needs its own fault assumption to protect prefunded value. Using one authenticated roster avoids a second trust assumption for custody. The price is a linked validator ceiling and the need to check overlap again at handoff. The install checks in §6.3 establish membership at installation. Recheck overlap when the roster changes (`crates/node/src/consensus_artifacts.rs:4224-4265`, `crates/node/src/account_block_budget.rs:221-244`).
 
 **DIV-4 · Keys and encoding.** #604 removes the hex expansion for packed keys and signatures and amortizes the cancellation header. It retains full recipient keys. Eight ordinary ML-DSA-87 keys alone occupy `8 × 2,592 = 20,736` raw bytes. Keeping them lets execution check the named key against the owner binding or descriptor. The remaining cost is paid on every such output (§6.3, `crates/crypto_provider/src/signature/tests.rs:40-42`, `crates/execution/src/owned_transfer.rs:756-790,970-982`).
 
-**DIV-5 · Quorum and fees.** #622 and #649 close the authenticated acknowledgement shortfall and web roster checks respectively. #673 and #688 fix the direct supply check and recovery receipt. A correctly reported burn alone says nothing about which fee floor admitted the order. Ordered recovery still disables the direct check (`crates/execution/src/owned_transfer_recovery.rs:2507-2531`).
+**DIV-5 · Quorum and fees.** #622 and #649 close the authenticated acknowledgement shortfall and web roster checks respectively. #673 and #688 fix the direct supply check and recovery receipt. A correctly reported burn alone says nothing about which fee floor admitted the order. Redemption v1 selects the fee check at the signed start (§2.3).
 
 ### 9.2 Sui Lutris
 
@@ -288,7 +294,7 @@ The central distinction is between agreement on an order and the recipient's abi
 
 **DIV-1 · Receipts and recovery space.** Both designs distinguish local execution from durable evidence. Here a root-profile vote accounts for local recovery obligations and a retained reveal owns a fence slot. That improves admission, but neither a local receipt nor a capacity check proves eventual inclusion. Use the block evidence in §1 for irrevocable delivery (`crates/node/src/fastpay_recovery_node.rs:2528-2569`, `crates/execution/src/owned_transfer_recovery.rs:1310-1354`).
 
-**DIV-2 · Reclaimable rows.** #601 refuses to admit more deposits into an exhausted lane. #659 removes the lifetime stop for reclaimable records when activated. The mint floor preserves the version exclusion that individual retired rows used to provide. Waiting for a block free of direct effects keeps the current undo data intact. Active obligations can still fill the tables (`crates/node/src/mempool_proposals.rs:9-34`, `crates/execution/src/owned_transfer_recovery.rs:1224-1308`).
+**DIV-2 · Reclaimable rows.** #601 refuses to admit more deposits into an exhausted lane. #659 removes the lifetime stop for reclaimable records when activated. The mint floor preserves the version exclusion that individual retired rows used to provide. Redemption v1 protects only current effects during collection, so steady traffic cannot defer earlier eligible rows. Active obligations can still fill the tables (`crates/node/src/mempool_proposals.rs:9-34`, `crates/execution/src/owned_transfer_recovery.rs:1224-1308`).
 
 **DIV-3 · Shared capacity.** One owner controls a FastPay coin version. Consensus v2 orders the root ledger's shared effects. Two-owner FastSwap runs its own lock, decision and effects rounds, with L1 deposits, redemptions and checkpoints. Requiring a verifiable primary history limits direct payments to the available inline work and at most 64 effects per block. Compact filing reduces recovery bytes without removing this limit or the validator cap (`crates/types/src/fastpay_recovery_types.rs:52-87`, `crates/node/src/consensus_v2_finality.rs:772-784`, `crates/node/src/fastswap_service.rs:892-973`).
 
@@ -322,15 +328,11 @@ are valid. With pricing active `record_fastpay_recovery_reveal_v2_with_pricing` 
 exercise the distinction. Automatic selection of these two flags by that node wrapper
 is **SPEC ONLY / NOT YET IMPLEMENTED**. Trimming before filing remains useful for size.
 
-An unconditional credit would require either inclusion before the deadline or a
-redeemable claim surviving omission. The counterexample to relying on a local
-effect is `fastpay_active_storage_minority_omission_then_unwrap_at_later_height`
-in `crates/node/src/tests/fastpay_payment_safety.rs`. The tests
-`both_full_tables_release_capacity_for_successive_recoveries` and
-`pruned_direct_certificate_and_reveal_cannot_spend_a_reused_object_id` in
-`crates/execution/src/fastpay_pruning_tests.rs` exercise reclamation and version safety.
-Neither forces a quiet block or retires committees. A payer can therefore wait
-despite another payer making progress.
+Local apply can still roll back when a certified block omits the effect. The holder
+can file the certificate after close under redemption v1. The node test
+`fastpay_late_unwrap_through_governance_mempool_commit_and_replay` exercises the switch.
+`crates/execution/src/fastpay_pruning_tests.rs` covers continuous traffic, full tables,
+late filings and reminted IDs. These tests do not prove proposer fairness or committee handoff.
 
 **FastSwap.** `validate_policy` and `validate_reciprocal` in
 `crates/execution/src/fastswap.rs` check the finalized height against the policy window,
@@ -367,7 +369,7 @@ FastPay and FastSwap share the first two references. The third concerns FastPay 
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. A valid transfer certificate has a redemption path. | FastPay certifies before inclusion. FastSwap separately accounts for deposited reserves and exits. | `crates/execution/src/owned_transfer_recovery.rs` · `execute_fastpay_recovery_decision_v2` and `crates/execution/src/fastswap_checkpoint.rs` · `anchor_fastlane_checkpoint` | A missed filing window or unavailable exit evidence can delay or prevent credit. No unconditional one-round settlement. |
+| 1. A valid transfer certificate has a redemption path. | FastPay certifies before inclusion. FastSwap separately accounts for deposited reserves and exits. | `crates/execution/src/owned_transfer_recovery.rs` · `redeem_fastpay_certificate` and `crates/execution/src/fastswap_checkpoint.rs` · `anchor_fastlane_checkpoint` | After activation FastPay removes the filing deadline. L1 inclusion and valid unspent inputs remain necessary. FastSwap exits still need evidence. |
 | 2. Owned objects can use broadcast while shared effects require coordination and a safe epoch transition. | FastPay fences versions. FastSwap rotates after a drain checkpoint. | `crates/execution/src/owned_transfer_recovery.rs` · `prune_finalized_fastpay_records` and `crates/execution/src/fastswap_control.rs` · `register_fastswap_committee` | No common object pool, automatic unlock at epoch end or seamless rotation. |
 | 3. The number of authorized spenders changes the synchronization problem. | A single FastPay owner names versions. A swap needs reciprocal authorizations. | `crates/execution/src/owned_transfer_recovery.rs` · `validate_owned_transfer_v3_admission_with_fee_v1` and `crates/execution/src/fastswap.rs` · `validate_reciprocal` | The theorem supplies no per-owner progress guarantee under shared block and table limits. |
 | 4. Atomic exchange needs a completion or safe recovery argument for each participant. | A shared committee accepts a terminal Confirm or Cancel. Test `terminal_decision_cannot_change`. | `crates/execution/src/fastswap_decision.rs` · `accept_decision_qc`, `objective_cancel_valid` | Bilateral committee settlement offers no independent cross-chain timelock refund or general multi-party clearing. |

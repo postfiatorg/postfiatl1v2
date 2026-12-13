@@ -1406,6 +1406,33 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
   assert.deepEqual(submitted.operation.request.signed_order, signedOrder);
 });
 
+test('recoverFastPay files at expiry and redeems a missed certificate after close without cancelling', async () => {
+  const certificate = { order: { recovery: {
+    lock_id: 'lock', owner_key_epoch: 1, committee_epoch: 1, expires_at_height: 6, recovery_closes_at_height: 8,
+  } } };
+  let height = 6;
+  const rpc = {
+    status: async () => ({ ok: true, result: { block_height: height } }),
+    fastpayRecoveryCommittee: async () => ({ ok: true, result: { height, committee: {} } }),
+    ownedRecoveryStatus: async () => ({ ok: true, result: { status: 'open_or_unknown' } }),
+    async submitFastlanePrimary(json) {
+      assert.equal(JSON.parse(json).operation.kind, 'fast_pay_recovery_reveal');
+      return { ok: true, result: { tx_id: 'claim' } };
+    },
+  };
+  const builder = new TxBuilder(rpc, async () => ({
+    wallet_build_fastpay_recovery_filing: (_, json) => json,
+    wallet_transaction_id: () => 'claim',
+  }));
+  builder.pollReceipt = async tx_id => ({ tx_id, accepted: true, code: 'fastpay_recovery_certificate_revealed' });
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
+  height = 100;
+  builder.pollReceipt = async tx_id => ({ tx_id, accepted: true, code: 'fastpay_recovery_confirmed' });
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'confirmed_by_recovery');
+  builder.pollReceipt = async () => ({ tx_id: 'wrong', accepted: true, code: 'fastpay_recovery_confirmed' });
+  await assert.rejects(builder.recoverFastPay({ certificate }), FastPayRecoveryPendingError);
+});
+
 test('a refused root reveal retains the pending recovery for retry', async () => {
   const pending = { certificate: { order: { recovery: {
     lock_id: 'lock', owner_key_epoch: 1, committee_epoch: 1, expires_at_height: 6, recovery_closes_at_height: 10,
@@ -1467,7 +1494,7 @@ test('root recovery submits and identifies the SDK filing using the attesting ep
   assert.equal(JSON.parse(submitted).operation.certificate.certificate.votes.length, 5);
   // After both order windows have ended, epoch 2 is still the cancellation witness.
   height = 30;
-  assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
+  assert.equal((await builder.recoverFastPay({ signed_order: builder.fastPaySignedOrderFromCertificate(certificate) })).status, 'cancelled');
   assert.equal(JSON.parse(submitted).operation.request.cancel_attestations.length, 5);
   assert.deepEqual(requests, validators.map(v => v.validator_id));
   assert.deepEqual(epochs, [1, 2]);
@@ -1556,6 +1583,11 @@ test('root recovery gates reveal, cancel, and confirmation tags on compact activ
   assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
   assert.equal(JSON.parse(submitted).operation.kind, 'fast_pay_recovery_reveal');
 
+  recoveryStatus = 'certificate_revealed';
+  submitted = null;
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
+  assert.equal(submitted, null);
+
   // Pre-activation confirmation (next height 11 < 20): confirmation uses legacy tag 7.
   height = 10;
   recoveryStatus = 'certificate_revealed';
@@ -1564,7 +1596,7 @@ test('root recovery gates reveal, cancel, and confirmation tags on compact activ
 
   // Pre-activation witnessed cancel (next height 11 < 20): cancel uses legacy tag 7.
   recoveryStatus = 'open_or_unknown';
-  assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
+  assert.equal((await builder.recoverFastPay({ signed_order: builder.fastPaySignedOrderFromCertificate(certificate) })).status, 'cancelled');
   assert.equal(JSON.parse(submitted).operation.kind, 'fast_pay_recovery_decision');
 
   // Post-activation (next height 8 >= 8): reveal uses compact tag 9.
@@ -1575,7 +1607,7 @@ test('root recovery gates reveal, cancel, and confirmation tags on compact activ
 
   // Post-activation witnessed cancel (next height 11 >= 8): cancel uses compact tag 10.
   height = 10;
-  assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
+  assert.equal((await builder.recoverFastPay({ signed_order: builder.fastPaySignedOrderFromCertificate(certificate) })).status, 'cancelled');
   assert.equal(JSON.parse(submitted).operation.kind, 'fast_pay_compact_recovery_decision');
 
   // Post-activation witness-free confirmation (next height 11 >= 8): MUST use compact tag 10, never legacy tag 7.

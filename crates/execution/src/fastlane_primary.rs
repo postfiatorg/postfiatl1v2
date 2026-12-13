@@ -33,17 +33,46 @@ pub fn fastlane_primary_accepted_receipt_codes(
         FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => &[FASTLANE_CHECKPOINT_ANCHORED],
         FastLanePrimaryOperationV1::Control { .. }
         | FastLanePrimaryOperationV1::IssuerControl { .. } => &[FASTLANE_CONTROL_APPLIED],
-        FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. } => {
-            &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
-        }
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. } => &[
+            FASTPAY_RECOVERY_CERTIFICATE_REVEALED,
+            FASTPAY_RECOVERY_CONFIRMED,
+        ],
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
         | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => {
             &[FASTPAY_RECOVERY_CONFIRMED, FASTPAY_RECOVERY_CANCELLED]
         }
-        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. } => {
-            &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
-        }
     }
+}
+
+fn confirmed_receipt(
+    tx_id: String,
+    ledger: &LedgerState,
+    certificate: Option<&postfiat_types::FastPayCertificateV1>,
+) -> Receipt {
+    let receipt = Receipt::accepted(tx_id, "FastPay recovery confirmed certified payment")
+        .with_code(FASTPAY_RECOVERY_CONFIRMED);
+    // Root orders pay in native atoms even when moving an issued asset.
+    // On legacy accounts only a native order burns native supply.
+    let root = ledger.everyday_key_owners.is_some();
+    let burn = match certificate {
+        Some(postfiat_types::FastPayCertificateV1::Transfer(c))
+            if root
+                || c.order
+                    .outputs
+                    .first()
+                    .is_some_and(|o| o.asset == crate::OWNED_NATIVE_ASSET) =>
+        {
+            c.order.fee
+        }
+        Some(postfiat_types::FastPayCertificateV1::Unwrap(c))
+            if root || c.order.asset == crate::OWNED_NATIVE_ASSET =>
+        {
+            c.order.fee
+        }
+        _ => return receipt,
+    };
+    receipt.with_fee_policy(burn, burn, 0, 0)
 }
 
 fn fastpay_recovery_context(
@@ -114,6 +143,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
     let compatibility = compatibility.without_bridge_bindings();
     let exact_quorum = policy.exact_quorum_active && ledger.everyday_key_owners.is_some();
     let pricing = policy.pricing_v1_active;
+    let permanent = compatibility.fastpay_redemption_v1_active(finalized_height);
     audit_ledger_fixture!(
         ledger,
         &crate::engine_fixture_audit::operation_label(
@@ -381,7 +411,28 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 quorum: committee.quorum,
                 profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
-            let recorded = if ledger.everyday_key_owners.is_some()
+            let recovery = certificate.recovery();
+            if permanent && finalized_height >= recovery.recovery_closes_at_height {
+                return match crate::redeem_fastpay_certificate(
+                    &mut prospective,
+                    certificate,
+                    context,
+                    finalized_height,
+                    compatibility.fastpay_fee_v1_active(recovery.valid_from_height),
+                ) {
+                    Ok(()) => {
+                        *ledger = prospective;
+                        confirmed_receipt(tx_id, ledger, Some(certificate))
+                    }
+                    Err(error) => Receipt::rejected(
+                        tx_id,
+                        "fastpay_recovery_reveal_rejected",
+                        format!("FastPay redemption rejected: {error:?}"),
+                    ),
+                };
+            }
+            let recorded = if permanent
+                || ledger.everyday_key_owners.is_some()
                 || compatibility.fastpay_recovery_v2_active(finalized_height)
             {
                 crate::record_fastpay_recovery_reveal_v2_with_pricing(
@@ -414,7 +465,8 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
-            let recovery_v2 = ledger.everyday_key_owners.is_some()
+            let recovery_v2 = permanent
+                || ledger.everyday_key_owners.is_some()
                 || compatibility.fastpay_recovery_v2_active(finalized_height);
             if !recovery_v2 && !request.cancel_attestations.is_empty() {
                 return Receipt::rejected(
@@ -488,11 +540,12 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             };
             let fence_count = prospective.fastpay_version_fences.len();
             let decided = if recovery_v2 {
-                crate::execute_fastpay_recovery_decision_v2(
+                crate::execute_fastpay_decision_with_rules(
                     &mut prospective,
                     request,
                     context,
                     finalized_height,
+                    compatibility,
                 )
             } else {
                 crate::execute_fastpay_recovery_decision_v1(
@@ -507,26 +560,14 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                     *ledger = prospective;
                     match fence.decision {
                         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => {
-                            let receipt = Receipt::accepted(
-                                tx_id,
-                                "FastPay recovery confirmed certified payment",
-                            )
-                            .with_code(FASTPAY_RECOVERY_CONFIRMED);
-                            if ledger.everyday_key_owners.is_some()
-                                && ledger.fastpay_version_fences.len() > fence_count
-                            {
-                                // The confirmed order burns its fee in native atoms
-                                // whatever asset it moves.
-                                let burn = match &request.signed_order {
-                                    postfiat_types::FastPaySignedOrderV1::Transfer(v) => {
-                                        v.order.fee
-                                    }
-                                    postfiat_types::FastPaySignedOrderV1::Unwrap(v) => v.order.fee,
-                                };
-                                receipt.with_fee_policy(burn, burn, 0, 0)
+                            let newly_charged = (permanent || ledger.everyday_key_owners.is_some())
+                                && ledger.fastpay_version_fences.len() > fence_count;
+                            let certificate = if newly_charged {
+                                fence.certificate.as_ref()
                             } else {
-                                receipt
-                            }
+                                None
+                            };
+                            confirmed_receipt(tx_id, ledger, certificate)
                         }
                         postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
                             Receipt::accepted(tx_id, "FastPay abandoned lock cancelled and fenced")
@@ -1349,6 +1390,23 @@ mod tests {
             .collect();
         assert_eq!(run(&mut ledger, decision(extra), 120, true).code, code);
         cert.votes.pop();
+        let late = FastLanePrimaryTransactionV1 {
+            operation: reveal(cert.clone()),
+        }
+        .compacted()
+        .unwrap();
+        let mut redeemed = ledger.clone();
+        let permanent = compatibility.with_fastpay_redemption_v1_activation_height(Some(120));
+        let redeem = |ledger: &mut LedgerState| {
+            execute_fastlane_primary_transaction_with_compatibility(ledger, &late, 500, permanent)
+        };
+        let receipt = redeem(&mut redeemed);
+        assert_eq!(receipt.code, FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (1, 1));
+        assert_eq!(redeemed.account(&recipient).unwrap().balance, 98);
+        let before = redeemed.clone();
+        assert!(!redeem(&mut redeemed).accepted);
+        assert_eq!(redeemed, before);
         assert!(run(&mut ledger, reveal(cert.clone()), 111, true).accepted);
         assert!(!run(&mut ledger, reveal(cert), 111, true).accepted);
         for _ in 0..2 {

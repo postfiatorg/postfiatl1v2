@@ -2302,6 +2302,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-fastpay-pruning-v1-activation-height"
+        | "ratify-fastpay-redemption-v1-activation-height"
         | "ratify-escrow-security-v2-activation-height"
         | "ratify-solana-epoch-history-bounds-v1-activation-height"
         | "ratify-navcoin-valuation-scale-v1-activation-height"
@@ -2411,6 +2412,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-fastpay-pruning-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
                     "--fastpay-pruning-v1-activation-height",
+                ),
+                "ratify-fastpay-redemption-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_REDEMPTION_V1_ACTIVATION_HEIGHT,
+                    "--fastpay-redemption-v1-activation-height",
                 ),
                 "ratify-escrow-security-v2-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
