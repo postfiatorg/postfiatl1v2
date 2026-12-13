@@ -1,5 +1,9 @@
 // Encrypted key store using Web Crypto API + chrome.storage.local.
 
+import { decodeVaultBlob, deriveVerifiedWallet, validateVaultIdentity } from './vault-format.js';
+
+export const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
+const LEGACY_CHAIN_ID = 'postfiat-wan-devnet';
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100000;
@@ -53,14 +57,9 @@ export class KeyStore {
   }
 
   async decrypt(blob, passphrase) {
-    if (!blob || !blob.salt || !blob.iv || !blob.ciphertext) {
-      throw new Error('Invalid encrypted blob');
-    }
-    const enc = new TextEncoder();
+    const { salt, iv, ciphertext } = decodeVaultBlob(blob);
     const iterations = vaultIterations(blob);
-    const salt = Uint8Array.from(atob(blob.salt), c => c.charCodeAt(0));
-    const iv = Uint8Array.from(atob(blob.iv), c => c.charCodeAt(0));
-    const ciphertext = Uint8Array.from(atob(blob.ciphertext), c => c.charCodeAt(0));
+    const enc = new TextEncoder();
 
     const keyMaterial = await crypto.subtle.importKey(
       'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
@@ -82,6 +81,13 @@ export class KeyStore {
       if (Object.hasOwn(blob, 'iterations') || error.name !== 'OperationError') throw error;
       return decryptWith(PBKDF2_ITERATIONS);
     }
+  }
+
+  async reopen({ blob, metadata }, passphrase, wasm) {
+    const { address, accountIndex = 0, chainId } = metadata || {};
+    validateVaultIdentity(address, accountIndex);
+    const seed = await this.decrypt(blob, passphrase);
+    return deriveVerifiedWallet(wasm, seed, address, accountIndex, [chainId, LEGACY_CHAIN_ID, CURRENT_CHAIN_ID]);
   }
 
   async saveWallet(blob, metadata) {

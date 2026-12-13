@@ -5,6 +5,10 @@ import {
   clearCustodyMaterialRegistry,
   registerCustodyMaterial,
 } from './custody-boundary.js';
+import { ACCOUNT_INDEX, CHAIN_ID, LEGACY_CHAIN_IDS } from './utils.js';
+import {
+  decodeVaultBlob, deriveVerifiedWallet, readBackupText, validateVaultIdentity,
+} from '../../../wallet-extension/lib/vault-format.js';
 
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
@@ -217,11 +221,18 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function base64ToBytes(value) {
-  const binary = atob(String(value || ''));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+function decodeWebVault(blob) {
+  const decoded = decodeVaultBlob(blob);
+  if (Object.hasOwn(blob, 'iterations') && blob.iterations !== PBKDF2_ITERATIONS) {
+    throw new Error('Unsupported encrypted vault KDF parameters');
+  }
+  return decoded;
+}
+
+export async function readVaultBackup(file) {
+  const backup = JSON.parse(await readBackupText(file));
+  decodeWebVault(backup?.vault);
+  return backup;
 }
 
 function ensureWebCrypto() {
@@ -272,13 +283,8 @@ export async function encryptVault(masterSeedHex, passphrase) {
 
 export async function decryptVault(blob, passphrase) {
   ensureWebCrypto();
-  if (!blob || !blob.salt || !blob.iv || !blob.ciphertext) {
-    throw new Error('Invalid encrypted blob');
-  }
+  const { salt, iv, ciphertext } = decodeWebVault(blob);
   const enc = new TextEncoder();
-  const salt = base64ToBytes(blob.salt);
-  const iv = base64ToBytes(blob.iv);
-  const ciphertext = base64ToBytes(blob.ciphertext);
 
   const keyMaterial = await crypto.subtle.importKey(
     'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
@@ -301,6 +307,14 @@ export async function decryptVault(blob, passphrase) {
   } catch (e) {
     throw new Error('Incorrect passphrase');
   }
+}
+
+export async function reopenVault({ blob, metadata }, passphrase, wasm) {
+  const { address, account_index: index = ACCOUNT_INDEX, chain_id: chainId } = metadata || {};
+  validateVaultIdentity(address, index);
+  const seed = await decryptVault(blob, passphrase);
+  const domains = [CHAIN_ID, ...LEGACY_CHAIN_IDS, chainId];
+  return { seed, ...deriveVerifiedWallet(wasm, seed, address, index, domains) };
 }
 
 // --- IndexedDB ---
