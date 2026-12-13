@@ -750,3 +750,531 @@ fn nav_reserve_overlay_respects_navcoin_valuation_scale_v1_activation() {
         "expected invalid_nav_valuation_unit, got: {post_unknown}"
     );
 }
+
+#[test]
+fn subscribe_multiplier_step_rounds_up() {
+    // The base is 901031.13, rounded to 901032 before applying 10050 bps.
+    // Rounding only once would charge 905537 instead of 905538.
+    let (genesis, mut ledger, key, redeem) = h430_route();
+    let route = &mut ledger.pftl_uniswap_routes[0];
+    route.paused = false;
+    route.live_value_enabled = true;
+    let settlement_asset_id = route.settlement_asset_id.clone();
+    let reserve = PftlUniswapOrderReserveOperation {
+        settlement_source_asset_id: None,
+        subscriber: redeem.owner.clone(),
+        route_id: redeem.route_id.clone(),
+        reservation_id: "ab".repeat(48),
+        ethereum_recipient: "0x1111111111111111111111111111111111111111".into(),
+        route_epoch: redeem.route_epoch,
+        policy_epoch: redeem.policy_epoch,
+        policy_hash: redeem.policy_hash,
+        mint_amount_atoms: H430_AMOUNT,
+        max_settlement_value_atoms: 905_539,
+        expires_at_height: HEIGHT + 1,
+    };
+    let receipt = submit_with(
+        &genesis,
+        &mut ledger,
+        &key,
+        PFTL_UNISWAP_ORDER_RESERVE_TRANSACTION_KIND,
+        AssetTransactionOperation::PftlUniswapOrderReserve(reserve.clone()),
+        active(),
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    let before = &ledger.pftl_uniswap_routes[0];
+    for due in [905_537, 905_538, 905_539] {
+        let mut trial = ledger.clone();
+        let subscribe = PftlUniswapPrimarySubscribeV2Operation {
+            subscriber: redeem.owner.clone(),
+            route_id: redeem.route_id.clone(),
+            reservation_id: reserve.reservation_id.clone(),
+            subscription_nonce: "cd".repeat(32),
+            settlement_asset_id: settlement_asset_id.clone(),
+            settlement_value_atoms: due,
+            pricing_nav_epoch: redeem.pricing_nav_epoch,
+            pricing_reserve_packet_hash: redeem.pricing_reserve_packet_hash.clone(),
+        };
+        let receipt = submit_with(
+            &genesis,
+            &mut trial,
+            &key,
+            PFTL_UNISWAP_PRIMARY_SUBSCRIBE_V2_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimarySubscribeV2(subscribe),
+            active(),
+        );
+        let after = &trial.pftl_uniswap_routes[0];
+        if due == 905_538 {
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(
+                after.settlement_reserve_atoms - before.settlement_reserve_atoms,
+                H430_CEIL
+            );
+            assert_eq!(
+                after.v2.as_ref().unwrap().non_nav_spread_atoms
+                    - before.v2.as_ref().unwrap().non_nav_spread_atoms,
+                due - H430_CEIL
+            );
+        } else {
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.code, "pftl_uniswap_subscription_slippage");
+            assert_eq!(after, before);
+        }
+    }
+}
+
+const NOT_LIVE: [(&str, bool, bool); 3] = [
+    ("paused", true, true),
+    ("live value disabled", false, false),
+    ("paused and live value disabled", true, false),
+];
+
+fn set_route_flags(ledger: &mut LedgerState, paused: bool, live_value_enabled: bool) {
+    let route = &mut ledger.pftl_uniswap_routes[0];
+    route.paused = paused;
+    route.live_value_enabled = live_value_enabled;
+}
+
+#[test]
+fn route_state_that_breaks_supply_conservation_is_refused() {
+    const LIVE_SUPPLY: &str = "pftl_uniswap_route live supply must equal authorized valid supply";
+    const NATIVE_SUM: &str =
+        "pftl_uniswap_route native spendable balances must sum to pftl spendable supply";
+    let (genesis, ledger, key, redeem) = h430_route();
+    let owner = redeem.owner.clone();
+    let good = ledger.pftl_uniswap_routes[0].clone();
+    good.validate().unwrap();
+
+    type Break = fn(&mut PftlUniswapConsensusRouteState, &str);
+    let cases: [(&str, Break, &str); 8] = [
+        (
+            "authorized above live supply",
+            |route, _| route.authorized_valid_supply_atoms += 1,
+            LIVE_SUPPLY,
+        ),
+        (
+            "authorized below live supply",
+            |route, _| route.authorized_valid_supply_atoms -= 1,
+            LIVE_SUPPLY,
+        ),
+        (
+            "unbacked bridge claim",
+            |route, _| route.outstanding_bridge_claims_atoms += 1,
+            "pftl_uniswap_route claims differ from source-debited exports",
+        ),
+        (
+            "unbacked pending return import",
+            |route, _| route.pending_return_import_claims_atoms += 1,
+            LIVE_SUPPLY,
+        ),
+        (
+            "unbacked Ethereum supply",
+            |route, _| route.ethereum_spendable_supply_atoms += 1,
+            LIVE_SUPPLY,
+        ),
+        (
+            "unbacked other-venue supply",
+            |route, _| route.other_registered_venue_supply_atoms += 1,
+            LIVE_SUPPLY,
+        ),
+        (
+            "wallet balance above PFTL spendable supply",
+            |route, owner| {
+                *route
+                    .native_spendable_balances_atoms
+                    .get_mut(owner)
+                    .unwrap() += 1
+            },
+            NATIVE_SUM,
+        ),
+        (
+            // Live supply still equals authorized supply; only the wallet sum is off.
+            "PFTL spendable supply below the wallet balances",
+            |route, _| {
+                route.pftl_spendable_supply_atoms -= 1;
+                route.ethereum_spendable_supply_atoms += 1;
+            },
+            NATIVE_SUM,
+        ),
+    ];
+    for (case, break_route, expected) in cases {
+        let mut route = good.clone();
+        break_route(&mut route, &owner);
+        assert_eq!(route.validate(), Err(expected.to_string()), "{case}");
+
+        // Through a handler: a redemption on the broken route is refused when
+        // the handler validates the next route state, and the route is kept.
+        let mut ledger = ledger.clone();
+        ledger.pftl_uniswap_routes[0] = route.clone();
+        let receipt = submit_with(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem.clone()),
+            active(),
+        );
+        assert!(!receipt.accepted, "{case}: {receipt:?}");
+        assert_eq!(receipt.code, "bad_pftl_uniswap_route", "{case}");
+        assert_eq!(ledger.pftl_uniswap_routes[0], route, "{case}");
+    }
+
+    // Control: the same redemption is accepted on the unbroken route.
+    let mut ledger = ledger.clone();
+    let receipt = submit_with(
+        &genesis,
+        &mut ledger,
+        &key,
+        PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+        AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem),
+        active(),
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+}
+
+fn private_issue_payload(
+    ledger: &LedgerState,
+    redeem: &PftlUniswapPrimaryRedeemOperation,
+) -> AssetOrchardPrivatePrimaryIssueActionPayload {
+    let base =
+        required_vault_bridge_settlement_atoms(H430_AMOUNT, 6, H430_NAV, "USD_1E8", "USDC", 6)
+            .unwrap();
+    let policy = &ledger.pftl_uniswap_routes[0]
+        .v2
+        .as_ref()
+        .unwrap()
+        .primary_market_policy;
+    AssetOrchardPrivatePrimaryIssueActionPayload {
+        version: 1,
+        schema: "postfiat-asset-orchard-private-primary-issue-action-v1".to_string(),
+        pool_id: "asset-orchard-v1".to_string(),
+        route_id: redeem.route_id.clone(),
+        subscriber: redeem.owner.clone(),
+        ethereum_recipient: "0x5555555555555555555555555555555555555555".to_string(),
+        reservation_id: "c5".repeat(48),
+        subscription_nonce: "c6".repeat(32),
+        route_epoch: redeem.route_epoch,
+        policy_epoch: redeem.policy_epoch,
+        policy_hash: policy.policy_hash.clone(),
+        pricing_nav_epoch: redeem.pricing_nav_epoch,
+        pricing_reserve_packet_hash: redeem.pricing_reserve_packet_hash.clone(),
+        mint_amount_atoms: H430_AMOUNT,
+        settlement_value_atoms: (u128::from(base) * u128::from(policy.issue_multiplier_bps))
+            .div_ceil(10_000) as u64,
+        expires_at_height: 30,
+        output_commitment: String::new(),
+        encrypted_output: String::new(),
+        output_validity_action_json: String::new(),
+        proof_system_id: String::new(),
+        circuit_id: String::new(),
+        pool_domain: String::new(),
+        anchor: String::new(),
+        nullifier: String::new(),
+        randomized_verification_key: String::new(),
+        settlement_asset_tag_lo: 0,
+        settlement_asset_tag_hi: 0,
+        native_nav_asset_tag_lo: 0,
+        native_nav_asset_tag_hi: 0,
+        primary_binding_hash: String::new(),
+        proof: String::new(),
+        spend_authorization_signature: String::new(),
+    }
+}
+
+#[test]
+fn paused_or_value_disabled_route_refuses_private_issue() {
+    let (_, ledger, _, redeem) = h430_route();
+    let payload = private_issue_payload(&ledger, &redeem);
+
+    // Control: the same payload is accepted on a live route and mints.
+    let mut live = ledger.clone();
+    set_route_flags(&mut live, false, true);
+    let supply_before = live.pftl_uniswap_routes[0].authorized_valid_supply_atoms;
+    apply_asset_orchard_private_primary_issue_route_transition(&mut live, &payload, HEIGHT)
+        .expect("private issue on a live route");
+    assert_eq!(
+        live.pftl_uniswap_routes[0].authorized_valid_supply_atoms,
+        supply_before + H430_AMOUNT
+    );
+
+    for (case, paused, live_value_enabled) in NOT_LIVE {
+        let mut ledger = ledger.clone();
+        set_route_flags(&mut ledger, paused, live_value_enabled);
+        let before = ledger.clone();
+        let error = apply_asset_orchard_private_primary_issue_route_transition(
+            &mut ledger,
+            &payload,
+            HEIGHT,
+        )
+        .expect_err(case);
+        assert_eq!(error.0, "pftl_uniswap_route_paused", "{case}");
+        assert_eq!(
+            ledger, before,
+            "{case}: a refused issue must not move state"
+        );
+    }
+}
+
+const EXIT_ATOMS: u64 = 400_000;
+
+/// The h430 route with `EXIT_ATOMS` of the owner's balance moved off PFTL:
+/// into a source-debited export packet when `exported`, else onto Ethereum.
+/// The owner is made reserve operator so it may sign the operator exits.
+fn exit_fixture(exported: bool) -> (Genesis, LedgerState, MlDsa65KeyPair, String, String) {
+    let (genesis, mut ledger, key, redeem) = h430_route();
+    let owner = redeem.owner.clone();
+    ledger.nav_assets[0].reserve_operator = owner.clone();
+    let nav = ledger.pftl_uniswap_routes[0].native_nav_asset_id.clone();
+    ledger
+        .trustlines
+        .iter_mut()
+        .find(|line| line.account == owner && line.asset_id == nav)
+        .unwrap()
+        .balance -= EXIT_ATOMS;
+    let packet_hash = "e1".repeat(48);
+    let route = &mut ledger.pftl_uniswap_routes[0];
+    route.pftl_spendable_supply_atoms -= EXIT_ATOMS;
+    *route
+        .native_spendable_balances_atoms
+        .get_mut(&owner)
+        .unwrap() -= EXIT_ATOMS;
+    if exported {
+        route.outstanding_bridge_claims_atoms += EXIT_ATOMS;
+        route
+            .export_nonces
+            .insert("e2".repeat(32), packet_hash.clone());
+        route.export_packets.insert(
+            packet_hash.clone(),
+            PftlUniswapConsensusExportPacket {
+                packet_hash: packet_hash.clone(),
+                nonce: "e2".repeat(32),
+                source_wallet: owner.clone(),
+                ethereum_recipient: "0x5555555555555555555555555555555555555555".to_string(),
+                amount_atoms: EXIT_ATOMS,
+                settlement_value_atoms: None,
+                source_height: 5,
+                destination_deadline_seconds: 1,
+                refund_not_before_height: HEIGHT,
+                status: PFTL_UNISWAP_EXPORT_STATUS_SOURCE_DEBITED.to_string(),
+                ethereum_packet_digest: None,
+                ethereum_packet_schema_version: None,
+                route_epoch: None,
+                policy_hash: None,
+                reservation_id: None,
+            },
+        );
+    } else {
+        route.ethereum_spendable_supply_atoms += EXIT_ATOMS;
+    }
+    route.validate().unwrap();
+    (genesis, ledger, key, owner, packet_hash)
+}
+
+fn owner_nav_balance(ledger: &LedgerState, owner: &str) -> u64 {
+    let nav = &ledger.pftl_uniswap_routes[0].native_nav_asset_id;
+    ledger
+        .trustline_for_account_asset(owner, nav)
+        .unwrap()
+        .balance
+}
+
+#[test]
+fn paused_or_value_disabled_route_still_refunds_source() {
+    for (case, paused, live_value_enabled) in NOT_LIVE {
+        let (genesis, mut ledger, key, owner, packet_hash) = exit_fixture(true);
+        set_route_flags(&mut ledger, paused, live_value_enabled);
+        let before = ledger.pftl_uniswap_routes[0].clone();
+        let balance_before = owner_nav_balance(&ledger, &owner);
+        let refund = PftlUniswapRefundSourceOperation {
+            cancelled_height: None,
+            finalized_height: None,
+            source_receipt_height: None,
+            operator: owner.clone(),
+            route_id: before.route_id.clone(),
+            packet_hash: packet_hash.clone(),
+            non_consumption_proof_hash: pftl_uniswap_non_consumption_proof_hash(
+                &before.route_id,
+                &packet_hash,
+                HEIGHT,
+            )
+            .unwrap(),
+            external_event_proof: None,
+        };
+        let receipt = submit_with(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_REFUND_SOURCE_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapRefundSource(refund),
+            active(),
+        );
+        assert!(receipt.accepted, "{case}: {receipt:?}");
+        let route = &ledger.pftl_uniswap_routes[0];
+        assert_eq!(
+            (route.paused, route.live_value_enabled),
+            (paused, live_value_enabled),
+            "{case}"
+        );
+        assert_eq!(route.outstanding_bridge_claims_atoms, 0, "{case}");
+        assert_eq!(
+            route.pftl_spendable_supply_atoms,
+            before.pftl_spendable_supply_atoms + EXIT_ATOMS,
+            "{case}"
+        );
+        assert_eq!(
+            route.authorized_valid_supply_atoms, before.authorized_valid_supply_atoms,
+            "{case}: a refund does not change supply"
+        );
+        assert_eq!(
+            route.export_packets[&packet_hash].status, PFTL_UNISWAP_EXPORT_STATUS_SOURCE_REFUNDED,
+            "{case}"
+        );
+        assert_eq!(
+            owner_nav_balance(&ledger, &owner),
+            balance_before + EXIT_ATOMS,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn paused_or_value_disabled_route_still_imports_return() {
+    for (case, paused, live_value_enabled) in NOT_LIVE {
+        let (genesis, mut ledger, key, owner, _) = exit_fixture(false);
+        set_route_flags(&mut ledger, paused, live_value_enabled);
+        let before = ledger.pftl_uniswap_routes[0].clone();
+        let balance_before = owner_nav_balance(&ledger, &owner);
+        let sender = "0x5555555555555555555555555555555555555555";
+        let nonce = "ab".repeat(32);
+        let (burn_height, finalized_height) = (20, 20 + before.return_finality_blocks);
+        let burn_event_hash = pftl_uniswap_return_burn_id_from_fields(
+            before.ethereum_chain_id,
+            &before.handoff_controller,
+            &before.wrapped_navcoin_token,
+            &before.native_nav_asset_id,
+            sender,
+            &owner,
+            EXIT_ATOMS,
+            &nonce,
+            burn_height,
+        )
+        .unwrap();
+        let import = PftlUniswapReturnImportOperation {
+            operator: owner.clone(),
+            route_id: before.route_id.clone(),
+            burn_event_hash: burn_event_hash.clone(),
+            ethereum_chain_id: before.ethereum_chain_id,
+            bridge_controller: before.handoff_controller.clone(),
+            wrapped_navcoin_token: before.wrapped_navcoin_token.clone(),
+            native_nav_asset_id: before.native_nav_asset_id.clone(),
+            ethereum_sender: sender.to_string(),
+            pftl_recipient: owner.clone(),
+            amount_atoms: EXIT_ATOMS,
+            return_nonce: nonce,
+            burn_height,
+            finalized_height,
+            external_event_proof: None,
+        };
+        let receipt = submit_with(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapReturnImport(import),
+            active(),
+        );
+        assert!(receipt.accepted, "{case}: {receipt:?}");
+        let route = &ledger.pftl_uniswap_routes[0];
+        assert_eq!(
+            (route.paused, route.live_value_enabled),
+            (paused, live_value_enabled),
+            "{case}"
+        );
+        assert_eq!(route.ethereum_spendable_supply_atoms, 0, "{case}");
+        assert_eq!(
+            route.pftl_spendable_supply_atoms,
+            before.pftl_spendable_supply_atoms + EXIT_ATOMS,
+            "{case}"
+        );
+        assert_eq!(
+            route.authorized_valid_supply_atoms, before.authorized_valid_supply_atoms,
+            "{case}: a return import does not change supply"
+        );
+        assert!(
+            route.return_imports.contains_key(&burn_event_hash),
+            "{case}"
+        );
+        assert_eq!(
+            owner_nav_balance(&ledger, &owner),
+            balance_before + EXIT_ATOMS,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn paused_or_value_disabled_route_still_redeems() {
+    for (_, paused, live) in NOT_LIVE {
+        let (genesis, mut ledger, key, redeem) = h430_route();
+        let route = &mut ledger.pftl_uniswap_routes[0];
+        route.paused = paused;
+        route.live_value_enabled = live;
+        let before = route.authorized_valid_supply_atoms;
+        let receipt = submit_with(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem),
+            active(),
+        );
+        assert!(receipt.accepted, "{receipt:?}");
+        let after = &ledger.pftl_uniswap_routes[0];
+        assert_eq!(after.authorized_valid_supply_atoms, before - H430_AMOUNT);
+        assert_eq!((after.paused, after.live_value_enabled), (paused, live));
+        after.validate().unwrap();
+    }
+}
+
+#[test]
+fn paused_or_value_disabled_route_refuses_reserve_funding() {
+    let (genesis, mut ledger, key, mut redeem) = facility_fixture(false);
+    let owner = redeem.owner.clone();
+    enable_facility(&mut ledger, &mut redeem, &owner);
+    ledger.nav_assets[0].reserve_operator = owner.clone();
+    let funding = PftlUniswapRedemptionFundOperation {
+        funding_sequence: Some(1),
+        funder: owner,
+        route_id: redeem.route_id,
+        settlement_asset_id: ledger.pftl_uniswap_routes[0].settlement_asset_id.clone(),
+        funding_nonce: "78".repeat(32),
+        amount_atoms: 1_000_000,
+    };
+    for (paused, live) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut trial = ledger.clone();
+        let route = &mut trial.pftl_uniswap_routes[0];
+        route.paused = paused;
+        route.live_value_enabled = live;
+        let before = route.clone();
+        let receipt = submit_with(
+            &genesis,
+            &mut trial,
+            &key,
+            PFTL_UNISWAP_REDEMPTION_FUND_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapRedemptionFund(funding.clone()),
+            active(),
+        );
+        let after = &trial.pftl_uniswap_routes[0];
+        if paused || !live {
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.code, "pftl_uniswap_route_paused");
+            assert_eq!(after, &before);
+        } else {
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(
+                after.settlement_reserve_atoms - before.settlement_reserve_atoms,
+                funding.amount_atoms
+            );
+        }
+    }
+}
