@@ -479,3 +479,81 @@ The package also fixes two pins. The response schema
 entry-profile module is now pinned at SHA-256
 `dd98970b92d284cace99efbc4992e1025600d04a74a045d45966576fed44c83f` (`1b317fc4`),
 in place of the `null` of §6 and §7. The rule stays `interim_domain_only`.
+
+## Appendix B. What a clear result means
+
+**SPEC ONLY / NOT YET LIVE** for binding identity or eligibility decisions at
+`db159c4e1`. The locked research text above is unchanged. Its promotion gates
+do not authorize a credential issuer, an on-chain registry or an asset transfer.
+
+### Replay evidence
+
+In `benchmarks/ai-governance/identity-flag-20261023/identity_flag_pipeline.py`,
+`require_shadow` rejects binding mode and `binding_flag_input` raises
+`ShadowOnlyViolation`. `build_flags` joins the frozen candidates to
+`compare_runs` by validator ID. Only an admissible slot supplies a classification.
+`strict_profile_met` passes `domain_verified is True` to the interim rule.
+Pin drift makes the slot stale. Membership in `frozen_packet_set` is checked
+only when supplied. The two outputs record pins, coverage and admissibility.
+A digest detects changed bytes relative to a trusted pin. It cannot identify
+the publisher or establish that the assertions are true.
+
+| Observation | Shadow result | Permissible interpretation |
+| --- | --- | --- |
+| Admissible flag and strict profile unmet | Flag | Candidate for review only |
+| Admissible flag and strict profile met | No flag | Profile rule suppressed the flag |
+| Packet absent, replay divergent, response invalid or pin stale | No flag | Unknown evidence quality or identity. Never turn this into a pass. |
+
+The sibling `test_identity_flag_pipeline.py` exercises
+`test_shadow_only_guard_refuses_every_binding_use`,
+`test_flag_requires_model_flag_and_unmet_strict_profile`,
+`test_divergent_slot_yields_no_flag_for_that_operator_only` and
+`test_stale_profile_pin_yields_zero_flags`. These are replay and refusal
+tests. Even perfect reproduction of a scraped claim cannot authenticate it.
+
+### Conditions for a future credential decision
+
+Keep the shadow flag out of the authorization predicate. If a future policy
+requires verified identity, evaluate it separately at a finalized registry
+snapshot. Require all of the following before granting a new entitlement.
+
+1. Resolve the subject and issuer under a pinned method, network, document
+   version and permitted verification relationship. Require a fresh
+   challenge and audience-bound proof of control of the candidate account
+   and subject key. Distinguish controller recovery from ordinary key rotation.
+2. Validate issuer authority for the claim type, proof suite, schema, subject,
+   purpose, validity interval, status and terms of use. Bind the credential
+   presentation to the policy version and round. Reject duplicate challenges,
+   stale status roots, revoked keys and untrusted issuers. Unavailable evidence
+   gives **pending**, with no grant and a documented review path. A negative
+   determination is distinct from missing evidence.
+3. Recheck at renewal and on transfer of control, revocation or recovery,
+   including incumbents. Pause affected new privileges on uncertainty. Route
+   seat changes through the existing governance process so a status outage
+   cannot silently rewrite a validator set.
+4. Separate issuer admission, packet preparation and adjudication. Require
+   independent signatures over a domain-separated, versioned manifest of
+   round, policy, subject commitment, evidence digests, algorithm IDs, status
+   snapshot and expiry. Verify the signatures against authorized keys at that
+   snapshot. A migration to another hash suite needs a new manifest version.
+5. Obtain consent and retain the minimum evidence for a bounded appeal period.
+   Keep raw documents and identifying URLs off the public ledger. Use scoped,
+   randomized commitments and disclose only the requested predicates.
+
+Before promotion, test issuer removal during a round, cross-account replay,
+stale snapshots, recovery to a new controller, a compromised curator and
+conflicting owner signatures. None of these checks follows from byte equality.
+
+## Appendix: Academic Literature & Standards
+
+The dates and attributions below identify the catalog entries. The ERC-3643 page also credits Tony Malghem and Luc Falempin and dates creation to 2021.
+
+1. [Decentralized Identifiers (DIDs) v1.0](https://www.w3.org/TR/did-core/) — W3C Decentralized Identifier Working Group (2022).
+2. [Verifiable Credentials Data Model v2.0](https://www.w3.org/TR/vc-data-model-2.0/) — W3C Verifiable Credentials Working Group (2025).
+3. [ERC-3643: T-REX — Token for Regulated Exchanges](https://eips.ethereum.org/EIPS/eip-3643) — Joachim Lebrun, Kevin Thizy, Adam Boudjemaa (2023).
+
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] DID controllers authorize keys for specific verification relationships | Require snapshot resolution and live subject control for future admission | `strict_profile_met` takes domain evidence | No DID method or controller lifecycle in the flagger |
+| [2] Verifiable claims have an issuer, subject, proof and applicable validity or status constraints | Separate issuer validation from model classification | `build_flags` and `artifact_bytes` serialize shadow results | No issuer proof, credential status verification or selective disclosure |
+| [3] Regulated transfers consult identity and compliance rules | Keep eligibility independent of an advisory flag | `require_shadow` and `binding_flag_input` block promotion by callers | No ERC-3643 registry, token hooks or continuous credential enforcement |

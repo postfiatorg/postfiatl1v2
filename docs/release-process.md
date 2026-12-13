@@ -1,6 +1,6 @@
 # Release Process
 
-**Baseline Commit: c845b0632**
+**Source baseline · db159c4e1**
 
 **Scope** — Post Fiat L1 public Linux releases, devnet-2 and Testnet-1 operations
 
@@ -21,12 +21,12 @@ Replay tests whether the candidate can process the archived chain under its own 
 For the separate **Testnet-1 build**, follow the [r9 install note](#testnet-1-r9-install-note).
 
 The table assigns operator responsibilities. Workflow dependencies define the automated checks.
-All `file:line` references use the [baseline tree](https://github.com/postfiatorg/postfiatl1v2/tree/c845b063211e3fe728813d6d34cfa17b9f028632).
+Except for explicitly linked historical material, `file:line` references use the [baseline tree](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1).
 Dated observations describe those runs only.
 
 ## CI workflows and gates
 
-The baseline records an unprotected `main` and permits author merge. Treat the
+The earlier release policy records an unprotected `main` and permits author merge. Treat the
 checks as the merger's responsibility. GitHub settings cannot be inferred from
 workflow YAML. Request written review of consensus, state transitions, crypto,
 custody, bridge, release and upgrade changes. Fix findings or list them as open
@@ -226,7 +226,7 @@ scripts/release-replay-check release/postfiat-node-linux-x86_64 \
   The candidate applies its own historical receipt and root rules, including
   legacy exceptions. A pass covers only the history exercised. It cannot
   validate a future activation or independently check the verifier itself (`scripts/release-replay-check:338-355`, `crates/node/src/block_replay_wallet.rs:61-65`,
-  `crates/node/src/block_replay_wallet.rs:467-496`, `crates/node/src/block_replay_wallet.rs:2677-2702`, `crates/node/src/block_replay_wallet.rs:2839-2887`).
+  `crates/node/src/block_replay_wallet.rs:520-549`, `crates/node/src/block_replay_wallet.rs:2804-2829`, `crates/node/src/block_replay_wallet.rs:2966-3036`).
 
 | Replay exit | Operator action, per `scripts/release-replay-check:22-39` |
 |---|---|
@@ -408,7 +408,7 @@ postfiat-node upgrade --check --json --manifest-file "$MANIFEST" --binary-file "
 Read the report before applying. For a healthy canary with the reviewed
 defaults, run `postfiat-node upgrade --manifest-file "$MANIFEST" --binary-file "$CANDIDATE"`.
 Noninteractive apply requires `--yes`. Without local inputs the node can fetch
-over HTTPS with at most five HTTPS redirects. The manifest limit is 1 MiB. See `crates/node/src/main_parts/cli_dispatch.rs:1065-1092`,
+over HTTPS with at most five HTTPS redirects. The manifest limit is 1 MiB. See `crates/node/src/main_parts/cli_dispatch.rs:1118-1145`,
 `crates/node/src/release_upgrade.rs:80-90`, `crates/node/src/release_upgrade.rs:1457-1499` and `crates/node/src/release_upgrade.rs:2248-2327`.
 
 | Step | Enforced behavior | Source |
@@ -450,7 +450,7 @@ They sign canonical `new_keyset` under `postfiat-l1-v2/release-keyset-rotation/v
 `postfiat.release_keyset_rotation.v1`, both sets, matching prior ID, changed
 new ID and the installed threshold. It saves a copy suffixed with the old ID,
 atomically writes the new keyset and exits. Coordinate the next start with
-a matching manifest. Publish both keyset hashes (`crates/node/src/main_parts/cli_dispatch.rs:1237-1253`,
+a matching manifest. Publish both keyset hashes (`crates/node/src/main_parts/cli_dispatch.rs:1293-1313`,
 `crates/node/src/release_upgrade.rs:755-845`, `docs/specs/validator-rpc-profiles-v1.md:99-102`).
 
 ## Fleet operations
@@ -473,7 +473,7 @@ Never substitute that for a public manifest digest. The release notes qualify
   `postfiat.deployment_manifest.v2` and checks all six bindings, binary,
   topology and circuit files. The committed fields omit the public key and
   signature. The full manifest requires one trusted ML-DSA-65 publisher (`ops/devnet-2/train-a-r9/stage.sh:15-33`, `ops/devnet-2/train-a-r9/manifest-fields.json:2-35`,
-  `ops/devnet-2/train-a-r9/manifest-fields.json:113-117`, `crates/node/src/batch_snapshot.rs:3499-3595`, `crates/node/src/batch_snapshot.rs:3712-3805`).
+  `ops/devnet-2/train-a-r9/manifest-fields.json:113-117`, `crates/node/src/batch_snapshot.rs:3534-3630`, `crates/node/src/batch_snapshot.rs:3747-3840`).
 - `roll.sh` checks the shipped hash, saves units and runs the staged binary's
   publisher and binding checks before restart. Require two matching process
   hashes, the `--allow-private-action-admission` flag and six identical height, tip and state-root
@@ -520,7 +520,7 @@ cannot transfer to different bytes (`.github/workflows/release-build.yml:35-49`,
    `new-devnet-accounts` included in `--build-features` and all six bindings.
    Verify the publisher, each binding and all four [runtime files](runbooks/signed-deployment-manifest.md#launch-contract)
    (`crates/node/src/main_parts/cli_dispatch_parts/group_05.rs:3112-3139`,
-   `crates/node/src/batch_snapshot.rs:3620-3655`, `crates/node/src/batch_snapshot.rs:3664-3708`, `crates/node/src/batch_snapshot.rs:3712-3805`).
+   `crates/node/src/batch_snapshot.rs:3655-3690`, `crates/node/src/batch_snapshot.rs:3699-3743`, `crates/node/src/batch_snapshot.rs:3747-3840`).
 2. **Fleet operator.** Compare height, tip and state root across all six twice, a few blocks apart.
    Verify each node sees five peers. Back up each host's r8 binary and units.
    For a compatible stage, after guarded preflight and signed backup, advance one host with
@@ -598,3 +598,57 @@ after operators confirm the replacement trust anchors and agree on finalized
 height, tip and state root. Preserve vote records throughout recovery. Keep
 external cryptography, circuit, contract and protocol review and production
 storage qualification as separate release requirements.
+
+## Release decision record
+
+At `db159c4e1`, check three separate statements for the **same artifact
+digest**. Record the revision, target, workflow run, binary SHA-256, signed
+manifest digest, checkpoint and decision for each target. A missing record
+leaves that statement unverified.
+
+| Question | Available evidence | Limit of the evidence |
+| --- | --- | --- |
+| Did the release keys approve these bytes for this chain? | `crates/node/src/release_upgrade.rs` · `ReleaseManifestV3`, `release_manifest_signing_bytes`, `verify_release_manifest_v3` and `verify_installed_release` | A valid threshold says nothing about independent key holders or builder identity. |
+| Did this target execute the qualification workload? | `.github/workflows/release-build.yml` · `node` runs `release-build-info` on each native runner. `replay` uses the x86_64 download. `bundle` depends on both plus lane identity and local chains. | Arm64 startup metadata is weaker evidence than replay. The bundle dependency cannot transfer a replay result to a different binary. |
+| Can another builder reproduce it? | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs` and `scripts/release-assemble` identify inputs and packaging. | A runner label can change. No independent rebuild comparison or signed build provenance is produced by the release job. |
+
+### Acceptance procedure for stronger assurance
+
+This procedure is a qualification target. The installer does not enforce it.
+
+1. Verify the signed release ref against an independent trust root. Resolve
+   its full commit, workflow revision and reviewed build parameters. Check
+   branch and tag protections at release time. A workflow trigger cannot
+   prove either setting.
+2. Pin a builder image by digest for each target. Preserve compiler, linker,
+   libraries, vendored dependency checksums, build flags and any guest images.
+   Supply the same verified revision to both builds. Fail on an unknown
+   revision. Set `SOURCE_DATE_EPOCH` from a declared source timestamp, normalize
+   locale, timezone, file order and ownership, and remap absolute source paths.
+3. Rebuild independently in a fresh, network-isolated environment with a
+   different work directory and clock. Compare unpacked binaries first, then
+   archives. Preserve both hashes and a structural diff on mismatch. Equal
+   source revisions alone cannot resolve a disagreement.
+4. Require builder-signed provenance and verify the policy in the preceding
+   section against each exact subject digest. Bind the independent comparison
+   and target-specific replay result to that digest before signing. Withhold
+   qualification for any missing target. Recheck the installed digest even
+   on the fleet path and after rollback.
+
+For a negative control, substitute a second binary from the same commit but
+with different bytes. A matching revision cannot compensate for a failed
+digest check. The tests `a_manifest_built_from_the_artifacts_and_signed_by_two_is_a_release`,
+`the_pre_start_check_ties_the_running_binary_to_a_signed_manifest` and
+`the_installed_manifest_follows_the_binary_forward_and_back` in
+`crates/node/src/release_upgrade.rs` cover the local artifact lifecycle.
+They supply no build-platform attestation.
+
+## Appendix: Academic Literature & Standards
+
+1. [SLSA: Supply-chain Levels for Software Artifacts (v1.2)](https://slsa.dev/spec/v1.2/) — OpenSSF / SLSA Community (2025).
+2. [Reproducible Builds: Verifiable Paths from Source to Binary](https://reproducible-builds.org/docs/) — Reproducible Builds Project (2024).
+
+| Paper invariant | Post Fiat design | Code location | Honest gap |
+| --- | --- | --- | --- |
+| [1] Provenance identifies the builder, inputs, invocation and output subject | Separate release approval from build identity and verify both against a digest | `.github/workflows/release-build.yml` and `verify_release_manifest_v3` | No platform-signed provenance or verified higher Build level |
+| [2] Independent parties can reproduce identical bytes from declared inputs | Pin dependencies, compare per-target binaries and isolate archive variation | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs`, `scripts/release-assemble` | Environment capture and independent byte comparison remain qualification work |
