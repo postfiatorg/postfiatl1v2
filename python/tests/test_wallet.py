@@ -5307,6 +5307,7 @@ class FastPayFlowTests(unittest.TestCase):
         connect.assert_called_once_with(
             "ws://127.0.0.1:8080",
             origin="https://wallet.example.test",
+            additional_headers={"Authorization": "Bearer test-session-token"},
             open_timeout=client.timeout_seconds,
             close_timeout=client.timeout_seconds,
             max_size=client.response_byte_cap,
