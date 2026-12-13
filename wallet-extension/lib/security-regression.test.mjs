@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { vaultTests } from './vault-test-cases.mjs';
 import { webcrypto } from 'node:crypto';
 
 import {
   KeyStore,
   MIN_PASSPHRASE_LENGTH,
-  PBKDF2_ITERATIONS,
+  keystore,
 } from './keystore.js';
 import { assertTransferQuoteMatchesIntent } from './tx-builder.js';
 
@@ -45,7 +46,7 @@ test('extension creates only strengthened vaults and retains legacy read compati
   const vaultUnlockInput = 'x'.repeat(MIN_PASSPHRASE_LENGTH);
   const seed = '12'.repeat(32);
   const current = await store.encrypt(seed, vaultUnlockInput);
-  assert.equal(current.iterations, PBKDF2_ITERATIONS);
+  assert.equal(current.kdf, 'argon2id');
   assert.equal(await store.decrypt(current, vaultUnlockInput), seed);
 
   const enc = new TextEncoder();
@@ -76,4 +77,9 @@ test('extension creates only strengthened vaults and retains legacy read compati
     () => store.decrypt({ ...legacy, iterations: 1 }, 'old-pass'),
     /Unsupported encrypted vault KDF parameters/,
   );
+});
+
+vaultTests({
+  encrypt: keystore.encrypt, decrypt: keystore.decrypt, upgrade: keystore.upgrade,
+  metadata: { address: 'pf' + 'ab'.repeat(20), chainId: 'fixture', accountIndex: 17 },
 });

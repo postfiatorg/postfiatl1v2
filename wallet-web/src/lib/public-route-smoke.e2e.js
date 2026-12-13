@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createRequire } from 'node:module';
 
+import { legacyBlob } from '../../../wallet-extension/lib/vault-test-cases.mjs';
 import { chromium } from 'playwright';
 
 // Reuse the ws build already installed for wallet-proxy (no new dependency).
@@ -488,7 +489,7 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     assert.deepEqual([native.to, native.amount, native.fee], [A666_ISSUER, 1_000_001, 7]);
 
     // Import into an occupied browser profile. Preserve its vault on a bad file.
-    const file = await page.evaluate(async () => {
+    const readVault = () => page.evaluate(async () => {
       const db = await new Promise(resolve => {
         const open = indexedDB.open('postfiat-wallet');
         open.onsuccess = () => resolve(open.result);
@@ -500,13 +501,15 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
       db.close();
       return { vault: row.vault, metadata: row.metadata };
     });
+    const file = await readVault();
+    assert.equal(file.vault.kdf, 'argon2id');
     const original = file.metadata.address;
-    const importFile = async metadata => {
+    const importFile = async (metadata, vault = file.vault) => {
       await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Settings' }).click();
       page.once('dialog', dialog => dialog.accept());
       await page.locator('input[type=file]').setInputFiles({
         name: 'fixture.json', mimeType: 'application/json',
-        buffer: Buffer.from(JSON.stringify({ ...file, metadata })),
+        buffer: Buffer.from(JSON.stringify({ vault, metadata })),
       });
       await page.getByRole('button', { name: 'Unlock', exact: true }).waitFor();
       await page.getByPlaceholder('Passphrase', { exact: true }).fill(passphrase);
@@ -520,9 +523,47 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     const legacy = 'postfiat-wan-devnet';
     const legacyAddress = wasm.wallet_address_from_seed(legacy, seed, 0);
-    await importFile({ ...file.metadata, chain_id: legacy, address: legacyAddress });
+    await importFile({ ...file.metadata, chain_id: legacy, address: legacyAddress },
+      legacyBlob(seed, passphrase, 310000));
     await page.locator('.pf-shell').waitFor();
+    const migrated = await readVault();
+    assert.equal(migrated.vault.kdf, 'argon2id');
+    assert.equal(migrated.vault.chain_id, legacy);
     assert.equal(await walletAddressFromIndexedDb(page), legacyAddress, 'restore preserves the original domain');
+
+    // Exercise in-place v1 migration as well as staged file restore.
+    await page.evaluate(async row => {
+      const open = indexedDB.open('postfiat-wallet');
+      const db = await new Promise(resolve => { open.onsuccess = () => resolve(open.result); });
+      const tx = db.transaction('vaults', 'readwrite');
+      tx.objectStore('vaults').put({ accountId: 'default', ...row });
+      await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+      db.close();
+    }, { vault: legacyBlob(seed, passphrase, 310000), metadata: migrated.metadata });
+    async function reopen(password) {
+      await page.reload();
+      await page.getByPlaceholder('Passphrase', { exact: true }).fill(password);
+      await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await page.locator('.pf-shell').waitFor();
+    }
+    await reopen(passphrase);
+    const upgraded = await readVault();
+    assert.equal(upgraded.vault.kdf, 'argon2id');
+    assert.equal(upgraded.vault.address, legacyAddress);
+    const rotated = randomBytes(24).toString('hex');
+    await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Settings' }).click();
+    await page.getByPlaceholder('New passphrase (min 10 chars)').fill(rotated);
+    await page.getByPlaceholder('Confirm new passphrase').fill(rotated);
+    await page.getByRole('button', { name: 'Change passphrase', exact: true }).click();
+    await page.getByText(/Wallet passphrase changed/).waitFor();
+    await reopen(rotated);
+    const updated = await readVault();
+    assert.equal(updated.vault.kdf, 'argon2id');
+    assert.notEqual(updated.vault.salt, upgraded.vault.salt);
+    assert.equal(updated.vault.address, legacyAddress);
   } finally {
     if (context) await context.close();
     if (proxy) await terminate(proxy.child);

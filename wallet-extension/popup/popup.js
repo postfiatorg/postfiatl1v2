@@ -1,6 +1,6 @@
 import { assertNetwork, walletApi, hasAcceptedReceipt, snapshotQuote, submittedId } from '../lib/reviewed-signing.js';
 import { RpcClient } from '../lib/rpc-client.js';
-import { MIN_PASSPHRASE_LENGTH, keystore, vaultIterations } from '../lib/keystore.js';
+import { MIN_PASSPHRASE_LENGTH, keystore, sanitizeVault } from '../lib/keystore.js';
 import { assertTransferQuoteMatchesIntent } from '../lib/tx-builder.js';
 import { displayAddress, parseAddress } from '../lib/address.js';
 import {
@@ -159,8 +159,26 @@ async function loadBalance() {
   }
 }
 
+// Each derivation owns a 64 MiB matrix. Prevent repeated clicks from starting
+// concurrent workers or racing two writes to the single wallet slot.
+function onVaultAction(id, action) {
+  const button = document.getElementById(id);
+  const controls = ['createBtn', 'importBtn', 'unlockBtn'].map(name => document.getElementById(name));
+  button.addEventListener('click', async () => {
+    if (button.disabled) return;
+    for (const control of controls) control.disabled = true;
+    try {
+      await action();
+    } catch (error) {
+      alert(error.message || 'Wallet operation failed');
+    } finally {
+      for (const control of controls) control.disabled = false;
+    }
+  });
+}
+
 // --- Create wallet ---
-document.getElementById('createBtn').addEventListener('click', async () => {
+onVaultAction('createBtn', async () => {
   // Prevent creating if a wallet already exists
   const existing = await keystore.loadWallet();
   if (existing) {
@@ -192,8 +210,9 @@ document.getElementById('createBtn').addEventListener('click', async () => {
   const backupJson = pendingBackupJson;
   const address = wasmMod.wallet_address_from_seed(CURRENT_CHAIN_ID, seed, 0);
 
-  const blob = await keystore.encrypt(seed, pass);
-  await keystore.saveWallet(blob, { address, accountIndex: 0, chainId: CURRENT_CHAIN_ID });
+  const metadata = { address, accountIndex: 0, chainId: CURRENT_CHAIN_ID };
+  const blob = await keystore.encrypt(seed, pass, metadata);
+  await keystore.saveWallet(blob, metadata);
 
   currentBackup = backupJson;
   walletAddress = address;
@@ -212,7 +231,7 @@ document.getElementById('createBtn').addEventListener('click', async () => {
 });
 
 // --- Import wallet ---
-document.getElementById('importBtn').addEventListener('click', async () => {
+onVaultAction('importBtn', async () => {
   // Prevent importing if a wallet already exists
   const existing = await keystore.loadWallet();
   if (existing) {
@@ -232,8 +251,9 @@ document.getElementById('importBtn').addEventListener('click', async () => {
   await initWasm();
   const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
 
-  const blob = await keystore.encrypt(seed, pass);
-  await keystore.saveWallet(blob, { address: result.address, accountIndex: 0, chainId: CURRENT_CHAIN_ID });
+  const metadata = { address: result.address, accountIndex: 0, chainId: CURRENT_CHAIN_ID };
+  const blob = await keystore.encrypt(seed, pass, metadata);
+  await keystore.saveWallet(blob, metadata);
 
   currentBackup = result.backup_json;
   walletAddress = result.address;
@@ -274,7 +294,7 @@ function deriveStoredWallet(seed, metadata) {
 }
 
 // --- Unlock ---
-document.getElementById('unlockBtn').addEventListener('click', async () => {
+onVaultAction('unlockBtn', async () => {
   const pass = document.getElementById('unlockPass').value;
   if (!pass) {
     document.getElementById('unlockError').textContent = 'Enter your passphrase';
@@ -287,12 +307,19 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
     return;
   }
   try {
-    const seed = await keystore.decrypt(wallet.blob, pass);
+    const seed = await keystore.decrypt(wallet.blob, pass, wallet.metadata);
     await initWasm();
     const { domain, result } = deriveStoredWallet(seed, wallet.metadata);
     if (candidate !== pendingImport) return;
-    if (candidate) {
-      await keystore.saveWallet(candidate.blob, { ...candidate.metadata, chainId: domain });
+    if (candidate || wallet.blob.version !== 2) {
+      const metadata = { ...wallet.metadata, chainId: domain };
+      if (wallet.metadata.chainId !== domain) delete metadata.genesisHash;
+      const blob = await keystore.upgrade(wallet.blob, seed, pass, metadata);
+      if (!candidate && (await keystore.loadWallet())?.blob.ciphertext !== wallet.blob.ciphertext) {
+        throw new Error('Wallet changed during upgrade');
+      }
+      if (candidate !== pendingImport) return;
+      await keystore.saveWallet(blob, metadata);
       pendingImport = null;
     }
     currentBackup = result.backup_json;
@@ -634,15 +661,10 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
       error.textContent = 'Invalid address in backup';
       return;
     }
-    const iterations = vaultIterations(data.blob);
+    const cleanBlob = sanitizeVault(data.blob);
     const index = accountIndex(data.metadata);
     if (Object.hasOwn(data.metadata, 'chainId') && !validDomain(data.metadata.chainId)) {
       throw new Error('Invalid backup chain ID');
-    }
-    for (const [field, size] of [['salt', 16], ['iv', 12], ['ciphertext', 80]]) {
-      if (typeof data.blob[field] !== 'string' || atob(data.blob[field]).length !== size) {
-        throw new Error('Invalid encrypted backup ' + field);
-      }
     }
     // Warn if a wallet already exists
     const existing = await keystore.loadWallet();
@@ -650,12 +672,6 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
       return;
     }
     // Only store known fields — don't blindly persist unknown keys
-    const cleanBlob = {
-      salt: data.blob.salt,
-      iv: data.blob.iv,
-      ciphertext: data.blob.ciphertext,
-      ...(Object.hasOwn(data.blob, 'iterations') ? { iterations } : {}),
-    };
     const cleanMeta = {
       address: data.metadata.address,
       accountIndex: index,

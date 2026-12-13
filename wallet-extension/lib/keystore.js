@@ -1,10 +1,19 @@
-// Encrypted key store using Web Crypto API + chrome.storage.local.
-
+// Shared browser vault format. Only KeyStore's storage methods depend on Chrome.
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const LEGACY_PBKDF2_ITERATIONS = 100000;
 export const PBKDF2_ITERATIONS = 310000;
 export const MIN_PASSPHRASE_LENGTH = 10;
+
+// RFC 9106 §4, second recommended profile. No cost is chosen by an importer.
+const PROFILE = Object.freeze({
+  version: 2, kdf: 'argon2id', v: 19, m: 65536, t: 3, p: 4, dkLen: 32,
+});
+const encoder = new TextEncoder();
+const base64 = bytes => btoa(String.fromCharCode(...bytes));
+const payloadFields = ['salt', 'iv', 'ciphertext'];
+const legacyFields = [...payloadFields, 'version', 'kdf', 'iterations'];
+const v2Fields = [...payloadFields, ...Object.keys(PROFILE), 'chain_id', 'account_index', 'address'];
 
 export function validateNewPassphrase(passphrase) {
   if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE_LENGTH) {
@@ -12,76 +21,196 @@ export function validateNewPassphrase(passphrase) {
   }
 }
 
+function invalidParameters() {
+  throw new Error('Unsupported encrypted vault KDF parameters');
+}
+
 export function vaultIterations(blob) {
   const iterations = Object.hasOwn(blob, 'iterations') ? blob.iterations : LEGACY_PBKDF2_ITERATIONS;
-  if (![LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS].includes(iterations)) {
-    throw new Error('Unsupported encrypted vault KDF parameters');
-  }
+  if (![LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS].includes(iterations)) invalidParameters();
   return iterations;
 }
 
-export class KeyStore {
-  async encrypt(masterSeedHex, passphrase) {
-    validateNewPassphrase(passphrase);
-    const enc = new TextEncoder();
-    const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
-    const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+function decode(value, length) {
+  if (typeof value !== 'string' || value.length !== Math.ceil(length / 3) * 4) {
+    throw new Error('Invalid encrypted blob');
+  }
+  const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  if (bytes.length !== length || base64(bytes) !== value) throw new Error('Invalid encrypted blob');
+  return bytes;
+}
 
-    const keyMaterial = await crypto.subtle.importKey(
-      'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
-    );
-    const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-      keyMaterial,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt']
-    );
+function identity(metadata) {
+  // Low-level seed-only callers have no account. UI callers always supply one.
+  if (metadata === undefined) return { chain_id: null, account_index: null, address: null };
+  const { chain_id, account_index = 0, address } = metadata;
+  if (typeof chain_id !== 'string' || !chain_id || chain_id !== chain_id.trim() ||
+      /\p{Cc}/u.test(chain_id) || encoder.encode(chain_id).length > 256 ||
+      !Number.isInteger(account_index) || account_index < 0 || account_index > 0xffffffff ||
+      typeof address !== 'string' || !/^pf[0-9a-f]{40}$/.test(address)) {
+    throw new Error('Invalid encrypted vault identity');
+  }
+  return { chain_id, account_index, address };
+}
 
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      key,
-      enc.encode(masterSeedHex)
-    );
+function validateVault(blob) {
+  if (!blob || typeof blob !== 'object' || Array.isArray(blob)) throw new Error('Invalid encrypted blob');
+  if (blob.version === 2) {
+    if (Object.entries(PROFILE).some(([name, value]) => blob[name] !== value) ||
+        Object.keys(blob).some(name => !v2Fields.includes(name)) ||
+        v2Fields.some(name => !Object.hasOwn(blob, name))) invalidParameters();
+    if (blob.chain_id !== null || blob.account_index !== null || blob.address !== null) identity(blob);
+  } else {
+    if (Object.keys(blob).some(name => !legacyFields.includes(name)) ||
+        (Object.hasOwn(blob, 'version') && blob.version !== 1) ||
+        (Object.hasOwn(blob, 'kdf') && blob.kdf !== 'pbkdf2')) invalidParameters();
+    vaultIterations(blob);
+  }
+  return {
+    salt: decode(blob.salt, SALT_BYTES), iv: decode(blob.iv, IV_BYTES),
+    ciphertext: decode(blob.ciphertext, 80),
+  };
+}
 
-    return {
-      salt: btoa(String.fromCharCode(...salt)),
-      iv: btoa(String.fromCharCode(...iv)),
-      ciphertext: btoa(String.fromCharCode(...new Uint8Array(ciphertext))),
-      iterations: PBKDF2_ITERATIONS
-    };
+export function sanitizeVault(blob) {
+  validateVault(blob);
+  const fields = blob.version === 2 ? v2Fields : legacyFields;
+  return Object.fromEntries(fields.filter(name => Object.hasOwn(blob, name)).map(name => [name, blob[name]]));
+}
+
+function header({ chain_id, account_index, address, salt, iv }) {
+  return encoder.encode(JSON.stringify({
+    ...PROFILE, chain_id, account_index, address, salt, iv,
+  }));
+}
+
+async function deriveBytes(password, salt, options) {
+  if (typeof Worker === 'undefined' && typeof window === 'undefined') {
+    // Node test/CLI path uses the exact module shipped in the browser worker.
+    const { argon2id } = await import('./noble-argon2id.js');
+    return argon2id(password, salt, options);
+  }
+  const worker = new Worker(new URL('./vault-worker.js', import.meta.url), { type: 'module' });
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = worker.onmessageerror = () => reject(new Error('Vault key derivation failed'));
+      worker.postMessage({ password, salt, options }, [password.buffer]);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
+async function vaultKey(passphrase, salt, additionalData, usage) {
+  const password = encoder.encode(passphrase);
+  const { m, t, p, dkLen, v } = PROFILE;
+  let raw;
+  try {
+    raw = await deriveBytes(password, salt, {
+      m, t, p, dkLen, version: v, maxmem: m * 1024, personalization: additionalData,
+    });
+    return await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [usage]);
+  } finally {
+    if (password.byteLength) password.fill(0);
+    raw?.fill(0);
+  }
+}
+
+export async function encryptSeed(seed, passphrase, metadata) {
+  if (typeof seed !== 'string' || !/^[0-9a-fA-F]{64}$/.test(seed)) throw new Error('Invalid master seed');
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const blob = { ...PROFILE, ...identity(metadata), salt: base64(salt), iv: base64(iv) };
+  const additionalData = header(blob);
+  const key = await vaultKey(passphrase, salt, additionalData, 'encrypt');
+  const plaintext = encoder.encode(seed);
+  try {
+    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, key, plaintext);
+    return { ...blob, ciphertext: base64(new Uint8Array(ciphertext)) };
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+async function openSeed(key, algorithm, ciphertext) {
+  const bytes = new Uint8Array(await crypto.subtle.decrypt(algorithm, key, ciphertext));
+  try {
+    return new TextDecoder().decode(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+export async function decryptSeed(blob, passphrase, metadata, { legacyWeb = false } = {}) {
+  const { salt, iv, ciphertext } = validateVault(blob);
+  if (blob.version === 2) {
+    if (metadata !== undefined) {
+      const expected = identity(metadata);
+      if (Object.keys(expected).some(name => expected[name] !== blob[name])) {
+        throw new Error('Address mismatch — check your backup and signing domain');
+      }
+    }
+    const additionalData = header(blob);
+    const key = await vaultKey(passphrase, salt, additionalData, 'decrypt');
+    return openSeed(key, { name: 'AES-GCM', iv, additionalData }, ciphertext);
   }
 
-  async decrypt(blob, passphrase) {
-    if (!blob || !blob.salt || !blob.iv || !blob.ciphertext) {
-      throw new Error('Invalid encrypted blob');
-    }
-    const enc = new TextEncoder();
-    const iterations = vaultIterations(blob);
-    const salt = Uint8Array.from(atob(blob.salt), c => c.charCodeAt(0));
-    const iv = Uint8Array.from(atob(blob.iv), c => c.charCodeAt(0));
-    const ciphertext = Uint8Array.from(atob(blob.ciphertext), c => c.charCodeAt(0));
-
-    const keyMaterial = await crypto.subtle.importKey(
-      'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
+  const password = encoder.encode(passphrase);
+  let material;
+  try {
+    material = await crypto.subtle.importKey('raw', password, 'PBKDF2', false, ['deriveKey']);
+  } finally {
+    password.fill(0);
+  }
+  async function decryptWith(iterations) {
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+      material, { name: 'AES-GCM', length: 256 }, false, ['decrypt'],
     );
-    async function decryptWith(count) {
-      const key = await crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt, iterations: count, hash: 'SHA-256' },
-        keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
-      );
-      const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
-      return new TextDecoder().decode(plaintext);
-    }
+    return openSeed(key, { name: 'AES-GCM', iv }, ciphertext);
+  }
+  if (legacyWeb) {
+    if (Object.hasOwn(blob, 'iterations') && blob.iterations !== PBKDF2_ITERATIONS) invalidParameters();
+    return decryptWith(PBKDF2_ITERATIONS);
+  }
+  try {
+    return await decryptWith(vaultIterations(blob));
+  } catch (error) {
+    // Some extension imports stripped the 310k count. Only an absent field is ambiguous.
+    if (Object.hasOwn(blob, 'iterations') || error.name !== 'OperationError') throw error;
+    return decryptWith(PBKDF2_ITERATIONS);
+  }
+}
 
-    try {
-      return await decryptWith(iterations);
-    } catch (error) {
-      // Earlier imports stripped the count from some current-format vaults.
-      // Only an absent field is ambiguous. AES-GCM authenticates each attempt.
-      if (Object.hasOwn(blob, 'iterations') || error.name !== 'OperationError') throw error;
-      return decryptWith(PBKDF2_ITERATIONS);
-    }
+// Called only after authenticated unlock and address verification. Retain even
+// short legacy passwords. Reopen the replacement before touching persistent state.
+export async function upgradeVault(blob, seed, passphrase, metadata) {
+  if (blob.version === 2) return blob;
+  const replacement = await encryptSeed(seed, passphrase, metadata);
+  if (await decryptSeed(replacement, passphrase, metadata) !== seed) {
+    throw new Error('Vault upgrade verification failed');
+  }
+  return replacement;
+}
+
+function extensionIdentity(metadata) {
+  if (metadata === undefined) return undefined;
+  return { address: metadata.address, chain_id: metadata.chainId, account_index: metadata.accountIndex };
+}
+
+export class KeyStore {
+  async encrypt(seed, passphrase, metadata) {
+    validateNewPassphrase(passphrase);
+    return encryptSeed(seed, passphrase, extensionIdentity(metadata));
+  }
+
+  async decrypt(blob, passphrase, metadata) {
+    return decryptSeed(blob, passphrase, extensionIdentity(metadata));
+  }
+
+  async upgrade(blob, seed, passphrase, metadata) {
+    return upgradeVault(blob, seed, passphrase, extensionIdentity(metadata));
   }
 
   async saveWallet(blob, metadata) {

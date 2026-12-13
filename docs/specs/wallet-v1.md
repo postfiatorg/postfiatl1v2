@@ -1,6 +1,6 @@
 # Wallet Specification v1 (web, extension, WASM)
 
-**Source pin** · `public/main` at `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. All line references use this tree. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
+**Source pin** · `public/main` at `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. Historical line references use this tree. The vault v2 sections describe the current source and name the relevant functions. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
 
 ## 1. Scope and guarantees
 
@@ -30,9 +30,9 @@ An atom is the integer unit. One PFT is 1,000,000 atoms. `MAX_SAFE = 2^53 − 1`
 | R2 | Derive the v1 ML-DSA-65 key from the master seed, chain ID and unsigned 32-bit account index using §3.1. Creation and hex restore use index zero. File restore can supply another index. | SDK, both UIs |
 | R3 | A v1 address is `pf` followed by the first 20 bytes of `H("postfiat.address.v1", pk)` in lowercase hex. Option D uses a distinct 32-byte address (§3.5). | Provider |
 | R4 | Require the eight v1 fields in §3.1. Normalize seed hex on construction and require canonical lowercase on backup validation. Extra JSON properties are ignored. | SDK |
-| R5 | Encrypt the UTF-8 hex seed with a non-extractable AES-256-GCM key derived by Web Crypto PBKDF2-HMAC-SHA-256. New writes use 310,000 iterations, fresh 16-byte salt and fresh 12-byte IV. | Both UIs |
+| R5 | Write only v2 vaults. Derive a 32-byte key with Argon2id v19, 65,536 KiB, three passes and four lanes. Use a fresh 16-byte salt and 12-byte IV. Authenticate the header in both Argon2id and AES-256-GCM (§4). | Both UIs |
 | R6 | Creation, seed restore and web password change require at least ten JS string units. This minimum is a UI/write policy. | Both UIs |
-| R7 | Web always uses 310,000. Extension accepts explicit numeric 100,000 or 310,000 only. An absent count tries 100,000 first and retries 310,000 only on `OperationError`. Explicit `null` fails. | Both UIs |
+| R7 | Validate the exact v2 profile before derivation. Never retry v2 as PBKDF2. Read v1 only with the historical counts in §4 and upgrade after authenticated unlock and address verification (§13). | Both UIs |
 | R8 | Stage a file import until decryption and derived-address equality succeed. Validate the index and preserve the matching derivation domain. The two search orders differ (§4). | Both UIs |
 | R9 | Keep unlocked secrets in the web module or popup. Clear references on lock. Web idle leases defer auto-lock. The extension worker receives the address only. | Both UIs |
 | R10 | Inspect web RPC parameters and selected HTTP bodies for forbidden custody fields and registered secrets, recursively including JSON strings. Refuse over-depth inspection and oversized JSON-like strings. | Web |
@@ -64,9 +64,9 @@ Locations identify the implementation and the assertions to inspect. A source in
 | R2 | `crates/rpc_sdk/src/wallet_sdk.rs:1916-1965`, `crates/crypto_provider/src/signature.rs:727-754` | `crates/rpc_sdk/src/response_validation_tests.rs:5601-5716` checks backup, scheme and signing. `wallet-proxy/test_full_pipeline.js:49-57` checks repeatability. Fixed outputs in §3.2. |
 | R3 | `crates/crypto_provider/src/lib.rs:241-256`, `crates/crypto_provider/src/address.rs:27-36,232,242,271,303,386,437-491` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418` checks identity. `crates/rpc_sdk/src/root_accounts.rs:973-1004` pins both root address hashes. |
 | R4 | `crates/rpc_sdk/src/protocol_requests.rs:293-296,2671-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:169-190,1865-1913,1967-1985` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418,5665-5730` covers normalization, scheme rejection and redaction. W13 tracks remaining negatives. |
-| R5 | `wallet-web/src/lib/vault.js:9-12,243-306`, `wallet-extension/lib/keystore.js:3-84` | `wallet-web/src/lib/vault.test.js:102` checks unavailable Web Crypto. `wallet-web/src/lib/public-route-smoke.e2e.js:379-390` and `wallet-extension/lib/popup-wallet.test.mjs:60-74` cover unlock. |
+| R5 | `wallet-extension/lib/keystore.js` · `encryptSeed`, `vaultKey` and `wallet-web/src/lib/vault.js` · `encryptVault` | Both Node suites run `wallet-extension/lib/vault-test-cases.mjs`, including RFC 9106 §5.3 and a full-cost fixture. |
 | R6 | `wallet-web/src/components/Onboard.jsx:97-108`, `wallet-web/src/App.jsx:418-429`, `wallet-extension/lib/keystore.js:9-26` | `wallet-extension/lib/security-regression.test.mjs:38` checks write policy. Web minimum remains a source check here. |
-| R7 | `wallet-extension/lib/keystore.js:15-20,55-84`, `wallet-extension/popup/popup.js:637-658` | `wallet-extension/lib/popup-wallet.test.mjs:60-74,94-119` checks count retention, stripped files and invalid counts. |
+| R7 | `wallet-extension/lib/keystore.js` · `validateVault`, `decryptSeed`, `upgradeVault` | `wallet-extension/lib/popup-wallet.test.mjs` and `wallet-web/src/lib/public-route-smoke.e2e.js` exercise migration through the UIs. |
 | R8 | `wallet-web/src/App.jsx:377-405,476-486`, `wallet-extension/popup/popup.js:252-310,617-672` | `wallet-web/src/lib/public-route-smoke.e2e.js:490-525` and `wallet-extension/lib/popup-wallet.test.mjs:75-93,166-194,210-224,265-276` cover mismatch, original domain and staged replacement. |
 | R9 | `wallet-web/src/lib/vault.js:137-204,400`, `wallet-extension/popup/popup.js:15-43`, `wallet-extension/background.js:25-77` | `wallet-web/src/lib/vault.test.js:133,151` checks lease and restart. `wallet-proxy/test_security.js:516-562` inspects worker source. |
 | R10 | `wallet-web/src/lib/custody-boundary.js:6-7,125`, `wallet-web/src/lib/rpc-client.js:496` and §6 | `wallet-web/src/lib/custody-boundary.test.js:13-65`, `wallet-web/src/lib/rpc-client.test.js:175` cover nested fields, active seed, lock and pre-socket refusal. |
@@ -129,7 +129,7 @@ The reference is [NIST FIPS 204 Final, 13 August 2024](https://csrc.nist.gov/pub
 
 The provider uses the workspace **`fips204` 0.4.6** fork. A second registry 0.4.6 entry supplies the provider's test reference. The root profile enables the patched **`fips205` 0.5.0**. These are the algorithm implementations behind the provider names (`Cargo.toml:74,92`, `Cargo.lock:1551-1581`, `crates/crypto_provider/Cargo.toml:14-17,25-32`, `crates/crypto_provider/src/signature.rs:20-35`).
 
-The lockfile also lists `fips203` 0.4.3 (`Cargo.lock:1539-1540`). A package-name search of the same lockfile finds no `ml-dsa`, `slh-dsa`, `argon2` or `pbkdf2` package. The mnemonic loop is local Rust (§3.4) and the vault uses Web Crypto (§4).
+The lockfile also lists `fips203` 0.4.3 (`Cargo.lock:1539-1540`). A package-name search of the same lockfile finds no `ml-dsa`, `slh-dsa`, `argon2` or `pbkdf2` package. The mnemonic loop is local Rust (§3.4). The vault uses bundled JavaScript Argon2id and Web Crypto AES-GCM (§4).
 
 **Pure, hedged ML-DSA.** Normal signing selects `try_sign(message, context)`. `OsRng` fills a fresh 32-byte `rnd` and propagates failure. Seed-based key generation is reproducible. The separate seeded signature interface supports deterministic fixtures. The wallet does not select HashML-DSA by hashing a transaction ID first (`crates/crypto_provider/src/signature.rs:587-675`, `crates/crypto_provider/src/lib.rs:91-116`, `third_party/fips204/src/traits.rs:150-151`, `third_party/fips204/src/lib.rs:268-292`, `wallet-web/src/wasm/postfiat_wallet_wasm.js:2151`).
 
@@ -195,10 +195,10 @@ The protocol assigns algorithm 2 and sender epoch fields 10 (binding) and 17 (he
 | --- | --- | --- |
 | Storage | IndexedDB `postfiat-wallet`, stores `vaults` and `settings`, default account `default` | `chrome.storage.local` keys `wallet_encrypted` and `wallet_metadata` |
 | Export | `{vault, metadata, exported_at}` | `{blob, metadata}` |
-| New blob | Base64 `salt`, `iv`, `ciphertext` | Same three encodings plus numeric `iterations: 310000` |
+| New blob | v2 header and Base64 `ciphertext` | Same v2 blob |
 | New metadata | `address`, `public_key_hex`, `chain_id`, `created_at` | `address`, `accountIndex`, `chainId` |
 | Unlock candidates in order | Configured chain, legacy chain, recorded `chain_id` | Recorded `chainId`, legacy chain, current chain |
-| Evidence | `wallet-web/src/lib/vault.js:9-13,243-306,308-381`, `wallet-web/src/App.jsx:325-331,359-361,377-405,718-726` | `wallet-extension/lib/keystore.js:24-112`, `wallet-extension/popup/popup.js:193-196,257-305,598-604` |
+| Evidence | `wallet-web/src/lib/vault.js` and `wallet-web/src/App.jsx` · `handleUnlock` | `wallet-extension/lib/keystore.js` and `wallet-extension/popup/popup.js` · `unlockBtn` |
 
 **Create or restore from hex.** Web lowercases trimmed input and asks the user to check the derived address. The popup trims and requires lowercase. Both create flows require a seed preview and saved-seed acknowledgement. A prechecked popup box without a pending seed is reset. The original chain and index are required to reproduce an address (`wallet-web/src/components/Onboard.jsx:18-28,48-60,97-108,168-180,209-221`, `wallet-extension/popup/popup.js:163-211,215-247`).
 
@@ -206,7 +206,22 @@ The protocol assigns algorithm 2 and sender epoch fields 10 (binding) and 17 (he
 
 **Network selection.** Web defaults to `postfiat-wan-devnet-2` and genesis `ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9`, overridable by environment. Protocol is 1. Unlock preserves a legacy address but the web review API still pins the configured network. Signing on the old domain requires a matching configuration. The popup uses the same current defaults independently of RPC status. Other domains require a separately pinned 96-lowercase-hex genesis. Local unlock reuses a pin only for the matching recorded domain. File import omits `genesisHash` from clean metadata, so an imported legacy wallet needs a fresh pin (`wallet-web/src/lib/utils.js:137-156`, `wallet-web/src/App.jsx:384-404`, `wallet-extension/popup/popup.js:17-26,84-96,115-145,305,581-584,659-663`).
 
-**Encryption and lifetime.** R5 uses UTF-8 password bytes. GCM receives the IV without `additionalData`. Neither encrypted envelope carries a KDF algorithm/version identifier. The extension count selects a derivation, with the narrow recovery fallback in R7. Web requires `crypto.subtle`. An unlocked web user can re-encrypt with a new passphrase without entering the old one. Previously exported files keep their original encryption (`wallet-web/src/lib/vault.js:227-306`, `wallet-web/src/App.jsx:418-429`, `wallet-extension/lib/keystore.js:15-84`).
+### 4.1 Vault v2
+
+Serialize the following header as UTF-8 using compact `JSON.stringify` in the displayed property order, regardless of file key order. Replace placeholders with actual values. The blob adds a single `ciphertext` field to this object.
+
+```json
+{"version":2,"kdf":"argon2id","v":19,"m":65536,"t":3,"p":4,"dkLen":32,"chain_id":"<domain>","account_index":0,"address":"<address>","salt":"<base64>","iv":"<base64>"}
+```
+
+- `version` identifies the envelope. `v` identifies Argon2 version 0x13. Memory `m` is in KiB, `t` counts passes, `p` counts lanes and `dkLen` is in bytes. Floors and ceilings coincide with the values above. Reject missing, extra, mistyped or unsupported fields before allocating the memory matrix.
+- Both UIs bind the signing domain, unsigned 32-bit account index and address. The popup maps `chainId` and `accountIndex` to the common header. The low-level seed-only API uses three nulls when no account was supplied. UI unlock requires the stored identity to agree with the header. Timestamps, optional genesis pins and other outer metadata are outside the header.
+- Encode the password with `TextEncoder` (UTF-8, no normalization). Use the decoded salt and the header as Argon2id associated data X. The optional secret K is empty. Import the result as a non-extractable AES-256-GCM key. Encrypt the 64 UTF-8 seed hex digits with the decoded IV and the same header as GCM additional data. Append the 16-byte tag to the ciphertext. Encode salt, IV and the resulting 80 bytes with standard padded Base64.
+- Web passphrase changes require an unlocked seed and generate fresh v2 encryption. Existing exported files keep their original password and KDF. Export a new backup after migration.
+
+### 4.2 Legacy reads and lifetime
+
+V1 uses Web Crypto PBKDF2-HMAC-SHA-256 and AES-256-GCM without additional data. The original fields are `salt`, `iv`, `ciphertext` and an optional numeric `iterations`. Readers also accept explicit `version: 1` and `kdf: "pbkdf2"`. Web uses 310,000. Extension accepts 100,000 or 310,000. Only when the count is absent does the extension try 100,000 and then 310,000 on an authentication error to recover older stripped imports. Explicit null or unsupported counts fail. V2 authentication failure ends the attempt.
 
 Web defaults to 15 minutes idle. A lease suppresses idle locking until the last release starts a fresh interval. The worker's timer only clears its own state. Reopening a popup requires unlocking again. Failed popup account reads show `Unavailable` or `?` and failed history reads differ from an empty history (`wallet-web/src/lib/vault.js:133-204,400`, `wallet-extension/background.js:25-32,48-72`, `wallet-extension/popup/popup.js:55-63,98-104,148-159,504-519`).
 
@@ -307,11 +322,11 @@ The Final profile, context frame, randomized signing and known answers are speci
 
 ### 8.2 RFC 9106 — password stretching
 
-**The vault uses PBKDF2 today.** Native asynchronous Web Crypto avoids shipping another KDF dependency or allocating a large WASM memory matrix for each unlock. Native implementations can use platform acceleration. No hardware acceleration or latency bound is assumed. The concrete cost is lack of memory hardness. A copied encrypted file permits offline password guesses and the ten-unit minimum supplies no entropy guarantee (R5–R7, §4).
+Both clients use the [RFC 9106 §4 second recommended profile](https://www.rfc-editor.org/rfc/rfc9106.html#section-4) for memory-constrained environments. A dedicated module worker schedules four lanes serially without shared memory. Node runs the same bundled `@noble/hashes` 2.4.0 implementation directly. Rebuild the MIT-licensed subset with `node wallet-web/scripts/bundle-vault-argon2.mjs` after `npm ci` in both `wallet-proxy` and `wallet-web`. The extension needs no install or remote scripts.
 
-[RFC 9106 sections 4 and 7.4](https://www.rfc-editor.org/rfc/rfc9106.html#section-4) recommends Argon2id v19 with 2 GiB and one pass first, or 64 MiB, three passes, four lanes, a 16-byte salt and 32-byte tag for smaller memory budgets. Even the latter can strain mobile tabs or extension workers. A synchronous main-thread implementation risks UI stalls. Four lanes can be scheduled serially. Parallel shared-memory WASM cannot assume [SharedArrayBuffer availability](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/SharedArrayBuffer#security_requirements) without an appropriate secure, cross-origin-isolated context, commonly using COOP and COEP. These are engineering constraints, not measured failures on this wallet.
+Both suites verify the [§5.3 known-answer test](https://www.rfc-editor.org/rfc/rfc9106.html#section-5.3) with 32 KiB, three passes, four lanes, password `01` × 32, salt `02` × 16, secret `03` × 8 and associated data `04` × 12. The expected 32-byte tag is `0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659`. The small memory setting is confined to the primitive test. A separate independent libargon2 and AES-GCM fixture exercises the full 64 MiB profile and exact header.
 
-A migration would need measured memory and unlock-time budgets, explicit KDF/version/cost parameters, authenticated metadata, bounded legacy reads, a wiping policy and [§5.3 known-answer tests](https://www.rfc-editor.org/rfc/rfc9106.html#section-5.3). Argon2 associated data and GCM AAD are distinct options. Neither a versioned Argon2id envelope nor hardware/passkey custody is part of R5. W9 and W28 remain open.
+The library clears its working matrix on normal completion. The worker and caller clear mutable password, key and plaintext buffers they own. JavaScript strings, engine copies and native buffers have no guaranteed erasure. Peak process memory and latency on low-end devices remain uncalibrated. Offline guessing remains possible, particularly for weak passwords and old exports.
 
 ### 8.3 BIP-32 — delegation without curve arithmetic
 
@@ -347,7 +362,7 @@ The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire na
 | W6 | Medium | CLOSED #466 `5b7640b34` | RPC conversion preserves 64-bit integers. | `crates/wallet_wasm/src/lib.rs:162-183,1099-1127` |
 | W7 | Medium | CLOSED #542 `60a06cec3` | English word list, checksum and both NFKD inputs enforced in Rust. | `crates/wallet_wasm/src/unified_kdf.rs:189-218`, `wallet-web/src/lib/wasm-lossless.test.js:205-212,234-242` |
 | W8 | Medium | PARTIAL #542 `60a06cec3` | Reviewed browser paths **CLOSED**. Direct legacy transfer signing compares chain ID but only validates genesis syntax and nonzero version. Raw Option D transfer takes its network from the quote. | `wallet-extension/lib/reviewed-signing.js:73-84,95-104`, `crates/rpc_sdk/src/wallet_sdk.rs:79-116,379`, `crates/types/src/transactions_mempool_receipts.rs:41-45`, `crates/wallet_wasm/src/root_account_signing.rs:219-262` |
-| W9 | Medium | OPEN | Incompatible encrypted files, no common versioned KDF descriptor or authenticated metadata. Extension file import discards the optional local genesis pin. | `wallet-web/src/App.jsx:477-484,720`, `wallet-extension/popup/popup.js:623-663`, §4 |
+| W9 | Medium | PARTIAL | Both clients authenticate a common v2 header. Outer file wrappers remain distinct and extension imports omit the optional genesis pin. | §4 |
 | W10 | Medium | PARTIAL #515 `45d575c75` / #665 `cacc851c4` | V1 input-buffer finding **CLOSED**. JS strings, native KDF memory and borrowed Option D inputs remain outside the wipe guarantee. | `crates/wallet_wasm/src/lib.rs:370,1133-1138,1229-1235`, `crates/wallet_wasm/src/root_account_signing.rs:150-176,192-205`, §8.1 |
 | W11 | Low | OPEN | Add Asset rejects trust limits above `MAX_SAFE`. | `wallet-web/src/lib/tx-builder.js:137-162`, `wallet-web/src/lib/tx-builder.test.js:2589` |
 | W12 | Low | CLOSED #466 `5b7640b34` | Own data properties preserve `__proto__`. | `crates/wallet_wasm/src/lib.rs:193-226`, `wallet-web/src/lib/wasm-lossless.test.js:71` |
@@ -366,7 +381,7 @@ The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire na
 | W25 | Low | CLOSED #542 `60a06cec3` | Web keeps literal input through validation. | `wallet-web/src/components/Send.jsx:584`, `wallet-web/src/lib/public-route-smoke.e2e.js:471-478` |
 | W26 | Low | PARTIAL #542 `60a06cec3` | Popup balance/history errors **CLOSED**. Web asset fetch still clears on exception and can leave stale data for an unsuccessful response. | `wallet-extension/popup/popup.js:148-159,505-513`, `wallet-web/src/components/Send.jsx:158-170` |
 | W27 | Low | PARTIAL #542 `60a06cec3` | Memo sequence normalization **CLOSED**. Combined 512-byte error remains unreachable under individual caps totaling 384. | `wallet-extension/lib/reviewed-signing.js:102-108`, `wallet-web/src/lib/wasm-lossless.test.js:299`, `wallet-web/src/lib/tx-builder.js:30-35,118-132` |
-| W28 | High | OPEN | Neither vault is memory-hard. No calibrated Argon2id migration, memory-wiping contract or RFC 9106 §5.3 vector gate for vaults. | `wallet-web/src/lib/vault.js:243-306`, `wallet-extension/lib/keystore.js:24-84`, §8.2 |
+| W28 | High | PARTIAL | Both wallets use Argon2id, verified migration and a §5.3 vector gate. Low-end device calibration and guaranteed memory erasure remain open. | `wallet-extension/lib/keystore.js`, §8.2, §13 |
 | W29 | Medium | OPEN | Self-verification varies across exports. The packaged checks do not provide a runtime trust anchor for the web origin or full external KAT coverage. | `wallet-web/src/lib/wasm-loader.js:10-31`, `scripts/test-public-artifact-policy:85-86`, §3.3 |
 | W30 | Medium | OPEN | Single-account screens, no delegated v1 sub-seed or watch-only manifest. Option D keygen returns both secrets. No standalone revoke operation identified in the Rust control path. | `wallet-web/src/lib/utils.js:152-156`, `wallet-extension/lib/reviewed-signing.js:196-206`, `crates/wallet_wasm/src/root_account_signing.rs:178-186`, §9 |
 | W31 | Medium | OPEN | Unchecksummed hex, no mnemonic account UI, fixed testnet derivation labels and no complete external multilingual vector suite demonstrated. | `wallet-web/src/components/Onboard.jsx:148-161`, `wallet-extension/popup/popup.js:222-236`, `crates/wallet_wasm/src/unified_kdf.rs:33-36,254-276`, §3.4 |
@@ -455,7 +470,7 @@ JS
 | #682 `797bd1040` | Delivery status and preflight through submission, `crates/node/src/lifecycle_queries.rs:1882-1888`, `wallet-web/src/lib/shielded-navswap.js:1367-1505,1601-1638`. |
 | #691 `c845b0632` | Feature-enabled release, byte comparison, recovery test and extension ZIP size check, `scripts/build-wallet-wasm-release:18-36`, `wallet-proxy/test_gate8.js:76-82`. |
 
-## 13. Recovery decisions at `db159c4e1`
+## 13. Recovery and vault migration
 
 Restoring an address, unlocking local storage and authorizing a transaction
 are separate operations. A correct password proves only that a ciphertext
@@ -463,8 +478,8 @@ can be opened with that input.
 
 | Input | Result to check before use | Implementation |
 | --- | --- | --- |
-| Existing web vault | Recover seed, reconstruct address and compare against an independently saved address and chain. | `wallet-web/src/lib/vault.js` · `decryptVault` uses the fixed `PBKDF2_ITERATIONS` value of 310,000. |
-| Existing extension vault | Check the stored iteration count and rederive the address. Preserve the original record through a successful restore. | `wallet-extension/lib/keystore.js` · `vaultIterations` permits 100,000 and 310,000. Missing metadata selects the legacy path. `KeyStore` also handles an unlabelled newer record. |
+| Existing web vault | Check the address and signing chain against an independent record. | `wallet-web/src/App.jsx` · `handleUnlock` and `wallet-web/src/lib/vault.js` · `saveVault` |
+| Existing extension vault | Recover the matching domain before persisting the verified replacement. | `wallet-extension/popup/popup.js` · `deriveStoredWallet` and `wallet-extension/lib/keystore.js` · `upgradeVault` |
 | English mnemonic and passphrase | Confirm the intended derivation version and index. A different passphrase can yield a valid but unintended account. | `crates/wallet_wasm/src/unified_kdf.rs` · `bip39_seed64_from_nfkd`, `derive_ml_dsa_master_seed_from_bip39` and `derive_pq_root_seed_from_bip39`. |
 | Appointed everyday key | Check its current appointment, epoch and limits against authenticated chain state before review. | `crates/wallet_wasm/src/root_account_signing.rs` · `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx`. An everyday key cannot recover its root. |
 
@@ -478,18 +493,11 @@ They cannot turn raw hex into a checksummed backup. A 12-word phrase carries
 128 bits of initial entropy and a 15-word phrase 160. Expanding to a 32-byte
 seed cannot increase that entropy without additional independent input.
 
-### Proposed migration gate
+### Automatic upgrade on unlock
 
-Require a versioned vault with a bounded Argon2id parameter set, random salt
-and fresh IV. Authenticate the canonical version, cost parameters, chain,
-account and derivation profile with the ciphertext. Bound memory, iterations
-and parallelism before any allocation. Unlock the legacy record once, verify
-its address, write a separate new record, reopen it, and compare the derived
-identity before committing the replacement. Abort without losing the old
-record on quota failure, interruption or address mismatch. Reject unknown
-versions and never attempt legacy decryption after a new-format authentication
-failure. Validate against RFC 9106 vectors and measure peak memory and unlock
-time on the least capable supported device.
+1. Authenticate the stored record or staged backup. Derive the address at its account index and find the matching domain. Stop on mismatch.
+2. For v1, re-encrypt the recovered seed with the same password, including older short passwords. Reopen the in-memory v2 candidate and require exact seed equality before writing. A v2 unlock skips re-encryption.
+3. Commit the replacement only after verification. Local web migration checks the prior ciphertext in the IndexedDB write transaction. The popup rechecks local storage before saving the blob and metadata together. Chrome storage has no atomic compare-and-swap. A failed authentication or candidate check leaves the previous record untouched. Keep an independent recovery copy.
 
 For signing, compare the reviewed recipient, asset, amount, fee ceiling,
 domain and sequence against the signing input. Test the packaged module
@@ -508,7 +516,7 @@ a JavaScript reference guarantees memory erasure.
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] Argon2id prices password guesses in memory and time | Both browser vaults currently derive AES keys with PBKDF2 | `wallet-web/src/lib/vault.js:243-299` and `wallet-extension/lib/keystore.js:5-83` | No memory-hard vault or authenticated migration envelope |
+| [1] Argon2id prices password guesses in memory and time | V2 uses the RFC 9106 second recommended profile and authenticates the header | `wallet-extension/lib/keystore.js`, `wallet-web/src/lib/vault.js`, §8.2 | Old exported files retain PBKDF2. Device calibration and guaranteed erasure remain open. |
 | [2] Derivation trees distinguish watching, signing and hardened children | Separate appointed keys by authorization rather than elliptic-curve child derivation | `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx` | No BIP-32 extended public key, watch-only tree or delegated v1 subtree |
 | [3] Checksum entropy and derive the seed from normalized inputs | Support English derivation helpers and fixed versioned inputs | `unified_kdf.rs` · `bip39_seed64_from_nfkd` | Default hex restore has no mnemonic checksum or account discovery |
 | [4] ML-DSA verification applies to exact message bytes, parameter set and context | Separate legacy ML-DSA-65 and appointed ML-DSA-87 paths | `crates/wallet_wasm/src/lib.rs` · `wallet_sign_transfer_fields` and `root_account_signing.rs` · `root_wallet_sign_transfer_fields` | A signature cannot certify review, adequate seed entropy, erasure or module validation |

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { CHAIN_ID, GENESIS_HASH } from '../../wallet-web/src/lib/utils.js';
 import { displayAddress } from './address.js';
+import { legacyBlob } from './vault-test-cases.mjs';
 import { keystore } from './keystore.js';
 import { RpcClient } from './rpc-client.js';
 import * as wasm from '../wasm/postfiat_wallet_wasm.js';
@@ -67,7 +68,11 @@ test('W2 popup export and file import retain KDF parameters and unlock', async t
   stored = {};
   await importBackup(wallet);
   await unlock();
-  assert.equal(stored.wallet_encrypted.iterations, wallet.blob.iterations);
+  assert.equal(wallet.blob.kdf, 'argon2id');
+  assert.deepEqual(stored.wallet_encrypted, wallet.blob);
+  await importBackup({ ...wallet, blob: { ...wallet.blob, unexpected: 'rejected' } });
+  assert.match(element('backupError').textContent, /Unsupported encrypted vault KDF/);
+  assert.deepEqual(stored.wallet_encrypted, wallet.blob);
   assert.equal(element('unlockError').textContent, '');
   assert.equal(messages.at(-1).type, 'unlock');
 });
@@ -84,10 +89,13 @@ test('W3 unlock refuses a stored address that differs from the derived address',
 
 test('W1 unlocking an old-domain vault preserves its original address and identifies its network', async t => {
   await popup(t);
-  await keystore.saveWallet(await keystore.encrypt(seed, pass), { address: derived(legacy), chainId: legacy, accountIndex: 0 });
+  await keystore.saveWallet(legacyBlob(seed, pass, 100000), { address: derived(legacy), chainId: legacy, accountIndex: 0 });
   await unlock();
   assert.deepEqual(messages.at(-1), { type: 'unlock', address: derived(legacy) });
   assert.equal(element('walletAddress').textContent, displayAddress(derived(legacy)));
+  assert.equal(stored.wallet_encrypted.version, 2);
+  assert.equal(stored.wallet_encrypted.chain_id, legacy);
+  assert.equal(await keystore.decrypt(stored.wallet_encrypted, pass), seed);
   assert.match(element('walletNetwork').textContent, /postfiat-wan-devnet\b/);
 });
 
@@ -95,11 +103,13 @@ test('previously stripped current backups still unlock; an explicit unsupported 
   await popup(t);
   await importSeed();
   const backup = await keystore.loadWallet();
-  delete backup.blob.iterations;
+  backup.blob = legacyBlob(seed, pass, 310000);
   await importBackup(backup);
   await unlock();
   assert.deepEqual(messages.at(-1), { type: 'unlock', address: derived(CHAIN_ID) });
   const priorBlob = { ...stored.wallet_encrypted };
+  assert.equal(priorBlob.kdf, 'argon2id');
+  assert.notEqual(priorBlob.ciphertext, backup.blob.ciphertext);
   await importBackup({ ...backup, blob: { ...backup.blob, iterations: 1 } });
   assert.match(element('backupError').textContent, /Unsupported encrypted vault KDF/);
   assert.deepEqual(stored.wallet_encrypted, priorBlob);
@@ -165,7 +175,7 @@ test('W1 and W5 popup signs only an in-domain, within-limit quote', async t => {
 
 test('unlock recovers the address shown before an old popup saved a late RPC chain ID', async t => {
   await popup(t);
-  await keystore.saveWallet(await keystore.encrypt(seed, pass), {
+  await keystore.saveWallet(legacyBlob(seed, pass, 100000), {
     address: derived(legacy), chainId: CHAIN_ID, accountIndex: 0,
   });
   await unlock();
@@ -187,7 +197,7 @@ test('invalid import metadata preserves the current wallet', async t => {
 
 test('a malformed stored domain still unlocks to the original address', async t => {
   await popup(t);
-  await keystore.saveWallet(await keystore.encrypt(seed, pass), { address: derived(legacy), chainId: ' invalid ' });
+  await keystore.saveWallet(legacyBlob(seed, pass, 100000), { address: derived(legacy), chainId: ' invalid ' });
   await unlock();
   assert.deepEqual(messages.at(-1), { type: 'unlock', address: derived(legacy) });
 });
@@ -264,7 +274,7 @@ test('failed balance and history reads remain visibly unavailable', async t => {
 
 test('legacy signing requires an independent genesis pin and retains it on unlock', async t => {
   await popup(t);
-  await keystore.saveWallet(await keystore.encrypt(seed, pass), { address: derived(legacy), chainId: legacy });
+  await keystore.saveWallet(legacyBlob(seed, pass, 100000), { address: derived(legacy), chainId: legacy });
   await unlock();
   assert.match(element('walletNetwork').textContent, /pin required/);
   element('pinGenesis').value = '11'.repeat(48);
@@ -273,4 +283,20 @@ test('legacy signing requires an independent genesis pin and retains it on unloc
   await unlock();
   assert.ok(element('walletNetwork').textContent.includes('11'.repeat(48)));
   assert.equal(stored.wallet_metadata.address, derived(legacy));
+});
+
+test('failed v1 unlock or storage write preserves the local wallet', async t => {
+  await popup(t);
+  const blob = { ...legacyBlob(seed, pass, 100000), iterations: 100000 };
+  await keystore.saveWallet(blob, { address: derived(legacy), chainId: legacy });
+  const old = structuredClone(stored);
+  element('unlockPass').value = 'incorrect';
+  await element('unlockBtn').click();
+  assert.match(element('unlockError').textContent, /Wrong passphrase/);
+  assert.deepEqual(stored, old);
+  t.mock.method(chrome.storage.local, 'set', async () => { throw new Error('quota exceeded'); });
+  await unlock();
+  assert.match(element('unlockError').textContent, /quota exceeded/);
+  assert.deepEqual(stored, old);
+  assert.equal(messages.some(m => m.type === 'unlock'), false);
 });

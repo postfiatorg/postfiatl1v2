@@ -51,7 +51,7 @@ test('unlocked wallet can rotate its browser passphrase without changing custody
   ]);
 
   assert.match(app, /const seed = getDecryptedSeed\(\)/);
-  assert.match(app, /encryptVault\(seed, newPassphrase\)/);
+  assert.match(app, /encryptVault\(seed, newPassphrase, vault\.metadata\)/);
   assert.match(app, /\.\.\.vault\.metadata/);
   assert.match(settings, /does not change the wallet address or recovery seed/);
   assert.match(settings, /Existing backup files still require their original passphrase/);

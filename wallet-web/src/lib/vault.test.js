@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { vaultTests } from '../../../wallet-extension/lib/vault-test-cases.mjs';
 
 import {
   acquireAutoLockLease,
   clearAutoLock,
   defaultRpcEndpoint,
+  decryptVault,
   encryptVault,
+  upgradeVault,
   normalizeRpcEndpoint,
   resetAutoLock,
   setAutoLockMinutes,
@@ -167,4 +170,9 @@ test('money operation cancels an already scheduled idle timer and restarts a ful
     clearAutoLock();
     setAutoLockMinutes(15);
   }
+});
+
+vaultTests({
+  encrypt: encryptVault, decrypt: decryptVault, upgrade: upgradeVault,
+  metadata: { address: 'pf' + 'ab'.repeat(20), chain_id: 'fixture', account_index: 17 },
 });
