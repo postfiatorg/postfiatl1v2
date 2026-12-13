@@ -47,7 +47,7 @@ certificate alone is insufficient. Compact votes and timeout-QC merging have sep
   `crates/types/src/validator_profile.rs:224-225`).
 - **Ordinary registry** (profile absent). Foundation authority rejects Cobalt evidence on registry updates. Cobalt-ratified
   authority requires it for that scope. The shadow service collects and persists signed evidence. Only the ordered admission
-  path can give it authority (`crates/node/src/cobalt_handoff.rs:162-216`,
+  path can give it authority (`crates/node/src/cobalt_handoff.rs` · `verify_governance_authority_batch`,
   `crates/node/src/consensus_artifacts.rs:4388-4405`, `crates/node/src/cobalt_shadow.rs:1570-1618`).
 
 **Safety assumption.** Fix the committee, chain, height and committee epoch. Assume authentic signatures, collision-resistant
@@ -278,9 +278,14 @@ a profile input (16 in the test fixture), enforced after extraction
 `verify_cobalt_safety_witness` checks all four roots, height and, when required, a cleared challenge. For **each** old row A
 and new row B′ require `max(0, q_A + q_B′ − size(A ∪ B′)) > B`. The report retains failing pairs. Two 3-of-4 rows sharing
 only three members have union size five and minimum overlap one. They fail at budget one. This exhaustive product of the two
-covers is a sufficient overlap test for those rows. The node's decision verifier below does not require this separate witness
-report (`crates/consensus_cobalt/src/trust_graph_governance.rs:314-406`,
-`crates/consensus_cobalt/src/internal_validation.rs:1703-1731`, `crates/node/src/cobalt_handoff.rs:451-587`).
+covers is a sufficient overlap test for those rows.
+
+**Admission requires this check.** For Cobalt activation, rollback and every ratified registry update, the node recomputes
+the report and rejects a missing witness, an uncleared challenge, a negative report or a digest mismatch. The canonical
+profile fixes one full-roster subset per graph, a two-row cover and `B = max(t_old, t_new)`. The weakest-subset check
+therefore also rejects a change in fault budget. Clearance is a signed attestation. See
+[Consensus v2 and Cobalt admission](../specs/consensus-v2.md) for graph construction, signatures and historical replay
+(`crates/consensus_cobalt/src/trust_graph_governance.rs:314-406`, `crates/node/src/cobalt_handoff.rs` · `safety_witness`).
 
 **3. Enforce authority in an ordered batch.** Changing the mode string alone is forbidden. A
 `CobaltGovernanceAuthorityTransitionV1` must stand alone at its exact positive activation slot. Check chain, scope, current
@@ -288,16 +293,15 @@ validator list, both registry bindings against the current root, transition ID a
 current-member approvals. Check each signature's scheme, registry, slot and expiry. The first transition goes from Foundation
 to Cobalt-ratified. Later transitions extend the parent, advance height and protocol version and take the next amendment
 sequence. Returning from Cobalt binds the current lock and graph. Application rejects replay before appending the transition
-and changing mode (`crates/node/src/cobalt_handoff.rs:144-216`, `crates/node/src/cobalt_handoff.rs:236-286`,
-`crates/node/src/cobalt_handoff.rs:396-448`, `crates/node/src/cobalt_handoff.rs:781-901`,
-`crates/node/src/execution_actions.rs:2232-2233`).
+and changing mode (`crates/node/src/cobalt_handoff.rs` · `verify_cobalt_authority_transition` and
+`apply_cobalt_authority_transition`).
 
 ### What a ratified update proves
 
 A Cobalt registry update must be the sole action at its exact slot. Reject old-rule authorizations. Match the previous
 roster, registry root, threshold and graph lineage. Require the protocol decision **and** at least `q` sorted distinct
 current registry signatures, one per accepting support vote, bound to the transition ID, parent lock, next sequence, slot and
-expiry. Candidate validity alone cannot authorize a change (`crates/node/src/cobalt_handoff.rs:451-587`).
+expiry. Candidate validity alone cannot authorize a change (`crates/node/src/cobalt_handoff.rs` · `verify_cobalt_validator_trust_update`).
 
 The registry binding builder constructs a canonical graph with one common all-validator subset per view and `t = n−q`
 (`crates/node/src/cobalt_shadow.rs:2919-2928`, `crates/consensus_cobalt/src/trust_graph_governance.rs:130-154`). For that
@@ -454,8 +458,8 @@ The reason to finalize the predecessor first is that two correct replayers start
 next voting domain without mixing votes from different eras. Inductively, if they agree through H and apply the same
 validated governance journal, they compute the same signers at H+1. Fixed-domain agreement then applies again **provided the
 new set itself meets the fault bound**. This argument cannot protect against a quorum approving a captured successor. Review
-both control independence and the transition witness before approving a change, even when admission does not require that
-witness.
+control independence and challenge clearance before signing. The mandatory witness checks identities and bounds, while
+operators remain responsible for verifying independent custody.
 
 SCP section 7 identifies the federated public-coin problem. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) provides
 individual signatures, with no unique threshold output for that purpose. Pairing-based BLS relies on discrete-log hardness
@@ -486,7 +490,7 @@ A local run at `db159c4e1` measured the ordinary registry path separately. With 
 expanded transcript produced a 937,668-byte authority certificate and a 590,247-byte sidecar request. The certificate had
 only 110,908 bytes of headroom. Check actual encoded size before adding members. Compression and keys vary. This test
 establishes no 25-member Cobalt capacity. The profile path excludes this certificate. Reproduce with the fixture at
-`crates/node/src/cobalt_handoff.rs:2258-2343`.
+`crates/node/src/cobalt_handoff.rs` · `twenty_validator_post_quantum_decision_certificate_fits_consensus_batch`.
 
 ```bash
 cargo test --locked -p postfiat-node --lib twenty_validator_post_quantum_decision_certificate_fits_consensus_batch -- --nocapture
@@ -562,4 +566,4 @@ unavailable proposal data.
 | 1. Reliable broadcast and randomized agreement depend on support and coin assumptions. | Governance checks staged evidence and ratifies at designated heights. | `crates/consensus_cobalt/src/trust_graph_governance.rs` · `verify_nonuniform_governance_certificate` | No live common coin or independent rescue of a halted block committee. Withholding can miss the slot. |
 | 2. Replicas carry prepared evidence across leader changes. | A new view uses signed timeouts and referenced Prepare QCs. | `crates/node/src/consensus_v2_store.rs` · `consensus_v2_timeout_certificate_high_qcs` | The evidence can grow with distinct QCs. A reference alone supplies no batch. |
 | 3. Safe voting respects a lock and a justified higher view. | Prepare and Precommit authenticate the proposed block in two phases. | `crates/ordering_fast/src/consensus_v2.rs` · `verify_consensus_v2_proposal_evidence`, `highest_timeout_qc_merge_same_block` | Neither three-chain responsiveness nor progress through a lone lock follows from merging signer subsets. |
-| 4. Quorum intersection depends on the actual trust sets. | The witness checker tests a bounded cover, including honest overlap across transitions. | `crates/consensus_cobalt/src/trust_graph_governance.rs` · `verify_cobalt_safety_witness` and `crates/consensus_cobalt/src/tests.rs` · `cobalt_safety_witness_rejects_rotation_without_honest_quorum_overlap` | A passing example cannot certify every reachable graph, mandatory admission, recovery of befouled nodes or a sequence of rollbacks. |
+| 4. Quorum intersection depends on the actual trust sets. | Cobalt admission requires a recomputed overlap witness for the canonical cover. | `crates/consensus_cobalt/src/trust_graph_governance.rs` · `verify_cobalt_safety_witness` and `crates/consensus_cobalt/src/tests.rs` · `cobalt_safety_witness_rejects_rotation_without_honest_quorum_overlap` | Pairwise overlap cannot establish recovery of befouled nodes or safety across an arbitrary sequence of rollbacks. |

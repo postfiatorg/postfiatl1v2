@@ -1,18 +1,18 @@
 # Release Process
 
-**Source baseline · db159c4e1**
+**Historical line references · db159c4e1**
 
 **Scope** — Post Fiat L1 public Linux releases, devnet-2 and Testnet-1 operations
 
 Use the public release manifest to decide **which bytes the release keys approved**.
 Use the deployment manifest to check **which files a fleet host should run**.
-Neither proves that a trusted builder produced the bytes from the claimed commit.
+Use [build provenance](#verify-build-provenance) to tie those bytes to a reviewed commit and workflow.
 Replay tests whether the candidate can process the archived chain under its own rules.
 
 | Who decides | Evidence to require | Stop when |
 |---|---|---|
 | 1. Release lead tags | Reviewed `main` commit, exact-revision checks and recorded SP1 identity | A required check is missing, stale, skipped, neutral, cancelled or failed |
-| 2. Signers approve | Unsigned bundle, second clean build, replay, local chains and independently checked finalized checkpoint | Any digest, chain identity or checkpoint differs |
+| 2. Signers approve | Verified provenance, second clean build, native replays, local chains and independently checked finalized checkpoint | Any digest, chain identity or checkpoint differs |
 | 3. Release lead publishes | Both binaries verified against the signed manifest and [publication checks](#publication-checks) passed | The public tree, release directory or signed hashes differ from review |
 | 4. Operator installs | Independently authenticated keyset and [bootstrap verification](#first-install) | The release server is the only source of trust |
 | 5. Operator upgrades | [Upgrade preflight](#upgrade-and-recovery), compatible backup and healthy canary | The sequence regresses, safety state is at risk or the fleet disagrees |
@@ -43,7 +43,7 @@ and `scripts/test-productionization-closure-table:43-57`.
 | Product regressions | `python-sdk` runs Python and ops tests including chain-watch. `wallet-and-proxy` tests the proxy and wallets. `open-reserve-proof-kit` tests, fuzzes and rebuilds reader and guest identities. | `.github/workflows/product-security-ci.yml:90-125`, `.github/workflows/product-security-ci.yml:127-161`, `.github/workflows/product-security-ci.yml:163-235`, `.github/workflows/product-security-ci.yml:236-268`, `.github/workflows/product-security-ci.yml:418-482` |
 | Contract checks | `evm-contracts` runs offline and token suites and expects the official fork test to fail without RPC. `official-mainnet-fork` excludes PRs. Without its RPC secret it warns and skips the actual test. | `.github/workflows/product-security-ci.yml:484-509`, `.github/workflows/product-security-ci.yml:511-535` |
 | `pft-lane-export-identity` | PR, push to `main` or `token/phase3-base-half`, dispatch or reusable call. Check the comparison result even on a green PR. | `.github/workflows/pft-lane-export-identity.yml:20-36`, `.github/workflows/pft-lane-export-identity.yml:135-162` |
-| `release-build` | A `v*` tag push or manual dispatch starts a read-only build. `bundle` needs `node`, `replay`, `lane-export-identity` and `local-chains`. Its output is `postfiat-release-unsigned`. | `.github/workflows/release-build.yml:3-25`, `.github/workflows/release-build.yml:128-151` |
+| `release-build` | A `v*` push or manual dispatch runs the read-only qualification jobs. Only a tag push proceeds from `bundle` to `attest` and `verify`. | `.github/workflows/release-build.yml` and `python/tests/test_release_provenance.py` |
 
 **Before tagging**, require the actual official fork test on the exact post-merge
 revision. A green warning-only job is insufficient. Sign an annotated tag on
@@ -83,20 +83,21 @@ scripts/verify-publication-candidate --repository . \
 
 ## Build determinism inventory
 
-| Input or output | Control at the baseline | Boundary |
+| Input or output | Release control | Boundary |
 |---|---|---|
-| Rust | `rust-toolchain.toml:1-4` selects 1.95.0 minimal with Clippy and rustfmt. The node job installs 1.95.0 and builds with no extra feature flags (`.github/workflows/release-build.yml:35-44`). | The release command omits Testnet-1's `new-devnet-accounts` feature (`crates/node/Cargo.toml:93-97`). |
-| Hosted runners | Native `ubuntu-24.04` and `ubuntu-24.04-arm` builds have 120 minutes each. Replay, local chains and bundle use `ubuntu-24.04` with 90, 120 and 30 minutes respectively (`.github/workflows/release-build.yml:22-33`, `.github/workflows/release-build.yml:55-63`, `.github/workflows/release-build.yml:90-97`, `.github/workflows/release-build.yml:128-139`). | Runner labels leave image revision, libc, linker and sysroot unspecified. Ordinary check jobs use `ubuntu-latest` (`.github/workflows/rust-ci.yml:77-78`, `.github/workflows/product-security-ci.yml:19-20`, `.github/workflows/docs-build.yml:18-19`). |
-| Cargo resolution | Lockfile v4 records registry versions and checksums. Local paths include FIPS 204 0.4.6 and Halo2 (`Cargo.lock:1-9`, `Cargo.toml:74`, `Cargo.toml:93`). | `--locked` constrains resolution. The node build does not require offline operation or vendor every input (`.github/workflows/release-build.yml:36-39`). |
+| Rust | The native jobs use the multi-architecture Rust 1.95.0 Bookworm OCI image pinned by SHA-256 in `release-build.yml`. The compiler matches `rust-toolchain.toml`. | Default features exclude Testnet-1's `new-devnet-accounts`. |
+| Hosted runners | Each target builds twice on separate GitHub-hosted runners. Native `ubuntu-24.04` and `ubuntu-24.04-arm` jobs compare bytes before replay. | The digest pins container userspace. Host kernel, CPU, orchestration and packaging runners can vary. Both builds share a provider. |
+| Cargo resolution | `cargo fetch --locked` precedes `cargo build --frozen` with Docker networking disabled. SBOM generation uses locked offline metadata after a separate fetch. | The fetch relies on external availability. No complete dependency mirror is archived. |
 | Vendored Halo2 | Compare with Zcash commit `f6200adaa6ca064d8d2eaa6fcc5e2671232d7249` under `LC_ALL=C`. Check the difference inventory, metadata, licenses and patch hash (`scripts/verify-vendored-halo2:3-10`, `scripts/verify-vendored-halo2:24-31`, `scripts/verify-vendored-halo2:34-97`). | The regression clones upstream and exercises rejection of altered files (`scripts/test-verify-vendored-halo2:6-30`). |
-| Node identity | `build.rs` embeds `git rev-parse --short=8 HEAD` and Cargo profile with `unknown` fallbacks. `release-build-info` reports those, architecture, self SHA-256 and size (`crates/node/build.rs:3-20`, `crates/node/src/main_parts/cli_dispatch_parts/group_05.rs:3457-3473`). | No build environment attestation. The node job sets neither `SOURCE_DATE_EPOCH` nor `--remap-path-prefix`. The wallet's remap belongs to its own build (`.github/workflows/release-build.yml:34-45`, `scripts/build-wallet-wasm-release:15`). |
+| Node identity | Check HEAD against the triggering SHA. Require `release-build-info` to report the correct short revision, target and release profile. | The short embedded revision alone cannot identify the approved bytes. Check the full SHA and signed subjects. |
 | Tar metadata | USTAR, sorted repository-relative POSIX names, zero mtime/uid/gid, empty owner and group names, 0755 for Python and shell scripts, 0644 otherwise (`scripts/release-assemble:34-45`). | Assembly reads working-tree bytes. Use a clean checkout (`scripts/release-assemble:64-67`, `scripts/release-assemble:87-89`). |
 | CycloneDX 1.5 | Locked Cargo metadata, relative local references, sorted components and dependency lists, available licenses and checksums, lock-derived serial and version, sorted JSON keys (`scripts/generate-cargo-sbom:22-51`, `scripts/generate-cargo-sbom:52-86`, `scripts/generate-cargo-sbom:88-110`). | The SBOM regression compares bytes across checkout paths. It covers the Cargo graph, without certifying the OS or compiler (`scripts/test-generate-cargo-sbom:15-46`). |
 
-Release and product jobs pin actions by commit (`.github/workflows/release-build.yml:35-45`, `.github/workflows/release-build.yml:60-66`).
+External actions use full commit pins. The local lane workflow comes from the same revision.
 
 | Action | Commit |
 |---|---|
+| attest-build-provenance v4.2.2 | `4d101475d8b20a2381f78447822ac1eab6504dd8` |
 | checkout v4.2.2 | `11bd71901bbe5b1630ceea73d27597364c9af683` |
 | upload-artifact v4.6.2 | `ea165f8d65b6e75b540449e92b4886f43607fa02` |
 | setup-python v5.6.0 | `a26af69be951a213d495a4c3e4e4022e16d87065` |
@@ -116,45 +117,75 @@ The signed fields below come from `crates/node/src/release_upgrade.rs:132-153` a
 | File | Signed field under `artifacts` | Release coverage |
 |---|---|---|
 | `postfiat-node-linux-x86_64` | `linux-x86_64` | Machine 62, native self-report, full snapshot replay and local chains |
-| `postfiat-node-linux-aarch64` | `linux-aarch64` | Machine 183, native self-report. **Replay and local chains skipped** |
+| `postfiat-node-linux-aarch64` | `linux-aarch64` | Machine 183, native self-report and full snapshot replay. Local chains remain x86_64 only |
 | `postfiat-units.tar` | `systemd_bundle_sha256` | Tracked files under `ops/validator-rpc`, `ops/validator-uptime-observer` and `systemd`, plus two observer scripts |
 | `postfiat-docker-profiles.tar` | `docker_profiles_sha256` | Empty tar with zero members. No container image is delivered here |
 | `postfiat-cargo-sbom.cdx.json` | `sbom_sha256` | Generated from this checkout's locked Cargo metadata |
 | `SHA256SUMS` | `checksums_sha256` | The manifest authenticates the list itself. The list excludes itself and the manifest |
 | Swap and private-egress circuit metadata | `swap_circuit_metadata_sha256`, `private_egress_circuit_metadata_sha256` | Two additional files supplied to manifest creation, outside the five-file list |
 
-For the exact archive inputs and architecture selection see `scripts/release-assemble:28-31`, `scripts/release-assemble:87-93`, `.github/workflows/release-build.yml:64-71` and
-`.github/workflows/release-build.yml:98-126`.
+### Verify build provenance
+
+Use only `postfiat-release-verified` from a successful tag run for offline
+approval. Manual dispatch ends at `postfiat-release-unsigned`. The tag-only
+`attest` job gets `id-token: write` and `attestations: write`. It downloads
+the assembled files without checking out or running project code.
+`actions/attest-build-provenance` records one signed SLSA v1 statement on
+GitHub. Publish its Sigstore bundle as `$BASE/$TAG/provenance.json` alongside
+all eight subjects. These are the five outputs, `SHA256SUMS` and
+`build-manifest-linux-{x86_64,aarch64}.txt`. The build records contain
+the full revision, image digest, compiler, LLVM, linker, flags, lockfile and
+binary hashes. They sit outside the existing five-entry checksum list.
+
+The read-only `verify` job runs the same check required before signing,
+first install and upgrade. Use a trusted checkout and a current
+[GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
+Set `TAG` and `COMMIT` from the independently authenticated tag and reviewed
+40-character commit. Unpack the entire candidate into `release/`.
+
+```sh
+scripts/verify-release-provenance release --tag "$TAG" --commit "$COMMIT"
+```
+
+The script reconstructs the exact list from local bytes, then calls
+`gh attestation verify` on `SHA256SUMS` with the supplied bundle. It requires
+GitHub Actions OIDC, a GitHub-hosted runner, the source tag, source and
+signer commit, and `postfiatorg/postfiatl1v2/.github/workflows/release-build.yml`.
+It checks the verified in-toto statement for all eight names and digests,
+the push event, builder, invocation and source dependency. Stop on any
+failure. Match the printed run to the qualification logs. Require the same
+revision, tag and hashes in the separately approved v3 manifest.
+
+For offline verification, run `gh attestation trusted-root > trusted_root.jsonl`
+on a trusted connected machine. Transfer this file through an authenticated
+channel separate from the release and refresh it on trust-root changes.
+Append `--trusted-root /trusted/trusted_root.jsonl` to the command above.
+The Sigstore trust root and the ML-DSA release keyset have separate lifecycles.
 
 ### Repeat the public build before signing
 
-Check out the same reviewed tag with Git metadata on both clean native builders.
-Set `ARCH` to `linux-x86_64` or `linux-aarch64` as appropriate. Collect both binaries in one fresh `release/`
-directory on the assembly host. Follow the [release workflow](https://github.com/postfiatorg/postfiatl1v2/blob/c845b0632/.github/workflows/release-build.yml#L35-L49).
+On each clean native builder use a standalone Git checkout of the reviewed
+commit. Repeat the `node` job's Docker commands from that revision with
+`ARCH` set to `linux-x86_64` or `linux-aarch64`, `GITHUB_SHA` set to `COMMIT`
+and a fresh `RUNNER_TEMP`. Use the job's exact `BUILD_IMAGE` and `RUSTFLAGS`.
+The job takes `SOURCE_DATE_EPOCH` from `git show -s --format=%ct HEAD`, sets
+`CARGO_INCREMENTAL=0`, `LC_ALL=C`, `TZ=UTC` and umask 022, and remaps
+source, Cargo home, target and Rust sysroot paths with `--remap-path-prefix`.
+
+Collect both rebuilt executables in a fresh `rebuild/` directory. Compare
+the full assembly with the previously verified candidate.
 
 ```sh
 set -eu
-cargo build --locked --release -p postfiat-node --bin postfiat-node
-mkdir -p release
-cp target/release/postfiat-node "release/postfiat-node-$ARCH"
-"release/postfiat-node-$ARCH" release-build-info
+cargo fetch --locked
+CARGO_NET_OFFLINE=true scripts/release-assemble rebuild
+(cd rebuild && sha256sum --check SHA256SUMS)
+cmp release/SHA256SUMS rebuild/SHA256SUMS
 ```
 
-After collecting both outputs, compare against the original unsigned bundle in `candidate/`. A checksum check within one directory only detects changes
-relative to that directory's list. Comparing the two lists tests repeatability.
-
-```sh
-set -eu
-scripts/release-assemble release
-(cd release && sha256sum --check SHA256SUMS)
-(cd candidate && sha256sum --check SHA256SUMS)
-cmp candidate/SHA256SUMS release/SHA256SUMS
-```
-
-Stop on a difference. Keep the two lists, build reports and source revision
-with the review. This is a manual comparison. The November release notes
-reported matching clean builds (`docs/runbooks/public-operator-runbook.md:456-458`).
-The workflow has one node build per architecture and no independent rebuild job (`.github/workflows/release-build.yml:21-49`, `.github/workflows/release-build.yml:128-151`).
+Stop on disagreement and retain both lists and build records. CI's binary
+comparison leaves independent cross-provider certification and complete
+package reproduction to reviewers.
 
 ## Consensus and proof checks
 
@@ -200,12 +231,16 @@ rotation (`scripts/refresh-pft-lane-export-identity:89-136`, `scripts/refresh-pf
 
 ### Replay devnet-2 from height 1
 
-Run the same check on the x86_64 candidate selected for signing. Use an
-empty work directory. `release-replay-check` is a Python script. The node
-commands it drives are `snapshot-import-signed` and `verify-blocks` (`scripts/release-replay-check:282-293`, `scripts/release-replay-check:333-354`).
+Run on each native target with its own empty work directory. Set `ARCH` as
+above. Assembly compares both replayed binary hashes to the candidates
+and requires identical snapshot SHA-256 values. If the archive rotated
+between downloads, repeat qualification against a common snapshot.
+After verifying the files, restore the executable bit on the selected
+binary. The Python replay script drives `snapshot-import-signed` and `verify-blocks` (`scripts/release-replay-check:282-293`, `scripts/release-replay-check:333-354`).
 
 ```sh
-scripts/release-replay-check release/postfiat-node-linux-x86_64 \
+chmod +x "release/postfiat-node-$ARCH"
+scripts/release-replay-check "release/postfiat-node-$ARCH" \
   --work-dir "$REPLAY_DIR"
 ```
 
@@ -253,7 +288,7 @@ the test harnesses separately (`.github/workflows/release-build.yml:98-126`).
   `crates/node/tests/validator_signer_six_chain.rs:1190-1198`, `.github/workflows/release-build.yml:113-126`).
 
 This is one machine and a bounded workload. WAN latency, prolonged faults and
-native Arm consensus remain outside this gate. The manual fixture workflow
+native Arm local chains remain outside this gate. The manual fixture workflow
 `replay-profile-rotation` runs a different workload (`.github/workflows/replay-profile-rotation.yml:3-13`, `.github/workflows/replay-profile-rotation.yml:26-45`).
 
 ## Manifest and verification artifacts
@@ -304,8 +339,9 @@ activation add `--activation-height H --advance-warning-blocks N` (`crates/node/
 
 ```sh
 set -eu
+scripts/verify-release-provenance release --tag "$TAG" --commit "$COMMIT"
 postfiat-node release-manifest-create --keyset-file "$KEYSET" \
-  --release-id "$TAG" --release-sequence "$NEXT" --git-revision "$(git rev-parse HEAD)" \
+  --release-id "$TAG" --release-sequence "$NEXT" --git-revision "$COMMIT" \
   --chain-id "$CHAIN" --genesis-hash "$GENESIS" --build-features "$FEATURES" \
   --protocol-version "$PROTOCOL" --min-compatible-protocol-version "$MIN_PROTOCOL" \
   --checkpoint-height "$HEIGHT" --checkpoint-block-hash "$BLOCK" \
@@ -366,6 +402,7 @@ separately obtained keyset outside `release/`. Stop on any failure.
 ```sh
 set -eu
 printf '%s  release-keyset.json\n' "${EXPECTED_KEYSET_SHA256:?missing trusted digest}" | sha256sum --check -
+scripts/verify-release-provenance release --tag "$TAG" --commit "$COMMIT"
 python3 scripts/verify-release --keyset-file release-keyset.json \
   --manifest-file release/release-manifest.json --arch "$ARCH" \
   --binary-file "release/postfiat-node-$ARCH"
@@ -397,6 +434,10 @@ An expired installed release can restart. This command cannot establish
 current validity or sequence freshness (`crates/node/src/release_upgrade.rs:847-884`).
 
 ## Upgrade and recovery
+
+First [verify build provenance](#verify-build-provenance) and select the
+verified local binary as `CANDIDATE`. Neither `postfiat-node upgrade` nor
+`scripts/verify-release` invokes this separate check automatically.
 
 Use the trusted installed node. Check the actual data, guard, binary, unit,
 RPC and backup paths first. Defaults name validator-0. Keep the same backup directory across upgrades. Use the same manifest and candidate for both steps.
@@ -557,22 +598,24 @@ promotion requirements. No row below records a completed control or drill.
 
 Use [SLSA v1.2 Build](https://slsa.dev/spec/v1.2/build-requirements) and
 [Source](https://slsa.dev/spec/v1.2/source-requirements) for assessment.
-[SLSA v1.0](https://slsa.dev/spec/v1.0/) is retired. Conservatively rate this
-baseline **Build L0** with L1-like descriptive metadata. L1 allows other
-formats but requires distributed provenance identifying the output and how
-it was built. The workflow uploads unsigned files. The creator supplies
-the source revision later. No Source level is claimed (`.github/workflows/release-build.yml:128-151`, `crates/node/src/main_parts/cli_dispatch_parts/group_05.rs:3513-3523`).
+[SLSA v1.0](https://slsa.dev/spec/v1.0/) is retired. Tagged releases target **SLSA Build L2** through
+[GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations).
+Require the actual verified bundle for each release. Historical unsigned
+builds retain their original Build L0 assessment. No Source or Build L3
+level is claimed. The repository controls the signing workflow. Build L3
+requires isolation and signing controls beyond a network-disabled compile
+or a change to self-hosted runners.
 
 ### Testnet-1 reality vs pre-mainnet promotion gates
 
 | Area | Baseline limit | Evidence required for promotion |
 |---|---|---|
 | Source | Manual merge discipline | Protect `main` and release refs, enforce required checks and independent review, prevent bypass and verify a Source Verification Summary Attestation (VSA) issued by source control for the exact revision, including history, provenance and continuous controls. |
-| Build L3 | No platform attestation | Require an isolated, ephemeral builder and trusted control plane. Bind OIDC identity to the approved issuer, repository, workflow and ref. Keep signing authority and provenance generation outside tenant steps. Check every subject at release approval, first install and upgrade. Reject unsigned or untrusted provenance. |
+| Build L3 | Repository-controlled attestation job | Require an isolated, ephemeral builder and trusted control plane. Bind OIDC identity to the approved issuer, repository, workflow and ref. Keep signing authority and provenance generation outside tenant steps. Check every subject at release approval, first install and upgrade. Reject unsigned or untrusted provenance. |
 | Custody | One holder can satisfy quorum | Demonstrate hardware-backed 2-of-3 signing across three independent holders and separate devices. Exercise rotation and loss of one holder. |
-| Build environment | Toolchain and lock pins leave host inputs variable | Publish a digest-pinned OCI or locked Nix environment, archive inputs and record compiler, LLVM, linker, sysroot, flags, features, dependency hashes and exact invocation. |
-| Reproduction | Manual comparison and path-tested SBOM | Derive `SOURCE_DATE_EPOCH` from the commit, apply Rust `--remap-path-prefix`, fix locale, timezone and codegen settings. Vary paths, clock, locale, timezone and umask across independent builders. Require byte equality for all five outputs and `SHA256SUMS`, with signed rebuild results tied to the revision and environment digest. Publish the signed results with the tag. |
-| Consensus | Only x86_64 replays and runs local chains | Require native aarch64 parity on the same snapshot and chain suites. Compare roots and receipts with a separately trusted reference. |
+| Build environment | Container pinned for node compilation only | Archive all inputs and record compiler, LLVM, linker, sysroot, flags, features, dependency hashes and exact invocation. |
+| Reproduction | Same-provider binary comparison and path-tested SBOM | Vary paths, clock, locale, timezone and umask across independent builders. Require byte equality for all five outputs and `SHA256SUMS`, with signed rebuild results tied to the revision and environment digest. Publish the signed results with the tag. |
+| Consensus | Both targets replay, only x86_64 runs local chains | Require native aarch64 local-chain parity. Compare roots and receipts with a separately trusted reference. |
 | Deployment | Separate fleet publisher and installer | Qualify `postfiat-node upgrade` on fleet validators with the same v3 and provenance checks. Retain host binding checks. Prove canary recovery, signer continuity, snapshot migration and fleet convergence. |
 | Recovery | Normal rotation assumes a trustworthy quorum | Exercise the compromise procedure below with independent operators and retain redacted recovery evidence. |
 
@@ -601,7 +644,7 @@ storage qualification as separate release requirements.
 
 ## Release decision record
 
-At `db159c4e1`, check three separate statements for the **same artifact
+For each tag, check three separate statements for the **same artifact
 digest**. Record the revision, target, workflow run, binary SHA-256, signed
 manifest digest, checkpoint and decision for each target. A missing record
 leaves that statement unverified.
@@ -609,8 +652,8 @@ leaves that statement unverified.
 | Question | Available evidence | Limit of the evidence |
 | --- | --- | --- |
 | Did the release keys approve these bytes for this chain? | `crates/node/src/release_upgrade.rs` · `ReleaseManifestV3`, `release_manifest_signing_bytes`, `verify_release_manifest_v3` and `verify_installed_release` | A valid threshold says nothing about independent key holders or builder identity. |
-| Did this target execute the qualification workload? | `.github/workflows/release-build.yml` · `node` runs `release-build-info` on each native runner. `replay` uses the x86_64 download. `bundle` depends on both plus lane identity and local chains. | Arm64 startup metadata is weaker evidence than replay. The bundle dependency cannot transfer a replay result to a different binary. |
-| Can another builder reproduce it? | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs` and `scripts/release-assemble` identify inputs and packaging. | A runner label can change. No independent rebuild comparison or signed build provenance is produced by the release job. |
+| Did this target execute the qualification workload? | `.github/workflows/release-build.yml` compares two native builds per target, replays each candidate and checks both hashes and snapshot equality before assembly. | Local chains run on x86_64 only. Replay logs have no separate signed certification. |
+| Can another builder reproduce it? | Compare the attested build manifests and subject digests with a fresh build using the pinned image and `scripts/release-assemble`. | CI compares node bytes within one provider. It cannot establish independent reproduction of all packages. |
 
 ### Acceptance procedure for stronger assurance
 
@@ -650,5 +693,5 @@ They supply no build-platform attestation.
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] Provenance identifies the builder, inputs, invocation and output subject | Separate release approval from build identity and verify both against a digest | `.github/workflows/release-build.yml` and `verify_release_manifest_v3` | No platform-signed provenance or verified higher Build level |
-| [2] Independent parties can reproduce identical bytes from declared inputs | Pin dependencies, compare per-target binaries and isolate archive variation | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs`, `scripts/release-assemble` | Environment capture and independent byte comparison remain qualification work |
+| [1] Provenance identifies the builder, inputs, invocation and output subject | Separate release approval from build identity and verify both against a digest | `.github/workflows/release-build.yml` and `verify_release_manifest_v3` | Upgrade and fleet automation lack integrated provenance enforcement |
+| [2] Independent parties can reproduce identical bytes from declared inputs | Pin dependencies, compare per-target binaries and isolate archive variation | `rust-toolchain.toml`, `Cargo.lock`, `crates/node/build.rs`, `scripts/release-assemble` | Independent rebuild certification and complete input archival remain open |

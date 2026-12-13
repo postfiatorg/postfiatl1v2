@@ -108,7 +108,8 @@ cargo test --locked --release -p postfiat-privacy-orchard --lib \
   (`asset_orchard_circuit.rs:1930`). An unfixed circuit would therefore have
   produced a different key, and the comparison would have failed.
 - **Native Orchard actions use the fixed key.** They are verified with
-  `orchard::circuit::VerifyingKey::build()` (`verify.rs:2145`). In
+  `orchard::circuit::VerifyingKey::build()`, built once per process and cached
+  (`cached_orchard_verifying_key` in `verify.rs`). In
   `orchard 0.14.0`, that builds the fixed `FixedPostNu6_2` key. PostFiat pins
   no separate fingerprint for it. No code requests `InsecurePreNu6_2`.
 

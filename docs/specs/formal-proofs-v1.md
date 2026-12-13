@@ -6,35 +6,43 @@ pins with the implementation, then check how inputs, errors and persistent
 effects correspond. A matching file hash establishes identity of bytes. It
 does not prove that the model is a refinement of those bytes.
 
-## Model inventory at `db159c4e1`
+## Model inventory at `b8794b597`
 
-Counts come from `[theorems]`, `[definitions]` and `[sources]` in each
-`formal/lean/<suite>/lean-check.toml`. Drift counts compare SHA-256 with the
-pinned tree using `scripts/check-lean-formal-proofs --check-sources`.
+After [PR #716](https://github.com/postfiatorg/postfiatl1v2/pull/716),
+**44/44 source pins match** their SHA-256 digests. There are zero stale
+references. The five standalone packages account for 43 pins. The remaining
+pin binds PFSH02 to `docs/security/peel-binius-shielded-pq-payments.md`.
+Shared files count once per manifest that references them.
 
-| Suite | Theorem entries | Definition entries | Changed source pins | Example of the scope |
+The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
+Their manifests match **588 theorems and 1,924 definitions**. All five
+executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
+Mathlib build has a separate job and its declarations are excluded from those
+totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
+
+| Suite | Theorem entries | Definition entries | Matching source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 58 | 161 | 5/9 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
-| `bridge-finality` | 98 | 539 | 10/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
-| `consensus-v2` | 183 | 382 | 2/3 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
-| `fastpay-v3` | 130 | 509 | 6/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 101 | 245 | 7/9 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
-| `PFSH02` | 112 | 122 | 0/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
+| `account-gov-v1` | 58 | 161 | 9/9 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
+| `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
+| `consensus-v2` | 185 | 396 | 3/3 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
+| `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
+| `navcoin-vault` | 104 | 265 | 9/9 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
+| `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
 
-Thirty of 44 entries differ. They count references, so a shared Rust file
-can contribute to several rows. The single matching privacy source is
-`docs/security/peel-binius-shielded-pq-payments.md`. It does not pin a Rust
-verifier. A change requires a semantic comparison before relying on the
-affected theorem. Updating a digest alone cannot supply that comparison.
+These proofs cover hand-written Lean models. There is **no Rust refinement
+proof**. Review changes in the referenced files against the modeled assumptions
+before updating a pin. The PFSH02 source check covers its specification alone.
 
 ## Reproducing and interpreting the checks
 
-Run these from the repository root. The first two inspect sources without
-building Lean. The second deliberately fails on this revision's drift.
+Run from the repository root. The first command checks all six suites without
+building Lean. For the other two, use Lean 4.20.0 and the pinned checker from
+`formal/lean/lean4checker.sha256` via `LEAN4CHECKER` or `PATH`.
 
 ```sh
-scripts/check-lean-formal-proofs --check-sources
 scripts/check-lean-formal-proofs --check-sources --strict-sources
+scripts/check-lean-formal-proofs --self-test
+scripts/check-lean-formal-proofs --strict-sources
 ```
 
 In `scripts/check-lean-formal-proofs`, `check_source_drift` compares file bytes.

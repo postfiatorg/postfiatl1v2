@@ -20,6 +20,36 @@ WAN quorum in a 6-node fleet, with `9.33 calls/s` across `K = 8` concurrent
 | Account-balance transfers without prefunded objects | Consensus (`payment_v2`) | No prior `OwnedDepositV1` wrap needed |
 | Issued assets (`pfUSDC`, NAVCoins), escrows, NFTs, DEX offers | Consensus (`issued_payment_v2`, etc.) | FastPay v3 moves native `PFT` owned objects only |
 
+## Root-profile recovery filings
+
+The opt-in root profile accepts up to 7 active validators and 16 inputs per order,
+with recovery filings as FastLane tags 6 and 7. A root-profile genesis may set
+`fastpay_compact_recovery_activation_height`: from that height the caps are
+25 validators and 64 inputs, and recovery filings must use the compact form
+(tags 9 and 10); tags 6 and 7 are refused there. A 7-member committee requires
+five signatures, a 25-member committee 17. To prepare a reveal or cancellation
+from collected responses, export the `committee` object from `fastpay_recovery_committee`
+and pass the candidate FastLane transaction to the offline SDK command.
+
+```sh
+postfiat-root-account fastpay-recovery-filing committee.json collected.json filing.json
+postfiat-root-account fastpay-recovery-filing --text-form committee.json collected.json filing.json
+```
+
+The first form writes the compact filing; use `--text-form` (tags 6 and 7) on
+a chain without the activation height or before it.
+
+For a reveal, use the order's committee. For a cancellation, use the committee
+that signed the cancel attestations, which can belong to a later epoch.
+The builder verifies the witnesses, takes a quorum in validator-ID order and
+checks the 131,072-byte canonical limit (of the compact bytes for a compact filing). Submit `filing.json` through
+`mempool_submit_fastlane_primary`. Confirmation of a previously revealed
+certificate uses the signed order alone.
+
+The root-account CLI and web-wallet WASM both use the `new-devnet-accounts`
+feature. Build the root-profile wallet bundle with
+`scripts/build-wallet-wasm-release -- --features new-devnet-accounts`.
+
 ## End-to-end lifecycle
 
 1. **Preflight (fail closed):**
@@ -28,6 +58,8 @@ WAN quorum in a 6-node fleet, with `9.33 calls/s` across `K = 8` concurrent
    - Call `fastpay_recovery_committee` (no params = active epoch) and pin validator IDs, ML-DSA-65 public keys, `registry_root`, and quorum threshold (`2f+1`).
 2. **Fund (wrap) `PFT` into an owned object:**
    - Submit a source-signed consensus `OwnedDepositV1` via `mempool_submit_fastlane_primary` (or `postfiat_rpc.wrap_fastpay`) and verify receipt code `owned_deposit_applied`.
+   - Once the ledger holds the FastPay fence limit (65,536), the submit is refused with `owned_deposit_fastpay_fence_limit`, because funds could no longer leave the owned lane; an honest proposer also leaves a deposit admitted earlier out of its block. This is an admission rule, not a block rule.
+   - A deposit still queued when the limit is reached is dropped from the mempool without a receipt; resubmit it once fences are pruned.
    - Legacy `wrap_owned` and `unwrap_owned` RPCs are disabled.
 3. **Read owned objects completely:**
    - Call `owned_objects` with `owner_public_key_hex`, `limit: 2048`, `omit_owner_keys: true`.
@@ -174,3 +206,26 @@ unwrap_fastpay(client, wallet=wallet, amount=50_000)
 - [RPC Methods](../rpc/methods.md#fastpay-wallet-methods)
 - [Python Wallet Functions](../python/wallet-functions.md#fastpay-helpers)
 - [FastPay Inventory Ordering](../wallets/fastpay-inventory-ordering.md)
+
+## FastPay on a root-account genesis
+
+Sign a V3 transfer or unwrap with the current everyday key and put its epoch in
+`recovery.owner_key_epoch` before computing the lock ID. The node applies the
+same rules through the older transfer and unwrap RPC names on this profile.
+The offline `postfiat-root-account sign` command accepts `fastpay-transfer`
+and `fastpay-unwrap`. A guarded account needs its root only to wrap; wrapped
+coins spend with the everyday key.
+
+The committee checks the sender at its finalized tip. After a key replacement
+or guard edit, an earlier certificate can still settle. Its signed start must
+fall within the historical epoch. Direct apply runs through the expiry height,
+and the last direct anchor is the following block. File a recovery reveal
+strictly between expiry and close, then request confirmation at or after close.
+For an uncertified cancellation, keep the original lock ID and use
+`fastpay-cancel-transfer` or `fastpay-cancel-unwrap` with the current key and
+epoch.
+
+The governance recovery policy can schedule a permanent signature-scheme
+retirement. At the cutoff, the node refuses new direct anchors and new reveals
+under that scheme. A full certificate already recorded by a timely finalized
+reveal can still be confirmed.

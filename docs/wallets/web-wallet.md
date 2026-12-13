@@ -371,7 +371,7 @@ The Send tab has three lanes:
 | --- | --- |
 | Account PFT | Validate recipient and amount, encode optional memos, call `transfer_fee_quote`, show review, sign with WASM, submit, then poll `receipts`. Non-memo payments use v1 signing and finality submit; memo payments use payment v2. |
 | FastPay | Load `owned_objects` and `owned_recovery_capabilities`, select inputs, derive the v3 lock/recovery window, sign the complete order with WASM, collect distinct votes through `owned_sign_v3`, assemble the quorum certificate, and submit it through `owned_apply_v3`. The wallet verifies a cryptographic quorum of authenticated durable apply acknowledgements before reporting finality; unknown/sub-quorum outcomes enter ordered recovery instead of being shown as success. |
-| Issued asset | Build an `issued_payment` operation, quote with `asset_fee_quote`, sign with `wallet_sign_asset_transaction_fields`, submit with `mempool_submit_signed_asset_transaction`, then poll `receipts`. |
+| Issued asset | Convert the typed amount to exact atoms using the selected asset’s `precision` from `account_assets`. Missing precision or excess decimal places block signing. Build an `issued_payment` operation, quote with `asset_fee_quote`, sign with `wallet_sign_asset_transaction_fields`, submit with `mempool_submit_signed_asset_transaction`, then poll `receipts`. |
 
 The Swap tab supports three route modes. The transparent route builds an issued
 asset payment operation and sends it through the asset lane transaction builder.
