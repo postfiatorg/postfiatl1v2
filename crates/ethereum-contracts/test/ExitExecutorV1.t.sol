@@ -19,6 +19,7 @@ interface Vm {
         returns (SignedDelegation memory);
     function deal(address who, uint256 newBalance) external;
     function prank(address msgSender) external;
+    function chainId(uint256 newChainId) external;
     function warp(uint256 newTimestamp) external;
     function expectRevert(bytes calldata revertData) external;
     function expectRevert(bytes4 revertData) external;
@@ -204,7 +205,33 @@ contract ExitExecutorV1Test {
         require(_exec(eoa).nonce() == 0, "self path must not touch nonce");
     }
 
-    function test_signature_bound_to_chain_and_account() public {
+    function test_signature_bound_to_chain() public {
+        ExitExecutorV1.Call[] memory calls = _lighterBatch(1 ether);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _sign(PK, calls, 0, deadline);
+
+        vm.chainId(block.chainid + 1);
+        vm.expectPartialRevert(ExitExecutorV1.BadSigner.selector);
+        vm.prank(relayer);
+        _exec(eoa).execute(calls, 0, deadline, sig);
+        require(_exec(eoa).nonce() == 0, "wrong chain consumed nonce");
+    }
+
+    function test_signature_bound_to_implementation() public {
+        ExitExecutorV1.Call[] memory calls = _lighterBatch(1 ether);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _sign(PK, calls, 0, deadline);
+
+        ExitExecutorV1 replacement = new ExitExecutorV1();
+        vm.signAndAttachDelegation(address(replacement), PK);
+        require(_exec(eoa).implementation() == address(replacement), "delegation did not change");
+        vm.expectPartialRevert(ExitExecutorV1.BadSigner.selector);
+        vm.prank(relayer);
+        _exec(eoa).execute(calls, 0, deadline, sig);
+        require(_exec(eoa).nonce() == 0, "wrong delegate consumed nonce");
+    }
+
+    function test_signature_bound_to_account() public {
         // Same batch signed for a different EOA must not verify here.
         uint256 pk2 = 0xC0FFEE;
         address eoa2 = vm.addr(pk2);
