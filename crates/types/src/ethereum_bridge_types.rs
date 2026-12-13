@@ -240,11 +240,11 @@ pub struct InboundBootstrap {
     pub slot: u64,
     pub root: [u8; 32],
     pub committee: [u8; 32],
-    pub base: Option<BaseSettlement>,
+    pub base: Option<InboundBaseSettlement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BaseSettlement {
+pub struct InboundBaseSettlement {
     pub address: [u8; 20],
     pub code_hash: [u8; 32],
     /// L1 mapping(uint256 => bytes32) of finalized Base block hashes.

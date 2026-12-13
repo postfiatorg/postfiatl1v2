@@ -5,6 +5,7 @@ allow = []
 executables = ["navcoin_vault_check"]
 
 # Gate 12: governed reserve provenance, overlay and vault rules.
+# Wave C. The source and pre-burn checks restrict admission before valuation and accounting. Off-chain attestors remain outside this model.
 [sources]
 "crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/b23_facility.rs" = "8ba53f2fbeba55c13d4216fd50a7c4272b4f9d25d561445f3ded1fa9543054a5"

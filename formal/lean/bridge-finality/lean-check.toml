@@ -14,6 +14,7 @@ allow = []
 executables = ["bridge_finality_check"]
 
 # Gate 12: Wave A at 117110071, differential fixtures and specifications.
+# Wave C. Inbound proof and pre-burn gates restrict admission to the modeled transitions. The model assumes authentic finality.
 [sources]
 "crates/bridge/src/ethereum_beacon.rs" = "e0dc853b98aaec35c6765455ad696b0c1b43b0a7121a885db3da6e3b318c1cbb"
 "crates/bridge/src/ethereum_receipt.rs" = "04b3c934116da88eea4160e5142aba282fa1849a11a38440c6b78a672ae73a92"

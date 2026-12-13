@@ -5,6 +5,7 @@ allow = []
 executables = ["fastpay_v3_check"]
 
 # Gate 12: Wave B execution, dispatch and block pruning reviewed at 117110071.
+# Wave C. Signed input digests restrict admission. Lock identity, compact quorum and settlement effects are unchanged. Legacy genesis omits the optional funding policy.
 [sources]
 "crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/input_commitment.rs" = "0674b1b4ce494f2746171bc6b322e8e6977f3f556335845e33a8c9d71dcf39bf"

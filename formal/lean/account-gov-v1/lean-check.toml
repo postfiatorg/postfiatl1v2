@@ -5,6 +5,7 @@ allow = []
 executables = ["account_gov_v1_check"]
 
 # Gate 12: account controls, retirement policy and deposit authority.
+# Wave C. Verification reuse preserves the authority checks. NFT, venue and Base encodings add no governance actions.
 [sources]
 "crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/deposit_authority.rs" = "c001e63082dda183d6d391baa1c6eff8b70bd24b0c19c19fd3867959732f7ffc"

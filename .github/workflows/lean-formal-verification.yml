@@ -27,6 +27,7 @@ on:
       - "crates/execution/src/ethereum_beacon/tests.rs"
       - "crates/execution/src/ethereum_beacon/tests/lean_trace.rs"
       - "crates/execution/src/fastlane_primary.rs"
+      - "crates/execution/src/input_commitment.rs"
       - "crates/execution/src/issued_asset_ledger_helpers.rs"
       - "crates/execution/src/lib.rs"
       - "crates/execution/src/market_policy.rs"
@@ -43,6 +44,7 @@ on:
       - "crates/execution/src/root_accounts.rs"
       - "crates/execution/src/solana_bridge.rs"
       - "crates/execution/src/solana_bridge/tests/lean_trace.rs"
+      - "crates/execution/src/verification.rs"
       - "crates/execution/tests/lean/**"
       - "crates/execution/tests/lean_*_conformance.rs"
       - "crates/execution/tests/lean_bridge_finality_conformance.rs"
@@ -80,6 +82,8 @@ on:
       - "docs/specs/bridge-core-v1.md"
       - "docs/specs/navcoin-vault-v1.md"
       - "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
+      - "docs/specs/pq-private-payments-integration.md"
+      - "docs/specs/pq-private-payments-v4-pfsh04.md"
       - "formal/lean/**"
       - "programs/ethereum-beacon-header/src/lib.rs"
       - "programs/pfusdc-eth-mainnet-ingress/tests/fixtures/mainnet-deposit.json"
@@ -88,6 +92,7 @@ on:
       - "programs/pfusdc-sol-ingress/src/lib.rs"
       - "scripts/check-lean-formal-proofs"
       - "solana/pfusdc-vault/src/lib.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs"
   pull_request:
     paths: *lean-paths
   schedule:
@@ -144,7 +149,7 @@ jobs:
                 models=true
                 pfsh02=true
                 ;;
-              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md)
+              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md|docs/specs/pq-private-payments-*.md|tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs)
                 pfsh02=true
                 ;;
               crates/*|formal/lean/*|docs/*|programs/*|solana/*)

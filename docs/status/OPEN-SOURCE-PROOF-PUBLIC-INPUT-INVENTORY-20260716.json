@@ -5,9 +5,9 @@
   "source_hashes": {
     "crates/types/src/consensus_v2_types.rs": "54a9c99c2b4e8d3bac0d78612fd9747ff6a7366313701227147a35a6da5c723e",
     "crates/ordering_fast/src/consensus_v2.rs": "650b2292c43e471b555bfbe403c95c5a3af8c620e294401869931394fda5063b",
-    "crates/privacy_orchard/src/asset_orchard.rs": "476f242e315f32e1e295f352a8c2969de49d22167715825569595577cbb93404",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "03e79d31adba5dca7aee1bf226a7705b6dd483b6ed68d15f8b5950bac5bb3802",
-    "crates/privacy_orchard/src/verify.rs": "d55de77a6684ad4d8168d9affcb7bd9c235989de5ad8c60bc791a377f83f4752",
+    "crates/privacy_orchard/src/asset_orchard.rs": "b64d8cb54cf31f453e81ebbce6e439c068acaf088694f96abc5bc90e9e807fc8",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "bbbf37a4f84102597f36270fe226c4163585b62eea92719988f92b7b7cda14ba",
+    "crates/privacy_orchard/src/verify.rs": "8ed219d75bcb5115cabb688ccd97aba13847c42ee972f5a6081dd5a23a4f1d26",
     "crates/execution/src/nav_sp1_verifier.rs": "f5aca4879928eb9b83bef8acc08bbd0a008b16fd4a7fc59f6288dbfc8da2abac",
     "crates/nav_reserve_protocol/src/lib.rs": "4eca2cc2c6bb8986f919bc1a2e3b25b95da9c83c1b684281b21aa228e0319cf2",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -103,8 +103,8 @@
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
-    "crates/types/src/pfusdc_tier4_types.rs": "2e29cf705d07938aff86837ba2aaba472c09d06c47c1b801226dbbcd922570ee",
-    "crates/execution/src/nav_vault_asset_execution.rs": "34ad2f6eafca1e1305fa4b29679870a16a1fabefdcdac46feafd72a35cc64d3c",
+    "crates/types/src/pfusdc_tier4_types.rs": "67d3df0572745a9818470666f3202c15d497ee53bcfdf4d9381e1189981f1500",
+    "crates/execution/src/nav_vault_asset_execution.rs": "e1535de47ee7b9f0da32c5cd96328edefaa300f131e132cb66b0fdb3d8c3a2da",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "d62ce57101d9e792d5d55c7cc2bf2c1f06bb8e20595566173555ac694e0b5c52",
@@ -118,16 +118,16 @@
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
     "crates/types/src/account_owned_asset_types.rs": "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144",
-    "crates/types/src/market_nav_asset_types.rs": "09f30961dea95d9ef10b9d36583e6eece8c533e4c458765a10b19a6f2750c9e9",
+    "crates/types/src/market_nav_asset_types.rs": "60de81227b550149b7193bd98b67ea87ed9f19ac18f60e07bf11f1be1251bb95",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "ef4c6e30372f1be6b7288f498f541f21f92499b0503ddd1ed3f830b4db66dafa",
+    "crates/node/src/execution_actions.rs": "abb66d9242b25ae0c73aa25a1a829de45b0f765f2f25df294e439008e5abd930",
     "programs/ethereum-beacon-header/Cargo.toml": "275050329d04cb18ba5b3884600e8ba3e97a70b0ee10ee5088847fa00387f304",
     "programs/ethereum-beacon-header/Cargo.lock": "a811538bba8a9aa69afbafd3e1c8005fb7b540a3b65ee9300d5b1a864be3e9a1",
     "programs/ethereum-beacon-header/src/lib.rs": "740745e65225e9140dd12c3abd4ee50e35837201c853226302ffaf40a9ec30a7",
     "programs/ethereum-beacon-header/src/main.rs": "6e90e15699ac1b4dfc3d676fb7db538109e16905ffca35f0629cc48e15819779",
     "crates/bridge/src/ethereum_beacon.rs": "e0dc853b98aaec35c6765455ad696b0c1b43b0a7121a885db3da6e3b318c1cbb",
-    "crates/execution/src/ethereum_beacon.rs": "22bc22c76411210f1c48956e3caf4e2f0dca10077db2a4b48b1c47a5af24a658"
+    "crates/execution/src/ethereum_beacon.rs": "c86f0bb5d1bfc3bd69fe6c5c6016ae0d369a6b080ec6ba4b6d4c7fc689f58843"
   },
   "systems": [
     {
