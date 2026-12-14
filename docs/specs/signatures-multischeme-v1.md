@@ -10,7 +10,17 @@ An **everyday key** authorizes routine spending. The **root** appoints it and ca
 
 This is a CODE reference for the Rust provider, ordered account transfers, root controls and validator registration. It makes no LIVE claim about a network's genesis, retirement height or build. Use the [transfer specification](transparent-transaction-envelope.md) for fee calculation and receipt handling. A successful signature check alone promises neither execution nor inclusion.
 
-Assume a trusted genesis, authenticated state and block order, independent key custody and correct cryptographic implementations. A malicious submitter can change an algorithm label, replay a previously valid envelope or substitute a context. A compromised everyday key can spend within its authority until state changes. Control of the root can allow an attacker to appoint another key. The profile provides no in-place replacement of that root.
+Assume a trusted genesis, authenticated state and block order, independent key custody and correct cryptographic implementations. A malicious submitter can change an algorithm label, replay a previously valid envelope or substitute a context. A compromised everyday key can spend within its authority until state changes. Control of the root can allow an attacker to appoint another key. The address key stays fixed. The current signing root can authorize a replacement while it is still available (§3). A compromised root can also authorize that change.
+
+### Which key can change?
+
+At `4c467cf3f` an account has three distinct key roles. Only the first determines where to send funds.
+
+| Role | What changes | What a replacement cannot do |
+| --- | --- | --- |
+| Address key | The original SHA2-256s public key remains in the envelope. | Replacing a signer cannot move the account to a new address. |
+| Signing root | A countersigned replacement installs another SHA2-256s key for future controls. | The incoming root cannot act alone or change the root algorithm. |
+| Everyday key | The root installs one eligible key per epoch with that key's consent. | Scheduling SHAKE cannot install it early or keep ML-DSA-87 valid past retirement. |
 
 **Decision procedure.** Select the operation and profile (§2), reconstruct its signed bytes (§§3–4), authenticate against the state immediately before execution (§5), then apply the operation's own checks. A validator registration uses §6 instead of the account procedure. Never try another suite after a failed verification.
 
@@ -54,8 +64,8 @@ The 42- and 66-character signed forms are lowercase. A display checksum capitali
 **S5. Install an appointment.** The root authorizes a replaceable spending key. An epoch numbers the appointment. The root sequence orders controls independently of the ordinary account sequence.
 
 1. Authenticate the outer asset transaction under the current signing root with context `postfiat-l1-v2/tx/v1`. Require the current epoch and the next root sequence. An absent authority starts at zero. An existing authority with no explicit root sequence uses its epoch. The executor rejects a root epoch or sequence mismatch as `bad_key_epoch`.
-2. Use `AppointEverydayKey` only at epoch zero and `ReplaceEverydayKey` thereafter. Omit the optional `everyday_scheme` for ML-DSA-87. An explicit ML-DSA-87 string in this particular field is invalid. The only accepted explicit value is the built SHAKE successor. The first appointment uses the eligible scheme at execution height (§5). Only the first may supply an initial spending limit.
-3. Decode standard Base64. An ML-DSA-87 appointment uses 3,456 key characters and 6,172 consent characters. Validate key encoding and reject equality with the root or a fingerprint already in the appointment index. The latter yields `everyday_key_in_use`, including reuse by the same account.
+2. Use `AppointEverydayKey` only at epoch zero and `ReplaceEverydayKey` thereafter. Omit the optional `everyday_scheme` for ML-DSA-87. An explicit ML-DSA-87 string in this particular field is invalid. The only accepted explicit value is the built SHAKE successor. First appointments and replacements both require an eligible scheme at execution height (§5). Only the first may supply an initial spending limit.
+3. Decode standard Base64. An ML-DSA-87 appointment uses 3,456 key characters and 6,172 consent characters. Validate key encoding. Reject an everyday key equal to the address key or the signing root recorded for the resulting epoch. Reject a fingerprint already in the appointment index. Fingerprint reuse yields `everyday_key_in_use`, including reuse by the same account.
 4. Verify the new key's consent under `postfiat.account.appointment.consent.v1`. Its message is `serde_json::to_vec` of the ordered tuple `[chain_id, genesis_hash, protocol_version, account, current_epoch, resolved_algorithm_id, everyday_public_key_base64]`. Consent binds the proposed key and account. The outer root authorization also covers the limit. Invalid consent at this check yields `invalid_appointment_consent`.
 5. Advance the epoch by checked addition or reject `epoch_overflow`. Close the old history interval at height h, open the new one at h, index the new fingerprint and store the new key and scheme. History intervals include the start and exclude the superseding height. The executor records the accepted root sequence separately when it differs from the new epoch.
 
@@ -75,8 +85,9 @@ historical addresses and allows proactive rotation (Appendix [2–5]).
    `postfiat.account.root.rotation.v1`. The first element is a byte array
    binding chain, genesis, protocol, account, epoch and next everyday key.
    The current root signs the complete control, including that proof.
-   Charge one extra root verification and reject reuse of the address key
-   or any prior signing root.
+   Charge one extra root verification. In `apply_control`, rotation on a
+   first appointment, noncanonical next-key hex, reuse of the address or a
+   recorded signing root, and invalid acceptance return `invalid_root_rotation`.
 3. After both signatures and everyday consent verify, close the preceding
    epoch and commit the new root with the new appointment. Subsequent edits
    inherit it. A replay fails the sequence or epoch check. The old private
@@ -141,7 +152,15 @@ assert txid == ("f7e3e38c871419c229420f6c66c78c73a700ac6a4e38bab9"
 
 ## 5. Which signatures count at height h
 
-**S8. Apply the effective schedule.** For root accounts the ML-DSA-87 cutoff H is the earliest configured everyday or FastPay retirement height for that scheme. With neither, it remains eligible. At h ≥ H it is retired. The successor requires both retirement and a matching schedule effective by h. A schedule alone cannot change the key stored in an account. A new account at epoch zero can directly appoint the scheduled SHAKE successor once both conditions hold. During a gap between retirement and activation no first appointment is eligible.
+**S8. Apply the effective schedule.** For a root ledger with the everyday key index, let H be the earlier of the configured ML-DSA-87 everyday and FastPay retirement heights, using the sole value if only one exists. Let A be the effective height of a matching SHAKE-256s successor schedule. Evaluate both at execution height h.
+
+| State at h | Eligible for first appointment or replacement | Existing ML-DSA-87 appointment |
+| --- | --- | --- |
+| H absent or h < H, even if A has passed | ML-DSA-87 | Can still authorize an ordinary transfer |
+| h ≥ H and (A absent or h < A) | None | Retired |
+| Both heights reached | SHAKE-256s, with build support | Retired. Installing a successor restores everyday authority under the new key. |
+
+The earliest possible successor appointment is `max(H, A)` when both exist. For A = 90 and H = 100, SHAKE fails at 99. At 100 an epoch-zero account can appoint it directly and an existing account must replace its key. No account switches automatically. Even A = H leaves a spending interruption until the new appointment executes. Root rotation also needs a valid replacement, so it cannot bypass a gap. This is the migration limit relevant to the [Ethereum roadmap](https://pq.ethereum.org/). Proactive root rollover changes custody within a suite. It creates no period of dual everyday eligibility.
 
 An account enters **recovery** at retirement if it lacks a currently eligible successor appointment. It leaves recovery once that appointment is effective. This changes the witnesses for a root payment. It never restores spending power to the retired key.
 
@@ -154,6 +173,8 @@ An account enters **recovery** at retirement if it lacks a currently eligible su
 A missing approval in normal mode or an extra one in recovery yields `bad_payment_mode`. The approval context is `postfiat.account.payment.approval.v1`. Serialize `[chain, genesis_hash, version, "root_native_payment", 2, account, epoch, sequence, fee, recipient, amount]` as compact Serde JSON. Append the serialized memo list only when nonempty. Changing the fee invalidates the approval.
 
 **Worked rotation.** Suppose H = 100 and the successor activates at 103. At 99 the appointed ML-DSA-87 key at epoch 2 can authorize sequence 9 when the ordinary sequence is 8 and all payment checks pass. Repeating it after success fails `bad_sequence`. At 100 an otherwise current ML-DSA-87 transfer fails even with a fresh signature. At 103 the root can replace the key. If the current root sequence is 5 the replacement supplies epoch 2 and root sequence 6. Success sets epoch 3 and root sequence 6. The ordinary sequence remains 9. The old intent now fails `sender_mismatch`. Root payments again require approval, this time from the successor.
+
+**Executable cases.** The SDK rollover test cited in §3 rejects a malformed countersignature, accepts rotation at height 2, rejects replay and the displaced signer, then accepts the new signer at height 3. On a separate fresh account with H = 4 and A = 5, the same first appointment fails at 4 and succeeds at 5. This test covers delayed onboarding. The A < H example above follows from `LedgerState::allows_appointment`.
 
 **S9. Meter gross native debits.** For width W, the spending window is `floor((h − 1) / W)`. Carry prior usage in the same window, otherwise start at zero. Reject backward windows, zero height or zero width. Checked addition rejects overflow. For a nonzero debit reject usage above the limit. At W = 10, a limit of 100 and 70 used, an amount of 25 plus fee 5 reaches the limit at height 10. Fee 6 exceeds it. Height 11 starts a new window. This is a meter example, independent of minimum fees. If the committed receipt starts with `tec_`, the fee-claim path can burn the fee and consume the sequence even though the recipient received nothing. Read the sender state again before signing a retry.
 
@@ -181,7 +202,7 @@ message = 00 || L(chain_id) || descriptor_digest[48] || member || slot
 
 A registration proves possession for that descriptor. Verify votes against the committee at the vote height. A transport hello uses its own verifier, with link authentication in v1 and vote-key authentication in v2. Neither handshake counts as a vote.
 
-**S11. Budget the actual wire.** A transfer carrying an ML-DSA-87 public key and signature spends 7,219 raw bytes or 14,438 hex characters before field names. Compact vote sets replace keys with committee positions. V2 uses a 55-byte header and per vote a two-byte position, one-byte scheme tag, two-byte length and signature. Seventeen ML-DSA-87 votes occupy `55 + 17 × (5 + 4,627) = 78,799` bytes before outer framing. Verification still scales with signer count.
+**S11. Budget the actual wire.** A transfer carrying an ML-DSA-87 public key and signature spends 7,219 raw bytes or 14,438 hex characters before field names. The SHAKE successor uses 64 + 29,792 = 29,856 raw bytes or 59,712 hex characters, an increase of 45,274 characters per transfer. Budget for the signed envelope as well as these two fields. Compact vote sets replace keys with committee positions. V2 uses a 55-byte header and per vote a two-byte position, one-byte scheme tag, two-byte length and signature. Seventeen ML-DSA-87 votes occupy `55 + 17 × (5 + 4,627) = 78,799` bytes before outer framing. Verification still scales with signer count.
 
 ### Security limits
 
@@ -207,8 +228,8 @@ Paths start at `crates/`. Run the provider vectors with `cargo test --release -p
 | S4 | `crypto_provider/src/address.rs` · `parse_address` and `types/src/root_accounts/address.rs` · `RootAddress::derive` | Same files · `published_vectors_match_the_implementation`, `account_intents_bind_the_network_hash_and_object_domain` |
 | S5 | `execution/src/root_accounts.rs` · `apply_control` and `types/src/transactions_mempool_receipts.rs` · `EverydayKeyAppointment::verify_consent` | `execution/src/account_profile_tests.rs` · `appointment_requires_a_previously_unappointed_key` checks reuse and unchanged state |
 | S6–S7 | `types/src/transactions_mempool_receipts.rs` · `UnsignedTransfer::signing_bytes` and `execution/src/tx_hashing.rs` · `transfer_tx_id` | §4 vector covers nondefault intent. `execution/src/rejected_fee_claim_execution_tests.rs` · `legacy_payment_scheme_errors_preserve_receipt_text_and_ledger` covers legacy rejection |
-| S8–S9 | `types/src/market_nav_asset_types.rs` · `allows_appointment`, `requires_account_recovery`, `execution/src/entrypoints.rs` · `verify_account_signature` and `execution/src/root_accounts.rs` · `verify_payment_mode` | `types/src/root_accounts.rs` · `gross_native_budget_spans_edits_and_resets_at_the_first_block_of_a_window` and `execution/src/rejected_fee_claim_execution_tests.rs` · `native_guard_bounds_amount_and_fee_for_both_payment_carriers`. The rotation example is a derived case. |
-| S10 | `types/src/validator_profile.rs` · `registration_message`, `check_proofs` | `types/src/validator_profile/tests.rs` · `registrations_rotation_and_retirement_follow_effective_heights` constructs all three proofs but stops at line 51 in this revision. The fixture omits the independent account governance roster required by `Genesis::validate`. Its later rotation assertions provide no passing evidence. |
+| S8–S9 | `types/src/market_nav_asset_types.rs` · `allows_appointment`, `requires_account_recovery`, `execution/src/entrypoints.rs` · `verify_account_signature` and `execution/src/root_accounts.rs` · `verify_payment_mode` | `types/src/root_accounts.rs` · `gross_native_budget_spans_edits_and_resets_at_the_first_block_of_a_window` and `execution/src/rejected_fee_claim_execution_tests.rs` · `native_guard_bounds_amount_and_fee_for_both_payment_carriers`. The H = 100 example is derived. The SDK test in §3 exercises H = 4. |
+| S10 | `types/src/validator_profile.rs` · `registration_message`, `check_proofs` | `types/src/validator_profile/tests.rs` · `registrations_rotation_and_retirement_follow_effective_heights` constructs all three proofs. The fixture omits the independent account governance roster required by `Genesis::validate`, which it unwraps before the rotation assertions. Do not rely on those assertions as passing evidence. |
 | S11 | `types/src/compact_vote.rs` · `compact_vote_set_v2_len` | Same file · `preallocation_and_slot_checks`, `codec_size_delta` |
 
 Read the appendix by design question. References 1–2 concern the provider interfaces, 3–5 concern migration and custody, and 6 concerns signature size. The last link leads to the Falcon specification. Its catalog title also mentions Algorand, for which this document makes no implementation claim.

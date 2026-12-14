@@ -1,6 +1,6 @@
 # Wallet proxy v1
 
-**Source scope.** The wallet edge translates browser requests
+**Source scope at `4c467cf3f`.** The wallet edge translates browser requests
 to validator RPC, coordinates multi-validator calls and keeps selected recovery
 records. HTTP and WebSocket behavior below comes from `wallet-proxy/server.js`.
 `wallet-caddy/Caddyfile.production` describes a possible front end. Neither
@@ -10,6 +10,12 @@ The wallet signs locally. A proxy admission decision allows dispatch. It
 cannot establish asset ownership, transaction validity, finality or the
 accuracy of a validator's response. A compromised serving origin can also
 replace client code. Local signing alone cannot defend against that origin.
+
+A wallet must clear three separate checks. The HTTP upgrade allocates a
+socket. Each RPC message establishes a principal and method permission.
+A job lookup then checks its recorded owner. For example, a browser can
+hold an anonymous socket, make an authenticated request as Alice and still
+receive a denial when asking for Bob's job.
 
 ## 1. Connection admission
 
@@ -51,6 +57,36 @@ Browser WebSockets using only `proxy_auth_token` in messages enter through
 the anonymous pool. Their authenticated messages use the principal budget.
 A bearer sent after connection cannot reserve a slot retroactively.
 
+### What a browser sees at capacity
+
+Suppose 28 anonymous sockets already share one IP and the default limits
+apply with tokens enabled. Another browser using the normal WebSocket API
+cannot supply an Authorization header. Its upgrade fails with HTTP 429 at
+the proxy, before its first message can name a principal. A client with a
+valid upgrade bearer can still connect if the total, IP and rate budgets
+permit. At 32 open sockets for that IP, both fail. The reservation protects
+header-authenticated upgrades. It cannot guarantee browser availability.
+
+`server.on('upgrade')` evaluates the following checks in order. The server
+uses `http.createServer`. An external TLS terminator must provide `wss://`
+for remote wallets. An Origin check provides no encryption.
+
+| First failing check | HTTP response before the WebSocket opens |
+| --- | --- |
+| Raw path outside the three allowed paths | 404 |
+| URL, query credentials, method, Upgrade, version or subprotocol | 400 |
+| Origin | 403 |
+| Authorization header present without a valid principal | 401 |
+| Four-unit request charge or connection pool | 429 |
+
+This is a narrow [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455)
+profile. The precheck rejects a comma-separated protocol list even when
+one entry matches. Its version error closes the connection with an empty
+400 response and no supported-version advertisement. The server sets
+`noServer` and `maxPayload` on `WebSocketServer` and does not enable
+per-message compression. The library performs the remaining handshake
+and frame checks after the pool admits the request.
+
 ## 2. Application protocol and dispatch
 
 `wallet-proxy/authorization.js` is the route and method inventory.
@@ -71,11 +107,13 @@ principals and no designation, operator access is disabled. Native installs
 cannot become operators. Static bearer checks compare fixed-size SHA-256
 digests against every configured entry using `crypto.timingSafeEqual`.
 
-Each WebSocket message is one object parsed with `parseJsonWithBigInts`.
+Each WebSocket message carries one object in a Post Fiat envelope. The
+handler decodes the payload as UTF-8 and calls `parseJsonWithBigInts`.
+It makes no separate binary-message dispatch decision.
 It needs version `postfiat-local-rpc-v1`, a nonempty string method and a
 nonempty string ID of at most 192 UTF-8 bytes. Each message revalidates
-its credential. An explicit message token must agree with any upgrade
-bearer. The proxy removes the token before forwarding.
+its credential. An explicit message token must resolve to the same principal as any
+upgrade bearer. The proxy removes the token before forwarding.
 
 | Input | Result at the gateway |
 | --- | --- |
@@ -137,12 +175,21 @@ protocol. Separate replicas cannot infer each other's outstanding demand.
 | Additional bound | Default |
 | --- | --- |
 | `WALLET_PROXY_ANONYMOUS_RATE` and `WALLET_PROXY_PRINCIPAL_RATE` | 1,200 units per anonymous IP and 2,400 per authenticated principal per fixed minute across HTTP and WS |
-| `WALLET_PROXY_WS_MESSAGES_PER_MINUTE` | 600 messages per socket including malformed frames, then close with 1008 |
+| `WALLET_PROXY_WS_MESSAGES_PER_MINUTE` | 600 delivered messages per socket including invalid JSON, then close with 1008 |
 | `WALLET_PROXY_SUBSCRIPTIONS_PER_MINUTE` | 60 subscription attempts per principal |
 | `MAX_WALLET_SUBSCRIPTIONS_PER_WS` and `MAX_WALLET_SUBSCRIPTIONS_GLOBAL` | 4 active per socket and 256 total, with 750 ms minimum scheduled interval |
 | `MAX_TCP_PER_WS` | 32 concurrent forwarded operations per socket |
 | `WALLET_PROXY_MAX_READ_FANOUT` | 64 validator RPC attempts per public read or subscription poll, including retries and fallbacks through `rpcTcpRequestLine` |
 | Message and outbound buffer | 1 MiB payload and 4 MiB default buffered output |
+
+**Message and close behavior.** The `ws` parser handles wire violations
+and the 1 MiB limit before the message callback. A fragmented message
+delivered once consumes one message unit. A JSON syntax error consumes
+that unit and gets an application error. Neither event implies a mutation.
+`safeWsSend` closes with 1008 if output is already at the cap or the next
+send would exceed it. Graceful shutdown requests 1001 before forced
+termination. A close code alone cannot establish whether a prior submission
+reached a validator.
 
 Upgrades and HTTP POSTs cost four units. Fence reads and subscription
 starts cost the larger of four and the configured fleet size. Other
@@ -150,6 +197,17 @@ admitted calls cost one. Each rate map holds up to 16,384 keys and
 refuses new keys at capacity until the next minute. These limits are
 process-local. The read ceiling does not cover signed mutation workflows,
 background reconciliation or external service calls.
+
+### Limits across processes
+
+The [OWASP API Security Top 10](https://owasp.org/API-Security/) distinguishes
+access to objects (API1), resource consumption (API4) and function access
+(API5). A stored owner, a budget and a method grant answer those questions
+independently. For example, two independent replicas can each admit 120
+covered mutations for the same principal in a minute. A restart forgets
+local rate counters. The native nonce cache likewise cannot prove that
+another process has never seen a request. Size upstream capacity for all
+replicas and account separately for work outside the read budget.
 
 ## 4. Persistence, restart and reconciliation
 
