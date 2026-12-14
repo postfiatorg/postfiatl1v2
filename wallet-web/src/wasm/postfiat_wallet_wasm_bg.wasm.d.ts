@@ -81,6 +81,7 @@ export const root_wallet_appoint_everyday: (a: number, b: number, c: number, d: 
 export const root_wallet_cosign_owned_deposit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number) => [number, number, number];
 export const root_wallet_derive_message_key_seed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const root_wallet_keygen: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+export const root_wallet_keygen_from_mnemonic: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
 export const root_wallet_sign_asset_fields: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
 export const root_wallet_sign_envelope_mldsa87: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
 export const root_wallet_sign_everyday_tx: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => [number, number, number];

@@ -272,15 +272,14 @@ mod tests {
             Err(EthereumCheckpointVerificationError::InvalidVoteSignature)
         );
     }
-    // Frozen V1 reference for differential replay, independent of the shared verifier.
-    fn legacy_verify<'a>(
+    // Frozen V1 vote checks after committee admission, independent of the shared verifier.
+    fn legacy_verify_votes<'a>(
         committee: &FastSwapCommitteeV1,
         certificate: &'a EthereumCheckpointCertificateV1,
     ) -> Result<
         (&'a EthereumFinalizedCheckpointV1, BridgeOpaqueHash48),
         EthereumCheckpointVerificationError,
     > {
-        committee.validate()?;
         certificate.validate_canonical_order()?;
         let checkpoint = &certificate.checkpoint;
         if checkpoint.pftl_domain != committee.domain.chain
@@ -340,11 +339,33 @@ mod tests {
                             checkpoint,
                             votes: vec![],
                         };
+                        let bridge = BridgeAttestationCommittee::from(&source);
                         let verify = |cert: &EthereumCheckpointCertificateV1| {
-                            let actual = verify_ethereum_checkpoint_certificate(&source, cert);
+                            let public = verify_ethereum_checkpoint_certificate(&source, cert);
+                            // FastSwap now caps compact committees at 25. The shared
+                            // bridge verifier still covers every V1 roster through 64.
+                            let actual = if n > postfiat_types::FASTSWAP_MAX_VALIDATORS {
+                                assert_eq!(
+                                    public,
+                                    Err(E::Codec(BridgeCodecError::NonCanonical(
+                                        "committee quorum"
+                                    ))),
+                                    "n={n} k={}",
+                                    cert.votes.len()
+                                );
+                                verify_native(
+                                    &bridge,
+                                    &source.domain.chain,
+                                    source.domain.committee_epoch,
+                                    cert,
+                                )
+                            } else {
+                                source.validate().unwrap();
+                                public
+                            };
                             assert_eq!(
                                 actual,
-                                legacy_verify(&source, cert),
+                                legacy_verify_votes(&source, cert),
                                 "n={n} k={}",
                                 cert.votes.len()
                             );

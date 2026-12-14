@@ -2,7 +2,7 @@
 
 ## 1. Scope, guarantees and trust boundaries
 
-**Can this key authorize this operation at this height?** At `384b0bf2c` the answer depends on three checks. The provider verifies bytes. Genesis and the effective registry select the permitted role. Ledger state determines whether the appointment, sequence and spending authority still hold.
+**Can this key authorize this operation at this height?** The answer depends on three checks. The provider verifies bytes. Genesis and the effective registry select the permitted role. Ledger state determines whether the appointment, sequence and spending authority still hold.
 
 An **everyday key** authorizes routine spending. The **root** appoints it and can replace it. A **lane** is a processing path with its own ordering and signing rules. FastPay is the lane for independently owned coins. Orchard is the shielded pool, whose notes have separate spending keys.
 
@@ -53,11 +53,40 @@ The 42- and 66-character signed forms are lowercase. A display checksum capitali
 
 **S5. Install an appointment.** The root authorizes a replaceable spending key. An epoch numbers the appointment. The root sequence orders controls independently of the ordinary account sequence.
 
-1. Authenticate the outer asset transaction under the address root with context `postfiat-l1-v2/tx/v1`. Require the current epoch and the next root sequence. An absent authority starts at zero. An existing authority with no explicit root sequence uses its epoch. The executor rejects a root epoch or sequence mismatch as `bad_key_epoch`.
-2. Use `AppointEverydayKey` only at epoch zero and `ReplaceEverydayKey` thereafter. Omit the optional `everyday_scheme` for ML-DSA-87. An explicit ML-DSA-87 string in this particular field is invalid. The only accepted explicit value is the built SHAKE successor. The first appointment requires ML-DSA-87. Only the first may supply an initial spending limit.
+1. Authenticate the outer asset transaction under the current signing root with context `postfiat-l1-v2/tx/v1`. Require the current epoch and the next root sequence. An absent authority starts at zero. An existing authority with no explicit root sequence uses its epoch. The executor rejects a root epoch or sequence mismatch as `bad_key_epoch`.
+2. Use `AppointEverydayKey` only at epoch zero and `ReplaceEverydayKey` thereafter. Omit the optional `everyday_scheme` for ML-DSA-87. An explicit ML-DSA-87 string in this particular field is invalid. The only accepted explicit value is the built SHAKE successor. The first appointment uses the eligible scheme at execution height (§5). Only the first may supply an initial spending limit.
 3. Decode standard Base64. An ML-DSA-87 appointment uses 3,456 key characters and 6,172 consent characters. Validate key encoding and reject equality with the root or a fingerprint already in the appointment index. The latter yields `everyday_key_in_use`, including reuse by the same account.
 4. Verify the new key's consent under `postfiat.account.appointment.consent.v1`. Its message is `serde_json::to_vec` of the ordered tuple `[chain_id, genesis_hash, protocol_version, account, current_epoch, resolved_algorithm_id, everyday_public_key_base64]`. Consent binds the proposed key and account. The outer root authorization also covers the limit. Invalid consent at this check yields `invalid_appointment_consent`.
 5. Advance the epoch by checked addition or reject `epoch_overflow`. Close the old history interval at height h, open the new one at h, index the new fingerprint and store the new key and scheme. History intervals include the start and exclude the superseding height. The executor records the accepted root sequence separately when it differs from the new epoch.
+
+### Rotate a signing root
+
+The address-forming public key remains in the asset envelope for account and
+intent derivation. `RootAuthority::active_root` selects the signing key from
+the current epoch, defaulting to the address key. This distinction preserves
+historical addresses and allows proactive rotation (Appendix [2–5]).
+
+1. At a positive epoch prepare a `ReplaceEverydayKey` with fresh everyday
+   consent. The incoming offline device calls `RootBackup::accept_rotation`
+   with the original and current public keys. It creates a profile-2 backup
+   and adds `rotation = {next_root_hex, acceptance_base64}`.
+2. The incoming SHA2-256s root signs the compact Serde tuple
+   `[consent_bytes, current_root_hex, next_root_hex]` under
+   `postfiat.account.root.rotation.v1`. The first element is a byte array
+   binding chain, genesis, protocol, account, epoch and next everyday key.
+   The current root signs the complete control, including that proof.
+   Charge one extra root verification and reject reuse of the address key
+   or any prior signing root.
+3. After both signatures and everyday consent verify, close the preceding
+   epoch and commit the new root with the new appointment. Subsequent edits
+   inherit it. A replay fails the sequence or epoch check. The old private
+   key cannot authorize a fresh control. Keep the incoming backup offline
+   and confirm the finalized epoch before use.
+
+See `crates/execution/src/root_accounts.rs`, `crates/node/src/state_commitment.rs`
+and `wc1_root_rollover_revokes_old_signer_and_onboards_after_retirement` in
+`crates/rpc_sdk/tests/root_accounts.rs`. Coordinate this consensus rule across
+validators before use. No historical epoch field is emitted for an unrotated root.
 
 ## 4. What an everyday transfer signs
 
@@ -112,7 +141,7 @@ assert txid == ("f7e3e38c871419c229420f6c66c78c73a700ac6a4e38bab9"
 
 ## 5. Which signatures count at height h
 
-**S8. Apply the effective schedule.** For root accounts the ML-DSA-87 cutoff H is the earliest configured everyday or FastPay retirement height for that scheme. With neither, it remains eligible. At h ≥ H it is retired. The successor requires both retirement and a matching schedule effective by h. A schedule alone cannot change the key stored in an account. Since S5 requires ML-DSA-87 for the first appointment, a new account cannot make that first appointment after retirement through this path.
+**S8. Apply the effective schedule.** For root accounts the ML-DSA-87 cutoff H is the earliest configured everyday or FastPay retirement height for that scheme. With neither, it remains eligible. At h ≥ H it is retired. The successor requires both retirement and a matching schedule effective by h. A schedule alone cannot change the key stored in an account. A new account at epoch zero can directly appoint the scheduled SHAKE successor once both conditions hold. During a gap between retirement and activation no first appointment is eligible.
 
 An account enters **recovery** at retirement if it lacks a currently eligible successor appointment. It leaves recovery once that appointment is effective. This changes the witnesses for a root payment. It never restores spending power to the retired key.
 
@@ -166,7 +195,7 @@ The provider reports category 3 for ML-DSA-65 and 5 for the other suites. Which 
 
 These birthday estimates concern freely chosen pairs. Taking over an existing address would require matching a fixed target and satisfying any stored key checks. A signature over a descriptor cannot distinguish two inputs with the same digest. Single-key test vectors give no security reduction for adaptive compromise across many accounts.
 
-For a lost everyday key, use the root to install a fresh appointment if the schedule permits. For a lost root, this procedure provides no replacement. **SPEC ONLY** alternatives include a rotatable threshold root, a Merkle tree of recovery paths and Falcon certificates. Changing appointments cannot migrate classical Orchard spend keys or restore confidentiality of captured traffic.
+For a lost everyday key, use the current signing root to install a fresh appointment. Rotation requires custody of that signing root. Loss of its secret before rotation remains unrecoverable through this procedure.
 
 ## 7. Rule → code → test
 
@@ -199,5 +228,5 @@ Read the appendix by design question. References 1–2 concern the provider inte
 | 2. SLH-DSA separates parameter sets and authenticates the supplied message. | The SHA2 root and optional SHAKE successor have distinct scheme tags. | `crates/types/src/root_accounts.rs` · `ROOT`, `SUCCESSOR` and `crates/crypto_provider/src/signature.rs` · `is_built` | No evidence that an HSM supports these seed interfaces or every full message. |
 | 3. Migration needs a plan for exposed accounts, consensus and proof systems. | Appointment epochs and validator registrations change authorities separately. | `crates/execution/src/root_accounts.rs` · `apply_control` and `crates/types/src/validator_profile.rs` · `check_proofs` | The roadmap is comparative. It supplies no Orchard sunset or aggregate verifier here. |
 | 4. Previously exposed elliptic-curve keys complicate migration. | A root controls new appointments. AssetOrchard still checks spend authorizations. | `crates/privacy_orchard/src/asset_orchard.rs` · `verify_spend_authorizations` | Account rotation cannot change historical disclosure or prove a safe migration of existing notes. |
-| 5. A Merkle commitment can avoid a permanently exposed key path and defer disclosure of spend conditions. | The address commits to one root algorithm and public key. | `crates/types/src/root_accounts/address.rs` · `RootAddress::derive` | No spend tree, hidden alternate branches or in-place root agility. A display checksum carries no network authority. |
+| 5. Separate address commitment and spending policy. | The original key forms the address. Epoch state selects the signing root. | `RootAuthority::active_root` · `RootBackup::accept_rotation` | Proactive rotation requires both devices. |
 | 6. Compact lattice signatures reduce individual witness size. | Compact sets omit repeated public keys and retain one signature per signer. | `crates/types/src/compact_vote.rs` · `compact_vote_set_len`, `codec_size_delta` | The linked specification describes Falcon. It does not establish Algorand state-proof semantics or any Falcon implementation here. |

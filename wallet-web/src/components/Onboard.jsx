@@ -23,6 +23,7 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
     try {
       const wasm = getWasm();
       const newSeed = wasm.random_master_seed();
+      if (!/^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/.test(newSeed)) throw new Error('Update wallet module before creating a wallet');
       const result = wasm.wallet_keygen(CHAIN_ID, newSeed, ACCOUNT_INDEX);
       setSeed(newSeed);
       setAddress(result.address);
@@ -47,8 +48,8 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
   const handleImportSeed = async () => {
     setError('');
     const seedHex = normalizedImportSeed();
-    if (!/^[0-9a-f]{64}$/.test(seedHex)) {
-      setError('Seed must be exactly 64 hex characters (0-9, a-f)');
+    if (!/^(?:[0-9a-f]{64}|pfseed1-[0-9a-f]{64}-[0-9a-f]{16})$/.test(seedHex)) {
+      setError('Enter the complete pfseed1 code or a legacy 64-character seed');
       return;
     }
     if (!wasmReady) { setError('WASM not ready'); return; }
@@ -104,9 +105,9 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
     setBusy(true);
     try {
       if (mode === 'create') {
-        await onCreate(seed, passphrase);
+        await onCreate(seed.split("-")[1], passphrase);
       } else if (mode === 'import-confirm') {
-        await onImport(seed, passphrase);
+        await onImport(seed.startsWith("pfseed1-") ? seed.split("-")[1] : seed, passphrase);
       }
       setPassphrase('');
       setPassphraseConfirm('');
@@ -159,7 +160,7 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
               onChange={handleImportBackupFile}
             />
             <div style={{ fontSize: 12, color: 'var(--dim)', lineHeight: 1.5 }}>
-              A recovery seed is the 64-character secret created with the wallet. An encrypted backup is a PostFiat JSON file and requires its unlock passphrase.
+              A recovery seed is the checksummed secret created with the wallet. An encrypted backup is a PostFiat JSON file and requires its unlock passphrase.
             </div>
           </div>
         )}
@@ -192,9 +193,9 @@ export default function Onboard({ wasmReady, onCreate, onImport, onImportBackup,
               Enter this secret only on the PostFiat wallet you intended to open. PostFiat support will never ask you to send it. Validation happens in this browser.
             </div>
             <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.5 }}>
-              This is the 64-character hexadecimal recovery seed—not the passphrase used to unlock a wallet already stored in your browser.
+              Enter the full pfseed1 recovery code. Keep your unlock passphrase separate. Legacy 64-character seeds have no checksum. Verify the preview address carefully.
             </p>
-            <input className="pf-input" type={showImportSeed ? 'text' : 'password'} placeholder="64-character recovery seed"
+            <input className="pf-input" type={showImportSeed ? 'text' : 'password'} placeholder="pfseed1 recovery code"
               value={importSeed} onChange={e => setImportSeed(e.target.value)}
               spellCheck="false" autoCapitalize="none" autoCorrect="off"
               style={{ fontFamily: 'var(--mono)', fontSize: 12 }} />

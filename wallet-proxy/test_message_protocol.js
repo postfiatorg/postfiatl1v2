@@ -9,6 +9,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mp = require('./message-protocol');
 
+// Historical vectors are evaluated at their original issuance time.
+function verifyFixtureBinding(value, options = {}) {
+  const binding = value instanceof Uint8Array ? mp.decodeMessageKeyBinding(value) : value;
+  return mp.verifyMessageKeyBinding(value, { nowMs: Number(binding.created_at_unix_ms), ...options });
+}
+
 const ADDRESS_VECTORS_PATH = path.resolve(__dirname, '..', 'docs', 'fixtures', 'addresses', 'pftl-address-vectors-v1.json');
 
 // The frozen Contract C1 vectors: the JSON block of docs/specs/message-protocol-v1.md is the one source.
@@ -233,7 +239,12 @@ async function testRealPqRoundtrips() {
     account_pubkey: senderKeys.publicKey,
     account_secret_key: senderKeys.secretKey,
   });
-  const verifiedBinding = await mp.verifyMessageKeyBinding(kbBytes);
+  const clockPins = new Map();
+  for (const nowMs of [1764201600000 - 1, 1764201600000 + 90 * 86400000]) {
+    await assert.rejects(mp.verifyMessageKeyBinding(kbBytes, { nowMs, bindingPins: clockPins }), /expired/);
+    assert.equal(clockPins.size, 0);
+  }
+  const verifiedBinding = await verifyFixtureBinding(kbBytes);
   assert.equal(verifiedBinding.signature.length, mp.ML_DSA_65_SIGNATURE_BYTES);
   assert.equal(verifiedBinding.xwing_public_key.length, mp.XWING_PUBKEY_BYTES);
 
@@ -291,6 +302,12 @@ async function testRealPqRoundtrips() {
     assert.deepEqual(opened.plaintextBody, rewardPlaintext);
     assert.equal(mp.decodeRewardNotice(opened.plaintextBody).reward_id, 'reward-live-001');
   }
+
+  await assert.rejects(mp.openEnvelope(sealed.envelopeBytes, {
+    expectedRecipientAccount: senderAccount,
+    recipientKeyId: recip1.keyId,
+    recipientXWingSecretKey: recip1.secretKey,
+  }), /recipient account mismatch/);
 
   // Anchor-binding negative checks enforced inside openEnvelope():
   await assert.rejects(
@@ -453,21 +470,21 @@ async function testKeyBindingIsSignedByTheNamedAccount() {
 
   // Another account's binding, signed by a key that has nothing to do with that account.
   const forOwnerByOutsider = await bindingSignedBy(outsider, ownerAccount);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forOwnerByOutsider.bytes), refusedAsNotTheAccountKey);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forOwnerByOutsider.binding), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forOwnerByOutsider.bytes), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forOwnerByOutsider.binding), refusedAsNotTheAccountKey);
 
   // The checksummed spelling of the signer's own account is not the form a binding carries.
   const checksummedAccount = `pf${ownerAccount.slice(2).toUpperCase()}`;
   const forChecksummedSpelling = await bindingSignedBy(owner, checksummedAccount);
-  await assert.rejects(() => mp.verifyMessageKeyBinding(forChecksummedSpelling.bytes), refusedAsNotTheAccountKey);
+  await assert.rejects(() => verifyFixtureBinding(forChecksummedSpelling.bytes), refusedAsNotTheAccountKey);
 
   const forOwnerByOwner = await bindingSignedBy(owner, ownerAccount);
-  const verified = await mp.verifyMessageKeyBinding(forOwnerByOwner.bytes);
+  const verified = await verifyFixtureBinding(forOwnerByOwner.bytes);
   assert.equal(verified.account, ownerAccount);
 
   // The owner's binding with the signature of another message is still refused.
   const tampered = { ...forOwnerByOwner.binding, key_epoch: 8 };
-  await assert.rejects(() => mp.verifyMessageKeyBinding(tampered), /signature invalid/);
+  await assert.rejects(() => verifyFixtureBinding(tampered), /signature invalid/);
 }
 
 async function testEqualEpochBindingConflict() {
@@ -488,25 +505,26 @@ async function testEqualEpochBindingConflict() {
   const original = await sign();
   const conflict = await sign({ xwing_public_key: second.publicKey });
   const changedTime = await sign({ created_at_unix_ms: 124 });
-  await assert.rejects(mp.verifyMessageKeyBinding({
+  await assert.rejects(verifyFixtureBinding({
     ...original.binding, xwing_public_key: first.publicKey.subarray(1),
   }), /xwing_public_key must be 1216 bytes/);
-  await mp.verifyMessageKeyBinding(original.bytes);
-  await assert.rejects(mp.verifyMessageKeyBinding(conflict.bytes), /key_epoch conflict/);
-  await assert.rejects(mp.verifyMessageKeyBinding(changedTime.binding), /key_epoch conflict/);
+  await verifyFixtureBinding(original.bytes);
+  await assert.rejects(verifyFixtureBinding(conflict.bytes), /key_epoch conflict/);
+  await assert.rejects(verifyFixtureBinding(changedTime.binding), /key_epoch conflict/);
   // Neither conflict replaces the pin. Identical replay and independent chains still work.
-  await mp.verifyMessageKeyBinding(original.binding);
-  await mp.verifyMessageKeyBinding((await sign({ chain_id: 'chain-b' })).bytes);
+  await verifyFixtureBinding(original.binding);
+  await verifyFixtureBinding((await sign({ chain_id: 'chain-b' })).bytes);
   const next = await sign({ key_epoch: 1, xwing_public_key: second.publicKey });
-  await assert.rejects(mp.verifyMessageKeyBinding({ ...original.binding, key_epoch: 1 }), /signature invalid/);
-  await mp.verifyMessageKeyBinding(next.bytes);
-  await assert.rejects(mp.verifyMessageKeyBinding(original.bytes), /key_epoch rollback/);
+  await assert.rejects(verifyFixtureBinding({ ...original.binding, key_epoch: 1 }), /signature invalid/);
+  await assert.rejects(verifyFixtureBinding((await sign({ key_epoch: 1 })).bytes), /replace the previous/);
+  await verifyFixtureBinding(next.bytes);
+  await assert.rejects(verifyFixtureBinding(original.bytes), /key_epoch rollback/);
 
   // A wallet can restore its own pins independently of the process default.
   const bindingPins = new Map();
-  await mp.verifyMessageKeyBinding(original.bytes, { bindingPins });
+  await verifyFixtureBinding(original.bytes, { bindingPins });
   const restored = new Map(JSON.parse(JSON.stringify([...bindingPins])));
-  await assert.rejects(mp.verifyMessageKeyBinding(conflict.bytes, { bindingPins: restored }), /key_epoch conflict/);
+  await assert.rejects(verifyFixtureBinding(conflict.bytes, { bindingPins: restored }), /key_epoch conflict/);
 }
 
 async function testCekCommitmentBlindedSealedAndEpochRotation() {
@@ -668,7 +686,7 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     account_secret_key: sender.secretKey,
   });
   assert.equal(rotated.binding.key_epoch, 1);
-  const v1 = await mp.verifyMessageKeyBinding(rotated.bytes, {
+  const v1 = await verifyFixtureBinding(rotated.bytes, {
     expectedChainId: 'postfiat-devnet-2',
     expectedAccount: senderAddr,
     minKnownEpoch: 1,
@@ -676,7 +694,7 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
   assert.equal(v1.key_epoch, 1);
   await assert.rejects(
     () =>
-      mp.verifyMessageKeyBinding(bootstrap.bytes, {
+      verifyFixtureBinding(bootstrap.bytes, {
         expectedChainId: 'postfiat-devnet-2',
         expectedAccount: senderAddr,
         minKnownEpoch: 1,

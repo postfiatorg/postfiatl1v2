@@ -284,6 +284,16 @@ pub(crate) fn verify_destination_consume(
     packet: &PftlUniswapConsensusExportPacket,
     operation: &PftlUniswapDestinationConsumeOperation,
 ) -> Result<(), ExecutionError> {
+    crate::ethereum_beacon::require_inbound(
+        genesis,
+        block_height,
+        operation.external_event_proof.as_ref(),
+    )?;
+    if genesis.inbound_required(block_height)
+        && route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED
+    {
+        return Err(missing_external_verification());
+    }
     let Some(authority) =
         verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
     else {
@@ -401,6 +411,16 @@ pub(crate) fn verify_source_refund(
         route
             .validate()
             .map_err(|e| ("bad_pftl_uniswap_route", e))?;
+    }
+    crate::ethereum_beacon::require_inbound(
+        genesis,
+        block_height,
+        operation.external_event_proof.as_ref(),
+    )?;
+    if genesis.inbound_required(block_height)
+        && route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED
+    {
+        return Err(missing_external_verification());
     }
     let Some(authority) =
         verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
@@ -571,6 +591,16 @@ pub(crate) fn verify_return_import(
     route: &PftlUniswapConsensusRouteState,
     operation: &PftlUniswapReturnImportOperation,
 ) -> Result<(), ExecutionError> {
+    crate::ethereum_beacon::require_inbound(
+        genesis,
+        block_height,
+        operation.external_event_proof.as_ref(),
+    )?;
+    if genesis.inbound_required(block_height)
+        && route.route_trust_class == postfiat_bridge::ROUTE_TRUST_CLASS_CONTROLLED
+    {
+        return Err(missing_external_verification());
+    }
     let Some(authority) =
         verify_live_route_reference(genesis, ledger, compatibility, block_height, route)?
     else {

@@ -72,7 +72,10 @@ pub(super) fn verify(
     v: &NavReservePublicValuesV1,
     height: u64,
 ) -> Check<()> {
-    if genesis.nav_reserve_routes.is_empty() && op.source_provenance.is_empty() {
+    let strict = genesis
+        .nav_authentication_height
+        .is_some_and(|h| height >= h);
+    if !strict && genesis.nav_reserve_routes.is_empty() && op.source_provenance.is_empty() {
         return Ok(());
     }
     let route = genesis
@@ -88,6 +91,7 @@ pub(super) fn verify(
     {
         return Err(err(POLICY));
     }
+    let mut sessions = BTreeSet::new();
     let mut net = 0u64;
     for (source, evidence) in route.sources.iter().zip(&op.source_provenance) {
         evidence
@@ -106,12 +110,27 @@ pub(super) fn verify(
         {
             return Err(err("nav_source_timestamp_invalid"));
         }
-        // Recognize the entire canonical grammar, then bind the only allowed
-        // account/unit and the typed net value. Never search for a substring.
-        if evidence.response_context
-            != evidence.canonical_response(&source.account_commitment, &v.valuation_unit_id)
+        if !evidence.matches_disclosure(&source.account_commitment, &v.valuation_unit_id)
+            && (strict
+                || evidence.response_context
+                    != evidence
+                        .canonical_response(&source.account_commitment, &v.valuation_unit_id))
         {
             return Err(err("nav_source_context_invalid"));
+        }
+        for sig in &evidence.signatures {
+            if let Some(session) = &sig.session {
+                if !sessions.insert(&session.client_random)
+                    || !sessions.insert(&session.server_random)
+                    || session.transcript(&evidence.response_context).ok().as_ref()
+                        != sig.transcript_hash.as_ref()
+                    || sig.transcript_hash.is_none()
+                {
+                    return Err(err("nav_tls_session_invalid"));
+                }
+            } else if strict && sig.transcript_hash.is_some() {
+                return Err(err("nav_tls_session_invalid"));
+            }
         }
         authenticate(source, evidence, op)?;
         net = net

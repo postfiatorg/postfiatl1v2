@@ -43,7 +43,44 @@ pub fn build_fastlane_checkpoint(
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
+    let max = postfiat_types::fastlane_pages::MAX_ROWS;
+    if [
+        state.objects.len(),
+        state.terminal_tombstones.len(),
+        state.imported_deposits.len(),
+        state.reservations.len(),
+        state
+            .exit_claims
+            .values()
+            .filter(|c| !redeemed_claims.contains(&c.exit_claim_id))
+            .count(),
+    ]
+    .into_iter()
+    .any(|n| n > max)
+    {
+        return Err(FastLaneCheckpointError::InvalidHandoff);
+    }
     let snapshot = FastLaneHandoffV1 {
+        reservations: state
+            .reservations
+            .iter()
+            .map(|(k, r)| (*k, r.clone()))
+            .collect(),
+        pending: state
+            .swaps
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    FastSwapLocalStatusV1::Prepared
+                        | FastSwapLocalStatusV1::DecisionLocked
+                        | FastSwapLocalStatusV1::DecidedConfirm
+                        | FastSwapLocalStatusV1::DecidedCancel
+                )
+            })
+            .take(max + 1)
+            .cloned()
+            .collect(),
         objects: state.objects.values().cloned().collect(),
         exit_claims: state
             .exit_claims
@@ -109,7 +146,7 @@ pub fn fastlane_checkpoint_drain_ready(state: &FastLaneStateV1) -> bool {
 }
 
 pub fn fastlane_checkpoint_rotation_ready(state: &FastLaneStateV1) -> bool {
-    fastlane_checkpoint_drain_ready(state)
+    (fastlane_checkpoint_drain_ready(state) || !state.reservations.is_empty())
         && state.policy_snapshots.values().all(|policy| {
             state
                 .prepare_fences
@@ -197,7 +234,18 @@ fn validate_handoff(
                     && !previous.is_some_and(|prior| prior.contains_claim(claim)))
         })
         || previous.is_some_and(|prior| {
-            prior.exit_claims.iter().any(|claim| {
+            // A reconfiguration cannot silently unlock inherited objects.
+            prior.reservations.iter().any(|(key, reservation)| {
+                let carried = snapshot
+                    .reservations
+                    .binary_search_by_key(key, |r| r.0)
+                    .is_ok_and(|i| snapshot.reservations[i].1 == *reservation);
+                !carried
+                    && snapshot
+                        .terminals
+                        .binary_search_by_key(&reservation.swap_id, |t| t.swap_id)
+                        .is_err()
+            }) || prior.exit_claims.iter().any(|claim| {
                 !spent.contains(&claim.exit_claim_id) && !snapshot.contains_claim(claim)
             })
         })
@@ -492,6 +540,55 @@ mod tests {
             FastLaneCheckpointCertificateV1 { votes }
         };
         let certificate = sign(&checkpoint);
+        let wire = serde_json::to_vec(&certificate).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FastLaneCheckpointCertificateV1>(&wire).unwrap(),
+            certificate
+        );
+        let mut maximum = checkpoint.clone();
+        maximum.committee.validator_count = 25;
+        maximum.committee.quorum = 17;
+        maximum.committee.chain.chain_id = "x".repeat(4096);
+        for width in [
+            postfiat_crypto_provider::ML_DSA_65_SIGNATURE_BYTES,
+            postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES,
+        ] {
+            let mut qc = FastLaneCheckpointCertificateV1 {
+                votes: (0..25)
+                    .map(|i| postfiat_types::FastLaneCheckpointVoteV1 {
+                        checkpoint: maximum.clone(),
+                        validator_id: format!("{i:0255}"),
+                        signature: vec![1; width],
+                    })
+                    .collect(),
+            };
+            let bytes = qc.state_commitment_bytes().unwrap();
+            assert!(bytes.len() > 128 * 1024 && bytes.len() <= postfiat_types::FASTLANE_QC_BYTES);
+            let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+                operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                    certificate: qc.clone(),
+                },
+            };
+            assert!(tx.canonical_bytes().unwrap().len() <= postfiat_types::FASTLANE_QC_BYTES);
+            qc.votes[0]
+                .signature
+                .resize(postfiat_crypto_provider::ML_DSA_87_SIGNATURE_BYTES + 1, 1);
+            assert!(qc.state_commitment_bytes().is_err());
+        }
+        let mut pages = checkpoint.handoff.clone().unwrap();
+        pages.imported_deposits = (0..17)
+            .map(|n| postfiat_types::FastSwapDepositIdV1([n; 48]))
+            .collect();
+        let root = pages.page_root().unwrap();
+        let wire = serde_json::to_value(&pages).unwrap();
+        assert_eq!(wire["imported_deposits"].as_array().unwrap().len(), 3);
+        pages.imported_deposits.pop();
+        assert_ne!(pages.page_root().unwrap(), root);
+        pages.imported_deposits.resize(
+            postfiat_types::fastlane_pages::MAX_ROWS + 1,
+            postfiat_types::FastSwapDepositIdV1::ZERO,
+        );
+        assert!(pages.page_root().is_err());
         let mut legacy = checkpoint.clone();
         legacy.handoff = None;
         assert!(!serde_json::to_string(&legacy).unwrap().contains("handoff"));

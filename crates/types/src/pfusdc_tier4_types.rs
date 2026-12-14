@@ -461,7 +461,13 @@ pub struct PfUsdcArcFinalityStateV1 {
     /// the governed bootstrap height, advanced only when evicting an era.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_era_floor: Option<u64>,
+    /// Ordinary headers observed before retirement. Rotation headers are
+    /// already committed in authenticated_rotations.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub authenticated_headers: std::collections::BTreeMap<u64, String>,
 }
+
+pub const MAX_RETIRED_ERA_AGE: u64 = 256;
 
 impl PfUsdcArcFinalityStateV1 {
     pub fn validate(&self) -> Result<(), String> {
@@ -514,6 +520,20 @@ impl PfUsdcArcFinalityStateV1 {
         }
         if self.authenticated_rotations.len() > MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
             return Err("pfUSDC Arc finality state exceeds authenticated rotation limit".to_string());
+        }
+        for (&height, hash) in &self.authenticated_headers {
+            if self.validator_era_floor.is_none_or(|floor| height <= floor)
+                || height > self.latest_block_height
+                || self.latest_block_height - height > MAX_RETIRED_ERA_AGE
+                || (height == self.latest_block_height && hash != &self.latest_block_hash)
+                || self
+                    .authenticated_rotations
+                    .iter()
+                    .any(|r| r.block_height == height)
+            {
+                return Err("invalid Arc historical header".into());
+            }
+            validate_lower_hex_len("arc_header.hash", hash, 64)?;
         }
         let eras = self.validator_era_floor.is_some();
         let mut prev_height = self.validator_era_floor.unwrap_or_default();
@@ -589,6 +609,13 @@ impl PfUsdcArcFinalityStateV1 {
                 });
             }
         }
+        if let Some(floor) = self.validator_era_floor {
+            self.authenticated_headers
+                .retain(|h, _| *h > floor && height - *h <= MAX_RETIRED_ERA_AGE);
+            if input == output {
+                self.authenticated_headers.insert(height, hash.to_owned());
+            }
+        }
     }
 
     /// Historical rule: every accepted proof must be for a strictly newer Arc
@@ -654,7 +681,13 @@ impl PfUsdcArcFinalityStateV1 {
             return Err("pfUSDC Arc proof does not match its pinned route state".to_string());
         }
         if let Some(floor) = self.validator_era_floor {
-            if !admit_settled_heights || values.arc_block_height <= floor {
+            if !admit_settled_heights
+                || values.arc_block_height <= floor
+                || self
+                    .latest_block_height
+                    .saturating_sub(values.arc_block_height)
+                    > MAX_RETIRED_ERA_AGE
+            {
                 return Err("Arc proof outside retained validator eras".into());
             }
         }
@@ -706,6 +739,14 @@ impl PfUsdcArcFinalityStateV1 {
                 return Err("pfUSDC Arc proof does not match the recorded rotating block".into());
             }
             return Ok(());
+        }
+        // A valid signature today does not establish the canonical hash of
+        // a skipped height. Only a header pinned while active can authorize it.
+        if self.validator_era_floor.is_some()
+            && self.authenticated_headers.get(&values.arc_block_height)
+                != Some(&values.arc_block_hash)
+        {
+            return Err("Arc historical block was not pinned".into());
         }
         let expected = end.filter(|_| self.validator_era_floor.is_some())
             .map_or(&self.validator_set_commitment, |r| &r.validator_set_commitment_in);
@@ -762,6 +803,10 @@ impl PfUsdcArcFinalityStateV1 {
         }
         if let Some(floor) = self.validator_era_floor {
             pfusdc_append_u64(&mut out, 20, floor);
+            for (height, hash) in &self.authenticated_headers {
+                pfusdc_append_u64(&mut out, 21, *height);
+                pfusdc_append_hex(&mut out, 22, hash)?;
+            }
         }
         Ok(out)
     }

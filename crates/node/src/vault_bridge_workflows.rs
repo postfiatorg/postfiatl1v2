@@ -1616,6 +1616,13 @@ pub fn vault_bridge_deposit_relay_rpc_bundle(
 pub fn vault_bridge_burn_to_redeem_bundle(
     options: VaultBridgeBurnToRedeemBundleOptions,
 ) -> io::Result<VaultBridgeBurnToRedeemBundleReport> {
+    vault_bridge_burn_to_redeem_bundle_with_venue(options, None)
+}
+
+pub fn vault_bridge_burn_to_redeem_bundle_with_venue(
+    options: VaultBridgeBurnToRedeemBundleOptions,
+    venue_file: Option<PathBuf>,
+) -> io::Result<VaultBridgeBurnToRedeemBundleReport> {
     if options.amount_atoms == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1713,6 +1720,10 @@ pub fn vault_bridge_burn_to_redeem_bundle(
         .unwrap_or_else(|| nav_asset.finalized_reserve_packet_hash.clone());
     let operation =
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: venue_file
+                .as_deref()
+                .map(|path| read_json_file(path, "venue admission"))
+                .transpose()?,
             owner: options.owner.clone(),
             issuer: issuer.clone(),
             asset_id: options.asset_id.clone(),
@@ -1722,6 +1733,13 @@ pub fn vault_bridge_burn_to_redeem_bundle(
             reserve_packet_hash: reserve_packet_hash.clone(),
             destination_ref: options.destination_ref.clone(),
         });
+    if let AssetTransactionOperation::VaultBridgeBurnToRedeem(ref burn) = operation {
+        let code = ledger
+            .asset_definition(&options.asset_id)
+            .map_or("", |asset| asset.code.as_str());
+        postfiat_execution::shielded_funding::check_burn(&genesis, code, burn, next_height)
+            .map_err(invalid_data)?;
+    }
     operation
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;

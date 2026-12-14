@@ -17,7 +17,7 @@ Type=simple
 User=postfiat
 Group=postfiat
 SupplementaryGroups=postfiat-signer-clients
-ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-node --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl --heartbeat-ms 300000 --view-timeout-ms 30000 --max-view-timeout-ms 300000
+ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-node --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl --heartbeat-ms 300000 --view-timeout-ms 30000
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
@@ -40,15 +40,15 @@ ReadWritePaths=/var/lib/postfiat/validator-0 /var/log/postfiat
 UMask=0077
 LimitNOFILE=65536
 LimitCORE=0
-# Threads: up to 256 open transport connections, 4 to 6 per peer at a leader
+# Threads: up to 256 open transport connections, 5 to 7 per peer at a leader
 # turn (prepare, precommit, late prepare, late-vote relay, clock-field fetch,
-# deliveries kept up to 90 s, the loop's per-peer queue), and about 64 others:
-# 256 + 6 x 24 + 64 = 464 at 25 validators, 256 + 6 x 99 + 64 = 914 at 100.
+# deliveries kept up to 90 s, the loop's share and timeout queues), and about 64 others:
+# 256 + 7 x 24 + 64 = 488 at 25 validators, 256 + 7 x 99 + 64 = 1013 at 100.
 # A connection the system refuses a thread gets a `connection` rejection and
 # the service runs on. Known limit: the late-vote relay then fails its
 # attendance thread (that vote is not relayed), and the all-votes prepare and
 # precommit requests, the own vote, the vote record, the deliveries and the
-# loop's per-peer queue stop the process; so the limit keeps a wide margin.
+# loop's peer queues can stop the process. Keep a wide margin.
 TasksMax=4096
 
 [Install]

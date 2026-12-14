@@ -677,7 +677,7 @@ pub fn register_fastswap_committee(
         expected_fences.sort();
         expected_fences.dedup();
         if checkpoint.committee != previous.domain
-            || !checkpoint.drain_ready
+            || (!checkpoint.drain_ready && checkpoint.handoff.is_none())
             || (checkpoint.handoff.is_none()
                 && (!checkpoint.exit_claim_totals.is_empty() || latest_handoff(ledger).is_some()))
             || checkpoint.fenced_policy_epochs != expected_fences

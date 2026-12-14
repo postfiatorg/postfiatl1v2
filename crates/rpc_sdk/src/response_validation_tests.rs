@@ -1394,10 +1394,8 @@
         let master_seed_hex = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
         let backup = wallet_backup_from_master_seed("postfiat-wallet-sdk", master_seed_hex, 2)
             .expect("wallet backup");
-        assert_eq!(
-            backup.master_seed_hex,
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        );
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!serde_json::to_string(&backup).unwrap().contains(&master_seed_hex.to_lowercase()));
 
         let identity = wallet_identity_from_backup(&backup).expect("wallet identity");
         assert_eq!(identity.algorithm_id, ML_DSA_65_ALGORITHM);
@@ -5691,9 +5689,42 @@
             &payment.signature_hex,
             &payment.unsigned.signing_bytes(),
         );
+        // The current constructor exports a checksummed child. Recreate
+        // the original master-seed backup and verify the same identity.
+        let mut child = backup.clone();
+        backup.schema = "postfiat-wallet-backup-v1".into();
+        backup.master_seed_hex = "51".repeat(32);
+        backup.child_seed.clear();
+        backup.checksum.clear();
+        assert_eq!(
+            wallet_identity_from_backup(&backup).unwrap().address,
+            identity.address
+        );
+        let legacy = wallet_sign_payment_v2_from_fields(&backup, fields.clone()).unwrap();
+        assert_eq!(legacy.public_key_hex, identity.public_key_hex);
+        assert_wallet_context_binding(
+            &legacy.public_key_hex,
+            &legacy.signature_hex,
+            &legacy.unsigned.signing_bytes(),
+        );
         for foreign in ["ML-DSA-87", "SLH-DSA-SHA2-256s", "unknown"] {
+            child.algorithm_id = foreign.into();
+            assert_eq!(
+                wallet_identity_from_backup(&child).unwrap_err().to_string(),
+                "invalid wallet child or backup checksum"
+            );
+            assert_eq!(
+                wallet_sign_payment_v2_from_fields(&child, fields.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid wallet child or backup checksum"
+            );
             backup.algorithm_id = foreign.into();
             let expected = format!("wallet backup uses unsupported algorithm `{foreign}`");
+            assert_eq!(
+                derive_wallet_key_pair(&child).unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(
                 derive_wallet_key_pair(&backup).unwrap_err().to_string(),
                 expected
@@ -5720,7 +5751,7 @@
         fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
         wipes_on_drop(&backup);
         wipes_on_drop(&key);
-        assert!(!format!("{backup:?}").contains(&backup.master_seed_hex));
+        assert!(!format!("{backup:?}").contains(&backup.child_seed));
         assert!(!format!("{key:?}").contains(&format!("{:?}", &key.private_key[..])));
     }
 

@@ -439,7 +439,7 @@ async function createWallet(page, passphrase) {
   await page.getByRole('button', { name: 'Create a new wallet', exact: true }).click();
   await page.locator('.pf-seed-display').waitFor();
   const seed = (await page.locator('.pf-seed-display').textContent() || '').trim();
-  assert.match(seed, /^[0-9a-f]{64}$/, 'production wallet generated a local seed');
+  assert.match(seed, /^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/, 'production wallet generated a local seed');
   await page.locator('.pf-checkbox input').check();
   await page.locator('input[placeholder="Encryption passphrase (min 10 chars)"]').fill(passphrase);
   await page.locator('input[placeholder="Confirm passphrase"]').fill(passphrase);

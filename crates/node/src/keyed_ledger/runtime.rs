@@ -346,7 +346,13 @@ impl Runtime {
                 disk_reserve: 256 << 20,
             },
             &store.ledger_engine_seal_key(),
-        )?;
+        )?
+        .with_work_limits(postfiat_state_engine::WorkLimits {
+            raw_changes: 262_144,
+            patch_bytes: 128 << 20,
+            final_paths: 8192,
+            compaction_slice_bytes: 4 << 20,
+        })?;
         #[cfg(test)]
         let config = config.with_io_hook(|stage| {
             postfiat_storage::transactional::test_ledger_faults::checkpoint_boundary(stage);

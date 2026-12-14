@@ -4,19 +4,23 @@
 allow = []
 executables = ["account_gov_v1_check"]
 
-# Gate 12: modeled sources reviewed against db159c4e1.
+# Gate 12: account controls, retirement policy and deposit authority.
+# Wave C. Verification reuse preserves the authority checks. NFT, venue and Base encodings add no governance actions.
 [sources]
-"crates/execution/src/deposit_authority.rs" = "9c9b31e8ad2ae841b2d622e36188b54be07f6139d65639452c15738f3cae19f8"
-"crates/execution/src/entrypoints.rs" = "f3b19c95ead24c1b5088bcdbce3c9177f9368eade260879842ad672adbd71dda"
-"crates/execution/src/owned_transfer.rs" = "1ce542268ee0e47f24cda69bb84b3ed5efce3eb5d5675d74c1ab0976a10dba24"
-"crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
+"crates/execution/src/deposit_authority.rs" = "c001e63082dda183d6d391baa1c6eff8b70bd24b0c19c19fd3867959732f7ffc"
+"crates/execution/src/entrypoints.rs" = "8c3861a5f97009e9c3e6ab68a2fb6ec31cb5a6d0e73e9215f901d5c66d848f0f"
+"crates/execution/src/owned_transfer.rs" = "30f6d53f98daa24e3bf4b7e6e513dca14e5acb70ed8fcfb56bca0de3c15f7f5f"
+"crates/execution/src/root_accounts.rs" = "a1638b020f47eb39be36f6637cc90b2fbd9c851bd5fbb8425e03228af38b33f2"
 "crates/types/src/account_owned_asset_types.rs" = "67b97dd199ed596594c8a70fa7c68c417194c911b28044cf698a5990d4e90144"
-"crates/types/src/root_accounts.rs" = "ec1bfddeb69554025051d143202fe894832068bccd71dab5ec9b0370f200b1d1"
+"crates/types/src/market_nav_asset_types.rs" = "60de81227b550149b7193bd98b67ea87ed9f19ac18f60e07bf11f1be1251bb95"
+"crates/types/src/root_accounts.rs" = "5642c95afa8ed8f3e7bdb942db1f01d423e46b117d8935415fd4dea861e3972e"
 "crates/types/src/root_accounts/address.rs" = "36db5654d138915cec56e15bfe30d722a760bcfb40b7fcc799d7f5193ac33fa2"
 "crates/types/src/root_accounts/deposit.rs" = "c06b860d8a897cad84e437992a730d1cea812a5d9fce6f49aeedb83f3b21a4de"
-"crates/types/src/transactions_mempool_receipts.rs" = "740265d3d54a24ff75a82825ccb9cae39176870f7a7887071dfde52f3c0a1520"
+"crates/types/src/transactions_mempool_receipts.rs" = "f265b7878b78a0b324671485a44fd8dbcfbfd543662cd757e43d2be12eb11c10"
 
 [theorems]
+"AccountGovV1.Conformance.accepted_trace_exact" = "c6f84aa24665d7a5859fa99f1b32361f856a664c3c660d2629f879ac1b06c5e4"
 "AccountGovV1.allBoundsBefore_closeTail_append" = "e15dd8be83f0940bebd2dd9393d42e920f0fa208f77f7b952bdf3b0e5eddb5f3"
 "AccountGovV1.allBoundsBefore_mono" = "83016dc6caf3ab8d8163987ef93f3ea161f278e61a60c157274e1b86e1150087"
 "AccountGovV1.allClosedBefore_mono" = "05c82e42efd105f5255fc9ece324d768dbe16c47f2b67c667f5eea794f008d89"
@@ -97,6 +101,27 @@ executables = ["account_gov_v1_check"]
 "AccountGovV1.AccountState.windowWidth" = "038c0b0bcca4d9c7061e5a4c93d6740ad94eb403f3003650d1e7a48e7e34e737"
 "AccountGovV1.AllBoundsBefore" = "c78d53f7fe3eba2eba46f5b5e1a9a15e218159f0330d3fbb686899d5c92e46d3"
 "AccountGovV1.AllClosedBefore" = "b0c80faaebadc2c5149e5dc614aa06050695807e4c025cf89decd4f192c8f33f"
+"AccountGovV1.Conformance.Action" = "b775bd95af211ad921610eaa175cc05a98a787f002584e695eab2a06e6a3ed57"
+"AccountGovV1.Conformance.Action.casesOn" = "368beb5c14ca3b1e00fff8bf1f551d6b662d1527c1f65338d046cd46f08884d2"
+"AccountGovV1.Conformance.Action.debit" = "63118c7f72901ab52dc2830ac14b6820f7f61c619dfa64aa634cb0488fde45de"
+"AccountGovV1.Conformance.Action.deposit" = "244ecc6e43aa1ea30a034982ee6004943fd09ae1d80c1fff8032459683851190"
+"AccountGovV1.Conformance.Action.guard" = "0d736b52c9481686e8f74deed4c75128cca424bccee67877803f2e251fbd313e"
+"AccountGovV1.Conformance.Action.rec" = "aa3c1380e1dc966fb21beae1b2b08bcd03c4e49094569cf46e591b3562d63c15"
+"AccountGovV1.Conformance.accepts" = "edd7c1a8cf434393731df7898250d784c5f371a756166fbb2eddfa8dfe539616"
+"AccountGovV1.Conformance.actionText" = "554d4019e4ed3ece8c6c06ae522f3f8de051a0648c50da576ed4ed3b3903266e"
+"AccountGovV1.Conformance.actionText.match_1" = "098a08bf7cc13134ab704885e9bb5cc694c2184076a3f6d870093af4cd9377b1"
+"AccountGovV1.Conformance.actions" = "4d952885f5dea2bc2b81c749f1ebfbfca260a9cd22f8d997e3bb3e0a83c1a9b5"
+"AccountGovV1.Conformance.address" = "c5e2c26b0b3e0bcde1c9e7327cab7e8ce46115abfa16729eea1d1367ca2194c6"
+"AccountGovV1.Conformance.expected" = "c8f0cddb873d2f40a19589c43d33d95a2f5739de3c5d967f74dba9f861b5caf8"
+"AccountGovV1.Conformance.expected.match_1" = "6922f12c4e57dbd2ceab48471590a3b945207777a6291bd93ad8eca3f6815676"
+"AccountGovV1.Conformance.operation" = "fc05830f0362c4bf4b20dd95b453d99294768810a5bb8de081234999e429f2dd"
+"AccountGovV1.Conformance.root" = "a65873a45f16cd9d054b0b5ff8e5948aff5964e4cdcf3ed186dac077e8c4f5b4"
+"AccountGovV1.Conformance.rows" = "54c02a4b74dd8e388c26e6f7a32768c2ae4e7218f9ce9d67460d8ae09acc1804"
+"AccountGovV1.Conformance.rows.match_1" = "a9ec6274306fb8309ae51ea85432a80bf0b385accd3fec959d84190192862714"
+"AccountGovV1.Conformance.rows.match_2" = "1e0187a724ea623b2ee22691471239f7d4e4e38f943aea98975eae5a60d877d3"
+"AccountGovV1.Conformance.rows.match_3" = "8aa1a7a32c7f6f194d4bd1535372fc462904c2db56b0c272422f43f80426f85e"
+"AccountGovV1.Conformance.rows.match_4" = "fe61518ad7e6ab91bb45cf123fbc6869b283130f8528387583e60b25069a082f"
+"AccountGovV1.Conformance.stateText" = "b6262e46a705c5d5eb9c79e4e2af78494efbff2f8184aa2669dc2b7d710d632d"
 "AccountGovV1.DepositWitness" = "37e9bb4ac1d1e450d6c0b2029284f7bdb6117397d7522718c3b6211d84cda1b6"
 "AccountGovV1.DepositWitness.account" = "c0d396770c3ebfaf99a6eb3b999cb8157289194ca418d545962580d02b582870"
 "AccountGovV1.DepositWitness.epoch" = "b60c1fc5b6717d2a5232f6ff383bbc496fcb52b6e7f32d2552d289589480a51e"

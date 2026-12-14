@@ -47,6 +47,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         free_edit: false,
         protection_fees: 0,
         epochs: vec![EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: bytes_to_hex(&day.public_key),

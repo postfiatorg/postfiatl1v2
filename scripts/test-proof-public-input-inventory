@@ -85,6 +85,20 @@ def main() -> None:
         if source_marker not in orchard_source:
             raise SystemExit(f"{name}: source length marker missing")
 
+    swap = systems["AssetOrchard swap"]
+    split = swap["split_proof_pair"]
+    extra = split["additional_instance"]
+    split_source = "crates/privacy_orchard/src/split_swap.rs"
+    if (
+        split_source not in document["source_hashes"]
+        or split["circuit_id"] != "asset_orchard.swap.split.v1"
+        or split["public_instance_length_per_proof"] != swap["public_instance_length"] + 1
+        or extra["index"] != swap["public_instance_length"]
+        or extra["name"] != "shared_swap_values"
+        or not extra["binding"]
+    ):
+        raise SystemExit("AssetOrchard split proof pair: shared binding layout mismatch")
+
     if "Groth16Verifier::verify(" not in (
         ROOT / "crates/execution/src/nav_sp1_verifier.rs"
     ).read_text(encoding="utf-8"):
@@ -305,6 +319,7 @@ def main() -> None:
 
     public_fields = sum(
         len(system.get("public_instances", system.get("public_values", [])))
+        + int("split_proof_pair" in system)
         + len(system.get("withdrawal_public_values", []))
         + len(system.get("checkpoint_public_values", []))
         for system in systems.values()

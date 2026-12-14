@@ -219,13 +219,9 @@ pub const MAX_RPC_PARAM_STRING_BYTES: usize = 4096;
 /// far below this (`py-00000001`, `local-1`, 32-hex ids, `proxy-…` ids).
 pub const MAX_RPC_ID_BYTES: usize = 256;
 pub const MAX_RPC_SIGNED_TRANSFER_JSON_BYTES: usize = 64 * 1024;
-/// FastLane primary control transactions carry ML-DSA-65 signatures and keys
-/// as JSON number arrays. Measured: the five-vote epoch-1 AnchorCheckpoint of
-/// 2026-10-07 is 70,944 JSON bytes for 19,705 canonical bytes (3.60x); a
-/// six-validator ActivateCommittee is 176,179 JSON for 17,989 canonical. At
-/// 3.6x, 256 KiB of JSON is about 71 KiB canonical, under the node's 128 KiB
-/// canonical-binary mempool limit, which stays the binding consensus bound.
-pub const MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES: usize = 256 * 1024;
+/// Includes the bounded shared handoff pages and signatures encoded as
+/// JSON number arrays. Canonical limits are enforced by operation kind.
+pub const MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// An asset operation can carry the consensus-bounded SP1 Groth16 proof and
 /// public-values byte arrays. Their JSON representation is larger than the
 /// binary payload, so keep a separate bounded quote limit.
@@ -290,7 +286,7 @@ pub const OWNED_RECOVERY_LOCK_ID_HEX_LEN: usize = 96;
 /// (`validate_hex_string(.., Some(96))`, lowercase only).
 pub const OWNED_CERTIFICATE_SELECTOR_HEX_LEN: usize = 96;
 pub const MAX_RPC_BATCH_ARCHIVE_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
-pub const WALLET_BACKUP_FILE_SCHEMA: &str = "postfiat-wallet-backup-v1";
+pub const WALLET_BACKUP_FILE_SCHEMA: &str = "postfiat-wallet-backup-v2";
 pub const WALLET_DERIVATION_DOMAIN: &str = "postfiat.wallet.seed.v1";
 pub const WALLET_DERIVATION_KDF: &str = "sha3-384-domain-truncate32";
 pub const WALLET_KEY_ROLE_TRANSPARENT_SPEND: &str = "transparent-spend";
@@ -2668,6 +2664,7 @@ pub struct ReceiptSummary {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalletBackupFile {
     pub schema: String,
     pub algorithm_id: String,
@@ -2676,7 +2673,13 @@ pub struct WalletBackupFile {
     pub chain_id: String,
     pub account_index: u32,
     pub key_role: String,
+    // Read-only v1 migration. Never serialize a parent secret.
+    #[serde(default, skip_serializing)]
     pub master_seed_hex: String,
+    #[serde(default)]
+    pub child_seed: String,
+    #[serde(default)]
+    pub checksum: String,
 }
 
 impl fmt::Debug for WalletBackupFile {
@@ -2689,9 +2692,16 @@ impl fmt::Debug for WalletBackupFile {
     }
 }
 
+impl zeroize::Zeroize for WalletBackupFile {
+    fn zeroize(&mut self) {
+        self.master_seed_hex.zeroize();
+        self.child_seed.zeroize();
+    }
+}
+
 impl Drop for WalletBackupFile {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.master_seed_hex);
+        zeroize::Zeroize::zeroize(self);
     }
 }
 
@@ -3016,6 +3026,8 @@ fn contains_key_material_marker(value: &str) -> bool {
         "private_key_hex",
         "public_key_hex",
         "master_seed_hex",
+        "child_seed",
+        "pfseed1-",
         "spending_key_hex",
         "full_viewing_key_hex",
         "rseed",

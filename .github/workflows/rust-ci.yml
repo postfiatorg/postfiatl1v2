@@ -145,7 +145,8 @@ jobs:
           npm ci --prefix wallet-web
           npm ci --prefix wallet-proxy
       # The node test command below includes lean_consensus_v2_conformance.
-      - name: Install pinned Lean for the consensus trace checker
+      - &install-lean
+        name: Install pinned Lean for differential trace checkers
         run: |
           cd "$RUNNER_TEMP"
           archive=lean-4.20.0-linux.tar.zst
@@ -318,6 +319,8 @@ jobs:
         run: |
           npm ci --prefix wallet-web
           npm ci --prefix wallet-proxy
+      # The workspace includes the execution differential oracles.
+      - *install-lean
       - name: Every test runs in exactly one test job or step
         # The listing builds the whole workspace; the step below reuses that
         # build, because --exclude postfiat-node resolves the same features.

@@ -2664,6 +2664,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        shielded_funding: _, // Pinned by genesis_hash.
         account_window_blocks: _,
         account_verification_units: _,
         account_governance: _,
@@ -2700,9 +2701,13 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         bridge_quorum_policy_v2_activation_height: _,
         bridge_cancel_v2_activation_height: _,
         navcoin_overlay_guardrails_v1_activation_height: _,
+        inbound_proof_height: _,
+        inbound_bootstrap: _,
+        nav_authentication_height: _,
         nav_reserve_routes: _, // Committed by genesis_hash.
         // Committed through the genesis hash; an execution gate only.
         fastpay_compact_recovery_activation_height: _,
+        fastpay_require_input_commitment: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
         asset_orchard_sound_circuits_v1_activation_height: _,
@@ -2943,6 +2948,9 @@ pub(super) fn append_account(bytes: &mut impl CanonicalSink, prefix: &str, accou
             append_canonical_u64(bytes, "account.epoch", row.epoch);
             append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
             append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            if let Some(root) = &row.rotated_root {
+                append_canonical_str(bytes, "account.epoch.rotated_root", root);
+            }
             append_canonical_bool(bytes, "account.epoch.guard", row.guard);
             append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
             append_canonical_bool(
@@ -3120,6 +3128,43 @@ pub(super) fn append_nft(bytes: &mut impl CanonicalSink, prefix: &str, nft: &Nft
         nft.issuer_transfer_fee,
     );
     append_canonical_bool(bytes, &format!("{prefix}.burned"), nft.burned);
+    if !nft.offers.is_empty() {
+        append_canonical_usize(bytes, &format!("{prefix}.offer_count"), nft.offers.len());
+        for offer in &nft.offers {
+            append_canonical_str(bytes, &format!("{prefix}.offer.id"), &offer.id);
+            append_canonical_str(bytes, &format!("{prefix}.offer.maker"), &offer.maker);
+            append_canonical_bool(bytes, &format!("{prefix}.offer.sell"), offer.sell);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.price"), offer.price);
+            append_canonical_u64(bytes, &format!("{prefix}.offer.expires"), offer.expires);
+        }
+    }
+}
+
+#[test]
+fn nft_offer_commitment_binds_price_and_removal() {
+    let mut nft: NftDefinition = serde_json::from_value(serde_json::json!({
+        "nft_id":"a","issuer":"b","owner":"b","collection_id":"c","serial":1,"metadata_hash":"d"
+    }))
+    .unwrap();
+    let digest = |n: &NftDefinition| {
+        let mut sink = StreamingCanonicalHasher::new("test");
+        append_nft(&mut sink, "nft", n);
+        sink.finish()
+    };
+    let empty = digest(&nft);
+    nft.offers.push(postfiat_types::NftOffer {
+        id: "id".into(),
+        maker: "b".into(),
+        sell: true,
+        price: 3,
+        expires: 20,
+    });
+    let listed = digest(&nft);
+    assert_ne!(empty, listed);
+    nft.offers[0].price += 1;
+    assert_ne!(digest(&nft), listed);
+    nft.offers.clear();
+    assert_eq!(digest(&nft), empty);
 }
 
 pub(super) fn append_offer(bytes: &mut impl CanonicalSink, prefix: &str, offer: &Offer) {

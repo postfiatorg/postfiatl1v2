@@ -38,7 +38,10 @@ test('empty-wallet onboarding can restore an encrypted wallet backup', async () 
 
   assert.match(app, /onImportBackup=\{handleImportBackup\}/);
   assert.match(onboard, /Restore from encrypted backup/);
-  assert.match(onboard, /This is the 64-character hexadecimal recovery seed—not the passphrase/);
+  assert.match(onboard, /Enter the full pfseed1 recovery code/);
+  assert.match(onboard, /Keep your unlock passphrase separate/);
+  assert.match(onboard, /Legacy 64-character seeds have no checksum/);
+  assert.match(onboard, /Verify the preview address carefully/);
   assert.match(onboard, /backup\.vault\.ciphertext/);
   assert.match(onboard, /isValidAddress\(backup\.metadata\.address\)/);
   assert.doesNotMatch(onboard, /decryptVault/);

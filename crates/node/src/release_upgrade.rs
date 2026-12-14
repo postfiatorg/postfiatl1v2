@@ -392,6 +392,49 @@ pub struct UpgradeNodeStatusProbe {
 }
 
 pub trait UpgradeSystemHooks {
+    fn verify_provenance(
+        &self,
+        file: &Path,
+        arch: &str,
+        manifest: &ReleaseManifestV3,
+        digest: &str,
+        online: bool,
+    ) -> Result<(), String> {
+        // Embed the trusted policy. Never execute any helper from the download.
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-I",
+            "-c",
+            include_str!("../../../scripts/verify-release-provenance"),
+        ])
+        .arg(file.parent().unwrap_or(Path::new(".")))
+        .arg("--candidate")
+        .arg(file)
+        .args([
+            "--arch",
+            arch,
+            "--sha256",
+            digest,
+            "--tag",
+            &manifest.release_id,
+            "--commit",
+            &manifest.git_revision,
+        ]);
+        if online {
+            cmd.arg("--online");
+        }
+        let output = cmd
+            .output()
+            .map_err(|e| format!("cannot verify provenance: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "provenance refused: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(())
+    }
+
     fn stop_units(&self, units: &[String]) -> Result<(), String>;
     fn start_units(&self, units: &[String]) -> Result<(), String>;
     fn probe_node(
@@ -1642,6 +1685,14 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 /// Atomic binary replacement: write `<dest>.staging.<pid>`, chmod 0755,
 /// `fsync`, atomic `rename(2)`, and `fsync` parent directory.
 pub fn atomic_install_binary(staged_source: &Path, dest_binary: &Path) -> io::Result<()> {
+    install_checked(staged_source, dest_binary, None)
+}
+
+fn install_checked(
+    staged_source: &Path,
+    dest_binary: &Path,
+    expected: Option<&ReleaseBinaryArtifactV3>,
+) -> io::Result<()> {
     let parent = dest_binary.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1656,8 +1707,7 @@ pub fn atomic_install_binary(staged_source: &Path, dest_binary: &Path) -> io::Re
     let staging = parent.join(format!("{file_name}.staging.{}", std::process::id()));
     let mut src = File::open(staged_source)?;
     let mut dst = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(&staging)?;
     io::copy(&mut src, &mut dst)?;
@@ -1669,6 +1719,15 @@ pub fn atomic_install_binary(staged_source: &Path, dest_binary: &Path) -> io::Re
         let mut perms = fs::metadata(&staging)?.permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&staging, perms)?;
+    }
+    if let Some(artifact) = expected {
+        let (digest, size) = sha256_file_and_size(&staging)?;
+        if digest != artifact.binary_sha256 || size != artifact.binary_size_bytes {
+            let _ = fs::remove_file(&staging);
+            return Err(io::Error::other(
+                "candidate changed after provenance verification",
+            ));
+        }
     }
     fs::rename(&staging, dest_binary)?;
     fsync_dir(parent)?;
@@ -2542,6 +2601,30 @@ pub fn execute_upgrade(
         None
     };
 
+    let result = candidate_path
+        .as_deref()
+        .ok_or_else(|| {
+            "supply --binary-file for provenance verification during --check".to_string()
+        })
+        .and_then(|file| {
+            hooks.verify_provenance(
+                file,
+                &arch,
+                &manifest,
+                &artifact.binary_sha256,
+                downloaded_temp.is_some(),
+            )
+        });
+    if let Err(error) = result {
+        if let Some(path) = downloaded_temp {
+            let _ = fs::remove_file(path);
+        }
+        report.exit_code = UPGRADE_EXIT_SECURITY_REFUSAL;
+        report.error_code = Some("invalid_release_provenance".into());
+        report.message = Some(error);
+        return report;
+    }
+
     // Step 4: `--check` read-only exit codes (0, 10, 11).
     if options.check_only {
         let already_at_release = pre_probe
@@ -2745,7 +2828,7 @@ pub fn execute_upgrade(
     };
 
     // Step 7: Atomic binary swap.
-    let swap_result = atomic_install_binary(&staged_binary, &options.binary_path);
+    let swap_result = install_checked(&staged_binary, &options.binary_path, Some(artifact));
     discard_candidate(&downloaded_temp);
     if let Err(error) = swap_result {
         return rollback(&format!("atomic binary swap failed: {error}"), &mut report);
@@ -3338,6 +3421,19 @@ mod tests {
     }
 
     impl UpgradeSystemHooks for MockHooks {
+        fn verify_provenance(
+            &self,
+            file: &Path,
+            _: &str,
+            _: &ReleaseManifestV3,
+            _: &str,
+            _: bool,
+        ) -> Result<(), String> {
+            if file.with_extension("refuse").exists() {
+                return Err("invalid provenance".into());
+            }
+            Ok(())
+        }
         fn stop_units(&self, _units: &[String]) -> Result<(), String> {
             let stops = self.log().iter().filter(|l| l.starts_with("stop")).count();
             if self.stops_that_work.is_some_and(|limit| stops >= limit) {
@@ -4303,6 +4399,27 @@ mod tests {
             report.error_code.as_deref(),
             Some("installed_release_record_invalid")
         );
+    }
+
+    #[test]
+    fn provenance_failure_precedes_service_stop() {
+        let fixture = Fixture::new("provenance");
+        let hooks = fixture.hooks();
+        let file = fixture.options.binary_file.as_ref().unwrap();
+        fs::write(file.with_extension("refuse"), []).unwrap();
+        let report = execute_upgrade(&fixture.options, &hooks);
+        assert_eq!(
+            report.error_code.as_deref(),
+            Some("invalid_release_provenance")
+        );
+        assert!(hooks.log().is_empty());
+        let manifest: ReleaseManifestV3 =
+            serde_json::from_slice(&fs::read(fixture.options.manifest_file.unwrap()).unwrap())
+                .unwrap();
+        let digest = sha256_file_and_size(file).unwrap().0;
+        assert!(LiveUpgradeSystemHooks
+            .verify_provenance(file, "linux-x86_64", &manifest, &digest, false)
+            .is_err());
     }
 
     #[test]

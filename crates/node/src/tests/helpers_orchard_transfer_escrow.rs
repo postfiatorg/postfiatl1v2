@@ -950,7 +950,7 @@
             validators: (0..4)
                 .map(|index| FastSwapValidatorV1 {
                     validator_id: format!("validator-{index}"),
-                    public_key: vec![index as u8 + 1],
+                    public_key: ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]).public_key,
                 })
                 .collect(),
         };
@@ -5286,7 +5286,8 @@
         let key = read_key_file(&key_file).expect("wallet key file");
         let backup = read_wallet_backup_file(&backup_file).expect("wallet backup file");
         assert_eq!(backup.schema, WALLET_BACKUP_FILE_SCHEMA);
-        assert_eq!(backup.master_seed_hex, master_seed_hex);
+        assert!(backup.master_seed_hex.is_empty());
+        assert!(!fs::read_to_string(&backup_file).unwrap().contains(master_seed_hex));
         assert_eq!(key.address, report.address);
         assert_eq!(key.public_key_hex, report.public_key_hex);
 

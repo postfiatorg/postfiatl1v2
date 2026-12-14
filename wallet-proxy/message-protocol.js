@@ -537,6 +537,25 @@ async function deriveMessageKemKeypair(walletMasterEntropy, chainId) {
   };
 }
 
+const PRIVATE_WRAP_V2 = 'postfiat-l1-v2/xwing-wrap/private/v2';
+const MAX_MESSAGE_KEY_LIFETIME_MS = 90 * 86400000;
+
+function checkXWingPublic(pk) {
+  if (pk.length !== XWING_PUBKEY_BYTES) throw new MessageProtocolError('invalid X-Wing key length');
+  for (let i = 0; i < 1152; i += 3) {
+    const word = pk.readUIntLE(i, 3);
+    if ((word & 4095) >= 3329 || (word >>> 12) >= 3329) {
+      throw new MessageProtocolError('non-canonical ML-KEM coefficient');
+    }
+  }
+}
+
+function wrapInfo(label, account) {
+  if (label === PRIVATE_WRAP_V2) return label + '/' + sha256(Buffer.from(account, 'utf8')).toString('hex');
+  if (label !== DOMAIN_XWING_WRAP_INFO) throw new MessageProtocolError('unsupported wrap KDF');
+  return label;
+}
+
 function computeRecipientKeyId(xwingPublicKey) {
   const pk = asBuf(xwingPublicKey);
   if (pk.length === 0) throw new MessageProtocolError('xwingPublicKey must be non-empty');
@@ -1390,6 +1409,10 @@ async function signMessageKeyBinding({
   if (xwingPk.length !== XWING_PUBKEY_BYTES) {
     throw new MessageProtocolError(`xwing_public_key must be ${XWING_PUBKEY_BYTES} bytes`);
   }
+  if (!Number.isInteger(key_epoch) || key_epoch < 0 || key_epoch > 0xffffffff) {
+    throw new MessageProtocolError('invalid key_epoch');
+  }
+  checkXWingPublic(xwingPk);
   const key_id = computeRecipientKeyId(xwingPk);
   const { mlDsa65 } = await loadPqModules();
   const preimage = computeKeyBindingPreimage({
@@ -1461,9 +1484,9 @@ async function rotateMessageKeyBinding({
   const targetEpoch = new_key_epoch === null || new_key_epoch === undefined
     ? previous_key_epoch + 1
     : new_key_epoch;
-  if (!Number.isInteger(targetEpoch) || targetEpoch < 1 || targetEpoch <= previous_key_epoch) {
+  if (!Number.isInteger(targetEpoch) || targetEpoch < 1 || targetEpoch > 0xffffffff || targetEpoch !== previous_key_epoch + 1) {
     throw new MessageProtocolError(
-      `rotated key_epoch (${targetEpoch}) must be >= 1 and strictly greater than previous_key_epoch (${previous_key_epoch})`
+      `rotated key_epoch (${targetEpoch}) must be the next epoch after previous_key_epoch (${previous_key_epoch})`
     );
   }
   return signMessageKeyBinding({
@@ -1483,7 +1506,7 @@ const defaultBindingPins = new Map();
 
 async function verifyMessageKeyBinding(
   bindingOrBytes,
-  { expectedChainId = null, expectedAccount = null, minKnownEpoch = 0, bindingPins = defaultBindingPins } = {}
+  { expectedChainId = null, expectedAccount = null, minKnownEpoch = 0, bindingPins = defaultBindingPins, nowMs = Date.now() } = {}
 ) {
   // Snapshot object inputs as well as wire inputs before the asynchronous module load.
   const binding = decodeMessageKeyBinding(
@@ -1495,6 +1518,10 @@ async function verifyMessageKeyBinding(
   if (binding.xwing_public_key.length !== XWING_PUBKEY_BYTES) {
     throw new MessageProtocolError(`MessageKeyBinding xwing_public_key must be ${XWING_PUBKEY_BYTES} bytes`);
   }
+  if (!Number.isInteger(binding.key_epoch) || binding.key_epoch < 0 || binding.key_epoch > 0xffffffff) {
+    throw new MessageProtocolError('invalid key_epoch');
+  }
+  checkXWingPublic(binding.xwing_public_key);
   const expectedKeyId = computeRecipientKeyId(binding.xwing_public_key);
   if (binding.key_id.length !== 32 || !crypto.timingSafeEqual(binding.key_id, expectedKeyId)) {
     throw new MessageProtocolError('MessageKeyBinding key_id does not match SHA-256(xwing_public_key)');
@@ -1525,19 +1552,25 @@ async function verifyMessageKeyBinding(
   if (!valid) {
     throw new MessageProtocolError('MessageKeyBinding ML-DSA-65 signature invalid');
   }
+  const age = nowMs - Number(binding.created_at_unix_ms);
+  if (!Number.isSafeInteger(age) || age < 0 || age >= MAX_MESSAGE_KEY_LIFETIME_MS) {
+    throw new MessageProtocolError('message key expired or not yet valid');
+  }
   // Compare and update synchronously after authentication. Hash the entire
   // canonical binding so a change to signed metadata also conflicts.
   const scope = JSON.stringify([binding.chain_id, binding.account]);
   const digest = sha256(encodeMessageKeyBinding(binding)).toString('hex');
+  const keyId = binding.key_id.toString('hex');
   const known = bindingPins.get(scope);
   if (known && binding.key_epoch < known.epoch) {
     throw new MessageProtocolError('MessageKeyBinding key_epoch rollback rejected');
   }
   if (known && binding.key_epoch === known.epoch) {
     if (known.digest !== digest) throw new MessageProtocolError('MessageKeyBinding key_epoch conflict');
-  } else {
-    bindingPins.set(scope, { epoch: binding.key_epoch, digest });
+  } else if (known && known.keyId === keyId) {
+    throw new MessageProtocolError('rotation must replace the previous X-Wing key');
   }
+  bindingPins.set(scope, { epoch: binding.key_epoch, digest, keyId });
   return binding;
 }
 
@@ -1590,10 +1623,12 @@ async function sealEnvelope({
     const cekCommitment = emitCekCommitment ? computeCekCommitment(contentKey, aadContext) : Buffer.alloc(0);
     bodyBytes = await xchacha20Poly1305Encrypt(contentKey, bodyNonce, bodyBuf, aadContext);
 
+    const wrapLabel = header.visibility === Visibility.PRIVATE ? PRIVATE_WRAP_V2 : DOMAIN_XWING_WRAP_INFO;
     const wraps = [];
     const seenIds = new Set();
     for (const recipient of recipients) {
       const xwingPk = asBuf(recipient.xwingPublicKey || recipient.xwing_public_key);
+      checkXWingPublic(xwingPk);
       const staticKeyId = computeRecipientKeyId(xwingPk);
       const keyHex = staticKeyId.toString('hex');
       if (seenIds.has(keyHex)) throw new MessageProtocolError('duplicate recipient_key_id');
@@ -1603,17 +1638,19 @@ async function sealEnvelope({
         ? await recipient.encapFn(xwingPk)
         : xwing.encapsulate(xwingPk);
       const xwingCt = Buffer.from(encap.cipherText);
+      if (xwingCt.length !== XWING_CIPHERTEXT_BYTES) throw new MessageProtocolError("invalid X-Wing ciphertext length");
       const sharedSecret = Buffer.from(encap.sharedSecret);
       const wireTag =
         header.visibility === Visibility.SEALED && blindSealedRecipients
           ? computeSealedRecipientTag(sharedSecret, aadContext)
           : staticKeyId;
-      const kek = deriveXWingWrapKek(sharedSecret, aadContext, wireTag);
+      const account = header.visibility === Visibility.SEALED ? '' : String(recipient.account || '');
+      const kek = deriveXWingWrapKek(sharedSecret, aadContext, wireTag, wrapInfo(wrapLabel, account));
       const wrapNonce = crypto.randomBytes(AEAD_NONCE_BYTES);
       const wrappedCek = await xchacha20Poly1305Encrypt(kek, wrapNonce, contentKey, aadContext);
       wraps.push({
         recipient_key_id: wireTag,
-        recipient_account: header.visibility === Visibility.SEALED ? '' : String(recipient.account || ''),
+        recipient_account: account,
         xwing_ciphertext: xwingCt,
         wrap_nonce: wrapNonce,
         wrapped_cek: wrappedCek,
@@ -1625,7 +1662,7 @@ async function sealEnvelope({
       aead_nonce: bodyNonce,
       aad_context: aadContext,
       chunk_index: chunkIndex,
-      kdf_info: DOMAIN_XWING_WRAP_INFO,
+      kdf_info: wrapLabel,
       recipients: wraps,
       cek_commitment: cekCommitment,
     });
@@ -1679,6 +1716,7 @@ async function openEnvelope(
     verifySenderAddress = true,
     verifySignatureFn = null,
     recipientKeyId = null,
+    expectedRecipientAccount = null,
     recipientXWingSecretKey = null,
     xwingDecapFn = null,
     enforceCanonicalOrder = false,
@@ -1791,6 +1829,16 @@ async function openEnvelope(
   if (!recipientXWingSecretKey && !xwingDecapFn) {
     throw new MessageProtocolError('recipientXWingSecretKey (or xwingDecapFn) is required');
   }
+  const label = encryptionHeader.kdf_info || DOMAIN_XWING_WRAP_INFO;
+  if (header.visibility === Visibility.PRIVATE && label !== PRIVATE_WRAP_V2 && requireCekCommitment !== false) {
+    throw new MessageProtocolError('legacy unbound PRIVATE wrap');
+  }
+  for (const w of encryptionHeader.recipients) {
+    if (w.xwing_ciphertext.length !== XWING_CIPHERTEXT_BYTES || w.recipient_key_id.length !== 32 ||
+        w.wrap_nonce.length !== AEAD_NONCE_BYTES || w.wrapped_cek.length !== AEAD_KEY_BYTES + 16) {
+      throw new MessageProtocolError('invalid X-Wing ciphertext or tag length');
+    }
+  }
   const decapWrap = async (ct) =>
     xwingDecapFn
       ? asBuf(await xwingDecapFn(ct))
@@ -1838,11 +1886,14 @@ async function openEnvelope(
     throw new MessageProtocolError('no matching RecipientWrap for recipientKeyId');
   }
 
+  if (expectedRecipientAccount !== null && expectedRecipientAccount !== wrap.recipient_account) {
+    throw new MessageProtocolError('recipient account mismatch');
+  }
   const kek = deriveXWingWrapKek(
     sharedSecret,
     expectedAad,
     wrap.recipient_key_id,
-    encryptionHeader.kdf_info || DOMAIN_XWING_WRAP_INFO
+    wrapInfo(label, wrap.recipient_account)
   );
   const cek = await xchacha20Poly1305Decrypt(kek, wrap.wrap_nonce, wrap.wrapped_cek, expectedAad);
   if (commitment.length && !crypto.timingSafeEqual(commitment, computeCekCommitment(cek, expectedAad))) {

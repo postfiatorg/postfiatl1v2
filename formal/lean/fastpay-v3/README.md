@@ -1,12 +1,11 @@
 # FastPay v3 recovery: a hand-written Lean 4 model
 
-This package is a hand-written Lean 4 model of FastPay v3 ordered recovery: the reveal and
-decision rules in `crates/execution/src/owned_transfer_recovery.rs`. It is not mechanically
-linked to the Rust code. Lean checks the theorems about the model; it does not check that the
-model matches the Rust. The model was written by reading the Rust, and it helped find three
-bugs in it (PR #366).
+This package models FastPay v3 settlement, ordered recovery and record pruning in
+`crates/execution/src/owned_transfer_recovery.rs`. Lean proves properties of the
+hand-written model. A differential test compares the model with signed Rust executions
+on fixed traces. The original model helped find three bugs in the Rust code (PR #366).
 
-- 135 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 150 theorem statements including private lemmas, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
 - 43 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
@@ -29,6 +28,27 @@ reveal and a quorum of cancel attestations.
 At `db159c4e1`, `recordRecoveryRevealWithRules` adds current-input checks when pruning is active and rejects duplicate orders when vote pricing is active. The batch liveness result uses the original v2 admission rules. It does not promise admission of duplicate paid filings.
 
 `mintVersion` uses version 1 before activation. Afterwards it takes the maximum of the global floor and the successor of each retained input version for the same ID. `mintVersion_above_retired` assumes the floor was raised over the retired inputs. The arithmetic covers successful non-overflowing mints.
+
+## Permanent redemption and pruning
+
+[Redemption.lean](FastPayV3/Redemption.lean) verifies the certificate at expiry and records the
+actual L1 decision height. `permanent_redemption` requires a funded, verified, live claim and
+fence capacity. Its conclusion holds at every included height from activation and close onward.
+The model uses the existing single-committee and native-value abstractions. The caller supplies
+the applicable authority and fee policy. The new decision replay rule covers confirmations
+without cancel evidence. The historical cancellation proofs below concern recovery v2.
+
+[Pruning.lean](FastPayV3/Pruning.lean) models the active collector and the busy-block pre-pass
+on ledgers with unique object IDs and fence locks. It proves preservation of live claims and
+unresolved live reveals, protection of current effects and exclusion of previously fenced versions.
+The mint floor rises above retired inputs, including when their IDs can be reused.
+
+[Conformance.lean](FastPayV3/Conformance.lean) runs 60 transitions independently of Rust.
+Rust verifies ML-DSA signatures and binds symbolic IDs to keys, output hashes and complete
+certificate bodies. Each row compares the action, outcome, receipt fees where applicable,
+and both FastPay states (account balance, objects by ID, ordered reveals and fences, mint
+floor and cumulative burn). Four mutations must fail at the changed row. These fixtures
+exercise native transfers on the legacy account profile. They do not test unwrap or rotation.
 
 ## The bugs
 
@@ -132,21 +152,23 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
 - Block anchoring, the consensusless fast path's checkpoints, mempool and replay order, and the
   recovery v2 activation gate itself (`StateMachine.lean` keeps the v1/v2 rule sets side by side;
   `CompactRecovery.lean` models the compact recovery activation gate and `(7,16) -> (25,64)` cap switch).
-- Selection and removal of finalized fences and reveals at block boundaries, and verification work budgets.
+- Verification work budgets, block inclusion and the atomic staging of both pruning passes.
 - The Rust decision keeps the reveal with the smallest certificate digest after deduplication;
   the model keeps the last one. Both apply the same order.
 
 ## Reproduce
 
 ```bash
+# From the repository root. Set FASTPAY_V3_TRACE to save the Rust rows.
+cargo test -p postfiat-execution --test lean_fastpay_v3_conformance -- --nocapture
 cd formal/lean/fastpay-v3
 lake build                               # warnings are errors
 lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline theorems
 lake exe fastpay_v3_check                # 43 executable model checks
 ```
 
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (135, including private
-lemmas) and every transitively referenced package-local definition (517) for
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (150, including private
+lemmas) and every transitively referenced package-local definition (615) for
 `scripts/check-lean-formal-proofs` (PR #369). The checker builds with `--wfail`, audits the axioms
 of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
 definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables

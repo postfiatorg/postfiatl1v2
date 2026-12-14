@@ -2547,6 +2547,7 @@ fn account_tx_rows_for_transparent_batch(
                 (operation.issuer_transfer_fee != 0).then_some(operation.issuer_transfer_fee),
                 None,
             ),
+            NftTransactionOperation::NftOffer(op) => (unsigned.source.clone(), unsigned.source.clone(), op.nft_id.clone(), None, None, None),
             NftTransactionOperation::NftBurn(operation) => (
                 operation.owner.clone(),
                 operation.owner.clone(),

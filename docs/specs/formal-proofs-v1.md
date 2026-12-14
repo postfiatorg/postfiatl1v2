@@ -8,24 +8,24 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-The source check covers **49 SHA-256 pins**. The five standalone packages
-account for 48 pins. The remaining pin binds PFSH02 to
+The source check covers **56 SHA-256 pins**. The five standalone packages
+account for 55 pins. The remaining pin binds PFSH02 to
 `docs/security/peel-binius-shielded-pq-payments.md`.
 Shared files count once per manifest that references them.
 
 The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
-Their manifests match **594 theorems and 1,980 definitions**. All five
+Their manifests match **600 theorems and 2,098 definitions**. All five
 executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
 Mathlib build has a separate job and its declarations are excluded from those
 totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
 
 | Suite | Theorem entries | Definition entries | Matching source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 58 | 161 | 9/9 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
+| `account-gov-v1` | 59 | 182 | 10/10 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
 | `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
 | `consensus-v2` | 191 | 452 | 8/8 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
 | `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 104 | 265 | 9/9 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
+| `navcoin-vault` | 109 | 362 | 15/15 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
 | `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
 
 These proofs cover hand-written Lean models. Review changes in the referenced
@@ -105,14 +105,19 @@ contracts are still open. Liveness also needs explicit fairness, clock and
 recovery assumptions. Eventual delivery alone cannot force a stopped validator
 to take a step.
 
+[IronFleet](https://www.microsoft.com/en-us/research/publication/ironfleet-proving-practical-distributed-systems-correct/)
+illustrates the stronger refinement and progress obligations. Separate tests
+of certified replay and durable publication do not establish service
+linearizability or liveness across those components.
+
 ## Appendix: Academic Literature & Standards
 
 1. [The Lean 4 Theorem Prover and Programming Language](https://lean-lang.org/papers/lean4.pdf) — Leonardo de Moura, Sebastian Ullrich (2021).
 2. [Verdi: A Framework for Implementing and Formally Verifying Distributed Systems](https://homes.cs.washington.edu/~ztatlock/pubs/verdi-wilcox-pldi15.pdf) — James R. Wilcox, Doug Woos, Pavel Panchekha, Zachary Tatlock, Xi Wang, Michael D. Ernst, Thomas Anderson (2015).
-3. [IronFleet: Proving Practical Distributed Systems Correct](https://www.microsoft.com/en-us/research/publication/ironfleet-proving-practical-distributed-systems-correct/) — Chris Hawblitzel, Jon Howell, Manos Kapritsos, Jacob R. Lorch, Bryan Parno, Michael L. Roberts, Srinath Setty, Brian Zill (2015).
+3. [Formal Model Guided Conformance Testing for Blockchains](https://arxiv.org/pdf/2501.08550) — Filip Drobnjaković, Matija Kuprešanin, Pavle Subotić, Amir Kashapov, Bernhard Scholz (2025).
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. Kernel checking validates terms against definitions and assumptions. | Manifests record theorem and definition fingerprints. Mathlib uses a separate check. | `scripts/check-lean-formal-proofs` · `audit_axioms`, `kernel_replay`, `check_pfsh02` | A checked term gives no equivalence to a separately compiled Rust handler. |
 | 2. Transfer invariants through explicit network semantics and verified transformations. | The node persists authorizations and reconstructs evidence across restarts. | `crates/node/src/consensus_v2_store.rs` · `persist_consensus_v2_prepare_authorization`, `consensus_v2_timeout_vote_once` | No verified transformer carries a model through file I/O, crashes and message loss here. |
-| 3. Refinement connects distributed steps to an abstract service, including progress obligations. | Certified replay and durable publication are separately tested. | `crates/node/src/keyed_ledger/certified.rs` · `verify_with_genesis_hash` and `crates/state_engine/src/store.rs` · `publish` | Service linearizability and liveness across the two components remain unproved. |
+| 3. Generate traces from each side and check the other side against them, including intermediate states. | Lean computes expected rows for a fixed Rust trace. Two mutations must fail. | `crates/node/tests/lean_consensus_v2_conformance.rs` · `export` and `ConsensusV2/Conformance.lean` · `accepts` | No systematic exploration in both directions. Matching the corpus leaves untested schedules and crash points open. |

@@ -1,7 +1,6 @@
 # Post Fiat native NFTs, escrows and offers v1
 
-**Status** — Implemented at `db159c4e1`. This specification covers ledger transitions, signing, RPC responses and NFT metadata at
-`db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. Section 11 describes the separate Task Node migration plan.
+**Status** — The Wave C2 keyed-state and offer rules in §5 supersede the historical rules. Historical line references use `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. Section 11 describes the separate Task Node migration plan.
 
 ## Terminology & Activation Glossary
 
@@ -18,11 +17,11 @@
 
 ### What settles together
 
-Only **`nft_transfer`** changes the owner of a live NFT. It carries no sale price. **`escrow_create`** locks a fungible amount and **`offer_create`** trades fungible quantities. Neither accepts an NFT as its asset, even if the ID has the right length. A payment and an NFT transfer can therefore settle independently. `crates/types/src/transactions_mempool_receipts.rs:6024-6033` `crates/types/src/market_nav_asset_types.rs:4816-4839`
+Use `nft_transfer` for an unpriced transfer and `nft_offer` for an atomic native-PFT sale. Separate payment and transfer transactions can settle independently. Fungible escrow and offer operations continue to exclude NFTs.
 
 The three families share ledger accounting. `nft_escrow_asset_execution.rs` applies NFT and escrow operations and handles issued-asset changes that can reach both escrow and offer balances, such as clawback. Offer matching runs in `fees_offer_planning.rs`. Each family has its own operations and state transitions. `crates/execution/src/nft_escrow_asset_execution.rs:2407-2478` `crates/execution/src/fees_offer_planning.rs:946-981`
 
-**Testnet-1 scope.** This version excludes native NFT offers (including brokered sales), NFT escrow, operator approvals, receiver callbacks, mutable URIs or other mutable token metadata, and consensus verification of legacy burns.
+**Activation.** The keyed profile below replaces the Testnet-1 trading rules at `nft_scaling_v1`. NFT escrow, operator approvals, receiver callbacks, mutable metadata and legacy burn verification remain outside this profile. Chains that have already activated scaling need a coordinated cutover and replay review before adopting these rules.
 
 ## 1. Interpretation and activation
 
@@ -59,7 +58,7 @@ NFT, escrow and offer IDs contain 96 lowercase hex digits. Escrows and offers ac
 | `escrows` | `Escrow` records `escrow_id`, owner, owner sequence, recipient, asset ID, amount, creation fee, condition, finish/cancel heights, state, creation height and optional creation intent. | `crates/types/src/market_nav_asset_types.rs:1912-1931` |
 | `offers` | `Offer` records `offer_id`, owner, owner sequence, two asset IDs, original and remaining quantities on each side, creation/expiration heights, reserve paid, state and optional creation intent. | `crates/types/src/market_nav_asset_types.rs:2037-2057` |
 
-The ledger represents a token as `NftDefinition`. The exhaustive NFT operation list contains mint, transfer and burn. These families define no separate `NftToken` or `NftOffer` state machine. `crates/types/src/transactions_mempool_receipts.rs:6024-6033`
+The ledger represents a token as `NftDefinition`. Its optional `offers` vector contains pending signed prices. The node commits every offer field in insertion order and omits the empty vector from the commitment (`crates/node/src/state_commitment.rs` · `append_nft`).
 
 ### Derive an NFT ID
 
@@ -85,7 +84,7 @@ is not an Option D address. `crates/types/src/tests.rs:370-400`
 
 ### Storage transition and validation
 
-At scaling activation the node moves the legacy vector into the keyed map, preserving burned records and backfilling missing policies and used-ID entries (tombstones) with height zero. This local storage migration also runs during active NFT execution. It returns immediately when scaling is inactive or the vector is empty. `crates/execution/src/nft_escrow_asset_execution.rs:1828-1861`
+At scaling activation the node moves live vector entries into the keyed map, drops burned records and backfills missing policies and used-ID entries (tombstones) with height zero. This local storage migration also runs during active NFT execution. It returns immediately when scaling is inactive or the vector is empty. `crates/execution/src/nft_escrow_asset_execution.rs:1828-1861`
 
 Lookup checks the map first, then the vector. Validation traverses both and recomputes IDs. It rejects duplicate IDs or `(issuer, collection_id, serial)` tuples, map key mismatches, inconsistent collection flags and malformed policy or tombstone keys. Legacy records can lack tombstones. Canonical ledger encoding sorts the legacy tokens and includes nonempty keyed maps. `crates/types/src/market_nav_asset_types.rs:4756-4814` `crates/node/src/state_commitment.rs:2484-2531`
 
@@ -97,6 +96,7 @@ The signed `source` MUST match the field below. Signer checks precede the operat
 
 | Transaction kind | Required source | Operation binding |
 |---|---|---|
+| `nft_offer` | Signed maker, counterparty or broker per §5 | `crates/execution/src/nft_offers.rs` · `apply_nft_offer` |
 | `nft_mint` | `issuer` | `crates/types/src/transactions_mempool_receipts.rs:6052-6055` |
 | `nft_transfer` | `from` | `crates/types/src/transactions_mempool_receipts.rs:6052-6055` |
 | `nft_burn` | `owner` when issuer is empty, otherwise `issuer` | `crates/types/src/transactions_mempool_receipts.rs:6056-6063` |
@@ -153,7 +153,7 @@ The minimum network fee includes expansion charges. A resting offer also ties up
 
 | Field | Acceptance rule | Source |
 |---|---|---|
-| `issuer`, `owner` | Both are required text. The issuer signs and may name itself as owner. The owner account must exist. | `crates/execution/src/nft_escrow_asset_execution.rs:46-66` |
+| `issuer`, `owner` | Both are required text. The issuer signs and must name itself as owner under scaling. The owner account must exist. | `crates/execution/src/nft_escrow_asset_execution.rs:46-66` |
 | `collection_id`, `serial` | The collection ID is required text up to 64 bytes. The issuer chooses a nonzero `u64` serial without a next-serial check. | `crates/types/src/transactions_validation_helpers.rs:60-68` |
 | `metadata_hash` | Supply even-length lowercase hex representing 1–64 bytes. The signed metadata profile requires exactly 48 bytes. | `crates/types/src/transactions_validation_helpers.rs:449-466` |
 | `metadata_uri` | Optional text up to 256 bytes. Consensus neither fetches the URI nor checks its scheme or the envelope. | `crates/types/src/transactions_mempool_receipts.rs:5903-5919` |
@@ -164,7 +164,7 @@ The minimum network fee includes expansion charges. A resting offer also ties up
 `nft_mint` validates the definition against the genesis chain, stores the signed metadata fields, flags and fee, and sets `burned=false`. Only the collection flags bind the entire collection. Token flags and fees can differ within a collection, and no operation updates them after mint. `crates/execution/src/nft_escrow_asset_execution.rs:59-73`
 
 - **Before scaling**, reject an existing ID, compare collection flags with the matching legacy collection and append to the vector. `crates/execution/src/nft_escrow_asset_execution.rs:136-156`
-- **At and after activation**, reject serial bit 63 first, then a used ID, then an existing keyed ID. For a third-party mint, reject a burn lock combined with either a transfer lock or a clear transferable bit. Match or initialize the policy, insert the token and record the ID as used at `h`. `crates/execution/src/nft_escrow_asset_execution.rs:74-134`
+- **At and after activation**, reject serial bit 63, a used ID, an existing keyed ID or any owner other than the issuer. Match or initialize the collection policy and reserve the serial. A recipient opts into a burn-locked token by accepting a sale or making a bid. Direct gifts of burn-locked tokens fail.
 - **In the WASM wallet**, the mint builder enforces the permanent-lock restriction at every height, including through the NFT quote and fields helpers. `crates/wallet_wasm/src/nft_signing.rs:948-961`
 
 ### Transfer and fixed issuer payment
@@ -185,7 +185,22 @@ The charge depends on **who sends the token**. An issuer pays no issuer fee. Any
 
 An empty `issuer` selects an owner burn. A nonempty `issuer` selects an issuer burn, which fails before scaling even if the issuer owns the token. Both paths require a live token, the named current owner and a clear collection burn lock. An issuer burn also requires the actual issuer and `ISSUER_BURNABLE`. `crates/execution/src/nft_escrow_asset_execution.rs:275-334`
 
-Before scaling, the node checks ownership before the burn lock. Scaling reverses that order. A successful burn sets `burned=true` and preserves owner, metadata and serial history. The token drops out of live ownership and can never be transferred, burned again or reminted under that ID. `crates/execution/src/nft_escrow_asset_execution.rs:296-337` `crates/types/src/market_nav_asset_types.rs:4431-4454`
+Before scaling the legacy vector preserves a burned record. Under scaling, a successful burn removes the entire keyed token, metadata and orders. Keep `used_nft_serials` and the collection policy to prevent serial reuse and policy reset. A lookup can return absent for a burned ID. See `crates/execution/src/nft_escrow_asset_execution.rs` · `apply_nft_operation`.
+
+### Atomic sales in keyed state
+
+Appendix [1], [NFTokenCreateOffer fields](https://xrpl.org/docs/references/protocol/transactions/types/nftokencreateoffer#nftokencreateoffer-fields), [NFTokenCancelOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokencanceloffer) and [NFTokenAcceptOffer, Brokered vs. Direct Mode](https://xrpl.org/docs/references/protocol/transactions/types/nftokenacceptoffer#brokered-vs-direct-mode) specify the reference lifecycle. Appendix [2], [Specification, ownerOf and transferFrom](https://eips.ethereum.org/EIPS/eip-721#specification), supplies the unique-owner comparison. Post Fiat uses the following signed `nft_offer` rules.
+
+| Action on one `nft_id` | Authorization and result |
+| --- | --- |
+| `Create {sell,price,expires}` | Owner asks, others bid. Require a transferable token, price above the applicable royalty and expiry 1–100,000 blocks ahead. Charge the NFT expansion fee. Use the transaction ID as order ID. Allow one order per maker and at most 64 bids. |
+| `Cancel {id}` | Only the maker can remove that order. Prune expired orders at the next successful offer operation. |
+| `Accept {id}` | The owner accepts a bid or another account accepts the owner's ask. Settle at the signed price. |
+| `Broker {bid,ask,fee}` | A third party matches opposite sides. Require bid ≥ ask + fee. Debit the bid, credit the broker fee, pay the flat issuer fee unless the seller is issuer, and pay the remainder to the seller. |
+
+Bids reserve no funds. Recheck spend controls, balance, account reserve and payee arithmetic at execution. A failed trade leaves ownership, orders and sale balances intact. Successful delivery clears all orders, as does a direct transfer. For an ask of 90, bid of 100, broker fee of 3 and issuer fee of 7, the seller receives 90. Network fees are separate.
+
+See `crates/types/src/transactions_mempool_receipts.rs` · `NftOfferAction`, `crates/execution/src/nft_offers.rs` · `apply_nft_offer` and `crates/execution/src/train_a_regression_tests.rs` · `nft_offer_signed_atomic_direct_and_brokered_delivery`.
 
 ### NFT rejection codes
 
@@ -439,8 +454,8 @@ Post Fiat represents NFTs as protocol-native ledger objects. The account profile
 | [NFToken flags](https://xrpl.org/docs/references/protocol/data-types/nftoken) and [NFTokenBurn](https://xrpl.org/docs/references/protocol/transactions/types/nftokenburn) | XRPL calls the ledger bits `flagBurnable` (1), `flagOnlyXRP` (2), `flagTransferable` (8), `flagMutable` (16). The labels `lsfBurnable`, `lsfOnlyXRP`, `lsfTransferable` and `lsfMutable` are not Post Fiat constants. Post Fiat bit 1 enables transfer, 2 permits gated issuer burn. A collection can veto even owner burn. There is no issuer transfer exception, XRP-only sale mode or mutable URI. `crates/types/src/core_chain.rs:347-353` |
 | URI and `TransferFee` | Both cap URI at 256 bytes. XRPL supports mutable tokens and secondary-sale fees in 1/100,000 units up to 50%. Post Fiat stores a fixed URI and digest plus an absolute fee. This needs no price oracle and charges gifts too. `crates/execution/src/nft_escrow_asset_execution.rs:198-273` |
 | [NFTokenPage](https://xrpl.org/docs/references/protocol/ledger-data/ledger-entry-types/nftokenpage) packs up to 32 tokens and affects owner reserve per page | Keyed tokens and used IDs avoid page splits. Mint expansion is charged once, with no page reserve release on burn. `crates/execution/src/fees_offer_planning.rs:350-381` |
-| [NFTokenCreateOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokencreateoffer) supports bids, asks, restricted destination, Ripple-epoch expiration and a zero-XRP gift ask | Post Fiat supports a direct transfer for a gift. The fungible order book requires positive amounts and uses height. It cannot encode a token-specific bid, ask or designated buyer. `crates/types/src/transactions_mempool_receipts.rs:6214-6245` |
-| [NFTokenCancelOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokencanceloffer) and [NFTokenAcceptOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokenacceptoffer), direct acceptance or broker matching bid and ask for a spread | No NFT offer to cancel or accept. Fungible maker cancellation, gated pruning and automatic crossing cannot provide atomic NFT sale settlement or broker compensation. `crates/types/src/transactions_mempool_receipts.rs:6320-6329` |
+| [NFTokenCreateOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokencreateoffer) supports bids, asks, restricted destination, Ripple-epoch expiration and a zero-XRP gift ask | Native offers use positive PFT atom prices and block expiry. There is no restricted buyer field. |
+| [NFTokenCancelOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokencanceloffer) and [NFTokenAcceptOffer](https://xrpl.org/docs/references/protocol/transactions/types/nftokenacceptoffer), direct acceptance or broker matching bid and ask for a spread | Maker cancellation, direct acceptance and broker matching use the signed action in §5. |
 | [XRPL EscrowCreate](https://xrpl.org/docs/references/protocol/transactions/types/escrowcreate) uses ledger time and PREIMAGE-SHA-256 Crypto-Conditions, a separate payment facility | Post Fiat v2 uses a domain-separated SHA3-384 text commitment and block heights. A height gives deterministic replay but no fixed elapsed-time guarantee. Neither object is an NFT sale instruction. `crates/execution/src/nft_escrow_asset_execution.rs:449-479` |
 
 ### EIP-721
@@ -473,7 +488,7 @@ These fixtures describe expected behavior at the pinned revision. Deployment and
 | Fixture | Assertions to reproduce | Source |
 |---|---|---|
 | Mint and transfer | Check owner and issuer queries, rejection of a non-owner at admission, fee normalization, the exact 7-atom credit and updated owner lists. | `crates/node/src/tests/asset_nft_offer_tests.rs:1964-2004` |
-| Burn and collection locks | Verify retained owner, burned filtering and four-block replay. A transfer lock blocks both quote and admission. | `crates/node/src/tests/asset_nft_offer_tests.rs:2088-2165` |
+| Burn and collection locks | Check legacy burned filtering and replay, plus keyed deletion and serial retention. A transfer lock blocks both quote and admission. | `crates/node/src/tests/asset_nft_offer_tests.rs:2088-2165` |
 | Issued escrow | Open with 35. Finish leaves balances of 55 and 35 on a supply of 90. Check four-block replay and finality. | `crates/node/src/tests/asset_nft_offer_tests.rs:691-729` |
 | Two-leg template | Both fungible escrows reach `finished`, each with its own finish receipt. | `crates/node/src/tests/asset_nft_offer_tests.rs:1089-1139` |
 | Offer cancel and cross | Cancellation clears the reserve on a resting 60/30 offer. The crossing fixture checks one estimated cross, no taker reserve, a filled maker and 60/40 conservation. | `crates/node/src/tests/asset_nft_offer_tests.rs:3091-3129` |
@@ -493,10 +508,10 @@ of disposal. A listing alone proves none of these at settlement height.
 
 | Decision | Code path in `crates/execution/src/nft_escrow_asset_execution.rs` | Consequence |
 | --- | --- | --- |
-| Can a third party mint to this holder? | `apply_nft_operation` (53–135) checks the account and, under `nft_scaling_v1_active`, reserves the serial and rejects a burn-locked mint to another owner when transfers are locked or the transferable bit is clear. | This predicate says nothing about affordability or consent. A transferable, burn-locked token with a high fee can still be unwanted. |
+| Can a third party mint to this holder? | Keyed mint checks issuer equality. | Reject third-party minting. |
 | Who pays to move it? | `nft_transfer_issuer_fee_terms` (1–31) waives the fee for a transfer **from** the issuer. The transfer branch (158–272) checks flags, declared terms, available balance and reserve before assigning ownership. | Returning it **to** the issuer has no corresponding waiver. The fee is an absolute amount, even on a gift. |
-| Who owns a burned ID? | The burn branch (275–340) checks the lock and authority and marks the object burned. `used_nft_serials` separately guards scaled mints. | Treat the retained owner as history. Any future pruning has to retain replay protection and a compatible state commitment. |
-| Can a buyer condition payment on receipt? | The transfer branch has no consideration leg. `apply_escrow_operation` processes a separate fungible transition. | Two successful simulations cannot guarantee atomic delivery versus payment. No broker acceptance or safe-receiver callback follows. |
+| Who owns a burned ID? | Keyed burn deletes the record. | No live owner. The serial remains unavailable. |
+| Can a buyer condition payment on receipt? | `apply_nft_offer` settles on the same trial ledger. | Acceptance and broker settlement transfer ownership and pay atomically. |
 
 `crates/node/src/tests/asset_nft_offer_tests.rs` exercises the fee path in
 `nft_fee_quote_mempool_batch_replay_and_account_tx_flow` and flags in
@@ -642,10 +657,10 @@ All paths are relative to the repository root at `db159c4e1`. Read each file wit
 
 ## Appendix: Academic Literature & Standards
 
-1. [XRPL XLS-20 Non-Fungible Token Architecture](https://xrpl.org/docs/concepts/tokens/nfts) — XRPL Foundation (2024).
-2. [EIP-721: Non-Fungible Token Standard](https://eips.ethereum.org/EIPS/eip-721) — William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs (2018).
+1. [XRPL XLS-20 Non-Fungible Token Architecture](https://xrpl.org/docs/concepts/tokens/nfts) — XRPL Foundation (2024). See [NFTokenAcceptOffer, Brokered vs. Direct Mode and Execution Details](https://xrpl.org/docs/references/protocol/transactions/types/nftokenacceptoffer#brokered-vs-direct-mode).
+2. [EIP-721: Non-Fungible Token Standard](https://eips.ethereum.org/EIPS/eip-721#specification) — William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs (2018).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| [1] A ledger NFT can change hands through matched offers under token policy | Native mint, transfer and burn are distinct from fungible offers | `apply_nft_operation` and `nft_transfer_issuer_fee_terms` | No NFT bid, ask, broker, delegated minter or proportional sale fee |
-| [2] A unique live token has one owner and safe transfers check contract recipients | Consult the live flag and require owner authority | `crates/execution/src/nft_escrow_asset_execution.rs:158-340` | No ERC-721 ABI, approvals or receiver callback. Burn history is retained |
+| [1] Match signed NFT prices | Direct and brokered settlement with maker cancellation | `crates/execution/src/nft_offers.rs:3-143` | Flat issuer fee, native PFT only |
+| [2] Unique owner and transfer authorization | Issuer-only keyed mint, burn cleanup and serial tombstone | `crates/execution/src/nft_escrow_asset_execution.rs` · `apply_nft_operation` | No ERC-721 ABI or contract receiver callback |

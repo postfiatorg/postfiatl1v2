@@ -8,6 +8,12 @@ revocation/rotation exclusivity, `SpendingMeter`, `FastPayGuardEdit`,
 `DepositWitness` R1 wrap-boundary guard, direct-deposit recovery exclusivity,
 and replay impossibility from `#556/#567/#568/#616`).
 
+**Model scope.** The pinned model covers the original first appointment with
+ML-DSA-87. The Rust implementation also permits an effective successor at
+first appointment after retirement and a countersigned replacement of the
+signing root. These transitions are outside the existing proofs. Source
+digests track the reviewed Rust files separately from theorem and definition pins.
+
 Run it with Lean 4.20.0:
 
 ```bash
@@ -23,14 +29,14 @@ From the repository root, run the full verification suite across all 5 model pac
 scripts/check-lean-formal-proofs
 ```
 
-At the time of writing: 32 headline theorems audited via `#print axioms` in
-`AccountGovV1/Verify.lean` (58 total user theorems and 161 transitively
-referenced package-local definitions pinned in `lean-check.toml` and audited by
-`scripts/check-lean-formal-proofs`), all depending strictly on Lean's
-foundational axioms (`propext`, `Classical.choice`, `Quot.sound`); 34 passing
-executable checks; zero `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`,
-or `partial`; `allow = []` (Gate 10); and all 9 named modeled Rust source files
-pinned at current SHA-256 in `[sources]` (Gate 12).
+To compare Rust and Lean, run
+`cargo test -p postfiat-execution --test lean_account_gov_v1_conformance -- --nocapture`.
+The test builds the opt-in account profile and starts with one appointed key.
+`account_gov_v1_check --trace FILE` compares guard edits, spending windows,
+epoch intervals, root sequences and signed direct deposits across retirement
+with `AccountGovV1/Conformance.lean`. Guard and meter operations begin after
+envelope authentication. The outer everyday sequence commit is outside this
+projection. Rust verifies the direct deposit witness and commits its root sequence.
 
 ## Package Layout
 
@@ -88,17 +94,18 @@ pinned at current SHA-256 in `[sources]` (Gate 12).
 
 ## Scope & Modeling Assumptions
 
-- **Hand-written model of Rust sources**: models all 9 pinned Rust files in
+- **Hand-written model of Rust sources**: models the pinned Rust files in
   `[sources]`: `crates/types/src/root_accounts.rs`,
   `crates/types/src/root_accounts/address.rs`,
   `crates/types/src/root_accounts/deposit.rs`,
   `crates/types/src/account_owned_asset_types.rs`,
+  `crates/types/src/market_nav_asset_types.rs`,
   `crates/types/src/transactions_mempool_receipts.rs`,
   `crates/execution/src/root_accounts.rs`,
   `crates/execution/src/deposit_authority.rs`,
   `crates/execution/src/entrypoints.rs`, and the R1 wrap-boundary check in
   `crates/execution/src/owned_transfer.rs`. Gate 12 (`[sources]`) detects drift
-  whenever any of these 9 pinned Rust files change.
+  whenever any of these pinned Rust files change.
 - The `db159c4e1` review found no change to key appointment, revocation,
   spending windows or deposit witness rules. FastPay object versions and
   verification work budgets are outside this account model. The Orchard

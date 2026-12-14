@@ -26,7 +26,9 @@ private def makeCertForSubset (subset : List ValidatorId) : FastPayCertificateV3
     ownerSig    := aliceId * 100 + 1
     votes       := subset.map fun v => { validatorId := v, sig := v * 1000 + 1 } }
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if let ["--trace", path] := args then return ← Conformance.checkFile path
+  unless args.isEmpty do throw (IO.userError "usage: fastpay_v3_check [--trace FILE]")
   IO.println "=== FastPay v3 recovery model: executable checks (hand-written model, not the Rust code) ==="
   IO.println s!"Committee: n={fixtureCtx6.committee.length}, quorum={fixtureCtx6.quorum} (expectedQuorum 6 = {expectedQuorum 6})"
 

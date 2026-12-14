@@ -763,6 +763,38 @@
       "program_vkey": "0x0045c9e9628e9bdee69f81870dfb72b095741f82dca50aef0f09400dcb741956",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261213-4",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "133bfde72a583cc6cdbfe251d58bd3abe185330f",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Wave C changed linked types and Cobalt identity handling. The guest source is unchanged.",
+      "runs": [
+        {
+          "run_id": 49159351681,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "133bfde72a583cc6cdbfe251d58bd3abe185330f",
+          "artifact_id": 16695389573,
+          "artifact_digest": "sha256:861fdf8debc8b870c14d00d77e5516583f18e61adbbac4fbe1a52345d24b1b82"
+        },
+        {
+          "run_id": 49159354392,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "133bfde72a583cc6cdbfe251d58bd3abe185330f",
+          "artifact_id": 16695638027,
+          "artifact_digest": "sha256:525ac0a1b9a264ea8ab4544feb39b34c6a97997ed01ae00d1a7812ffb4db18d7"
+        }
+      ],
+      "elf_sha256": "1e661b09ed325e28dda1ab1fe777ac1962b9916e07bb1c8f73cf0275623a91d7",
+      "program_vkey": "0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

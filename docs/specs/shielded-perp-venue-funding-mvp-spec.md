@@ -7,7 +7,7 @@
 | Status | What a successful step establishes | What remains outside that step |
 | --- | --- | --- |
 | CODE · Ethereum vault | Exact scaled token deltas and a record of each obligation or payout | Correct token behavior, verifier configuration, owner availability to unpause and finality |
-| CODE · Asset-Orchard | A spend authorized against a retained root moves value from the pool to a public account without publishing the note opening | Source anonymity, approved origin, protection of wallet metadata and external delivery |
+| CODE · Asset-Orchard | A spend authorized against a retained root moves value from the pool to a public account without publishing the note opening | Source anonymity, accuracy of the approval list, protection of wallet metadata and external delivery |
 | CODE · delegated account | A signed, ordered batch completed its low-level calls | Economic success, safe calldata, independent relays and margin availability |
 | SPEC ONLY · combined route | The wallet rules below define when to advance, hold or reconcile | No LIVE deployment, venue terms, end-to-end privacy measurement or guaranteed refund is asserted |
 
@@ -111,7 +111,15 @@ For weights w on histories h, the probability for cluster E is the sum of w(h) o
 
 These are diagnostic models only. For authorization require a precommitted, validated set of timing, volume, ownership and cover likelihoods for the selected view. With no such calibration, return **inconclusive**. Require at least eight plausible clusters, no deterministic link and a maximum ≤ 1/8 under every selected model. Missing history, an unbounded approximation or data older than one hour blocks automatic submission. Show both views. Recheck at entry and before exporting any proof or retry, binding the decision to the payload, anchor, nullifier, destination, denomination, view, window and model versions. Never downgrade silently.
 
-An approved-set route would also need a joint proof tying the spent note to a fresh, unrevoked association root and the same exit. Require separate review for excluded deposits. Neither this proof nor sealed batch clearing follows from whole-note exits.
+### Approved-set witnesses and trading status
+
+**Before F5.** Pin the exact asset ID, DEX and market and two distinct Ed25519 keys in `Genesis.shielded_funding`. A pfETH exit without the matching configuration fails closed. Require policy `shielded-funding.v1` and the existing governed policy checks. Appendix [3], [Withdraw, stateRoot and ASPRoot constraints](https://github.com/0xbow-io/privacy-pools-core/blob/main/packages/circuits/circuits/withdraw.circom#L51-L73), uses two inclusion checks. Here the association tree contains approved note commitments. Its publisher signs the canonical JSON tuple of `postfiat.funding.association.v1`, genesis hash, execution height and root. A signature authenticates the set only.
+
+Use `asset-orchard-private-egress-create --association-file approved.json` with the ordered `commitments`, target `height` and `root_signature` byte array. `crates/node/src/orchard_policy_actions.rs` · `create_asset_orchard_private_egress_with_association` generates two sound Asset Orchard egress proofs for the same note against the pool and approved tree. Put the second anchor, publisher signature, randomized verification key, proof and spend authorization in `association`. The verifier reuses the public nullifier and complete exit binding including asset, amount, destination, policy and disclosure. It substitutes only the second root and proof material. Both checks must succeed before credit or nullifier consumption. An excluded note cannot supply the second path. The public root, timing and exit value still affect privacy.
+
+**Before F6.** Use `vault-bridge-burn-to-redeem-bundle --venue-file admission.json` with a signed `VenueAdmission` for the next height. `crates/node/src/vault_bridge_workflows.rs` checks the observation before emitting the bundle. Resolve the configured DEX index from `perpDexs` and market index from that DEX's current `meta.universe`. The venue observer must check availability and Appendix [2]'s [haltTrading control](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-3-builder-deployed-perpetuals). Sign `postfiat.funding.venue.v1`, genesis hash, execution height and the complete redemption with its venue signature cleared. Reject stale or missing admission, wrong DEX or market, unavailable or halted trading, DEX zero, market index ≥ 10,000, overflow or a mismatch with the [HIP-3 asset ID formula](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids) `100000 + 10000 × dex_index + market_index`. This occurs before the ledger burn. Validators consume signed evidence deterministically. The observer is responsible for its accuracy. A venue can still halt after signing.
+
+`crates/execution/src/shielded_funding.rs` defines both signing messages. `crates/node/src/orchard_state_application.rs` · `apply_asset_orchard_private_egress_action_to_state` checks both proofs. `crates/execution/src/nav_vault_asset_execution.rs` · `apply_vault_bridge_burn_to_redeem` checks venue admission. Run `cargo test --release -p postfiat-privacy-orchard --lib shielded_funding` for the two-proof case. Additional regressions include `shielded_funding_authenticates_root_height_and_route` and `signed_live_market_required_before_burn`.
 
 ## 6. Rule → code → test
 
@@ -129,16 +137,16 @@ Paths start at `crates/`. Solidity files below are under `ethereum-contracts/`. 
 | F6 | `src/WETHBridgeVaultL1.sol` · `withdrawWithProof` and `src/PFTLFinalityVerifierV1.sol` · `_requireBindings` | `test/WETHBridgeVaultL1.t.sol` · `testDepositReplayAndWithdrawalReplayReject` uses fixed finality. `test/PFUSDCTier4.t.sol` · `testWrongVaultAndInvalidSP1ProofFailBeforeMutation` exercises the verifier on another route |
 | F7 | `src/ExitExecutorV1.sol` · `execute`, `_digest`, `_run` | `test/ExitExecutorV1.t.sol` · `test_sponsored_unwrap_and_deposit_from_zero_gas_eoa`, `test_signature_bound_to_implementation`, `test_failed_call_reverts_whole_batch_with_reason` |
 
-**Reading the comparisons.** Row [2] identifies the last local binding before venue checks. It enforces no HIP-3 rule. Reference [3] links to the 0xbow implementation. The named researchers describe the association-set idea, separate from repository authorship.
+Reference [3] links to the 0xbow implementation. The named researchers describe the association-set idea separately from repository authorship.
 
 ## Appendix: Academic Literature & Standards
 
 1. [Penumbra Protocol Specification: Shielded Pool & Batch Swaps](https://protocol.penumbra.zone/) — Penumbra Labs (2024).
-2. [Hyperliquid HIP-3: Builder-Deployed Perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-3-builder-deployed-perpetuals) — Hyperliquid Labs (2025).
-3. [Privacy Pools Core Protocol (Association-Set ZK Compliance)](https://github.com/0xbow-io/privacy-pools-core) — Vitalik Buterin, Jacob Illum, Matthias Nadler, Fabian Schar, Ameen Soleimani / 0xbow (2024).
+2. [Hyperliquid HIP-3: Builder-Deployed Perpetuals](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-3-builder-deployed-perpetuals) — Hyperliquid Labs (2025). See `haltTrading` and [Asset IDs, HIP-3](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids).
+3. [Privacy Pools Core Protocol (Association-Set ZK Compliance)](https://github.com/0xbow-io/privacy-pools-core) — Vitalik Buterin, Jacob Illum, Matthias Nadler, Fabian Schar, Ameen Soleimani / 0xbow (2024). See [Withdraw, lines 51–73](https://github.com/0xbow-io/privacy-pools-core/blob/main/packages/circuits/circuits/withdraw.circom#L51-L73).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] A shielded pool and batch swap protect different information | Bind a note to a specific exit and evaluate timing separately | `AssetOrchardPrivateEgressAction` and `private_egress_mock_prover_binds_note_to_public_exit_instance` | No venue batch clearing or private change output here |
-| [2] A builder-deployed market has market-specific controls and collateral risks | Require separate admission and margin checks per venue | `AssetOrchardPrivateEgressExitBindingPreimage` commits to exit fields | No venue margin, liquidation or credit verifier |
-| [3] Prove membership in an accepted association set without revealing a deposit | Require a joint witness and fresh approved root for a future mode | `asset_orchard_private_egress_exit_binding_hash` binds policy and disclosure | Pool membership alone provides no approved-set proof |
+| [2] Market controls and asset numbering | Signed height-specific venue admission before burn | `crates/execution/src/shielded_funding.rs:93` · `check_burn` | No margin or eventual credit guarantee |
+| [3] Membership without revealing the deposit | Two proofs bound to the same nullifier and exit | `crates/node/src/orchard_state_application.rs:1875-1905` | Approval policy and root availability depend on the publisher |

@@ -214,7 +214,7 @@ test('prechecked creation still displays the seed before saving', async t => {
   element('seedSavedCheck').checked = true;
   await element('createBtn').click();
   assert.equal(!!stored.wallet_encrypted, false);
-  assert.equal(element('seedText').textContent.length, 64);
+  assert.match(element('seedText').textContent, /^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/);
 });
 
 test('replacement waits for authenticated decryption and a matching derived address', async t => {

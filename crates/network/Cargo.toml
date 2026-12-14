@@ -11,6 +11,9 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+snow = { version = "=0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"] }
+hmac = "0.12"
+sha2.workspace = true
 postfiat-crypto-provider = { path = "../crypto_provider" }
 serde = { workspace = true }
 serde_json = { workspace = true }

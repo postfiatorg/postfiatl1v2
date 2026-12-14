@@ -556,4 +556,8 @@ fn rust_trace_matches_lean_and_mutations_are_rejected() {
             "{error}"
         );
     }
+    println!(
+        "consensus-v2 differential oracle passed ({} transitions, 2 mutations rejected)",
+        rows.len()
+    );
 }

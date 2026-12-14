@@ -313,6 +313,7 @@ fn solana_proofs_from_an_appointed_everyday_key() {
         root_sequence: None,
         spending: Default::default(),
         epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: bytes_to_hex(&key.public_key),

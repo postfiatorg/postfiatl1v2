@@ -4,9 +4,8 @@ use super::fastpay_payment_safety::{
 };
 use super::*;
 
-/// The committee sizes the scaling work names: today's six, the planned 16,
-/// and sizes around them.
-const SIZES: [usize; 6] = [4, 6, 7, 10, 16, 25];
+/// All admitted text sizes, the first refused size and larger compact rosters.
+const SIZES: [usize; 8] = [4, 5, 6, 7, 8, 10, 16, 25];
 
 /// Health settings without the expiry lead time, for fixtures whose order
 /// windows are a few blocks long.
@@ -68,7 +67,7 @@ fn owner_signed_transfer(
     }
 }
 
-/// At every size: the prepared committee has the consensus quorum; before the
+/// Each admitted text committee has the consensus quorum. Before the
 /// rotation the check reports the stale key; after it the committee matches;
 /// a certificate with exactly the quorum verifies, one vote short is refused,
 /// the rotated validator's old key adds nothing, and every set of n - 1
@@ -102,18 +101,20 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
         };
         let mut ledger = LedgerState::empty();
         ledger.fastpay_recovery_policy = Some(policy.clone());
-        ledger.fastpay_recovery_committees.push(
-            postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
-                genesis.chain_id.clone(),
-                genesis_hash(&genesis),
-                genesis.protocol_version,
-                1,
-                11,
-                10_000,
-                epoch_one_keys,
-            )
-            .unwrap(),
+        let epoch_one = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            genesis.chain_id.clone(),
+            genesis_hash(&genesis),
+            genesis.protocol_version,
+            1,
+            11,
+            10_000,
+            epoch_one_keys,
         );
+        if size > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP {
+            assert_eq!(epoch_one.unwrap_err(), "FastPay text quorum exceeds launch cap");
+            continue;
+        }
+        ledger.fastpay_recovery_committees.push(epoch_one.unwrap());
         let quorum = postfiat_ordering_fast::bft_quorum_threshold(size).unwrap();
         let faults = size - quorum;
 
@@ -307,7 +308,7 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
     }
 }
 
-/// At every size, from a real data directory: `fastpay-committee-prepare`
+/// At every admitted text size, from a real data directory: `fastpay-committee-prepare`
 /// builds the next epoch with the consensus quorum, `status` and
 /// `fastpay-committee-check` report the stale key, and `top` turns it into a
 /// warning.
@@ -355,18 +356,21 @@ fn fastpay_committee_prepare_and_status_check_from_data_dir_at_each_size() {
             max_validity_blocks: 100,
             max_recovery_blocks: 100,
         });
-        ledger.fastpay_recovery_committees.push(
-            postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
-                genesis.chain_id.clone(),
-                genesis_hash(&genesis),
-                genesis.protocol_version,
-                1,
-                11,
-                10_000,
-                epoch_one_keys,
-            )
-            .unwrap(),
+        let epoch_one = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            genesis.chain_id.clone(),
+            genesis_hash(&genesis),
+            genesis.protocol_version,
+            1,
+            11,
+            10_000,
+            epoch_one_keys,
         );
+        if size > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP {
+            assert_eq!(epoch_one.unwrap_err(), "FastPay text quorum exceeds launch cap");
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        ledger.fastpay_recovery_committees.push(epoch_one.unwrap());
         store.write_ledger(&ledger).unwrap();
         let quorum = postfiat_ordering_fast::bft_quorum_threshold(size).unwrap();
 

@@ -166,6 +166,7 @@ fn cutover_private_egress_payload(
     .expect("note");
     let tag = AssetTag::derive(asset_id).expect("tag");
     AssetOrchardPrivateEgressActionPayload {
+        association: None,
         version: ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1714,6 +1715,7 @@ fn private_primary_and_swap_proofs_with_a_guarded_root_account() {
             ..Default::default()
         },
         epochs: vec![EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: key_hex,

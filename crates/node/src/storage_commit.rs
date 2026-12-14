@@ -39,8 +39,7 @@ pub(super) fn create_dev_key_file() -> io::Result<DevKeyFile> {
 
 pub(super) fn derive_wallet_dev_key_file(backup: &WalletBackupFile) -> io::Result<DevKeyFile> {
     validate_wallet_backup_file(backup)?;
-    let seed = derive_wallet_seed(backup)?;
-    let key_pair = ml_dsa_65_keygen_from_seed(&seed);
+    let key_pair = postfiat_rpc_sdk::derive_wallet_key_pair(backup).map_err(invalid_data)?;
     let public_key_hex = bytes_to_hex(&key_pair.public_key);
     let key_file = DevKeyFile {
         algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
@@ -50,27 +49,6 @@ pub(super) fn derive_wallet_dev_key_file(backup: &WalletBackupFile) -> io::Resul
     };
     validate_dev_key_file(&key_file)?;
     Ok(key_file)
-}
-
-pub(super) fn derive_wallet_seed(backup: &WalletBackupFile) -> io::Result<[u8; 32]> {
-    let master_seed = Zeroizing::new(wallet_master_seed_bytes(&backup.master_seed_hex)?);
-    let derivation_payload = serde_json::to_vec(&(
-        WALLET_DERIVATION_DOMAIN,
-        backup.algorithm_id.as_str(),
-        backup.chain_id.as_str(),
-        backup.account_index,
-        backup.key_role.as_str(),
-        bytes_to_hex(&master_seed[..]),
-    ))
-    .map_err(invalid_data)?;
-    let digest = hash_bytes(WALLET_DERIVATION_DOMAIN, &derivation_payload);
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&digest[..32]);
-    Ok(seed)
-}
-
-pub(super) fn normalized_wallet_master_seed_hex(seed_hex: &str) -> io::Result<String> {
-    Ok(bytes_to_hex(&wallet_master_seed_bytes(seed_hex)?))
 }
 
 pub(super) fn wallet_master_seed_bytes(seed_hex: &str) -> io::Result<[u8; 32]> {
@@ -1426,14 +1404,16 @@ pub(super) fn read_key_file(path: &Path) -> io::Result<DevKeyFile> {
 
 pub(super) fn write_wallet_backup_file(path: &Path, backup: &WalletBackupFile) -> io::Result<()> {
     validate_wallet_backup_file(backup)?;
-    let json = serde_json::to_string_pretty(backup).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))?;
+    let mut json = Zeroizing::new(serde_json::to_string_pretty(backup).map_err(invalid_data)?);
+    json.push('\n');
+    atomic_write(path, json.as_bytes())?;
     set_private_file_permissions(path)
 }
 
 pub(super) fn read_wallet_backup_file(path: &Path) -> io::Result<WalletBackupFile> {
     validate_private_file_permissions(path, "wallet backup")?;
-    let backup = read_json_file(path, "wallet backup")?;
+    let json = Zeroizing::new(std::fs::read(path)?);
+    let backup = serde_json::from_slice(&json).map_err(invalid_data)?;
     validate_wallet_backup_file(&backup)?;
     Ok(backup)
 }
@@ -1473,59 +1453,7 @@ pub(super) fn read_orchard_view_key_file(path: &Path) -> io::Result<OrchardViewK
 }
 
 pub(super) fn validate_wallet_backup_file(backup: &WalletBackupFile) -> io::Result<()> {
-    if backup.schema != WALLET_BACKUP_FILE_SCHEMA {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("wallet backup uses unsupported schema `{}`", backup.schema),
-        ));
-    }
-    if backup.algorithm_id != ML_DSA_65_ALGORITHM {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported algorithm `{}`",
-                backup.algorithm_id
-            ),
-        ));
-    }
-    if backup.kdf != WALLET_DERIVATION_KDF {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("wallet backup uses unsupported KDF `{}`", backup.kdf),
-        ));
-    }
-    if backup.derivation_domain != WALLET_DERIVATION_DOMAIN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported derivation domain `{}`",
-                backup.derivation_domain
-            ),
-        ));
-    }
-    if backup.chain_id.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "wallet backup chain id is empty",
-        ));
-    }
-    if backup.key_role != WALLET_KEY_ROLE_TRANSPARENT_SPEND {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "wallet backup uses unsupported key role `{}`",
-                backup.key_role
-            ),
-        ));
-    }
-    let normalized_seed = normalized_wallet_master_seed_hex(&backup.master_seed_hex)?;
-    if backup.master_seed_hex != normalized_seed {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "wallet backup master seed must be lowercase canonical hex",
-        ));
-    }
-    Ok(())
+    postfiat_rpc_sdk::validate_wallet_backup_file(backup).map_err(invalid_data)
 }
 
 pub(super) fn validate_orchard_wallet_key_file(key_file: &OrchardWalletKeyFile) -> io::Result<()> {

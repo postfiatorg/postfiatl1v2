@@ -22,7 +22,7 @@ use fips204::traits::SerDes as DsaSerDes;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha384;
+use sha2::{Digest, Sha384};
 use std::collections::HashSet;
 
 pub use crate::wire::{
@@ -94,17 +94,22 @@ impl ShieldedWallet {
         let dk = ml_kem_1024::DecapsKey::try_from_bytes(self.dk_bytes).ok()?;
         let ct = ml_kem_1024::CipherText::try_from_bytes(ct_bytes).ok()?;
         let ss = dk.try_decaps(&ct).ok()?.into_bytes();
-        let (key, nonce) = derive_aead_key_nonce(&ss, &ct_bytes, coin);
-        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-        let pt = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: ct_aead,
-                    aad: coin.as_slice(),
-                },
-            )
-            .ok()?;
+        let open = |(key, nonce): ([u8; 32], [u8; 12])| {
+            Aes256Gcm::new_from_slice(&key)
+                .ok()?
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: ct_aead,
+                        aad: coin.as_slice(),
+                    },
+                )
+                .ok()
+        };
+        // V2 has no wire discriminator. Accept historical notes only after
+        // full AEAD and commitment verification, never emit V2 on live sends.
+        let pt = open(derive_aead_key_nonce(&ss, &self.ek_bytes, &ct_bytes, coin))
+            .or_else(|| open(legacy_key_nonce(&ss, &ct_bytes, coin)))?;
         if pt.len() != NOTE_PT_BYTES {
             return None;
         }
@@ -118,9 +123,36 @@ impl ShieldedWallet {
     }
 }
 
-/// Derive AES-256-GCM key (32 B) and nonce (12 B) from ML-KEM-1024 shared secret,
-/// ciphertext, and coin commitment using HMAC-SHA-384 with distinct versioned labels.
+/// SP 800-56C two-step extraction and SP 800-108 counter expansion.
+/// The context fields have fixed widths. L is the requested length in bits.
 pub fn derive_aead_key_nonce(
+    ss: &[u8; 32],
+    ek: &[u8; KEM_EK_BYTES],
+    ct: &[u8; KEM_CT_BYTES],
+    coin: &[u8; COIN_BYTES],
+) -> ([u8; 32], [u8; 12]) {
+    let mut extract = <Hmac<Sha384> as Mac>::new_from_slice(&[0; 48]).unwrap();
+    extract.update(ss);
+    let prk = extract.finalize().into_bytes();
+    let recipient = Sha384::digest(ek);
+    let derive = |label: &[u8], bits: u32| {
+        let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(&prk).unwrap();
+        mac.update(&1u32.to_be_bytes());
+        mac.update(label);
+        mac.update(&[0]);
+        mac.update(&recipient);
+        mac.update(ct);
+        mac.update(coin);
+        mac.update(&bits.to_be_bytes());
+        mac.finalize().into_bytes()
+    };
+    (
+        derive(b"PFT-SH-KEM-KEY-V3", 256)[..32].try_into().unwrap(),
+        derive(b"PFT-SH-KEM-NONCE-V3", 96)[..12].try_into().unwrap(),
+    )
+}
+
+fn legacy_key_nonce(
     ss: &[u8; 32],
     ct_kem: &[u8; KEM_CT_BYTES],
     coin: &[u8; COIN_BYTES],
@@ -144,16 +176,37 @@ pub fn seal_stealth_envelope(
     coin: &[u8; COIN_BYTES],
     value: u64,
     r_blind: &[u8; BLIND_SECRET_BYTES],
-    rng: &mut impl RngCore,
+    _rng: &mut impl RngCore,
+) -> Result<[u8; ENV_BYTES], String> {
+    seal_envelope(recipient_ek, coin, value, r_blind, None)
+}
+
+fn seal_envelope(
+    recipient_ek: &[u8; KEM_EK_BYTES],
+    coin: &[u8; COIN_BYTES],
+    value: u64,
+    r_blind: &[u8; BLIND_SECRET_BYTES],
+    legacy_fixture: Option<&mut dyn RngCore>,
 ) -> Result<[u8; ENV_BYTES], String> {
     let ek = ml_kem_1024::EncapsKey::try_from_bytes(*recipient_ek)
         .map_err(|e| format!("invalid ML-KEM-1024 encaps key: {e}"))?;
-    let mut m_seed = [0u8; 32];
-    rng.fill_bytes(&mut m_seed);
-    let (ss, ct) = ek.encaps_from_seed(&m_seed);
+    let fixture = legacy_fixture.is_some();
+    let (ss, ct) = if let Some(rng) = legacy_fixture {
+        // Reproduction of archived test vectors only.
+        let mut seed = [0; 32];
+        rng.fill_bytes(&mut seed);
+        ek.encaps_from_seed(&seed)
+    } else {
+        ek.try_encaps()
+            .map_err(|e| format!("ML-KEM-1024 Encaps: {e}"))?
+    };
     let ss_bytes = ss.into_bytes();
     let ct_bytes = ct.into_bytes();
-    let (key, nonce) = derive_aead_key_nonce(&ss_bytes, &ct_bytes, coin);
+    let (key, nonce) = if fixture {
+        legacy_key_nonce(&ss_bytes, &ct_bytes, coin)
+    } else {
+        derive_aead_key_nonce(&ss_bytes, recipient_ek, &ct_bytes, coin)
+    };
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "AES-256-GCM init failed")?;
     let mut pt = [0u8; NOTE_PT_BYTES];
     pt[0..8].copy_from_slice(&value.to_le_bytes());
@@ -471,8 +524,20 @@ fn create_profiled_tx_inner(
     let coin_out0 = coin_commit(&out0_dest.addr, out0_val, &r_out0);
     let coin_out1 = coin_commit(&out1_dest.addr, out1_val, &r_out1);
 
-    let env0 = seal_stealth_envelope(&out0_dest.ek_bytes, &coin_out0, out0_val, &r_out0, rng)?;
-    let env1 = seal_stealth_envelope(&out1_dest.ek_bytes, &coin_out1, out1_val, &r_out1, rng)?;
+    let env0 = seal_envelope(
+        &out0_dest.ek_bytes,
+        &coin_out0,
+        out0_val,
+        &r_out0,
+        deterministic_signatures.then_some(&mut *rng),
+    )?;
+    let env1 = seal_envelope(
+        &out1_dest.ek_bytes,
+        &coin_out1,
+        out1_val,
+        &r_out1,
+        deterministic_signatures.then_some(&mut *rng),
+    )?;
 
     let tx_ctx = ShieldedTx::compute_tx_ctx(
         &anchor,
@@ -817,7 +882,7 @@ mod tests {
     use rand_chacha::ChaCha20Rng;
 
     #[test]
-    fn hedging_changes_only_authorizations_for_fixed_payment_randomness() {
+    fn live_payment_refreshes_kem_and_authorizations() {
         let (_, key) = ml_dsa_65::KG::keygen_from_seed(&[8; 32]);
         let ledger = LedgerState::new();
         let build = |deterministic| {
@@ -847,7 +912,7 @@ mod tests {
             .0
         };
         let vector = build(true);
-        let mut live = build(false);
+        let live = build(false);
         ledger.verify_tx(&vector).unwrap();
         ledger.verify_tx(&live).unwrap();
         assert_ne!(live.spend_auth0.signature, vector.spend_auth0.signature);
@@ -856,10 +921,8 @@ mod tests {
             live.mint_auth.as_ref().unwrap().signature,
             vector.mint_auth.as_ref().unwrap().signature
         );
-        let bytes = vector.to_bytes();
-        live.spend_auth0 = vector.spend_auth0;
-        live.spend_auth1 = vector.spend_auth1;
-        live.mint_auth = vector.mint_auth;
-        assert_eq!(live.to_bytes(), bytes);
+        assert_ne!(live.env0, vector.env0);
+        assert_ne!(live.env1, vector.env1);
+        assert_eq!(live.coin_out0, vector.coin_out0);
     }
 }

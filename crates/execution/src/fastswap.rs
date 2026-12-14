@@ -545,10 +545,7 @@ pub(super) fn verify_object_authority(
     let Ok(w) = deposit::DepositWitness::decode_object(signature) else {
         return false;
     };
-    if !cfg!(feature = "new-devnet-accounts")
-        || w.epoch == 0
-        || postfiat_crypto_provider::bytes_to_hex(w.root_key) != authority.root_public_key_hex
-    {
+    if !cfg!(feature = "new-devnet-accounts") || w.epoch == 0 {
         return false;
     }
     let dual = w.everyday.is_some();
@@ -566,7 +563,14 @@ pub(super) fn verify_object_authority(
     else {
         return false;
     };
-    if row.epoch != w.epoch || height.is_some_and(|h| h < row.active_from_height) {
+    if postfiat_crypto_provider::bytes_to_hex(w.root_key)
+        != row
+            .rotated_root
+            .as_deref()
+            .unwrap_or(&authority.root_public_key_hex)
+        || row.epoch != w.epoch
+        || height.is_some_and(|h| h < row.active_from_height)
+    {
         return false;
     }
     if !dual && height.is_some_and(|h| !ledger.everyday_retired(h)) {
@@ -778,10 +782,13 @@ fn validate_party_inputs(
             .ok_or(FastSwapAdmissionError::AmountOverflow)?;
         add_total(input_totals, object.asset_id, object.amount_atoms)?;
     }
-    if fee_total
-        != u128::from(party.fee_burn_pft)
-            .checked_add(u128::from(party.fee_change))
-            .ok_or(FastSwapAdmissionError::AmountOverflow)?
+    // Each side posts at least one native atom under the same exclusive
+    // reservation as the traded inputs. Cancel returns it, confirm burns it.
+    if party.fee_burn_pft == 0
+        || fee_total
+            != u128::from(party.fee_burn_pft)
+                .checked_add(u128::from(party.fee_change))
+                .ok_or(FastSwapAdmissionError::AmountOverflow)?
     {
         return Err(FastSwapAdmissionError::FeeConservation);
     }
@@ -1179,6 +1186,84 @@ mod tests {
     }
 
     #[test]
+    fn lock_deposit_and_fenced_carry() {
+        use postfiat_types::{
+            FastSwapEffectsDigestV1, FastSwapLocalStatusV1, FastSwapRecordV1, FastSwapReservationV1,
+        };
+        let mut f = fixture();
+        let swap_id = f.signed.swap_id().unwrap();
+        let intent_id = f.signed.intent.intent_id().unwrap();
+        let party = &mut f.signed.intent.party_0;
+        party.fee_change += party.fee_burn_pft;
+        party.fee_burn_pft = 0;
+        assert_eq!(
+            validate_party_inputs(
+                &f.state,
+                party,
+                swap_id,
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new()
+            ),
+            Err(FastSwapAdmissionError::FeeConservation)
+        );
+        f.state.policy_snapshots.clear();
+        let effects_digest = FastSwapEffectsDigestV1::ZERO;
+        f.state.swaps.insert(
+            swap_id,
+            FastSwapRecordV1 {
+                swap_id,
+                intent_id,
+                effects_digest,
+                expires_at_height: 50,
+                status: FastSwapLocalStatusV1::Prepared,
+                highest_precommit_round: 0,
+                highest_new_round_vote: 0,
+                decision_lock_round: None,
+                decision_lock_value: None,
+                lock_certificate_digest: None,
+                decision_certificate_digest: None,
+            },
+        );
+        for k in party.asset_inputs.iter().chain(&party.fee_inputs) {
+            f.state.reservations.insert(
+                *k,
+                FastSwapReservationV1 {
+                    swap_id,
+                    intent_id,
+                    effects_digest,
+                },
+            );
+        }
+        assert!(!crate::fastswap_checkpoint::fastlane_checkpoint_drain_ready(&f.state));
+        assert!(crate::fastswap_checkpoint::fastlane_checkpoint_rotation_ready(&f.state));
+        let mut ledger = postfiat_types::LedgerState::empty();
+        for o in f.state.objects.values() {
+            if let Some(row) = ledger
+                .fast_lane_reserves
+                .iter_mut()
+                .find(|r| r.asset_id == o.asset_id)
+            {
+                row.amount_atoms += u128::from(o.amount_atoms)
+            } else {
+                ledger
+                    .fast_lane_reserves
+                    .push(postfiat_types::FastLaneReserveBalanceV1 {
+                        asset_id: o.asset_id,
+                        amount_atoms: o.amount_atoms.into(),
+                    })
+            }
+        }
+        let mut checkpoint =
+            crate::fastswap_checkpoint::build_fastlane_checkpoint(&f.state, &ledger, None, 1)
+                .unwrap();
+        let id = checkpoint.checkpoint_id().unwrap();
+        checkpoint.handoff.as_mut().unwrap().pending[0].expires_at_height += 1;
+        assert_ne!(id, checkpoint.checkpoint_id().unwrap());
+        checkpoint.handoff.as_mut().unwrap().pending.clear();
+        assert!(checkpoint.checkpoint_id().is_err());
+    }
+
+    #[test]
     fn valid_dual_auth_swap_produces_deterministic_conserved_effects() {
         let mut fixture = self::fixture();
         let mut ledger = postfiat_types::LedgerState::new(Vec::new());
@@ -1386,6 +1471,7 @@ mod tests {
                     protection_fees: 0,
                     spending: Default::default(),
                     epochs: vec![EverydayEpoch {
+                        rotated_root: None,
                         epoch: 1,
                         everyday_scheme: EVERYDAY.algorithm_id().into(),
                         public_key_hex: bytes_to_hex(&days[i].public_key),

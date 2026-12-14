@@ -1,4 +1,5 @@
 import AccountGovV1
+import AccountGovV1.Conformance
 
 open AccountGovV1
 
@@ -24,7 +25,9 @@ private def expectErr (label : String) (expected : String) (res : Except String 
   | Except.ok _ =>
     throw (IO.userError s!"[FAIL] {label}: expected error '{expected}' but succeeded")
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if let ["--trace", path] := args then return ← Conformance.checkFile path
+  unless args.isEmpty do throw (IO.userError "usage: account_gov_v1_check [--trace FILE]")
   IO.println "=== Post Fiat Option D Account Governance (AccountGovV1) Verification Suite ==="
 
   -- 1. Canonical RootAddress validation (`pf` + 64 lowercase hex digits)

@@ -1871,6 +1871,36 @@ fn apply_asset_orchard_private_egress_action_to_state(
                 ));
             }
         };
+        let code = ledger.asset_definition(&payload.asset_id).map_or("", |a| a.code.as_str());
+        let association = postfiat_execution::shielded_funding::approved_tree(
+            genesis, code, payload, block_height,
+        );
+        let approved = match association {
+            Ok(None) => true,
+            Ok(Some(witness)) if sound_circuits_active => {
+                // Use the same nullifier, exit binding, amount and asset by
+                // construction. Only the membership path and fresh auth differ.
+                let mut second = payload.clone();
+                second.anchor.clone_from(&witness.root);
+                second.proof.clone_from(&witness.proof);
+                second.randomized_verification_key.clone_from(&witness.randomized_verification_key);
+                second.spend_authorization_signature.clone_from(&witness.spend_authorization_signature);
+                asset_orchard_private_egress_action_from_payload(&second).is_ok_and(|action| {
+                    verify_serialized_asset_orchard_private_egress_action_for_execution(
+                        &action, &domain, &payload.to, &payload.asset_id, &payload.policy_id,
+                        &payload.disclosure_hash, true, false,
+                    ).is_ok_and(|proof| proof.nullifier == verified.nullifier)
+                })
+            }
+            _ => false,
+        };
+        if !approved {
+            finish_receipt!(Receipt::rejected(
+                asset_orchard_private_egress_receipt_id(genesis, payload, "association")?,
+                "shielded_funding_association_invalid",
+                "funding requires approved-tree membership for this exit".to_string(),
+            ));
+        }
         (verified.anchor, verified.nullifier)
     };
 

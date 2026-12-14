@@ -20,8 +20,8 @@ async function main() {
 
   // 1. Random seed
   const seed = wasmMod.random_master_seed();
-  if (seed.length === 64 && /^[0-9a-f]{64}$/.test(seed)) ok('random_master_seed: 64 hex chars');
-  else fail('random_master_seed', 'got: ' + seed);
+  if (/^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/.test(seed)) ok('random_master_seed: checksummed');
+  else fail('random_master_seed', 'unexpected format');
 
   // 2. Keygen address
   const chainId = 'postfiat-wan-devnet';

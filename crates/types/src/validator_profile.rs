@@ -20,7 +20,7 @@ pub const PROFILE_GOVERNANCE_COUNCIL_CAP: usize = PROFILE_EMERGENCY_SLH_CEILING;
 pub const PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH: usize = 7;
 pub const PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT: usize = 25;
 pub const LEGACY_CONSENSUS_CAP: usize = 64;
-pub const LEGACY_FASTSWAP_COMMITTEE_CAP: usize = 64;
+pub const LEGACY_FASTSWAP_COMMITTEE_CAP: usize = PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT;
 pub const LEGACY_FASTPAY_COMMITTEE_CAP: usize = 128;
 
 /// Padded base64 for up to n prior QCs, four current sets and one proposal.
@@ -40,10 +40,10 @@ const _: () = {
     assert!(PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH <= PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT);
     assert!(PROFILE_ACTIVE_VALIDATOR_CAP_COMPACT <= PROFILE_EMERGENCY_SLH_CEILING);
     let n = PROFILE_EMERGENCY_SLH_CEILING;
-    assert!(slh_view_change_subtotal_bytes(n, n, true) <= MAX_PROFILE_BLOCK_BYTES * 90 / 100);
+    assert!(slh_view_change_subtotal_bytes(n, n, true) <= MAX_PROFILE_BLOCK_BYTES * 9 / 10);
     assert!(
         33_050 + crate::FASTPAY_COMPACT_QUORUM_CAP * 4_884
-            <= crate::FASTSWAP_MAX_INTENT_BYTES * 90 / 100
+            <= crate::FASTSWAP_MAX_INTENT_BYTES * 9 / 10
     );
 };
 
@@ -130,7 +130,11 @@ impl ValidatorProfileLimits {
             } else {
                 LEGACY_FASTSWAP_COMMITTEE_CAP
             },
-            fastpay_committee_cap: rules.voter_limit(root_profile),
+            fastpay_committee_cap: if root_profile {
+                rules.committee_cap()
+            } else {
+                PROFILE_ACTIVE_VALIDATOR_CAP_LAUNCH
+            },
             fastpay_input_cap: rules.input_limit(root_profile),
             exact_fastpay_quorum: root_unified,
             exact_ethereum_quorum: bridge_bounds_active,
@@ -550,7 +554,7 @@ mod bounds_tests {
                 l.fastpay_input_cap,
                 l.max_network_frame_bytes
             ),
-            (128, crate::MAX_OWNED_INPUTS_PER_TRANSFER, 4194304)
+            (7, crate::MAX_OWNED_INPUTS_PER_TRANSFER, 4194304)
         );
         assert!(
             l.check_consensus_committee_size(64).is_ok()
@@ -573,7 +577,7 @@ mod bounds_tests {
             );
             assert!(l.check_consensus_committee_size(35).is_ok());
             assert_eq!(l.check_consensus_committee_size(36).is_err(), h >= 2);
-            assert_eq!(l.check_auxiliary_committee_size(26).is_err(), h >= 2);
+            assert!(l.check_auxiliary_committee_size(26).is_err());
             assert!(l.check_auxiliary_committee_size(25).is_ok());
             assert!(l.check_active_roster_size(0).is_err());
             assert_eq!(l.exact_fastpay_quorum, h >= 2);

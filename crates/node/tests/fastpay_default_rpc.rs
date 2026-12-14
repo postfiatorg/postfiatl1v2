@@ -1887,7 +1887,7 @@ mod root_profile_fastpay_tests {
     /// - Canonical 131,072 vs 131,073: direct admit, --fastlane-primary-file,
     ///   live rpc-serve, pending-file verify.
     /// - v2 frame 131,072 vs 131,073.
-    /// - cert_json 262,144 vs 262,145.
+    /// - SDK cert_json and the validator listener frame, each at its cap and one byte over.
     #[test]
     fn root_profile_request_size_limits() {
         let root_dir = unique_root();
@@ -2172,7 +2172,7 @@ mod root_profile_fastpay_tests {
             "v2 decode err: {v2_dec_err}"
         );
 
-        // --- 3. cert_json 262,144 vs 262,145 ---
+        // --- 3. Root-profile certificate and validator frame limits ---
         let dir_cert = root_dir.join("t4-cert");
         let registry: postfiat_node::ValidatorRegistry =
             serde_json::from_slice(&fs::read(dir_base.join("validator_registry.json")).unwrap())
@@ -2258,57 +2258,53 @@ mod root_profile_fastpay_tests {
             owner_signature_hex: cert_signed.owner_signature_hex,
             votes: cert_votes,
         };
+        let cert_json = serde_json::to_string(&cert).unwrap();
+        let request = |size: usize| {
+            let mut padded = cert_json.clone();
+            padded.extend(std::iter::repeat_n(' ', size - cert_json.len()));
+            RpcRequest::empty("cert", "owned_apply_v3")
+                .with_param("cert_json", padded)
+                .unwrap()
+                .with_param("validator_id", "validator-0")
+                .unwrap()
+        };
         let cap = postfiat_rpc_sdk::MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES;
-        assert_eq!(cap, 262_144);
-        let mut cert_at = serde_json::to_string(&cert).unwrap();
-        assert!(cert_at.len() <= cap);
-        cert_at.extend(std::iter::repeat_n(' ', cap - cert_at.len()));
-        assert_eq!(cert_at.len(), cap);
-        let mut cert_over = cert_at.clone();
-        cert_over.push(' ');
-        assert_eq!(cert_over.len(), cap + 1);
-
-        let req_cert_at = RpcRequest::empty("cert-at", "owned_apply_v3")
-            .with_param("cert_json", cert_at)
-            .unwrap()
-            .with_param("validator_id", "validator-0")
-            .unwrap();
-        let req_cert_over = RpcRequest::empty("cert-over", "owned_apply_v3")
-            .with_param("cert_json", cert_over)
-            .unwrap()
-            .with_param("validator_id", "validator-0")
-            .unwrap();
-        postfiat_rpc_sdk::validate_request_for_profile(&req_cert_at, Some("cert-at"), None, true)
+        assert_eq!(cap, 8 * 1024 * 1024);
+        postfiat_rpc_sdk::validate_request_for_profile(&request(cap), Some("cert"), None, true)
             .unwrap();
         let sdk_err = postfiat_rpc_sdk::validate_request_for_profile(
-            &req_cert_over,
-            Some("cert-over"),
+            &request(cap + 1),
+            Some("cert"),
             None,
             true,
         )
         .unwrap_err();
-        assert!(sdk_err.to_string().contains("262144"), "sdk err: {sdk_err}");
+        assert!(
+            sdk_err.to_string().contains(&cap.to_string()),
+            "sdk err: {sdk_err}"
+        );
 
+        // The validator listener bounds the whole line before decoding the method.
+        // Spaces in cert_json add exactly one wire byte each, even after escaping.
+        let frame_cap = postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES;
+        let overhead =
+            serde_json::to_vec(&request(cert_json.len())).unwrap().len() - cert_json.len();
+        let at = request(frame_cap - overhead);
+        let over = request(frame_cap - overhead + 1);
+        assert_eq!(serde_json::to_vec(&at).unwrap().len(), frame_cap);
+        assert_eq!(serde_json::to_vec(&over).unwrap().len(), frame_cap + 1);
         let port = free_port();
         let ready = root_dir.join("t4-cert.ready");
         let _cert_rpc = spawn_rpc_serve_mode(&dir_cert, &ready, port, 2);
-        let resp_cert_over = rpc_call_long(port, &req_cert_over);
-        assert!(
-            !resp_cert_over.ok,
-            "rpc-serve accepted 262,145-byte cert_json"
-        );
-        assert!(
-            resp_cert_over
-                .error
-                .as_ref()
-                .is_some_and(|e| e.message.contains("262144")),
-            "cert_over error: {:?}",
-            resp_cert_over.error
-        );
-        let resp_cert_at = rpc_call_long(port, &req_cert_at);
+        let resp_cert_over = rpc_call_long(port, &over);
+        assert!(!resp_cert_over.ok);
+        let error = resp_cert_over.error.unwrap();
+        assert_eq!(error.code, "rpc_request_too_large");
+        assert!(error.message.contains(&frame_cap.to_string()), "{error:?}");
+        let resp_cert_at = rpc_call_long(port, &at);
         assert!(
             resp_cert_at.ok,
-            "rpc-serve rejected 262,144-byte cert_json: {:?}",
+            "rpc-serve rejected {frame_cap}-byte frame: {:?}",
             resp_cert_at.error
         );
 

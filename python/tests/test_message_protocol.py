@@ -64,7 +64,8 @@ def _hmac_test_signer(key: bytes):
 
 def _toy_xwing_kem(seed_secret: bytes):
     """Deterministic full-size (1216B pk / 1120B ct) KEM adapter for unit tests."""
-    pk = hashlib.shake_256(b"xwing-pk:" + seed_secret).digest(mp.XWING_PUBKEY_BYTES)
+    # Keep deterministic toy keys inside the FIPS 203 coefficient range.
+    pk = bytes(b & 0x77 for b in hashlib.shake_256(b"xwing-pk:" + seed_secret).digest(mp.XWING_PUBKEY_BYTES))
 
     def encap(peer_pk: bytes) -> tuple[bytes, bytes]:
         assert peer_pk == pk
@@ -585,7 +586,7 @@ class MessageProtocolVectorTests(unittest.TestCase):
             )
 
         def verify(binding):
-            return mp.verify_message_key_binding(binding, verify_signature_fn=verify_fn)
+            return mp.verify_message_key_binding(binding, now_ms=125, verify_signature_fn=verify_fn)
 
         original = sign()
         verify(original.encode())
@@ -597,16 +598,22 @@ class MessageProtocolVectorTests(unittest.TestCase):
         verify(sign(chain="chain-b"))
         with self.assertRaisesRegex(mp.MessageProtocolError, "signature invalid"):
             verify(replace(original, key_epoch=1))
+        with self.assertRaisesRegex(mp.MessageProtocolError, "replace the previous"):
+            verify(sign(first, epoch=1))
         verify(sign(second, epoch=1))
         with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch rollback"):
             verify(original)
 
         # A separate wallet can restore its own pins independently of the process default.
         pins = {}
-        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, binding_pins=pins)
-        self.assertEqual(pins[("chain-a", original.account)], (0, mp.sha256(original.encode())))
+        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, now_ms=125, binding_pins=pins)
+        legacy = (0, mp.sha256(original.encode()))
+        self.assertEqual(pins[("chain-a", original.account)], (*legacy, original.key_id))
+        restored = {("chain-a", original.account): legacy}
+        mp.verify_message_key_binding(original, verify_signature_fn=verify_fn, now_ms=125, binding_pins=restored)
+        self.assertEqual(restored, pins)
         with self.assertRaisesRegex(mp.MessageProtocolError, "key_epoch conflict"):
-            mp.verify_message_key_binding(sign(second), verify_signature_fn=verify_fn, binding_pins=pins.copy())
+            mp.verify_message_key_binding(sign(second), verify_signature_fn=verify_fn, now_ms=125, binding_pins=pins.copy())
 
     def test_missing_commitment_requires_explicit_legacy_mode(self) -> None:
         sign_fn, verify_fn = _hmac_test_signer(b"legacy test")
@@ -774,7 +781,7 @@ class MessageProtocolVectorTests(unittest.TestCase):
         )
         self.assertEqual(b1.key_epoch, 1)
         verified_b1 = mp.verify_message_key_binding(
-            b1.encode(),
+            b1.encode(), now_ms=1764201700001,
             verify_signature_fn=ver_fn,
             expected_chain_id="postfiat-devnet-2",
             expected_account=sender_addr,

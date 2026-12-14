@@ -3168,8 +3168,9 @@ mod soundness_review_tests;
 
 #[test]
 fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
-    let chain = "split-custody";
-    let genesis = [7; 32];
+    let domain = asset_swap_test_domain();
+    let chain = domain.chain_id.as_str();
+    let genesis = crate::asset_orchard_domain_genesis_hash(&domain.genesis_hash).unwrap();
     let seed = |byte: u8| bytes_to_hex(&[byte; 32]);
     let alice = build_asset_orchard_wallet_note(chain, genesis, 1, "a651", 5, &seed(1)).unwrap();
     let bob = build_asset_orchard_wallet_note(chain, genesis, 1, "pfUSDC", 9, &seed(2)).unwrap();
@@ -3190,28 +3191,41 @@ fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
     let b = AssetOrchardSwapLeg::prepare(chain, genesis, 1, &bob, &bob_bytes, "a651", 5, &seed(4))
         .unwrap();
     let pool = [&alice, &bob].map(|n| n.output_commitment.as_hex().to_owned());
-    let wire = serde_json::to_string(&[&a, &b]).unwrap();
-    for key in [
+    let inputs = [
+        a.split_input(chain, genesis, 1, &pool).unwrap(),
+        b.split_input(chain, genesis, 1, &pool).unwrap(),
+    ];
+    let outputs = [
+        a.split_output(chain, genesis, 1, 0, &inputs).unwrap(),
+        b.split_output(chain, genesis, 1, 1, &inputs).unwrap(),
+    ];
+    let wire = serde_json::to_string(&(&inputs, &outputs)).unwrap();
+    for secret in [
         alice.spend_auth_signing_key.as_str(),
         bob.spend_auth_signing_key.as_str(),
         &seed(3),
         &seed(4),
+        alice.nk.as_hex(),
+        bob.nk.as_hex(),
+        "rseed",
+        "rivk",
+        "alpha",
+        "ovk",
     ] {
-        assert!(!wire.contains(key));
+        assert!(!wire.contains(secret));
     }
-    let contributions = serde_json::from_str(&wire).unwrap();
-    // Exercise assembly and actual signatures independently of release-scale proving.
-    let proposal = prepare_swap_proposal(
-        chain,
-        genesis,
-        1,
-        &contributions,
-        &pool,
-        test_pricing_claim(),
-        true,
-        |_| Ok(vec![1; 64]),
-    )
-    .unwrap();
+    let (inputs, outputs) = serde_json::from_str(&wire).unwrap();
+    let mut proposal =
+        split_proposal(chain, genesis, 1, inputs, outputs, test_pricing_claim()).unwrap();
+    let blind = pallas::Base::random(OsRng);
+    let mut proofs = [
+        a.prove_leg(&proposal, 0, &pool, blind).unwrap(),
+        b.prove_leg(&proposal, 1, &pool, blind).unwrap(),
+    ];
+    proofs[0][0] ^= 1;
+    assert!(attach_split_proofs(&mut proposal, proofs.clone()).is_err());
+    proofs[0][0] ^= 1;
+    attach_split_proofs(&mut proposal, proofs).unwrap();
     let json = serde_json::to_value(&proposal).unwrap();
     for input in json["accounting_inputs"].as_array().unwrap() {
         assert!(input.get("output_commitment").is_none());
@@ -3264,6 +3278,12 @@ fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
     )
     .is_err());
     let signed = assemble_asset_orchard_swap(chain, genesis, 1, proposal, [left, right]).unwrap();
+    crate::verify_serialized_asset_orchard_swap_action_with_cutover(&signed, &domain, true)
+        .unwrap();
+    assert!(
+        crate::verify_serialized_asset_orchard_swap_action_with_cutover(&signed, &domain, false)
+            .is_err()
+    );
     let sender = crate::AssetOrchardViewingKey::from_seed(&seed(2)).unwrap();
     let bytes = signed.encrypted_outputs[0].to_bytes().unwrap();
     let cmx = receipt.output_commitment.as_hex();
@@ -3271,11 +3291,99 @@ fn split_swap_authorizes_each_receipt_and_rejects_reordered_signatures() {
         .incoming(chain, genesis, 1, cmx, &bytes)
         .unwrap()
         .is_none());
-    assert!(
-        sender
-            .outgoing(chain, genesis, 1, cmx, &bytes)
-            .unwrap()
-            .unwrap()
-            == (&receipt).into()
+    assert!(sender
+        .outgoing(chain, genesis, 1, cmx, &bytes)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+#[ignore = "release-only split circuit key generation"]
+fn split_swap_pinned_assemblies() {
+    let params = asset_orchard_k15_params().unwrap();
+    for index in 0..2 {
+        let shape = SplitCircuit {
+            local: AssetOrchardSwapConservationCircuit::full_shape(),
+            index,
+            blind: pallas::Base::ZERO,
+        };
+        let (vk, assembly) = keygen_vk_pinned_assembly(params, &shape).unwrap();
+        let mut payload = Vec::new();
+        assembly.write(&mut payload).unwrap();
+        assert_eq!(
+            asset_orchard_swap_runtime_pinned_vk_fingerprint(&vk),
+            asset_orchard_swap_runtime_pinned_vk_fingerprint(split_vk(index).unwrap())
+        );
+        assert_eq!(payload.as_slice(), SPLIT_ASSEMBLIES[index]);
+    }
+}
+
+#[test]
+fn split_verifier_pins_are_distinct() {
+    assert_ne!(
+        asset_orchard_swap_runtime_pinned_vk_fingerprint(split_vk(0).unwrap()),
+        asset_orchard_swap_runtime_pinned_vk_fingerprint(split_vk(1).unwrap())
     );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "two real Halo2 proofs, run with --release")]
+fn shielded_funding_two_trees_bind_same_exit_and_nullifier() {
+    let chain = "funding-test";
+    let hash = "77".repeat(48);
+    let genesis = crate::asset_orchard_domain_genesis_hash(&hash).unwrap();
+    let domain =
+        crate::OrchardAuthorizingDomain::new(chain, &hash, 1, ASSET_ORCHARD_POOL_ID_V1).unwrap();
+    let asset = "11".repeat(48);
+    let note = |byte: &str| {
+        crate::build_asset_orchard_wallet_note(chain, genesis, 1, &asset, 10, &byte.repeat(32))
+            .unwrap()
+    };
+    let input = note("1a");
+    let other = note("1b");
+    let approved = vec![input.output_commitment.as_hex().to_string()];
+    let pool = vec![
+        other.output_commitment.as_hex().to_string(),
+        approved[0].clone(),
+    ];
+    let disclosure = "bb".repeat(32);
+    let prove = |note, tree: &[String]| {
+        build_asset_orchard_private_egress_action_with_cutover(
+            chain,
+            genesis,
+            1,
+            note,
+            "recipient",
+            &asset,
+            10,
+            0,
+            "shielded-funding.v1",
+            &disclosure,
+            tree,
+            true,
+        )
+    };
+    assert!(prove(other, &approved).is_err());
+    let spend = prove(input.clone(), &pool).unwrap().action;
+    let member = prove(input, &approved).unwrap().action;
+    let verify = |a: &_| {
+        crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+            a,
+            &domain,
+            "recipient",
+            &asset,
+            "shielded-funding.v1",
+            &disclosure,
+            true,
+            false,
+        )
+    };
+    assert_ne!(member.anchor, spend.anchor);
+    assert_eq!(
+        verify(&spend).unwrap().nullifier,
+        verify(&member).unwrap().nullifier
+    );
+    let mut forged = member.clone();
+    forged.anchor = spend.anchor;
+    assert!(verify(&forged).is_err());
 }

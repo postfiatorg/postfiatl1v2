@@ -2195,6 +2195,7 @@ fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
         free_edit: false,
         protection_fees: 0,
         epochs: vec![EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: bytes_to_hex(&day.public_key),

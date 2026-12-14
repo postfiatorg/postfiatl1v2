@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { snapshotQuote } from './quote-review.js';
 import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
@@ -232,9 +233,13 @@ test('W5 the same fee cap covers memo payments and the quoted operation signers'
 });
 
 test('WASM normalizes both BIP-39 inputs before validation and derivation', () => {
-  const words = 'abandon '.repeat(11) + 'about';
+  const words = 'abandon '.repeat(23) + 'art';
   const preview = (phrase, pass) => wasm.wallet_bip39_derive_public_preview(
     phrase, pass, 'fixture', '11'.repeat(48), 0, 0).ml_dsa_address;
+  const weak = 'abandon '.repeat(11) + 'about';
+  assert.throws(() => preview(weak, ''), /24 words/);
+  assert.throws(() => wasm.root_wallet_keygen_from_mnemonic(
+    'fixture', '11'.repeat(48), 1, weak, '', 0), /24 words/);
   const expected = preview(words, 'e\u0301');
   assert.equal(preview(words, 'é'), expected);
   assert.equal(preview(words.replaceAll('a', 'ａ'), 'é'), expected);
@@ -369,4 +374,20 @@ test('withdrawal Confirm uses the immutable one-atom burn review through real WA
   assert.equal(await builder.hasAcceptedReceipt('asset', result), true);
   code = 'anything_not_accepted';
   await assert.rejects(send(reviewedQuote), /accepted receipt code/);
+});
+
+test('recovery checksum protects import and v2 signing backups isolate the child', () => {
+  const raw = '19'.repeat(32);
+  const checksum = createHash('sha3-384').update('postfiat.recovery.v1\0')
+    .update(Buffer.from(raw, 'hex')).digest('hex').slice(0, 16);
+  const code = `pfseed1-${raw}-${checksum}`;
+  const account = wasm.wallet_keygen('fixture', code, 0);
+  assert.equal(account.address, wasm.wallet_keygen('fixture', raw, 0).address);
+  assert.throws(() => wasm.wallet_keygen('fixture', code.replace('19', '29'), 0));
+  const backup = JSON.parse(account.backup_json);
+  assert.equal(backup.schema, 'postfiat-wallet-backup-v2');
+  assert.equal(Object.hasOwn(backup, 'master_seed_hex'), false);
+  assert.notEqual(backup.child_seed, raw);
+  assert.match(backup.checksum, /^[a-f0-9]{32}$/);
+  assert.notEqual(backup.child_seed, JSON.parse(wasm.wallet_keygen('fixture', code, 1).backup_json).child_seed);
 });

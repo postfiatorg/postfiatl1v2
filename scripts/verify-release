@@ -7,7 +7,7 @@
 A first install has no trusted `postfiat-node` yet, and a binary must not be
 the one to say that it is genuine. This script is the check for that moment:
 it needs Python 3.10+ and `dilithium-py` (`pip install dilithium-py`), and it
-reads the three files only. It checks that
+requires gh and the signed provenance.json alongside the binary. It checks that
 
   - the manifest is a `postfiat.release_manifest.v3` inside its validity window;
   - at least `threshold` signers of the keyset signed these exact manifest
@@ -31,8 +31,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
 import platform
+import subprocess
 import sys
 import time
 from typing import Any
@@ -140,6 +144,22 @@ def check_binary(manifest: dict[str, Any], binary: Path, arch: str) -> str:
     return digest.hexdigest()
 
 
+def install_verified(binary: Path, destination: Path, expected_digest: str) -> None:
+    """First installation only. Publish the verified inode without overwriting a node."""
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "postfiat-node"
+        shutil.copyfile(binary, staged)
+        digest = hashlib.sha256()
+        with staged.open("rb") as stream:
+            while chunk := stream.read(1 << 20):
+                digest.update(chunk)
+            os.fsync(stream.fileno())
+        if digest.hexdigest() != expected_digest:
+            raise NotVerified("binary changed during installation")
+        staged.chmod(0o755)
+        os.link(staged, destination)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--manifest-file", required=True)
@@ -147,7 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary-file", required=True)
     parser.add_argument("--arch", choices=sorted(ELF_MACHINE), help="default: this machine's")
     parser.add_argument("--now-unix", type=int, help=argparse.SUPPRESS)  # tests
+    parser.add_argument("--install-to", type=Path, help="create a new executable after verification")
     args = parser.parse_args(argv)
+    if args.install_to and args.now_unix is not None:
+        parser.error("installation uses the system clock")
     try:
         arch = args.arch or HOST_ARCH.get(platform.machine().lower())
         if arch is None:
@@ -163,7 +186,15 @@ def main(argv: list[str] | None = None) -> int:
             manifest, keyset, lambda key, message, signature: ML_DSA_65.verify(key, message, signature, ctx=SIGNING_CONTEXT)
         )
         binary_sha256 = check_binary(manifest, Path(args.binary_file), arch)
-    except NotVerified as exc:
+        binary = Path(args.binary_file).resolve()
+        subprocess.run([
+            sys.executable, "-I", str(Path(__file__).resolve().with_name("verify-release-provenance")),
+            str(binary.parent), "--candidate", str(binary), "--arch", arch, "--sha256", binary_sha256,
+            "--tag", manifest["release_id"], "--commit", manifest["git_revision"]
+        ], check=True, stdout=subprocess.DEVNULL)
+        if args.install_to:
+            install_verified(binary, args.install_to, binary_sha256)
+    except (NotVerified, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         print(f"verify-release: NOT VERIFIED: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({

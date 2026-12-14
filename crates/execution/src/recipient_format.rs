@@ -93,7 +93,7 @@ pub fn nft_transaction_destination_addresses(
         NftTransactionOperation::NftTransfer(operation) => {
             vec![("nft_transfer.to", operation.to.as_str())]
         }
-        NftTransactionOperation::NftBurn(_) => Vec::new(),
+        NftTransactionOperation::NftOffer(_) | NftTransactionOperation::NftBurn(_) => Vec::new(),
     }
 }
 

@@ -39,6 +39,8 @@ pub enum Operation {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootBackup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     profile: u8,
     chain_id: String,
     genesis_hex: String,
@@ -68,9 +70,15 @@ mod display_address {
         Ok(a)
     }
 }
+impl Zeroize for RootBackup {
+    fn zeroize(&mut self) {
+        self.entropy.zeroize()
+    }
+}
+impl zeroize::ZeroizeOnDrop for RootBackup {}
 impl Drop for RootBackup {
     fn drop(&mut self) {
-        self.entropy.zeroize()
+        self.zeroize()
     }
 }
 fn root_seeds(entropy: &[u8; 32]) -> Zeroizing<[u8; 96]> {
@@ -103,6 +111,7 @@ impl RootBackup {
                 .expect("root public key size"),
         );
         Ok(Self {
+            origin: None,
             profile: 1,
             chain_id: domain.chain_id.clone(),
             genesis_hex: bytes_to_hex(&domain.genesis),
@@ -162,8 +171,53 @@ impl RootBackup {
         )
         .map_err(|_| "governance recovery relay signing failed")
     }
+    /// Attach the incoming root's proof to a replacement. The outgoing
+    /// root signs the whole control with sign_control. Keep the returned
+    /// backup for use only after the replacement is finalized.
+    pub fn accept_rotation(
+        mut self,
+        domain: &Domain,
+        origin: &[u8; 64],
+        current: &[u8; 64],
+        op: &mut postfiat_types::EverydayKeyAppointment,
+    ) -> Result<Self> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let key = self.restore(domain)?;
+        let owner = RootAddress::derive(domain.chain_hash, origin);
+        if self.origin.is_some()
+            || op.epoch == 0
+            || op.account != owner.to_string()
+            || key.public_key == current
+            || key.public_key == origin
+        {
+            return Err("invalid root replacement");
+        }
+        let next = bytes_to_hex(&key.public_key);
+        let body = op.rotation_bytes(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+            &bytes_to_hex(current),
+            &next,
+        );
+        let proof = sign_hash_witness(
+            &key.private_key,
+            postfiat_types::root_accounts::ROTATION_CONTEXT,
+            &body,
+        )
+        .map_err(|_| "cannot sign root replacement")?;
+        op.rotation = Some(postfiat_types::root_accounts::RootRotation {
+            next_root_hex: next,
+            acceptance_base64: STANDARD.encode(proof),
+        });
+        self.address = owner;
+        self.origin = Some(bytes_to_hex(origin));
+        self.profile = 2;
+        Ok(self)
+    }
+
     fn restore(&self, domain: &Domain) -> Result<SignatureKeyPair> {
-        if self.profile != 1
+        if self.profile != if self.origin.is_some() { 2 } else { 1 }
             || self.general_hash != domain.chain_hash
             || self.chain_id != domain.chain_id
             || self.protocol_version != domain.protocol_version
@@ -172,12 +226,17 @@ impl RootBackup {
             return Err("backup domain or version mismatch");
         }
         let key = signature::root_key_from_seeds(&root_seeds(&self.entropy));
+        let address_key = match &self.origin {
+            None => key.public_key.clone(),
+            Some(origin) => postfiat_crypto_provider::hex_to_bytes(origin)
+                .map_err(|_| "invalid original root")?,
+        };
         if RootAddress::derive(
             self.general_hash,
-            key.public_key
+            address_key
                 .as_slice()
                 .try_into()
-                .expect("root public key size"),
+                .map_err(|_| "invalid original root width")?,
         ) != self.address
         {
             return Err("backup address mismatch");
@@ -193,9 +252,15 @@ pub struct EverydayBackup {
     seed: [u8; 32],
     public_hex: String,
 }
+impl Zeroize for EverydayBackup {
+    fn zeroize(&mut self) {
+        self.seed.zeroize()
+    }
+}
+impl zeroize::ZeroizeOnDrop for EverydayBackup {}
 impl Drop for EverydayBackup {
     fn drop(&mut self) {
-        self.seed.zeroize()
+        self.zeroize()
     }
 }
 impl EverydayBackup {
@@ -247,6 +312,7 @@ impl EverydayBackup {
         domain.validate()?;
         let key = self.restore()?;
         let mut appointment = postfiat_types::EverydayKeyAppointment {
+            rotation: None,
             everyday_scheme: (key.scheme != EVERYDAY).then(|| key.scheme.algorithm_id().into()),
             initial_limit: None,
             account: owner.to_string(),
@@ -456,7 +522,10 @@ pub fn sign_root_unsigned(
     serde_json::to_vec(&SignedAssetTransaction {
         unsigned,
         algorithm_id: ROOT.algorithm_id().into(),
-        public_key_hex: bytes_to_hex(&root.public_key),
+        public_key_hex: backup
+            .origin
+            .clone()
+            .unwrap_or_else(|| bytes_to_hex(&root.public_key)),
         signature_hex: bytes_to_hex(&sig),
     })
     .map_err(|_| "cannot encode root control")

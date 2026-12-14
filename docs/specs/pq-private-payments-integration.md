@@ -1,6 +1,6 @@
 # Post Fiat L1 private payments
 
-**Baseline Commit: db159c4e1** · `pq-privacy` · `pq_payment_v1` · Outer version 1 · Inner wire PFSH03
+**Historical baseline `db159c4e1`, with current sender changes in §6.3** · `pq-privacy` · `pq_payment_v1` · Outer version 1 · Inner wire PFSH03
 
 **Scope** Controlled rehearsal and devnet. Mainnet promotion remains open.
 
@@ -152,7 +152,7 @@ For slot `i` in {0,1}, let `pk_hash_i = SHAKE256(0x04 || pk_in_i, 48 bytes)`. Ea
 SHA-384("PFT-SH-SPEND-AUTH-V3" || byte(i) || pk_hash_i || ctx)
 ```
 
-Both slots sign, including freshly generated zero-value dummy inputs. Live spend signing uses hedged randomness. Deterministic signing is a fixture path. See `hedging_changes_only_authorizations_for_fixed_payment_randomness` in `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs`. The verifier
+Both slots sign, including freshly generated zero-value dummy inputs. Live spend signing uses hedged randomness. Deterministic signing is a fixture path. See `live_payment_refreshes_kem_and_authorizations` in `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs`. The verifier
 reconstructs the slot and key hash. Swapping signatures changes the signed message. See
 `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:15`, `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:72-111`,
 `tools/pft-binius-shielded-pq/rust-prover/src/mint_auth.rs:138-150`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:426-447`
@@ -510,18 +510,27 @@ Both encode and decode enforce the FIPS 203 §7.2 modulus condition. Each three-
 | [1568,1654) | 86 | AES-256-GCM encryption of `LE64(value)` followed by `R[78]` |
 | [1654,1670) | 16 | GCM authentication tag |
 
-Each seal parses the recipient key and draws a fresh 32-byte encapsulation seed. With the resulting 32-byte shared secret `ss`, compute
-two labeled HMACs. The commitment is also the GCM associated data.
+Live sends parse the recipient key, then call the provider's randomized ML-KEM-1024 `try_encaps`
+([FIPS 203, Algorithm 17](https://csrc.nist.gov/pubs/fips/203/final)). Failure aborts sealing.
+Only explicit deterministic fixture generation reproduces seeded V2 envelopes. The live V3 key schedule uses
+[SP 800-56C Rev. 2, §5](https://csrc.nist.gov/pubs/sp/800/56/c/r2/final) extraction followed by
+[SP 800-108 Rev. 1, §4.1](https://csrc.nist.gov/pubs/sp/800/108/r1/upd1/final) counter mode.
+HMAC below uses SHA-384, labels are ASCII, lengths are in bits and BE32 is unsigned big endian.
 
 ```
-D(label) = HMAC-SHA-384(ss, label || ct || Coin)
-key      = D("PFT-SH-KEM-KEY-V2")[0:32]
-nonce    = D("PFT-SH-KEM-NONCE-V2")[0:12]
+PRK = HMAC(48 zero bytes, ss)
+context = SHA384(ek) || ct || Coin
+D(label, L) = HMAC(PRK, BE32(1) || label || 0x00 || context || BE32(L))
+key   = D("PFT-SH-KEM-KEY-V3", 256)[0:32]
+nonce = D("PFT-SH-KEM-NONCE-V3", 96)[0:12]
 ```
 
-These V2 labels survive the PFSH03 wire change. Wallet HKDF and the envelope KDF are separate constructions. See
-`tools/pft-binius-shielded-pq/rust-prover/src/wire.rs:26-30`, `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:121-175` and
-`tools/pft-binius-shielded-pq/rust-prover/src/payment.rs:466-475`.
+Each field has a fixed width. Coin is also the GCM associated data. The envelope has no version byte.
+After V3 authentication failure, readers try historical `HMAC(ss, label || ct || Coin)` with
+`PFT-SH-KEM-KEY-V2` and `PFT-SH-KEM-NONCE-V2` and the same truncations. Both paths require
+the commitment check. Upgrade readers before enabling V3 senders. V2-only wallets cannot discover new notes.
+See `tools/pft-binius-shielded-pq/rust-prover/src/payment.rs` (`seal_envelope`, `derive_aead_key_nonce`,
+`try_scan_output`) and `tools/pft-binius-shielded-pq/go-verifier/cmd/delivery/main.go` (`deriveV3`, `tryOpen`).
 
 Scanning parses the typed decapsulation key and ciphertext, decapsulates, authenticates, checks plaintext length and recomputes the
 coin with the local owner. Failure yields no note. The ledger checks envelope length and digest. Binding ciphertext bytes to a proof
@@ -583,14 +592,15 @@ only. Restoring starts at the birthday with empty attempts and resets the change
 
 #### 7.1 What Lean establishes
 
-The nine modules imported by `formal/lean/PFSH02.lean:1-9` include PFSH03 results. Lean and Mathlib are pinned to v4.20.0. The
-manifest's modeled source is the security companion at `b121df606`. Its SHA-256 matches the companion at this baseline. The manifest
-does not pin a Rust implementation equivalence proof. See `formal/lean/lean-toolchain:1`, `formal/lean/lakefile.toml:5-11` and
-`formal/lean/PFSH02/lean-check.toml:1-17`.
+The ten imports in `formal/lean/PFSH02.lean` include the PFSH03 sampling model.
+`formal/lean/PFSH02/lean-check.toml` pins theorem types, dependencies and modeled sources.
+Run `scripts/check-lean-formal-proofs --pfsh02 --strict-sources` with Mathlib v4.20.0.
+Source hashes detect changes. They cannot prove equivalence to Rust.
 
 | Argument | Formal result | Boundary |
 | --- | --- | --- |
 | Parameters | Both wire margins and the 66-bit ceiling, `formal/lean/PFSH02/Params.lean:71-100` | Arithmetic on specified constants |
+| Sampling | `PFSH02.Proximity.masked_rs_distance`, `round34_count`, `round34_grind_bound` in `formal/lean/PFSH02/Proximity.lean` | Fixed agreement set and uniform draws as detailed in [the parameter analysis](pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance) |
 | Proximity | List bound for a `PeelSeq` and curve hypotheses, `formal/lean/PFSH02/Peel.lean:155-166`, `formal/lean/PFSH02/Peel.lean:212-235` | Requires the sequence hypotheses and external curve theorem |
 | Binding | Polynomial agreement and subfield inheritance, `formal/lean/PFSH02/DualBinding.lean:160-175`, `formal/lean/PFSH02/DualBinding.lean:203-216` | Abstract fields and polynomials |
 | Quantum random oracle | Operator norm bounds and amplitude telescoping, `formal/lean/PFSH02/Rank3Op.lean:355-367`, `formal/lean/PFSH02/CompressedOracle.lean:279-290` | The per-query step inequality is a hypothesis |
@@ -691,7 +701,7 @@ assign no new wire version, deployment height, throughput or security guarantee.
   [NIST planning note and errata](https://csrc.nist.gov/pubs/fips/203/final). Gate CI on official ACVP vectors for key generation,
   encapsulation, decapsulation and implicit rejection. Exercise malformed keys across clients, including packaged WASM address
   validation.
-- [ ] **Envelope composition.** Review a versioned HKDF upgrade against [SP 800-227](https://csrc.nist.gov/pubs/sp/800/227/final).
+- [ ] **Envelope composition.** Review the V3 extract-and-expand schedule against [SP 800-227](https://csrc.nist.gov/pubs/sp/800/227/final).
   Require independent vectors, nonce analysis and recovery of historical V2 ciphertexts. Review recipient anonymity under active
   scanning and disclosure after key compromise separately from KEM confidentiality.
 - [ ] **Timing review.** Verify the new portable arithmetic against independent vectors and audit generated code, decapsulation and trial-decryption timing on each supported architecture.

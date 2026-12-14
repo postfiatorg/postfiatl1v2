@@ -468,7 +468,7 @@ mod pricing_v1 {
             )?,
             Asset::AppointEverydayKey(op) | Asset::ReplaceEverydayKey(op) => add(
                 ROOT_VERIFY_FEE,
-                op.everyday_scheme.as_deref().map_or(1, everyday_work),
+                op.everyday_scheme.as_deref().map_or(1, everyday_work) + op.rotation_work(),
             )?,
             _ if tx.unsigned.uses_root_authority() => add(
                 ROOT_VERIFY_FEE,
@@ -1128,6 +1128,13 @@ mod recovery_pricing_tests {
         } else {
             MlDsa65
         };
+        // Use a legal registry even when simulating compact pricing in the
+        // default build. The synthetic 25-vote wire load below stays fixed.
+        let members = if scheme == MlDsa65 {
+            FASTPAY_LAUNCH_COMMITTEE_CAP
+        } else {
+            FASTPAY_COMPACT_COMMITTEE_CAP
+        };
         let cm = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
             "pf-test".into(),
             "ab".repeat(48),
@@ -1135,7 +1142,7 @@ mod recovery_pricing_tests {
             1,
             1,
             10,
-            (0..25)
+            (0..members)
                 .map(|i| {
                     (
                         format!("{i:03}"),
@@ -1518,6 +1525,7 @@ mod recovery_pricing_tests {
         bytes: usize,
     ) -> SignedAssetTransaction {
         let op = EverydayKeyAppointment {
+            rotation: None,
             everyday_scheme: Some(scheme.algorithm_id().into()),
             initial_limit: None,
             account: "alice".into(),

@@ -7,3 +7,4 @@ import PFSH02.ZeroKnowledge
 import PFSH02.ValueConservation
 import PFSH02.ConjectureA4
 import PFSH02.AuthAndPrivacy
+import PFSH02.Proximity

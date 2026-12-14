@@ -195,12 +195,13 @@ onVaultAction('createBtn', async () => {
     savedCheck.checked = false;
     // Show seed first, require checkbox
     const seed = wasmMod.random_master_seed();
+    if (!/^pfseed1-[0-9a-f]{64}-[0-9a-f]{16}$/.test(seed)) throw new Error('Update wallet module');
     const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
     document.getElementById('seedText').textContent = seed;
     document.getElementById('newWalletAddress').textContent = displayAddress(result.address);
     document.getElementById('seedDisplay').classList.remove('hidden');
     // Keep in module scope only — NOT window global
-    pendingSeed = seed;
+    pendingSeed = seed.split("-")[1];
     pendingBackupJson = result.backup_json;
     alert('Please save your seed, check the box, then click Create again.');
     return;
@@ -237,10 +238,10 @@ onVaultAction('importBtn', async () => {
     alert('A wallet already exists. Remove it first in Settings if you want to import a different one.');
     return;
   }
-  const seed = document.getElementById('importSeed').value.trim();
+  let seed = document.getElementById('importSeed').value.trim();
   const pass = document.getElementById('createPassphrase').value;
-  if (!seed || seed.length !== 64 || !/^[0-9a-f]{64}$/.test(seed)) {
-    alert('Seed must be 64 hex characters');
+  if (!/^(?:[0-9a-f]{64}|pfseed1-[0-9a-f]{64}-[0-9a-f]{16})$/.test(seed)) {
+    alert('Enter a complete recovery code or a legacy 64-character seed');
     return;
   }
   if (!pass || pass.length < MIN_PASSPHRASE_LENGTH) {
@@ -250,6 +251,7 @@ onVaultAction('importBtn', async () => {
   await initWasm();
   const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
 
+  if (seed.startsWith("pfseed1-")) seed = seed.split("-")[1];
   const metadata = { address: result.address, accountIndex: 0, chainId: CURRENT_CHAIN_ID };
   const blob = await keystore.encrypt(seed, pass, metadata);
   await keystore.saveWallet(blob, metadata);

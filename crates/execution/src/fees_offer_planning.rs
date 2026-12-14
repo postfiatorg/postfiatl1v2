@@ -20,12 +20,18 @@ pub fn transfer_weight_bytes(transfer: &SignedTransfer) -> usize {
         .saturating_add(transfer.signature_hex.len())
 }
 
-pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
-    let quanta = transfer_weight_bytes(transfer).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
+/// Consensus uses a fixed 1x congestion multiplier at every occupancy.
+/// Never consult a node's local queue or wall clock when replaying a block.
+pub fn transparent_fee_floor(weight_bytes: usize, algorithm: &str) -> u64 {
+    let quanta = weight_bytes.div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&transfer.algorithm_id))
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(algorithm))
+}
+
+pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
+    transparent_fee_floor(transfer_weight_bytes(transfer), &transfer.algorithm_id)
 }
 
 pub fn transfer_state_expansion_fee(ledger: &LedgerState, transfer: &SignedTransfer) -> u64 {
@@ -47,11 +53,7 @@ pub fn payment_v2_weight_bytes(payment: &SignedPaymentV2) -> usize {
 }
 
 pub fn minimum_payment_v2_fee(payment: &SignedPaymentV2) -> u64 {
-    let quanta = payment_v2_weight_bytes(payment).div_ceil(TRANSFER_FEE_BYTE_QUANTUM);
-    let byte_fee = u64::try_from(quanta)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&payment.algorithm_id))
+    transparent_fee_floor(payment_v2_weight_bytes(payment), &payment.algorithm_id)
 }
 
 pub fn payment_v2_state_expansion_fee(ledger: &LedgerState, payment: &SignedPaymentV2) -> u64 {
@@ -81,11 +83,11 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
         postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref())
     } else { match transaction.unsigned.operation {
         // First appointment also prepays a future protective edit.
-        AssetTransactionOperation::AppointEverydayKey(_) => {
-            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
+        AssetTransactionOperation::AppointEverydayKey(ref op) => {
+            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee)
         }
         AssetTransactionOperation::RootPayment(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(op.everyday_approval.as_deref()),
-        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
+        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.rotation_work() + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
         AssetTransactionOperation::SetFastPayGuard(_) => {
             postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }
@@ -354,6 +356,7 @@ pub fn nft_transaction_state_expansion_fee(
     transaction: &SignedNftTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        NftTransactionOperation::NftOffer(op) if matches!(op.action, postfiat_types::NftOfferAction::Create { .. }) => NFT_STATE_EXPANSION_FEE,
         NftTransactionOperation::NftMint(operation) => {
             let nft_id = match nft_id(
                 &transaction.unsigned.chain_id,

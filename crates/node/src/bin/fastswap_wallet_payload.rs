@@ -171,6 +171,8 @@ fn primary(args: &[String]) -> Result<(), String> {
 }
 
 struct PartyArgs {
+    fee: FastObjectKeyV1,
+    fee_change: u64,
     address: String,
     pubkey: Vec<u8>,
     object_id: [u8; 32],
@@ -198,7 +200,20 @@ fn party_args(args: &[String], suffix: &str) -> Result<PartyArgs, String> {
     if amount == 0 {
         return Err(format!("--amount-{suffix} must be positive"));
     }
+    let fee_amount = flag(args, &format!("--fee-object-{suffix}-amount"))?
+        .parse::<u64>()
+        .map_err(|_| "invalid native fee amount")?;
     Ok(PartyArgs {
+        fee: FastObjectKeyV1 {
+            object_id: FastObjectIdV1(bytes(
+                &flag(args, &format!("--fee-object-{suffix}-id"))?,
+                "fee object id",
+            )?),
+            version: flag(args, &format!("--fee-object-{suffix}-version"))?
+                .parse()
+                .map_err(|_| "invalid fee version")?,
+        },
+        fee_change: fee_amount.checked_sub(1).ok_or("empty fee object")?,
         address: flag(args, &format!("--owner-{suffix}-address"))?,
         pubkey: hex_to_bytes(&flag(args, &format!("--owner-{suffix}-pubkey"))?)
             .map_err(|error| format!("invalid owner {suffix} public key: {error}"))?,
@@ -252,10 +267,10 @@ fn intent(args: &[String]) -> Result<(), String> {
             object_id: FastObjectIdV1(owner.object_id),
             version: owner.object_version,
         }],
-        fee_inputs: Vec::new(),
+        fee_inputs: vec![owner.fee],
         asset_change: 0,
-        fee_change: 0,
-        fee_burn_pft: 0,
+        fee_change: owner.fee_change,
+        fee_burn_pft: 1,
     };
     let expires_at_height = flag(args, "--expires-at-height")?
         .parse::<u64>()
@@ -425,6 +440,18 @@ mod tests {
             "1",
             "--amount-1",
             "100000",
+            "--fee-object-0-id",
+            &"55".repeat(32),
+            "--fee-object-0-version",
+            "1",
+            "--fee-object-0-amount",
+            "2",
+            "--fee-object-1-id",
+            &"66".repeat(32),
+            "--fee-object-1-version",
+            "1",
+            "--fee-object-1-amount",
+            "2",
             "--expires-at-height",
             "200",
             "--rfq",
@@ -453,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn epoch_one_activation_keeps_the_deposit_and_intent_bytes() {
+    fn epoch_one_activation_changes_only_the_intent_fee_fields() {
         let payload = payload_with_epoch(1);
         let deposit_out = scratch("deposit.json");
         deposit(&deposit_args(&payload, &deposit_out, &[])).expect("epoch-1 deposit");
@@ -463,8 +490,17 @@ mod tests {
         );
         let intent_out = scratch("intent.json");
         intent(&intent_args(&payload, &intent_out, &[])).expect("epoch-1 intent");
+        let mut built: FastSwapIntentV1 =
+            serde_json::from_slice(&fs::read(&intent_out).unwrap()).unwrap();
+        for party in [&mut built.party_0, &mut built.party_1] {
+            assert_eq!(party.fee_inputs.len(), 1);
+            assert_eq!((party.fee_change, party.fee_burn_pft), (1, 1));
+            party.fee_inputs.clear();
+            party.fee_change = 0;
+            party.fee_burn_pft = 0;
+        }
         assert_eq!(
-            sha256_hex(&fs::read(&intent_out).unwrap()),
+            sha256_hex(&serde_json::to_vec_pretty(&built).unwrap()),
             EPOCH_1_INTENT_SHA256
         );
     }

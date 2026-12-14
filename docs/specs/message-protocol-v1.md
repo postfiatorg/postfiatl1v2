@@ -295,7 +295,9 @@ The wallet KDF uses no terminator on its info label and no epoch input.
 Rust takes exactly 32 entropy bytes and 1–255 chain ID bytes. The Option D root backup
 also checks profile 1, chain equality and the derived root address. The JS and Python
 seed helpers accept at least 32 entropy bytes and require a nonempty chain ID.
-Use the Rust input limits for interoperability.
+Use the Rust input limits for interoperability. Profile-2 backups created
+by signing-root rotation do not reproduce the original message seed.
+Generate an independent X-Wing key for the next registration.
 See `crates/wallet_wasm/src/unified_kdf.rs:22`, `crates/wallet_wasm/src/unified_kdf.rs:78-92`,
 `crates/rpc_sdk/src/root_accounts.rs:121-149`, `wallet-proxy/message-protocol.js:392-400`, `wallet-proxy/message-protocol.js:515-537`,
 `python/postfiat_rpc/message_protocol.py:364-377`, `python/postfiat_rpc/message_protocol.py:471-482`.
@@ -303,9 +305,20 @@ See `crates/wallet_wasm/src/unified_kdf.rs:22`, `crates/wallet_wasm/src/unified_
 `MessageKeyBinding` allows a wallet to advertise a KEM key before funding.
 `key_epoch` identifies a KEM registration. `sender_key_epoch` identifies the signing
 appointment. Supply the expected chain, account and minimum trusted epoch.
-After authentication, JS and Python retain the highest epoch and SHA-256 of the
-canonical encoded binding (including its signature) per chain and account. They
-reject lower epochs and accept an equal epoch only if the digest matches.
+The registration lifetime is 90 days (7,776,000,000 ms). Require
+`created_at_unix_ms ≤ trusted_now < created_at_unix_ms + lifetime` before
+advancing a pin. Use the system clock for new registrations and a trusted
+historical instant only for archival verification. A cached raw public key
+carries no lifetime. Verify the binding before selecting a key for each send.
+Rotate with fresh entropy before expiry. An expired key may still decrypt
+historical records (Appendix [1,2]).
+
+After authentication, JS and Python pin the highest epoch, SHA-256 of the
+canonical encoded binding (including its signature) and key ID per chain and
+account. They reject a higher epoch reusing the last key, reject lower epochs
+and accept an equal epoch only if the digest matches. Legacy epoch/digest
+pins acquire the key ID on revalidation. A single pin cannot detect reuse
+of an older, superseded key.
 The default pins last for the life of the process. To preserve them across
 restarts, persist and restore a wallet-specific `bindingPins` map in JS or
 `binding_pins` dictionary in Python.
@@ -315,14 +328,14 @@ See `proto/postfiat/message/v1/message.proto:214-234`, `wallet-proxy/message-pro
   chain ID and a 1,216-byte key. It signs and self-verifies with ML-DSA-87.
   See `crates/wallet_wasm/src/root_account_signing.rs:807-845`, `crates/wallet_wasm/src/root_account_signing.rs:900-950`, `crates/wallet_wasm/src/root_account_signing.rs:960-973`.
 * JS and Python provide independent random seed generation and helpers that require
-  a strictly higher positive rotation epoch. Both check the 1,216-byte X-Wing
+  exactly the next positive u32 epoch on rotation. Both check the 1,216-byte X-Wing
   key width on creation and verification. JS defaults to epoch 1.
   See `wallet-proxy/message-protocol.js:1380-1394`, `wallet-proxy/message-protocol.js:1491-1503`, `python/postfiat_rpc/message_protocol.py:1914-1920`, `python/postfiat_rpc/message_protocol.py:1997-2004`.
   Neither an epoch number nor a new registration erases an old seed. Repeating the
   wallet KDF on the same inputs reproduces the old key.
   See `wallet-proxy/message-protocol.js:1380-1394`, `wallet-proxy/message-protocol.js:1442-1478`, `python/postfiat_rpc/message_protocol.py:90-92`, `python/postfiat_rpc/message_protocol.py:1943-1968`.
 * The wallet identity checker accepts an optional `message_key` of 2,432 lowercase
-  hex characters. This is a representation check. It supplies no automatic directory
+  hex characters and checks the ML-KEM modulus. It supplies no automatic directory
   lookup to either sealer. See `crates/wallet_wasm/src/identity_signing.rs:33`,
   `crates/wallet_wasm/src/identity_signing.rs:271-285`, `wallet-proxy/message-protocol.js:1574-1585`, `python/postfiat_rpc/message_protocol.py:2076-2084`.
 
@@ -360,8 +373,16 @@ ss = SHA3-256(ss_M || ss_X || ct_X || pk_X || hex("5c2e2f2f5e5c"))
 The provider checks seed size and fixed composite input lengths before splitting.
 ML-KEM encapsulation checks the encoded public coefficients. See `hybrid.js:270-279`,
 `hybrid.js:308-310`, `utils.js:277-305`, `ml-kem.js:329-340`, `ml-kem.js:385-398`.
-The wrap decoders check protobuf wire types. They do not enforce the complete
-length table before a callback sees the data. See `wallet-proxy/message-protocol.js:802-818`, `python/postfiat_rpc/message_protocol.py:849-873`.
+The openers check all 1,120-byte ciphertexts, 32-byte tags, 24-byte nonces
+and 48-byte wrapped keys before decapsulation. Rust, JS and Python validate
+the 1,216-byte X-Wing key, including the 1,184-byte ML-KEM-768 prefix.
+Decode each little-endian pair of 12-bit coefficients from its first 1,152
+bytes and reject either value ≥3329. An expanded component secret has 2,400
+bytes. Check the embedded public key at [1152,2336) and its SHA3-256 against
+[2336,2368). A 32-byte X-Wing seed is a separate input type. Providers that
+own their private keys must validate those internally (Appendix [4,5]).
+See `crates/crypto_provider/src/mlkem.rs` and `validate_mlkem768_private` in
+`python/postfiat_rpc/message_protocol.py`. See `wallet-proxy/message-protocol.js:802-818`, `python/postfiat_rpc/message_protocol.py:849-873`.
 
 ### 4.5 Encrypt once and wrap for each reader
 
@@ -381,10 +402,18 @@ static_id = SHA-256(pk)
 (ct, ss) = XWing.Encapsulate(pk)
 blinded_id = SHA-256("postfiat-l1-v2/sealed-recipient-tag/v1" || Z || ss || A)
 tag = blinded_id if SEALED and blinding enabled else static_id
-kdf_info = "postfiat-l1-v2/xwing-wrap/v1"
-KEK = HKDF-SHA256(ikm = ss, salt = A, info = UTF8(kdf_info) || Z || tag, L = 32)
+kdf_info = "postfiat-l1-v2/xwing-wrap/private/v2" if PRIVATE else "postfiat-l1-v2/xwing-wrap/v1"
+label = kdf_info || "/" || lowerhex(SHA-256(UTF8(recipient_account))) if PRIVATE else kdf_info
+KEK = HKDF-SHA256(ikm = ss, salt = A, info = UTF8(label) || Z || tag, L = 32)
 wrapped_cek = XChaCha20-Poly1305.Seal(KEK, wrap_nonce, CEK, A)
 ```
+
+The PRIVATE label binds the exact account spelling and the wire tag binds
+the recipient key. Pin the expected account with `expected_recipient_account`
+or `expectedRecipientAccount`. An empty account identifies only a key.
+SEALED binds the per-message tag and carries no public account identifier.
+Upgrade readers before emitting PRIVATE v2. Reading an old PRIVATE v1 wrap
+requires explicit legacy mode as in §4.6. The frozen vectors retain v1 bytes.
 
 Each Seal returns ciphertext followed by its Poly1305 tag. Write `A` as `aad_context`
 and `tag` as `recipient_key_id`. Reject duplicate **static** IDs before wrapping.
@@ -408,7 +437,7 @@ See `wallet-proxy/message-protocol.js:38-45`, `wallet-proxy/message-protocol.js:
    decapsulation. PRIVATE requires a match. Otherwise SEALED trials are allowed only
    if the entire list fits the scan budget (default 16, configurable). A blinded
    17-recipient envelope can therefore be produced but fail default scanning.
-   Skip wrong-size tags, failed trial decapsulations and nonmatching blinded tags.
+   Reject wrong-size tags. Skip failed trial decapsulations and nonmatching blinded tags.
    Fail if no match. See `wallet-proxy/message-protocol.js:18-22`, `wallet-proxy/message-protocol.js:1760-1808`, `python/postfiat_rpc/message_protocol.py:39-43`, `python/postfiat_rpc/message_protocol.py:2245-2278`.
 4. Derive the KEK using the selected wire tag and signed `kdf_info` (empty falls back
    to §4.5). Authenticate and unwrap the CEK. PRIVATE and SEALED readers require
@@ -516,11 +545,11 @@ These are review criteria. They confer no additional guarantees on existing arti
 
 | Gate | Baseline evidence and remaining check |
 |---|---|
-| Exact lengths before use | Require §4.4 lengths before slicing, dispatching callbacks or attempting a wrap. Check all wraps, including the 48-byte encrypted CEK. Noble checks its inputs. JS and Python generic AEAD decryption only require a 16-byte minimum ciphertext at entry. `wallet-proxy/message-protocol.js:607-620`, `wallet-proxy/message-protocol.js:802-818`, `python/postfiat_rpc/message_protocol.py:552-570`, `python/postfiat_rpc/message_protocol.py:849-873` |
-| Encapsulation key validation | Apply [FIPS 203 §7.2](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.203.pdf#page=45) across providers. Require all 12-bit coefficients in `pk[0:1152]` below 3329 and abort the send on failure. Noble performs the round trip (`ml-kem.js:29-53`, `ml-kem.js:329-340`, `ml-kem.js:393-395`). Binding length checks alone cannot do this. `crates/wallet_wasm/src/root_account_signing.rs:921-928`, `python/postfiat_rpc/message_protocol.py:1988-1992` |
+| Exact lengths before use | Both SDKs validate every wrap before invoking the decapsulation provider (§4.4). |
+| Encapsulation key validation | `check_xwing_public`, `checkXWingPublic` and `_check_xwing` enforce the modulus and width at key use (§4.4). |
 | Python backend | Require a reviewed constant-time native KEM provider and cross-language known-answer tests. The callback interface supplies no such assurance or built-in PyO3 backend. `python/postfiat_rpc/message_protocol.py:2065-2066`, `python/postfiat_rpc/message_protocol.py:2238-2269`, `python/tests/test_message_protocol.py:53-78` |
 | Key custody | Prohibit export of expanded component secrets between implementations per [X-Wing §5.5.1](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5.5.1). Audit seed storage separately. Noble returns a compact seed, which is itself secret. `hybrid.js:343-361`, `wallet-proxy/message-protocol.js:526-537` |
-| Recipient identity | Verify account-to-key bindings before wrapping. The KEK binds a tag and AAD, omitting the recipient account. Review unknown-key-share (UKS) risk when accounts share or misattribute a key. [RFC 9180 HPKE Base](https://www.rfc-editor.org/rfc/rfc9180.html#section-5.1) would require explicit identity binding and a wire change. Suite 2 uses §4.5. `wallet-proxy/message-protocol.js:546-555`, `python/postfiat_rpc/message_protocol.py:2085-2105` |
+| Recipient identity | PRIVATE v2 binds the account in the KEK. Independently authenticate the directory binding (§§4.3–4.5). |
 | Retention claims | Forbid `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` on static-key envelopes. The validators still permit both. Neither deletes a ciphertext or a key. Keep the public INLINE x402 case separate (§5.2). `wallet-proxy/message-protocol.js:627-637`, `python/postfiat_rpc/message_protocol.py:573-580` |
 | Reader parity | Require signed zero/unknown visibility refusals, suite consistency, nonzero signed Option D epochs and appointment verification across readers. Retain negative cases for wrong payer, missing commitments under strict policy and oversized scans (§§2.4, 4.2, 4.6). `wallet-proxy/test_message_protocol.js:575-597`, `crates/wallet_wasm/src/root_account_signing.rs:1036-1048`, `python/postfiat_rpc/message_protocol.py:2212-2236` |
 
@@ -543,9 +572,7 @@ as unverified input. Never silently retry with weaker options.
    content key and nonce per encryption, including retries that change bytes.
    Reserve caller-selected material for deterministic tests. Require the
    signed 32-byte CEK commitment on encrypted records, recompute after unwrap,
-   then verify the body before release. JS `sealEnvelope` defaults to emitting
-   it, while `openEnvelope` defaults `requireCekCommitment` to false
-   (lines 1536, 1664, 1817–1826). Two readers should reject a missing
+   then verify the body before release. JS and Python emit and require it by default (§4.6). Two readers should reject a missing
    commitment even when their individual wraps authenticate.
 3. For default SEALED interoperability, send at most 16 wraps. Reject 17
    before decapsulation under that policy. The structural limit is 64
@@ -709,9 +736,11 @@ PYTHONPATH=python python3 -m pytest -q -p no:cacheprovider python/tests/test_mes
 3. [RFC 9420: The Messaging Layer Security (MLS) Protocol](https://datatracker.ietf.org/doc/html/rfc9420) — Richard Barnes, Benjamin Beurdouche, Raphael Robert, Jon Millican, Emad Omara, Katriel Cohn-Gordon (2023).
 4. [X-Wing: General-Purpose Hybrid Post-Quantum KEM](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) — Deirdre Connolly, Peter Schwabe, Bas Westerbaan (2024).
 
+5. [FIPS 203 §§7.2–7.3, ML-KEM input checking](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) — NIST (2024).
+
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] Authenticate identities and prekey material before asynchronous key agreement | Authenticate the account binding before wrapping a record | `wallet-proxy/message-protocol.js` · `verifyMessageKeyBinding` | No signed expiring prekey bundle or one-time key consumption |
 | [2] Advance and erase message keys, injecting fresh secrets for recovery | Restrict static envelopes to durable records | `deriveMessageKemSeed` and `openEnvelope` | No sending or receiving chains, forward secrecy or post-compromise recovery |
 | [3] Group membership and secrets evolve together in authenticated epochs | One encrypted body has independent recipient wraps | `sealEnvelope` and `encodeRecipientWrap` | No MLS group, removal security or transcript consensus |
-| [4] Validate component inputs and use the specified hybrid combiner | Suite 2 wraps a content key after X-Wing encapsulation | `deriveXWingWrapKek` and `python/postfiat_rpc/message_protocol.py` · `seal_envelope` | Wrapping is application-specific. Callback parity and constant-time behavior remain unproven |
+| [4,5] Validate KEM inputs and use the hybrid combiner | Reject malformed encodings before use | `crypto_provider/src/mlkem.rs`, `message_protocol.py`, `message-protocol.js` | Python callbacks retain custody of their own decapsulation inputs. |

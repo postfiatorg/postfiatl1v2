@@ -2913,6 +2913,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .map(|value| value.parse::<u32>().map_err(|_| "invalid --log-index"))
                 .transpose()?;
             let operation = build_external_lane_lock_proof(ExternalLaneLockProofOptions {
+                finality_file: flag_value(flags, "--finality-file").map(PathBuf::from),
                 data_dir: PathBuf::from(data_dir),
                 lane_id: flag_value(flags, "--lane-id").ok_or("missing --lane-id")?.to_string(),
                 base_rpc: flag_value(flags, "--base-rpc").ok_or("missing --base-rpc")?.to_string(),
