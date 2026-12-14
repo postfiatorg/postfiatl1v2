@@ -241,8 +241,21 @@ fn admission_install_and_committee_ceiling(activation: Option<u64>, n: usize) {
                 .collect(),
         )
     };
-    assert_eq!(legacy(128).unwrap().validators.len(), 128);
-    assert!(legacy(129).unwrap_err().contains("committee size"));
+    // Compact activation does not raise the launch cap for new text committees.
+    let text = legacy(FASTPAY_LAUNCH_COMMITTEE_CAP).unwrap();
+    assert_eq!((text.validators.len(), text.quorum), (7, 5));
+    for count in [
+        FASTPAY_LAUNCH_COMMITTEE_CAP + 1,
+        MAX_FASTPAY_RECOVERY_VALIDATORS,
+    ] {
+        assert_eq!(
+            legacy(count).unwrap_err(),
+            "FastPay text quorum exceeds launch cap"
+        );
+    }
+    assert!(legacy(MAX_FASTPAY_RECOVERY_VALIDATORS + 1)
+        .unwrap_err()
+        .contains("committee size"));
 }
 
 fn registered_members(dir: &Path) -> Vec<(String, signature::SignatureKeyPair)> {
