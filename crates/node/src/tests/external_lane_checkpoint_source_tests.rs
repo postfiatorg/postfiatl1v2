@@ -408,6 +408,7 @@ fn lock_proof_by(
 ) -> io::Result<PathBuf> {
     let operation_file = chain.data_dir.join(format!("{name}.operation.json"));
     build_external_lane_lock_proof(ExternalLaneLockProofOptions {
+            finality_file: None,
         data_dir: chain.data_dir.clone(),
         lane_id: "base-erc20".to_string(),
         base_rpc: rpc.url.clone(),
@@ -612,7 +613,7 @@ fn assemble_keeps_exactly_the_quorum_of_distinct_member_votes() {
 }
 
 #[test]
-fn checkpoint_source_releases_a_base_lock_end_to_end_at_the_five_of_six_quorum() {
+fn checkpoint_source_five_of_six_quorum_cannot_release_without_l1_finality() {
     let chain = source_chain("e2e");
     assert_eq!((chain.committee.domain.validator_count, chain.committee.domain.quorum), (6, 5));
     let rpc = MockBase::serve(base_state(&chain.recipient, amount(), 0xa0));
@@ -657,19 +658,15 @@ fn checkpoint_source_releases_a_base_lock_end_to_end_at_the_five_of_six_quorum()
     assert_eq!((release.source_chain_id, release.lock_contract_address.as_str()), (8453, LOCK));
     assert_eq!((release.proof.receipt_proof.transaction_index, release.proof.log_index), (1, 0));
 
-    // The chain verifies the Lock and credits the recipient once.
-    let receipt = admit_and_apply(&chain, &signed_release(&chain, &operation), "release");
-    assert!(receipt.accepted, "{receipt:?}");
-    let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
-    assert_eq!(ledger.account(&chain.recipient).expect("recipient").balance, amount());
+    // Even a valid certificate and receipt cannot substitute for L1 settlement.
     refused_everywhere(
         &chain,
         &signed_release(&chain, &operation),
-        "external_lane_nonce_already_released",
-        "again",
+        "external_lane_l1_finality_invalid",
+        "missing-l1-seal",
     );
     let ledger = NodeStore::new(&chain.data_dir).read_ledger().expect("ledger");
-    assert_eq!(ledger.account(&chain.recipient).expect("recipient").balance, amount());
+    assert!(ledger.account(&chain.recipient).is_none());
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 

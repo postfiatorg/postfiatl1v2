@@ -56,6 +56,7 @@ fn train_a_paginated_account_nfts_and_issuer_nfts_with_cursor_validation() {
         ledger.nfts_by_id.insert(
             id.clone(),
             NftDefinition {
+                offers: vec![],
                 nft_id: id,
                 issuer: issuer.clone(),
                 collection_id: collection_id.to_string(),

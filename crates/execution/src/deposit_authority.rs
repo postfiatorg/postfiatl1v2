@@ -5,6 +5,22 @@ use postfiat_types::{
     Account, LedgerState,
 };
 
+/// A detached witness carries the current signing key, while the original
+/// key still determines the account address after every rotation.
+pub(super) fn root_matches(hash: ChainHash, account: &Account, signer_hex: &str) -> bool {
+    let origin = match &account.root_authority {
+        Some(a) if a.active_root() == signer_hex => &a.root_public_key_hex,
+        Some(_) => return false,
+        None => signer_hex,
+    };
+    postfiat_crypto_provider::hex_to_bytes(origin).is_ok_and(|bytes| {
+        bytes
+            .as_slice()
+            .try_into()
+            .is_ok_and(|key| RootAddress::derive(hash, key).to_string() == account.address)
+    })
+}
+
 pub(crate) struct VerifiedDeposit {
     root_key: String,
     hash: ChainHash,
@@ -29,8 +45,7 @@ impl VerifiedDeposit {
         let account = ledger.account(source)?;
         let authority = account.root_authority.as_ref();
         let root = bytes_to_hex(witness.root_key);
-        if RootAddress::derive(hash, witness.root_key.try_into().ok()?).to_string() != source
-            || authority.is_some_and(|a| a.epoch > 0 && a.root_public_key_hex != root)
+        if !root_matches(hash, account, &root)
             || authority.map_or(0, |a| a.epoch) != witness.epoch
             || authority.map_or(0, |a| a.root_sequence()).checked_add(1)? != sequence
             || dual == ledger.requires_account_recovery(account, height)

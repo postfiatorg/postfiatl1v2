@@ -1,7 +1,5 @@
-//! Unified v2 BIP-39 KDF (HKDF-SHA-384 domain-separated derivation) matching
-//! `tasknode-apple#40` (`vectors/pq-unified-bip39-kdf.json`) and
-//! `postfiat-privacy-binius-wallet::keys::derive`, while keeping existing v1
-//! Nostr `npub` derivation intact.
+//! Unified v2 BIP-39 KDF. Signing roles use hardened indices. Historical
+//! PQ and Nostr derivations retain their separate versioned domains.
 
 use k256::schnorr::SigningKey as SchnorrSigningKey;
 use postfiat_crypto_provider::{bytes_to_hex, hash_bytes, hex_to_bytes};
@@ -15,7 +13,7 @@ use sha3::{
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize as _, Zeroizing};
 
-pub const UNIFIED_KDF_VERSION: &str = "postfiat-unified-bip39-kdf-v1";
+pub const UNIFIED_KDF_VERSION: &str = "postfiat-unified-bip39-kdf-v2";
 pub const UNIFIED_KDF_HKDF_SALT: &[u8] = b"postfiat/unified-bip39-kdf/v1/hkdf-salt";
 pub const ROLE_PQ_BIP39_ROOT_SEED: &[u8] = b"postfiat/pq-wallet/v1/bip39-root-seed";
 pub const ROLE_PQ_IMPORTED_MASTER_SEED: &[u8] = b"postfiat/pq-wallet/v1/imported-master-seed";
@@ -193,13 +191,14 @@ pub fn bip39_seed64_from_nfkd(
     let phrase = Zeroizing::new(mnemonic_nfkd.nfkd().collect::<String>());
     let passphrase_nfkd = Zeroizing::new(passphrase_nfkd.nfkd().collect::<String>());
     let words: Vec<&str> = phrase.split_whitespace().collect();
-    if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
-        return Err("BIP-39 mnemonic must contain 12, 15, 18, 21, or 24 words".to_string());
+    if words.len() != 24 {
+        return Err("BIP-39 mnemonic must contain 24 words (256 bits)".to_string());
     }
     if passphrase_nfkd.len() > 4096 {
         return Err("BIP-39 passphrase exceeds maximum length".to_string());
     }
-    let password = Zeroizing::new(words.join(" ").to_lowercase());
+    let mut password = Zeroizing::new(words.join(" "));
+    password.make_ascii_lowercase();
     bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &password)
         .map_err(|e| format!("Invalid English BIP-39 mnemonic: {e}"))?;
     let mut salt = Zeroizing::new(Vec::with_capacity(8 + passphrase_nfkd.len()));
@@ -558,7 +557,7 @@ pub struct UnifiedKdfPublicPreview {
 }
 
 /// Wallet derivation output returned when creating/restoring a local encrypted browser vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct UnifiedKdfWalletInit {
     pub kdf_version: String,
     pub chain_id: String,
@@ -571,6 +570,34 @@ pub struct UnifiedKdfWalletInit {
     pub backup_json: String,
 }
 
+impl Drop for UnifiedKdfWalletInit {
+    fn drop(&mut self) {
+        self.backup_json.zeroize();
+    }
+}
+impl zeroize::ZeroizeOnDrop for UnifiedKdfWalletInit {}
+
+/// Hardened account and address indices. Reject aliases before setting bit 31.
+fn hardened_signing_child(
+    seed: &[u8],
+    chain: &str,
+    account: u32,
+    address: u32,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    const HARD: u32 = 1 << 31;
+    if account >= HARD || address >= HARD {
+        return Err("child index exceeds 31 bits".into());
+    }
+    derive_role_key_bytes(
+        seed,
+        b"postfiat/ML-DSA-65/hardened/v2",
+        Some(chain),
+        account | HARD,
+        address | HARD,
+        32,
+    )
+}
+
 pub fn derive_unified_public_preview(
     bip39_seed64: &[u8],
     chain_id: &str,
@@ -580,13 +607,11 @@ pub fn derive_unified_public_preview(
 ) -> Result<UnifiedKdfPublicPreview, String> {
     // Validate domain frame even for public preview so invalid genesis hashes fail closed.
     let _ = network_frame(chain_id, genesis_hash_hex)?;
-    let master_seed = derive_ml_dsa_master_seed_from_bip39(bip39_seed64)?;
+    let master_seed = hardened_signing_child(bip39_seed64, chain_id, account_index, address_index)?;
     let master_seed_hex = Zeroizing::new(bytes_to_hex(master_seed.as_slice()));
-    let mut backup =
-        wallet_backup_from_master_seed(chain_id, master_seed_hex.as_str(), account_index)
-            .map_err(|e| e.to_string())?;
+    let backup = wallet_backup_from_master_seed(chain_id, master_seed_hex.as_str(), account_index)
+        .map_err(|e| e.to_string())?;
     let identity_res = wallet_identity_from_backup(&backup).map_err(|e| e.to_string());
-    backup.master_seed_hex.zeroize();
     let identity = identity_res?;
     let nostr = derive_nostr_v2_keypair(bip39_seed64, account_index, address_index)?;
     Ok(UnifiedKdfPublicPreview {
@@ -609,16 +634,14 @@ pub fn derive_unified_wallet_init(
     address_index: u32,
 ) -> Result<UnifiedKdfWalletInit, String> {
     let _ = network_frame(chain_id, genesis_hash_hex)?;
-    let master_seed = derive_ml_dsa_master_seed_from_bip39(bip39_seed64)?;
+    let master_seed = hardened_signing_child(bip39_seed64, chain_id, account_index, address_index)?;
     let master_seed_hex = Zeroizing::new(bytes_to_hex(master_seed.as_slice()));
-    let mut backup =
-        wallet_backup_from_master_seed(chain_id, master_seed_hex.as_str(), account_index)
-            .map_err(|e| e.to_string())?;
+    let backup = wallet_backup_from_master_seed(chain_id, master_seed_hex.as_str(), account_index)
+        .map_err(|e| e.to_string())?;
     let identity_res = wallet_identity_from_backup(&backup).map_err(|e| e.to_string());
     let backup_json_res = serde_json::to_string(&backup).map_err(|e| e.to_string());
-    backup.master_seed_hex.zeroize();
     let identity = identity_res?;
-    let backup_json = backup_json_res?;
+    let mut backup_json = Zeroizing::new(backup_json_res?);
     let nostr = derive_nostr_v2_keypair(bip39_seed64, account_index, address_index)?;
     Ok(UnifiedKdfWalletInit {
         kdf_version: UNIFIED_KDF_VERSION.to_string(),
@@ -629,7 +652,7 @@ pub fn derive_unified_wallet_init(
         ml_dsa_public_key_hex: identity.public_key_hex,
         nostr_v2_pubkey_hex: nostr.pubkey_xonly_hex,
         nostr_v2_npub: nostr.npub,
-        backup_json,
+        backup_json: std::mem::take(&mut *backup_json),
     })
 }
 

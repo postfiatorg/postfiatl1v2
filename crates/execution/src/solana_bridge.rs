@@ -569,6 +569,7 @@ fn credit_verified(
 
 #[cfg(test)]
 mod tests {
+    mod lean_trace;
     use super::*;
     use postfiat_types::{
         Account, SolanaLightClient, SolanaRoutePins, VaultBridgeRouteProfileV1, SOLANA_USDC_ROUTE,
@@ -1293,6 +1294,7 @@ mod tests {
     ) -> Result<(), Rejection> {
         let owner = ledger.trustlines[0].account.clone();
         let operation = VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: owner.clone(),
             issuer: ledger.nav_assets[0].issuer.clone(),
             asset_id: ledger.nav_assets[0].asset_id.clone(),
@@ -2521,6 +2523,7 @@ mod tests {
             );
             account.root_authority = Some(postfiat_types::RootAuthority {
                 epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+                    rotated_root: None,
                     epoch: 1,
                     everyday_scheme: EVERYDAY.algorithm_id().into(),
                     public_key_hex: bytes_to_hex(&everyday.public_key),

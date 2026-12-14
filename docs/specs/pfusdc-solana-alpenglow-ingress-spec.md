@@ -7,7 +7,7 @@
 | Admission | SP1 Groth16 deposit and handoff proofs, governed route and epoch client (`crates/types/src/solana_bridge.rs:1-39`) |
 | Recipient | Bridge v3, Option D root accounts, #571 (`9f5dac1f2`) |
 | Hardening | Epoch history and finality decoding, #664 (`602cc19d6`) |
-| Assurance | Conditional Lean 4 models, including #626 (`a731e5a67`) |
+| Assurance | Conditional Lean 4 models including #626 (`a731e5a67`) and Wave A verification against `117110071` (§11) |
 | Related design | [Refund of an unpayable Solana exit burn](solana-exit-refund-design-20261124.md) |
 
 A deposit becomes eligible for credit when a proof ties a newly written vault
@@ -673,15 +673,22 @@ See `crates/types/src/solana_exit.rs:193-224`, `crates/types/src/external_lane_t
 | #626 / #571 | `pfsolrc2_recipient_roundtrip` proves canonical encoding, injectivity and separation from legacy addresses. Layout lengths differ and genesis rejects mismatched journal formats (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:810-817`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:903-910`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:946-974`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:999-1006`). |
 | #586 | Authenticated genesis binds the compact-vote activation height. Rejection of a forged height assumes collision resistance (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:109-119`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:196-204`, `crates/pfusdc_proofs/src/lib.rs:253-266`). |
 | #608 | Extra transition fields are rejected. The single registry update theorem uses `activatedBelowProposal`. This concerns Post Fiat committee changes, separate from Solana handoffs (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:575-584`, `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:612-635`, `crates/pfusdc_proofs/src/lib.rs:600-664`). |
-| Accounting and history | Hold conservation, batch cap growth, duplicate exclusion and authenticated epoch binding hold in their respective models (`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:1520-1527`, `formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:616-623`, `formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:945-957`, `formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:992-1010`). |
+| Accounting and history | `OptionDSolanaAndGenesis.bridge_hold_conservation` covers holds. `SolanaBridge.solana_batch_cap_bound` bounds NAV cap growth. `solana_epoch_authenticated_validator_binding`, `stale_certificate_rejected`, `lag_boundary_preserves_credit` and `bounded_handoff_invariant` cover authenticated history and the 16-epoch boundary. |
+| Governed anchor (§5) | `GovernedIngress.anchor_authenticated` requires a valid PoP per key, both commitment openings, distinct keys, descending stake and ascending keys on ties. |
+| Gross credits (§§6, 8) | `GovernedIngress.credit_spec`, `no_duplicate_credit` and `no_overmint` cover the whole batch and historical gross credits in one source domain. The rolling window includes credits aged strictly fewer than `window_blocks`. |
+| Exclusion (§9) | `GovernedIngress.credit_before_expiry` requires credit strictly before the deadline. `safe_reachable` and `refund_excludes_credit` keep excluded IDs disjoint from credits and require the exact expired leaf and checkpoint height for refund verification. |
 
-These hand-written models abstract proof verification and use unbounded
-arithmetic. The single-route model assumes `HandoffProofSound`, simplifies
-the schedule and omits #664 lag enforcement, PoPs, rolling limits and
-ingress exclusions. It does not establish Rust
-equivalence, BLS security, capture availability or end-to-end solvency
-(`formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:1-28`, `formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:344-379`,
-`formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:15-37`).
+The [governed model](../../formal/lean/bridge-finality/BridgeFinality/GovernedIngress.lean)
+assumes authenticated route inputs, commitment openings, BLS pairing results,
+checkpoint finality and Merkle verification. The epoch model assumes
+`HandoffProofSound` and simplifies the schedule. Arithmetic uses natural
+numbers with an explicit gross issuance overflow guard.
+
+The [Rust trace](../../crates/execution/tests/lean_bridge_finality_conformance.rs)
+uses real BLS vectors, synthetic post-SP1 journals, two profile revisions
+and settlement paths. `Conformance.accepted_trace_exact` checks equality of
+the modeled rows. It establishes no general Rust equivalence, capture
+availability, SPL payout or end-to-end solvency.
 
 Regression evidence includes six-replica legacy proof fixtures, ranked
 handoffs, root-format admission, lag 16 versus 17 and both settlement orders
@@ -748,14 +755,14 @@ and `a_paid_burn_cannot_be_refunded`.
 
 ## Appendix: Academic Literature & Standards
 
-The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page credits Quentin Kniep, **Jakub Sliwinski** and Roger Wattenhofer. Use that versioned PDF for thresholds. The Anza link is a companion reference.
+The catalog lists Kobi Sliwinski in entry 1. The July 22, 2025 v1.1 title page credits Quentin Kniep, **Jakub Sliwinski** and Roger Wattenhofer. Use that versioned PDF for thresholds. Entry 2 pins the proof-of-possession draft used above.
 
 1. [Solana Alpenglow Consensus Whitepaper (v1.1)](https://github.com/rogerANZA/Alpenglow-White-Paper/blob/main/Alpenglow-v1.1.pdf) — Quentin Kniep, Kobi Sliwinski, Roger Wattenhofer (2025).
-2. [Anza Alpenglow v1.1 Architecture & Release Overview](https://www.anza.xyz/alpenglow-1-1) — Anza Engineering (2025).
+2. [BLS Signatures](https://www.ietf.org/archive/id/draft-irtf-cfrg-bls-signature-06.html) — D. Boneh, J. Bradley, S. Gorbunov, R. Wahby, H. Wee, C. Wood, Z. Zhang (2025).
 3. [SoK: Communication Across Distributed Ledgers](https://eprint.iacr.org/2019/1128) — Alexei Zamyatin, Mustafa Al-Bassam, Dionysis Zindros, Eleftherios Kokoris-Kogias, Pedro Moreno-Sanchez, Aggelos Kiayias, William J. Knottenbelt (2021).
 
 | Paper invariant | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | [1] Finality depends on the voting path, executed block and correct ancestry | Check stake-weighted fast or slow certificates and authenticate descendant links | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_finality`, `verify_aggregate` | Source execution and parent-switch equivalence remain assumptions |
-| [2] Validator voting and data propagation have distinct roles | Reconstruct the block and extract the bank commitment before admission | `programs/pfusdc-sol-mainnet-ingress/src/shreds.rs` · `block_from_shreds`, `footer_bank_hash` | A signed tip cannot restore missing shreds or determine freshness by itself |
+| [2] Fast aggregate verification requires a valid proof of possession for every public key (§3.3). | The safety profile checks a proof for each ranked key under a separate domain before accepting the table for vote aggregation. | `programs/pfusdc-sol-mainnet-ingress/src/certificate.rs` · `verify_possessions`, `verify_aggregate` | Possession alone establishes neither stake nor epoch membership. The caller must authenticate the validator set. |
 | [3] An authenticated cross-ledger message still needs a trust root, availability and replay control | Bind the epoch client, route and unique receipt to a source series | `apply_proof`, `credit_verified`, `SolanaRouteState::client_at` | Governed bootstrap, stalled-client exposure and source payout integration |

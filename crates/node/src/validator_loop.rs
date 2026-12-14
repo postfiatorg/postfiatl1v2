@@ -22,7 +22,7 @@
 //!   for one (height, view) aggregates the timeout certificate, moves to view + 1
 //!   and sends the certificate on. The proposer of view + 1 proposes with it.
 //!   The view timeout doubles with each view: `view_timeout(v) =
-//!   min(base * 2^min(v, 16), max)`.
+//!   min(base * 2^v, optional operator cap)`.
 //!
 //! The consensus rules (prepare/precommit, durable locks, timeout
 //! certificates) are untouched: this module only decides when to call them.
@@ -44,7 +44,7 @@ pub(crate) const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300_000;
 /// View-0 timeout. Must be well above one certified round (live rounds took
 /// 6.7 to 21.1 s on 28 November); it doubles with each further view.
 pub(crate) const DEFAULT_VIEW_TIMEOUT_MS: u64 = 30_000;
-pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = u64::MAX;
 const DEFAULT_LOOP_POLL_MS: u64 = 100;
 const DEFAULT_LOOP_ROUND_TIMEOUT_MS: u64 = 15_000;
 /// Connections one `transport-validator-serve` pass accepts before the node
@@ -110,6 +110,15 @@ const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
+pub(crate) mod batch_pull;
+const PULL_SCHEMA: &str = "postfiat-validator-loop-pull-v1";
+pub(crate) fn priority_lane(schema: &str) -> Option<usize> {
+    match schema {
+        VALIDATOR_LOOP_TIMEOUT_SCHEMA => Some(0),
+        PULL_SCHEMA => Some(1),
+        _ => None,
+    }
+}
 const VALIDATOR_LOOP_TX_SHARE_SCHEMA: &str = "postfiat-validator-loop-tx-share-v1";
 const VALIDATOR_LOOP_TIMEOUT_SCHEMA: &str = "postfiat-validator-loop-timeout-v1";
 const VALIDATOR_LOOP_ACK_SCHEMA: &str = "postfiat-validator-loop-ack-v1";
@@ -172,10 +181,10 @@ impl ValidatorLoopConfig {
     }
 }
 
-/// The view timeout rule: `base * 2^min(view, 16)`, capped at `max`.
+/// The view timeout rule: `base * 2^view`, saturating at the clock representation or explicit cap.
 pub(crate) fn validator_loop_view_timeout_ms(base: u64, max: u64, view: u64) -> u64 {
-    let shift = view.min(16) as u32;
-    base.saturating_mul(1u64 << shift).min(max.max(base))
+    let factor = 1u64.checked_shl(view.min(64) as u32).unwrap_or(u64::MAX);
+    base.saturating_mul(factor).min(max.max(base))
 }
 
 /// Scales the per-round transport timeout and vote-phase deadline with view,
@@ -424,12 +433,13 @@ struct ValidatorLoopAck {
 pub(crate) fn is_validator_loop_schema(schema: &str) -> bool {
     matches!(
         schema,
-        VALIDATOR_LOOP_TX_SHARE_SCHEMA | VALIDATOR_LOOP_TIMEOUT_SCHEMA
+        VALIDATOR_LOOP_TX_SHARE_SCHEMA | VALIDATOR_LOOP_TIMEOUT_SCHEMA | PULL_SCHEMA
     )
 }
 
 fn topic_for_schema(schema: &str) -> Option<&'static str> {
     match schema {
+        PULL_SCHEMA => Some("validator_loop_batch_pull"),
         VALIDATOR_LOOP_TX_SHARE_SCHEMA => Some(VALIDATOR_LOOP_TX_SHARE_TOPIC),
         VALIDATOR_LOOP_TIMEOUT_SCHEMA => Some(VALIDATOR_LOOP_TIMEOUT_TOPIC),
         _ => None,
@@ -511,7 +521,8 @@ fn send_validator_loop_message(
     }
     let mut ack: ValidatorLoopAck = serde_json::from_str(&line)
         .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
-    if ack.from != target || ack.to != local_node_id {
+    if ack.from != target || ack.to != local_node_id || ack.message_id != envelope.frame.message_id
+    {
         return Err(format!(
             "validator loop ack from `{}` is misaddressed",
             transport_text(&ack.from, TRANSPORT_KIND_BYTES)
@@ -577,6 +588,9 @@ pub(crate) fn handle_validator_loop_line(
         ..ValidatorLoopAck::default()
     };
     match envelope.schema.as_str() {
+        PULL_SCHEMA => {
+            return batch_pull::serve(stream, data_dir, topology, &local_status.node_id, &envelope)
+        }
         VALIDATOR_LOOP_TX_SHARE_SCHEMA => {
             let body: ValidatorLoopTxShareBody = serde_json::from_str(&envelope.body_json)
                 .map_err(|error| format!("validator loop tx share parse failed: {error}"))?;
@@ -1123,9 +1137,16 @@ fn run_shared_entry_admission(data_dir: &Path, inbox: &ValidatorLoopInbox, stop:
 }
 
 // ---------------------------------------------------------------------------
-// Peer workers: one FIFO per peer, so transactions reach each peer in the
+// Separate FIFOs per peer and topic. Transactions reach each peer in the
 // order this validator admitted them.
 // ---------------------------------------------------------------------------
+
+fn reconnect_delay(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis((100u64 << (failures - 1).min(9)).min(30_000))
+}
 
 enum PeerJob {
     Share(postfiat_types::MempoolState),
@@ -1136,6 +1157,7 @@ enum PeerJob {
 struct PeerWorkers {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
+    priority: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
 }
 
@@ -1150,60 +1172,77 @@ impl PeerWorkers {
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
+        let mut priority = BTreeMap::new();
         let mut handles = Vec::new();
         for peer in peers {
-            let (sender, receiver) = mpsc::sync_channel::<PeerJob>(SHARE_QUEUE_DEPTH);
-            let data_dir = data_dir.to_path_buf();
-            let topology = topology.clone();
-            let local = local_node_id.to_string();
-            let target = peer.clone();
-            let events = Arc::clone(&events);
-            let stopping = Arc::clone(&stopping);
-            handles.push(thread::spawn(move || {
-                while let Ok(job) = receiver.recv() {
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let (schema, body, label) = match job {
-                        PeerJob::Share(entries) => {
-                            let count = entries.len();
-                            match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
-                                Ok(body) => (
-                                    VALIDATOR_LOOP_TX_SHARE_SCHEMA,
-                                    body,
-                                    format!("tx_share entries={count}"),
-                                ),
-                                Err(_) => continue,
+            for queue in [&mut senders, &mut priority] {
+                let (sender, receiver) = mpsc::sync_channel::<PeerJob>(SHARE_QUEUE_DEPTH);
+                let data_dir = data_dir.to_path_buf();
+                let topology = topology.clone();
+                let local = local_node_id.to_string();
+                let target = peer.clone();
+                let events = Arc::clone(&events);
+                let stopping = Arc::clone(&stopping);
+                handles.push(thread::spawn(move || {
+                    let mut failures = 0u32;
+                    let mut retry_at = Instant::now();
+                    while let Ok(job) = receiver.recv() {
+                        while Instant::now() < retry_at && !stopping.load(Ordering::Acquire) {
+                            thread::park_timeout(retry_at.saturating_duration_since(Instant::now()));
+                        }
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let (schema, body, label) = match job {
+                            PeerJob::Share(entries) => {
+                                let count = entries.len();
+                                match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
+                                    Ok(body) => (
+                                        VALIDATOR_LOOP_TX_SHARE_SCHEMA,
+                                        body,
+                                        format!("tx_share entries={count}"),
+                                    ),
+                                    Err(_) => continue,
+                                }
                             }
-                        }
-                        PeerJob::Timeout(body) => {
-                            (VALIDATOR_LOOP_TIMEOUT_SCHEMA, body, "timeout".to_string())
-                        }
-                    };
-                    let result = send_validator_loop_message(
-                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
-                    );
-                    if let Err(error) = result {
-                        write_loop_event(
-                            &events,
-                            &local,
-                            "peer_send_failed",
-                            serde_json::json!({ "to": target, "message": label, "error": error }),
+                            PeerJob::Timeout(body) => {
+                                (VALIDATOR_LOOP_TIMEOUT_SCHEMA, body, "timeout".to_string())
+                            }
+                        };
+                        let result = send_validator_loop_message(
+                            &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
                         );
+                        if let Err(error) = result {
+                            failures = failures.saturating_add(1);
+                            retry_at = Instant::now() + reconnect_delay(failures);
+                            write_loop_event(
+                                &events,
+                                &local,
+                                "peer_send_failed",
+                                serde_json::json!({ "to": target, "message": label, "error": error }),
+                            );
+                        } else {
+                            failures = 0;
+                        }
                     }
-                }
-            }));
-            senders.insert(peer.clone(), sender);
+                }));
+                queue.insert(peer.clone(), sender);
+            }
         }
         Self {
             stopping,
             senders,
+            priority,
             handles,
         }
     }
 
     fn send(&self, peer: &str, job: PeerJob) {
-        if let Some(sender) = self.senders.get(peer) {
+        let queue = match &job {
+            PeerJob::Timeout(_) => &self.priority,
+            PeerJob::Share(_) => &self.senders,
+        };
+        if let Some(sender) = queue.get(peer) {
             // A full queue drops the job: the peer is slow or down, and the
             // timeout path resends what matters.
             let _ = sender.try_send(job);
@@ -1237,6 +1276,10 @@ impl PeerWorkers {
     fn stop(self) {
         self.stopping.store(true, Ordering::Release);
         drop(self.senders);
+        drop(self.priority);
+        for handle in &self.handles {
+            handle.thread().unpark();
+        }
         for handle in self.handles {
             let _ = handle.join();
         }
@@ -2408,6 +2451,15 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
     };
     if first {
         runtime.report.timeout_votes_signed += 1;
+    } else if let Some(ctx) = state.context.as_ref() {
+        let reports = state.verified_votes.get(&round).map_or(0, BTreeMap::len);
+        if reports < ctx.quorum {
+            runtime.event("block_quorum_unavailable",serde_json::json!({
+                "height":state.height,"view":state.view,"timeout_reports":reports,"required":ctx.quorum,
+                "block_protocol":"consensus_v2","cobalt_can_finalize":false,
+                "action":"continue view recovery; if quorum permanently lost, require offline governance and a new chain domain"
+            }));
+        }
     }
     runtime.event(
         if first {
@@ -2496,16 +2548,21 @@ fn find_reproposal_batch(
     candidates
         .into_iter()
         .find_map(|(proposal_file, batch_file)| {
-            let proposal: BlockProposalFile =
-                serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
-            // `payload_hash` is the prepare QC's: the payload commitment of the
-            // block reference, which on a root-account chain is not the
-            // proposal file's own payload hash.
-            (proposal.block_height == height
-                && batch_file.is_file()
-                && postfiat_node::proposal_payload_commitment(&runtime.config.data_dir, &proposal)
-                    .is_ok_and(|commitment| commitment == payload_hash))
-            .then_some((batch_file, proposal.batch_kind))
+            let dir = &runtime.config.data_dir;
+            let limit = transport_frame_limit(dir);
+            let raw = read_bounded_transport_text(&proposal_file, limit, "saved proposal").ok()?;
+            let proposal: BlockProposalFile = serde_json::from_str(&raw).ok()?;
+            // Skip unrelated requests before reading the batch. A damaged local
+            // copy must not prevent recovery from the certified voters.
+            if proposal.block_height != height
+                || postfiat_node::proposal_payload_commitment(dir, &proposal).ok()? != payload_hash
+            {
+                return None;
+            }
+            let batch = read_bounded_transport_text(&batch_file, limit, "saved batch").ok()?;
+            let item = batch_pull::Retained { proposal, batch };
+            batch_pull::check(dir, height, payload_hash, &item).ok()?;
+            Some((batch_file, item.proposal.batch_kind))
         })
 }
 
@@ -2566,7 +2623,10 @@ fn propose(
         .map(|qc| qc.block.payload_hash.clone());
     let (batch_kind, transaction_count, kind) = if let Some(payload_hash) = required_payload {
         // The certificate's prepare QC fixes the block of this view.
-        match find_reproposal_batch(runtime, height, &payload_hash) {
+        match find_reproposal_batch(runtime, height, &payload_hash).or_else(|| {
+            let (tc, _) = state.timeout_certificate.as_ref()?;
+            batch_pull::recover(runtime, tc, &round_dir)
+        }) {
             Some((source, batch_kind)) => {
                 std::fs::copy(&source, &batch_file)
                     .map_err(|error| format!("validator loop re-proposal copy failed: {error}"))?;

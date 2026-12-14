@@ -173,7 +173,7 @@ pub fn wallet_backup_from_master_seed(
 ) -> Result<WalletBackupFile, WalletSdkError> {
     let chain_id = chain_id.into();
     validate_wallet_chain_id(&chain_id)?;
-    let backup = WalletBackupFile {
+    let mut backup = WalletBackupFile {
         schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
         algorithm_id: AllowedSchemes::ml_dsa_65_only()
             .default_scheme()
@@ -184,8 +184,26 @@ pub fn wallet_backup_from_master_seed(
         chain_id,
         account_index,
         key_role: WALLET_KEY_ROLE_TRANSPARENT_SPEND.to_string(),
-        master_seed_hex: normalized_wallet_master_seed_hex(master_seed_hex.as_ref())?,
+        master_seed_hex: String::new(),
+        child_seed: String::new(),
+        checksum: String::new(),
     };
+    let raw = master_seed_hex.as_ref();
+    let hex = if let Some(encoded) = raw.strip_prefix("pfseed1-") {
+        let (hex, _) = encoded
+            .split_once('-')
+            .ok_or_else(|| WalletSdkError::new("missing seed checksum"))?;
+        let seed = Zeroizing::new(wallet_master_seed_bytes(hex)?);
+        if recovery_code(&seed).as_str() != raw {
+            return Err(WalletSdkError::new("invalid seed checksum"));
+        }
+        hex
+    } else {
+        raw
+    };
+    let child = derive_child(&backup, hex)?;
+    backup.child_seed = crypto_bytes_to_hex(child.as_slice());
+    backup.checksum = backup_checksum(&backup);
     validate_wallet_backup_file(&backup)?;
     Ok(backup)
 }
@@ -1862,8 +1880,51 @@ fn require_owned_certificate_domain_schema(
     Ok(())
 }
 
-fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSdkError> {
-    if backup.schema != WALLET_BACKUP_FILE_SCHEMA {
+pub fn recovery_code(seed: &[u8; 32]) -> Zeroizing<String> {
+    let digest = Zeroizing::new(crypto_hash_bytes("postfiat.recovery.v1", seed));
+    let mut out = Zeroizing::new(String::with_capacity(89));
+    out.push_str("pfseed1-");
+    out.push_str(&Zeroizing::new(crypto_bytes_to_hex(seed)));
+    out.push('-');
+    out.push_str(&crypto_bytes_to_hex(&digest[..8]));
+    out
+}
+
+fn backup_checksum(backup: &WalletBackupFile) -> String {
+    let body = Zeroizing::new(
+        serde_json::to_vec(&(
+            &backup.schema,
+            &backup.algorithm_id,
+            &backup.kdf,
+            &backup.derivation_domain,
+            &backup.chain_id,
+            backup.account_index,
+            &backup.key_role,
+            &backup.child_seed,
+        ))
+        .expect("fixed wallet fields"),
+    );
+    crypto_bytes_to_hex(&crypto_hash_bytes("postfiat.wallet.backup.v2", &body)[..16])
+}
+
+pub fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSdkError> {
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        if !backup.master_seed_hex.is_empty()
+            || backup.checksum != backup_checksum(backup)
+            || backup.child_seed.len() != 64
+            || !backup
+                .child_seed
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(WalletSdkError::new(
+                "invalid wallet child or backup checksum",
+            ));
+        }
+    } else if backup.schema != "postfiat-wallet-backup-v1"
+        || !backup.child_seed.is_empty()
+        || !backup.checksum.is_empty()
+    {
         return Err(WalletSdkError::new(format!(
             "wallet backup uses unsupported schema `{}`",
             backup.schema
@@ -1896,6 +1957,9 @@ fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSd
             "wallet backup uses unsupported key role `{}`",
             backup.key_role
         )));
+    }
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        return Ok(());
     }
     let normalized_seed =
         Zeroizing::new(normalized_wallet_master_seed_hex(&backup.master_seed_hex)?);
@@ -1942,7 +2006,19 @@ pub fn derive_wallet_key_pair(
 
 fn derive_wallet_seed(backup: &WalletBackupFile) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {
     validate_wallet_backup_file(backup)?;
-    let master_seed = Zeroizing::new(wallet_master_seed_bytes(&backup.master_seed_hex)?);
+    if backup.schema == WALLET_BACKUP_FILE_SCHEMA {
+        return wallet_master_seed_bytes(&backup.child_seed).map(Zeroizing::new);
+    }
+    derive_child(backup, &backup.master_seed_hex)
+}
+
+// Private-only derivation. Keep the v1 address mapping, but give the signer
+// only its own role, chain and index child, never its parent or sibling keys.
+fn derive_child(
+    backup: &WalletBackupFile,
+    hex: &str,
+) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {
+    let master_seed = Zeroizing::new(wallet_master_seed_bytes(hex)?);
     let master_seed_hex = Zeroizing::new(crypto_bytes_to_hex(&master_seed[..]));
     let derivation_payload = Zeroizing::new(
         serde_json::to_vec(&(
@@ -1982,4 +2058,32 @@ fn wallet_master_seed_bytes(seed_hex: &str) -> Result<[u8; 32], WalletSdkError> 
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&bytes);
     Ok(seed)
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    #[test]
+    fn checksummed_recovery_and_isolated_children() {
+        let parent = [0x34; 32];
+        let code = recovery_code(&parent);
+        let mut child = wallet_backup_from_master_seed("test", code.as_str(), 0).unwrap();
+        let sibling = wallet_backup_from_master_seed("test", code.as_str(), 1).unwrap();
+        assert_ne!(child.child_seed, sibling.child_seed);
+        let mut corrupted = code.clone();
+        corrupted.replace_range(8..9, "0");
+        assert!(wallet_backup_from_master_seed("test", corrupted.as_str(), 0).is_err());
+        let json = serde_json::to_string(&child).unwrap();
+        assert!(!json.contains("master_seed_hex") && !json.contains(&"34".repeat(32)));
+        let restored = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            wallet_identity_from_backup(&child).unwrap(),
+            wallet_identity_from_backup(&restored).unwrap()
+        );
+        child.account_index = 1;
+        assert!(wallet_identity_from_backup(&child).is_err());
+        child.account_index = 0;
+        child.child_seed.replace_range(0..1, "g");
+        assert!(wallet_identity_from_backup(&child).is_err());
+    }
 }

@@ -166,6 +166,7 @@ fn cutover_private_egress_payload(
     .expect("note");
     let tag = AssetTag::derive(asset_id).expect("tag");
     AssetOrchardPrivateEgressActionPayload {
+        association: None,
         version: ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1714,6 +1715,7 @@ fn private_primary_and_swap_proofs_with_a_guarded_root_account() {
             ..Default::default()
         },
         epochs: vec![EverydayEpoch {
+            rotated_root: None,
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             public_key_hex: key_hex,
@@ -3490,6 +3492,31 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
     );
 
     fs::remove_dir_all(&data_dir).expect("cleanup");
+}
+
+#[test]
+#[ignore = "local release timing"]
+fn wave_c_orchard_block_budget() {
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    assert!(genesis.orchard_resource_limits_v1);
+    let native = ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
+        action_json: String::new(),
+    });
+    let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: String::new(),
+    });
+    let mut actions = vec![native; 8];
+    actions.extend(vec![swap; 4]);
+    let batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    let check = || consensus_artifacts::check_orchard_block_budget(
+        std::hint::black_box(&genesis), std::hint::black_box(&batch),
+    ).unwrap();
+    check();
+    let start = std::time::Instant::now();
+    for _ in 0..1_000_000 {
+        check();
+    }
+    eprintln!("orchard_budget n=1000000 total_ns={}", start.elapsed().as_nanos());
 }
 
 #[test]

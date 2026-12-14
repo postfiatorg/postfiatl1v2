@@ -1365,6 +1365,22 @@ fn fastpay_obligation_capacity<'a>(
     Ok(())
 }
 
+fn check_reveal_commitment(
+    ledger: &LedgerState,
+    certificate: &postfiat_types::FastPayCertificateV1,
+    rules: postfiat_types::FastPayProfileRules,
+) -> Result<(), OwnedTransferError> {
+    if certificate.inputs().len() > rules.input_limit(ledger.everyday_key_owners.is_some()) {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    let memos = match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(c) => &c.order.memos,
+        postfiat_types::FastPayCertificateV1::Unwrap(c) => &c.order.memos,
+    };
+    validate_owned_memos(memos)?;
+    input_commitment::check(ledger, certificate.inputs(), memos, rules.requires_input_commitment())
+}
+
 fn ensure_current_fastpay_reveal_inputs(
     ledger: &LedgerState,
     inputs: &[postfiat_types::OwnedObjectRef],
@@ -1743,6 +1759,7 @@ pub fn record_fastpay_recovery_reveal_v1_with_pricing(
             return Err(OwnedTransferError::InvalidRecovery);
         }
     }
+    check_reveal_commitment(ledger, &certificate, context.profile_rules)?;
     if ledger.fastpay_mint_version.is_some() {
         ensure_current_fastpay_reveal_inputs(ledger, certificate.inputs())?;
     }
@@ -2400,6 +2417,7 @@ pub fn record_fastpay_recovery_reveal_v2_with_pricing(
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
+    check_reveal_commitment(ledger, &certificate, context.profile_rules)?;
     if ledger.fastpay_mint_version.is_some() {
         ensure_current_fastpay_reveal_inputs(ledger, certificate.inputs())?;
     }

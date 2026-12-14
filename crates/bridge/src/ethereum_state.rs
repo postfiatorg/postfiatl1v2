@@ -36,6 +36,20 @@ impl VerifiedAccount {
     }
 }
 
+/// Authenticate the account and its governed runtime against the same state.
+pub fn verify_contract(
+    state_root: [u8; 32],
+    address: [u8; 20],
+    nodes: &[Vec<u8>],
+    expected: [u8; 32],
+) -> Result<VerifiedAccount, EthereumProofError> {
+    let account = verify_account(state_root, address, nodes)?;
+    if expected == [0; 32] || account.code_hash != expected || expected == ethereum_keccak256(&[]) {
+        return Err(invalid("contract runtime mismatch"));
+    }
+    Ok(account)
+}
+
 pub fn verify_account(
     state_root: [u8; 32],
     address: [u8; 20],
@@ -223,6 +237,16 @@ mod tests {
                 word(&contract["value"]["storageRoot"])
             );
             assert_eq!(account.code_hash, word(&contract["value"]["codeHash"]));
+            let check = |hash| {
+                verify_contract(
+                    state_root(&v),
+                    word(&contract["address"]),
+                    &nodes(contract),
+                    hash,
+                )
+            };
+            assert_eq!(check(account.code_hash).unwrap(), account);
+            assert!(check([7; 32]).is_err());
             for slot in contract["storage_slots"].as_array().unwrap() {
                 let proven = account
                     .verify_storage(word(&slot["key"]), &nodes(slot))

@@ -424,7 +424,11 @@ private def runPartDTests : IO Bool := do
 
   pure ok
 
-def main : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
+  if let ["--trace", path] := args then
+    BridgeFinality.Conformance.checkFile path
+    return 0
+  unless args.isEmpty do throw (IO.userError "usage: bridge_finality_check [--trace FILE]")
   let a ← runPartATests
   let b ← runPartBTests
   let c ← runPartCTests

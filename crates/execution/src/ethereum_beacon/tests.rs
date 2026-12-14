@@ -128,10 +128,10 @@ fn journal_binds_current_anchor_committee_and_both_roots() {
     .unwrap();
 }
 
-#[test]
-fn navcoin_reads_retained_header_and_rejects_wrong_root_key_node_and_fields() {
-    let mut r = registry();
-    let mut event = PacketConsumedEventV2 {
+mod lean_trace;
+
+fn consumption_fixture() -> ([u8; 32], EthereumReceiptProofV1, PacketConsumedEventV2) {
+    let event = PacketConsumedEventV2 {
         controller: [5; 20],
         packet_digest: [6; 32],
         source_packet_commitment: [7; 32],
@@ -152,6 +152,13 @@ fn navcoin_reads_retained_header_and_rejects_wrong_root_key_node_and_fields() {
         ],
         &data,
     );
+    (receipts_root, proof, event)
+}
+
+#[test]
+fn navcoin_reads_retained_header_and_rejects_wrong_root_key_node_and_fields() {
+    let mut r = registry();
+    let (receipts_root, proof, mut event) = consumption_fixture();
     commit(
         &mut r,
         BeaconHeader {

@@ -235,7 +235,50 @@ impl EthereumReceiptProofV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundBootstrap {
+    pub program_key: [u8; 32],
+    pub slot: u64,
+    pub root: [u8; 32],
+    pub committee: [u8; 32],
+    pub base: Option<InboundBaseSettlement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundBaseSettlement {
+    pub address: [u8; 20],
+    pub code_hash: [u8; 32],
+    /// L1 mapping(uint256 => bytes32) of finalized Base block hashes.
+    pub mapping_slot: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundProof {
+    pub slot: u64,
+    pub root: [u8; 32],
+    pub committee: [u8; 32],
+    pub number: u64,
+    pub state: [u8; 32],
+    pub receipts: [u8; 32],
+    pub parent: [u8; 32],
+    pub groth16: Vec<u8>,
+    pub headers: Vec<Vec<u8>>,
+    pub controller: Vec<Vec<u8>>,
+    pub token: Vec<Vec<u8>>,
+    pub settlement: Vec<Vec<u8>>,
+    pub finalized_hash: Vec<Vec<u8>>,
+}
+
+impl Genesis {
+    pub fn inbound_required(&self, height: u64) -> bool {
+        self.inbound_proof_height.is_some_and(|h| height >= h)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthereumExternalEventProofV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<Box<InboundProof>>,
     pub checkpoint_certificate: EthereumCheckpointCertificateV1,
     pub receipt_proof: EthereumReceiptProofV1,
     pub log_index: u32,
@@ -243,6 +286,17 @@ pub struct EthereumExternalEventProofV1 {
 
 impl EthereumExternalEventProofV1 {
     pub fn validate_bounds(&self) -> Result<(), BridgeCodecError> {
+        if let Some(p) = &self.inbound {
+            if !(1..=4096).contains(&p.groth16.len())
+                || !(1..=256).contains(&p.headers.len())
+                || p.headers.iter().any(|h| h.len() > 4096)
+                || [&p.controller, &p.token, &p.settlement, &p.finalized_hash]
+                    .iter()
+                    .any(|nodes| nodes.len() > 65 || nodes.iter().any(|n| n.len() > 16384))
+            {
+                return Err(BridgeCodecError::LengthExceeded("inbound proof"));
+            }
+        }
         self.checkpoint_certificate.validate_canonical_order()?;
         self.receipt_proof.validate_bounds()
     }
@@ -270,6 +324,13 @@ impl EthereumExternalEventProofV1 {
             encoder.bytes(node)?;
         }
         encoder.u32(self.log_index);
+        if let Some(p) = &self.inbound {
+            encoder.fixed(&hash48(
+                b"postfiat.inbound.v1",
+                &serde_json::to_vec(p)
+                    .map_err(|_| BridgeCodecError::NonCanonical("inbound proof"))?,
+            ))?;
+        }
         Ok(BridgeOpaqueHash48(hash48(
             b"postfiat.ethereum.external-event-proof.v1",
             &encoder.finish(),

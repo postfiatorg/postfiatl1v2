@@ -381,18 +381,27 @@ fn external_lane_release_then_export_conserves_native_supply() {
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 
-/// Under the governed zero-cap halt an export is refused after the lane and
+fn frozen_export_chain(label: &str) -> Chain {
+    let chain = lane_chain_with_genesis(label, 86_400, Some(4), 4, |genesis| {
+        let policy = &mut genesis.external_lanes.as_mut().unwrap()[0].policy;
+        policy.exports_enabled = true;
+        policy.settlement.as_mut().unwrap().export_freeze_height = Some(4);
+        genesis.external_lane_export_root_activation_height = Some(4);
+    });
+    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 1_000, 1), "release");
+    assert!(receipt.accepted, "{receipt:?}");
+    govern_release_cap(&chain, 0);
+    chain
+}
+
+/// Under the independent freeze an export is refused after the lane and
 /// lock-address checks, and nothing changes.
 #[test]
-fn external_lane_export_is_halted_under_a_zero_active_cap() {
+fn external_lane_export_is_halted_under_the_independent_freeze() {
     // The governance round is a legacy block; consensus v2 and the export root
     // start at the export's height.
-    let chain = released_export_chain_from("export-halted", ACCOUNT_RESERVE + 1_000, 4);
-    govern_release_cap(&chain, 0);
-    // Mempool admission and batch building run under the governed cap; the
-    // bare execution entry point knows only the genesis cap, so it fails
-    // closed (below), and the halt is checked at the two governed entry
-    // points with nothing changed.
+    let chain = frozen_export_chain("export-halted");
+    // The freeze applies in admission, batch building and bare execution.
     let store = NodeStore::new(&chain.data_dir);
     let ledger_before = store.read_ledger().expect("ledger");
     let mempool_before = store.read_mempool().expect("mempool");
@@ -408,12 +417,11 @@ fn external_lane_export_is_halted_under_a_zero_active_cap() {
     assert_eq!(store.read_mempool().expect("mempool"), mempool_before);
     assert_eq!(tip_height(&chain), tip_before);
 
-    // The bare library entry sees only the genesis cap: it refuses the export
-    // instead of applying it past the halt.
+    // The bare library can enforce the independent genesis freeze directly.
     let mut ledger = ledger_before.clone();
     let receipt = postfiat_execution::execute_asset_transaction(&chain.genesis, &mut ledger, &tx, tip_before + 1);
     assert!(!receipt.accepted, "{receipt:?}");
-    assert_eq!(receipt.code, postfiat_types::EXTERNAL_LANE_EXPORT_NEEDS_GOVERNED_CAPS, "{receipt:?}");
+    assert_eq!(receipt.code, postfiat_types::EXTERNAL_LANE_EXPORT_HALTED, "{receipt:?}");
     assert_eq!(ledger, ledger_before, "the bare entry changed the ledger");
 
     // A hand-assembled block carrying the export, executed as certified-block
@@ -771,10 +779,9 @@ fn external_lane_export_command_refuses_a_lane_with_exports_off_before_signing()
 #[test]
 fn external_lane_export_command_refuses_a_halted_lane_before_signing() {
     // The governance round is a legacy block, as in the halt test above.
-    let chain = released_export_chain_from("export-command-halt", ACCOUNT_RESERVE + 1_000, 4);
-    govern_release_cap(&chain, 0);
+    let chain = frozen_export_chain("export-command-halt");
     let error = faucet_refused(&chain, "base-erc20", 1, &base_recipient(), postfiat_types::EXTERNAL_LANE_EXPORT_HALTED);
-    assert!(error.contains("active release cap is zero"), "{error}");
+    assert!(error.contains("independent export freeze"), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }
 

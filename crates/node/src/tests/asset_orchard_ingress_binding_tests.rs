@@ -20,6 +20,8 @@ fn setup_two_asset_ingress_fixture(
         genesis.orchard_ingress_binding_v1_activation_height = None;
         genesis.asset_orchard_sound_circuits_v1_activation_height = None;
         genesis.orchard_resource_limits_v1 = false;
+        genesis.inbound_proof_height = None;
+        genesis.nav_authentication_height = None;
         genesis
     }
 
@@ -1960,6 +1962,7 @@ fn setup_two_asset_ingress_fixture(
         .expect("pool domain");
         let asset_tag = AssetTag::derive(&live_asset).expect("asset tag");
         let private_egress_payload = AssetOrchardPrivateEgressActionPayload {
+            association: None,
             version: postfiat_privacy_orchard::ASSET_ORCHARD_ACTION_VERSION_V1,
             schema: postfiat_privacy_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1
                 .to_string(),

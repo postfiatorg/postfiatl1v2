@@ -57,8 +57,19 @@ fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
     assert_eq!(written.orchard_ingress_binding_v1_activation_height, Some(1));
     assert_eq!(written.asset_orchard_sound_circuits_v1_activation_height, Some(1));
     assert!(written.orchard_resource_limits_v1);
+    assert_eq!(written.inbound_proof_height, Some(1));
+    assert_eq!(written.nav_authentication_height, Some(1));
     assert_eq!(
         genesis_hash(&written),
+        "ec7ca46807510462523c50a0c0c0e802514bd7f28c690185cb1910284e8cc005f31fa39c1f5d742c22142e4f4256990c"
+    );
+
+    // Removing only the two Wave C activation defaults must reproduce the prior chain.
+    let mut previous = written.clone();
+    previous.inbound_proof_height = None;
+    previous.nav_authentication_height = None;
+    assert_eq!(
+        genesis_hash(&previous),
         "b858ac637885218fceaffd44a3d1a5449aec8a000e51cc851c5b37795c2613e537f7efd55e8519729d6dcdb4d8956831"
     );
 

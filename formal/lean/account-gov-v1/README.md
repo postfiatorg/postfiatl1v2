@@ -8,6 +8,12 @@ revocation/rotation exclusivity, `SpendingMeter`, `FastPayGuardEdit`,
 `DepositWitness` R1 wrap-boundary guard, direct-deposit recovery exclusivity,
 and replay impossibility from `#556/#567/#568/#616`).
 
+**Model scope.** The pinned model covers the original first appointment with
+ML-DSA-87. The Rust implementation also permits an effective successor at
+first appointment after retirement and a countersigned replacement of the
+signing root. These transitions are outside the existing proofs. Source
+digests track the reviewed Rust files separately from theorem and definition pins.
+
 Run it with Lean 4.20.0:
 
 ```bash
@@ -23,14 +29,14 @@ From the repository root, run the full verification suite across all 5 model pac
 scripts/check-lean-formal-proofs
 ```
 
-At the time of writing: 32 headline theorems audited via `#print axioms` in
-`AccountGovV1/Verify.lean` (58 total user theorems and 161 transitively
-referenced package-local definitions pinned in `lean-check.toml` and audited by
-`scripts/check-lean-formal-proofs`), all depending strictly on Lean's
-foundational axioms (`propext`, `Classical.choice`, `Quot.sound`); 34 passing
-executable checks; zero `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`,
-or `partial`; `allow = []` (Gate 10); and all 9 named modeled Rust source files
-pinned at current SHA-256 in `[sources]` (Gate 12).
+To compare Rust and Lean, run
+`cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_account_gov_v1_conformance -- --nocapture`.
+The test builds the opt-in account profile and starts with one appointed key.
+`account_gov_v1_check --trace FILE` compares guard edits, spending windows,
+epoch intervals, root sequences and signed direct deposits across retirement
+with `AccountGovV1/Conformance.lean`. Guard and meter operations begin after
+envelope authentication. The outer everyday sequence commit is outside this
+projection. Rust verifies the direct deposit witness and commits its root sequence.
 
 ## Package Layout
 
@@ -46,12 +52,40 @@ pinned at current SHA-256 in `[sources]` (Gate 12).
   `CheckEverydaySpend`, `VerifyDepositWitness` (R1 wrap-boundary guard), and
   `VerifyDirectDeposit`, plus the structural invariant `AccountState.Valid`.
 - `AccountGovV1/Safety.lean` — machine-checked proofs of all safety invariants.
-- `AccountGovV1/Verify.lean` — `#print axioms` audit for every headline theorem.
+- `AccountGovV1/Verify.lean` — `#print axioms` audit for all 59 pinned theorems.
 - `Main.lean` — executable checks (`account_gov_v1_check`) exercising the full
   lifecycle, failure matrix, and invariant checker.
 
-## Core Proved Theorems
+## Transparent envelope correspondence
 
+[Transparent Transaction Envelope v1](../../../docs/specs/transparent-transaction-envelope.md#which-key-signs)
+§2 defines root and everyday signing roles. Its [§7 proof table](../../../docs/specs/transparent-transaction-envelope.md#lean-4-and-executable-checks)
+relies on the appointment, spend, validity and revocation results below.
+The model starts with a decoded envelope. It does not establish the byte
+encoding, signature algorithm, ordered fee claim or ledger commitment.
+
+## Theorem index
+
+[Verify.lean](AccountGovV1/Verify.lean) audits the following declarations
+in the `AccountGovV1` namespace. [Safety.lean](AccountGovV1/Safety.lean)
+contains the transition proofs. [Conformance.lean](AccountGovV1/Conformance.lean)
+proves `Conformance.accepted_trace_exact` for the finite trace.
+
+- **Root and action postconditions** (§2 and §7) include
+  `verifyRootEnvelope_ok_iff`, `applyAppointEverydayKey_ok`,
+  `applyRevokeEverydayKey_ok`, `applyEditFastPayGuard_ok`,
+  `applyCheckEverydaySpend_ok` (authority, exact next sequence and updated meter),
+  `applyVerifyDepositWitness_ok` and `applyVerifyDirectDeposit_ok`.
+- **Meter updates** use `spending_afterDebit_ok` and
+  `spending_afterDebit_preserves_limit`.
+- **History helpers** cover interval closure and ordering
+  (`closeTail_length`, `closeTail_append_singleton`, `closeTail_of_allClosed`,
+  `closeTail_allClosed_of_valid`, `allClosedBefore_mono`, `allBoundsBefore_mono`,
+  `allBoundsBefore_closeTail_append`, `epochNumbers_closeTail`,
+  `epochNumbers_append_singleton`, `keyEpoch_contains_shrink`, `mem_closeTail_cases`)
+  and uniqueness (`disjoint_closeTail`, `disjoint_append_singleton`,
+  `filter_eq_nil_of_all_false`, `disjoint_activeEpochsAt_le_one`,
+  `allClosed_openEpochs_nil`, `openEpochs_append_singleton_open`).
 - **State invariant preservation**: `initAccount_valid`, `step_preserves_valid`,
   `steps_preserves_valid`.
 - **Epoch monotonicity**: `epoch_monotone_step`, `epoch_monotone_steps`,
@@ -88,17 +122,19 @@ pinned at current SHA-256 in `[sources]` (Gate 12).
 
 ## Scope & Modeling Assumptions
 
-- **Hand-written model of Rust sources**: models all 9 pinned Rust files in
-  `[sources]`: `crates/types/src/root_accounts.rs`,
+- **Hand-written model of Rust sources**: models the pinned Rust files in
+  `[sources]`, alongside the envelope spec and `crates/execution/src/verification.rs`
+  for verification reuse. These include `crates/types/src/root_accounts.rs`,
   `crates/types/src/root_accounts/address.rs`,
   `crates/types/src/root_accounts/deposit.rs`,
   `crates/types/src/account_owned_asset_types.rs`,
+  `crates/types/src/market_nav_asset_types.rs`,
   `crates/types/src/transactions_mempool_receipts.rs`,
   `crates/execution/src/root_accounts.rs`,
   `crates/execution/src/deposit_authority.rs`,
   `crates/execution/src/entrypoints.rs`, and the R1 wrap-boundary check in
   `crates/execution/src/owned_transfer.rs`. Gate 12 (`[sources]`) detects drift
-  whenever any of these 9 pinned Rust files change.
+  whenever any of these pinned Rust files change.
 - The `db159c4e1` review found no change to key appointment, revocation,
   spending windows or deposit witness rules. FastPay object versions and
   verification work budgets are outside this account model. The Orchard

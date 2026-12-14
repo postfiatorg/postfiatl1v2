@@ -48,8 +48,9 @@ concatenation of five fields, each preceded by its **four-byte big-endian byte l
 | Address index | Four-byte unsigned big-endian integer |
 
 The first label yields 48 bytes for S. The second yields 64 bytes, with ML-KEM-1024 d followed by z.
-The circuit derives the serial from S and the coin. Envelope encryption uses the existing
-`PFT-SH-KEM-KEY-V2` and `PFT-SH-KEM-NONCE-V2` HMAC-SHA-384 domains. Account authorization
+The circuit derives the serial from S and the coin. Live encryption uses randomized ML-KEM-1024
+Encaps and the [V3 counter KDF](../../docs/specs/pq-private-payments-integration.md#63-envelopes-and-trial-decryption).
+The receiver also reads V2 envelopes. Upgrade receivers before sending V3 to them. Account authorization
 uses the separately supplied account key. The address is ASCII `pfpq1` followed by unpadded
 base64url of version byte 1, SHA-384 of the two framed network fields, the 48-byte owner
 commitment, the 1,568-byte ML-KEM encapsulation key, and the first 12 bytes of SHA-384 of all

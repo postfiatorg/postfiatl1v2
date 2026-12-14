@@ -82,6 +82,9 @@ pub(crate) fn supported_asset_orchard_swap_circuit_id_for_cutover(
     match circuit_id {
         ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => Ok(ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY),
         ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => Ok(ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY),
+        crate::asset_orchard_circuit::SPLIT_ID if sound_circuits_active => {
+            Ok(crate::asset_orchard_circuit::SPLIT_ID)
+        }
         ASSET_ORCHARD_CIRCUIT_ID_V5 if sound_circuits_active => Ok(ASSET_ORCHARD_CIRCUIT_ID_V5),
         _ => Err(AssetOrchardError::new(
             "unsupported_asset_orchard_circuit",
@@ -1462,7 +1465,7 @@ impl AssetOrchardSwapAction {
         Ok(())
     }
 
-    fn public_fields_without_binding_check(
+    pub(crate) fn public_fields_without_binding_check(
         &self,
     ) -> Result<AssetOrchardActionPublicFields, AssetOrchardError> {
         self.validate_index_counts()?;

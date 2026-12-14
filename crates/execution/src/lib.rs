@@ -9,7 +9,12 @@
 pub mod root_accounts;
 
 mod deposit_authority;
+mod input_commitment;
+mod verification;
+pub use input_commitment::fastpay_input_commitment;
+pub use verification::with_transaction_verification;
 pub mod pq_proof_quota;
+pub mod shielded_funding;
 
 pub use postfiat_types::pftl_uniswap_route_state_hash;
 
@@ -49,6 +54,7 @@ include!("nft_escrow_asset_state.rs");
 include!("tx_hashing.rs");
 include!("owned_transfer.rs");
 include!("owned_transfer_recovery.rs");
+pub mod base_finality;
 pub mod ethereum_beacon;
 mod external_lane_release;
 pub use external_lane_release::dry_run_external_lane_export;
@@ -79,3 +85,7 @@ mod lock_minimum_binding_tests;
 mod train_a_regression_tests;
 
 include!("pftl_source_settlement.rs");
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+#[path = "../tests/lean/account_trace.rs"]
+mod account_conformance;

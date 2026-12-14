@@ -833,24 +833,53 @@ mod tests {
             .contains("rotation window closed"));
     }
 
-    /// Any committee size prepares, with the validator set's consensus quorum
+    /// Every admissible size prepares with the validator set's consensus quorum
     /// (`bft_quorum_threshold`). Epoch 1 has stale keys for the last member.
     #[test]
     fn fastpay_committee_prepare_any_size_uses_consensus_quorum() {
-        for size in [4usize, 5, 6, 7, 10, 16, 25] {
+        for size in [4usize, 5, 6, 7, 8, 10, 16, 25] {
             let ids: Vec<String> = (0..size)
                 .map(|index| format!("validator-{index}"))
                 .collect();
-            let registered: Vec<(String, String)> = ids
-                .iter()
-                .enumerate()
-                .map(|(index, id)| (id.clone(), key(100 + index as u8)))
-                .collect();
-            let mut epoch_one = registered.clone();
-            epoch_one[size - 1].1 = key(99);
+            let roster = |scheme| {
+                let key_for = |seed| {
+                    let pair =
+                        postfiat_crypto_provider::signature::keygen_from_seed(scheme, &[seed; 32])
+                            .unwrap();
+                    bytes_to_hex(&pair.public_key)
+                };
+                let members = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| (id.clone(), key_for(100 + index as u8)))
+                    .collect::<Vec<_>>();
+                (members, key_for(99))
+            };
             let mut ledger = fixture().0;
+            let text = postfiat_crypto_provider::SignatureScheme::MlDsa65;
+            let large = size > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP;
+            let scheme = if large {
+                let (members, _) = roster(text);
+                let rejected = prepare_next_fastpay_committee(inputs(
+                    &ledger, &ids, &members, &members, 1115, None,
+                ));
+                assert_eq!(
+                    rejected.err().as_deref(),
+                    Some("FastPay text quorum exceeds launch cap")
+                );
+                if !cfg!(feature = "new-devnet-accounts") {
+                    continue;
+                }
+                ledger.everyday_key_owners = Some(Default::default());
+                postfiat_types::validator_profile::ACTIVE
+            } else {
+                text
+            };
+            let (registered, stale_key) = roster(scheme);
+            let mut epoch_one = registered.clone();
+            epoch_one[size - 1].1 = stale_key;
             ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![
-                postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+                postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
                     CHAIN.to_string(),
                     "11".repeat(48),
                     1,
@@ -858,18 +887,16 @@ mod tests {
                     11,
                     10_000,
                     epoch_one,
+                    scheme,
                 )
                 .unwrap(),
             ]);
-            let prepared = prepare_next_fastpay_committee(inputs(
-                &ledger,
-                &ids,
-                &registered,
-                &registered,
-                1115,
-                None,
-            ))
-            .unwrap_or_else(|error| panic!("size {size}: {error}"));
+            let mut request = inputs(&ledger, &ids, &registered, &registered, 1115, None);
+            if large {
+                request.profile_rules = postfiat_types::FastPayProfileRules::COMPACT;
+            }
+            let prepared = prepare_next_fastpay_committee(request)
+                .unwrap_or_else(|error| panic!("size {size}: {error}"));
             let record = &prepared.payload.committee;
             let consensus = postfiat_ordering_fast::bft_quorum_threshold(size).unwrap();
             assert_eq!(record.validators.len(), size);

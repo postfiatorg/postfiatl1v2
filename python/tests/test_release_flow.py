@@ -137,9 +137,12 @@ class ReleaseFlow(unittest.TestCase):
                              "--keyset-file", str(keyset_file)]
             for arch in ("linux-x86_64", "linux-aarch64"):
                 independent = subprocess.run([*first_install, "--binary-file", str(release / f"postfiat-node-{arch}"),
-                                              "--arch", arch], capture_output=True, text=True)
-                self.assertEqual(independent.returncode, 0, independent.stderr)
-                self.assertEqual(json.loads(independent.stdout)["verified_signers"], verified["verified_signers"])
+                                              "--arch", arch, "--install-to", str(tmp / "node")],
+                                              capture_output=True, text=True)
+                self.assertFalse((tmp / "node").exists())
+                # A valid threshold is insufficient without build provenance.
+                self.assertEqual(independent.returncode, 1, independent.stderr)
+                self.assertIn("provenance.json", independent.stderr)
             wrong = subprocess.run([*first_install, "--binary-file", str(release / "postfiat-node-linux-aarch64"),
                                     "--arch", "linux-x86_64"], capture_output=True, text=True)
             self.assertEqual(wrong.returncode, 1)

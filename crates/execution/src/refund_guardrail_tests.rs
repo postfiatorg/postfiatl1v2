@@ -303,6 +303,7 @@ fn check_cancel_guardrails(
                 )
                 .unwrap(),
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: certificate,
                     receipt_proof,
                     log_index: 0,

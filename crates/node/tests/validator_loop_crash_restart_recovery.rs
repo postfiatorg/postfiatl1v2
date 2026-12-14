@@ -823,7 +823,15 @@ impl CrashCluster {
                 .collect();
             if tips.iter().all(|(_, (h, _, _))| *h >= target_height) {
                 let first = &tips[0].1;
-                if tips.iter().all(|(_, t)| t == first) {
+                // RPC sees the committed tip before a follower's next loop tick.
+                // enter_height(H+1) emits "height" only after pruning the H
+                // mempool. A heartbeat is earlier, and SIGTERM can skip that
+                // tick altogether. Wait before resubmitting or stopping peers.
+                if tips.iter().all(|(_, t)| t == first)
+                    && indexes
+                        .iter()
+                        .all(|&i| self.last_pruned_height(i) == Some(first.0))
+                {
                     return first.clone();
                 }
             }
@@ -831,11 +839,20 @@ impl CrashCluster {
         }
         let observed: Vec<_> = indexes
             .iter()
-            .map(|&i| (i, self.rpc_status_tip(i)))
+            .map(|&i| (i, self.rpc_status_tip(i), self.last_pruned_height(i)))
             .collect();
         panic!(
-            "validators {indexes:?} did not converge to height >= {target_height}: {observed:?}"
+            "validators did not converge to height >= {target_height} (index, tip, pruned height): {observed:?}"
         );
+    }
+
+    fn last_pruned_height(&self, index: usize) -> Option<u64> {
+        read_loop_events(&self.loop_events_file(index))
+            .iter()
+            .rev()
+            .find(|event| event["event"] == "height")?["height"]
+            .as_u64()?
+            .checked_sub(1)
     }
 
     /// Submits a real signed transfer asynchronously via `mempool_submit_signed_transfer`
@@ -1558,7 +1575,9 @@ fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
         // --- C4b-received (H=4): Split half-write received-certificate.json -> SIGKILL ->
         //     restart refuses torn bytes (`saved_certificate_refused`) and recovers from peers ---
         let c4b_recv_target = cluster.non_leader(4, 0);
-        cluster.hold_barrier("proposal_entry-h4-v0");
+        // Arm before the crash so even a fast view change cannot commit H=4
+        // before the restarted target inspects its torn certificate.
+        cluster.hold_barrier("proposal_entry-any");
         // Drop peer timeout_votes to c4b_recv_target (without blocking each peer's FIFO worker)
         // so target cannot form its own local TC and receives the peer-formed TC via `absorb_inbox`.
         cluster.drop_barrier(&format!(
@@ -1588,9 +1607,6 @@ fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
             !torn_bytes.is_empty() && serde_json::from_slice::<Value>(&torn_bytes).is_err(),
             "C4b-received must leave a truncated invalid JSON prefix"
         );
-        // Hold all proposals while target restarts & evaluates its torn saved certificate
-        // so peers cannot commit height 4 before target finishes prewarming and logs refusal.
-        cluster.hold_barrier("proposal_entry-any");
         cluster.release_barrier(&format!(
             "timeout_vote-h4-v0-peer-{}",
             cluster.validators[c4b_recv_target]
@@ -1599,13 +1615,14 @@ fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
         cluster.start_node(c4b_recv_target, &[]);
         // Wait for saved_certificate_refused to be logged, then release proposals!
         let ref_deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < ref_deadline {
+        loop {
             let ev = read_loop_events(&cluster.loop_events_file(c4b_recv_target));
             if ev.iter().any(|e| {
                 e["event"] == "saved_certificate_refused" && e["height"] == 4 && e["view"] == 0
             }) {
                 break;
             }
+            assert!(Instant::now() < ref_deadline, "missing C4b refusal: {ev:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
         cluster.clear_barriers();
@@ -1646,7 +1663,7 @@ fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
         cluster.start_node(c4c_target, &[]);
         // Wait for saved TC adoption before releasing v1 proposal!
         let adopt_deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < adopt_deadline {
+        loop {
             let ev = read_loop_events(&cluster.loop_events_file(c4c_target));
             if ev.iter().any(|e| {
                 e["event"] == "view_change"
@@ -1656,6 +1673,10 @@ fn c3_locked_pre_reproposal_and_c4_timeout_qc_recovery() {
             }) {
                 break;
             }
+            assert!(
+                Instant::now() < adopt_deadline,
+                "missing C4c adoption: {ev:?}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         cluster.clear_barriers();

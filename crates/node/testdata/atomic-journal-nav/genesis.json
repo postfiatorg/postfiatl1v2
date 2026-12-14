@@ -1,0 +1,39 @@
+{
+  "chain_id": "postfiat-local",
+  "protocol_version": 1,
+  "validator_count": 1,
+  "native_supply_atoms": 1000000000,
+  "replicated_state_v2_activation_height": 0,
+  "atomic_swap_activation_height": 2,
+  "fastpay_pruning_v1_activation_height": 1,
+  "escrow_security_v2_activation_height": 1,
+  "solana_epoch_history_bounds_v1_activation_height": 1,
+  "navcoin_valuation_scale_v1_activation_height": 1,
+  "navcoin_overlay_guardrails_v1_activation_height": 1,
+  "inbound_proof_height": 1,
+  "nav_authentication_height": 1,
+  "nav_reserve_routes": [
+    {
+      "asset_id": "b3aa69a1d9ef9d88bc73767fc38e07198581a0301e87eaf6aa82f0f3bc740d70a2981798db5345e6ad1d8a9d37e5d857",
+      "proof_profile": "20e2dc2e0a04c36b2cad8208d9eb5b81448b1cb241cd52774f6d1b2496561d32e654c263c6a982a0f75ee1c3ca515a03",
+      "max_age_blocks": 10,
+      "sources": [
+        {
+          "account_commitment": "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+          "tls_server_name": "custodian.example",
+          "query_template_hash": "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+          "custodian_keys": [
+            "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe"
+          ],
+          "tls_attestor_keys": [],
+          "tls_threshold": 0
+        }
+      ]
+    }
+  ],
+  "orchard_ingress_binding_v1_activation_height": 1,
+  "asset_orchard_sound_circuits_v1_activation_height": 1,
+  "orchard_resource_limits_v1": true,
+  "dex_fill_budget_v1_activation_height": 1,
+  "orchard_deposit_binding_v1_activation_height": 1
+}

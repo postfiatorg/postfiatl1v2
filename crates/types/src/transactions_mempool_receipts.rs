@@ -2420,6 +2420,8 @@ impl VaultBridgeMintFromReceiptsOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeBurnToRedeemOperation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<VenueAdmission>,
     pub owner: String,
     pub issuer: String,
     pub asset_id: String,
@@ -2466,7 +2468,7 @@ impl VaultBridgeBurnToRedeemOperation {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nissuer={}\nasset_id={}\nbucket_id={}\namount_atoms={}\nepoch={}\nreserve_packet_hash={}\ndestination_ref_bytes={}\ndestination_ref={}\n",
             self.owner,
             self.issuer,
@@ -2478,7 +2480,12 @@ impl VaultBridgeBurnToRedeemOperation {
             self.destination_ref.len(),
             self.destination_ref,
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(admission) = &self.venue {
+            bytes.extend(serde_json::to_vec(admission).expect("venue fields"));
+            bytes.push(b'\n');
+        }
+        bytes
     }
 }
 
@@ -4002,6 +4009,8 @@ impl ExternalLaneExportOperationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalLaneReleaseOperationV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality: Option<BaseFinalityProof>,
     pub submitter: String,
     pub lane_id: String,
     pub source_chain_id: u64,
@@ -4052,6 +4061,9 @@ impl ExternalLaneReleaseOperationV1 {
         )
         .into_bytes();
         append_external_event_proof_commitment(&mut bytes, Some(&self.proof));
+        if let Some(finality) = &self.finality {
+            bytes.extend(hash48(b"postfiat.base.finality.v1", &serde_json::to_vec(finality).unwrap()));
+        }
         bytes
     }
 }
@@ -4079,6 +4091,8 @@ fn append_external_event_proof_commitment(
 #[serde(deny_unknown_fields)]
 pub struct EverydayKeyAppointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<root_accounts::RootRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyday_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_limit: Option<u64>,
@@ -4089,6 +4103,14 @@ pub struct EverydayKeyAppointment {
     pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
+    pub fn rotation_bytes(&self, chain: &str, genesis: &str, protocol: u32, current: &str, next: &str) -> Vec<u8> {
+        serde_json::to_vec(&(self.consent_bytes(chain, genesis, protocol), current, next)).expect("rotation tuple")
+    }
+
+    pub fn rotation_work(&self) -> u64 {
+        if self.rotation.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 0 }
+    }
+
     pub fn scheme(&self) -> Result<postfiat_crypto_provider::signature::SignatureScheme, String> {
         match self.everyday_scheme.as_deref() {
             None => Ok(root_accounts::EVERYDAY),
@@ -4127,6 +4149,12 @@ impl EverydayKeyAppointment {
         if self.epoch != 0 && self.initial_limit.is_some() {
             return Err("only first appointment can select a spending limit".into());
         }
+        if let Some(r) = &self.rotation {
+            if self.epoch == 0 || r.next_root_hex.len() != 2 * root_accounts::ROOT.public_key_len()
+                || r.acceptance_base64.len() != root_accounts::ROOT.signature_len().div_ceil(3) * 4 {
+                return Err("invalid root rotation epoch or width".into());
+            }
+        }
         validate_text_field("appointment.account", &self.account)?;
         if self.consent_signature_base64.len() != self.scheme()?.signature_len().div_ceil(3) * 4 {
             return Err("invalid appointment consent width".into());
@@ -4139,6 +4167,10 @@ impl EverydayKeyAppointment {
         if let Some(scheme) = &self.everyday_scheme {
             bytes.extend_from_slice(&(scheme.len() as u32).to_be_bytes());
             bytes.extend_from_slice(scheme.as_bytes());
+        }
+        if let Some(rotation) = &self.rotation {
+            bytes.extend_from_slice(root_accounts::ROTATION_CONTEXT);
+            bytes.extend(serde_json::to_vec(rotation).expect("rotation witness"));
         }
         bytes
     }
@@ -5269,7 +5301,10 @@ impl SignedAssetTransaction {
             let mut unsigned = self.unsigned.clone();
             match &mut unsigned.operation {
                 AssetTransactionOperation::AppointEverydayKey(key)
-                | AssetTransactionOperation::ReplaceEverydayKey(key) => key.consent_signature_base64.clear(),
+                | AssetTransactionOperation::ReplaceEverydayKey(key) => {
+                    key.consent_signature_base64.clear();
+                    if let Some(r) = &mut key.rotation { r.acceptance_base64.clear(); }
+                },
                 AssetTransactionOperation::RootPayment(pay) => {
                     if let Some(witness) = &mut pay.everyday_approval {
                         witness.clear();
@@ -6046,8 +6081,24 @@ impl NftBurnOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NftOfferAction {
+    Create { sell: bool, price: u64, expires: u64 },
+    Cancel { id: String },
+    Accept { id: String },
+    Broker { bid: String, ask: String, fee: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftOfferOperation {
+    pub nft_id: String,
+    pub action: NftOfferAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation")]
 pub enum NftTransactionOperation {
+    #[serde(rename = "nft_offer")]
+    NftOffer(NftOfferOperation),
     #[serde(rename = "nft_mint")]
     NftMint(NftMintOperation),
     #[serde(rename = "nft_transfer")]
@@ -6059,6 +6110,7 @@ pub enum NftTransactionOperation {
 impl NftTransactionOperation {
     pub fn transaction_kind(&self) -> &'static str {
         match self {
+            Self::NftOffer(_) => "nft_offer",
             Self::NftMint(_) => NFT_MINT_TRANSACTION_KIND,
             Self::NftTransfer(_) => NFT_TRANSFER_TRANSACTION_KIND,
             Self::NftBurn(_) => NFT_BURN_TRANSACTION_KIND,
@@ -6067,6 +6119,18 @@ impl NftTransactionOperation {
 
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::NftOffer(op) => {
+                validate_lower_hex_len("nft_id", &op.nft_id, NFT_ID_HEX_LEN)?;
+                match &op.action {
+                    NftOfferAction::Create { price, expires, .. } if *price == 0 || *expires == 0 => Err("zero price or expiry".into()),
+                    NftOfferAction::Create { .. } => Ok(()),
+                    NftOfferAction::Cancel { id } | NftOfferAction::Accept { id } => validate_lower_hex_len("offer.id", id, 96),
+                    NftOfferAction::Broker { bid, ask, .. } => {
+                        validate_lower_hex_len("offer.bid", bid, 96)?;
+                        validate_lower_hex_len("offer.ask", ask, 96)
+                    }
+                }
+            }
             Self::NftMint(operation) => operation.validate(),
             Self::NftTransfer(operation) => operation.validate(),
             Self::NftBurn(operation) => operation.validate(),
@@ -6075,6 +6139,7 @@ impl NftTransactionOperation {
 
     fn source_matches(&self, source: &str) -> bool {
         match self {
+            Self::NftOffer(_) => true, // The signed source is the actor.
             Self::NftMint(operation) => operation.issuer == source,
             Self::NftTransfer(operation) => operation.from == source,
             Self::NftBurn(operation) => {
@@ -6090,6 +6155,10 @@ impl NftTransactionOperation {
     fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = format!("operation={}\n", self.transaction_kind()).into_bytes();
         match self {
+            Self::NftOffer(op) => {
+                bytes.extend(serde_json::to_vec(op).expect("fixed NFT order fields"));
+                bytes.push(b'\n');
+            }
             Self::NftMint(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::NftTransfer(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::NftBurn(operation) => bytes.extend_from_slice(&operation.signing_bytes()),

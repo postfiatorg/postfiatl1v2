@@ -21,6 +21,7 @@ fn sign(op: &mut NavReserveSubmitOperation, tls: bool) {
             let signer = if tls { key(2 + i) } else { key(1) };
             evidence.signatures.push(NavSourceSignatureV1 {
                 key_index: i,
+                session: None,
                 transcript_hash,
                 signature: bytes_to_hex(&signer.sign(&digest).to_bytes()),
             });
@@ -35,7 +36,14 @@ fn refresh_validator_profile(mut genesis: Genesis) -> Genesis {
 }
 
 fn fixture(tls: bool) -> (Chain, NavReserveSubmitOperation) {
+    fixture_with_activation(tls, None)
+}
+fn fixture_with_activation(
+    tls: bool,
+    activation: Option<u64>,
+) -> (Chain, NavReserveSubmitOperation) {
     let mut c = Chain::setup();
+    c.g.nav_authentication_height = activation;
     let pk = |seed| bytes_to_hex(key(seed).verifying_key().as_bytes());
     let pq = ml_dsa_65_keygen_from_seed(&[5; 32]);
     c.g.nav_reserve_routes.push(NavReserveRouteV1 {
@@ -295,4 +303,87 @@ fn valid_unlisted_custodian_cannot_sign_or_substitute_a_route() {
         c.tx(Op::NavReserveSubmit(op), 1005).unwrap_err().0,
         "nav_source_policy_mismatch"
     );
+}
+
+#[path = "../tests/lean/navcoin_trace.rs"]
+mod conformance;
+
+#[test]
+fn strict_routes_bind_unmodified_json_and_fresh_sessions() {
+    use postfiat_types::NavTlsSession;
+    let (c, mut op) = fixture_with_activation(true, Some(1));
+    assert!(bind(&c, &op).is_err());
+    for (i, e) in op.source_provenance.iter_mut().enumerate() {
+        let raw = e
+            .response_context
+            .replacen('{', "{ \"private\": [1,2], ", 1)
+            .replace(':', ": ");
+        assert!(e
+            .disclose(raw.replace("reserve_value", "gross").as_bytes(), [1; 32])
+            .is_err());
+        assert!(e
+            .disclose(
+                raw.replacen('{', "{\"timestamp\": 995,", 1).as_bytes(),
+                [1; 32]
+            )
+            .is_err());
+        let array = format!(r#"["a","b",{},{}]"#, e.reserve_value, e.timestamp);
+        assert!(e.disclose(array.as_bytes(), [1; 32]).is_err());
+        e.response_context = e.disclose(raw.as_bytes(), [1; 32]).unwrap();
+        assert!(!e.response_context.contains("private"));
+        let statement = e.clone();
+        for sig in &mut e.signatures {
+            let n = 1 + 4 * i + 2 * usize::from(sig.key_index);
+            let session = NavTlsSession {
+                client_random: format!("{n:064x}"),
+                server_random: format!("{:064x}", n + 1),
+                finished: "ab".repeat(48),
+                request: "bc".repeat(48),
+                ciphertext: "ca".repeat(48),
+                opening_proof: "fe".repeat(48),
+                server_records: 3,
+            };
+            sig.transcript_hash = Some(session.transcript(&e.response_context).unwrap());
+            sig.session = Some(session);
+            sig.signature = bytes_to_hex(
+                &key(2 + sig.key_index)
+                    .sign(&statement.signing_digest(
+                        &op.issuer,
+                        &op.sp1_public_values,
+                        sig.transcript_hash.as_deref(),
+                    ))
+                    .to_bytes(),
+            );
+        }
+    }
+    bind(&c, &op).unwrap();
+    op.source_provenance[0].signatures[0]
+        .session
+        .as_mut()
+        .unwrap()
+        .server_records += 1;
+    assert_eq!(bind(&c, &op).unwrap_err().0, "nav_tls_session_invalid");
+    assert_eq!(NavTlsSession::record_nonce([0; 12], 1).unwrap()[11], 1);
+    assert!(NavTlsSession::record_nonce([0; 12], 1024).is_err());
+    let mut a = [0; 22];
+    a[..5].copy_from_slice(&[23, 3, 3, 0, 17]);
+    let mut b = a;
+    b[21] = 1;
+    assert_ne!(
+        NavTlsSession::commit_records(&[&a, &b]).unwrap(),
+        NavTlsSession::commit_records(&[&b, &a]).unwrap()
+    );
+    assert!(NavTlsSession::commit_records(&[&a[..21]]).is_err());
+}
+
+#[test]
+fn empty_route_legacy_replay_ends_at_sunset() {
+    let mut c = Chain::setup();
+    c.g.nav_authentication_height = Some(1005);
+    c.g = refresh_validator_profile(c.g);
+    c.freeze(1000);
+    let v = c.values(8, 920, 1000, 100_000);
+    let op = c.proposal(&v, 1005, 101_000).unwrap();
+    super::super::provenance::verify(&c.g, &op, &v, 1004).unwrap();
+    assert_eq!(bind(&c, &op).unwrap_err().0, "nav_source_policy_mismatch");
 }

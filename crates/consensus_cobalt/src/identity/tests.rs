@@ -119,7 +119,13 @@ impl Fixture {
         let owner = create(&mut dids, 1);
         let issuer = create(&mut dids, 4);
         let holder = create(&mut dids, 7);
-        let registry = IdentityRegistry::new(&dids, &owner).unwrap();
+        let guardians = [
+            create(&mut dids, 30),
+            create(&mut dids, 33),
+            create(&mut dids, 36),
+        ]
+        .into();
+        let registry = IdentityRegistry::new(&dids, &owner, guardians, 2).unwrap();
         let mut f = Self {
             dids,
             registry,
@@ -436,4 +442,107 @@ fn issuer_rotation_requires_reissue_and_fresh_status_and_owner_must_stay_active(
     assert_eq!(f.check(&vp), Ok(()));
     change(&mut f.dids, &f.owner, 1, None, 3).unwrap();
     assert_eq!(f.check(&vp), Err(Error::Deactivated));
+}
+
+#[test]
+fn passive_cache_observes_revocation_without_a_presentation() {
+    let mut f = Fixture::new();
+    f.publish(0).unwrap();
+    f.apply(Mutation::Cache {
+        account: ACCOUNT.into(),
+        claims: vec![f.vc("kyb")],
+    })
+    .unwrap();
+    assert_eq!(f.registry.is_eligible(&f.dids, ACCOUNT, NOW), Ok(()));
+    f.publish(255).unwrap();
+    assert_eq!(
+        f.registry.is_eligible(&f.dids, ACCOUNT, NOW),
+        Err(Error::Revoked)
+    );
+}
+#[test]
+fn scoped_agent_and_threshold_recovery() {
+    let mut f = Fixture::new();
+    let agent = create(&mut f.dids, 40);
+    let next = create(&mut f.dids, 43);
+    f.apply(Mutation::Delegate {
+        agent: agent.clone(),
+        role: AgentRole::Compliance,
+        enabled: true,
+    })
+    .unwrap();
+    let mut op = RegistryChange {
+        owner: f.owner.clone(),
+        method: f
+            .dids
+            .resolve(&agent)
+            .unwrap()
+            .method("capabilityInvocation"),
+        sequence: f.registry.sequence() + 1,
+        mutation: Mutation::Require {
+            topic: "kyb".into(),
+            enabled: false,
+        },
+    };
+    let sig = sign(42, &op.signing_bytes(), REGISTRY_CONTEXT);
+    assert_eq!(
+        f.registry.apply(&f.dids, op, &sig, NOW),
+        Err(Error::InvalidProof)
+    );
+    op = RegistryChange {
+        owner: f.owner.clone(),
+        method: f
+            .dids
+            .resolve(&agent)
+            .unwrap()
+            .method("capabilityInvocation"),
+        sequence: f.registry.sequence() + 1,
+        mutation: Mutation::Remove {
+            account: ACCOUNT.into(),
+        },
+    };
+    let sig = sign(42, &op.signing_bytes(), REGISTRY_CONTEXT);
+    f.registry.apply(&f.dids, op, &sig, NOW).unwrap();
+    let n = f.registry.sequence() + 1;
+    let bytes = f.registry.recovery_bytes(&next, n);
+    let approvals = [30, 33].map(|seed| {
+        let mut d = DidRegistry::new("test").unwrap();
+        (
+            create(&mut d, seed),
+            sign(seed + 2, &bytes, b"postfiat/identity/recovery/v1"),
+        )
+    });
+    assert!(f
+        .registry
+        .recover(
+            &f.dids,
+            &next,
+            n,
+            &[approvals[0].clone(), approvals[0].clone()],
+            NOW
+        )
+        .is_err());
+    f.registry
+        .recover(&f.dids, &next, n, &approvals, NOW)
+        .unwrap();
+    assert!(f
+        .registry
+        .recover(&f.dids, &next, n, &approvals, NOW)
+        .is_err());
+}
+
+#[test]
+fn presentation_challenge_wire_vector() {
+    let nonce = std::array::from_fn(|i| i as u8);
+    assert_eq!(Presentation::challenge("alice", &nonce), "8aa7f56610b09f3549571cf5e0dbc4d0426ae1b47c79be81e97ebcb1cfae6918995c523d58d6ad94bf59260f57e2e79e");
+}
+
+#[test]
+fn signed_presentation_example() {
+    let mut f = Fixture::new();
+    f.publish(0).unwrap();
+    let vp = f.vp(vec![f.vc("kyb")]);
+    let wire = serde_json::to_vec(&vp).unwrap();
+    assert_eq!(wire.as_slice(), include_bytes!("example-presentation.json"));
+    f.check(&Presentation::from_json(&wire).unwrap()).unwrap();
 }

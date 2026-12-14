@@ -4,7 +4,7 @@
 
 **Which root should a replica compare?** Compare the block header with the complete replicated state. Compare a reconstructed ledger with the wrapped SBK1 component inside that state. Compare two physical copies of the same rows with the bare root. These three comparisons answer different questions.
 
-**CODE at `384b0bf2c`.** This specification covers the row version 1 projection of `LedgerState`, its authenticated tree and the single-writer publication path. The component catalog records **LIVE** use on `postfiat-testnet-1` from height 1. The rules below depend on genesis and build features. They make no assertion about a particular running binary or its current tip.
+**CODE.** This specification covers the row version 1 projection of `LedgerState`, its authenticated tree and the single-writer publication path. The component catalog records **LIVE** use on `postfiat-testnet-1` from height 1. The rules below depend on genesis and build features. They make no assertion about a particular running binary or its current tip.
 
 Given the same valid rows and domain, insertion order, file offsets, local sealing keys and checkpoint timing must leave the wrapped root unchanged. A successful new submission publishes the verified transition after journal sync and any configured witness advance. This assumes correct certified execution, collision resistance, exclusive writer ownership and storage honoring sync. Protect the local seal key. Detecting replacement of the entire directory with an older valid copy requires an independent reference to the expected history.
 
@@ -144,6 +144,21 @@ For example, after a lost response to block 42, verify the durable tip. At 41 re
 **R9. Preserve later writes during compaction.** Briefly exclude writes and switch journals. Keep a fixed snapshot at that boundary (the cut). While the checkpoint worker copies those rows into a packed file, accumulate later edits in a separate map (the overlay). Install the pack with the overlay. A delete after the cut must hide the packed value. A subsequent recreation must expose the new bytes. A writer that pauses to let a sibling open the store is called parked. It releases ownership and must revalidate its generation before reuse.
 
 A one-row deletion can still require a sync, space for overlapping generations and memory for a retained deletion. Measure resident index and host state, overlay growth, cold reads, sync latency, pack build time and verified reopen separately. A row count alone yields neither a deadline guarantee nor a storage runway.
+
+### Local work limits
+
+`Config::with_work_limits` in `crates/state_engine/src/api.rs` rejects zero limits. The keyed node sets the following ceilings in `crates/node/src/keyed_ledger/runtime.rs`. They control host capacity. No limit changes the root format or lets a validator skip verification.
+
+| Work | Node setting | Enforcement |
+| --- | ---: | --- |
+| Raw changes per staged record | 262,144 | `codec::stage` checks before key hashing, including repeat writes. |
+| Incremental tree reconstruction | 128 MiB | A shared atomic allowance charges branch allocations and packed subtree expansion across all workers in addition to the staging limit. Exhaustion stops before WAL append. |
+| Final checkpoint rebase | 8,192 distinct late paths | `finish_checkpoint` returns WouldBlock before draining a larger overlay or changing CURRENT. Retry at the next certified cut against the durable journal. |
+| Background compaction | 4 MiB per cooperative slice | `Checkpoint::build_generation` yields before the next closed-WAL record or packed row crosses the slice. A single larger item runs alone under the record limits. |
+
+`Tree::patch` partitions sorted paths by successive prefix bits, splitting work with Rayon above 64 changes. Untouched children reuse their digest. These partitions share a writer and a root. There are no independent consensus shards. The block still waits for changed paths, root comparison and journal sync. Background compaction copies the full cut. Cooperative yielding cannot bound a disk stall. The node schedules cuts every 32 blocks and can fall back to synchronous work after eight blocks of lag.
+
+Run `cargo test -p postfiat-state-engine --features work-counts --test resources incremental_commitment_work_sample -- --ignored --nocapture --test-threads=1`. The sample measures one insert over 16, 2,048 and 16,384 rows in isolation. Compare hash, node and visit counts separately from elapsed time. The default test `commitment_work_stops_before_publication_and_compaction_can_retry` checks failure before publication, an over-budget rebase, installation at the next certified cut and reopening at its verified tip.
 
 ## 5. Rule → code → test
 

@@ -11,6 +11,7 @@ use std::{
 
 mod address;
 pub use address::*;
+pub mod mlkem;
 pub mod signature;
 pub use signature::{
     AllowedSchemes, SignatureError, SignatureFamily, SignatureKeyPair, SignatureScheme,

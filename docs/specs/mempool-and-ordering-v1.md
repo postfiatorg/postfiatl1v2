@@ -1,6 +1,6 @@
 # Mempool and Ordering Specification v1
 
-**Baseline** · `postfiatl1v2` at `db159c4e1` · **Component** · `mempool-and-ordering`
+**Component** · `mempool-and-ordering` · Includes [#738](https://github.com/postfiatorg/postfiatl1v2/pull/738) and Wave C recovery rules.
 
 **Status** · Consensus v2 orders one block at a time. Compact votes and timeout-QC merging have independent height gates. Section 7 distinguishes source support from network activation.
 
@@ -122,7 +122,7 @@ A fresh height starts with no phase marks, lock, high QC or signing digests. Res
 
 A timeout closes that view to fresh Prepare and Precommit votes, including delayed Prepare QCs (Bug 2, #375). A validator that missed Prepare may still precommit a verified QC before timeout. The isolated signer enforces forward phase order across restarts, rejects a second timeout in another phase and permits exact retries of an authorized slot (`crates/ordering_fast/src/consensus_v2.rs:1187-1219`, `crates/node/src/validator_signer_guard.rs:940-1000`, `crates/node/src/validator_signer_guard/tests.rs:723-800`).
 
-**Prepare.** A conflicting lock requires a verified Prepare QC for the proposed block strictly newer than the lock. Record the Prepare round, signing digest and any increase in high QC (`crates/ordering_fast/src/consensus_v2.rs:1120-1185`).
+**Prepare.** A conflict requires a strictly newer Prepare QC for the proposed block or a verified same-height TC at or above the lock whose elected QC is absent or strictly below it. The latter exception applies only to the TC-bound proposal. Both durable watermarks survive. See [consensus v2](consensus-v2.md) and `apply_consensus_v2_prepare_vote_to_safety` in `crates/ordering_fast/src/consensus_v2.rs` (Appendix [2,3]).
 
 **Precommit.** Verify the non-nil Prepare QC. Reject a regressing lock or a different block at equal lock round. Record the lock, high QC, Precommit round and digest before signing (`crates/ordering_fast/src/consensus_v2.rs:1187-1245`, `crates/node/src/consensus_v2_store.rs:318-336`).
 
@@ -134,7 +134,7 @@ A timeout closes that view to fresh Prepare and Precommit votes, including delay
 
 **Same view.** Two conflicting Prepare QCs would share an honest validator, contradicting its single Prepare authorization. The same argument applies to Precommit (`crates/ordering_fast/src/consensus_v2.rs:816-838`, `crates/ordering_fast/src/consensus_v2.rs:1459-1505`).
 
-**Across views.** Suppose block B commits at view v. At least `q - f` honest Precommit signers locked B. Consider the earliest later Prepare QC for a different block. Its quorum intersects the committing quorum in an honest signer. The round floor requires that signer to have locked B first. Changing that lock or preparing the conflicting block would require an earlier conflicting Prepare QC above v, contradicting minimality. Thus no later conflicting commit can form (`crates/ordering_fast/src/consensus_v2.rs:1155-1167`, `crates/ordering_fast/src/consensus_v2.rs:1214-1238`, `formal/lean/consensus-v2/ConsensusV2/Safety.lean:250`).
+**Across views.** A Precommit quorum intersects every subsequent timeout quorum in an honest voter. Durable monotonicity prevents Precommit after timeout. An intersecting Precommit signer must report a QC at least as high as the committed round. Thus a TC strictly below that round cannot release a committed lock. Consider the earliest subsequent conflicting Prepare QC. Its honest intersection with the committing quorum would need an earlier conflicting justification, contradicting minimality. See `signed_timeout_cannot_hide_a_precommit_or_manufacture_an_unlock`.
 
 **Across heights.** The node takes the parent from the chain tip. For height one it maps the `genesis` sentinel to a domain-specific parent ID. Later references carry the parent hash. The node checks proposal equality against the block independently of QC verification (`crates/node/src/mempool_proposals.rs:5571-5577`, `crates/node/src/consensus_v2_finality.rs:811-848`).
 
@@ -172,9 +172,9 @@ These are derived raw sizes for one set, excluding references, outer JSON and tr
 
 **Version 1 checks before signature verification.** Reject malformed base64, unknown version, kind or scheme, truncation, trailing bytes, invalid signature lengths, counts outside `1..=n`, committee sizes outside `1..=1024`, duplicate, descending or out-of-range positions, and proposals with anything other than one signer. Check the expected kind, root, sorted roster, size, quorum for non-proposals and permitted scheme. Reconstruct signed targets using committee keys, check the timeout reference count and verify individual signatures. Earlier objects in a commit may already have been verified (`crates/types/src/compact_vote.rs:405-541`, `crates/types/src/compact_vote.rs:599-630`, `crates/ordering_fast/src/consensus_v2/compact.rs:38-60`, `crates/ordering_fast/src/consensus_v2.rs:765-838`, `crates/ordering_fast/src/consensus_v2.rs:958-1044`).
 
-**Ancestry.** The assembler sorts and deduplicates references from the valid QC and timeout voters. The core commit verifier rejects more than `n` supplied `prior_qcs` before its signature work. Each must be a distinct earlier Prepare QC at the same height. It verifies each insertion into a cloned graph. Resolutions check the typed reference, domain and encoding without repeating its signatures. The profile timeout file separately caps carried QCs at `n` and rejects repeats (`crates/node/src/consensus_v2_finality.rs:588-622`, `crates/ordering_fast/src/consensus_v2.rs:1271-1305`, `crates/ordering_fast/src/consensus_v2.rs:167-222`, `crates/node/src/block_finality.rs:4247-4270`).
+**Ancestry.** Compact aggregation verifies each incoming QC, ranks reports and uses `postfiat-consensus-tc-v3` if any nonempty report differs from the elected reference. Each of at most n signed timeout slots carries one optional reference. The finality path requires exactly the elected full Prepare QC. `ConsensusV2TimeoutCertificate::permits_ancestry` rejects missing, extra or wrong IDs before the commit verifier checks signatures. The schema participates in the TC ID. With zero or one distinct dependency the builder preserves v2 bytes.
 
-For a valid commit with `p ≤ n` prior QCs, the prior sets alone can contain `p × n` signatures. The TC adds at most `n` votes and `n` references. Compact encoding removes repeated metadata but retains every signature. Worst-case ancestry bytes and verification work per recipient remain quadratic. The node may also verify stored QCs before entering the core verifier (`crates/node/src/consensus_v2_store.rs:580-615`, `crates/node/src/consensus_v2_finality.rs:643-655`).
+New compact commits therefore need O(n) signature bytes per recipient and O(n²) in full fanout for fixed-size references. Historical v2 still resolves every distinct reference and caps prior QCs at n. An old artifact can cost O(n²) per recipient. Initial collection can also see n different QCs. See `crates/types/src/consensus_v2_types.rs`, `crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs` and `bounded_tc_replays_with_one_qc_and_preserves_historical_resolution` (Appendix [2]).
 
 ## 5. Failure, recovery, and liveness behaviour
 
@@ -186,19 +186,19 @@ For a valid commit with `p ≤ n` prior QCs, the prior sets alone can contain `p
 
 **Peer sharing.** Check topology, topic, recipient, sending peer, payload binding and envelope authentication before queueing (`crates/node/src/validator_loop.rs:529-571`). Push fresh local entries to all configured active targets. Suppress immediate echoes using received IDs. On a height change refresh carryover to the new view-zero leader. Nonleaders resend pending entries to the leader once at half timeout. Timeout sends trigger another push to all peers. Locally forming a TC also prompts a push to the new proposer (`crates/node/src/validator_loop.rs:1664-1670`, `crates/node/src/validator_loop.rs:1911-1956`, `crates/node/src/validator_loop.rs:2025-2041`, `crates/node/src/validator_loop.rs:2263-2277`).
 
-A sender splits messages at 256 entries or an estimated 2,000,000 body bytes, allowing a single large entry. Each peer has a 64-job outbound queue shared with timeouts. A full queue drops the job. The receiver limits each peer to 16 queued share messages, 64 timeout votes and four certificates. It rejects shares above 256 entries and timeout messages with more votes than topology peers. It tracks up to 16,384 received IDs and drains shared entries round-robin across peers for local readmission. A queue acknowledgment proves neither execution nor inclusion (`crates/node/src/validator_loop.rs:85-111`, `crates/node/src/validator_loop.rs:580-639`, `crates/node/src/validator_loop.rs:769-827`, `crates/node/src/validator_loop.rs:891-923`, `crates/node/src/validator_loop.rs:1071-1128`, `crates/node/src/validator_loop.rs:1154-1210`).
+A sender splits messages at 256 entries or an estimated 2,000,000 body bytes, allowing a single large entry. Each peer has independent 64-job outbound workers for shares and timeout traffic. Saturating one FIFO cannot evict the other topic. Each can still drop its own excess jobs. The receiver limits each peer to 16 queued share messages, 64 timeout votes and four certificates. It rejects shares above 256 entries and timeout messages with more votes than topology peers. It tracks up to 16,384 received IDs and drains shared entries round-robin across peers for local readmission. A queue acknowledgment proves neither execution nor inclusion (`crates/node/src/validator_loop.rs:85-111`, `crates/node/src/validator_loop.rs:580-639`, `crates/node/src/validator_loop.rs:769-827`, `crates/node/src/validator_loop.rs:891-923`, `crates/node/src/validator_loop.rs:1071-1128`, `crates/node/src/validator_loop.rs:1154-1210`).
 
 ### 5.2 Pacemaker and timeout schedule
 
 The loop polls every 100 ms by default. A height change resets view and failure count, prunes pending entries and checks saved TCs. A timer runs only while a block is expected because work is pending, a high QC requires reproposal, or an activated heartbeat is due. Idle ticks clear the expectation. The leader attempts its proposal before the timer branch. Only active v2 advances views (`crates/node/src/validator_loop.rs:43-49`, `crates/node/src/validator_loop.rs:1420-1437`, `crates/node/src/validator_loop.rs:1767-1775`, `crates/node/src/validator_loop.rs:1796-1830`, `crates/node/src/validator_loop.rs:1962-2002`).
 
-For base `b`, configured maximum `M` and view `v`, use saturating multiplication in `min(b × 2^min(v,16), max(M,b))`. The three budgets scale independently. These are CLI defaults in seconds (`crates/node/src/validator_loop.rs:140-199`, `crates/node/src/validator_loop.rs:2626-2657`, `crates/node/src/validator_loop.rs:3339-3367`, `crates/node/src/transport_runtime.rs:6249-6260`).
+For base b and view v use b × 2^v with u64 saturation. The optional operator maximum also bounds each budget at no less than its base. Default seconds follow. All three continue doubling beyond v5. See `scaled_round_deadlines_ms` and `wc1_view_growth_and_isolated_timeout_queue`.
 
-| Budget | v0 | v1 | v2 | v3 | v4 | v5 onward |
+| Budget | v0 | v1 | v2 | v3 | v4 | v5 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| View timeout | 30 | 60 | 120 | 240 | 300 | 300 |
-| Round transport timeout | 15 | 30 | 60 | 120 | 240 | 300 |
-| Each early-quorum vote phase | 20 | 40 | 80 | 160 | 300 | 300 |
+| View timeout | 30 | 60 | 120 | 240 | 480 | 960 |
+| Round transport timeout | 15 | 30 | 60 | 120 | 240 | 480 |
+| Each early-quorum vote phase | 20 | 40 | 80 | 160 | 320 | 640 |
 
 - **Voting.** Early quorum with full propagation is the default. Prepare and Precommit start separate deadlines. Transient phase refusals retry with a minimum 50 ms pause, connection refusals with 1 second. A recorded conflicting vote is terminal. Budgeted retries default to two with 50 ms backoff. All-votes mode has no phase deadline (`crates/node/src/validator_loop.rs:3358-3366`, `crates/node/src/transport_runtime.rs:6176-6260`, `crates/node/src/transport_runtime.rs:6457-6458`, `crates/node/src/transport_runtime.rs:7548-7560`).
 - **Expiry.** A durable Prepare in this exact round allows one extra full view timeout before the first timeout vote. Thereafter resend at most once per timeout. Expiry alone never advances the view. The default heartbeat interval is 300 seconds. The local fresh-heartbeat Prepare minimum is `interval - min(interval / 10, 5 s)`, or 295 seconds by default (`crates/node/src/validator_loop.rs:218-223`, `crates/node/src/validator_loop.rs:362-383`, `crates/node/src/validator_loop.rs:2001-2055`, `crates/node/src/validator_loop.rs:2361-2377`).
@@ -207,9 +207,10 @@ For base `b`, configured maximum `M` and view `v`, use saturating multiplication
 ### 5.3 View synchronization and reproposal
 
 1. **Collect.** For individual votes accept only the current height and views from the local view through 64 ahead. Verify and deduplicate by validator. The bounded insertion path keeps up to 64 view buckets, preferring nearer views. Try quorums highest view first. A failed aggregation is skipped for the same height, view and vote count (`crates/node/src/validator_loop.rs:85-90`, `crates/node/src/validator_loop.rs:2076-2094`, `crates/node/src/validator_loop.rs:2158-2225`, `crates/node/src/validator_loop.rs:2279-2292`).
-2. **Resolve evidence.** Load only named QC files. Carried QCs can fill missing references if verified, named, same-height Prepare evidence no later than the timeout. Persist accepted additions after verifying the enclosing evidence. An unresolved signed reference fails verification (`crates/node/src/consensus_v2_store.rs:521-589`, `crates/node/src/block_finality.rs:4270-4310`, `crates/ordering_fast/src/consensus_v2.rs:188-212`).
+2. **Resolve evidence.** Load only named QC files. Carried QCs can fill missing references if verified, named, same-height Prepare evidence no later than the timeout. Persist accepted additions after verifying the enclosing evidence. An unresolved required reference fails verification (`crates/node/src/consensus_v2_store.rs:521-589`, `crates/node/src/block_finality.rs:4270-4310`, `crates/ordering_fast/src/consensus_v2.rs:188-212`).
 3. **Advance.** A verified same-height TC at or ahead of the local view can skip intervening views. Verify received certificates before writing them. On restart try locally formed and received files highest first. Adoption rebroadcasts the TC, discards older vote buckets and restarts the timer at the successor view. The loop uses saturating addition, but proposal verification rejects an exhausted `u64::MAX` predecessor (`crates/node/src/validator_loop.rs:1834-1899`, `crates/node/src/validator_loop.rs:2097-2141`, `crates/node/src/validator_loop.rs:2298-2350`, `crates/ordering_fast/src/consensus_v2.rs:656-664`).
-4. **Recover the block.** With a high QC, search local round artifacts and up to 512 newest saved vote requests by height and payload commitment. Copy the matching batch. A miss records `reproposal_batch_missing` and spends the loop's attempt for that view. Substituting a fresh batch would violate Section 4.3 (`crates/node/src/validator_loop.rs:111`, `crates/node/src/validator_loop.rs:1986-1995`, `crates/node/src/validator_loop.rs:2451-2510`, `crates/node/src/validator_loop.rs:2561-2581`).
+4. **Recover the block.** Search local rounds and up to 512 recent vote requests. Before returning a transport Prepare signature the voter atomically retains the typed proposal and batch by height and commitment. On a miss, check that store and then query only voters of the verified elected Prepare QC. `crates/node/src/validator_loop/batch_pull.rs` signs a height and digest request, binds the response to its request ID and content digest, authenticates the expected peer and recomputes the typed canonical archive hash and profile payload commitment. The existing proposal execution and QC checks still apply. Never substitute fresh transactions.
+5. **Bound the pull.** The request uses a fixed hexadecimal digest and a single file lookup. Retained data is at most one transport frame. Allow twice that size plus 128 KiB for escaped reply JSON and authentication. Allocate half the timed-out view budget, at most 60 seconds, across remaining peers with a 3 second per-attempt ceiling. On exhaustion emit `reproposal_batch_missing` and let the next TC retry. Keep the outstanding height through view changes. A reachable honest signer with the bytes remains necessary (Appendix [1]).
 
 The loop prunes timeout and round directories below `current_height - 16` using saturating subtraction. Missing block-clock fields have a separate recovery path. Query peers in parallel and accept the first response matching the required clock root (`crates/node/src/validator_loop.rs:102`, `crates/node/src/validator_loop.rs:1442-1477`, `crates/node/src/transport_runtime.rs:3659-3698`).
 
@@ -245,13 +246,13 @@ The model reasons about authenticated votes and valid executions. Its results di
 
 | Question | Result and scope | Lean source |
 | --- | --- | --- |
-| Can two commits disagree? | Honest quorum intersection and lock preservation imply `bft_verifyCommit_agreement` at one height. | `formal/lean/consensus-v2/ConsensusV2/Quorum.lean:259`, `formal/lean/consensus-v2/ConsensusV2/Safety.lean:250`, `formal/lean/consensus-v2/ConsensusV2/Safety.lean:579` |
+| Can two commits disagree? | Honest quorum intersection, atomic abort and durable timeout reports imply `bft_verifyCommit_agreement` at one height. | `formal/lean/consensus-v2/ConsensusV2/Quorum.lean:259`, `formal/lean/consensus-v2/ConsensusV2/Safety.lean:414`, `formal/lean/consensus-v2/ConsensusV2/Safety.lean:591` |
 | Does merging repair Bug 1? | In the four-voter example Strict fails all five quorums. `bug1_fixed_succeeds_every_quorum` selects ID 101 for block 42 in each. The general rule is permutation invariant and extends Strict. | `formal/lean/consensus-v2/ConsensusV2/BugHunt.lean:86-121`, `formal/lean/consensus-v2/ConsensusV2/TimeoutQc.lean:547`, `formal/lean/consensus-v2/ConsensusV2/TimeoutQc.lean:662` |
 | Will a TC verify? | `verifyTimeoutCertificate_ok_of_authentic_votes` assumes a canonical matching quorum and authentic evidence. Delivery and timer convergence remain assumptions. | `formal/lean/consensus-v2/ConsensusV2/ViewChangeLiveness.lean:428-440` |
-| Can a late QC create a lock after timeout? | The base model reproduces Bug 2 and the next-view stall. `bug2_strict_timeout_blocks_post_timeout_precommit` proves refusal under the stronger rule implemented by #666. This restriction is independent of the TC selector. | `formal/lean/consensus-v2/ConsensusV2/BugHunt.lean:185`, `formal/lean/consensus-v2/ConsensusV2/BugHunt.lean:219-249`, `formal/lean/consensus-v2/ConsensusV2/StateMachine.lean:409-422` |
+| Can a late QC create a lock after timeout? | `timeout_blocks_signing` rejects fresh signing at or below the timeout mark. `bug2_timeout_blocks_precommit_and_allows_next_view` checks the delayed QC. `restored_lone_lock_accepts_verified_timeout` covers the distinct TC exception in §4.3. | `formal/lean/consensus-v2/ConsensusV2/BugHunt.lean:167-212`, `formal/lean/consensus-v2/ConsensusV2/StateMachine.lean:282-388` |
 | Can encoding change agreement (#624)? | Codec round trips, committee checks and `compact_activation_equivalence` connect the encodings. `bft_commit_agreement_compact` needs matching committees and authentic Precommits at the same height. | `formal/lean/consensus-v2/ConsensusV2/CompactVotes.lean:505`, `formal/lean/consensus-v2/ConsensusV2/CompactVotes.lean:678`, `formal/lean/consensus-v2/ConsensusV2/CompactVotes.lean:965`, `formal/lean/consensus-v2/ConsensusV2/CompactVotes.lean:1672`, `formal/lean/consensus-v2/ConsensusV2/CompactVotes.lean:1917-1957` |
 
-**Source drift.** The manifest pins 183 theorem types, 382 definitions and three Rust files. The SHA-256 pin for `crates/ordering_fast/src/consensus_v2.rs` still starts with `c51b8bc33ceb` at this revision. The file containing #666 hashes to `744454bfbf9c…`. The compact adapter pin matches. The `crates/types/src/compact_vote.rs` pin starts with `0168bb25efd8` and its current hash starts with `6401dfdbaf46`. Gate 12 warns by default and fails in strict mode. A successful Lean build alone cannot establish correspondence with Rust (`formal/lean/consensus-v2/lean-check.toml:8-13`, `formal/lean/consensus-v2/lean-check.toml:198`, `crates/ordering_fast/src/consensus_v2.rs:1459-1505`, `scripts/check-lean-formal-proofs:976-1004`).
+**Source correspondence.** Run `scripts/check-lean-formal-proofs --check-sources --strict-sources` against the current manifests. Hash agreement does not prove runtime liveness or transport availability.
 
 ## 7. Deployment status and activation
 
@@ -291,9 +292,9 @@ FastSwap also avoids global ordering on its direct path but runs agreement per s
 
 **Latency and locks (DIV-1, DIV-2).** Against the three voting phases of Basic [HotStuff, Yin et al., PODC ’19, arXiv:1803.05069](https://arxiv.org/pdf/1803.05069), Prepare and Precommit save one serial quorum exchange, ideally one WAN round trip and one post-quantum verification phase. This comparison concerns decision depth for the 6–35 member sizing examples, without claiming a throughput advantage over pipelined Chained HotStuff (Sections 4.7 and 7, `crates/node/src/transport_runtime.rs:7910-7953`).
 
-The proposer need not wait a fixed network delay (Δ) after a view change. Backoff gives delayed messages more time, up to the configured ceilings. A TC may still omit a lock held outside its reporting quorum. MergeSameBlock removes the equal-rank same-block stall when active. Neither change proves optimistic responsiveness or eventual progress under arbitrary delay (`crates/node/src/validator_loop.rs:1962-2033`, `crates/ordering_fast/src/consensus_v2.rs:1155-1167`, Sections 4.5 and 5.2).
+The proposer proceeds on a verified TC. The exception in §4.3 resolves a private lock omitted by the reporting quorum. MergeSameBlock handles the separate same-block tie. Default timers grow without a configured ceiling. An operator cap can still be too short for eventual network delays.
 
-**Certificate cost (DIV-3).** Retaining signer identities supports direct committee verification without a threshold key. The TC holds at most one high-QC reference per voter. Each reference can name a different quorum of signatures. At 25 validators, 25 distinct full ML-DSA-87 prior sets alone cost `25 × (54 + 25 × 4,632) = 2,896,350` raw bytes. This is a structural upper bound before metadata. Replicating such evidence to the entire committee can require `O(n³)` signature bytes across the network (Section 4.7, `crates/ordering_fast/src/consensus_v2.rs:1271-1305`).
+**Certificate cost (DIV-3).** Section 4 distinguishes new compact relay and commit artifacts from historical ancestry and initial vote collection. A 25-member compact TC needs at most one full prior set, up to 115,854 raw bytes for 25 ML-DSA-87 signatures, plus timeout votes and references.
 
 ### 8.4 Tendermint
 
@@ -306,10 +307,10 @@ The proposer need not wait a fixed network delay (Δ) after a view change. Backo
 | Priority | Remaining exposure at this revision |
 | --- | --- |
 | High, conditional on Strict | The Bug 1 quorum can stall a height. A halted chain cannot include a new future-height ratification. Confirm the effective gate and verifier compatibility per chain before relying on the repair (Sections 4.5 and 7). |
-| High, progress | Progress depends on timely quorum participation, evidence exchange and recovery of the required payload. Bounded queues, capped timers and local batch lookup leave no unconditional progress or inclusion bound (Sections 5.1–5.4). |
+| High, progress | A missing quorum or loss of every retained copy can still stall. Sender queues and listener slots isolate timeout work but cannot guarantee bandwidth or fairness. |
 | Recovery | The timeout mark is durable before the signed vote file. An interruption between writes can leave no vote to resend and the same round closed to fresh authorization. A regression covering this exact gap must distinguish a durable mark from a durable vote (`crates/node/src/consensus_v2_store.rs:812-866`, `crates/ordering_fast/src/consensus_v2.rs:1083-1093`). |
 | Capacity | Size both transport and verification for TC ancestry, including the emergency suite. The codec maximum is per set. It cannot ensure that a full commit fits a given frame (Sections 4.7 and 5.5). |
-| Assurance | Reconcile the source pin in Section 6. The seeded monotonicity target exercises timeouts without a high QC. The ordering benchmark builds batches and sorts references. Neither measures verification of a full view change with distinct prior QCs (`crates/fuzz_harness/src/main.rs:3340-3414`, `crates/bench_harness/src/main.rs:241-270`). |
+| Assurance | Test adversarial delivery and large committee costs independently of proof-source correspondence. |
 | Regression coverage | Extend the transfer golden vector across family domains and isolate the excess-`prior_qcs` boundary and the export and clock roots in ordering tests (`crates/mempool_dag/src/lib.rs:1957-1976`, `crates/ordering_fast/src/consensus_v2/tests.rs:352-409`, `crates/ordering_fast/src/consensus_v2.rs:1271-1284`). |
 
 ## Appendix A. Test catalog
@@ -342,22 +343,22 @@ Additional suites cover validator behavior and proxy routing separately.
 | State at the new leader | Result | Evidence |
 | --- | --- | --- |
 | Two distinct signer subsets certified the same highest block | The activated merge rule can select evidence for that block. Strict can stall. | `crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs` · `faulty_leader_with_two_subset_qcs_for_one_block_stalls_only_before_activation_n4` |
-| A high QC selects a block whose batch is missing | `find_reproposal_batch` searches local artifacts. The loop records `reproposal_batch_missing` on a miss. Catching up finalized blocks cannot supply an uncommitted batch on demand. | `crates/node/src/validator_loop.rs` · `find_reproposal_batch` and `crates/node/src/consensus_v2_finality.rs` · `consensus_v2_required_reproposal` |
+| Elected batch absent locally | Authenticate a pull from a Prepare voter and recompute commitments. | `wc1_signed_pull_survives_endpoint_change_and_rejects_tampering` |
 | The timeout mark survived but the signed vote did not | The authorization and vote file are separate writes. A saved vote can be verified and reused. A mark alone is insufficient. | `crates/node/src/consensus_v2_store.rs` · `consensus_v2_timeout_vote_once`, `timeout_then_same_view_precommit_refusal_preserves_persisted_state` |
 
 `crates/node/tests/validator_loop_crash_restart_recovery.rs` exercises recovery with
 `c3_locked_pre_reproposal_and_c4_timeout_qc_recovery`. It does not prove that every
-missing batch can be retrieved. A signer-backed fetch protocol with a retention
-horizon for outstanding locks is **SPEC ONLY / NOT YET IMPLEMENTED**.
-Nor does changing the timeout force fair inclusion, reinjection after eviction or
-a reserved queue for consensus traffic.
+missing batch can be retrieved. A partition, retention failure or withholding
+by all reachable voters still blocks reproposal. Timeout isolation does not
+guarantee fair inclusion or reinjection after eviction.
+
 
 **Encoding scope.** Section 4 sizes v1. In `crates/types/src/compact_vote.rs`,
 `compact_vote_set_v2_len` adds a profile byte and `CompactVoteDecodePolicy::for_profile`
 limits v2 to 35 root or 64 legacy members. See `policies_and_ids` and `codec_size_delta`.
 `crates/ordering_fast/src/consensus_v2/compact.rs` constructs sets with `from_signatures`.
 The presence of a v2 codec is insufficient evidence that ordered blocks select it.
-Versions do not reduce the number of distinct prior QCs a timeout can name.
+The bounded TC schema independently limits the full QC dependencies.
 
 ## Appendix: Academic Literature & Standards
 
@@ -368,7 +369,7 @@ Versions do not reduce the number of distinct prior QCs a timeout can name.
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. Availability certification separates dissemination from ordering. | The batch reference binds bytes and domain. The verifier needs the payload. | `crates/mempool_dag/src/lib.rs` · `reference_for_batch`, `verify_batch_payload`, `rejects_tampered_batch_id` | No certified worker DAG, signer pull guarantee or protection from shared queue contention. |
-| 2. View change transmits enough evidence to preserve a safe proposal. | Timeout votes reference QCs which the receiver resolves and verifies. | `crates/node/src/consensus_v2_store.rs` · `a_timeout_certificate_carries_each_distinct_qc_its_votes_name` | Many distinct QCs can cost quadratic signature bytes per certificate and cubic bytes across recipients. |
-| 3. Round progress needs compatible locking and adequate timer growth. | A timeout closes same-view Precommit. The default view timer grows from 30 to at most 300 seconds. | `crates/node/src/validator_loop.rs` · `validator_loop_view_timeout_ms`, `DEFAULT_MAX_VIEW_TIMEOUT_MS` | A finite cap cannot cover arbitrary eventual delays. A private lock can outlive the visible justification. |
+| 1. Availability and ordering | Prepare voters retain batches and serve authenticated pulls. | `validator_loop/batch_pull.rs` | No worker DAG or permanent storage guarantee. |
+| 2. Safe view change | Bounded compact TCs relay exactly one elected QC. | `ConsensusV2TimeoutCertificate::required_qcs` | Historical v2 may still require n full QCs. |
+| 3. Round progress | Timeout closes Precommit. Default timers double and quorum evidence permits lone-lock recovery. | `validator_loop_view_timeout_ms` | Requires eventual quorum delivery and adequate budgets. |
 | 4. DAG reachability orders available ancestors and supports inclusion. | A designated proposer selects a single batch subject to byte and count limits. | `crates/mempool_dag/src/lib.rs` · `MAX_BATCH_PAYLOAD_BYTES`, `rejects_batches_above_payload_limit` | No weak-edge inclusion rule, censorship bound or leader-independent drain of pending transactions. |

@@ -115,6 +115,8 @@ pub struct NavSourceSignatureV1 {
     /// Present only for a verifier attesting its three-party TLS session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<NavTlsSession>,
     pub signature: String,
 }
 
@@ -189,6 +191,136 @@ impl NavSourceEvidenceV1 {
     }
 }
 
+/// A verifier's public commitments. Key shares, nonces, raw records and
+/// redacted JSON never cross the ledger boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NavTlsSession {
+    pub client_random: String,
+    pub server_random: String,
+    pub finished: String,
+    pub request: String,
+    pub ciphertext: String,
+    pub opening_proof: String,
+    pub server_records: u32,
+}
+
+impl NavTlsSession {
+    /// Verifier-side commitment to the ordered TLSCiphertext records after
+    /// Server Finished. The MPC authenticates each header as GCM AAD.
+    pub fn commit_records(records: &[&[u8]]) -> Result<String, String> {
+        if !(1..=1024).contains(&records.len()) {
+            return Err("TLS record count".into());
+        }
+        let mut preimage = Vec::new();
+        for (seq, record) in records.iter().enumerate() {
+            if !(22..=16645).contains(&record.len())
+                || record[..3] != [23, 3, 3]
+                || usize::from(u16::from_be_bytes([record[3], record[4]])) != record.len() - 5
+            {
+                return Err("invalid TLSCiphertext".into());
+            }
+            preimage.extend_from_slice(&(seq as u64).to_be_bytes());
+            preimage.extend_from_slice(record);
+        }
+        Ok(hash_hex("postfiat.nav.tls13.records.v1", &preimage))
+    }
+    pub fn transcript(&self, disclosure: &str) -> Result<String, String> {
+        for hash in [
+            &self.finished,
+            &self.request,
+            &self.ciphertext,
+            &self.opening_proof,
+        ] {
+            digest("TLS commitment", hash)?;
+        }
+        for nonce in [&self.client_random, &self.server_random] {
+            validate_fixed_lower_hex("TLS random", nonce, 32)?;
+            if nonce.bytes().all(|b| b == b'0') {
+                return Err("zero TLS random".into());
+            }
+        }
+        if self.client_random == self.server_random || !(1..=1024).contains(&self.server_records) {
+            return Err("invalid TLS session".into());
+        }
+        Ok(hash_hex(
+            "postfiat.nav.tls13.x25519.aes128gcm.sha256.mpc.v1",
+            &serde_json::to_vec(&(self, disclosure)).unwrap(),
+        ))
+    }
+    /// TLS 1.3 record nonce, evaluated on shares inside the verifier MPC.
+    pub fn record_nonce(iv: [u8; 12], sequence: u64) -> Result<[u8; 12], String> {
+        if sequence >= 1024 {
+            return Err("TLS record limit".into());
+        }
+        let mut nonce = iv;
+        for (b, n) in nonce[4..].iter_mut().zip(sequence.to_be_bytes()) {
+            *b ^= n
+        }
+        Ok(nonce)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Disclosure {
+    body: String,
+    selection: String,
+}
+
+#[derive(Deserialize)]
+struct SelectedFields {
+    account_commitment: String,
+    valuation_unit_id: String,
+    reserve_value: u64,
+    timestamp: u64,
+}
+
+impl NavSourceEvidenceV1 {
+    /// On the verifier host only. Parse the original server bytes with
+    /// duplicate detection on all selected keys, ignoring unrelated fields.
+    pub fn disclose(&self, raw: &[u8], salt: [u8; 32]) -> Result<String, String> {
+        // Serde also accepts positional arrays for structs. JSON pointer
+        // selection only has the agreed meaning on a named object.
+        if raw.len() > 1_048_576
+            || salt == [0; 32]
+            || raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+        {
+            return Err("invalid NAV response bounds".into());
+        }
+        let fields: SelectedFields =
+            serde_json::from_slice(raw).map_err(|_| "invalid NAV response")?;
+        if fields.timestamp != self.timestamp || fields.reserve_value != self.reserve_value {
+            return Err("invalid NAV response values".into());
+        }
+        let mut preimage = salt.to_vec();
+        preimage.extend_from_slice(raw);
+        Ok(serde_json::to_string(&Disclosure {
+            body: hash_hex("postfiat.nav.raw_json.v1", &preimage),
+            selection: self.selection(&fields.account_commitment, &fields.valuation_unit_id),
+        })
+        .unwrap())
+    }
+    fn selection(&self, account: &str, unit: &str) -> String {
+        let paths = (
+            ("/account_commitment", account),
+            ("/valuation_unit_id", unit),
+            ("/reserve_value", self.reserve_value),
+            ("/timestamp", self.timestamp),
+        );
+        hash_hex(
+            "postfiat.nav.json_pointers.v1",
+            &serde_json::to_vec(&paths).unwrap(),
+        )
+    }
+    pub fn matches_disclosure(&self, account: &str, unit: &str) -> bool {
+        self.response_context.trim_start().starts_with('{')
+            && serde_json::from_str::<Disclosure>(&self.response_context).is_ok_and(|d| {
+                digest("body", &d.body).is_ok() && d.selection == self.selection(account, unit)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +354,7 @@ mod tests {
             reserve_value: 2,
             signatures: vec![NavSourceSignatureV1 {
                 key_index: 0,
+                session: None,
                 transcript_hash: None,
                 signature: "02".repeat(64),
             }],

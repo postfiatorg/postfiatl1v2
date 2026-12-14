@@ -213,7 +213,7 @@ pub fn external_lane_export(
             ),
         ));
     }
-    if lane.release_cap.active_cap_bps == 0 {
+    if policy.settlement.is_none() && lane.release_cap.active_cap_bps == 0 {
         return Err(refused(
             EXTERNAL_LANE_EXPORT_HALTED,
             format!(

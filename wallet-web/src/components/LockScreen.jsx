@@ -62,7 +62,7 @@ export default function LockScreen({ restoring, onCancelRestore, onUnlock, onRem
         ) : confirmRemove ? (
           <>
             <div className="pf-warning" style={{ fontSize: 12, lineHeight: 1.5 }}>
-              This removes only the encrypted local copy. It does not move or delete on-chain funds. You must have the 64-character recovery seed or an encrypted backup and its passphrase before continuing.
+              This removes only the encrypted local copy. It does not move or delete on-chain funds. You must have the recovery code or an encrypted backup and its passphrase before continuing.
             </div>
             <div className="pf-even">
               <button className="pf-ghost" onClick={handleRemove} disabled={busy}>

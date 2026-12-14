@@ -81,6 +81,9 @@ pub fn approval_work(signature_hex: Option<&str>) -> u64 {
 /// A close only writes the exclusive end of the preceding open interval.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EverydayEpoch {
+    /// When absent the address-forming key is also the signing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_root: Option<String>,
     pub epoch: u64,
     pub everyday_scheme: String,
     pub public_key_hex: String,
@@ -366,5 +369,32 @@ mod spending_tests {
         let cap = fastpay_recovery_block_cap(4096, MlDsa87).unwrap();
         assert_eq!(cap, 1536);
         assert_eq!((cap / 26, cap / 18, cap / 27), (59, 85, 56));
+    }
+}
+
+pub const ROTATION_CONTEXT: &[u8] = b"postfiat.account.root.rotation.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootRotation {
+    pub next_root_hex: String,
+    pub acceptance_base64: String,
+}
+
+impl crate::RootAuthority {
+    pub fn active_root(&self) -> &str {
+        self.epochs
+            .last()
+            .and_then(|row| row.rotated_root.as_deref())
+            .unwrap_or(&self.root_public_key_hex)
+    }
+}
+
+impl RootRotation {
+    pub fn acceptance(&self) -> Result<Vec<u8>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD
+            .decode(&self.acceptance_base64)
+            .map_err(|_| "invalid rotation proof encoding")
     }
 }

@@ -33,7 +33,7 @@ export function pq_encode_address(chain: string, genesis_hex: string, owner: Uin
 export function pq_review_payment(action_json: string): string;
 
 /**
- * Generate a random 32-byte master seed (64 hex chars).
+ * Generate a checksummed recovery code for a random 32-byte master seed.
  *
  * Uses getrandom with the `js` feature for browser-compatible randomness.
  */
@@ -69,6 +69,11 @@ export function root_wallet_derive_message_key_seed(root_backup_json: string, ch
  * from 32-byte root entropy hex and 32-byte everyday seed hex.
  */
 export function root_wallet_keygen(chain_id: string, genesis_hash_hex: string, protocol_version: number, root_entropy_hex: string, everyday_seed_hex: string): any;
+
+/**
+ * Option D recovery from a checksummed 256-bit English phrase.
+ */
+export function root_wallet_keygen_from_mnemonic(chain_id: string, genesis_hash_hex: string, protocol_version: number, mnemonic: string, passphrase: string, account_index: number): any;
 
 /**
  * Sign an Option D asset transaction (e.g. TrustSet, AssetTransfer, bridge exit) using the ML-DSA-87 everyday key.
@@ -630,6 +635,7 @@ export interface InitOutput {
     readonly root_wallet_cosign_owned_deposit: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number) => [number, number, number];
     readonly root_wallet_derive_message_key_seed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly root_wallet_keygen: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly root_wallet_keygen_from_mnemonic: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly root_wallet_sign_asset_fields: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
     readonly root_wallet_sign_envelope_mldsa87: (a: number, b: number, c: bigint, d: number, e: number) => [number, number, number];
     readonly root_wallet_sign_everyday_tx: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => [number, number, number];

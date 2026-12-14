@@ -68,6 +68,19 @@ pub(crate) struct FastSwapValidatorServiceV1 {
     account_ledger: Option<std::sync::Arc<LedgerState>>,
 }
 
+// A finalized carryover closes the retiring committee's decision window.
+// Keep the control authority available to activate the successor.
+fn can_process_swaps(ledger: &LedgerState, committee: &FastSwapCommitteeV1) -> bool {
+    ledger.fastswap_committees.last() == Some(committee)
+        && !ledger.fast_lane_checkpoint_anchors.iter().any(|cert| {
+            cert.votes.first().is_some_and(|v| {
+                v.checkpoint.committee == committee.domain
+                    && !v.checkpoint.drain_ready
+                    && v.checkpoint.handoff.is_some()
+            })
+        })
+}
+
 impl FastSwapValidatorServiceV1 {
     /// Opens the service. With a validator signer registered for `data_dir`
     /// every FastSwap signature goes through it and no key file is read;
@@ -411,7 +424,7 @@ impl FastSwapValidatorServiceV1 {
                 .unwrap_or_else(|| std::sync::Arc::new(ledger.clone()))
         });
         self.activation_height = ledger.fastswap_activation_height.unwrap_or(u64::MAX);
-        self.committee_active = ledger.fastswap_committees.last() == Some(&self.committee);
+        self.committee_active = can_process_swaps(&ledger, &self.committee);
         self.canonical_tip = Some(tip_after);
         Ok(())
     }
@@ -2009,7 +2022,7 @@ fn migrated_base_drain_checkpoint(
         .collect::<Vec<_>>();
     expected_fences.sort_unstable();
     expected_fences.dedup();
-    if !previous_checkpoint.drain_ready
+    if (!previous_checkpoint.drain_ready && previous_checkpoint.handoff.is_none())
         || (previous_checkpoint.handoff.is_none()
             && !previous_checkpoint.exit_claim_totals.is_empty())
         || previous_checkpoint.fenced_policy_epochs != expected_fences
@@ -2019,7 +2032,7 @@ fn migrated_base_drain_checkpoint(
             })
         })
         || !state.pending_fee_burns.is_empty()
-        || !state.reservations.is_empty()
+        || (previous_checkpoint.handoff.is_none() && !state.reservations.is_empty())
         || state
             .prepare_fences
             .values()
@@ -4493,6 +4506,7 @@ mod tests {
         authority
             .epochs
             .push(postfiat_types::root_accounts::EverydayEpoch {
+                rotated_root: None,
                 epoch: 1,
                 public_key_hex: bytes_to_hex(&old.public_key),
                 everyday_scheme: EVERYDAY.algorithm_id().into(),
@@ -5196,6 +5210,7 @@ mod tests {
                 protection_fees: 0,
                 spending: Default::default(),
                 epochs: vec![EverydayEpoch {
+                    rotated_root: None,
                     epoch: 1,
                     everyday_scheme: EVERYDAY.algorithm_id().into(),
                     public_key_hex: bytes_to_hex(&public),

@@ -150,6 +150,7 @@ fn swap_json(extra: Option<(&str, Value)>) -> String {
 
 fn private_egress() -> AssetOrchardPrivateEgressActionPayload {
     AssetOrchardPrivateEgressActionPayload {
+        association: None,
         version: ao::ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: ao::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
         pool_id: ao::ASSET_ORCHARD_POOL_ID_V1.to_string(),

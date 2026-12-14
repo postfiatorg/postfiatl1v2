@@ -920,6 +920,7 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         7,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: holder.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -1129,6 +1130,7 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         8,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: holder.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -1597,6 +1599,7 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
         VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND,
         3,
         AssetTransactionOperation::VaultBridgeBurnToRedeem(VaultBridgeBurnToRedeemOperation {
+            venue: None,
             owner: buyer.clone(),
             issuer: issuer.clone(),
             asset_id: asset_id.clone(),
@@ -2986,6 +2989,7 @@ fn ethereum_backed_claim_grows_cap_and_converges_across_six_replicas() {
         .source_bucket_id
         .clone();
     let burn_operation = VaultBridgeBurnToRedeemOperation {
+        venue: None,
         owner: recipient.clone(),
         issuer: issuer.clone(),
         asset_id: asset.asset_id.clone(),
@@ -4930,6 +4934,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 consumed_height: 100,
                 finalized_height: 112,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: certificate,
                     receipt_proof,
                     log_index: 0,
@@ -4969,6 +4974,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 consumed_height: 100,
                 finalized_height: 112,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: tampered_certificate,
                     receipt_proof: tampered_receipt_proof,
                     log_index: 0,
@@ -5072,6 +5078,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
             )
             .expect("legacy refund audit commitment"),
             external_event_proof: Some(EthereumExternalEventProofV1 {
+                inbound: None,
                 checkpoint_certificate: cancellation_certificate,
                 receipt_proof: cancelled_receipt_proof,
                 log_index: 0,
@@ -5226,6 +5233,7 @@ fn run_pftl_uniswap_consensus_scenarios() {
                 burn_height: return_burn_height,
                 finalized_height: return_finalized_height,
                 external_event_proof: Some(EthereumExternalEventProofV1 {
+                    inbound: None,
                     checkpoint_certificate: return_certificate,
                     receipt_proof: return_receipt_proof,
                     log_index: 0,
@@ -9511,6 +9519,23 @@ fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations()
     assert!(apply_arc_deposit_cancel(&mut ledger, &notice, 10, rules, &[]).is_err());
     let state = &mut ledger.arc_finality_states[0];
     state.validator_era_floor = Some(state.latest_block_height);
+    // Pin the ordinary deposit block while its validator set is still active.
+    let block = postfiat_types::PfUsdcArcIngressPublicValuesV1::from_canonical_bytes(
+        &propose.source_public_values,
+    )
+    .unwrap();
+    state
+        .sync_header(
+            &postfiat_types::ArcHeaderSyncV1 {
+                chain_id: state.arc_chain_id,
+                height: block.arc_block_height,
+                hash: block.arc_block_hash,
+                validators_in: block.validator_set_commitment_in,
+                validators_out: block.validator_set_commitment_out,
+            },
+            true,
+        )
+        .unwrap();
     for next in ["ab", "cd"] {
         state
             .sync_header(
@@ -9555,6 +9580,16 @@ fn arc_non_admission_and_claim_are_mutually_exclusive_after_multiple_rotations()
     admitted.vault_bridge_deposits[0].evidence_root =
         vault_bridge_deposit_evidence_root(&admitted.vault_bridge_deposits[0].evidence).unwrap();
     admitted.vault_bridge_deposits[0].validate().unwrap();
+    let mut skipped = admitted.clone();
+    skipped.arc_finality_states[0].authenticated_headers.clear();
+    let before = skipped.clone();
+    assert_eq!(
+        apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut skipped, &propose, 11, rules)
+            .unwrap_err()
+            .0,
+        "pfusdc_arc_finality_state_rejected"
+    );
+    assert_eq!(skipped, before);
     apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut admitted, &propose, 11, rules)
         .unwrap();
     assert_eq!(admitted.arc_finality_states[0], pinned);

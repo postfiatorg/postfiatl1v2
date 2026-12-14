@@ -1274,7 +1274,17 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
     fn synthesize(
         &self,
         config: Self::Config,
+        layouter: impl Layouter<pallas::Base>,
+    ) -> Result<(), Error> {
+        self.synthesize_swap(config, layouter, None)
+    }
+}
+impl AssetOrchardSwapConservationCircuit {
+    fn synthesize_swap(
+        &self,
+        config: AssetOrchardSwapConservationConfig,
         mut layouter: impl Layouter<pallas::Base>,
+        split: Option<(usize, pallas::Base)>,
     ) -> Result<(), Error> {
         AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
         let input0 = Self::leg_values(self.inputs[0]);
@@ -1573,12 +1583,52 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
         let ecc_chip =
             AssetOrchardEccChip::construct(config.ecc.clone(), CircuitVersion::AnchoredBase);
         let sinsemilla_chip = AssetOrchardSinsemillaChip::construct(config.sinsemilla.clone());
+        if let Some((_, blind)) = split {
+            let salt = layouter.assign_region(
+                || "private swap blind",
+                |mut region| {
+                    region.assign_advice(|| "salt", config.advice[0], 0, || Value::known(blind))
+                },
+            )?;
+            let mut sources = vec![
+                PoseidonAssignedSource::Constant(
+                    crate::asset_orchard::const_field(SPLIT_DOMAIN)
+                        .map_err(|_| Error::Synthesis)?,
+                ),
+                PoseidonAssignedSource::Constant(pallas::Base::from(13)),
+                PoseidonAssignedSource::Cell(salt),
+            ];
+            for leg in private_cells
+                .input_cells
+                .iter()
+                .chain(&private_cells.output_cells)
+            {
+                sources.extend(leg.iter().cloned().map(PoseidonAssignedSource::Cell));
+            }
+            let binding = synthesize_poseidon_hash1_from_sources(
+                &mut layouter,
+                &config,
+                "shared swap values",
+                &sources,
+            )?;
+            layouter.constrain_instance(
+                binding.cell(),
+                config.instance,
+                ASSET_ORCHARD_PUBLIC_INSTANCE_LEN,
+            )?;
+        }
         let note_witness_count = self.note_witness_count();
-        if note_witness_count != 0 && note_witness_count != ASSET_ORCHARD_LEG_COUNT * 2 {
+        if split.is_none()
+            && note_witness_count != 0
+            && note_witness_count != ASSET_ORCHARD_LEG_COUNT * 2
+        {
             return Err(Error::Synthesis);
         }
-        if note_witness_count == ASSET_ORCHARD_LEG_COUNT * 2 {
+        if split.is_some() || note_witness_count == ASSET_ORCHARD_LEG_COUNT * 2 {
             for (index, note) in self.input_notes.iter().enumerate() {
+                if split.is_some_and(|(slot, _)| slot != index) {
+                    continue;
+                }
                 let note = note.as_ref().ok_or(Error::Synthesis)?;
                 synthesize_note_commitment(
                     &mut layouter,
@@ -1599,6 +1649,9 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
                 )?;
             }
             for (index, note) in self.output_notes.iter().enumerate() {
+                if split.is_some_and(|(slot, _)| slot != index) {
+                    continue;
+                }
                 let note = note.as_ref().ok_or(Error::Synthesis)?;
                 synthesize_note_commitment(
                     &mut layouter,
@@ -2921,6 +2974,7 @@ fn invert_or_zero(value: pallas::Base) -> pallas::Base {
 include!("asset_orchard_legacy_circuits.rs");
 include!("asset_orchard_pre_cutover_prover.rs");
 include!("asset_orchard_action_builders.rs");
+include!("split_swap.rs");
 /// Decodes fixed-size hex into an owner that wipes on drop: the value may be a spend key or `rivk`
 /// (issue #181). The intermediate buffer is wiped on every exit as well.
 fn fixed_hex_array<const N: usize>(

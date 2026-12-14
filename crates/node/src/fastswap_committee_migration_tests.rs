@@ -21,6 +21,7 @@ enum Shape {
     /// Validators 0–4: fence and anchor applied, compacted to a snapshot.
     Snapshot,
     OutstandingExit,
+    CarriedReservation,
     /// Fence and anchor applied as WAL records over base-state.json.
     BaseWal,
     /// Validator-5: base-state.json only, fence and anchor never applied.
@@ -109,6 +110,19 @@ fn node(shape: Shape) -> Node {
     let data_dir = fixture.root.join("validator-0");
     let store_dir = data_dir.join(FASTSWAP_DIRECTORY);
     fs::create_dir_all(&store_dir).expect("store dir");
+    if shape == Shape::CarriedReservation {
+        let mut temp = FastSwapStore::open(fixture.root.join("source").as_path()).unwrap();
+        let input = *fixture.base.objects.keys().next().unwrap();
+        temp.reserve_all(
+            &mut fixture.base,
+            FastSwapIdV1([5; 48]),
+            FastSwapIntentIdV1([6; 48]),
+            FastSwapEffectsDigestV1([7; 48]),
+            120,
+            &[input],
+        )
+        .unwrap();
+    }
     let policy_epoch = fixture
         .base
         .policy_snapshots
@@ -149,7 +163,7 @@ fn node(shape: Shape) -> Node {
         .collect();
     let checkpoint =
         build_fastlane_checkpoint(&drained, &ledger, None, 2).expect("drain checkpoint");
-    assert!(checkpoint.drain_ready);
+    assert_eq!(checkpoint.drain_ready, shape != Shape::CarriedReservation);
     let anchor_id = checkpoint.checkpoint_id().expect("checkpoint id");
     let votes = fixture
         .committee
@@ -175,6 +189,10 @@ fn node(shape: Shape) -> Node {
     let certificate = postfiat_types::FastLaneCheckpointCertificateV1 { votes };
     postfiat_execution::fastswap_checkpoint::anchor_fastlane_checkpoint(&mut ledger, &certificate)
         .expect("anchor");
+    assert_eq!(
+        can_process_swaps(&ledger, &fixture.committee),
+        shape != Shape::CarriedReservation
+    );
     let mut next = fixture.committee.clone();
     next.domain.committee_epoch = 2;
     next.domain.committee_root = postfiat_types::FastSwapCommitteeRootV1::ZERO;
@@ -446,6 +464,20 @@ fn assert_refused(node: &Node, expected: &str) -> String {
         assert!(!node.root.join("backup").exists());
     }
     fastswap_committee_migrate(&node.options(true)).expect_err("refuse")
+}
+
+#[test]
+fn committee_migrate_carries_only_anchored_reservations() {
+    let node = node(Shape::CarriedReservation);
+    assert_migrates(&node, "base+wal");
+    let service = FastSwapValidatorServiceV1::open(&node.data_dir, "validator-0").unwrap();
+    assert_eq!(service.state.reservations.len(), 1);
+    let lock = service.state.reservations.values().next().unwrap();
+    assert_eq!(lock.swap_id, FastSwapIdV1([5; 48]));
+    assert_eq!(
+        service.state.swaps[&lock.swap_id].effects_digest,
+        lock.effects_digest
+    );
 }
 
 #[test]

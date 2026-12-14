@@ -739,7 +739,43 @@ pub struct AssetOrchardEgressActionPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedFundingPolicy {
+    pub asset_id: String,
+    pub association_key: [u8; 32],
+    pub venue_key: [u8; 32],
+    pub dex: String,
+    pub market: String,
+}
+
+/// Reuse the v3 private-egress circuit on an independently approved tree.
+/// All other public inputs come directly from the spending action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssociationProof {
+    pub root: String,
+    pub root_signature: Vec<u8>,
+    pub randomized_verification_key: String,
+    pub proof: String,
+    pub spend_authorization_signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueAdmission {
+    pub dex: String,
+    pub market: String,
+    pub dex_index: u32,
+    pub market_index: u32,
+    pub asset_id: u32,
+    pub halt_trading: bool,
+    pub available: bool,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardPrivateEgressActionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub association: Option<AssociationProof>,
     pub version: u16,
     pub schema: String,
     pub pool_id: String,

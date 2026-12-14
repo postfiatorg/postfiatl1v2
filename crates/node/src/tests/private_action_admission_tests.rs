@@ -720,12 +720,14 @@
 
 #[test]
 fn pq_reproves_reserve_one_statement_and_release_after_pause() {
-    use pft_binius_shielded::payment::{create_profiled_tx, ShieldedWallet, SpendInput};
+    use pft_binius_shielded::payment::{
+        create_profiled_tx_deterministic, ShieldedWallet, SpendInput,
+    };
     use postfiat_crypto_provider::{
         ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context_seed, TX_SIGNATURE_CONTEXT,
     };
     use postfiat_privacy_binius::MerkleTree24;
-    use postfiat_types::pq_payment::{PqPayment, POOL_ID};
+    use postfiat_types::pq_payment::{PqPayment, INNER_PREFIX, POOL_ID, UNSIGNED_HEADER_LEN};
     use rand::{rngs::StdRng, RngCore, SeedableRng};
     use std::cell::RefCell;
 
@@ -832,7 +834,9 @@ fn pq_reproves_reserve_one_statement_and_release_after_pause() {
         } else {
             &key
         };
-        let (tx, _, _) = create_profiled_tx(
+        // Keep the fixture's ML-KEM envelopes fixed across re-proofs. The
+        // context callback below switches streams only after building the header.
+        let (tx, _, _) = create_profiled_tx_deterministic(
             &MerkleTree24::new(),
             SpendInput::Dummy,
             SpendInput::Dummy,
@@ -867,7 +871,13 @@ fn pq_reproves_reserve_one_statement_and_release_after_pause() {
     };
     let first = prove(1, 0, false);
     let second = prove(2, 0, false);
-    assert_ne!(first.parts().unwrap().2, second.parts().unwrap().2);
+    let first_inner = first.parts().unwrap().2;
+    let second_inner = second.parts().unwrap().2;
+    assert_eq!(
+        &first_inner[..UNSIGNED_HEADER_LEN],
+        &second_inner[..UNSIGNED_HEADER_LEN]
+    );
+    assert_ne!(&first_inner[INNER_PREFIX..], &second_inner[INNER_PREFIX..]);
     let a = make(&first, false);
     let b = make(&second, true);
     assert_ne!(a.action_hash, b.action_hash);

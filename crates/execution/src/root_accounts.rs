@@ -1,13 +1,13 @@
 //! Apply a verified root control on the existing asset execution overlay.
 use postfiat_crypto_provider::{bytes_to_hex, signature::validate_public_key};
 use postfiat_types::{
-    root_accounts::{EVERYDAY, ROOT},
-    AssetTransactionOperation, EverydayKeyAppointment, LedgerState, RootAuthority,
-    SignedAssetTransaction,
+    root_accounts::ROOT, AssetTransactionOperation, EverydayKeyAppointment, LedgerState,
+    RootAuthority, SignedAssetTransaction,
 };
 
 pub(super) fn verify_control_signature(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    use postfiat_crypto_provider::{hash_bytes, signature::verify, TX_SIGNATURE_CONTEXT};
+    use crate::verification::verify;
+    use postfiat_crypto_provider::{hash_bytes, TX_SIGNATURE_CONTEXT};
     use std::{collections::VecDeque, sync::Mutex};
 
     if key.len() != ROOT.public_key_len() || signature.len() != ROOT.signature_len() {
@@ -61,6 +61,44 @@ pub(super) fn apply_control(
             "control does not match current appointment".into(),
         ));
     }
+    let mut rotated_root = current.and_then(|a| a.epochs.last()?.rotated_root.clone());
+    if let Some(rotation) = &op.rotation {
+        let invalid = (
+            "invalid_root_rotation",
+            "expected fresh, countersigned successor root".to_string(),
+        );
+        let authority = current.filter(|_| !first).ok_or_else(|| invalid.clone())?;
+        let next = &rotation.next_root_hex;
+        if next == &authority.root_public_key_hex
+            || authority
+                .epochs
+                .iter()
+                .any(|row| row.rotated_root.as_ref() == Some(next))
+        {
+            return Err(invalid);
+        }
+        let pk = postfiat_crypto_provider::hex_to_bytes(next).map_err(|_| invalid.clone())?;
+        if bytes_to_hex(&pk) != *next {
+            return Err(invalid);
+        }
+        let proof = rotation.acceptance().map_err(|_| invalid.clone())?;
+        let body = op.rotation_bytes(
+            &tx.unsigned.chain_id,
+            &tx.unsigned.genesis_hash,
+            tx.unsigned.protocol_version,
+            authority.active_root(),
+            next,
+        );
+        postfiat_crypto_provider::signature::verify(
+            ROOT,
+            &pk,
+            postfiat_types::root_accounts::ROTATION_CONTEXT,
+            &body,
+            &proof,
+        )
+        .map_err(|_| invalid)?;
+        rotated_root = Some(next.clone());
+    }
     let mut spending = current.map(|a| a.spending).unwrap_or_default();
     if first {
         spending.limit = op.initial_limit;
@@ -75,13 +113,14 @@ pub(super) fn apply_control(
         .everyday_key()
         .map_err(|e| ("bad_everyday_key", e.to_string()))?;
     let scheme = op.scheme().map_err(|e| ("bad_everyday_key", e))?;
-    if !ledger.allows_appointment(scheme, block_height) || (first && scheme != EVERYDAY) {
+    if !ledger.allows_appointment(scheme, block_height) {
         return Err((
             "everyday_scheme_retired",
             "appointment requires an active scheme and current epoch".into(),
         ));
     }
-    if bytes_to_hex(&key) == tx.public_key_hex {
+    if bytes_to_hex(&key) == tx.public_key_hex || rotated_root.as_ref() == Some(&bytes_to_hex(&key))
+    {
         return Err((
             "bad_everyday_key",
             "choose an independent everyday key".into(),
@@ -113,7 +152,7 @@ pub(super) fn apply_control(
             .and_then(|a| a.epochs.last())
             .is_some_and(|e| e.guard);
     let account = ledger.account_mut(&op.account).expect("checked account");
-    let epochs = advance_epoch(
+    let mut epochs = advance_epoch(
         account,
         epoch,
         &key_hex,
@@ -121,6 +160,7 @@ pub(super) fn apply_control(
         guard,
         block_height,
     )?;
+    epochs.last_mut().expect("appended epoch").rotated_root = rotated_root;
     ledger
         .everyday_key_owners
         .as_mut()
@@ -173,6 +213,7 @@ fn advance_epoch(
         last.superseded_at_height = Some(height);
     }
     epochs.push(postfiat_types::root_accounts::EverydayEpoch {
+        rotated_root: epochs.last().and_then(|row| row.rotated_root.clone()),
         epoch,
         public_key_hex: public_key_hex.into(),
         everyday_scheme: scheme.into(),
@@ -263,7 +304,7 @@ fn verify_payment_mode(
             let sig = postfiat_crypto_provider::hex_to_bytes(approval)
                 .map_err(|_| ("bad_signature", "invalid approval".into()))?;
             let unsigned = &tx.unsigned;
-            postfiat_crypto_provider::signature::verify(
+            crate::verification::verify(
                 postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)
                     .ok_or(("bad_key_epoch", "unrecognized appointment".into()))?,
                 &key,
@@ -344,17 +385,9 @@ pub fn authorize_recovered_relay(
     fee: &postfiat_types::root_accounts::GovernanceRelayFee,
     height: u64,
 ) -> Result<(), &'static str> {
-    let key = postfiat_crypto_provider::hex_to_bytes(&fee.public_key_hex)
-        .map_err(|_| "invalid relay root")?;
-    let key = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| "invalid relay root length")?;
     let authority = payer.root_authority.as_ref();
     if !ledger.requires_account_recovery(payer, height)
-        || postfiat_types::root_accounts::RootAddress::derive(hash, key).to_string()
-            != payer.address
-        || authority.is_some_and(|a| a.epoch != 0 && a.root_public_key_hex != fee.public_key_hex)
+        || !crate::deposit_authority::root_matches(hash, payer, &fee.public_key_hex)
         || authority.map_or(0, |a| a.epoch) != fee.epoch
         || authority.map_or(0, |a| a.root_sequence()).checked_add(1) != Some(fee.sequence)
     {
@@ -376,6 +409,7 @@ pub(super) fn bind_recovered_account(
             root_sequence: None,
             spending: Default::default(),
             epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+                rotated_root: None,
                 epoch: 1,
                 public_key_hex: String::new(),
                 everyday_scheme: String::new(),
@@ -434,7 +468,7 @@ pub(super) fn verify_business_approval(
             .map_err(|_| "bad_everyday_key")?;
             let sig =
                 postfiat_crypto_provider::hex_to_bytes(approval).map_err(|_| "bad_signature")?;
-            postfiat_crypto_provider::signature::verify(
+            crate::verification::verify(
                 scheme,
                 &pk,
                 b"postfiat.account.business.approval.v1",

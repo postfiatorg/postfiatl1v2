@@ -1804,7 +1804,18 @@ fn validate_redemption_state_for_chain(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftOffer {
+    pub id: String,
+    pub maker: String,
+    pub sell: bool,
+    pub price: u64,
+    pub expires: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftDefinition {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<NftOffer>,
     pub nft_id: String,
     pub issuer: String,
     pub collection_id: String,
@@ -1836,6 +1847,7 @@ impl NftDefinition {
         let collection_id = collection_id.into();
         let nft_id = nft_id(chain_id, &issuer, &collection_id, serial)?;
         let nft = Self {
+            offers: Vec::new(),
             nft_id,
             issuer,
             collection_id,
@@ -1860,6 +1872,17 @@ impl NftDefinition {
             return Err("nft.serial must be nonzero".to_string());
         }
         validate_text_field("nft.owner", &self.owner)?;
+        let mut makers = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for offer in &self.offers {
+            validate_lower_hex_len("offer.id", &offer.id, 96)?;
+            validate_text_field("offer.maker", &offer.maker)?;
+            if self.burned || self.offers.len() > 65 || offer.price == 0 || offer.expires == 0
+                || offer.sell != (offer.maker == self.owner)
+                || !makers.insert(&offer.maker) || !ids.insert(&offer.id) {
+                return Err("invalid NFT order book".into());
+            }
+        }
         validate_lower_hex_max(
             "nft.metadata_hash",
             &self.metadata_hash,

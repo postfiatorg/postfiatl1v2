@@ -84,6 +84,12 @@ pub(super) fn handoff_base(
         .ok_or_else(|| invalid_data("missing handoff"))?;
     let id = anchored.checkpoint_id().map_err(codec_error)?;
     let mut base = FastLaneStateV1::empty(next.clone());
+    base.reservations = snapshot.reservations.iter().cloned().collect();
+    base.swaps = snapshot
+        .pending
+        .iter()
+        .map(|s| (s.swap_id, s.clone()))
+        .collect();
     base.objects = snapshot
         .objects
         .iter()
@@ -163,6 +169,14 @@ pub(super) fn drain_checkpoint_mismatches(
                 )
                 .map_err(|error| format!("post-handoff deposit failed: {error:?}"))?;
             }
+        }
+        if state.reservations != expected.reservations
+            || expected
+                .swaps
+                .iter()
+                .any(|(id, s)| state.swaps.get(id) != Some(s))
+        {
+            mismatches.push("handoff_locks");
         }
         if state.objects != expected.objects {
             mismatches.push("live_object_root");
@@ -285,7 +299,7 @@ pub(crate) fn fastswap_committee_migrate(
             bytes_to_hex(&anchor_id.0)
         ));
     }
-    if !anchored.drain_ready
+    if (!anchored.drain_ready && anchored.handoff.is_none())
         || (anchored.handoff.is_none()
             && (!anchored.exit_claim_totals.is_empty()
                 || !anchored.pending_fee_burn_totals.is_empty()))
@@ -416,7 +430,12 @@ fn check_drained(
     loaded: &postfiat_storage::fastswap_store::FastSwapStoreReadOnlyLoadV1,
 ) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
-    if let Some((key, _)) = state.reservations.iter().next() {
+    if let Some((key, _)) = state.reservations.iter().next().filter(|_| {
+        anchored
+            .handoff
+            .as_ref()
+            .is_none_or(|h| h.reservations.is_empty())
+    }) {
         problems.push(format!(
             "{} open reservation(s) (first object {}:{})",
             state.reservations.len(),

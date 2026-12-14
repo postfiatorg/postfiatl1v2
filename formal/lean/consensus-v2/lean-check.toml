@@ -6,6 +6,8 @@ executables = ["consensus_v2_check"]
 
 # Gate 12: modeled sources include the TC release rule and bounded ancestry.
 [sources]
+"docs/architecture/finality.md" = "2edff6937561ee31ed39a97e8edbf77c22d0006377900bdac464edc09f013833"
+"docs/specs/mempool-and-ordering-v1.md" = "bd08e015ff82f4c5570c14641e903d0593148322cc75c73bc850f7c3e525ab48"
 "crates/node/src/consensus_v2_finality.rs" = "bf2820b994324b47e9843d08b8c02b56331d954e3bd1d13cceefd3c4aa728065"
 "crates/node/src/consensus_v2_store.rs" = "d7bb5aea98c70e19f27d15b66eb4f124df0b3fb1cd2dce5e1f649986cfd36df1"
 "crates/node/src/validator_signer.rs" = "3e1404261dfef435845d04174ec3b809e1bec5b6d60b5c242283261f1f6f489b"
