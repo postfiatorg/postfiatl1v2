@@ -1,3 +1,4 @@
+import PFSH02.Round34
 import Mathlib.Tactic
 
 /-!
@@ -9,23 +10,8 @@ with Lean 4 kernel-verified theorems over `ℕ` and `ℚ`.
 
 namespace PFSH02.Params
 
-/-- Reed–Solomon degree bound `D = 565`. -/
-def D : ℕ := 565
-
-/-- Evaluation domain size `n = |L| = 2^21 = 2,097,152`. -/
-def n : ℕ := 2 ^ 21
-
 /-- Greedy peeling list-size ceiling `L_max = ⌊√(2/ρ)⌋ = 86`. -/
 def L_max : ℕ := 86
-
-/-- Number of Round-34 opened columns `t = 52`. -/
-def t_open : ℕ := 52
-
-/-- Proof-of-work zero-bit difficulty `k_pow = 20`. -/
-def k_pow : ℕ := 20
-
-/-- Number of packed witness + mask polynomials batched in `F_lp`: `l = 164` (`165` polynomials). -/
-def l_batch : ℕ := 164
 
 /-- Total scalar circuit constraints `N_C = 2,192,844`. -/
 def N_C : ℕ := 2192844

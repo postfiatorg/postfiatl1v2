@@ -30,7 +30,7 @@ scripts/check-lean-formal-proofs
 ```
 
 To compare Rust and Lean, run
-`cargo test -p postfiat-execution --test lean_account_gov_v1_conformance -- --nocapture`.
+`cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_account_gov_v1_conformance -- --nocapture`.
 The test builds the opt-in account profile and starts with one appointed key.
 `account_gov_v1_check --trace FILE` compares guard edits, spending windows,
 epoch intervals, root sequences and signed direct deposits across retirement
@@ -52,12 +52,40 @@ projection. Rust verifies the direct deposit witness and commits its root sequen
   `CheckEverydaySpend`, `VerifyDepositWitness` (R1 wrap-boundary guard), and
   `VerifyDirectDeposit`, plus the structural invariant `AccountState.Valid`.
 - `AccountGovV1/Safety.lean` — machine-checked proofs of all safety invariants.
-- `AccountGovV1/Verify.lean` — `#print axioms` audit for every headline theorem.
+- `AccountGovV1/Verify.lean` — `#print axioms` audit for all 59 pinned theorems.
 - `Main.lean` — executable checks (`account_gov_v1_check`) exercising the full
   lifecycle, failure matrix, and invariant checker.
 
-## Core Proved Theorems
+## Transparent envelope correspondence
 
+[Transparent Transaction Envelope v1](../../../docs/specs/transparent-transaction-envelope.md#which-key-signs)
+§2 defines root and everyday signing roles. Its [§7 proof table](../../../docs/specs/transparent-transaction-envelope.md#lean-4-and-executable-checks)
+relies on the appointment, spend, validity and revocation results below.
+The model starts with a decoded envelope. It does not establish the byte
+encoding, signature algorithm, ordered fee claim or ledger commitment.
+
+## Theorem index
+
+[Verify.lean](AccountGovV1/Verify.lean) audits the following declarations
+in the `AccountGovV1` namespace. [Safety.lean](AccountGovV1/Safety.lean)
+contains the transition proofs. [Conformance.lean](AccountGovV1/Conformance.lean)
+proves `Conformance.accepted_trace_exact` for the finite trace.
+
+- **Root and action postconditions** (§2 and §7) include
+  `verifyRootEnvelope_ok_iff`, `applyAppointEverydayKey_ok`,
+  `applyRevokeEverydayKey_ok`, `applyEditFastPayGuard_ok`,
+  `applyCheckEverydaySpend_ok` (authority, exact next sequence and updated meter),
+  `applyVerifyDepositWitness_ok` and `applyVerifyDirectDeposit_ok`.
+- **Meter updates** use `spending_afterDebit_ok` and
+  `spending_afterDebit_preserves_limit`.
+- **History helpers** cover interval closure and ordering
+  (`closeTail_length`, `closeTail_append_singleton`, `closeTail_of_allClosed`,
+  `closeTail_allClosed_of_valid`, `allClosedBefore_mono`, `allBoundsBefore_mono`,
+  `allBoundsBefore_closeTail_append`, `epochNumbers_closeTail`,
+  `epochNumbers_append_singleton`, `keyEpoch_contains_shrink`, `mem_closeTail_cases`)
+  and uniqueness (`disjoint_closeTail`, `disjoint_append_singleton`,
+  `filter_eq_nil_of_all_false`, `disjoint_activeEpochsAt_le_one`,
+  `allClosed_openEpochs_nil`, `openEpochs_append_singleton_open`).
 - **State invariant preservation**: `initAccount_valid`, `step_preserves_valid`,
   `steps_preserves_valid`.
 - **Epoch monotonicity**: `epoch_monotone_step`, `epoch_monotone_steps`,
@@ -95,7 +123,8 @@ projection. Rust verifies the direct deposit witness and commits its root sequen
 ## Scope & Modeling Assumptions
 
 - **Hand-written model of Rust sources**: models the pinned Rust files in
-  `[sources]`: `crates/types/src/root_accounts.rs`,
+  `[sources]`, alongside the envelope spec and `crates/execution/src/verification.rs`
+  for verification reuse. These include `crates/types/src/root_accounts.rs`,
   `crates/types/src/root_accounts/address.rs`,
   `crates/types/src/root_accounts/deposit.rs`,
   `crates/types/src/account_owned_asset_types.rs`,

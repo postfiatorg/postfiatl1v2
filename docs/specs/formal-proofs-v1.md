@@ -8,40 +8,31 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-The source check covers **56 SHA-256 pins**. The five standalone packages
-account for 55 pins. The remaining pin binds PFSH02 to
-`docs/security/peel-binius-shielded-pq-payments.md`.
-Shared files count once per manifest that references them.
+The six `formal/lean/<suite>/lean-check.toml` manifests pin **756 theorem
+statements, 2,460 definitions and 94 source entries**. Shared files count
+once per manifest. The last row uses the separate Mathlib job.
 
-The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
-Their manifests match **600 theorems and 2,098 definitions**. All five
-executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
-Mathlib build has a separate job and its declarations are excluded from those
-totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
-
-| Suite | Theorem entries | Definition entries | Matching source pins | Example of the scope |
+| Suite | Theorems | Definitions | Source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 59 | 182 | 10/10 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
-| `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
-| `consensus-v2` | 191 | 452 | 8/8 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
-| `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 109 | 362 | 15/15 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
-| `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
-
-These proofs cover hand-written Lean models. Review changes in the referenced
-files against the modeled assumptions before updating a pin. The PFSH02
-source check covers its specification alone.
+| `account-gov-v1` | 59 | 182 | 12 | `applyCheckEverydaySpend_ok` requires the next sequence and updates the meter. |
+| `bridge-finality` | 127 | 724 | 33 | `solana_no_duplicate_deposit_credit` concerns modeled deposit replay. |
+| `consensus-v2` | 191 | 452 | 10 | `timeout_blocks_signing` excludes fresh signing through the timeout mark. |
+| `fastpay-v3` | 150 | 615 | 14 | `permanent_redemption` assumes a live funded claim and inclusion. |
+| `navcoin-vault` | 109 | 362 | 18 | `strict_price_split_bound` bounds split payouts at one price. |
+| `PFSH02` | 120 | 125 | 7 | `draw_in_domain` bounds each decoded Round 34 index. |
 
 ## Reproducing and interpreting the checks
 
 Run from the repository root. The first command checks all six suites without
-building Lean. For the other two, use Lean 4.20.0 and the pinned checker from
+building Lean. For proof checks, use Lean 4.20.0 and the pinned checker from
 `formal/lean/lean4checker.sha256` via `LEAN4CHECKER` or `PATH`.
 
 ```sh
 scripts/check-lean-formal-proofs --check-sources --strict-sources
 scripts/check-lean-formal-proofs --self-test
 scripts/check-lean-formal-proofs --strict-sources
+(cd formal/lean && lake exe cache get)
+scripts/check-lean-formal-proofs --pfsh02 --strict-sources
 ```
 
 In `scripts/check-lean-formal-proofs`, `check_source_drift` compares file bytes.
@@ -51,6 +42,11 @@ acceptance and examples. `check_pfsh02` has a separate Mathlib path. See
 `.github/workflows/lean-formal-verification.yml` for the actual jobs. A workflow
 definition cannot establish branch protection, successful execution or the
 results of an independent review.
+
+[Round 34 conformance](../../formal/lean/README.md#pfsh02-lean-4-formal-proofs)
+compares the PFSH03 sampler with a Lean decoder using the proved parameters.
+It covers a winning prefix and a failing prefix. General verifier correspondence
+and the proposed PFSH04 relation remain open.
 
 ## Executable consensus conformance
 

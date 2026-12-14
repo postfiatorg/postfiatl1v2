@@ -4,19 +4,27 @@ import AccountGovV1.StateMachine
 import AccountGovV1.Safety
 
 /-!
-# Axiom Audit (`#print axioms`)
+# Option D authorization audit
 
-Verifies that the headline theorems in `AccountGovV1` depend ONLY on Lean's
-standard foundational axioms (`propext`, `Classical.choice`, `Quot.sound`) —
-zero `sorryAx`, zero custom `axiom`, zero `Lean.ofReduceBool` / `Lean.trustCompiler`.
-(The repository gate `scripts/check-lean-formal-proofs` additionally audits all
-user theorems and all package declarations.)
+docs/specs/transparent-transaction-envelope.md §2 “Which key signs” and
+§7 “Lean 4 and executable checks” separate root controls from everyday
+spends. Check consent and independent keys on appointment, then current
+epoch, next sequence and meter on spend. Valid traces preserve disjoint
+epoch intervals. Revoked or mismatched epochs cannot authorize spending.
+
+Signature validity is an input. The first appointment here is ML-DSA-87.
+Guard edits and deposit witnesses extend the account projection, outside
+ordinary transfers. The trace starts after appointment and compares guard,
+meter and direct-deposit results, not envelope bytes or fee claims.
+
+The entries below audit public results. The repository checker also
+fingerprints private lemmas and restricts all declarations to the standard
+axioms `propext`, `Classical.choice` and `Quot.sound`.
 -/
 
 namespace AccountGovV1.Verify
 
 #print axioms AccountGovV1.Conformance.accepted_trace_exact
-
 
 -- Structural Invariant & History Preservation
 #print axioms AccountGovV1.initAccount_valid
@@ -61,5 +69,37 @@ namespace AccountGovV1.Verify
 #print axioms AccountGovV1.sequence_monotonicity_prevents_replay
 #print axioms AccountGovV1.root_address_binding_immutable_step
 #print axioms AccountGovV1.root_address_binding_immutable
+
+-- Epoch history helpers
+#print axioms AccountGovV1.closeTail_length
+#print axioms AccountGovV1.closeTail_append_singleton
+#print axioms AccountGovV1.closeTail_of_allClosed
+#print axioms AccountGovV1.allClosedBefore_mono
+#print axioms AccountGovV1.allBoundsBefore_mono
+#print axioms AccountGovV1.epochNumbers_closeTail
+#print axioms AccountGovV1.epochNumbers_append_singleton
+#print axioms AccountGovV1.keyEpoch_contains_shrink
+#print axioms AccountGovV1.mem_closeTail_cases
+#print axioms AccountGovV1.disjoint_closeTail
+#print axioms AccountGovV1.disjoint_append_singleton
+#print axioms AccountGovV1.filter_eq_nil_of_all_false
+#print axioms AccountGovV1.disjoint_activeEpochsAt_le_one
+#print axioms AccountGovV1.allClosed_openEpochs_nil
+#print axioms AccountGovV1.openEpochs_append_singleton_open
+#print axioms AccountGovV1.closeTail_allClosed_of_valid
+#print axioms AccountGovV1.allBoundsBefore_closeTail_append
+
+-- Root verification and action postconditions
+#print axioms AccountGovV1.verifyRootEnvelope_ok_iff
+#print axioms AccountGovV1.applyAppointEverydayKey_ok
+#print axioms AccountGovV1.applyRevokeEverydayKey_ok
+#print axioms AccountGovV1.applyEditFastPayGuard_ok
+#print axioms AccountGovV1.applyCheckEverydaySpend_ok
+#print axioms AccountGovV1.applyVerifyDepositWitness_ok
+#print axioms AccountGovV1.applyVerifyDirectDeposit_ok
+
+-- Meter postconditions
+#print axioms AccountGovV1.spending_afterDebit_ok
+#print axioms AccountGovV1.spending_afterDebit_preserves_limit
 
 end AccountGovV1.Verify
