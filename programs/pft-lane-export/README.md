@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `1e661b09ed325e28dda1ab1fe777ac1962b9916e07bb1c8f73cf0275623a91d7`
-- Verifying key: `0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7`
+- ELF sha256: `895b4a6c9f9f760289bf557d08d1ade6df533ac0125fec0cc77e2a44777d6129`
+- Verifying key: `0x000c3c40c03d2c6d543ed82fe6804313d86d74d31e5b4e0461bccfdd0ec84de9`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **14 December 2026 (`f3a371243`)**. #750 added `ranked_keys_hex` to `SolanaIngressSafety` in `postfiat-types` for governed Solana Mainnet VoteStateV4 anchors. [Run 49413998034](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49413998034) and [run 49420316130](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49420316130) produced four identical clean-tree builds and the same verifying key. No proof was generated. No verifier pins this key.
 
 - **13 December 2026 (`133bfde72`)**. Wave C changed linked types and Cobalt identity handling. [Run 49159351681](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49159351681) and [run 49159354392](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49159354392) produced four identical clean-tree builds and the same verifying key. No proof was generated. No verifier pins this key.
 
