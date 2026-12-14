@@ -8,14 +8,23 @@ is for a separately authorized maintenance window. Stop at any failed gate.
 ## 1. Admit the exact build
 
 * Chain `postfiat-testnet-1`, six validators, deployment ID `pq-testnet-1-r10`.
-  Source `06d7ee0fab31cfcd266ad10e34277943a849d2f1`. Require two clean
-  same-architecture builds with identical hashes and build reports. Use
-  `cargo build --release --locked -p postfiat-node --bin postfiat-node --features new-devnet-accounts`.
-* **Blocked today.** The [public workflow](../../.github/workflows/release-build.yml)
-  builds default features. That binary failed both genesis and checkpoint loading. It cannot attest the Testnet-1 binary. The publisher
-  must supply matching reviewed `v*` provenance and a threshold-signed v3
-  release manifest for the feature build. The deployment ID is not a public
-  tag. Do not rename a bundle, substitute the default binary or bypass
+  Require explicit release approval of a reviewed full commit containing the
+  [release workflow](../../.github/workflows/release-build.yml) and a protected
+  `v*` tag on that commit. The rehearsal used
+  `06d7ee0fab31cfcd266ad10e34277943a849d2f1`. Review the delta and repeat
+  qualification on the tagged bytes. Never use the deployment ID as the tag.
+* Accept only `postfiat-release-verified` from the successful tag push.
+  Verify [the complete bundle](../../docs/release-process.md#verify-build-provenance)
+  including `postfiat-node-testnet1-linux-x86_64` and
+  `build-manifest-testnet1-linux-x86_64.txt`. Require identical candidate and
+  rebuild bytes and records from the pinned Rust 1.95.0 container running
+  `cargo build --frozen --release -p postfiat-node --bin postfiat-node --features new-devnet-accounts`.
+  Default binaries fail Testnet-1 genesis and checkpoint loading.
+* Require a separate threshold-signed v3 manifest for the same tag, full
+  revision and chain. Pass the feature binary to `--binary-x86-64` and include
+  `new-devnet-accounts` in `--build-features`. Only x86_64 is admitted.
+  Stage those exact bytes as `postfiat-node` beside `release-manifest.json` and
+  the original `provenance.json`. Never bypass
   [candidate authentication](../../python/postfiat_ops/safe_rollout.py).
 * Require a [signed deployment stage](../../docs/runbooks/signed-deployment-manifest.md)
   for that same SHA-256, chain, genesis, topology, both circuits and all six
@@ -33,31 +42,44 @@ is for a separately authorized maintenance window. Stop at any failed gate.
 
 Run Bash from the reviewed checkout. Set `STAGE` to the absolute stage report,
 `INV` to the approved Vultr inventory, `E` to a new evidence directory,
-`VULTR_KEY` to the protected API key file, `SHA` to the approved feature digest
-and `TAG` to the authenticated public tag. Establish private localhost RPC
+`VULTR_KEY` to the protected API key file, `SHA` to the approved feature digest,
+`TAG` to the authenticated public tag, `REV` to its independently reviewed
+40-character commit and `RELEASE` to the complete verified artifact directory.
+Establish private localhost RPC
 tunnels in validator order on 46000–46005 first. Use Python with the pinned
 release dependencies and a GitHub CLI supporting attestation verification.
 
 ```bash
 set -euo pipefail
 umask 077
-: "${STAGE:?}" "${INV:?}" "${E:?}" "${VULTR_KEY:?}" "${SHA:?}" "${TAG:?}"
+: "${STAGE:?}" "${INV:?}" "${E:?}" "${VULTR_KEY:?}" "${SHA:?}" "${TAG:?}" "${REV:?}" "${RELEASE:?}"
+test "$(git rev-parse HEAD)" = "$REV"
+test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$REV"
 mkdir -m 700 "$E"
 STATE=$E/rollout.json
-REV=06d7ee0fab31cfcd266ad10e34277943a849d2f1
 RID=pq-testnet-1-r10
 ROOT=$(jq -er --arg id "$RID" 'select(.release_id==$id) | .rootfs_dir' "$STAGE")
 B=$ROOT/opt/postfiat/releases/$RID
 gh attestation verify --help >/dev/null
+scripts/verify-release-provenance "$RELEASE" --variant testnet1 --tag "$TAG" --commit "$REV" |
+  tee "$E/provenance.txt"
+cmp "$RELEASE/postfiat-node-testnet1-linux-x86_64" "$B/postfiat-node"
+cmp "$RELEASE/provenance.json" "$B/provenance.json"
 printf '%s  %s\n' "$SHA" "$B/postfiat-node" | sha256sum -c -
 scripts/verify-release-provenance "$B" --candidate "$B/postfiat-node" \
-  --arch linux-x86_64 --sha256 "$SHA" --tag "$TAG" --commit "$REV"
+  --variant testnet1 --arch linux-x86_64 --sha256 "$SHA" --tag "$TAG" --commit "$REV"
 scripts/verify-release --keyset-file /etc/postfiat/release-keyset.json \
   --manifest-file "$B/release-manifest.json" --binary-file "$B/postfiat-node" |
   tee "$E/admission.json" | jq -e --arg s "$SHA" --arg r "$REV" --arg t "$TAG" \
   '.verified and .binary_sha256==$s and .git_revision==$r and
-   .release_id==$t and .chain_id=="postfiat-testnet-1"'
-"$B/postfiat-node" release-build-info
+   .release_id==$t and .chain_id=="postfiat-testnet-1" and .architecture=="linux-x86_64"'
+jq -e --arg sums "$(sha256sum "$RELEASE/SHA256SUMS" | cut -d' ' -f1)" \
+  '.artifacts.checksums_sha256==$sums and (.build_features | index("new-devnet-accounts") != null)' \
+  "$B/release-manifest.json"
+"$B/postfiat-node" release-build-info | tee "$E/build-info.json" |
+  jq -e --arg s "$SHA" --arg r "$(git rev-parse --short=8 HEAD)" \
+  '.binary_sha256==$s and .build_git_revision==$r and .architecture=="linux-x86_64" and
+   .build_profile=="release" and .new_devnet_accounts==true'
 scripts/check-lean-formal-proofs --check-sources --strict-sources
 fleet_check() {
   PYTHONPATH=python python3 - "$INV" <<'PY'

@@ -391,6 +391,11 @@ pub struct UpgradeNodeStatusProbe {
     pub signer_double_sign_protection: Option<bool>,
 }
 
+// Select the subject from signed metadata even when the staged file is just "postfiat-node".
+fn is_testnet1_build(chain_id: &str, features: &[String]) -> bool {
+    chain_id == "postfiat-testnet-1" && features.iter().any(|f| f == "new-devnet-accounts")
+}
+
 pub trait UpgradeSystemHooks {
     fn verify_provenance(
         &self,
@@ -420,6 +425,9 @@ pub trait UpgradeSystemHooks {
             "--commit",
             &manifest.git_revision,
         ]);
+        if is_testnet1_build(&manifest.chain_id, &manifest.build_features) {
+            cmd.args(["--variant", "testnet1"]);
+        }
         if online {
             cmd.arg("--online");
         }
@@ -1006,9 +1014,16 @@ pub fn create_release_manifest_v3(
     };
     let binary = |path: &Path, arch: &str| -> Result<ReleaseBinaryArtifactV3, String> {
         let (binary_sha256, binary_size_bytes) = digest(path)?;
+        let variant = if arch == "linux-x86_64"
+            && is_testnet1_build(&inputs.chain_id, &inputs.build_features)
+        {
+            "testnet1-"
+        } else {
+            ""
+        };
         Ok(ReleaseBinaryArtifactV3 {
             binary_url: format!(
-                "{}/{}/postfiat-node-{arch}",
+                "{}/{}/postfiat-node-{variant}{arch}",
                 inputs.url_base, inputs.release_id
             ),
             binary_sha256,
@@ -4799,6 +4814,17 @@ mod tests {
         assert_eq!(
             manifest.artifacts.linux_x86_64.binary_url,
             "https://releases.postfiat.org/v0.4.0-testnet/postfiat-node-linux-x86_64"
+        );
+        let mut testnet = inputs.clone();
+        testnet.build_features.push("new-devnet-accounts".into());
+        let feature = create_release_manifest_v3(&testnet, &fixture.keyset).unwrap();
+        assert_eq!(
+            feature.artifacts.linux_x86_64.binary_url,
+            "https://releases.postfiat.org/v0.4.0-testnet/postfiat-node-testnet1-linux-x86_64"
+        );
+        assert_eq!(
+            feature.artifacts.linux_aarch64.binary_url,
+            manifest.artifacts.linux_aarch64.binary_url
         );
         assert_eq!(
             manifest.artifacts.linux_x86_64.binary_sha256,

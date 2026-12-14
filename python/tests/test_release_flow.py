@@ -8,6 +8,7 @@ manifest does not name is refused.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,37 @@ def node_binary() -> str:
 
 
 class ReleaseFlow(unittest.TestCase):
+    def test_assembly_requires_the_complete_testnet1_pair_and_correct_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory)
+            command = [str(REPO / "scripts/release-assemble"), directory]
+            x86 = b"\x7fELF\x02\x01" + bytes(12) + (62).to_bytes(2, "little")
+            arm = x86[:18] + (183).to_bytes(2, "little")
+            (release / "postfiat-node-linux-x86_64").write_bytes(x86)
+            (release / "postfiat-node-linux-aarch64").write_bytes(arm)
+            binary = release / "postfiat-node-testnet1-linux-x86_64"
+            record = release / "build-manifest-testnet1-linux-x86_64.txt"
+            record.write_text("features=new-devnet-accounts\n")
+            binary.write_bytes(x86 + b"feature")
+            for missing in (record, binary):
+                original = missing.read_bytes()
+                missing.unlink()
+                refused = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn(missing.name, refused.stderr)
+                self.assertFalse((release / "SHA256SUMS").exists())
+                missing.write_bytes(original)
+            binary.write_bytes(arm)
+            refused = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("built for ELF machine 183", refused.stderr)
+            binary.write_bytes(x86 + b"feature")
+            subprocess.run(command, check=True, capture_output=True)
+            names = sorted([binary.name, record.name, "postfiat-node-linux-x86_64", "postfiat-node-linux-aarch64",
+                            "postfiat-units.tar", "postfiat-docker-profiles.tar", "postfiat-cargo-sbom.cdx.json"])
+            expected = "".join(f"{hashlib.sha256((release / n).read_bytes()).hexdigest()}  {n}\n" for n in names)
+            self.assertEqual((release / "SHA256SUMS").read_text(), expected)
+
     def test_keys_manifest_two_signatures_and_the_pre_start_check(self) -> None:
         node = node_binary()
 

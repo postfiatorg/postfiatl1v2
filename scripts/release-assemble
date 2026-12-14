@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Assemble the directory of a public release around the two node binaries.
+"""Assemble the directory of a public release around the node binaries.
 
   scripts/release-assemble RELEASE_DIR
 
 RELEASE_DIR already holds `postfiat-node-linux-x86_64` and
-`postfiat-node-linux-aarch64`. This adds, deterministically (same commit, same
-bytes):
+`postfiat-node-linux-aarch64`. Current releases also supply the inseparable
+pair `postfiat-node-testnet1-linux-x86_64` and
+`build-manifest-testnet1-linux-x86_64.txt`. This adds deterministically:
 
   postfiat-units.tar            the packaged systemd units and their guides
   postfiat-docker-profiles.tar  the Docker profiles (empty until an image is published)
   postfiat-cargo-sbom.cdx.json  the CycloneDX SBOM of the locked dependencies
-  SHA256SUMS                    over every file above and the two binaries
+  SHA256SUMS                    over the files above, binaries and Testnet-1 build record
 
 It signs nothing. The release lead then runs `postfiat-node
 release-manifest-create` on this directory, and two release signers sign.
@@ -26,7 +27,8 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARIES = ("postfiat-node-linux-x86_64", "postfiat-node-linux-aarch64")
+TESTNET1_BINARY = "postfiat-node-testnet1-linux-x86_64"
+TESTNET1_MANIFEST = "build-manifest-testnet1-linux-x86_64.txt"
 UNIT_SOURCES = ("ops/validator-rpc", "ops/validator-uptime-observer", "systemd")
 OBSERVER_SCRIPTS = ("scripts/validator-uptime-observer.py", "scripts/validator_uptime_contract.py")
 
@@ -72,15 +74,23 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     release = Path(sys.argv[1]).resolve()
-    missing = [name for name in BINARIES if not (release / name).is_file()]
+    machines = ELF_MACHINE.copy()
+    inputs = list(machines)
+    # Keep the original assembly format for two-binary release directories.
+    if any((release / name).exists() or (release / name).is_symlink()
+           for name in (TESTNET1_BINARY, TESTNET1_MANIFEST)):
+        machines[TESTNET1_BINARY] = 62
+        inputs.extend((TESTNET1_BINARY, TESTNET1_MANIFEST))
+    missing = [name for name in inputs if not (release / name).is_file() or (release / name).is_symlink()]
     if missing:
         print(f"release-assemble: missing in {release}: {', '.join(missing)}", file=sys.stderr)
         return 1
     # A file name is not an architecture. Each binary must be a 64-bit
     # little-endian ELF executable for the machine its name says, or a signed
     # release could carry a node its operators cannot start.
-    for name, machine in ELF_MACHINE.items():
-        problem = elf_problem((release / name).read_bytes()[:20], machine)
+    for name, machine in machines.items():
+        with (release / name).open("rb") as binary:
+            problem = elf_problem(binary.read(20), machine)
         if problem:
             print(f"release-assemble: {name}: {problem}", file=sys.stderr)
             return 1
@@ -88,7 +98,7 @@ def main() -> int:
     deterministic_tar(release / "postfiat-units.tar", units)
     deterministic_tar(release / "postfiat-docker-profiles.tar", [])
     subprocess.check_call([str(ROOT / "scripts/generate-cargo-sbom"), str(release / "postfiat-cargo-sbom.cdx.json")])
-    names = sorted([*BINARIES, "postfiat-units.tar", "postfiat-docker-profiles.tar", "postfiat-cargo-sbom.cdx.json"])
+    names = sorted([*inputs, "postfiat-units.tar", "postfiat-docker-profiles.tar", "postfiat-cargo-sbom.cdx.json"])
     lines = [f"{hashlib.sha256((release / name).read_bytes()).hexdigest()}  {name}\n" for name in names]
     (release / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
     sys.stdout.write("".join(lines))
