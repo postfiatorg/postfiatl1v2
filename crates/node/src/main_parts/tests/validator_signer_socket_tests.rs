@@ -4,7 +4,7 @@ mod validator_signer_socket_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// The signer refuses guard state below a directory another user could
-    /// replace (`validator_signer_state_permissions`), so the four tests that
+    /// replace (`validator_signer_state_permissions`), so the tests that
     /// start it are ignored by default and need a `TMPDIR` no other user can
     /// write through. Run them with `-- --ignored` (CI does); under an unsafe
     /// `TMPDIR` they fail saying so rather than pass without running.
@@ -516,6 +516,73 @@ mod validator_signer_socket_tests {
             .expect_err("a signer with another key must be refused");
         assert!(error.contains("validator_signer_key_mismatch"), "{error}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_round_refuses_the_signer_socket_with_either_key_file() {
+        for flag in ["--key-file", "--proposal-key-file"] {
+            let error = run_cli(
+                [
+                    "transport-peer-certified-batch-round",
+                    "--finality-signer-socket",
+                    "/nonexistent/signer.sock",
+                    flag,
+                    "/nonexistent/validator_keys.json",
+                ]
+                .map(String::from)
+                .to_vec(),
+            )
+            .expect_err("socket and file signers conflict");
+            assert!(
+                error.starts_with("validator_signer_flags_conflict"),
+                "{flag}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the signer, which needs a TMPDIR no other user can write; run with --ignored"]
+    fn batch_round_accepts_the_signer_socket_without_key_files() {
+        // Socket mode permanently disables file signing in the calling process.
+        const CHILD_ROOT: &str = "POSTFIAT_BATCH_ROUND_TEST_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let run = |socket: &str| {
+                run_cli(vec![
+                    "transport-peer-certified-batch-round".into(),
+                    "--data-dir".into(),
+                    root.join("node").display().to_string(),
+                    "--finality-signer-socket".into(),
+                    root.join(socket).display().to_string(),
+                    "--topology".into(),
+                    "topology.json".into(),
+                    "--batch-file".into(),
+                    "batch.json".into(),
+                ])
+                .expect_err("omit --artifact-dir to stop before running a round")
+            };
+            let refused = run("missing.sock");
+            assert!(refused.contains("validator_signer_unreachable"), "{refused}");
+            assert_eq!(run("signer/batch.sock"), "missing --artifact-dir");
+            assert!(std::env::var_os(postfiat_node::VALIDATOR_SIGNER_SOCKET_MODE_ENV).is_some());
+            return;
+        }
+
+        let root = signer_root("batch");
+        let (key_file, _) = chain_with_key_moved_out(&root);
+        start_signer(&key_file, &root.join("signer/batch.sock"), Some(1));
+        let result = process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                thread::current().name().expect("test name"),
+                "--ignored",
+            ])
+            .env(CHILD_ROOT, &root)
+            .env("POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS", "0")
+            .status()
+            .expect("run batch round in socket mode");
+        let _ = fs::remove_dir_all(root);
+        assert!(result.success());
     }
 
     #[test]

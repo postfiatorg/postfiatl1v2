@@ -634,16 +634,48 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "transport-peer-certified-batch-round" => {
+            let signer_socket = flag_value(flags, "--finality-signer-socket").map(PathBuf::from);
+            if signer_socket.is_some()
+                && (flag_present(flags, "--key-file")
+                    || flag_present(flags, "--proposal-key-file"))
+            {
+                return Err("validator_signer_flags_conflict: --finality-signer-socket replaces --key-file and --proposal-key-file".to_string());
+            }
             let data_dir =
                 PathBuf::from(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+            let _signer_registration = match &signer_socket {
+                Some(socket) => {
+                    postfiat_node::enter_validator_signer_socket_mode();
+                    let local_status = status(NodeOptions {
+                        data_dir: data_dir.clone(),
+                    })
+                    .map_err(|error| format!("transport batch round status failed: {error}"))?;
+                    Some(
+                        postfiat_node::register_validator_signer_socket(
+                            socket,
+                            &data_dir,
+                            &local_status.node_id,
+                            postfiat_node::validator_signer_client_deadline(),
+                            postfiat_node::validator_signer_register_patience(),
+                        )
+                        .map_err(|error| format!("transport batch round signer refused: {error}"))?,
+                    )
+                }
+                None => None,
+            };
             let topology_file = flag_value(flags, "--topology").ok_or("missing --topology")?;
             let batch_kind = flag_value(flags, "--batch-kind").map(str::to_string);
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file =
-                PathBuf::from(flag_value(flags, "--key-file").ok_or("missing --key-file")?);
-            let proposal_key_file = flag_value(flags, "--proposal-key-file")
-                .map(PathBuf::from)
-                .or_else(|| Some(key_file.clone()));
+            let key_file = match &signer_socket {
+                Some(socket) => socket.clone(),
+                None => PathBuf::from(flag_value(flags, "--key-file").ok_or("missing --key-file")?),
+            };
+            let proposal_key_file = match &signer_socket {
+                Some(socket) => Some(socket.clone()),
+                None => flag_value(flags, "--proposal-key-file")
+                    .map(PathBuf::from)
+                    .or_else(|| Some(key_file.clone())),
+            };
             let require_local_proposer = flag_present(flags, "--require-local-proposer");
             let require_signed_proposal = !flag_present(flags, "--allow-unsigned-proposal");
             let allow_peer_failures = flag_present(flags, "--allow-peer-failures");
