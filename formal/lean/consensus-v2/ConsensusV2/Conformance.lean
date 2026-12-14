@@ -5,6 +5,10 @@ Executable differential oracle for the node integration test. One height, four v
 two distinct block references, one prepare QC. The committee and signatures are checked
 by Rust. The IDs below name those verified inputs. No Rust decision or post-state is
 used to compute a subsequent step.
+
+The lone-lock case in docs/architecture/finality.md distinguishes permission
+to prepare a new block from a lock reset. The trace compares the recovered
+lock as well as the vote decision so a successful Prepare alone cannot pass.
 -/
 namespace ConsensusV2.Conformance
 

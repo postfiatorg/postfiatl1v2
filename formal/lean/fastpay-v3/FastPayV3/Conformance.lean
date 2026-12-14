@@ -2,7 +2,10 @@ import FastPayV3.Pruning
 
 /-! Independent replay for crates/execution/tests/lean_fastpay_v3_conformance.rs.
 IDs name the signed fixture bodies checked by Rust. Only the final comparison
-reads Rust rows. The model runs the same history under three activation heights. -/
+reads Rust rows. The model runs the same history under three activation heights.
+
+See the FastPay trace in docs/specs/formal-proofs-v1.md. A reveal refusal
+is observable even when subsequent recovery leads to the same balance. -/
 namespace FastPayV3.Conformance
 
 def ctx : VerificationContext :=
