@@ -1,6 +1,9 @@
 # Validator Service and Signer Specification v1
 
-**Source baseline** · `postfiatl1v2` public/main at `db159c4e1`. All Rust paths and line numbers refer to this tree. Tests identify reproducible checks. This review establishes source behavior only. It makes no inference about live hosts, enabled features, key custody, or a previous test or review score.
+**Source revision** `4c467cf3f`. Historical line references use
+`db159c4e1`. Named functions in §§3, 4 and 7 identify the current voting,
+transport and recovery paths. Tests below are reproducible checks. Fleet
+settings, enabled features and key custody require operator evidence.
 
 1. **Who decides.** The validator reconstructs proposals, checks the parent and certificates, and persists its voting decisions. Consensus v2 commits a named block on a precommit quorum after prepare. Six members need five votes. See R3–R4 and R13–R18.
 2. **Who signs.** In socket mode a separate local process holds the private keys. It checks the caller, message context, canonical round and durable reservations. It can prevent a conflicting signature in the same slot even after restart. It cannot validate the block or independently decide whether a later view unlocks it. See R19–R29.
@@ -46,7 +49,7 @@ Shared rules include leader selection, quorum, deterministic proposal checks, ce
 
 | # | Rule | Enforced by | Named test |
 | --- | --- | --- | --- |
-| R13 | **Proposer.** Check delivery of prior certified work, parent, leadership, spent view and required re-proposal before signing. Start local prepare alongside remote requests. In default early mode collect quorum minus one remote prepares. Ask preparing peers for precommits, including eligible late responders. Assemble the commit, attempt durable enqueue for selected targets, then apply locally. Failed enqueue is reported per peer. Local apply failure triggers direct delivery attempts (§6). | `crates/node/src/block_finality.rs:5728-5782`, `crates/node/src/validator_loop.rs:2633-2659`, `crates/node/src/validator_loop.rs:3365`, `crates/node/src/transport_runtime.rs:7209-7217`, `crates/node/src/transport_runtime.rs:7263-7303`, `crates/node/src/transport_runtime.rs:7338-7395`, `crates/node/src/transport_runtime.rs:7475-7540`, `crates/node/src/transport_runtime.rs:7550-7560`, `crates/node/src/transport_runtime.rs:7685-7710`, `crates/node/src/transport_runtime.rs:7910-7971`, `crates/node/src/transport_runtime.rs:8037-8134` | `a_peer_still_preparing_is_asked_for_its_precommit_once_its_prepare_vote_lands` `crates/node/src/main_parts/tests/transport_batch_payload_tests.rs:3703` |
+| R13 | **Proposer.** Check delivery of prior certified work, parent, leadership, spent view and required re-proposal before signing. Start local prepare alongside remote requests. In default early mode collect quorum minus one remote prepares. Request precommits from accepted prepare voters, adding valid late responders while time remains (§7.1). Assemble the commit, attempt durable enqueue for selected targets, then apply locally. Failed enqueue is reported per peer. Local apply failure triggers direct delivery attempts (§6). | `crates/node/src/block_finality.rs:5728-5782`, `crates/node/src/validator_loop.rs:2633-2659`, `crates/node/src/validator_loop.rs:3365`, `crates/node/src/transport_runtime.rs:7209-7217`, `crates/node/src/transport_runtime.rs:7263-7303`, `crates/node/src/transport_runtime.rs:7338-7395`, `crates/node/src/transport_runtime.rs:7475-7540`, `crates/node/src/transport_runtime.rs:7550-7560`, `crates/node/src/transport_runtime.rs:7685-7710`, `crates/node/src/transport_runtime.rs:7910-7971`, `crates/node/src/transport_runtime.rs:8037-8134` | `a_peer_still_preparing_is_asked_for_its_precommit_once_its_prepare_vote_lands` `crates/node/src/main_parts/tests/transport_batch_payload_tests.rs:3703` |
 | R14 | **Voter.** Check destination, sender, signed-proposal policy, batch budget and heartbeat timing. Reconstruct the prepare target from local execution. Legacy voting signs a block vote and reuses that record at precommit. Profile voting reserves the proposal hash and uses v2 votes directly. A profile precommit can reuse a matching prepare lock under §6. Both routes still require v2 authorization when active. | `crates/node/src/transport_runtime.rs:4363-4408`, `crates/node/src/transport_runtime.rs:4415-4482`, `crates/node/src/transport_runtime.rs:4547-4649`, `crates/node/src/transport_runtime.rs:4653-4731`, `crates/node/src/block_finality.rs:3027-3045`, `crates/node/src/block_finality.rs:4831-4910` | `profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_missed` `crates/node/tests/wave4b_consensus_round_hotpath.rs:142` |
 | R15 | **Lock and commit.** A different block needs a strictly higher prepare QC for that block or a verified precommit TC for the immediately preceding view at this height whose maximum reported prepare round is below the lock. If every report is empty, the maximum is below any lock. R9 still fixes the proposal to the selected QC when present. Precommit requires a verified non-nil prepare QC at the current height. A lower lock round or a different block at equal rank fails. The node stores the verified QC before writing safety state that locks it and before signing. Only a non-nil precommit QC commits. Verify the proposal, both QCs and required view-change evidence together. | `crates/ordering_fast/src/consensus_v2.rs:1185-1264`, `crates/ordering_fast/src/consensus_v2.rs:1266-1324`, `crates/ordering_fast/src/consensus_v2.rs:1326-1402`, `crates/node/src/consensus_v2_store.rs:312-336`, `crates/node/src/consensus_v2_finality.rs:577-624` | `lone_lock_recovers_on_timeout_quorum_and_commits_after_restart` in `crates/node/src/consensus_v2_delayed_certificate_tests.rs` and `signed_timeout_cannot_hide_a_precommit_or_manufacture_an_unlock` in `crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs` |
 | R49 | **CompactVoteSet (#547).** At and after `compact_vote_activation_height`, pack individual signatures with committee positions and scheme tags. Reject the wrong format, slot, committee, quorum or suite before counting votes. Resolve the committee for the signed height. Profile block certificates reference the compact precommit QC by ID and ordered positions. The signed votes appear once in the commit. A new compact TC with multiple distinct high QC references uses the bounded format in §7.1. | `crates/types/src/compact_vote.rs:177-194`, `crates/types/src/compact_vote.rs:613-630`, `crates/ordering_fast/src/consensus_v2/compact.rs:15-59`, `crates/ordering_fast/src/consensus_v2.rs:765-839`, `crates/node/src/consensus_artifacts_compact.rs:39-85`, `crates/node/src/consensus_artifacts_compact.rs:215-236`, `crates/node/src/consensus_artifacts_compact.rs:323-359` | `profile_compact_quorum_uses_tagged_votes_from_the_selected_roster` `crates/ordering_fast/src/consensus_v2/tests.rs:1490` |
@@ -90,7 +93,7 @@ Shared rules include leader selection, quorum, deterministic proposal checks, ce
 | # | Rule | Enforced by | Named test |
 | --- | --- | --- | --- |
 | R34 | **Connections.** Admit up to 256 handlers, 240 for topology addresses and 16 for others. A topology address gets its proportional share capped at 32 per member. Other addresses get at most four each. Send a best-effort rejection on overflow. Ordinary idle waits use the lesser of 60 s and the configured request timeout. Confirmed sessions use §6. | `crates/node/src/main_parts/cli_dispatch.rs:354-370`, `crates/node/src/transport_runtime.rs:1466-1516`, `crates/node/src/transport_runtime.rs:1837-1849`, `crates/node/src/transport_runtime.rs:2084-2108`, `crates/node/src/transport_runtime.rs:2209-2235` | `connection_past_the_open_cap_is_refused_by_the_accept_loop` `crates/node/src/transport_runtime_tests.rs:1556` |
-| R35 | **Request slots.** Up to 16 requests at once, 14 for topology addresses and two for others with at most one per other address. Waiting for the first byte consumes no request slot. Frame permits bound reads separately. The production connection limit is 4,096 requests. A smaller pass budget can reduce concurrency. | `crates/node/src/main_parts/cli_dispatch.rs:347`, `crates/node/src/main_parts/cli_dispatch.rs:402`, `crates/node/src/transport_runtime.rs:1386-1416`, `crates/node/src/transport_runtime.rs:2084-2108`, `crates/node/src/transport_runtime.rs:2357-2363`, `crates/node/src/transport_runtime.rs:2556-2602`, `crates/node/src/transport_runtime.rs:2637-2661`, `crates/node/src/transport_runtime.rs:2692` | `idle_open_connections_leave_request_slots_free` `crates/node/src/transport_runtime_tests.rs:1148` `refusals_before_the_handler_count_toward_the_request_limit` `crates/node/src/transport_runtime_tests.rs:4243` |
+| R35 | **Request slots.** Up to 16 ordinary requests at once, 14 for topology addresses and two for others with at most one per other address. Waiting for the first byte consumes no request slot. Frame permits bound reads separately. After the read, timeouts and batch pulls have separate priority slots (§4.6). The production connection limit is 4,096 requests. A smaller pass budget can reduce concurrency. | `crates/node/src/main_parts/cli_dispatch.rs:347`, `crates/node/src/main_parts/cli_dispatch.rs:402`, `crates/node/src/transport_runtime.rs:1386-1416`, `crates/node/src/transport_runtime.rs:2084-2108`, `crates/node/src/transport_runtime.rs:2357-2363`, `crates/node/src/transport_runtime.rs:2556-2602`, `crates/node/src/transport_runtime.rs:2637-2661`, `crates/node/src/transport_runtime.rs:2692` | `idle_open_connections_leave_request_slots_free` `crates/node/src/transport_runtime_tests.rs:1148` `refusals_before_the_handler_count_toward_the_request_limit` `crates/node/src/transport_runtime_tests.rs:4243` |
 | R36 | **Frames.** Ordinary transport uses newline-delimited JSON. The base limit is 4 MiB, the profile limit 128 MiB. A sealed record has a separate encoded wire allowance for the tag and base64. The listener caps the frame read budget at 10 s. The answer deadline includes a 10 s hard cap and 1 s progress window. | `crates/node/src/lib.rs:326`, `crates/types/src/validator_profile.rs:13-16`, `crates/node/src/transport_protocol.rs:1152-1162`, `crates/node/src/transport_protocol.rs:1301-1346`, `crates/node/src/transport_session.rs:315-317`, `crates/node/src/transport_runtime.rs:2064-2074`, `crates/node/src/transport_runtime.rs:2116-2120`, `crates/node/src/transport_runtime.rs:2605-2611`, `crates/node/src/main_parts/cli_dispatch.rs:390-392` | `one_deadline_bounds_the_whole_read_of_a_request` `crates/node/src/transport_runtime_tests.rs:1785` `one_deadline_bounds_the_whole_write_of_an_answer` `crates/node/src/transport_runtime_tests.rs:2225` |
 | R37 | **Sender.** Bind to a controlled address. Ordinary validator envelopes use legacy vote-key authentication or profile link authentication. A session request binds the sender to the authenticated peer. Session authentication leaves the consensus votes independently signed. Catch-up has a separate history-reader path. | `crates/node/src/transport_runtime.rs:1350-1351`, `crates/node/src/transport_protocol.rs:3202-3247`, `crates/node/src/transport_protocol.rs:557-610`, `crates/node/src/transport_protocol.rs:734-795`, `crates/node/src/transport_runtime.rs:686-709`, `crates/node/src/transport_runtime.rs:4367-4382` | `plaintext_transport_bind_guard_allows_only_private_hosts_by_default` `crates/node/src/main_parts/tests/transport_batch_payload_tests.rs:5950` `a_forged_v2_hello_is_refused` `crates/node/src/transport_runtime_tests.rs:5158` |
 | R38 | **Session reuse.** A hello alone leaves the ordinary idle limit in force. Only opening a sealed block-vote request, batch or late-vote relay enables the two-hour listener idle limit. The outbound pool checks age (one hour), request count and stream closure separately. See §6 for hello versions and relay policy. | `crates/node/src/main_parts/cli_dispatch.rs:359-370`, `crates/node/src/transport_runtime.rs:2553-2580`, `crates/node/src/transport_runtime.rs:2667-2678`, `crates/node/src/transport_runtime.rs:5812-5835`, `crates/node/src/transport_runtime.rs:5894-5901` | `validator_session_hello_without_a_request_closes_at_the_idle_limit` `crates/node/src/transport_runtime_tests.rs:3580` `the_session_lifetime_closes_and_reopens_the_session` `crates/node/src/transport_runtime_tests.rs:3842` |
@@ -137,6 +140,33 @@ For a **fresh** v2 authorization at round r, let P, C and T be the latest prepar
 On entering a height the loop starts at view zero, searches `timeouts/h<height>/v<view>/` for local and received certificates, and tries the highest view first. It checks the path's height and view against the contents and verifies the certificate before adoption and relay. An invalid file does not prevent trying a lower one. This recovers a view from evidence without resetting signer marks (#662, `fbbf809df`, `crates/node/src/validator_loop.rs:1796-1831`, `crates/node/src/validator_loop.rs:1842-1901`, `crates/node/src/validator_loop.rs:2298-2343`).
 
 The loop reconciles its tip sidecar against storage at startup and after a round. An ambiguous-storage timeout refusal triggers another reconciliation. RPC confirmation periodically probes the transaction even when the sidecar is unchanged (#595, `68b38fe6a`, `crates/node/src/validator_loop.rs:1393-1417`, `crates/node/src/validator_loop.rs:2389-2406`, `crates/node/src/validator_loop.rs:2661-2664`, `crates/node/src/validator_loop.rs:3154-3179`). Neither recovery path changes the step budget in R25.
+
+#### Recovering the required batch
+
+A TC can identify the only permitted block without carrying its transactions.
+The v2 coordinator retains the proposal and batch. The remote prepare path
+in `transport_runtime.rs` calls `batch_pull::retain` after producing the
+vote and before releasing it. A failed retention step can therefore leave
+a local signing record even though the leader received no vote.
+
+If the normal reproposal search fails, `validator_loop/batch_pull.rs`
+implements the following recovery path in `recover`, `receive` and `check`.
+
+1. Look for a retained copy under the elected high QC's height and payload
+   commitment. For network recovery, resolve that exact QC from carried or
+   stored evidence. Require its reconstructed reference to match.
+2. Query its other voters in sequence. The total time budget is half the
+   timeout for the certified view, clamped to 1–60,000 ms. Divide remaining
+   time by remaining peers and clamp each allowance to 1–3,000 ms.
+3. Check the response topic, topology, endpoints, authentication, request
+   ID and digest. Reconstruct the canonical batch for its kind. Require the
+   height, frame limit, payload hash and proposal commitment to agree.
+4. Write the recovered batch to `recovered.json` in the round directory.
+   Failure to recover the required block leaves the proposer unable to sign
+   a substitute. A valid certificate alone cannot ensure availability.
+
+See `wc1_signed_pull_survives_endpoint_change_and_rejects_tampering` in
+`crates/node/src/validator_loop_tests.rs`.
 
 ### 3.3 One transfer through a six-member view
 
@@ -211,7 +241,14 @@ View changes consume steps even on a slow chain. Spending the entire allowance c
 | Each validator on its own address, 100 validators | 2 | 1 |
 | An address that is not in the topology | 4 | 1 |
 
-Topology addresses share 14 slots and 240 connections. Other addresses share 2 slots and 16 connections. A smaller pass limit can reduce available request slots, and R34 and R38 give the two idle policies.
+Topology addresses share 14 ordinary slots and 240 connections. Other addresses share 2 ordinary slots and 16 connections. A smaller pass limit can reduce available request slots, and R34 and R38 give the two idle policies.
+
+After a bounded frame read, `priority_lane` selects timeout traffic (0)
+or batch pulls (1). Each address group has two processing permits per
+priority class. These requests bypass the ordinary per-address processing
+permit. Connection, frame and authentication checks still apply. Saturating
+the ordinary queue alone cannot consume the dedicated permits. Saturating
+the connection or frame budget can still delay both classes.
 
 ### 4.7 Free disk an upgrade needs
 
@@ -271,7 +308,17 @@ The comparisons below explain the engineering trade-offs for an authority-valida
 
 **Two phases and view change.** [Yin et al., HotStuff, PODC 2019](https://arxiv.org/pdf/1803.05069) use three voting phases in Basic HotStuff to support responsive leader replacement. Post Fiat stops at Prepare and Precommit (R13–R15). For non-aggregated ML-DSA-65 or ML-DSA-87, another leader-driven phase would put another WAN round trip and a quorum of signature checks on the normal path. CompactVoteSet (#547) reduces repeated metadata while retaining each signature and verification (`crates/ordering_fast/src/consensus_v2.rs:782-835`). The cost moves to failed views. Timers, including the extra interval after preparing, and delivery of usable evidence can determine progress (R8).
 
-The collector verifies a quorum of distinct timeout signers for one domain, height, view and phase and resolves each reported prepare QC. At the configured merge height, `MergeSameBlock` (#367, `0bbd1d07f`) chooses the smallest certificate ID among maximum-rank references to the same block and refuses conflicting blocks at that rank. Before activation the strict rule applies. The next leader must carry the selected block when one exists (R9).
+**Timeout phase.** The service always emits a v2 timeout for
+`ConsensusV2Phase::Precommit`. This holds even for a member that never
+prepared. The phase labels the round being abandoned and says nothing
+about whether that member precommitted. See `create_consensus_v2_timeout_vote`
+in `consensus_v2_finality.rs` and the call to `certify_consensus_v2_timeouts`
+in `block_finality.rs`. The collector requires distinct signers for one
+domain, height, view and phase. A prepare-phase report cannot fill a
+missing precommit-phase timeout slot. R18 and the verified high QC
+determine what a signer may report.
+
+**Selection.** At the configured merge height, `MergeSameBlock` (#367, `0bbd1d07f`) chooses the smallest certificate ID among maximum-rank references to the same block and refuses conflicting blocks at that rank. Before activation the strict rule applies. The next leader must carry the selected block when one exists (R9).
 
 **Why the exception is safe.** A precommit quorum and a timeout quorum at or after it share an honest signer. That signer cannot precommit after timing out at the same or a later view. If it precommitted first, R18 forces its timeout report to cover that round. A verified maximum below the lock therefore excludes a commit at the lock round. For an earlier commit, the same argument forces selection of a QC at or above the committed round. Same-view uniqueness and induction over later views preserve the committed block. The exception authorizes only the prepare bound to that TC. The node retains its durable lock until a newer precommit replaces it. This rule assumes honest node authorization and durable state. Delivery and timers still affect liveness.
 
@@ -279,9 +326,31 @@ The collector verifies a quorum of distinct timeout signers for one domain, heig
 
 **Where the lock lives.** Keeping execution and QC verification in the node limits the code that needs private-key access. The node combines proposal locks, storage checks and `locked_qc` (`crates/node/src/vote_locks.rs:158-209`, `crates/node/src/storage_vote_guard.rs:15-183`, `crates/ordering_fast/src/consensus_v2.rs:1222-1246`). Atomic abort (#666) protects phase order in both processes. It leaves a trust assumption on node authorization for block agreement and cross-view unlocks (§3.1).
 
-**Early quorum.** With six validators the leader plus four peers suffice. If one of those four withholds precommit, the remaining three peers plus leader are one short. A fifth peer's valid late prepare can still trigger a precommit request before the phase ends. If no substitute arrives, the phase can end out of reach or expire. This trades waiting for the slowest member against the risk of another view (`crates/node/src/transport_runtime.rs:6525-6587`, `crates/node/src/transport_runtime.rs:6622-6667`, `crates/node/src/main_parts/tests/transport_batch_payload_tests.rs:3703`).
+**Early quorum.** In a six-member committee let the leader and A–D
+form a prepare QC. The leader asks A–D for precommits. If D withholds,
+the leader plus A–C have four votes. A valid late prepare from E can
+trigger a request to E even though the QC is already formed. E's valid
+precommit can supply vote five. Losing E's prepare reply can still stall
+the view. There is no unconditional broadcast of the QC to every member.
 
-**Timeout traffic.** Any collecting validator can form and relay a TC. This avoids dependence on one collector at the cost of up to `n(n−1)` directed sends for one all-member broadcast wave, before retries and relays. Queues can drop work (R11, `crates/node/src/validator_loop.rs:1205-1235`, `crates/node/src/validator_loop.rs:2202-2230`, `crates/node/src/validator_loop.rs:2326-2332`, `crates/node/src/validator_loop.rs:2425-2441`). Wave 4A/4B reduce local work. The persistent sessions in §6.2 amortize setup for votes, batches and optional attendance. Timeout gossip still signs an envelope, dials and closes separately (`crates/node/src/validator_loop.rs:440-501`).
+`collect_consensus_v2_precommit_votes` in `transport_runtime.rs` stops at quorum, on its
+deadline, on worker disconnection or when `counted + possible < quorum`.
+A retryable vote refusal shows that the peer responded and resets the
+connection failure count. Connection failures back off exponentially via
+`peer_retry_ms`. A phase deadline still limits the wait. See
+`a_peer_still_preparing_is_asked_for_its_precommit_once_its_prepare_vote_lands`
+and `a_precommit_phase_ends_once_its_quorum_is_out_of_reach` in
+`main_parts/tests/transport_batch_payload_tests.rs`.
+
+**Timeout traffic.** Any collecting validator can relay a TC. One
+all-member broadcast wave can cost `n(n−1)` directed sends before retries.
+Timeout gossip signs a separate envelope and checks the acknowledgement's
+sender, destination and message ID. In `validator_loop.rs`, `PeerWorkers`
+uses two independent 64-entry queues per peer for shares and timeouts.
+A failed send delays the next job on that worker by 100 ms, doubling
+up to 30 s. It does not requeue the failed job. Later expiries can resend
+the stored vote. A full timeout queue can still drop work. See
+`wc1_view_growth_and_isolated_timeout_queue` and R8, R11, R18.
 
 The **6–35** range is useful for sizing this trade-off. Six members yield 30 directed sends, 35 yield 1,190. The profile roster digest accepts 1–35 members. Actual root-profile genesis and admission enforce **7 before compact recovery and 25 from activation**, or at most 600 sends at 25. The generic quorum formula has no 35-member limit (`crates/types/src/validator_profile.rs:311-326`, `crates/types/src/validator_profile.rs:443-459`, `crates/types/src/validator_profile/changes.rs:434-441`, `crates/types/src/fastpay_recovery_types.rs:56-125`, `crates/ordering_fast/src/lib.rs:343-351`).
 
@@ -310,6 +379,26 @@ Availability therefore depends on that host. A cold standby needs fencing and th
 
 Both verifiers rebuild and compare the evidence file (`crates/node/src/main_parts/cli_dispatch_parts/group_04.rs:2183-2296`, `crates/node/src/block_finality.rs:4328-4340`, `crates/node/src/block_finality.rs:4491-4503`). These are supplied-file checks. The profile path omits the separate legacy block vote (R13–R14, R49). A QC rejects duplicate voters, and a local mark refuses conflicting bytes, but neither collects two signed artifacts from different branches. The latest digest per family cannot reconstruct a complete voting history. No general forensic attribution guarantee follows.
 
+#### What two conflicting certificates would show
+
+For a fixed six-member roster, two quorums of five intersect in at least
+`5 + 5 − 6 = 4` members. If two valid precommit QCs name different blocks
+in the **same** domain, height and view, expand the compact positions
+against that height's committee, verify the signatures and intersect
+the signer sets. Each overlapping key then signed conflicting decisions
+in one slot. Four is a conditional lower bound on that intersection.
+It says nothing about how many signed files an observer can recover.
+
+With **different views**, the intersection arithmetic stays the same
+for the same roster, but the conclusion changes. Reconstruct the intervening
+prepare QCs, signed timeout reports, elected reference and reproposal
+under R9 and R15. A compact v3 TC carries only the elected full QC.
+An omitted ancestor may require another retained copy. The CLI commands
+above do not implement this cross-view investigation or a general compact
+QC blame verifier. A missing file after R12 cannot establish that a vote
+was never cast. These limits preclude a general forensic guarantee of the
+kind studied by Sheng et al.
+
 ## 8. Open Items
 
 The V numbers retain their original meanings. V1 and V2 require operator evidence. The code cannot establish current fleet custody or who holds a key. The other rows give the remaining condition and a practical response. None of the changes in §6 fully closes an original V item.
@@ -335,7 +424,7 @@ The V numbers retain their original meanings. V1 and V2 require operator evidenc
 
 ### 8.1 Conformance findings that changed
 
-| Finding | Disposition at `db159c4e1` |
+| Finding | Disposition at `4c467cf3f` |
 | --- | --- |
 | Fresh same-view signing after timeout | **Fixed** by `ca25d7d93` (#666) in node and signer. Exact retries retain §3.1 semantics. See `crates/ordering_fast/src/consensus_v2.rs:1542-1588`, `crates/node/src/validator_signer_guard.rs:974-996`. |
 | Missing or stale profile link key at registration | **Fixed** by `999cfb821` (#596). See `crates/node/src/validator_signer.rs:2103-2132`, `crates/node/src/validator_signer.rs:2351-2355`. |
@@ -365,7 +454,7 @@ cargo test --locked -p postfiat-node --features new-devnet-accounts --bin postfi
 cargo test --locked -p postfiat-node --features new-devnet-accounts --test wave4b_consensus_round_hotpath
 ```
 
-## 10. Recovery and accountability at `db159c4e1`
+## 10. Recovery and accountability at `4c467cf3f`
 
 The following decisions separate the node's safety state from the signer's
 local history. All paths in the table are relative to `crates/node/src/`.

@@ -22,6 +22,25 @@ path = "docs/specs/account-key-rotation-boundary.md"
 path = "docs/research/ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md"
 
 [[proofs]]
+package = "formal/lean/account-gov-v1"
+covers = "Option D authority in transparent-transaction-envelope.md §§2 and 7. The model covers root controls, everyday epochs, spending meters and deposit witnesses in crates/execution/src/root_accounts.rs and deposit_authority.rs. Signature and consent validity are inputs."
+
+[[proofs.rules_out]]
+says = "An everyday key cannot appoint itself."
+detail = "A successful appointment requires a root signature, an independent key, consent and the current epoch."
+theorems = ["AccountGovV1.appoint_requires_valid_root_signature_and_consent", "AccountGovV1.everyday_key_cannot_self_appoint"]
+
+[[proofs.rules_out]]
+says = "Two everyday keys cannot be active at the same height in a valid history."
+detail = "Successful transitions preserve the history invariant. The ordinary spend check rejects revoked and mismatched epochs and requires the next sequence."
+theorems = ["AccountGovV1.steps_preserves_valid", "AccountGovV1.single_active_everyday_key_per_account", "AccountGovV1.revoked_epoch_cannot_authorize_tx", "AccountGovV1.applyCheckEverydaySpend_ok"]
+
+[[proofs.not_covered]]
+says = "Every account transition matches Rust."
+checked_by = "tests"
+detail = "The differential test starts after appointment and compares guard edits, meter updates and direct deposits across retirement. Successor-first appointment and root replacement are outside the proofs."
+
+[[proofs]]
 package = "formal/lean/execution-ledger"
 covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs (single-signer path only: rejection_code_is_fee_claimable, single_signer_fee_claim_debit, apply_fee_claim_debit; Ledger.burnedFees is a model-only counter and supply sums account balances only; does not cover envelope parsing, ML-DSA-65 verification, two-signer atomic-swap fee claims, escrows, offers, shielded pools, or crates/storage)"
 

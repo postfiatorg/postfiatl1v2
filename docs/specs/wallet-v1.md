@@ -1,6 +1,10 @@
 # Wallet Specification v1 (web, extension, WASM)
 
-**Historical source pin** · Wave C2 changes signing derivation and backup format in §3.1 and §3.4. Earlier line references use `db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. The vault v2 sections describe the current source and name the relevant functions. This is a source and packaged-artifact specification. It makes no deployment, certification or live-chain claim.
+**Source revision** `4c467cf3f`. This specification covers the browser clients,
+Rust SDK and committed WASM binaries. Historical line numbers refer to
+`db159c4e1ab2c84f4ade3bad07a0671ba6effac1`. Use the named functions for
+the current recovery, vault and signing paths. Deployment, certification
+and live network settings require separate evidence.
 
 ## 1. Scope and guarantees
 
@@ -12,6 +16,21 @@
 | Chrome MV3 | Popup custody and transfer review. The worker tracks an address and lock state. | `wallet-extension/manifest.json:2-22`, `wallet-extension/popup/popup.js:15-43,276-305,390-478`, `wallet-extension/background.js:5-77` |
 | Shared JS | Snapshots quotes, checks network and intent, selects signers and compares locally computed transaction IDs. The screen API omits root key management and mnemonic derivation. | `wallet-extension/lib/reviewed-signing.js:55-206`, `wallet-web/src/lib/utils.js:148-156` |
 | Rust and WASM | SDK key derivation and typed signing, browser exports and recovery encoding. The release build enables `new-devnet-accounts`. Both committed binaries are 6,529,763 bytes with SHA-256 `0ce47642504af9075984a3871888645649873bbd36006e3b34a36b4c0906950a`. | `scripts/build-wallet-wasm-release:18`, `crates/wallet_wasm/Cargo.toml:13-22`, `crates/wallet_wasm/src/lib.rs:13-14,272-305,784-845`, `scripts/test-public-artifact-policy:85-86`, §11 |
+
+### Which backup restores which account?
+
+Version numbers belong to different formats. A **v2 vault** can hold the
+same master seed used for a **v1 address**. Unlocking it can produce a
+**v2 signing backup** without changing the address. The **v2 mnemonic
+derivation** changes the input to key generation and can change the address.
+
+| What you have | What it recovers | What else you need |
+| --- | --- | --- |
+| `pfseed1` code or legacy seed hex | The 32-byte master seed | Original chain ID and account index. Compare the address before use (§3.2). |
+| Encrypted web or extension export | The master seed after successful decryption | Vault password, matching metadata and the correct client wrapper (§4). |
+| SDK `postfiat-wallet-backup-v2` JSON | One ML-DSA-65 signing child | Treat it as plaintext. Feeding the child into master-seed import derives another key (§3.1). |
+| English mnemonic | Keys for the selected derivation and roles | Original passphrase, derivation version, chain and indices. Use the exported bindings (§3.4). |
+| Option D everyday backup | One operational signer | Current appointment and epoch. Recovery of signing authority requires the current root (§3.5). |
 
 ### 1.1 What a successful signature establishes
 
@@ -29,7 +48,7 @@ An atom is the integer unit. One PFT is 1,000,000 atoms. `MAX_SAFE = 2^53 − 1`
 | R1 | Generate 32 random bytes and export the checksummed `pfseed1` code in §3.1. | WASM |
 | R2 | Derive the v1 ML-DSA-65 key from the master seed, chain ID and unsigned 32-bit account index using §3.1. Creation and hex restore use index zero. File restore can supply another index. | SDK, both UIs |
 | R3 | A v1 address is `pf` followed by the first 20 bytes of `H("postfiat.address.v1", pk)` in lowercase hex. Option D uses a distinct 32-byte address (§3.5). | Provider |
-| R4 | Write checksummed v2 signing backups and verify their metadata. Accept v1 only for recovery. | SDK |
+| R4 | Write checksummed v2 signing backups and verify their metadata. Keep v1 as a read-only recovery format. The SDK can still derive a signing key from a validated legacy backup. | SDK |
 | R5 | Write only v2 vaults. Derive a 32-byte key with Argon2id v19, 65,536 KiB, three passes and four lanes. Use a fresh 16-byte salt and 12-byte IV. Authenticate the header in both Argon2id and AES-256-GCM (§4). | Both UIs |
 | R6 | Creation, seed restore and web password change require at least ten JS string units. This minimum is a UI/write policy. | Both UIs |
 | R7 | Validate the exact v2 profile before derivation. Never retry v2 as PBKDF2. Read v1 only with the historical counts in §4 and upgrade after authenticated unlock and address verification (§13). | Both UIs |
@@ -61,9 +80,9 @@ Locations identify the implementation and the assertions to inspect. A source in
 | Rule | Implementation | Evidence and limits |
 | --- | --- | --- |
 | R1 | `crates/wallet_wasm/src/lib.rs:1133-1138`, `crates/wallet_wasm/Cargo.toml:28` | `wallet-proxy/test_full_pipeline.js:22-24` checks format. `wallet-web/src/lib/public-route-smoke.e2e.js:273-282` checks displayed seed. |
-| R2 | `crates/rpc_sdk/src/wallet_sdk.rs:1916-1965`, `crates/crypto_provider/src/signature.rs:727-754` | `crates/rpc_sdk/src/response_validation_tests.rs:5601-5716` checks backup, scheme and signing. `wallet-proxy/test_full_pipeline.js:49-57` checks repeatability. Fixed outputs in §3.2. |
+| R2 | `crates/rpc_sdk/src/wallet_sdk.rs` · `derive_child`, `derive_wallet_seed`, `crates/crypto_provider/src/signature.rs:727-754` | `crates/rpc_sdk/src/response_validation_tests.rs:5601-5716` checks backup, scheme and signing. `wallet-proxy/test_full_pipeline.js:49-57` checks repeatability. Fixed outputs in §3.2. |
 | R3 | `crates/crypto_provider/src/lib.rs:241-256`, `crates/crypto_provider/src/address.rs:27-36,232,242,271,303,386,437-491` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418` checks identity. `crates/rpc_sdk/src/root_accounts.rs:973-1004` pins both root address hashes. |
-| R4 | `crates/rpc_sdk/src/protocol_requests.rs:293-296,2671-2698`, `crates/rpc_sdk/src/wallet_sdk.rs:169-190,1865-1913,1967-1985` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418,5665-5730` covers normalization, scheme rejection and redaction. W13 tracks remaining negatives. |
+| R4 | `crates/rpc_sdk/src/protocol_requests.rs` · `WalletBackupFile` and `wallet_sdk.rs` · `validate_wallet_backup_file`, `backup_checksum` | `crates/rpc_sdk/src/response_validation_tests.rs:1392-1418,5665-5730` covers normalization, scheme rejection and redaction. `checksummed_recovery_and_isolated_children` checks siblings and corruption. W13 tracks remaining negatives. |
 | R5 | `wallet-extension/lib/keystore.js` · `encryptSeed`, `vaultKey` and `wallet-web/src/lib/vault.js` · `encryptVault` | Both Node suites run `wallet-extension/lib/vault-test-cases.mjs`, including RFC 9106 §5.3 and a full-cost fixture. |
 | R6 | `wallet-web/src/components/Onboard.jsx:97-108`, `wallet-web/src/App.jsx:418-429`, `wallet-extension/lib/keystore.js:9-26` | `wallet-extension/lib/security-regression.test.mjs:38` checks write policy. Web minimum remains a source check here. |
 | R7 | `wallet-extension/lib/keystore.js` · `validateVault`, `decryptSeed`, `upgradeVault` | `wallet-extension/lib/popup-wallet.test.mjs` and `wallet-web/src/lib/public-route-smoke.e2e.js` exercise migration through the UIs. |
@@ -105,9 +124,18 @@ key_seed = H(derivation_domain, payload)[0..32]
 address  = "pf" ‖ lowerhex(H("postfiat.address.v1", pk)[0..20])
 ```
 
-`wallet_keygen` returns `address`, `public_key_hex` and serialized `backup_json`. The SDK reconstructs the key for signing. Anyone holding that JSON has the seed even though the derived secret key is absent (`crates/wallet_wasm/src/lib.rs:272-305`, `crates/rpc_sdk/src/wallet_sdk.rs:79-95,1916-1924`).
+`wallet_keygen` returns `address`, `public_key_hex` and serialized `backup_json`. The SDK reconstructs the key for signing. Anyone holding that v2 JSON has the account's child seed even though the expanded secret key is absent (`crates/wallet_wasm/src/lib.rs:272-305`, `crates/rpc_sdk/src/wallet_sdk.rs:79-95,1916-1924`).
 
 ### 3.2 Fixed v1 examples
+
+The first row illustrates the difference between recovery and signing.
+The recovery input is 32 bytes of `11` in hex. Its signing backup contains
+the `7131…9a51` child below. In `derive_wallet_seed`, a validated v2 file
+supplies that child directly. A legacy v1 file supplies the parent and
+runs `derive_child` once. V2 rejects a nonempty parent field. V1 rejects
+nonempty child or checksum fields. Neither checksum prevents deliberate
+replacement of the entire file. Compare the resulting address against a
+record obtained independently of the import.
 
 These are public test inputs computed with R2–R3 and checked against both committed modules using §11. The first two isolate the chain ID. The last covers a leading-zero input and nonzero index. The public key digest is SHA-256 over the decoded public key bytes.
 
@@ -155,7 +183,7 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 
 ### 3.4 English BIP-39 derivation
 
-**#542 implemented validation and normalization together.** Both exported derivations call the same Rust helper. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD (`crates/wallet_wasm/Cargo.toml:17-18`, `Cargo.lock:663-670,5743-5744`, `crates/wallet_wasm/src/lib.rs:1239-1288`).
+**Mnemonic validation.** The unified and Option D paths share `bip39_seed64_from_nfkd`. `bip39` 2.2.2 uses the English parser with zeroization enabled and `unicode-normalization` 0.1.26 supplies NFKD (`crates/wallet_wasm/Cargo.toml:17-18`, `Cargo.lock:663-670,5743-5744`, `crates/wallet_wasm/src/lib.rs:1239-1288`).
 
 1. NFKD-normalize both inputs in Rust. Split the phrase on whitespace, require exactly 24 English words with 256 entropy bits and eight checksum bits and cap the normalized passphrase at 4,096 UTF-8 bytes. Join words with one space and lowercase the phrase. `Mnemonic::parse_in_normalized(English, …)` rejects unknown words and a bad SHA-256 checksum before stretching (`crates/wallet_wasm/src/unified_kdf.rs:189-204`, `wallet-web/src/lib/wasm-lossless.test.js:205-212,234-242`).
 2. Run the local PBKDF2-HMAC-SHA-512 implementation for 2,048 rounds with the canonical phrase as password and UTF-8 `"mnemonic" ‖ normalized_passphrase` as salt. XOR the chain for block index `00000001` to obtain 64 bytes. Empty passphrase is valid. A different passphrase changes the derived identity (`crates/wallet_wasm/src/unified_kdf.rs:44,156-218`).
@@ -163,6 +191,24 @@ Wallet tests pin private intent field order and owned-order length encoding, exe
 4. For Option D use `root_wallet_keygen_from_mnemonic` and the same entropy check. Use separate `postfiat/SLH-DSA-root/hardened/v2` and `postfiat/ML-DSA-87/hardened/v2` roles at hardened key index zero. The raw Option D interface takes two distinct 32-byte inputs. Length alone cannot establish randomness.
 
 Appendix [3], [Generating the mnemonic and From mnemonic to seed](https://bips.dev/39/#generating-the-mnemonic), defines the 256/8/264/24 row and PBKDF2. The minimum is local policy. Appendix [2], [CKDpriv, hardened indices](https://bips.dev/32/#private-parent-key--private-child-key), motivates secret-only derivation. This HKDF scheme has no BIP-32 public child operation. Appendix [4], FIPS 204 Algorithms 1 and 6, covers ML-DSA key generation from 32 bytes.
+
+**Exact signing inputs.** In `derive_role_key_bytes`, let `F(x)` be the
+four-byte big-endian byte length followed by x. For chain-bound signing
+roles the HKDF salt is the literal `postfiat/unified-bip39-kdf/v1/hkdf-salt`.
+The v1 label in the salt is intentional. For account i and key index j,
+use the following expansion input.
+
+```text
+F(role) ‖ F("chain-bound") ‖ F(chain_id) ‖ F(BE32(i + 2^31)) ‖ F(BE32(j + 2^31))
+```
+
+For the transparent path, the 32-byte output becomes the master input to
+§3.1 with **the original i** as its account index. The unified preview
+validates the genesis frame, but the transparent HKDF input contains the
+chain ID alone as its network identifier. A matching address cannot
+authenticate a genesis hash. Option D sets j to zero before hardening for
+both roles. A single phrase and passphrase can reproduce both roles, so
+storing the resulting files separately leaves that common recovery secret.
 
 **Recovery compatibility.** A v2 mnemonic derives a different signing address from the historical v1 mnemonic path. Preserve the original version and verify the address before migration. Short phrases are rejected. Existing raw seed and v1 signing backup imports use the original account mapping. See `unified_bip39_kdf_enforces_strength_and_matches_strong_golden_vector` and `option_d_enforces_mnemonic_entropy_and_separates_roles`.
 
@@ -174,9 +220,18 @@ Rust uses `Zeroizing` for normalized phrases, passphrases, HMAC pads, KDF output
 
 1. `root_wallet_keygen` accepts separate 32-byte root entropy and everyday seed inputs. The wrapper selects SHA3-384, parses a 48-byte genesis and validates a nonempty chain ID of at most 64 bytes without ASCII controls and a nonzero protocol version. It returns both public keys, address forms and both secret backup JSON strings (`crates/wallet_wasm/src/root_account_signing.rs:47-87,147-187`, `crates/rpc_sdk/src/root_accounts.rs:21-31`).
 2. Root profile 1 uses HKDF-SHA-384 with salt `postfiat.root-backup.v1` and info `SLH-DSA-SHA2-256s`. Split 96 output bytes into `SK.seed`, `SK.prf` and `PK.seed`. Hash `"postfiat.address.v2" ‖ 00 ‖ ROOT.algorithm_id ‖ 00 ‖ pk` with the selected chain hash. Encode the first 32 bytes as `pf` plus 64 lowercase hex digits. Root restore checks profile, hash, chain, genesis, version and rederived address (`crates/rpc_sdk/src/root_accounts.rs:76-114,165-186`, `crates/crypto_provider/src/signature.rs:768-783`, `crates/types/src/root_accounts/address.rs:46-104`).
-3. The default everyday backup records profile, scheme, seed and public hex. It derives ML-DSA-87 independently. The SDK also recognizes a built SLH-DSA-SHAKE-256s successor. First appointment requires ML-DSA-87 (`crates/rpc_sdk/src/root_accounts.rs:188-238,273-284`, `crates/types/src/root_accounts.rs:10-18`, `crates/execution/src/root_accounts.rs:77-90`).
+3. The default everyday backup records profile, scheme, seed and public hex. It derives ML-DSA-87 independently. The SDK also recognizes a built SLH-DSA-SHAKE-256s successor. ML-DSA-87 is eligible before retirement. Once it retires, a first appointment or replacement requires an effective SHAKE successor schedule and build support. If the schedule starts later than retirement, neither scheme can be appointed in the gap (`LedgerState::allows_appointment`, `crates/execution/src/root_accounts.rs` · `apply_control`).
 4. `root_wallet_appoint_everyday` signs initial consent at epoch 0 and a root control with sequence 1. The SDK maps initial and replacement controls to `AppointEverydayKey` and `ReplaceEverydayKey`. Execution checks the prior epoch, eligible scheme, key ownership and consent, then advances the epoch. Replacement supersedes the old key for new authorization. Existing certified effects can retain historical bindings (`crates/wallet_wasm/src/root_account_signing.rs:189-215`, `crates/rpc_sdk/src/root_accounts.rs:286-319`, `crates/execution/src/root_accounts.rs:43-183`, `crates/execution/src/entrypoints.rs:206-224`, `crates/types/src/root_accounts.rs:47-52`).
 5. The transfer quote wrapper matches `from/to/amount` and checks the fee. Fields wrappers cover transfer, payment v2, asset and offer. The generic everyday dispatcher also handles escrow, NFT, swap legs and FastPay families. It rejects root controls in the asset branch. An everyday backup alone supplies no trusted live appointment or network pin (`crates/wallet_wasm/src/root_account_signing.rs:217-464`, `crates/rpc_sdk/src/root_accounts.rs:510-730`).
+
+**After root rotation.** The original public key still forms the address.
+The SDK's `RootBackup::accept_rotation` creates a profile-2 backup with
+the original key and a new signing secret. Check `RootAuthority::active_root`
+and the finalized epoch before choosing a backup. Restoring an old root
+can reproduce the right address while failing to authorize a new control.
+The [signature specification](signatures-multischeme-v1.md) gives the
+countersignature and retirement rules. The screen API exposes neither
+root rotation nor a control for a lost signing root.
 
 The SDK tests hash/epoch mismatch and fixes root entropy `00 01 … 1f` to a public key and two addresses, one per hash. For SHA3-384 the address is `pfa16c83e4e57c2ea39e67992eff78323c42635f687eaf2746cd260970baa5415e` (`crates/rpc_sdk/src/root_accounts.rs:924-1004`).
 
@@ -232,6 +287,22 @@ V1 uses Web Crypto PBKDF2-HMAC-SHA-256 and AES-256-GCM without additional data. 
 Web defaults to 15 minutes idle. A lease suppresses idle locking until the last release starts a fresh interval. The worker's timer only clears its own state. Reopening a popup requires unlocking again. Failed popup account reads show `Unavailable` or `?` and failed history reads differ from an empty history (`wallet-web/src/lib/vault.js:133-204,400`, `wallet-extension/background.js:25-32,48-72`, `wallet-extension/popup/popup.js:55-63,98-104,148-159,504-519`).
 
 ## 5. From review to submission
+
+For a native transfer, follow one ID through three checks in
+`wallet-extension/lib/reviewed-signing.js`.
+
+1. **Before signing**, bind the review to the request and configured network.
+   For example, `1.000001` PFT means 1,000,001 atoms. A quote for 1,000,000
+   fails the amount comparison even if the address and fee are correct.
+2. **After signing**, compute `wallet_transaction_id` locally over the signed
+   transaction. `submittedId` throws if the submission returns another ID.
+3. **On confirmation**, `hasAcceptedReceipt` requires that same ID,
+   `accepted === true` and the transfer code `accepted`. A timeout or
+   mismatched reply leaves the outcome unresolved. Reconcile the original
+   ID and account sequence before constructing another payment.
+
+These checks catch specific substitutions. They still rely on the serving
+origin for the review code and the RPC source for chain state.
 
 ### 5.1 Fees, intent and receipts
 
@@ -344,7 +415,7 @@ For a post-quantum chain starting with independent root authority, §3.5 offers 
 
 [BIP-39](https://bips.dev/39/) appends the first `ENT/32` SHA-256 checksum bits to 128–256 bits of entropy and maps 11-bit groups to words. The English parser in §3.4 enforces this check. The Rust path also normalizes both inputs. A checksum cannot identify the intended passphrase. The optional BIP-39 passphrase changes the seed. The local vault passphrase re-encrypts the same seed (§4).
 
-The [BIP-39 shortcomings](https://bips.dev/39/#shortcomings) matter for algorithm upgrades. A bare phrase encodes neither chain nor derivation version. `WalletBackupFile` records those choices explicitly, including the role and index. That advantage applies to the SDK record only. A hex seed has neither checksum nor descriptor, and the encrypted exports retain different subsets of metadata. Encoding an existing v1 seed as new mnemonic entropy and feeding it through §3.4 would derive another key. There is no inverse recovery operation here. Preserve the original derivation information when restoring.
+The [BIP-39 shortcomings](https://bips.dev/39/#shortcomings) matter for algorithm upgrades. A bare phrase encodes neither chain nor derivation version. `WalletBackupFile` records the chain, transparent derivation domain, role and account index. It cannot reconstruct the preceding mnemonic derivation, passphrase or address index. That advantage applies to the SDK record only. A hex seed has neither checksum nor descriptor, and the encrypted exports retain different subsets of metadata. Encoding an existing v1 seed as new mnemonic entropy and feeding it through §3.4 would derive another key. There is no inverse recovery operation here. Preserve the original derivation information when restoring.
 
 The fixed devnet strings keep existing vectors reproducible. Changing them silently would change recovered keys. They do not define a portable mainnet hierarchy. The English-only exports add an integration surface without account-screen generation, restore or complete multilingual interoperability coverage (W31).
 
@@ -387,7 +458,7 @@ The corresponding Rust control enum exposes `Appoint` and `Replace`. The wire na
 | W25 | Low | CLOSED #542 `60a06cec3` | Web keeps literal input through validation. | `wallet-web/src/components/Send.jsx:584`, `wallet-web/src/lib/public-route-smoke.e2e.js:471-478` |
 | W26 | Low | PARTIAL #542 `60a06cec3` | Popup balance/history errors **CLOSED**. Web asset fetch still clears on exception and can leave stale data for an unsuccessful response. | `wallet-extension/popup/popup.js:148-159,505-513`, `wallet-web/src/components/Send.jsx:158-170` |
 | W27 | Low | PARTIAL #542 `60a06cec3` | Memo sequence normalization **CLOSED**. Combined 512-byte error remains unreachable under individual caps totaling 384. | `wallet-extension/lib/reviewed-signing.js:102-108`, `wallet-web/src/lib/wasm-lossless.test.js:299`, `wallet-web/src/lib/tx-builder.js:30-35,118-132` |
-| W28 | High | PARTIAL | Both wallets use Argon2id, verified migration and a §5.3 vector gate. Low-end device calibration and guaranteed memory erasure remain open. | `wallet-extension/lib/keystore.js`, §8.2, §13 |
+| W28 | High | PARTIAL | Both wallets use Argon2id, verified migration and an RFC 9106 §5.3 vector gate. Low-end device calibration and guaranteed memory erasure remain open. | `wallet-extension/lib/keystore.js`, §8.2, §13 |
 | W29 | Medium | OPEN | Self-verification varies across exports. The packaged checks do not provide a runtime trust anchor for the web origin or full external KAT coverage. | `wallet-web/src/lib/wasm-loader.js:10-31`, `scripts/test-public-artifact-policy:85-86`, §3.3 |
 | W30 | Medium | OPEN | Single-account screens, no delegated v1 sub-seed or watch-only manifest. Option D keygen returns both secrets. No standalone revoke operation identified in the Rust control path. | `wallet-web/src/lib/utils.js:152-156`, `wallet-extension/lib/reviewed-signing.js:196-206`, `crates/wallet_wasm/src/root_account_signing.rs:178-186`, §9 |
 | W31 | Medium | PARTIAL | Checksummed recovery and hardened derivation are implemented. The account screens still lack mnemonic discovery and multilingual support. | §3.1, §3.4 |
@@ -486,7 +557,7 @@ can be opened with that input.
 | --- | --- | --- |
 | Existing web vault | Check the address and signing chain against an independent record. | `wallet-web/src/App.jsx` · `handleUnlock` and `wallet-web/src/lib/vault.js` · `saveVault` |
 | Existing extension vault | Recover the matching domain before persisting the verified replacement. | `wallet-extension/lib/keystore.js` · `KeyStore.reopen` and `upgradeVault` |
-| English mnemonic and passphrase | Confirm the intended derivation version and index. A different passphrase can yield a valid but unintended account. | `crates/wallet_wasm/src/unified_kdf.rs` · `bip39_seed64_from_nfkd`, `derive_ml_dsa_master_seed_from_bip39` and `derive_pq_root_seed_from_bip39`. |
+| English mnemonic and passphrase | Confirm the intended derivation version and index. A different passphrase can yield a valid but unintended account. | `crates/wallet_wasm/src/unified_kdf.rs` · `bip39_seed64_from_nfkd`, `hardened_signing_child` and `derive_unified_public_preview`. |
 | Appointed everyday key | Check its current appointment, epoch and limits against authenticated chain state before review. | `crates/wallet_wasm/src/root_account_signing.rs` · `root_wallet_appoint_everyday` and `root_wallet_sign_everyday_tx`. An everyday key cannot recover its root. |
 
 The historical v1 mnemonic labels remain in compatibility vectors. Record the KDF version with the recovery information. Expansion of a short input cannot provide additional independent entropy.
