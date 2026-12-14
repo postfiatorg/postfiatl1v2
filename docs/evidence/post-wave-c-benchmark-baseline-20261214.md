@@ -37,9 +37,10 @@ Run in Bash at the repository root with a fresh target directory. The two node e
 set -euo pipefail
 export CARGO_TARGET_DIR=/tmp/cargo-onc3 CARGO_BUILD_JOBS=12
 cargo test --locked --release -p postfiat-node -p postfiat-execution \
-  -p postfiat-privacy-orchard -p postfiat-ordering-fast --lib --bin postfiat-node --no-run
+  -p postfiat-privacy-orchard -p postfiat-ordering-fast --lib --bin postfiat-node \
+  --test wave_c_compact_prepare_qc --no-run
 cd "$CARGO_TARGET_DIR/release/deps"
-bins=(postfiat_{execution,node,ordering_fast}-????????????????)
+bins=(postfiat_{execution,node}-???????????????? wave_c_compact_prepare_qc-????????????????)
 [[ ${#bins[@]} == 4 ]]
 for run in {1..5}; do
   for bin in "${bins[@]}"; do
