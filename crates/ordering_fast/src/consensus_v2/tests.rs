@@ -890,6 +890,29 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
 }
 
 #[test]
+#[ignore = "local release timing"]
+fn wave_c_compact_prepare_qc() {
+    let (mut validators, keys) = committee(4);
+    validators.compact_vote_activation_height = Some(1);
+    let domain = domain(&validators);
+    let round = ConsensusV2Round { height: 1, view: 0 };
+    let phase = ConsensusV2Phase::Prepare;
+    let votes = signed_votes(&domain, &validators, &keys, round, phase, None);
+    let qc = certify_consensus_v2_votes(&domain, &validators, round, phase, None, votes).unwrap();
+    assert!(matches!(qc.votes, CertificateVotes::Compact { .. }));
+    assert_eq!(qc.votes.len(), 3);
+    verify_consensus_v2_qc(&domain, &validators, &qc).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        verify_consensus_v2_qc(&domain, &validators, std::hint::black_box(&qc)).unwrap();
+    }
+    eprintln!(
+        "compact_prepare_qc n=1000 total_ns={}",
+        start.elapsed().as_nanos()
+    );
+}
+
+#[test]
 fn compact_quorum_uses_the_height_and_the_certifying_key() {
     let (mut validators, mut keys) = committee(4);
     validators.compact_vote_activation_height = Some(10);

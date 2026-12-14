@@ -266,6 +266,31 @@ mod fastpay_pruning {
     }
 
     #[test]
+    #[ignore = "local release timing"]
+    fn wave_c_permanent_redemption() {
+        let net = net(4);
+        let order = net.order(&net.bob, 1, 100, 110, 120);
+        let tx = reveal_tx(&net.certificate(&order, 0..3));
+        let rules = post().with_fastpay_redemption_v1_activation_height(Some(121));
+        let height = 1_000_000;
+        let mut total = std::time::Duration::ZERO;
+        for i in 0..=100 {
+            let mut ledger = net.ledger.clone();
+            begin_fastpay_pruning_block_with_redemption(&mut ledger, Some(120), height, &[], true);
+            let start = std::time::Instant::now();
+            let receipt = run(&mut ledger, &tx, height, rules);
+            let elapsed = start.elapsed();
+            assert_eq!(receipt.code, "fastpay_recovery_confirmed");
+            assert_eq!(net.owner_of_output(&ledger, &net.bob), 99);
+            assert_eq!(ledger.fastpay_version_fences.len(), 1);
+            if i > 0 {
+                total += elapsed;
+            }
+        }
+        eprintln!("permanent_redemption n=100 total_ns={}", total.as_nanos());
+    }
+
+    #[test]
     fn permanent_redemption_switches_at_height_and_rejects_replays_even_after_pruning() {
         let net = net(4);
         let order = net.order(&net.bob, 1, 100, 110, 120);
