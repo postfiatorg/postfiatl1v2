@@ -3466,6 +3466,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     "architecture": postfiat_node::release_upgrade::host_release_architecture()?,
                     "build_git_revision": env!("POSTFIAT_BUILD_GIT_REV"),
                     "build_profile": env!("POSTFIAT_BUILD_PROFILE"),
+                    "new_devnet_accounts": cfg!(feature = "new-devnet-accounts"),
                     "binary_sha256": sha256,
                     "binary_size_bytes": size_bytes,
                 })

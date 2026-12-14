@@ -12,13 +12,16 @@ import sys
 REPO = "postfiatorg/postfiatl1v2"
 WORKFLOW = ".github/workflows/release-build.yml"
 PREDICATE = "https://slsa.dev/provenance/v1"
-OUTPUTS = (
+LEGACY_OUTPUTS = (
     "postfiat-node-linux-x86_64",
     "postfiat-node-linux-aarch64",
     "postfiat-units.tar",
     "postfiat-docker-profiles.tar",
     "postfiat-cargo-sbom.cdx.json",
 )
+TESTNET1_BINARY = "postfiat-node-testnet1-linux-x86_64"
+TESTNET1_FILES = (TESTNET1_BINARY, "build-manifest-testnet1-linux-x86_64.txt")
+OUTPUTS = LEGACY_OUTPUTS + TESTNET1_FILES
 BUILD_MANIFESTS = ("build-manifest-linux-x86_64.txt", "build-manifest-linux-aarch64.txt")
 
 
@@ -38,18 +41,28 @@ def sha256(path: Path) -> str:
 
 def verify(args: argparse.Namespace) -> str:
     release = args.release.resolve()
+    outputs = OUTPUTS
     if args.candidate:
-        sums = regular_file(args.candidate.resolve(strict=True))
+        sums = regular_file(args.candidate).resolve(strict=True)
         if not args.arch or sha256(sums) != args.sha256:
             raise ValueError("candidate differs from signed manifest")
-        digests = {f"postfiat-node-{args.arch}": args.sha256}
+        if args.variant == "testnet1" and args.arch != "linux-x86_64":
+            raise ValueError("Testnet-1 requires linux-x86_64")
+        subject = TESTNET1_BINARY if args.variant == "testnet1" else f"postfiat-node-{args.arch}"
+        digests = {subject: args.sha256}
     else:
         sums = regular_file(release / "SHA256SUMS")
+        # Historical tags had neither Testnet-1 file. Require the complete pair
+        # for current bundles, including when the caller explicitly requests it.
+        if args.variant == "default" and not any(
+            path.exists() or path.is_symlink() for path in (release / name for name in TESTNET1_FILES)
+        ):
+            outputs = LEGACY_OUTPUTS
         # Reconstruct the exact assembly output. Never follow filenames from a download.
-        digests = {name: sha256(release / name) for name in sorted(OUTPUTS)}
+        digests = {name: sha256(release / name) for name in sorted(outputs)}
         expected = "".join(f"{digest}  {name}\n" for name, digest in digests.items()).encode()
         if sums.read_bytes() != expected:
-            raise ValueError("SHA256SUMS differs from the five release file hashes or canonical format")
+            raise ValueError("SHA256SUMS differs from the release file hashes or canonical format")
         digests["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
         for name in BUILD_MANIFESTS:
             digests[name] = sha256(release / name)
@@ -74,8 +87,11 @@ def verify(args: argparse.Namespace) -> str:
     if statement["_type"] != "https://in-toto.io/Statement/v1" or statement["predicateType"] != PREDICATE:
         raise ValueError("expected in-toto Statement v1 with SLSA provenance v1")
     subjects = statement["subject"]
-    expected_names = set(OUTPUTS + BUILD_MANIFESTS + ("SHA256SUMS",))
     attested = {s["name"]: s["digest"]["sha256"] for s in subjects}
+    # A default candidate can be staged alone from either generation of tags.
+    if args.candidate and args.variant == "default" and not set(attested).intersection(TESTNET1_FILES):
+        outputs = LEGACY_OUTPUTS
+    expected_names = set(outputs + BUILD_MANIFESTS + ("SHA256SUMS",))
     if (len(subjects) != len(expected_names) or set(attested) != expected_names
             or any(attested[name] != digest for name, digest in digests.items())):
         raise ValueError("attested subjects differ from release names or SHA-256 digests")
@@ -104,6 +120,8 @@ def main() -> int:
     parser.add_argument("--commit", required=True, help="reviewed full Git commit SHA for the tag")
     parser.add_argument("--trusted-root", type=Path, help="independently obtained gh trusted root for offline use")
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--variant", choices=("default", "testnet1"), default="default",
+                        help="select the candidate subject or require a bundle with Testnet-1 artifacts")
     parser.add_argument("--arch", choices=("linux-x86_64", "linux-aarch64"))
     parser.add_argument("--sha256")
     parser.add_argument("--online", action="store_true", help="retrieve attestation from GitHub")

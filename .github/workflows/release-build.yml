@@ -29,19 +29,24 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
 
   node:
-    name: node (${{ matrix.arch }}, ${{ matrix.build }})
+    name: node (${{ matrix.target }}, ${{ matrix.build }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: true
       matrix:
         build: [candidate, rebuild]
-        arch: [linux-x86_64, linux-aarch64]
+        target: [linux-x86_64, linux-aarch64, testnet1-linux-x86_64]
         include:
-          - arch: linux-x86_64
+          - target: linux-x86_64
+            arch: linux-x86_64
             runner: ubuntu-24.04
-          - arch: linux-aarch64
+          - target: linux-aarch64
+            arch: linux-aarch64
             runner: ubuntu-24.04-arm
+          - target: testnet1-linux-x86_64
+            arch: linux-x86_64
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -49,6 +54,7 @@ jobs:
       - name: Build the production node in the pinned native Rust image
         env:
           ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
           BUILD_IMAGE: rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
           CARGO_INCREMENTAL: "0"
           RUSTFLAGS: --remap-path-prefix=/src=/postfiat --remap-path-prefix=/cargo=/cargo-home --remap-path-prefix=/target=/build
@@ -64,14 +70,21 @@ jobs:
             -v "$RUNNER_TEMP/cargo:/cargo" -e CARGO_HOME=/cargo
             -v "$RUNNER_TEMP/target:/target" -e CARGO_TARGET_DIR=/target
             -e RUSTUP_TOOLCHAIN=1.95.0 -e SOURCE_DATE_EPOCH -e CARGO_INCREMENTAL
-            -e LC_ALL=C -e TZ=UTC -e BUILD_IMAGE -e GITHUB_SHA -e RUSTFLAGS)
+            -e LC_ALL=C -e TZ=UTC -e BUILD_IMAGE -e GITHUB_SHA -e RUSTFLAGS -e TARGET)
           "${container[@]}" "$BUILD_IMAGE" cargo fetch --locked
           "${container[@]}" --network none "$BUILD_IMAGE" bash -euo pipefail -c '
             umask 022
             export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$(rustc --print sysroot)=/rust"
-            cargo build --frozen --release -p postfiat-node --bin postfiat-node
+            if [[ "$TARGET" == testnet1-linux-x86_64 ]]; then
+              cargo build --frozen --release -p postfiat-node --bin postfiat-node --features new-devnet-accounts
+              features=new-devnet-accounts
+            else
+              cargo build --frozen --release -p postfiat-node --bin postfiat-node
+              features=default
+            fi
             {
               echo "revision=$GITHUB_SHA"
+              echo "features=$features"
               echo "os_image=$BUILD_IMAGE"
               echo "source_date_epoch=$SOURCE_DATE_EPOCH"
               echo "cargo_incremental=$CARGO_INCREMENTAL"
@@ -84,18 +97,22 @@ jobs:
               sha256sum /target/release/postfiat-node
             } > /target/build-manifest.txt
           '
-          cp "$RUNNER_TEMP/target/release/postfiat-node" "postfiat-node-$ARCH"
-          cp "$RUNNER_TEMP/target/build-manifest.txt" "build-manifest-$ARCH.txt"
-          "./postfiat-node-$ARCH" release-build-info | tee "$RUNNER_TEMP/build-info.json" |
+          cp "$RUNNER_TEMP/target/release/postfiat-node" "postfiat-node-$TARGET"
+          cp "$RUNNER_TEMP/target/build-manifest.txt" "build-manifest-$TARGET.txt"
+          testnet1=false
+          if [[ "$TARGET" == testnet1-linux-x86_64 ]]; then testnet1=true; fi
+          "./postfiat-node-$TARGET" release-build-info | tee "$RUNNER_TEMP/build-info.json" |
             jq -e --arg rev "$(git rev-parse --short=8 HEAD)" --arg arch "$ARCH" \
-              '.build_git_revision == $rev and .architecture == $arch and .build_profile == "release"'
+              --argjson testnet1 "$testnet1" \
+              '.build_git_revision == $rev and .architecture == $arch and
+               .build_profile == "release" and .new_devnet_accounts == $testnet1'
           cat "$RUNNER_TEMP/build-info.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ matrix.build }}-${{ matrix.arch }}
+          name: ${{ matrix.build }}-${{ matrix.target }}
           path: |
-            postfiat-node-${{ matrix.arch }}
-            build-manifest-${{ matrix.arch }}.txt
+            postfiat-node-${{ matrix.target }}
+            build-manifest-${{ matrix.target }}.txt
           if-no-files-found: error
 
   replay:
@@ -119,7 +136,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: "*-${{ matrix.arch }}"
+          pattern: "{candidate,rebuild}-${{ matrix.arch }}"
           path: builds
       - name: Require identical binaries and replay from height 1
         env:
@@ -217,7 +234,19 @@ jobs:
           pattern: replay-linux-*
           path: evidence
           merge-multiple: true
-      - name: Assemble only the binaries replayed against the same snapshot
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate-testnet1-linux-x86_64
+          path: release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rebuild-testnet1-linux-x86_64
+          path: rebuild
+      - name: Require identical Testnet-1 builds before assembly
+        run: |
+          cmp release/postfiat-node-testnet1-linux-x86_64 rebuild/postfiat-node-testnet1-linux-x86_64
+          cmp release/build-manifest-testnet1-linux-x86_64.txt rebuild/build-manifest-testnet1-linux-x86_64.txt
+      - name: Check both default binaries against the same replay snapshot and assemble
         run: |
           cmp evidence/snapshot-linux-{x86_64,aarch64}.sha256
           for arch in linux-x86_64 linux-aarch64; do
@@ -251,12 +280,14 @@ jobs:
           subject-path: |
             release/postfiat-node-linux-x86_64
             release/postfiat-node-linux-aarch64
+            release/postfiat-node-testnet1-linux-x86_64
             release/postfiat-units.tar
             release/postfiat-docker-profiles.tar
             release/postfiat-cargo-sbom.cdx.json
             release/SHA256SUMS
             release/build-manifest-linux-x86_64.txt
             release/build-manifest-linux-aarch64.txt
+            release/build-manifest-testnet1-linux-x86_64.txt
       - name: Package the signed Sigstore bundle
         env:
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
@@ -285,7 +316,7 @@ jobs:
       - name: Require verified provenance before offline approval
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/verify-release-provenance release --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+        run: scripts/verify-release-provenance release --variant testnet1 --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: postfiat-release-verified

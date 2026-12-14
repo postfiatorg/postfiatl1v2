@@ -187,9 +187,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         binary_sha256 = check_binary(manifest, Path(args.binary_file), arch)
         binary = Path(args.binary_file).resolve()
+        # Safe rollout stages every variant as postfiat-node. Only signed
+        # metadata can select the Testnet-1 subject.
+        testnet1 = (manifest.get("chain_id") == "postfiat-testnet-1"
+                    and "new-devnet-accounts" in manifest.get("build_features", []))
         subprocess.run([
             sys.executable, "-I", str(Path(__file__).resolve().with_name("verify-release-provenance")),
             str(binary.parent), "--candidate", str(binary), "--arch", arch, "--sha256", binary_sha256,
+            *(["--variant", "testnet1"] if testnet1 else []),
             "--tag", manifest["release_id"], "--commit", manifest["git_revision"]
         ], check=True, stdout=subprocess.DEVNULL)
         if args.install_to:
