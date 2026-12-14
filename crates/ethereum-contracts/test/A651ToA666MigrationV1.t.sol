@@ -98,6 +98,25 @@ contract A651ToA666MigrationV1Test {
         require(migration.totalA666Released() == expected, "wrong release total");
     }
 
+    function testTwoHalfMigrationsLeaveOneSuccessorAtomInReserve() external {
+        uint256 halfSnapshot = 2_000e18;
+        // Half of the odd opening reserve (31_386_197_455 atoms) rounds down on each call.
+        uint256 halfRelease = 15_693_098_727;
+        a651.mint(holder, SNAPSHOT_A651_ATOMS);
+
+        vm.prank(holder);
+        uint256 firstRelease = migration.migrate(halfSnapshot, holder);
+        vm.prank(holder);
+        uint256 secondRelease = migration.migrate(halfSnapshot, holder);
+
+        require(firstRelease == halfRelease && secondRelease == halfRelease, "wrong installment output");
+        require(a651.balanceOf(holder) == 0, "legacy balance not burned");
+        require(a666.balanceOf(holder) == 2 * halfRelease, "wrong successor balance");
+        require(migration.totalA651Burned() == SNAPSHOT_A651_ATOMS, "wrong cumulative burn");
+        require(migration.totalA666Released() == 2 * halfRelease, "wrong cumulative release");
+        require(migration.remainingA666Reserve() == 1, "wrong rounding remainder");
+    }
+
     function testMigrationFailsAtomicallyWhenSuccessorReserveIsInsufficient() external {
         uint256 oldAmount = 4_000e18;
         a651.mint(holder, oldAmount);

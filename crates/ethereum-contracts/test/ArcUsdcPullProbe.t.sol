@@ -37,7 +37,14 @@ contract MockArcUsdc {
     }
 }
 
+interface VmArcUsdcPullProbe {
+    function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter) external;
+}
+
 contract ArcUsdcPullProbeTest {
+    VmArcUsdcPullProbe private constant vm =
+        VmArcUsdcPullProbe(address(uint160(uint256(keccak256("hevm cheat code")))));
+
     ArcUsdcPullProbe private probe;
     MockArcUsdc private token;
 
@@ -56,8 +63,63 @@ contract ArcUsdcPullProbeTest {
         require(token.allowance(address(this), address(probe)) == 0, "allowance not consumed");
     }
 
+    function testFuzzSequentialPullAccounting(uint256 firstSeed, uint256 secondSeed) public {
+        uint256 sourceBefore = token.balanceOf(address(this));
+        uint256 recipientBefore = token.balanceOf(address(probe));
+
+        // Leave at least one unit for the second pull, then use at most the remainder.
+        uint256 firstAmount = 1 + firstSeed % (sourceBefore - 1);
+        uint256 secondAmount = 1 + secondSeed % (sourceBefore - firstAmount);
+        require(token.approve(address(probe), sourceBefore), "approve failed");
+
+        probe.pull(address(token), firstAmount);
+        require(token.balanceOf(address(this)) == sourceBefore - firstAmount, "source mismatch after first pull");
+        require(token.balanceOf(address(probe)) == recipientBefore + firstAmount, "recipient mismatch after first pull");
+
+        probe.pull(address(token), secondAmount);
+        uint256 totalPulled = firstAmount + secondAmount;
+        uint256 sourceAfter = token.balanceOf(address(this));
+        uint256 recipientAfter = token.balanceOf(address(probe));
+        require(sourceAfter == sourceBefore - totalPulled, "source mismatch after second pull");
+        require(recipientAfter == recipientBefore + totalPulled, "recipient mismatch after second pull");
+        require(sourceAfter + recipientAfter == sourceBefore + recipientBefore, "combined balance changed");
+    }
+
+    function testPullWithExactAllowanceSucceedsAndConsumesAllowance() public {
+        uint256 amount = 400_000;
+        require(token.approve(address(probe), amount), "approve failed");
+        require(token.allowance(address(this), address(probe)) == amount, "allowance not exact");
+
+        vm.expectEmit(true, true, false, true, address(probe));
+        emit ArcUsdcPullProbe.Pulled(address(token), address(this), amount);
+        probe.pull(address(token), amount);
+
+        require(token.balanceOf(address(this)) == 600_000, "sender balance mismatch");
+        require(token.balanceOf(address(probe)) == amount, "probe balance mismatch");
+        require(token.allowance(address(this), address(probe)) == 0, "allowance not consumed");
+    }
+
     function testPullRejectsWithoutAllowance() public {
         (bool ok,) = address(probe).call(abi.encodeCall(ArcUsdcPullProbe.pull, (address(token), 1_000_000)));
         require(!ok, "unapproved pull unexpectedly succeeded");
+    }
+
+    function testInsufficientAllowanceRevertsWithoutChangingBalancesOrAllowance() public {
+        uint256 amount = 1_000_000;
+        require(token.approve(address(probe), amount - 1), "approve failed");
+        uint256 senderBefore = token.balanceOf(address(this));
+        uint256 recipientBefore = token.balanceOf(address(probe));
+        uint256 allowanceBefore = token.allowance(address(this), address(probe));
+
+        (bool ok, bytes memory reason) =
+            address(probe).call(abi.encodeCall(ArcUsdcPullProbe.pull, (address(token), amount)));
+
+        require(!ok, "insufficient-allowance pull unexpectedly succeeded");
+        require(
+            keccak256(reason) == keccak256(abi.encodeWithSignature("Error(string)", "allowance")), "wrong revert reason"
+        );
+        require(token.balanceOf(address(this)) == senderBefore, "sender balance changed");
+        require(token.balanceOf(address(probe)) == recipientBefore, "recipient balance changed");
+        require(token.allowance(address(this), address(probe)) == allowanceBefore, "allowance changed");
     }
 }
