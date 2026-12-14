@@ -130,3 +130,32 @@ Yours, each with the date first asked:
 ## On the map
 
 The map check found 11 items in this handoff. #604, #586 and #608 show on the map tied to a part and a task. #740, #738, #677, #688, #660 and #685 show tied to parts, but no task exists for them. #745 is open and not merged, and #512 is Task Node's own repository; neither is on the map. The r10 review and the wallet check changed no code, so they belong to no part, and no task exists for today's work.
+
+## End of session (13:30 UTC)
+
+By this test the r10 roll is safe when all six validators are moved in one window and the sixth soon after the fifth: a mixed network slows down in the rare case and never splits.
+
+I made the case happen with a test build of r10 with one line changed, so that it writes the new timeout certificate `tc-v3` at every view change that carries a prepare QC. That build was never pushed. The real trigger, two different prepare QCs at one height, I did not force. The checks on certificates are unchanged in the test build. I ran it on a fresh six-validator chain with a 15 s view timeout, killing the leader of one block per case.
+
+| Case | Result | Time |
+|---|---|---|
+| 1 r10 + 5 r9 | View 1 (r10 leader, `tc-v3`) failed, r9 refused every vote request. View 2 (r9 leader, `tc-v2`) finished the block. | 94 s |
+| 3 r10 + 3 r9 | Views 1, 2 and 3 had r10 leaders and failed. View 4 (r9 leader) finished the block. | 7 min 38 s |
+| 5 r10 + 1 r9 | The block became final at once with a `tc-v3`. The r9 validator stopped at the block before it ("consensus v2 TC schema or domain mismatch") and could not catch up. | 32 s |
+| r9 restart | Still stuck at the same block, 32 failed catch-up tries. | |
+| Back to r9 | An r10 validator whose data holds a `tc-v3` block was moved back to r9: it started, followed and voted. | |
+| Last validator to r10 | The stuck validator caught up from block 82 to 124 and agreed with all others. | |
+
+What it means for the roll. At 3 + 3 the cost is a delay. With the live 120 s view timeout and the 300 s cap I estimate 15 to 20 minutes; that is an estimate and not measured. At 5 + 1 the r9 validator stops at the block before the `tc-v3` block. The network runs on exactly the five validators it needs until that validator runs r10, so one more failure in that window would stop the chain. A validator moved back to r9 still runs on data that holds such a block; it only refuses the next new one.
+
+My recommendation: roll r10 as it is, in one window, without long pauses between validators. The one decision that is yours: if no exposure at all is wanted, `tc-v3` could get its own activation height, set after all six run r10. That is a change in the code of #738 and in its Lean model, and it needs a new release. I lean to roll as it is.
+
+How likely the real case is: at one height, the first leader builds a prepare QC and fails, then the next leader builds a second QC and fails while that QC has reached only some validators, and then an r10 validator must collect timeout votes naming both QCs. That is a rare double failure in a short window; in 35 minutes of deliberate killing on the earlier mixed run (more than 40 view changes, three double kills) it did not happen once.
+
+Not checked:
+
+- The real trigger was not forced. The test build makes `tc-v3` appear far more often than real r10 would, though the reaction of the network is the same code path.
+- The live timings, separate machines, the external signer, the signed release files, the cases 2 + 4 and 4 + 2 (by the code, 4 + 2 behaves like 3 + 3), and fast payments. No payments were sent in this run.
+- Whether a validator moved back to r9 survives a replay from an older snapshot across a `tc-v3` block.
+
+The red check on main (`rust-ci` on `554b253c3`) passed on its second try at 13:11 UTC, so that commit is green and the test fails only sometimes. The checks on #745 were at 14 of 19 passed, none failed, at 13:10 UTC.
