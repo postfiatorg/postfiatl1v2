@@ -1,6 +1,6 @@
 # Testnet-1 r10 · snapshot rehearsal, 14 December 2026 UTC
 
-**HOLD for signed feature-build provenance.** Replay and rollback passed. The default binary cannot open this chain. See the [operator runbook](../../ops/testnet-1/r10-rollout-runbook.md).
+**HOLD for signed feature-build provenance.** Replay and rollback passed. The default binary cannot open this chain. See the [operator runbook](https://github.com/postfiatorg/postfiatl1v2/blob/104d47ed5b07861af62e23b1cb7cf50c91bf707f/ops/testnet-1/r10-rollout-runbook.md).
 No live validator, read service or wallet proxy was contacted or changed.
 No deployment, release signing or network transaction took place.
 
@@ -47,7 +47,7 @@ isolation launcher and concurrent local compilation. Use separate fleet measurem
 for validator downtime.
 
 Testnet-1 has a root account hash and ordered-history v2 from height 1.
-[The verifier](../../crates/node/src/block_replay_wallet.rs) initializes the
+[The verifier](https://github.com/postfiatorg/postfiatl1v2/blob/104d47ed5b07861af62e23b1cb7cf50c91bf707f/crates/node/src/block_replay_wallet.rs) initializes the
 replay from genesis when there is no history checkpoint, checks block order,
 certificates, archived payloads and receipts, and rejects a v2 root mismatch
 at the offending height. This covers 1–5,484 inclusive. Height zero has no
@@ -98,7 +98,7 @@ proof submissions or private writes were attempted.
 
 The original `private-replica` profile with a five-block maximum lag served
 health methods but refused other reads with `replica_lagging` once the
-[120-second source record expired](../../crates/node/src/rpc_read_cache.rs).
+[120-second source record expired](https://github.com/postfiatorg/postfiatl1v2/blob/104d47ed5b07861af62e23b1cb7cf50c91bf707f/crates/node/src/rpc_read_cache.rs).
 To test the actual profile, a second local copy served the same tip with
 standard RPC. Only the catch-up client was allowed a TCP connection to the
 chosen test port. The migrated copy ran the following with scratch paths.
