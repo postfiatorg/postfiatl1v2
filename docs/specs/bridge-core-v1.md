@@ -5,7 +5,7 @@
 A bridge transfer changes two ledgers. To decide whether to credit value, the receiving ledger needs to know
 which source state it can trust, what happened in that state and whether the transfer has already settled.
 
-**V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. They run independently of the historical transaction dispatcher. The activation gates in §8 still apply.
+**V2 Ethereum evidence.** The [shared Beacon updater](../BRIDGE-PROTOCOL-V2-SECURITY.md) and native state and receipt checks below extend the baseline. The transaction dispatcher enforces genesis-selected inbound activation (§2). The activation gates in §8 still apply.
 
 ## Terminology & Notation
 
@@ -57,7 +57,7 @@ It can affect **liveness** by preventing a true statement from settling. These d
 | Class | What safety depends on | Who or what can delay settlement |
 | --- | --- | --- |
 | Ethereum light client | The initial beacon header and committee must be correct. Ethereum finality and sufficient honest sync committee participation must hold. | Committee participation, witness providers, prover and submitter |
-| Solana stake certificate | The governed anchor and handoffs must identify the right stake and validators. Honest voting and proof-of-possession registration for BLS keys are assumed. | Certificate signers, data capture, handoff and deposit provers |
+| Solana stake certificate | The governed anchor and handoffs must identify the right stake and validators. Governed safety profiles verify BLS proofs of possession. Honest voting remains an assumption. | Certificate signers, data capture, handoff and deposit provers |
 | PFTL finality proof | The verifier must start from the right chain, authority and checkpoint. It relies on PFTL consensus, guest ancestry and application checks, and the destination contract. | Validators, prover, relay and destination inclusion |
 | Committee checkpoint | Honest members must attest only canonical, sufficiently deep blocks and the correct receipts root and observed head. | Loss of quorum, missing block receipts or an unavailable authorized submitter |
 | Controlled rehearsal | The operator supplies the evidence. Strict V1 confines this class to rehearsal. | Operator |
@@ -138,9 +138,11 @@ The registry rejects missing or reordered headers, batches that exceed retention
 
 #### Settlement rules for activation
 
-The header updater and readers are implemented as standalone code. The following rules govern their integration. Current USDC proposals still use §3.1 and current NAVCoin transactions still use §4.
+**Inbound activation.** The shared registry above supports batched reads. The transaction dispatcher uses an inline proof against the genesis anchor. Set `inbound_proof_height` to the first mandatory height. `Genesis::for_new_chain` selects 1. Historical genesis files without this field preserve replay. Pin the SP1 program key, trusted Beacon slot, root and sync committee in `inbound_bootstrap`. Missing configuration or unavailable proofs halt affected settlements.
 
-- **One authority per height.** Pin the key, bootstrap, retention policy and cutover height in governance. Include the registry commitment in the replicated root. Replay prior heights with their original rules. At and after cutover, Ethereum routes using the registry must reject committee certificates, including during outages. Reconcile outstanding packet IDs and nullifiers at cutover to prevent cross-version double settlement. Base needs separate rollup finality.
+- At and after the sunset, destination consumption, return import, source refunds and external lane releases require `ethereum_beacon::require_inbound`. Reject committee-only evidence and controlled shortcuts even under compatibility replay. Retain route quorum, event inclusion, packet matching and spent-ID checks.
+- Authenticate the 283-byte Helios journal against the pinned bootstrap and require a newer finalized slot. For Ethereum use the finalized execution number as the observed head. Follow 1–256 consecutive parent headers by Keccak and RLP to the exact checkpoint hash, height and receipts root. Verify both controller and token EIP-1186 account paths and governed runtimes against its state root.
+- For Base (8453), governance must pin an Ethereum contract that records **finalized** Base block hashes. Prove its code hash and nonzero storage word at `keccak256(BE256(head) || mappingSlot)` under the finalized Ethereum state root. Begin with that Base header, then follow the same chain and account checks. Base inherits the adapter's finality and upgrade assumptions. A sequencer head or an unfinalized output cannot serve as this pin.
 - **Permissionless evidence.** Any relayer may supply an update or a proof. The ledger determines the controller, recipient, amount and token. Replaying a proof cannot redirect funds. A copied proof conveys no payment right. Paying provers requires a separate transcript-bound payout mechanism.
 - **Cancellation and consumption.** For a pending debit, accept exactly one matching terminal event. Anyone may prove a cancellation from the pinned controller, strictly after expiry and subject to the local refund height. Credit only the original debit owner. Require no additional issuer assertion of non-consumption on this path. A missing event, absent storage slot or elapsed deadline cannot independently authorize a refund.
 - **Returns and deposits.** Consume the proven burn ID or deposit nullifier exactly once in the same transaction as credit. Preserve reserve checks and exposure limits. Derive vault and token keys from the governed contract layout and require both authenticated runtime hashes before checking balances. Multiple deposits under one retained state root must leave the header cursor unchanged.
@@ -234,6 +236,11 @@ The `vault_bridge_deposit_liveness_v1` gate allows an eligible stale, unclaimed 
 A Solana deposit needs both a vault receipt in the reconstructed block and a certificate from an authenticated signing set.
 If the certificate names a descendant, its signing slot can fall in a different epoch from the deposit.
 
+Safety profiles require distinct BLS keys ranked by descending stake, with ascending compressed keys for ties.
+Governance checks each proof of possession and both anchor commitments. Before credit, execution checks
+expiry, permanent exclusions and gross cumulative and rolling limits across profile revisions.
+See [Solana admission and refunds](pfusdc-solana-alpenglow-ingress-spec.md#11-formal-verification-boundary-and-regression-evidence).
+
 #### Authenticate the signing set and block
 
 1. **Authenticate a new epoch when needed.** The handoff guest verifies finality under the recorded next set. Overlapping signers must represent at least `old_total − floor(old_total / 3)` of prior stake. For slow finality, only validators who signed both votes contribute to this overlap.
@@ -301,12 +308,11 @@ and cancellations. The original pfUSDC path uses `BlockDomainEpoch` (`crates/pfu
 
 A storage snapshot can establish the permanent deposit record in §3.1. To establish consumption, cancellation,
 a burn or a lock, the receiver needs a successful transaction and a specific log from the expected contract.
-These routes certify `receipts_root` and verify the event under it. They rely on signers for the external checkpoint
-without running Beacon or Base rollup consensus. They also require a separate consensus parser and the block's receipts to rebuild the trie.
+These routes verify events under a certified receipts root. Before sunset the signers select the external checkpoint. From sunset onward §2 also requires independent authentication of that same root. Rebuilding the trie still requires the block receipts.
 
 ### 4.1 Authenticate the root, then the event
 
-1. **Validate the equal-weight roster.** For `4 ≤ n ≤ FASTSWAP_MAX_VALIDATORS = 64`, quorum is `q = floor(2n/3) + 1`. Validator IDs must be strictly ordered and the recomputed roster root must match. The schema selects ML-DSA-65 or, with `new-devnet-accounts`, the active ML-DSA-87 profile. This selection is independent of the guest in §3.3.
+1. **Validate the equal-weight roster.** For `4 ≤ n ≤ FASTSWAP_MAX_VALIDATORS = 25`, quorum is `q = floor(2n/3) + 1`. Validator IDs must be strictly ordered and the recomputed roster root must match. The schema selects ML-DSA-65 or, with `new-devnet-accounts`, the active ML-DSA-87 profile. This selection is independent of the guest in §3.3.
 2. **Authenticate the checkpoint.** The PFTL domain, authority epoch and committee root must match. The equal-weight certificate needs at least `q` strictly ordered member votes. For schema 2 weighted committees apply the power and signer tests in [Return certificates](#what-a-return-certificate-establishes). The verifier checks every signature over the checkpoint-bound vote under `ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1`.
 3. **Prove receipt inclusion.** The path uses the nibbles of `RLP(transaction_index)` directly. The parser follows branches and compact extension or leaf paths. Child references must be byte strings. It compares 32-byte references by Keccak and 1–31-byte references by byte equality. Nested lists fail this check. The path must yield the exact receipt bytes with no trailing nodes.
 4. **Decode the receipt.** The parser accepts a legacy list or strips one type byte in `0x01..=0x7f`. It rejects type zero. A valid receipt has four fields, status `[1]`, a 256-byte bloom and an in-range log index.
@@ -441,14 +447,18 @@ anchor and inclusive epoch boundary. PFTL proof tests exercise extra transition 
 
 ### 6.3 Lean 4 proof coverage and source drift
 
-The [Lean 4 manifest](../../formal/lean/bridge-finality/lean-check.toml) lists **106 theorems**. Results for V2 ancestry and replay, export/refund exclusion,
-cross-chain supply and Solana caps and replay depend on the model's assumptions. These include correct and final Ethereum events, `ProofSound` and `HandoffProofSound`.
+The Wave A review covers Rust at `117110071`. The [Lean manifest](../../formal/lean/bridge-finality/lean-check.toml) pins 125 theorem statements, their local dependencies and the modeled sources. The following results use the `BridgeFinality` namespace.
 
-Of the original 98, **39** belong to the Option D module (#626). They cover genesis-determined certificate format, transition exclusivity, `PFSOLRC2` round-trip and route separation, and hold conservation.
+| Boundary | Theorems and scope |
+| --- | --- |
+| Checkpoints and packet accounting | `CheckpointAuthority.commit_spec`, `consumed_receipt_rejected` and `consumed_proof_rejected` cover successful controller calls. `ExportRefund.l1_supply_conservation` and `l1_export_refund_mutual_exclusion` cover packet balances and terminal states. Historical V2 ancestry assumes `ProofSound`. |
+| Solana (§3.2) | `GovernedIngress.anchor_authenticated`, `no_duplicate_credit`, `no_overmint`, `credit_before_expiry` and `refund_excludes_credit` cover the safety profile. Epoch authentication assumes `HandoffProofSound`. |
+| Arc with an era floor | `Arc.rotation_bound`, `eviction_moves_floor`, `evicted_interval_rejected`, `historical_signer_bound` and `historical_finality_unchanged` cover 64 retained rotations. Each interval is open at its floor and closed at its rotation. Rotation blocks require the recorded hash and both sets. `historical_hash_pinned` requires a prior hash for ordinary historical blocks. `stale_header_rejected` excludes proofs more than 256 blocks behind the tip. `era_conservation` and `no_era_replay` use a separate single-use deposit ledger. The finality table alone permits multiple deposits per block. |
+| Ethereum (§2) | `Beacon.verified_advance` and `header_replay_rejected` cover consecutive single-block updates. `retained_mpt_binding` requires the expected event under the retained receipts root. `retained_storage_binding` binds a nonzero slot value through the account's storage root to the retained state root. |
 
-The source check in §7 reports drift in **2 of 15** pinned bridge files, `crates/bridge/src/lib.rs`
-and `crates/execution/src/pftl_uniswap_ethereum_verification.rs`. The model does not cover the shared header updater or native state parser.
-A source fingerprint alone cannot establish correspondence between a model and running code.
+[The differential test](../../crates/execution/tests/lean_bridge_finality_conformance.rs) compares every modeled pre-state, action, outcome and post-state with the [Lean trace](../../formal/lean/bridge-finality/BridgeFinality/Conformance.lean).
+The 140 rows exercise Rust BLS and MPT checks, Solana credit and exclusion, Arc rotation and proof admission, and controlled-route packet accounting. Eight mutated traces must fail at their changed rows.
+Lean treats cryptographic verification as an input. The trace uses synthetic positive SP1 journals and single-block Beacon commits. It leaves Helios internals, multi-block ancestry, parser correctness and live settlement outside the proof.
 
 ## 7. Deployment evidence and artifact identity
 
@@ -496,7 +506,7 @@ do
   git show "HEAD:programs/$guest/elf/$guest-program" | sha256sum
 done
 python3 -B scripts/test-proof-public-input-inventory
-python3 -B scripts/check-lean-formal-proofs --check-sources
+python3 -B scripts/check-lean-formal-proofs --check-sources --strict-sources
 ```
 
 ### 7.3 Build coverage and other packages
@@ -516,7 +526,7 @@ These gates cover deployment and assurance for the affected routes. No automated
 | **Ethereum backing** (§3.1) | Demonstrate an independently enforced binding from the authorized USDC implementation and vault to the balance slot and runtime hashes. Extend the archived inclusion test with wrong account/slot, empty trie, empty branch, divergent leaf, zero and empty-code vectors against the release guest. |
 | **PFTL authority and V2** (§§3.3, 4.3) | Demonstrate the intended validator profile and transitions with real proofs. Verify deployed bytecode and keys, rejection of height overwrite and retired-tip advancement, shared-block receipts, expiry and refund. A testnet route flag cannot close this gate. |
 | **Committee and governance** (§§2, 4) | Record actual signer sets, rotation powers, upgrade delays, user exit opportunities, pause authority, cap exposure and recovery on quorum loss. Explicitly accept the weaker return trust model or change it before relying on light-client security in both directions. |
-| **Parser assurance** (§6) | Add direct bridge-crate branch, extension, short-reference and malformed termination vectors plus positive V1 consume and `Locked` cases. Require sustained corpus fuzzing and panic review across MPT, RLP and ABI. Reconcile Lean source drift before claiming current model coverage. |
+| **Parser assurance** (§6) | Add direct bridge-crate branch, extension, short-reference and malformed termination vectors plus positive V1 consume and `Locked` cases. Require sustained corpus fuzzing and panic review across MPT, RLP and ABI. |
 | **Settlement availability** (§5) | Measure queue, proof, quorum and inclusion delays against each route's own clock. Demonstrate redundant continuous service or disclose and enforce bounded windows. Permissionless fee-based proving would also require proof unstealability, for example by binding the prover identity to the proof transcript. Deposit replay protection alone gives no fee entitlement. |
 | **Architecture and setup** (§§2–3) | Commit the shared registry to replicated state and govern its key, bootstrap, retention, recovery and activation height. Verify real header proofs, batch costs, retention and replay through the cutover. Measure stale-anchor costs. Native STARK verification remains open. Groth16 requires a trusted setup. |
 | **Local boundaries** (§6.1) | Keep accounting-only mutations and debug proofs isolated. Test both network IDs explicitly, replace substring-based verifier classification and resolve local pause and partial-fill replay differences before using the tools for reconciliation. |
@@ -571,9 +581,9 @@ Paths refer to the baseline unless a dependency revision or version follows `@`.
 | §6.2 | Cross-layer tests | `crates/node/src/ethereum_receipt_proof_builder.rs:839-878`<br>`crates/node/src/tests/external_lane_checkpoint_source_tests.rs:783-803`<br>`crates/execution/src/market_nav_execution_tests.rs:4935-4980,5023-5107` |
 | §6.2 | Ethereum fixture | `programs/pfusdc-eth-mainnet-ingress/src/b23_ingress_tests.rs:7-24,63-82,209-222,253-264`<br>`programs/pfusdc-eth-mainnet-ingress/tests/fixtures/mainnet-deposit.json:1`<br>`programs/pfusdc-eth-mainnet-ingress/src/lib.rs:565-668` |
 | §6.2 | Regression tests | `solana/pfusdc-vault/src/lib.rs:252-266`<br>`crates/types/src/tests.rs:4645-4656`<br>`crates/execution/src/solana_bridge.rs:2619-2628,2659-2759`<br>`crates/pfusdc_proofs/src/tests.rs:944-1039,1139-1168,1195-1225` |
-| §6.3 | Lean manifest and assumptions | `formal/lean/bridge-finality/lean-check.toml:36-143`<br>`formal/lean/bridge-finality/BridgeFinality/VerifierV2.lean:448-461,855-865,980-991`<br>`formal/lean/bridge-finality/BridgeFinality/ExportRefund.lean:790-827,1480-1491`<br>`formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:373-385,616-630,945-956` |
+| §6.3 | Lean manifest and assumptions | `formal/lean/bridge-finality/lean-check.toml [theorems]`<br>`formal/lean/bridge-finality/BridgeFinality/VerifierV2.lean:448-461,855-865,980-991`<br>`formal/lean/bridge-finality/BridgeFinality/ExportRefund.lean:790-827,1480-1491`<br>`formal/lean/bridge-finality/BridgeFinality/SolanaBridge.lean:373-385,616-630,945-956` |
 | §6.3 | Option D | `formal/lean/bridge-finality/BridgeFinality/OptionDSolanaAndGenesis.lean:180-226,337-354,575-625,810-818,903-912,967-1008,1520-1550` |
-| §6.3 | Drift checks | `formal/lean/bridge-finality/lean-check.toml:16-34`<br>`scripts/check-lean-formal-proofs:969-1004`<br>`.github/workflows/lean-formal-verification.yml:196-201` |
+| §6.3 | Drift checks | `formal/lean/bridge-finality/lean-check.toml [sources]`<br>`scripts/check-lean-formal-proofs:969-1004`<br>`.github/workflows/lean-formal-verification.yml (lean-models and lean-source-drift)` |
 | §7.1 | December testnet | `docs/handoffs/2026-12-09___postfiatchad__navcoins_b24_bmnrc_lean4_gates_zoz_and_devnet_tasknode.md:15-20,67-75,87-89`<br>`docs/handoffs/2026-12-11___dravlic__validator_3_started_677_merged_r9_install_note_604_cut_to_its_core.md:28-32,125-126` |
 | §7.1 | November devnet | `docs/status/bridge-audit-map.md:5-14,27-29,192-196`<br>`docs/status/network-status.md:100-114,121-142` |
 | §7.2 | Ethereum ingress and egress | `docs/status/bridge-audit-map.md:175-177,188`<br>`ops/withdraw/proof_host.rs:8-14,43`<br>`solana/pfusdc-egress-verifier/src/groth16.rs:10-11`<br>`docs/status/bridge-audit-map.md:178-188` |
@@ -613,6 +623,6 @@ route and public endpoints as correlatable even if a later transfer is shielded.
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
-| 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | A false committee root assertion can defeat receipt inclusion. No atomic time bound spans both chains. |
+| 1. A receiver needs evidence for each direction and an explicit trust model. | The outbound proof and inbound checkpoint have different authorities. | `crates/execution/src/pftl_uniswap_ethereum_verification.rs` · `verified_external_log` | Before sunset the committee selects the root. After sunset settlement also requires the finalized chain and account proofs. No atomic time bound spans both chains. |
 | 2. A light client authenticates header transitions before an application consumes state. | The V2 header guest authenticates both execution roots once for native readers. | `programs/ethereum-beacon-header/src/lib.rs` · `crates/execution/src/ethereum_beacon.rs` | The updater needs governed activation. Existing ingress still combines finality and storage. |
 | 3. Authenticate the account under the state root, then the requested slot under its storage root. Absence differs from a positive deposit. | The guest checks witness keys against policy. WETH derives slot 3 from the vault. | `programs/pfusdc-eth-mainnet-ingress/src/lib.rs` · `verify_contract`, `validate_weth_policy`, `address_mapping_slot` | USDC still needs an independent token implementation, code hash and balance layout binding. A valid trie path alone cannot establish those semantics. |

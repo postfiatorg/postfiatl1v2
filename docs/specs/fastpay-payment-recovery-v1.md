@@ -5,7 +5,7 @@
 **Not in scope:** multi-owner atomic swaps or FastSwap DvP
 **Model:** `crates/fastpay-prototype/src/cancellation_model.rs`
 
-> The window and cancellation rules below describe historical recovery. For the governed permanent redemption path and pruning, see [FastPay §§2.3 and 5.2](fast-lanes-v1.md#23-recover-a-missed-payment).
+> The window and cancellation rules below describe historical recovery. For the governed permanent redemption path and pruning, see [FastPay §2.3](fast-lanes-v1.md#23-recover-a-missed-payment) and [§5.2](fast-lanes-v1.md#52-governed-pruning). [§6.6](fast-lanes-v1.md#66-what-lean-proves) gives the assumptions for `permanent_redemption`, `redemption_no_double_spend`, `prune_preserves_live_claim` and `prune_blocks_replay`, and the scope of the Rust and Lean trace check.
 
 ## 1. Problem and non-negotiable safety rule
 

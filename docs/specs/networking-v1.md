@@ -37,13 +37,9 @@ The builder rejects empty or untrimmed hosts, ASCII whitespace, slash and comma.
 
 After assigning endpoints, sort by textual node ID. At eleven peers the sequence begins 0, 1, 10, 2. Peer 10 keeps its original ports.
 
-Throughout this document, `H(tag, bytes)` is lowercase hex of SHA3-384 over the UTF-8 tag, one zero byte and the supplied bytes. The result has 96 characters. The topology ID is H with tag `postfiat.network.topology.v1` over the compact Serde JSON array `[chain_id, genesis_hash, protocol_version, peers]`. Each peer object emits fields in this order.
+Throughout this document, `H(tag, bytes)` is lowercase hex of SHA3-384 over the UTF-8 tag, one zero byte and the supplied bytes. The result has 96 characters. The membership ID in the `topology_id` field is H with tag `postfiat.network.membership.v2` over compact Serde JSON `[chain_id, genesis_hash, protocol_version, sorted_node_ids]`. Host, ports and multiaddress are routing data (Appendix [2]). Rebuild old endpoint-bound topology files together before switching the fleet. Thereafter peers can use different routes to the same IDs. Reload the configuration to use a new endpoint. No registry key change is needed.
 
-```text
-node_id, host, p2p_port, rpc_port, p2p_address
-```
-
-Changing one endpoint and rebuilding changes the topology ID for **every** peer. Two validators can agree on the chain and disagree on transport signatures after a partial rollout. Compare their topology IDs before investigating their signing keys.
+The ID scopes the transcript. Authority comes from the height-specific registered key and the signed frame. In particular a new address does not authorize a replacement ML-DSA key. The ephemeral ML-KEM key belongs to the authenticated hello. See `endpoints_are_routes_not_membership` and `wc1_signed_pull_survives_endpoint_change_and_rejects_tampering`.
 
 The node's file reader bounds and deserializes the JSON. It does not repeat construction or recompute the ID. Lookup takes the first matching node ID. The listener checks its own membership and domain against local status. For a round, `active_transport_targets` obtains the roster effective at the block height, including membership changes due then. It requires local participation and an endpoint for every active ID. It excludes self and rejects an empty target list.
 
@@ -140,6 +136,10 @@ A signing epoch is the period for which a roster and key selection apply. Sessio
 3. Each side derives two AES-256-GCM keys, one per direction. This keeps the first request and first response under different keys even though both counters start at zero.
 4. The listener confirms the session when it opens its first protected request with an allowed schema. Application processing can still refuse that request.
 
+**KEM validation and custody.** `crates/crypto_provider/src/mlkem.rs` checks both 12-bit values in each three-byte group of the 1,536-byte polynomial vector against 3329. Exclude the final 32-byte seed. Validate the 3,168-byte expanded local key, its embedded public key and SHA3-256 hash. Check ciphertext length before decapsulation. Never signal implicit rejection as a separate wire error (Appendix [3], §§7.2–7.3).
+
+`transport_session.rs` delegates fresh generation and encapsulation to AWS-LC's system-seeded AES-256 CTR_DRBG (Appendix [4]). No caller-supplied seed enters the live handshake. Provider-owned secret buffers use their drop cleanup. Rust wraps temporary record buffers in `Zeroizing`. Audit provider builds independently for regulated deployment. A passing `wc1_fips203_provider_roundtrip` checks interoperability, not module certification.
+
 **Exchange bytes.** Hello and reply each require exactly `schema`, `from`, `material` and `auth`. The signed frame uses the JSON array `[schema, topology_id, parent, material]` as payload. The hello parent is the empty string. The reply parent is the hello message ID. Material is standard Base64 of the public key or ciphertext, each 1,568 bytes before encoding.
 
 | Version | Hello schema | Reply schema |
@@ -167,7 +167,9 @@ For an address matching m of n topology entries, start with `floor(group limit �
 
 An ordinary idle connection waits at most 60 seconds, subject to the configured timeout and a 1 ms floor. Only a confirmed session gets the two-hour idle window. Once data arrives, the frame permit wait and read share a timeout clamped to 1–10,000 ms. The hello's 96 KiB check runs after the listener reads the bounded line. A connection handles at most 4,096 requests including the hello and opened requests later refused.
 
-These limits bound concurrency. They provide no priority among topics, and some typed parsing precedes signature verification. A peer's ability to consume a slot does not imply that a vote will arrive before its deadline.
+After bounded frame read, each address group reserves two handler slots for validator timeouts and two separate slots for prepared-batch pulls. A topic selects a queue only. It grants no authentication. Transaction sharing uses separate handler permits, admission queues and per-peer outbound workers. Saturating the share FIFO cannot evict a timeout. Socket and frame budgets are still shared, so this is isolation after framing (Appendix [1]). See `handle_transport_validator_connection` and `wc1_view_growth_and_isolated_timeout_queue`.
+
+Each peer worker delays reconnection after consecutive failures by 100 ms × 2^(failures − 1), capped at 30 seconds, resetting on success. Batch and vote transport failures double their configured base with a 30 second ceiling or the configured base if larger. A transient vote reply resets the reconnect delay. Within a phase, the proposer retries that vote at the configured interval with a 50 ms floor. The phase deadline bounds all vote sleeps. See `reconnect_delay` and `peer_retry_ms`.
 
 ## 6. Recover after a lost reply
 
@@ -211,9 +213,12 @@ The references below mark the limits of these results. Scored gossip [1] is a **
 1. [GossipSub: Attack-Resilient Message Propagation in the Filecoin and ETH2.0 Networks](https://arxiv.org/pdf/2007.02754) — Dimitris Vyzovitis, Yusef Napora, Dirk McCormick, David Dias, Yiannis Psaras (2020).
 2. [The Transport Layer Security (TLS) Protocol Version 1.3](https://www.rfc-editor.org/rfc/rfc8446.html) — Eric Rescorla (2018).
 3. [FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) — National Institute of Standards and Technology (NIST) (2024).
+4. [NIST SP 800-90A Rev. 1, §10.2.1, CTR_DRBG](https://csrc.nist.gov/pubs/sp/800/90/a/r1/final) — NIST (2015).
 
 | Paper invariant or design objective | Post Fiat design | Code location | Honest gap |
 | --- | --- | --- | --- |
 | 1. Mesh resilience depends on peer selection, scoring, duplicate control and repair. | The implementation uses configured peers, bounded frames and explicit catch-up. | `crates/network/src/lib.rs` · `apply_fault_plan`, `fault_plan_drops_duplicates_and_delays_messages` | Simulation does not implement a scored mesh, decaying penalties, topic isolation or lazy gossip repair. |
+| 1. Peer identity survives a route change. | Sign a membership domain and verify registry keys. | `network/src/lib.rs` · `topology_with_peers` | Route distribution remains operational. |
 | 2. TLS 1.3 binds authentication to the transcript and separates record keys and counters by direction. | R7 signs the hello and linked reply, derives directional keys and authenticates each record at the expected counter. | `crates/node/src/transport_session.rs` · `initiate`, `accept`, `Session::open` | The custom exchange lacks TLS Finished messages. Record counters cannot detect an application retry on a fresh connection (R9). |
-| 3. ML-KEM establishes a shared secret with specified key and ciphertext checks. | The session endpoints use ML-KEM-1024, signed frames and directional record keys. | `crates/node/src/transport_session.rs` · `initiate`, `accept`, `seal`, `open` | FIPS 203 alone does not certify the provider, entropy, HKDF construction, endpoint authentication or coverage of unsealed requests. |
+| 3. ML-KEM establishes a shared secret with specified key and ciphertext checks. | The session endpoints use ML-KEM-1024 with expanded-key, modulus, hash and ciphertext size checks, signed frames and directional record keys. | `crates/node/src/transport_session.rs` and `crates/crypto_provider/src/mlkem.rs` · `initiate`, `accept`, `seal`, `open` | FIPS 203 alone does not certify the provider, entropy, HKDF construction, endpoint authentication or coverage of unsealed requests. |
+| 4. Generate fresh key material with a seeded DRBG. | Use AWS-LC for key generation and encapsulation. | `transport_session.rs` · `initiate`, `accept` | Entropy quality depends on the deployed platform. |

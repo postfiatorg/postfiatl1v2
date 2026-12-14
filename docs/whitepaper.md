@@ -10,7 +10,7 @@ Post Fiat is a ledger where authorized validators check transfers of financial c
 
 A **NAVCoin** represents a unit of exposure under an issuer's valuation rules. Net asset value (NAV) is the value of assets less liabilities per unit. The issuer defines the rights attached to the unit, including who may redeem it and on what terms. Validators check the ledger rules that govern it. A custodian still controls any securities held outside the ledger.
 
-**CODE** describes an implementation at `384b0bf2c`. The numbered rules summarize acceptance conditions for the stated profiles. **SPEC ONLY** describes an economic model or proposed extension. **LIVE** would require separate evidence of deployment, configuration and operation. This paper makes no such claim. See [Network Status](status/network-status.md) for operational reporting.
+**CODE** describes an implementation at `117110071`. The numbered rules summarize acceptance conditions for the stated profiles. **SPEC ONLY** describes an economic model or proposed extension. **LIVE** would require separate evidence of deployment, configuration and operation. This paper makes no such claim. See [Network Status](status/network-status.md) for operational reporting.
 
 | A holder asks | What the ledger can establish | What the holder must establish separately |
 | --- | --- | --- |
@@ -100,7 +100,11 @@ An alternative issuer policy could commit orders before the next observation and
 
 A proof can preserve the privacy of a calculation while the public learns its totals. The observer's harder problem is identifying what was left out. Consider two issuers presenting the same $1 million custody balance. Each statement can be authentic. Two separately valid proofs can still leave $2 million of claims backed by only $1 million.
 
-For that risk, require a common cutoff, stable custody identifiers and an independent reconciliation of allocations across issuers. Creditors also need a way to check inclusion of their liabilities. An observer can challenge a confidential holding only with authorized access to the relevant records or a proof about that holding. A public commitment alone cannot reveal a prohibited asset. These are issuer diligence requirements, outside R1–R3.
+**What can a creditor check?** Reconcile three records at the same cutoff, in the same units for each asset.
+
+1. **Asset attestation (CODE).** Verify the source signatures or attested transcript against the governed route, observation window and reserve proof public values. The route check excludes reuse of a registered custody source across issuers. It cannot discover an undisclosed lien, an unregistered alias or a liability outside the submitted records.
+2. **Public liabilities (CODE).** Reconcile issued supply to outstanding units across public balances, escrow and other custody, including each shielded reserve and collected fees exactly once. Deposits and exits reclassify backing. Only authorized creation and retirement change issued supply. Count unpaid redemption obligations against available assets even after the shares have been retired. Check the per-asset turnstiles in R8 separately. A surplus in one asset cannot cover a shortfall in another.
+3. **Creditor inclusion (ROADMAP).** A Provisions-style extension would publish a signed Merkle-sum root per issuer, asset and cutoff. Each leaf commits to a unique blinded creditor identifier and a nonnegative balance. Internal hashes bind both child hashes and checked sums. Give each creditor its opening and ordered sibling hashes and sums to recompute the root and total. Require range and no-overflow proofs for hidden amounts, reconcile the root total against the public register without double counting, and compare eligible controlled assets against all included claims. A missing creditor must be able to dispute omission. Even a valid path proves inclusion of only that claim. The current reserve proof issues no such receipt.
 
 **R6 · Determine whether a challenge can halt the asset (CODE).** The active SP1 reserve profile in R1 verifies the proof on submission. A challenge transaction against that packet fails with `nav_packet_consensus_verified`. A manager who finds missing shares cannot rely on this transaction to stop trading.
 
@@ -120,6 +124,12 @@ The pricing circuit has a useful counterexample. In this test, pfUSDC and pNOK a
 
 This cap limits public extraction. If a proof system failed, a counterfeit note could still consume real inventory before a legitimate holder exits. Amounts, timing and destination accounts can also identify thinly traded flows. One holder's disclosure proves nothing about all other positions.
 
+**Two pools, two risk limits.** The genesis PQ pool identity is `PFT-PQ-SHIELDED-POOL-V1` in `crates/types/src/pq_payment.rs`. Chain, genesis and protocol version bind its payment context. Domain eligibility, governance activation and freezes still govern use. This Binius pool uses PFSH03, ML-DSA spend authorizations and ML-KEM delivery. Its transparent proof relies on the [conditional masked-code analysis](specs/pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance). PFSH04 remains a proposal.
+
+Orchard and Binius keep separate roots, spent-note indexes, verifiers and per-asset backing. Neither accepts the other's notes or debits its inventory. In Binius, `reserve′ = reserve + mint − exit − inner_fee` must fit an unsigned 64-bit amount. Orchard enforces its own turnstile. A quantum break of Orchard could expose old ciphertexts or allow counterfeit withdrawals up to its remaining inventory. It gives no direct authority to mint Binius notes. A withdrawn unit can still circulate publicly, so isolation cannot compensate an injured holder.
+
+**Sunset policy (ROADMAP).** Announce a governance cutoff for new Orchard deposits, allow a monitored withdrawal window while verification is still credible, then reconcile remaining claims and retire the pool only after resolution. Migration requires a finalized Orchard exit to a public balance and a separately authorized Shield of an eligible asset into Binius. Amount and timing can link the two actions. If classical soundness is already in doubt, suspend automatic exits for reconciliation. No private conversion proof or automatic sunset height is assumed.
+
 ### 1.7 Market design for private exchange
 
 **Does crossing orders hide trading intent? (SPEC ONLY)** Imagine a sealed auction in which limit orders cross at one price. At that price buyers want 900 units and sellers offer 800. The auction can match 800 on each side, leaving 100 to buy. A report of the 100-unit residual alone omits the 1,700 units of gross interest. It can still reveal the most informative part of the trade.
@@ -136,6 +146,8 @@ A defensible experiment would commit orders before the cutoff, require a stated 
 
 For seven validators, two groups of five share at least three members. If at most two are dishonest, at least one honest signer lies in the intersection. Agreement across rounds also depends on retaining voting locks through restarts. With only four validators available, a new quorum cannot form.
 
+**Two-phase view change (CODE).** [HotStuff §7.2](https://arxiv.org/pdf/1803.05069) motivates the local recovery rule. A timeout closes the view for fresh votes. Its signer must report a verified Prepare certificate covering any durable precommit. A later proposal quotes the previous view's quorum timeout certificate and follows its elected high certificate, if present. A conflicting Prepare requires either a newer verified Prepare certificate for the proposed block or a timeout quorum at or above the local lock whose highest report is absent or strictly below the lock. The latter excludes a commit at that lock under honest intersection. It authorizes that Prepare only. The signer retains its durable lock and voting history. Compact bounded timeout evidence authenticates the reports and carries the elected certificate. Historical evidence still resolves every referenced certificate. See `authorize_consensus_v2_prepare_vote` and `verify_consensus_v2_timeout_certificate` in `crates/ordering_fast/src/consensus_v2.rs`.
+
 **R10 · Check a change of membership (CODE).** The Cobalt safety check compares the groups on which the old and new configurations rely. For a group of size n, threshold q and declared fault budget t, require `t < 2q − n` and `2t < q`. For every covered old/new pair, compute
 
 ```text
@@ -146,13 +158,21 @@ Require that minimum to exceed the declared number of potentially dishonest iden
 
 Replace G with H in the set A through G. The union now has eight IDs. Hold the fault budget at two. Thresholds of five on both sides guarantee only two common signers. Both could be dishonest. Thresholds of six guarantee four, so at least two must be honest. Both thresholds meet the local inequalities. Only the six-vote threshold passes this transition check. The second configuration needs six available validators and tolerates only one absence. The tighter bound costs availability.
 
-These tests count identities. A common operator may control several keys. A stalled incumbent committee can also impede replacement. Asynchronous binary Byzantine agreement (ABBA) lets validators decide a bit under uncertain message delays. Its shared random choice helps break ties. The implementation rejects both deterministic test randomness and an unauthenticated signed beacon in live mode. Passing the overlap check establishes no guarantee of eventual rotation.
+The six-vote example illustrates the inequality. The ordinary [Cobalt admission profile](specs/consensus-v2.md) fixes the threshold at `floor(2n/3)+1`. An operator cannot raise it ad hoc. At a designated slot the incumbent orders one witnessed transition or one registry operation. Each successor must independently pass the parent, graph and honest-overlap checks. A missed slot requires a new proposal and signatures. Multiple identities may share one operator.
+
+**What if progress stops?** Live asynchronous binary Byzantine agreement (ABBA) has no approved common random source. The implementation rejects both simulation coins in live mode. The deterministic fallback in `build_mvba_valid_input_set` sorts valid candidate IDs, removes duplicates and chooses the least. Equal input sets yield equal choices. Different views need not converge. This rule supplies neither unpredictable randomness nor asynchronous termination.
+
+A governance stall leaves the last authorized roster in force. If its block quorum still responds, validators can change views and finalize ordinary work. If the incumbent loses quorum, halt at the last certified state. Recover its quorum with intact signing history and verified state before resuming. A timer, minority vote or unilateral rollback cannot install a replacement. A missing quorum cannot distinguish a partition from permanent loss.
+
+**Offline halt rescue (SPEC ONLY for this revision).** To abandon the old domain, independently verify and pin the last finalized chain ID, genesis, height, block ID and state root. Require an expected nonzero recovery epoch and a previously provisioned, ordered council of 4–128 distinct ML-DSA-65 keys. Under `postfiat.governance.halt-rescue.v1`, more than two thirds must sign the council, checkpoint, epoch, new chain ID and successor genesis in strictly increasing member order. Without those pins and signatures, remain halted.
+
+This separate governance decision authorizes review of a successor. It cannot certify that the old chain has stopped, commit an old-chain block, reset a lock or import balances. Review migration independently. Clients must opt into the successor trust anchor and operators must start separate signing databases.
 
 ### 2.2 Fast payments and swaps
 
 **R11 · Separate certification, application and recovery (CODE).** FastPay lets an owner request signatures on specific versions of owned coins before ordering an individual payment in a block. The recipient should distinguish three events.
 
-1. **Certificate.** Verify the owner, inputs, order, committee epoch, recovery window and quorum. A missing reply leaves the outcome uncertain.
+1. **Certificate.** Verify the owner, input versions, order, committee epoch, recovery window and quorum. The [updated wallet](specs/transparent-transaction-envelope.md) also signs an input digest, required by the new opt-in genesis rule after this baseline. A missing reply leaves the outcome uncertain.
 2. **Application.** A validator's acknowledgement binds the order, certificate and resulting state to that validator. It does not tell a disconnected replica which effects it missed. Check the destination's eligibility for issued assets.
 3. **Ordered recovery.** Under recovery v2, a valid decision at or after the recovery close can apply a revealed certificate or cancel an eligible order. The ledger records the decision against the input versions so they cannot be used again. This replay protection is called a fence. A conflicting revealed spend blocks cancellation.
 
@@ -198,7 +218,7 @@ For the example fund, the critical decision is whether an independent party can 
 
 ## 4. Rule → code → test
 
-To reproduce the gross limit and overlap examples, use a checkout of [revision 384b0bf2c](https://github.com/postfiatorg/postfiatl1v2/tree/384b0bf2cfa19c817c0a694671fc72812f4d7403) with the Rust build dependencies installed. Run from the repository root and check that each filter runs one passing test.
+To reproduce the gross limit and overlap examples, use a checkout of [revision 117110071](https://github.com/postfiatorg/postfiatl1v2/tree/117110071ef4c5d02be62879de93528f64d82955) with the Rust build dependencies installed. Run from the repository root and check that each filter runs one passing test.
 
 ```bash
 cargo test --locked --release -p postfiat-execution --lib n15_gross_equality_recovery_and_no_route_reset
@@ -232,6 +252,6 @@ For the byte counts see `crypto_provider/src/signature/tests.rs` · `scheme_meta
 | --- | --- | --- | --- |
 | [1] A single-owner transfer needs exclusive authorization, replay protection and a path to redemption | Distinguish apply acknowledgements from ordered recovery and version fencing | `crates/execution/src/owned_transfer_recovery.rs` · `execute_fastpay_recovery_decision_v2` | Eligibility, inclusion, committee availability and capacity can delay spendability |
 | [2] Local subset thresholds and honest linkage protect agreement | Check the declared cover and cross-registry minimum intersection | `validate_essential_subset`, `verify_cobalt_safety_witness` and `safety_witness_intersections` | No proof of independent operators or live ABBA common randomness |
-| [3] Solvency relates controlled assets to included liabilities | Verify the submitted reserve context and supply | `crates/execution/src/nav_sp1_verifier.rs` · `validate_nav_reserve_public_values_context_v2` | No universal creditor inclusion or cross-issuer disjointness proof |
+| [3] Solvency relates controlled assets to included liabilities | Verify the submitted reserve context and supply | `crates/execution/src/nav_sp1_verifier.rs` · `validate_nav_reserve_public_values_context_v2` | Registered routes exclude duplicate sources. Off-register claims and creditor inclusion remain open |
 | [4] Migration must cover each vulnerable primitive and operational dependency | Separate account, transport, proof and note assumptions | `crates/node/src/transport_session.rs` and `crates/types/src/compact_vote.rs` | Classical Orchard and Groth16 remain. Device support and archive confidentiality require separate review |
 | [5] Informed trading affects price via observed order flow | Model net imbalance and adverse selection in §1.7 | `crates/privacy_orchard/src/verify.rs` · `verify_serialized_asset_orchard_swap_action_for_execution` | Bilateral verification supplies no batch matcher, measured price impact or guaranteed liquidity |

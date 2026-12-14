@@ -1,6 +1,6 @@
 # The Closed Internet (PFNET/1)
 
-**SPEC ONLY / NOT YET LIVE** · Gateway and transport proposal against `db159c4e1`.
+**Handshake library implemented · Gateway not deployed.**
 PFNET would admit an authenticated peer to one named service. It would confer no
 authority to sign, spend, vote or change routing policy. The design below replaces
 the draft's bespoke handshake, encrypted state cookies and block-height knocks.
@@ -33,7 +33,7 @@ service capabilities or a peer admission roster.
 | Endpoint | Authority | Fail-closed behavior |
 | --- | --- | --- |
 | Edge, for browsers and public clients | A public endpoint terminates an authenticated transport. It sees requests. A scoped, expiring capability names the service, caller, quota and policy epoch. | Reject a missing or stale capability for restricted calls. No route from the browser listener to consensus or signing sockets. |
-| Dark, for provisioned peers | A local signed roster binds peer ID, service, allowed addresses, transport keys, KEM profile, admission key ID and validity interval. | No wildcard peer or IP-only pinhole. An unknown key can request no application work. |
+| Dark, for provisioned peers | A local signed roster binds peer ID, service, allowed addresses, static keys, pair PSK epoch, capability digest and validity interval. | No wildcard peer or IP-only pinhole. An unknown key can request no application work. |
 | Recovery | An independently provisioned management path checks a signed, monotonically newer roster against an offline trust anchor. | Refuse rollback, ambiguous key ownership or an expired roster. Resume through fresh admission only. |
 
 Start from a pinned, expiring roster even when the chain has stopped. Use local
@@ -44,46 +44,43 @@ key requires authenticated reprovisioning. During planned rotation allow two
 explicitly authorized epochs for a bounded overlap, then erase the old key and
 close its sessions. Revocation overrides overlap and cached capabilities.
 
-## Proposed connection state machine
+## Dark-service handshake
 
-1. **Unverified.** Apply global, service and source byte and packet budgets before
-   expensive work. A return-routability cookie authenticates only the apparent
-   path. Limit replies to bytes received until it is verified. Store no KEM
-   secret in the cookie. A new address repeats path validation.
-2. **Admitted to handshake.** A short-lived, single-use request authenticates
-   the roster key ID, both endpoints, service, profile, key epochs, nonce and
-   challenge. Reserve its replay entry atomically in a bounded per-peer partition.
-   Refuse new work on exhaustion without evicting unexpired entries. Rotate the
-   challenge secret on restart so old requests cannot recreate a session.
-3. **Negotiating.** Use one reviewed mutually authenticated KEM handshake for
-   initial establishment and replacement. Pin its exact revision and test
-   vectors before implementation. Bind the admission transcript digest,
-   protocol name, suite, roles, chain and service in its authenticated context.
-   Verify peer keys against the roster. Require fresh per-session ephemeral
-   secrets, both key confirmations and transcript agreement before forwarding.
-   No early data, server-wide ephemeral reuse, custom Noise token sequence or
-   automatic classical fallback. A PSK profile must implement its complete
-   specified mixing rules, including ephemeral mixing, on both sides.
-4. **Established.** Use the profile's distinct directional traffic keys and
-   nonce spaces. Authenticate the session, epoch, direction, sequence, type
-   and length. For datagrams, advance the replay window only after successful
-   authentication. For streams require the next sequence. Reject oversized
-   records before buffering. Never restore a traffic key after loss of its
-   counter. Reject simultaneous installs of the same key and epoch.
-5. **Replacing or closed.** Start a full fresh handshake before the first of
-   the reviewed suite's byte, message, counter and time limits. A new session
-   has a fresh ID and keys. Switch sending only on confirmation, allow bounded
-   receive overlap, then erase retired keys. Abort on exhaustion, timeout,
-   revocation or idle expiry even when replacement fails. Erase ephemeral
-   secrets on completion or error. There is no independent rekey protocol.
+`crates/network/src/pfnet.rs` pins [Noise revision 34](https://noiseprotocol.org/noise.html)
+`Noise_IKpsk2_25519_ChaChaPoly_SHA256` through Snow 0.10.3. Provision both static X25519 keys
+and a high-entropy, independent 32-byte pair PSK through an authenticated channel. A separate
+Rosenpass exchange can supply this PSK. The library assumes installation, epoch agreement and
+secrecy. It implements no KEM exchange or fallback. Compromise of the PSK removes the additional
+symmetric protection. The first IK message precedes PSK injection and must carry no service data.
 
-The protocol choice remains open. Noise describes transcript discipline.
-PQ WireGuard supplies a KEM construction to evaluate. Rosenpass can refresh a
-WireGuard PSK independently. These papers do not establish a security reduction
-for combining those mechanisms with admission. An implementation needs a
-reviewed composition, concrete algorithms and limits, key-validation rules,
-independent vectors and an analysis of compromise before and after key erasure.
-A hybrid using only one PQ family retains that family's failure risk.
+1. Resolve a **local**, authorized roster entry. Validate the capability, audience, expiry and
+   revocation before constructing `Admission`. The client contributes a fresh 32-byte nonce.
+   Encode C as ASCII `PFNET/1`, one zero byte, ASCII suite name, chain ID digest, service ID digest,
+   capability digest, BE64 epoch, initiator static, responder static and nonce. All digests are
+   SHA-256 of the provisioned canonical bytes. Each field except prefix, suite and epoch is 32 bytes.
+2. Rate-limit the listener before issuing a 32-byte challenge. Require at least that much request
+   data. `CookieKey::challenge` returns HMAC-SHA256 over ASCII `PFNET/1/cookie`, one zero byte,
+   IP version byte (4 or 6), raw address, BE16 source port, BE64 floor(responder seconds/30), C.
+   Use a fresh random responder secret on restart. Accept only the current slot. An address change
+   or slot boundary requires a new challenge. Check the tag before constructing responder Noise state.
+   This stateless path check conveys no identity, service privilege or replay immunity within a slot.
+3. The Noise prologue is `C || cookie`. The responder static is the IK pre-message.
+   The 96-byte initiator message uses `e, es, s, ss`. Verify the decrypted static against the roster.
+   The 48-byte response uses `e, ee, se, psk`. Both payloads are empty. Snow performs the standard
+   PSK-pattern ephemeral mixing and Split. No custom tokens or separate admission signatures exist.
+4. Use the final Noise handshake hash as channel binding. The initiator sends it as the first
+   encrypted transport record (48 bytes). Only `Pending::confirm` releases the responder stream.
+   A replayed first packet can cost a handshake but cannot reuse confirmation against fresh
+   responder ephemerals. The gateway must bound pending state, rate-limit even valid cookies,
+   recheck policy on dispatch and close on authentication failure, timeout or revocation.
+5. Use ordered streams with independent counters. Reconnect with fresh ephemerals and nonce
+   before key expiry or counter exhaustion. Never restore an old traffic key after losing its counter.
+   Datagram replay windows, automatic key installation, roster distribution and gateway routing
+   remain outside this library.
+
+`cookie_roster_prologue_and_key_confirmation` exercises both peers, changed capabilities,
+wrong pair PSKs or static keys, stale or rebound cookies, cross-handshake confirmation and transport replay.
+Independent interoperability vectors and review of provisioning and service policy remain release gates.
 
 ## Service isolation and release evidence
 
@@ -118,4 +115,4 @@ The entries retain the catalog metadata. The current byline for entry 2 lists Fi
 | [1] Peer key selects allowed routing scope | Bind a roster entry to one service and route | `crates/network/src/lib.rs` · `NetworkDomain` | No cryptokey routing or tunnel implementation |
 | [2] KEM exchanges authenticate peers and derive fresh keys | Require a pinned reviewed construction and per-session secrets | `verify_message_payload_for_profile` checks inner framing | No PFNET KEM integration or composition proof |
 | [3] A separate PQ exchange can refresh a tunnel PSK | Evaluate independent key refresh without exporting ephemeral state in cookies | `network_payload_hash` supplies no secret | No refresh daemon or authenticated key installation |
-| [4] Handshake transcript and directional cipher states evolve separately | Bind admission to the handshake and install independent send and receive keys | `check_complete_wire_frame` checks syntax only | No Noise state machine or interoperability vectors |
+| [4] Handshake transcript and directional cipher states evolve separately | Bind admission to the handshake and install independent send and receive keys | `check_complete_wire_frame` checks syntax only | Noise state machine in `crates/network/src/pfnet.rs`. Independent vectors remain open |
