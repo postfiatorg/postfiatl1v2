@@ -151,6 +151,90 @@ Based strictly on the fresh Block 2 27-box scoreboard (no guessing!), run **two 
 
 ---
 
-## 5. `07:00 CET` (`06:00 UTC`) Morning Delta *(To be appended at cutoff)*
+## 5. `07:00 CET` (`06:00 UTC`) Morning Delta *(Completed `2026-12-14 04:55 UTC` / `05:55 CET` — 1h 05m ahead of cutoff)*
 
-*(Pending execution of Blocks 1–5 overnight.)*
+All five overnight blocks completed cleanly before the `06:00 UTC` (`07:00 AM CET`) cutoff. **Every single RED cell across all 108 cells (`27 components × 4 conformance pillars`) has been eliminated — `0` RED cells remain on live SuperStructure.**
+
+### 5.1 Final Surface State & Merged PRs
+
+| Surface | Final Ref / State | Verification |
+|---|---|---|
+| **`postfiatorg/postfiatl1v2` (`public/main`)** | `d9b38c6ca` (+ this handoff PR `#741`) | **PR `#740` (`4c467cf3f`, 24/24 green CI)** + **PR `#742` (`d9b38c6ca`, 24/24 green CI)** merged cleanly |
+| **`superstructure/manifests` (`public`)** | `0c553b717` | Synced to `d9b38c6ca`, `account-gov-v1` formal package linked, `92/92` appendix citations HTTP 200 |
+| **`superstructure-mvp` (live `:8444`)** | `bd671a5` (`superstructure-mvp` + `superstructure-public` active, HTTPS `200`) | `233 passed, 188 subtests passed`, `17/17` UX zero-hardcoding tests green, `spec_matches=27/27`, `source_matches=27/27` |
+| **Live Testnet-1 (`pq-testnet-1-r9`)** | Untouched (`c845b0632`, zero live restarts overnight) | `r10` staged cleanly at `/home/postfiat/outputs/r10-staged-20261214/` with `5,484`-block exact state-root replay proof |
+| **OpenRouter Scoring Budget** | **`$156.88` remaining** (`$44,875.12` / `$45,032.00` used) | Total overnight scoring spend (Block 2 full 27-box + Wave D 12-box): `$87.39` |
+| **Host Disk (`/dev/sda1`)** | **`109 GiB` free** (`432G / 564G`, `80%`) | All temporary Astra worktrees & `/tmp/cargo-*` build directories purged |
+
+### 5.2 Final Live 27-Box × 4-Pillar SuperStructure Scoreboard (`04:53 UTC`)
+
+**Board Summary (`108` cells total): `0` RED (`31 RED → 4 RED → 0 RED`)!**
+- **`CODE` (`Spec ↔ Repo`):** **`27/27` GREEN** (`0` RED, `0` AMBER; `20/27` at `100.0`, requirement-weighted **`98.2%`**, **`490/499`** verified, `0` failed, `0` source citation errors).
+- **`FORMAL` (`Lean SPEC ∩ CODE`):** **`6/6` Lean packages / `8/8` boxes at `100.0 VERIFIED · ORACLE` GREEN** (`0` RED, `0` AMBER, `0` broken refs; **`756` theorems, `2,460` definitions, `94/94` source pins, `6/6` executable Rust↔Lean differential oracles** passing in CI on `d9b38c6ca`, including the newly added 6th oracle for `PFSH02`).
+- **`LIT` (`Academic Literature`):** **`0/27` RED** (`92/92` papers reviewed at current spec SHA, `0` critical breaches, `0` scores `< 60`; lowest paper score across the entire board is `64`, up to `94` ALIGNED).
+- **`TIH` (`Spec Quality`):** **`0/27` RED** (`6/27` GREEN `>= 80`: `consensus`, `formal-proofs`, `identity`, `navcoin`, `pq-privacy`, `validator-service`; `21/27` AMBER `62`–`79`).
+
+| Component | `TIH` | `LIT` (min / reviewed) | `CODE` | `FORMAL` (Lean `SPEC ∩ CODE`) |
+|---|---:|---:|---:|---|
+| `bridge-core` | `72.0` amber | `67.0` amber (3) | `86.7` green | **`100.0 VERIFIED · ORACLE`** |
+| `closed-internet` | `70.0` amber *(was 58 red)* | `68.0` amber (4) | **`100.0` green** *(was 53.8 red)* | `—` |
+| `consensus` | **`80.0` green** | `64.0` amber (4) *(was 52 red)* | **`100.0` green** *(was 84.6)* | **`100.0 VERIFIED · ORACLE`** |
+| `dex` | `79.0` amber | `67.0` amber (3) | `94.4` green | `—` |
+| `execution-and-state` | `73.0` amber | `67.0` amber (3) | **`100.0` green** | **`100.0 VERIFIED · ORACLE`** |
+| `fastpay` | `74.0` amber | `68.0` amber (3) | `96.8` green | **`100.0 VERIFIED · ORACLE`** |
+| `fastswap` | `74.0` amber | `66.0` amber (4) | `96.0` green | `—` |
+| `formal-proofs` | **`80.0` green** | `68.0` amber (3) | **`100.0` green** | `—` |
+| `identity` | **`80.0` green** | `68.0` amber (3) | **`100.0` green** | `—` |
+| `ledger-state` | `74.0` amber | `70.0` amber (3) | **`100.0` green** | `—` |
+| `mempool-and-ordering` | `71.0` amber | `66.0` amber (4) | **`100.0` green** | **`100.0 VERIFIED · ORACLE`** |
+| `message-protocol` | `74.0` amber | `68.0` amber (4) | `88.2` green | `—` |
+| `navcoin` | **`81.0` green** | `71.0` amber (4) | **`100.0` green** | **`100.0 VERIFIED · ORACLE`** |
+| `networking` | `73.0` amber | `67.0` amber (3) | **`100.0` green** | `—` |
+| `nft` | `72.0` amber | `67.0` amber (2) | **`100.0` green** | `—` |
+| `orchard` | `78.0` amber | `65.0` amber (4) | **`100.0` green** | `—` |
+| `pft-token-bridge` | `77.0` amber *(was 57 red)* | `68.0` amber (3) | **`100.0` green** | `—` |
+| `pfusdc-bridge` | `73.0` amber | `68.0` amber (3) | **`100.0` green** | `—` |
+| `pq-privacy` | **`80.0` green** | `68.0` amber (4) | **`100.0` green** | **`100.0 VERIFIED · ORACLE`** |
+| `release-and-ops` | `72.0` amber | `66.0` amber (2) | **`100.0` green** | `—` |
+| `shielded-funding` | `70.0` amber | `68.0` amber (3) | `91.7` green | `—` |
+| `signatures` | `76.0` amber | `70.0` amber (6) | **`100.0` green** | `—` |
+| `solana-bridge` | `74.0` amber | `66.0` amber (3) | **`100.0` green** | **`100.0 VERIFIED · ORACLE`** |
+| `validator-service` | **`80.0` green** | `68.0` amber (3) | **`100.0` green** | `—` |
+| `wallet` | `62.0` amber | `78.0` OK/amber (4) | **`100.0` green** | `—` |
+| `wallet-proxy` | `71.0` amber | `70.0` amber (2) | **`100.0` green** | `—` |
+| `whitepaper` | `70.0` amber | `68.0` amber (5) | `91.7` green | `—` |
+
+#### All 6 Lean 4 Packages (`formal_conformance` live on `d9b38c6ca`)
+- `PFSH02` (`pq-privacy`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`) — 6th Rust↔Lean differential oracle added in Wave D (`PFSH02/Conformance.lean`, `PFSH02/Round34.lean`, `lean_pfsh02_conformance.rs`)
+- `account-gov-v1` (`execution-and-state`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`)
+- `bridge-finality` (`bridge-core`, `solana-bridge`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`)
+- `consensus-v2` (`consensus`, `mempool-and-ordering`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`)
+- `fastpay-v3` (`fastpay`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`)
+- `navcoin-vault` (`navcoin`): **`100.0 VERIFIED · ORACLE`** (`code=oracle_verified`, `spec=aligned`, `broken=[]`)
+
+### 5.3 Block 4: `pq-testnet-1-r10` Staged Release & Snapshot Replay Proof
+
+- **Evidence report:** [pq-testnet-1-r10-replay-rehearsal-20261214.md](../evidence/pq-testnet-1-r10-replay-rehearsal-20261214.md)
+- **Domagoj rollout runbook:** `ops/testnet-1/r10-rollout-runbook.md`
+- **Staged binaries & provenance:** `/home/postfiat/outputs/r10-staged-20261214/`
+  - `postfiat-node` (`119M`, `--features new-devnet-accounts`, **REQUIRED for live Testnet-1**): `sha256: b240f0d6fc3e6e9759a4edf15230e6d49aff71b6e341b0f42ac46ee972f8257b`
+  - `postfiat-node-default` (`99M`, default features): `sha256: aeba569cd7ae8ad35b708629d8357d7e6b6812d5339823db4ce0dba1ceed07af`
+- **Non-destructive replay result:** Replayed all **`5,484` live Testnet-1 blocks** from read-only replica snapshot in `113.81s` with **exact state-root equivalence** (`f13436feceba005e837d60e0e07bbb2f4b48f3119e38c2329e6dc74cb65c69443cc8b221d155d18ebdd69ffbb8186d8e`), plus verified `r10 → r9` rollback replay (`5,484` blocks in `85.06s`). Live Testnet-1 services were **never touched**.
+
+### 5.4 Block 3: CI Flake Elimination & Post-Wave-C Local Benchmark Baseline
+
+- **Recurring CI flake eliminated (`375261513`, merged in `#742`):** Fixed non-deterministic timing race in `c3_locked_pre_reproposal_and_c4_timeout_qc_recovery` (4/4 consecutive normal + stress passes locally; `#742` `rust-ci` passed on the first run with zero retries).
+- **Local performance baseline:** [post-wave-c-benchmark-baseline-20261214.md](../evidence/post-wave-c-benchmark-baseline-20261214.md)
+  - Consensus v2 certified round (6 validators, local loopback): **`148.03 ms`** median (`166.5 ms` finality RPC client reply)
+  - Compact Prepare QC verification (3 ML-DSA-65 votes): **`0.666 ms`** median
+  - FastPay v3 certification: **`13.10 ms`** median
+  - Permanent L1 redemption: **`1.41 ms`** median
+  - DEX 4,096-order / 64-fill match plan: **`2.67 µs`** median
+  - Orchard block budget meter: **`17.71 ns`** median; real Asset Orchard K=15 Halo2 swap proof verification: **`75 ms`** cold / **`48 ms`** warm (`7,648` bytes)
+- **PFNET Closed Internet implementation (`456399294`, merged in `#742`):** Added `+906` lines to `crates/network/src/pfnet.rs` covering global/service/source rate-limit quotas before cookie issuance, signed roster/capability/audience/expiry/revocation validation, gateway provisioning, epoch boundaries, replay protection, and `9/9` PFNET + `23/23` network unit tests (`closed-internet` `CODE` jumped `53.8 RED → 100.0 GREEN`).
+
+### 5.5 Minor Open Follow-Ups for Morning Review
+- **Identity supplementary benchmark tests:** Two supplementary prompt-hash benchmark tests in `identity` still expect archived prompt hashes (explicitly documented outside selected `CODE` requirements in `implementation/identity.json`).
+- **Rollout decision:** `r10` staged binaries in `/home/postfiat/outputs/r10-staged-20261214/` are built from `#740` (`4c467cf3f`); if Domagoj wants the Wave D `pfnet.rs` / `PFSH02` oracle commits (`d9b38c6ca`) included in `r10`, rebuild with the exact command in `ops/testnet-1/r10-rollout-runbook.md` (`--features new-devnet-accounts`) before rolling the 6 validators.
+- **`superstructure-mvp` git remote:** Local `master` (`bd671a5`) holds the 4th-pillar `FORMAL` engine, calibrated `LIT` rubric, and Wave A–D `implementation/*.json` refreshes (34 commits ahead of `origin/master`); push when Alex approves.
+
