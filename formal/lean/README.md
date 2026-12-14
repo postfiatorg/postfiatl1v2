@@ -15,6 +15,7 @@ package-local definition by SHA-256 in `lean-check.toml`.
 
 | Suite | Path | Mathlib? | Manifest | CI Job |
 | --- | --- | --- | --- | --- |
+| **Account governance** | `formal/lean/account-gov-v1/` | No | `account-gov-v1/lean-check.toml` | `lean-models` |
 | **Consensus v2** | `formal/lean/consensus-v2/` | No | `consensus-v2/lean-check.toml` | `lean-models` |
 | **FastPay v3** | `formal/lean/fastpay-v3/` | No | `fastpay-v3/lean-check.toml` | `lean-models` |
 | **Bridge Finality** | `formal/lean/bridge-finality/` | No | `bridge-finality/lean-check.toml` | `lean-models` |
@@ -48,7 +49,7 @@ All gates are enforced in `.github/workflows/lean-formal-verification.yml`:
 ## Reproduce Locally
 
 ```bash
-# Check all 4 Mathlib-free model suites (Gates 1-8, 10, 12 warn mode)
+# Check all 5 Mathlib-free model suites (Gates 1-8, 10, 12 warn mode)
 scripts/check-lean-formal-proofs
 
 # Run checker mutation self-tests (including Gate 10 & Gate 12 tests)
@@ -66,6 +67,19 @@ scripts/check-lean-formal-proofs --check-sources --strict-sources
 ---
 
 ## PFSH02 Lean 4 Formal Proofs
+
+For the [Round 34 baseline](../../docs/specs/pq-private-payments-v4-pfsh04.md#round-34-sampling-and-masked-reedsolomon-distance),
+`PFSH02/Round34.lean` supplies the parameters to both Mathlib and `pfsh02_check`.
+The Rust test independently hashes a successful nonce and its one-bit mutation,
+runs `eval_h_c4`, and compares the parameters, prefix decision and all 52 ordered
+indices to Lean's integer decoder. Run the same check as Gate 9 from the repository root.
+
+```sh
+cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture
+```
+
+This compares the PFSH03 sampler on two inputs. It leaves SHA-512, column arithmetic,
+the full verifier and the proposed PFSH04 protocol outside the comparison.
 
 Machine-checked Lean 4 (`v4.20.0`) + Mathlib proofs covering the mathematical core of
 **Peel-Binius-Shielded (PFSH02)** (`docs/security/peel-binius-shielded-pq-payments.md`).

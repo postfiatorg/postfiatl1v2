@@ -76,14 +76,18 @@ on:
       - "crates/types/src/root_accounts/deposit.rs"
       - "crates/types/src/solana_bridge.rs"
       - "crates/types/src/transactions_mempool_receipts.rs"
+      - "docs/architecture/finality.md"
       - "docs/evidence/arc-mvp-20260828/arc-finality-bootstrap.json"
       - "docs/evidence/arc-mvp-20260828/arc-ingress-execute/public-values.bin"
       - "docs/security/peel-binius-shielded-pq-payments.md"
       - "docs/specs/bridge-core-v1.md"
+      - "docs/specs/fast-lanes-v1.md"
+      - "docs/specs/mempool-and-ordering-v1.md"
       - "docs/specs/navcoin-vault-v1.md"
       - "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
       - "docs/specs/pq-private-payments-integration.md"
       - "docs/specs/pq-private-payments-v4-pfsh04.md"
+      - "docs/specs/transparent-transaction-envelope.md"
       - "formal/lean/**"
       - "programs/ethereum-beacon-header/src/lib.rs"
       - "programs/pfusdc-eth-mainnet-ingress/tests/fixtures/mainnet-deposit.json"
@@ -93,6 +97,9 @@ on:
       - "scripts/check-lean-formal-proofs"
       - "solana/pfusdc-vault/src/lib.rs"
       - "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/src/field.rs"
+      - "tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs"
   pull_request:
     paths: *lean-paths
   schedule:
@@ -149,7 +156,7 @@ jobs:
                 models=true
                 pfsh02=true
                 ;;
-              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md|docs/specs/pq-private-payments-*.md|tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs)
+              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md|docs/specs/pq-private-payments-*.md|tools/pft-binius-shielded-pq/rust-prover/*)
                 pfsh02=true
                 ;;
               crates/*|formal/lean/*|docs/*|programs/*|solana/*)
@@ -277,6 +284,12 @@ jobs:
         run: |
           lean --version
           scripts/check-lean-formal-proofs --pfsh02
+      - name: Run PFSH02 Round 34 Rust and Lean differential oracle
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture | tee "$RUNNER_TEMP/PFSH02.log"
+          grep -Fq 'PFSH02 differential oracle passed' "$RUNNER_TEMP/PFSH02.log"
 
   lean-source-drift:
     name: Lean modeled-source drift report (Gate 12)

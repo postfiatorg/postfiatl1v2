@@ -2,10 +2,18 @@ import PFSH02.Params
 import PFSH02.DualBinding
 
 /-!
-Round 34 of PFSH03, retained as the parameter baseline in PFSH04 §2.
-A sample is a function, not a subset. The verifier deduplicates Merkle paths,
-not draws. The good set is fixed before this oracle call. These counts do
-not prove correlated agreement or model the SHA-512 implementation.
+## PFSH03 baseline in docs/specs/pq-private-payments-v4-pfsh04.md
+§2.4 and “Round 34 sampling and masked Reed–Solomon distance” use D = 565
+(strict), n = 2^21 and two fixed-challenge equations on 163 active rows.
+`masked_rs_distance` gives distance 2,096,588. Above 1,048,858 agreements
+`unique_pair` gives uniqueness. Above √(2Dn), `fixed_challenge_list` bounds
+the list by 86 without identifying witnesses across challenges.
+
+`round34_count` counts functions because only the Merkle openings are
+deduplicated. The prefix and 52 draws are decoded in Conformance.lean.
+`round34_grind_bound` assumes a pre-draw good set with |A|² ≤ 2Dn and
+budgets 2^27 honest attempts. It proves neither correlated agreement nor
+the proposed 82-query variant (§2.5) or full verifier refinement (§6.3).
 -/
 namespace PFSH02.Proximity
 open Params Polynomial

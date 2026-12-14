@@ -7,6 +7,7 @@ executables = ["account_gov_v1_check"]
 # Gate 12: account controls, retirement policy and deposit authority.
 # Wave C. Verification reuse preserves the authority checks. NFT, venue and Base encodings add no governance actions.
 [sources]
+"docs/specs/transparent-transaction-envelope.md" = "84641c9bab918cc67bc2b078f19c5d305e231595b19a3067f4485a3f5fbc0f8d"
 "crates/execution/src/verification.rs" = "02d712e67a01655114b0c838cf52d7a1c9a8dd7813b439b0cdb65e135921cb5d"
 "crates/execution/src/deposit_authority.rs" = "c001e63082dda183d6d391baa1c6eff8b70bd24b0c19c19fd3867959732f7ffc"
 "crates/execution/src/entrypoints.rs" = "8c3861a5f97009e9c3e6ab68a2fb6ec31cb5a6d0e73e9215f901d5c66d848f0f"

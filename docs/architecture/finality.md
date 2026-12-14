@@ -103,7 +103,7 @@ timeout with no high QC makes no assertion about a block's state root.
    (`crates/ordering_fast/src/lib.rs:353-362`, `crates/ordering_fast/src/consensus_v2.rs:555-620`,
    `crates/node/src/block_finality.rs:4844-4955`).
 2. **Prepare.** Check the proposal and [view evidence](#timeout-and-recovery) before consulting the lock. A signer
-   may prepare the locked block again. A different block needs a newer Prepare QC or the narrowly defined
+   may prepare the locked block again. A different block needs a newer Prepare QC for that block or the narrowly defined
    [lone-lock exception](#recovering-a-lone-lock). Record the Prepare round and digest. Raise the high QC only
    on a higher rank. Prepare never clears or replaces the lock.
 3. **Prepare QC.** Verify schema, domain, exact committee and threshold, at least `q` signatures in strictly increasing
@@ -208,6 +208,8 @@ The second case excludes a commit at L. Any such precommit quorum intersects the
 That signer had to precommit before timing out and report at least L. A TC maximum below L contradicts
 that requirement. The node regression `lone_lock_recovers_on_timeout_quorum_and_commits_after_restart`
 in `crates/node/src/consensus_v2_delayed_certificate_tests.rs` exercises the omitted-lock case.
+The Lean example `restored_lone_lock_accepts_verified_timeout` in `ConsensusV2/BugHunt.lean`
+checks the next Prepare. Neither example guarantees delivery of the proposal or TC.
 
 ### Bounded timeout ancestry
 
@@ -449,27 +451,29 @@ alone does not prove a particular earlier payment (`crates/node/src/batch_snapsh
 
 Two Prepare quorums in one view share an honest signer because `2q−n−f > 0`. That signer cannot
 prepare different blocks. Now assume X commits at view v and consider the earliest later conflicting
-Prepare QC. An honest preparer needed a TC for the preceding view. By honest intersection with the
-commit and the timeout floor, that TC elected a QC at least as high as v. At v it certifies X by
+Prepare QC. An honest preparer needed a TC for the preceding view. The TC and the commit share an honest signer.
+Atomic abort forces that signer to precommit before timing out. The timeout floor therefore
+ensures the TC elected a QC at least as high as v. At v it certifies X by
 same-view uniqueness. Above v it certifies X by minimality of the proposed conflict. Either way the
 proposal must carry X. This rules out the conflict even when individual locks can be absent from a TC.
 See [signing rounds](consensus-signing-rounds.md).
 
 The hand-written Lean 4 model in `formal/lean/consensus-v2/ConsensusV2/` uses abstract IDs. `SystemExecution` assumes valid
-honest traces, strictly ordered local steps, `2q > n+f` and authentic QCs backed by earlier votes and evidence
-(`Safety.lean:110-148`). The following locations are relative to that directory.
+honest traces, strictly ordered local steps, `2q > n+f`, QCs backed by earlier votes and authentic timeout reports
+from honest signers (`Safety.lean:111-156`). The following locations are relative to that directory.
 
 | Result | Scope |
 | --- | --- |
 | `Quorum.lean` and `Safety.lean` · `bft_quorum_intersection_honest`, `timeout_covers_precommit`, `cross_view_no_conflicting_prepare_qc`, `bft_verifyCommit_agreement` | Honest intersection, timeout floor and agreement within one committee |
 | `TimeoutQc.lean` · `highestTimeoutQcFixed_perm`, `highestTimeoutQcFixed_extends_strict` | Merge is permutation invariant and preserves successful Strict results |
-| `BugHunt.lean` · `bug2_timeout_blocks_precommit_and_allows_next_view`, `restored_lone_lock_accepts_verified_timeout` | Concrete examples of atomic abort and a restored lone lock accepting a justified Prepare |
-| `ViewChangeLiveness.lean` · `verifyTimeoutCertificate_ok_of_authentic_votes` | Conditional TC formation given authentic evidence |
-| `CompactVotes.lean` · `compact_activation_equivalence`, `bft_commit_agreement_compact` | Codec and agreement results under the model assumptions |
+| `BugHunt.lean` · `timeout_blocks_signing`, `bug2_timeout_blocks_precommit_and_allows_next_view`, `restored_lone_lock_accepts_verified_timeout` | Concrete examples of atomic abort and a restored lone lock accepting a justified Prepare |
+| `ViewChangeLiveness.lean` · `prepare_vote_ok_if_tc_reports_lock`, `verifyTimeoutCertificate_ok_of_authentic_votes` | Conditional local progress and TC formation given authentic evidence. A TC can omit a local lock. |
+| `CompactVotes.lean` · `compact_activation_equivalence`, `bft_precommit_agreement_compact`, `bft_commit_agreement_compact` | Duplicate rejection, codec round trip and agreement for a well-formed committee, matching encoding and aligned targets |
 
 The model abstracts wire schemas and checks on unelected reports. Its timeout floor models precommit.
-Rust additionally checks the highest known QC. The [model inventory](https://github.com/postfiatorg/postfiatl1v2/blob/4c467cf3f/docs/specs/formal-proofs-v1.md)
-and source pins track revisions. Matching hashes alone cannot establish equivalence.
+Rust additionally checks the highest known QC. Check the current pins with
+`scripts/check-lean-formal-proofs --check-sources --strict-sources`. The [model inventory](../specs/formal-proofs-v1.md)
+distinguishes pin checks from executable comparisons. Matching hashes alone cannot establish equivalence.
 
 Rust #666 closes Bug 2. Test the refusal, retained state and restart behavior at
 `crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs:523-605`, `crates/node/src/consensus_v2_store.rs:1823` and
@@ -575,7 +579,7 @@ These are limits on stronger claims about deployment, recovery and progress.
 
 | Boundary | What must be established before relying on a stronger guarantee |
 | --- | --- |
-| Rollout and proof drift | Check actual genesis, governance history and signer builds before relying on MergeSameBlock or atomic abort. Check support for bounded TCs and lone-lock recovery. Refinement through crash recovery remains open. |
+| Rollout and proof drift | Check actual genesis, governance history and signer builds before relying on MergeSameBlock or atomic abort. Check support for bounded TCs and lone-lock recovery. The Lean transition includes atomic abort. Refinement through crash recovery remains open. |
 | Committee loss | No Appendix A CHANGE/CONFIRM/LOCK/NEWVIEW or emergency block ordering. Rehearse quorum restoration from a common checkpoint. Permanent loss of keys needs human agreement on a new trust anchor. |
 | Asynchronous Cobalt | A production common random source needs consistency, termination, unpredictability, bias and compromise recovery analysis across nonuniform subsets. Prove ABBA strong validity along unblocked UNL chains and continuous step execution before claiming asynchronous termination. |
 | Democratic broadcast and timing | Democratic reliable broadcast (DRBC) needs prior-slot ratification and local policy support before ECHO while preserving READY relay. A signature alone proves neither. DABC checkpoint checks do not implement cooperative CHECK/ACCEPT timestamp selection. Withholding can exhaust the fixed slot. Renew evidence for a new slot and test persistent inclusion of nonconflicting amendments. |

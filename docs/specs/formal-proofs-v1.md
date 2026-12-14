@@ -8,37 +8,34 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-At `4c467cf3f`, five standalone packages list **636 theorem entries, 2,335
-definition entries and 79 source pins**. The separate Mathlib package PFSH02
-brings the source check to **83 pins**. Count each entry in each
-`formal/lean/<suite>/lean-check.toml`, including shared files once per
-manifest. These counts describe what the checker must inspect. A passing
-source check alone says nothing about kernel replay or trace results.
+The six `formal/lean/<suite>/lean-check.toml` manifests pin **756 theorem
+statements, 2,460 definitions and 94 source entries**. Shared files count
+once per manifest. The last row uses the separate Mathlib job.
 
-| Suite | Theorem entries | Definition entries | Source pins | Example of the scope |
+| Suite | Theorems | Definitions | Source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 59 | 182 | 11 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
-| `bridge-finality` | 127 | 724 | 32 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
-| `consensus-v2` | 191 | 452 | 8 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
-| `fastpay-v3` | 150 | 615 | 12 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 109 | 362 | 16 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
-| `PFSH02` | 118 | 123 | 4 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` and the proximity bounds have distinct hypotheses. |
+| `account-gov-v1` | 59 | 182 | 12 | `applyCheckEverydaySpend_ok` requires the next sequence and updates the meter. |
+| `bridge-finality` | 127 | 724 | 33 | `solana_no_duplicate_deposit_credit` concerns modeled deposit replay. |
+| `consensus-v2` | 191 | 452 | 10 | `timeout_blocks_signing` excludes fresh signing through the timeout mark. |
+| `fastpay-v3` | 150 | 615 | 14 | `permanent_redemption` assumes a live funded claim and inclusion. |
+| `navcoin-vault` | 109 | 362 | 18 | `strict_price_split_bound` bounds split payouts at one price. |
+| `PFSH02` | 120 | 125 | 7 | `draw_in_domain` bounds each decoded Round 34 index. |
 
-These proofs cover hand-written Lean models. Review changes in the referenced
-files against the modeled assumptions before updating a pin. PFSH02 pins the Peel security
-document, the PFSH04 and integration specs, and `binius_pcs.rs` in the Rust
-prover.
+Review changes in the referenced files against the modeled assumptions before
+updating a pin. A passing source check alone says nothing about kernel replay
+or trace results.
 
 ## Reproducing and interpreting the checks
 
 Run from the repository root. The first command checks all six suites without
-building Lean. For the build checks, use Lean 4.20.0 and the pinned checker from
+building Lean. For proof checks, use Lean 4.20.0 and the pinned checker from
 `formal/lean/lean4checker.sha256` via `LEAN4CHECKER` or `PATH`.
 
 ```sh
 scripts/check-lean-formal-proofs --check-sources --strict-sources
 scripts/check-lean-formal-proofs --self-test
 scripts/check-lean-formal-proofs --strict-sources
+(cd formal/lean && lake exe cache get)
 scripts/check-lean-formal-proofs --pfsh02 --strict-sources
 ```
 
@@ -50,7 +47,9 @@ acceptance and examples. `check_pfsh02` has a separate Mathlib path. See
 definition cannot establish branch protection, successful execution or the
 results of an independent review.
 
-## Five executable comparisons
+## Six executable comparisons
+
+### Five state and transaction traces
 
 Each Rust test exports observations for a fixed scenario. The matching
 `Conformance.lean` computes `expected` independently. Its `accepts` requires
@@ -67,7 +66,7 @@ match, then require each deliberate error to fail at its edited row.
 | FastPay | The same actions with activation at 120, 121 and 122, including recovery reveals, fences and object state | 4 edits including treating a refused reveal as confirmed |
 | NAVCoin | Reserve source binding, amounts and pledge exclusion | 3 edits including accepting a duplicate binding and a double pledge |
 
-The five commands in `.github/workflows/lean-formal-verification.yml` run
+The five trace commands in `.github/workflows/lean-formal-verification.yml` run
 the Rust producers and compiled Lean checkers. CI also checks each suite's
 success message, so selecting zero tests is insufficient. The account and
 NAVCoin harnesses use `crates/execution/tests/lean/mod.rs` to invoke the
@@ -126,6 +125,18 @@ these chosen restarts. It assumes the exporter reads the right fields and
 cannot show what happens during a torn write. The tests never generate a new
 Lean schedule and drive Rust peers with it. Mutating output rows checks the
 comparator, without exploring new network schedules.
+
+### PFSH02 Round 34 sampler
+
+The sixth comparison runs in the Mathlib job. Rust supplies three SHA-512
+outputs to the Lean decoder. The test compares the PFSH03 parameters, prefix
+decision and all 52 ordered draws for a winning nonce and a one-bit mutation.
+A failed prefix must return 52 zeros. The test leaves hash computation in Rust.
+General verifier correspondence and the proposed PFSH04 relation remain open.
+
+```sh
+cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture
+```
 
 ## What PFSH02 proves about proximity
 

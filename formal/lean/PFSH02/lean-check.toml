@@ -3,17 +3,22 @@
 # definition in the Mathlib-based PFSH02 suite.
 # Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/PFSH02
 allow = []
-executables = []
+executables = ["pfsh02_check"]
 
 # PFSH02/PFSH03 model and Round 34 parameters. Proximity.lean models the
 # column equations and counts, with no refinement claim for the full verifier.
 [sources]
+"tools/pft-binius-shielded-pq/rust-prover/src/circuit.rs" = "07051d3b065b1cd6af39641911ef1dc1946632a42637a759fe9b89e1bb5da622"
+"tools/pft-binius-shielded-pq/rust-prover/src/field.rs" = "9e9193f8f12b41bcd82df9354bd735f7677d2bde7ef2cd2f9bed902945f437c8"
+"tools/pft-binius-shielded-pq/rust-prover/tests/lean_pfsh02_conformance.rs" = "d9865a2bc8f8b69e0e0aa49b0728e1f68e0a6dcec62d935526b729c8e32f1f9c"
 "tools/pft-binius-shielded-pq/rust-prover/src/binius_pcs.rs" = "b3bf2f37d8f14f0ae17b2f0474d3916fd8b4ce4944db62c03aed4dade5b8836d"
 "docs/specs/pq-private-payments-v4-pfsh04.md" = "478220da4296b47defdaa73b62cfb699c53deb588ed37a625e4901ee954ad152"
 "docs/specs/pq-private-payments-integration.md" = "ed1ba57c6fd7b32d803c5236b286f4d89a42140578e0ccd7cfb82e73a8a56c81"
 "docs/security/peel-binius-shielded-pq-payments.md" = "386f63ff0d9242a3c07377d65cd1a1a53b0c3f29aa4cca97309b4bdb3084a96e"
 
 [theorems]
+"PFSH02.Conformance.draw_in_domain" = "fe474f69fe8b6ac4caeaf17572fe48ea921ffdc208e0b70e81ed89ae55453725"
+"PFSH02.Conformance.sample_length" = "d714c330870a0cffe7e28363011d19624c055ea859fddfd4a4130111fc1c9b2e"
 "PFSH02.Proximity.fixed_challenge_list" = "424cf67ec30f0f956fab0c95bd428a1436cefbcdc947549a06341f756b22884f"
 "PFSH02.Proximity.masked_rs_distance" = "e4b08604e601855697a14b0372878bc6b4c7c9717eb51a2988483b50bc5470bd"
 "PFSH02.Proximity.round34_count" = "3e49720f54da58c26a3d59a713dd0af0a47bdc7dcc3360379083cab2c16dc206"
@@ -134,6 +139,8 @@ executables = []
 "PFSH02.ZeroKnowledge.unopened_leaf_min_entropy_bits" = "5247d424daa507c61051c5ef8270573c36d0f1c84d1b01fd094cfef3ae55fd02"
 
 [definitions]
+"PFSH02.Conformance.draw" = "7b0db66bead7863af8f574ca07bc2ac6e253b8a1619103909297f90d0e1bc60d"
+"PFSH02.Conformance.sample" = "4749d8c27de3d54214b53e371e2616130d1c12d17789d43562010c735433a4e3"
 "PFSH02.Proximity.passes" = "4acb024856791b33772669a47775e1eb5005a59bcbcccf60ef941db45006d56a"
 "PFSH02.AuthAndPrivacy.AccountPinState" = "b0c56e8d5c84338412c04c402cec2c3fdbae22d5e8b2176959b99f1b5ebd5da9"
 "PFSH02.AuthAndPrivacy.AccountPinState.addr" = "9abb65207ed6102b2e5057c70262cff0080cea1ef08b9c8d81c2a5f6c246ac07"
@@ -183,7 +190,7 @@ executables = []
 "PFSH02.Params.k_pow" = "2f8fa5e531cf8e25a6aa31806f998fb50c62be6153090ac2141c0a8db6061540"
 "PFSH02.Params.kappa_v" = "e929f0309415c0d2847af5c59d19620be3cba896fcb2da50c7fb8767fceedc3f"
 "PFSH02.Params.l_batch" = "2673848de9ef0305f68371928e6e3ff1e9f7872182ed03afe3e54d8e2a743d7c"
-"PFSH02.Params.n" = "5ca37aa3538ab2fe6f53d02c720fc78a67bdb7d08a1beafd1bd163c47d46ac24"
+"PFSH02.Params.n" = "536203e9ea98ebcacab35b29950e0539d74ce6fde4765d65cc83b777e16699c9"
 "PFSH02.Params.p34" = "4c49650181fe3fed725275763d2b2da30d5fc5c4afa0b002834e89c162599ea0"
 "PFSH02.Params.rho" = "d67910f4ce3dffac28018c3a947d624960eccc991eaa9c57ac508a24c748f0e5"
 "PFSH02.Params.t_open" = "4269d3890cdade8afda089014bb762a12e5a076620a4901aac6e097b57592b19"

@@ -10,11 +10,26 @@ import ConsensusV2.ViewChangeLiveness
 import ConsensusV2.BugHunt
 
 /-!
-# Axiom audit (`#print axioms`)
+# Consensus v2 agreement and recovery audit
 
-One line per public theorem in the package, for reading the result by hand. The gate is
-`scripts/check-lean-formal-proofs`: it audits every declaration in the package and checks the
-theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
+docs/architecture/finality.md “One Consensus v2 height” and “Safety argument
+and verification boundary”, docs/specs/mempool-and-ordering-v1.md §§4.3–4.7, 6.
+
+* Fresh Prepare, Precommit and Timeout must all exceed the timeout mark.
+  A verified TC at or above a lone lock with no elected QC or a lower one
+  can justify the exact next proposal. It does not erase the durable lock.
+* At one height, authentic traces and 2q > n + f make every later TC
+  intersect a committed quorum honestly. See timeout_covers_precommit and
+  cross_view_no_conflicting_prepare_qc. This excludes the lone-lock case
+  for a commit. The proof assumes neither Cobalt handoff nor network progress.
+* MergeSameBlock chooses the least certificate ID at the maximum rank
+  and rejects competing blocks there. Strict remains the historical comparator.
+  Compact agreement uses aligned targets. The V2 results below check the
+  profile byte and decoder caps separately from V1 activation equivalence.
+
+The entries below audit public results. The repository checker also
+fingerprints private lemmas and restricts all declarations to the standard
+axioms `propext`, `Classical.choice` and `Quot.sound`.
 -/
 
 -- Types.lean: Round and rank order basics
@@ -201,3 +216,7 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.Conformance.guard_never_replaces_conflict
 #print axioms ConsensusV2.Conformance.mark_without_file_refuses_retry
 #print axioms ConsensusV2.Conformance.accepted_trace_exact
+
+-- CompactVotes
+#print axioms ConsensusV2.CompactVoteSet.decodeV2_encodeV2
+#print axioms ConsensusV2.CompactVoteSet.decodeV2_cap
