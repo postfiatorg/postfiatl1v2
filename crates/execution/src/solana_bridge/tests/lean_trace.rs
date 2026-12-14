@@ -9,20 +9,8 @@ use postfiat_types::{
 fn bridge_finality_trace() {
     let (genesis, mut ledger, mut route, mut journal, _) = setup_root_genesis([0xab; 32]);
     let pins = route.profile.solana.as_mut().unwrap();
-    // Independent py_ecc vectors for scalars 1 and 2, as in node's governance test.
-    pins.anchor.total_stake = "100".into();
-    pins.anchor.validator_set_hash =
-        "039cb52b2242250d518dda5c5a538af2fabcd923cd2831b86283a1e4d548648f".into();
-    pins.anchor.known_key_table_hash =
-        "e913ff3506038867e327cf76a160d3bd16c385c68bfe1111a06d8080144da518".into();
-    let witness = concat!(
-            "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb4600000000000000abd367bf7fe788f30632c5d7e92a9958da6164eea2f0cc2d4678a1bcc281f1bede7fc92f5624c84718da7c203f8f69cc016b555c691666c80d48dbebdbb5985eff6618683e563660d926ab2e336376e011717f4d35754ba8cac2b33e0ab21f9a",
-            "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e1e00000000000000b9c8f3b4acd39eb4a9d1f9bf736202f76db8a1daccd74222b5ca83101fe6fa48c064c81279f3d068ab4cb087a20c317606a9354a75b0960210336f89eca4f7ee2595d5d77ba62d849c55f17fbdce7730766c4d252e5554eb50478ea41e08896e",
-    );
-    pins.safety = Some(postfiat_types::SolanaIngressSafety {
-        ranked_pop_hex: witness.into(),
-        ..limits()
-    });
+    install_pop_anchor(pins);
+    let witness = pins.safety.as_ref().unwrap().ranked_pop_hex.as_str();
     let mut rows = Vec::new();
     for fault in ["valid", "pop", "duplicate", "rank", "table", "set"] {
         let mut candidate = pins.clone();
@@ -47,6 +35,33 @@ fn bridge_finality_trace() {
             assert!(result.as_ref().unwrap_err().contains("NonCanonicalRank"));
         }
         rows.push(format!("-|anchor {fault}|{}|-", result.is_ok()));
+    }
+    for fault in [
+        "valid", "genesis", "identity", "total", "set", "table", "both",
+    ] {
+        let mut candidate = mainnet_anchor();
+        match fault {
+            "valid" => (),
+            "genesis" => candidate.genesis_hash = "01".repeat(32),
+            "identity" => candidate
+                .safety
+                .as_mut()
+                .unwrap()
+                .ranked_keys_hex
+                .replace_range(112..208, &format!("c0{}", "00".repeat(47))),
+            "total" => {
+                candidate.anchor.total_stake = "101".into();
+                // This commitment opens with 101, but the listed stakes sum to 100.
+                candidate.anchor.validator_set_hash =
+                    "ce86045629906af55616677bb3378df760e923c7ad95ffa68fbed2eb70170f24".into();
+            }
+            "set" => candidate.anchor.validator_set_hash = "ff".repeat(32),
+            "table" => candidate.anchor.known_key_table_hash = "ff".repeat(32),
+            "both" => candidate.safety.as_mut().unwrap().ranked_pop_hex = witness.into(),
+            _ => unreachable!(),
+        }
+        let ok = verify_solana_anchor(&candidate, "postfiat-testnet-1", 4096).is_ok();
+        rows.push(format!("-|mainnet {fault}|{ok}|-"));
     }
     // Equal stakes use compressed key order. Exercise rank validation alone,
     // since modifying the stakes also changes the governed set commitment.

@@ -23,24 +23,39 @@ pub fn verify_solana_anchor(
     height: u64,
 ) -> Result<(), String> {
     use pfusdc_sol_ingress_program::{
-        certificate::{verify_possessions, Validator, ValidatorSet},
+        certificate::{valid_pubkey, verify_possessions, Validator, ValidatorSet},
         handoff::known_key_table_hash,
     };
     let Some(policy) = &pins.safety else {
         return if requires_safety(chain, height) {
-            Err("missing governed Solana limits and BLS proofs of possession".into())
+            Err("missing governed Solana limits and ranked BLS witness".into())
         } else {
             Ok(())
         };
     };
     policy.validate()?;
     pins.anchor.validate()?;
-    let bytes = hex_to_bytes(&policy.ranked_pop_hex).map_err(|_| "invalid Solana PoP rows")?;
+    let explicit_pop = !policy.ranked_pop_hex.is_empty();
+    let (rows, width) = if explicit_pop {
+        (&policy.ranked_pop_hex, 152)
+    } else {
+        // Governance authenticates the Mainnet VoteStateV4 snapshot. The
+        // Vote program checks possession at registration and stores only the key.
+        if pins.genesis_hash != postfiat_types::SOLANA_MAINNET_GENESIS_HASH {
+            return Err("Solana ranked keys require Mainnet genesis or explicit PoPs".into());
+        }
+        (&policy.ranked_keys_hex, 56)
+    };
+    let bytes = hex_to_bytes(rows).map_err(|_| "invalid Solana ranked rows")?;
     let mut validators = Vec::new();
     let mut proofs = Vec::new();
-    for row in bytes.chunks_exact(152) {
+    for row in bytes.chunks_exact(width) {
+        let pubkey = row[..48].try_into().unwrap();
+        if !explicit_pop && !valid_pubkey(&pubkey) {
+            return Err("invalid Solana BLS public key".into());
+        }
         validators.push(Validator {
-            pubkey: row[..48].try_into().unwrap(),
+            pubkey,
             stake: u64::from_le_bytes(row[48..56].try_into().unwrap()),
         });
         proofs.extend_from_slice(&row[56..]);
@@ -52,6 +67,18 @@ pub fn verify_solana_anchor(
         .map_err(|_| "invalid Solana stake")?;
     let set =
         ValidatorSet::new(validators, total).map_err(|e| format!("invalid Solana ranks: {e:?}"))?;
+    // ValidatorSet also supports partial handoff lists. A keys-only anchor
+    // must account for the entire governed denominator.
+    if !explicit_pop
+        && set
+            .validators
+            .iter()
+            .map(|v| u128::from(v.stake))
+            .sum::<u128>()
+            != total
+    {
+        return Err("Solana ranked keys do not cover total stake".into());
+    }
     let mut keys: Vec<_> = set.validators.iter().map(|v| v.pubkey).collect();
     keys.sort_unstable();
     let table = known_key_table_hash(&keys).map_err(|_| "invalid Solana key table")?;
@@ -60,8 +87,11 @@ pub fn verify_solana_anchor(
     {
         return Err("Solana ranked witness does not open both governed commitments".into());
     }
-    verify_possessions(set.validators.iter().map(|v| &v.pubkey), &proofs)
-        .map_err(|_| "invalid Solana proof of possession".into())
+    if explicit_pop {
+        verify_possessions(set.validators.iter().map(|v| &v.pubkey), &proofs)
+            .map_err(|_| "invalid Solana proof of possession")?;
+    }
+    Ok(())
 }
 
 fn check_mint_limits(
@@ -579,10 +609,131 @@ mod tests {
         postfiat_types::SolanaIngressSafety {
             // Synthetic post-admission state. Governance vectors live in node tests.
             ranked_pop_hex: "01".repeat(152),
+            ranked_keys_hex: String::new(),
             cumulative_atoms: 10_000_000,
             rolling_atoms: 5_000_000,
             window_blocks: 3,
         }
+    }
+
+    fn install_pop_anchor(pins: &mut SolanaRoutePins) {
+        // Independent py_ecc vectors for scalars 1 and 2, as in node's governance test.
+        pins.anchor.total_stake = "100".into();
+        pins.anchor.validator_set_hash =
+            "039cb52b2242250d518dda5c5a538af2fabcd923cd2831b86283a1e4d548648f".into();
+        pins.anchor.known_key_table_hash =
+            "e913ff3506038867e327cf76a160d3bd16c385c68bfe1111a06d8080144da518".into();
+        let witness = concat!(
+                "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb4600000000000000abd367bf7fe788f30632c5d7e92a9958da6164eea2f0cc2d4678a1bcc281f1bede7fc92f5624c84718da7c203f8f69cc016b555c691666c80d48dbebdbb5985eff6618683e563660d926ab2e336376e011717f4d35754ba8cac2b33e0ab21f9a",
+                "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e1e00000000000000b9c8f3b4acd39eb4a9d1f9bf736202f76db8a1daccd74222b5ca83101fe6fa48c064c81279f3d068ab4cb087a20c317606a9354a75b0960210336f89eca4f7ee2595d5d77ba62d849c55f17fbdce7730766c4d252e5554eb50478ea41e08896e",
+        );
+        pins.safety = Some(postfiat_types::SolanaIngressSafety {
+            ranked_pop_hex: witness.into(),
+            ..limits()
+        });
+    }
+
+    fn mainnet_anchor() -> SolanaRoutePins {
+        let mut pins = setup().2.profile.solana.unwrap();
+        install_pop_anchor(&mut pins);
+        pins.genesis_hash = postfiat_types::SOLANA_MAINNET_GENESIS_HASH.into();
+        let policy = pins.safety.as_mut().unwrap();
+        let pop = std::mem::take(&mut policy.ranked_pop_hex);
+        policy.ranked_keys_hex = format!("{}{}", &pop[..112], &pop[304..416]);
+        pins
+    }
+
+    #[test]
+    fn ranked_witness_encoding_is_exclusive_lowercase_and_bounded() {
+        for (explicit, width) in [(true, 304), (false, 112)] {
+            let mut policy = limits();
+            policy.ranked_pop_hex.clear();
+            for (data, valid) in [
+                (String::new(), false),
+                ("a".repeat(width - 1), false),
+                ("F".repeat(width), false),
+                ("z".repeat(width), false),
+                ("a".repeat(width), true),
+                ("a".repeat(2000 * width), true),
+                ("a".repeat(2001 * width), false),
+            ] {
+                if explicit {
+                    policy.ranked_pop_hex = data;
+                } else {
+                    policy.ranked_keys_hex = data;
+                }
+                assert_eq!(policy.validate().is_ok(), valid);
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_ranked_keys_require_valid_ranks_and_governed_caps() {
+        let pins = mainnet_anchor();
+        let check = |p: &SolanaRoutePins| verify_solana_anchor(p, "postfiat-testnet-1", 4096);
+        check(&pins).unwrap();
+        verify_solana_anchor(&pins, "new-chain", 1).unwrap();
+        let mut missing = pins.clone();
+        missing.safety = None;
+        assert!(check(&missing).is_err());
+        assert!(verify_solana_anchor(&missing, "new-chain", 1).is_err());
+
+        let rows = &pins.safety.as_ref().unwrap().ranked_keys_hex;
+        for (fault, error) in [
+            ("identity", "invalid Solana BLS public key"),
+            ("non-subgroup", "invalid Solana BLS public key"),
+            ("malformed", "invalid Solana BLS public key"),
+            ("duplicate", "DuplicatePublicKey"),
+            ("rank", "NonCanonicalRank"),
+            ("zero", "ZeroStake"),
+            ("total", "StakeOverflow"),
+            ("set", "both governed commitments"),
+            ("table", "both governed commitments"),
+            ("network", "Mainnet genesis"),
+            ("both", "conflicting"),
+            ("neither", "missing"),
+            ("cap", "issuance bounds"),
+            ("rolling", "issuance bounds"),
+            ("window", "issuance bounds"),
+        ] {
+            let mut candidate = pins.clone();
+            let policy = candidate.safety.as_mut().unwrap();
+            let data = &mut policy.ranked_keys_hex;
+            match fault {
+                "identity" => data.replace_range(112..208, &format!("c0{}", "00".repeat(47))),
+                // x = 0 gives a point of order three on y² = x³ + 4.
+                "non-subgroup" => data.replace_range(112..208, &format!("80{}", "00".repeat(47))),
+                "malformed" => data.replace_range(112..208, &"ff".repeat(48)),
+                "duplicate" => data.replace_range(112..208, &rows[..96]),
+                "rank" => *data = format!("{}{}", &rows[112..], &rows[..112]),
+                "zero" => data.replace_range(208.., &"00".repeat(8)),
+                "total" => candidate.anchor.total_stake = "99".into(),
+                "set" => candidate.anchor.validator_set_hash = "ff".repeat(32),
+                "table" => candidate.anchor.known_key_table_hash = "ff".repeat(32),
+                "network" => candidate.genesis_hash = "01".repeat(32),
+                "both" => policy.ranked_pop_hex = limits().ranked_pop_hex,
+                "neither" => data.clear(),
+                "cap" => policy.cumulative_atoms = 500_000_001,
+                "rolling" => policy.rolling_atoms = policy.cumulative_atoms + 1,
+                "window" => policy.window_blocks = 0,
+                _ => unreachable!(),
+            }
+            let reason = check(&candidate).unwrap_err();
+            assert!(reason.contains(error), "{fault}: {reason}");
+        }
+    }
+
+    #[test]
+    fn mainnet_explicit_possession_never_falls_back_to_registration() {
+        let mut pins = mainnet_anchor();
+        install_pop_anchor(&mut pins);
+        verify_solana_anchor(&pins, "postfiat-testnet-1", 6506).unwrap();
+        let pop = &mut pins.safety.as_mut().unwrap().ranked_pop_hex;
+        pop.replace_range(416.., &"00".repeat(96));
+        assert_eq!(
+            verify_solana_anchor(&pins, "postfiat-testnet-1", 6506).unwrap_err(),
+            "invalid Solana proof of possession"
+        );
     }
 
     #[test]

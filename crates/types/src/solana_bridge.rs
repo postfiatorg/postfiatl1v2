@@ -1,4 +1,6 @@
 pub const SOLANA_USDC_ROUTE: &str = "solana-mainnet-usdc-v1";
+pub const SOLANA_MAINNET_GENESIS_HASH: &str =
+    "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0";
 pub const SOLANA_DEPOSIT_PROOF: &str = "sp1-solana-alpenglow-finality-v1";
 pub const SOLANA_HANDOFF_PROOF: &str = "sp1-solana-alpenglow-handoff-v1";
 pub const SOLANA_EXCLUSION_PROOF: &str = "solana-expired-deposit-exclusion-v1";
@@ -30,11 +32,15 @@ pub struct SolanaRoutePins {
     pub safety: Option<SolanaIngressSafety>,
 }
 
-/// Part of the signed profile preimage. The anchor witness consists of
-/// (compressed G1, stake LE64, compressed PoP G2) rows in bitmap order.
+/// Signed anchor witness in bitmap order. Each row contains a compressed
+/// G1 key and LE64 stake. Explicit PoP rows also carry a compressed G2 proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolanaIngressSafety {
+    #[serde(default)]
     pub ranked_pop_hex: String,
+    /// Mainnet VoteStateV4 keys, authenticated by the governed anchor.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ranked_keys_hex: String,
     pub cumulative_atoms: u64,
     pub rolling_atoms: u64,
     pub window_blocks: u64,
@@ -42,14 +48,21 @@ pub struct SolanaIngressSafety {
 
 impl SolanaIngressSafety {
     pub fn validate(&self) -> Result<(), String> {
-        let len = self.ranked_pop_hex.len();
         if self.rolling_atoms == 0 || self.rolling_atoms > self.cumulative_atoms
             || self.cumulative_atoms > 500_000_000 || self.window_blocks == 0
-            || len == 0 || len > 2000 * 304 || !len.is_multiple_of(304)
         {
-            return Err("invalid Solana issuance bounds or ranked PoP witness size".into());
+            return Err("invalid Solana issuance bounds".into());
         }
-        validate_lower_hex_len("ranked_pop_hex", &self.ranked_pop_hex, len)
+        let (field, rows, width) = match (self.ranked_pop_hex.as_str(), self.ranked_keys_hex.as_str()) {
+            ("", "") => return Err("missing Solana ranked witness".into()),
+            (pop, "") => ("ranked_pop_hex", pop, 304),
+            ("", keys) => ("ranked_keys_hex", keys, 112),
+            _ => return Err("conflicting Solana ranked witnesses".into()),
+        };
+        if rows.len() > 2000 * width || !rows.len().is_multiple_of(width) {
+            return Err(format!("invalid Solana {field} witness size"));
+        }
+        validate_lower_hex_len(field, rows, rows.len())
     }
 }
 

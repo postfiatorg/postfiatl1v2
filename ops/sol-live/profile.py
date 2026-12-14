@@ -70,6 +70,16 @@ def profile_hash(p):
         k: pins["anchor"][k]
         for k in ("epoch", "validator_set_hash", "total_stake", "known_key_table_hash")
     }
+    # Match SolanaIngressSafety's serde field order, defaults and omissions.
+    safety = p["solana"].get("safety")
+    if safety is not None:
+        witness = {"ranked_pop_hex": safety.get("ranked_pop_hex", "")}
+        if safety.get("ranked_keys_hex"):
+            witness["ranked_keys_hex"] = safety["ranked_keys_hex"]
+        pins["safety"] = {
+            **witness,
+            **{k: safety[k] for k in ("cumulative_atoms", "rolling_atoms", "window_blocks")},
+        }
     canonical = {"solana": pins, **{k: p[k] for k in top}}
     return hashlib.sha3_384(
         b"postfiat.vault_bridge.route_profile_hash.v1\0"
