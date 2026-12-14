@@ -315,6 +315,24 @@
     }
 
     #[test]
+    #[ignore = "local release timing"]
+    fn wave_c_active_offer_rows() {
+        let (ledger, taker) = offer_planner_fixture(&[(1, 1); 4096], 64);
+        let rules = DexMatchRules { fill_budget: true, limit_price: true, grid: None };
+        let plan = || plan_offer_matches(std::hint::black_box(&ledger), &taker, 2, false, rules).unwrap();
+        let (expected, cancellations) = plan();
+        assert_eq!(expected.fills.len(), 64);
+        assert_eq!(expected.fills[0].maker_offer_index, 4095);
+        assert_eq!(expected.taker_pays_remaining, 0);
+        assert!(cancellations.is_empty());
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(plan());
+        }
+        eprintln!("active_offer_rows n=10000 total_ns={}", start.elapsed().as_nanos());
+    }
+
+    #[test]
     fn offer_fill_budget_replays_legacy_plan_until_activation() {
         let legacy_json = "{\n  \"chain_id\": \"test\",\n  \"protocol_version\": 1,\n  \"validator_count\": 1\n}\n";
         let legacy = Genesis::from_json(legacy_json).unwrap();

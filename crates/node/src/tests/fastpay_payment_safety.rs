@@ -950,6 +950,7 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
         owner_signature_hex: postfiat_crypto_provider::bytes_to_hex(&owner_signature),
     };
     let signed_json = serde_json::to_string(&signed).expect("signed order json");
+    let certify_start = std::time::Instant::now();
     let votes = validators
         .iter()
         .take(3)
@@ -973,6 +974,7 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
         votes,
     };
     let cert_json = serde_json::to_string(&certificate).expect("certificate json");
+    eprintln!("fastpay_v3_certify_ns={}", certify_start.elapsed().as_nanos());
     let ack_json = owned_apply_v3(
         NodeOptions {
             data_dir: data_dir.clone(),
