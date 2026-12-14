@@ -414,6 +414,51 @@
     }
 
     #[test]
+    fn shielded_funding_devnet2_cutover_keeps_legacy_pfeth_exits_in_history() {
+        use postfiat_execution::shielded_funding::approved_tree;
+        let archived = Genesis::from_json(include_str!(
+            "../../testdata/pfeth-reserve-replay/genesis.json"
+        )).unwrap();
+        assert!(archived.shielded_funding.is_none());
+        let new = Genesis::for_new_chain(&archived.chain_id, archived.validator_count);
+        let mut exit = egress_policy_payload(
+            "418c0dd528239758d2b684cd9fd06e066aefc5f4cc231a796a279e8cc0a31ad9e3bd474eb1c22847059300a2cce2bae2",
+            "stakehub.asset_orchard.private_egress.v1",
+            "disclosure",
+        );
+        // This fixture isolates route selection. The release replay checks the real proof.
+        assert_eq!(approved_tree(&archived, "PFETH", &exit, 959), Ok(None));
+        assert!(approved_tree(&archived, "pfETH", &exit, 2260).is_err());
+        assert!(approved_tree(&new, "PFETH", &exit, 959).is_err());
+        assert_eq!(approved_tree(&new, "OTHER", &exit, 959), Ok(None));
+
+        let mut configured = archived.clone();
+        configured.shielded_funding = Some(postfiat_types::ShieldedFundingPolicy {
+            asset_id: exit.asset_id.clone(),
+            association_key: [4; 32],
+            venue_key: [7; 32],
+            dex: "dex".into(),
+            market: "ABC".into(),
+        });
+        assert!(approved_tree(&configured, "PFETH", &exit, 959).is_err());
+        configured.shielded_funding.as_mut().unwrap().asset_id = "ff".repeat(48);
+        assert!(approved_tree(&configured, "OTHER", &exit, 959).is_err());
+
+        exit.policy_id = "shielded-funding.v1".into();
+        assert!(approved_tree(&archived, "PFETH", &exit, 959).is_err());
+        assert!(approved_tree(&new, "PFETH", &exit, 959).is_err());
+        exit.policy_id = "stakehub.asset_orchard.private_egress.v1".into();
+        exit.association = Some(postfiat_types::AssociationProof {
+            root: "22".repeat(32),
+            root_signature: vec![0; 64],
+            proof: exit.proof.clone(),
+            randomized_verification_key: String::new(),
+            spend_authorization_signature: String::new(),
+        });
+        assert!(approved_tree(&archived, "PFETH", &exit, 959).is_err());
+    }
+
+    #[test]
     fn shielded_funding_authenticates_root_height_and_route() {
         use ed25519_dalek::{Signer, SigningKey};
         use postfiat_execution::shielded_funding::{approved_tree, association_message};
@@ -433,6 +478,12 @@
         });
         assert!(approved_tree(&genesis, "pfETH", &p, 7).unwrap().is_some());
         assert!(approved_tree(&genesis, "pfETH", &p, 8).is_err());
+        let mut shared_key = genesis.clone();
+        shared_key.shielded_funding.as_mut().unwrap().venue_key = key.verifying_key().to_bytes();
+        assert_eq!(
+            approved_tree(&shared_key, "pfETH", &p, 7),
+            Err("venue and association signers must differ")
+        );
         p.association.as_mut().unwrap().root = "33".repeat(32);
         assert!(approved_tree(&genesis, "pfETH", &p, 7).is_err());
         p.asset_id = "44".repeat(32);

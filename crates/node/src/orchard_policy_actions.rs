@@ -1606,9 +1606,12 @@ pub fn create_asset_orchard_private_egress_with_association(
     )?;
     let approved: Option<ApprovedCommitments> = association_file.as_deref()
         .map(|path| read_json_file(path, "approved commitments")).transpose()?;
-    let guarded = genesis.shielded_funding.as_ref().is_some_and(|p| p.asset_id == asset_id);
-    if guarded != approved.is_some() || guarded != (options.policy_id == "shielded-funding.v1")
-        || (guarded && !sound_circuits_active) {
+    let guarded = genesis.shielded_funding.is_some();
+    if guarded != approved.is_some()
+        || guarded != (options.policy_id == "shielded-funding.v1")
+        || genesis.shielded_funding.as_ref().is_some_and(|p| p.asset_id != asset_id)
+        || (guarded && !sound_circuits_active)
+    {
         return Err(invalid_data("funding requires the configured asset, sound circuits and --association-file"));
     }
     let prove = |input, commitments: &[String]| {

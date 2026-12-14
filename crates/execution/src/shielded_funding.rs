@@ -6,20 +6,35 @@ use postfiat_types::{
     VaultBridgeBurnToRedeemOperation,
 };
 
+// The signed devnet-2 prefix predates funding observers. Pin its entire
+// genesis domain, not just the reusable chain name or unrelated Orchard flags.
+const DEVNET2_GENESIS_HASH: &str =
+    "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
+const DEVNET2_LAST_PRE_FUNDING_HEIGHT: u64 = 2259;
+
 fn policy<'a>(
     genesis: &'a Genesis,
     code: &str,
     asset: &str,
+    height: u64,
 ) -> Result<Option<&'a ShieldedFundingPolicy>, &'static str> {
     match &genesis.shielded_funding {
         Some(p) if p.asset_id == asset => {
             if p.venue_key == p.association_key {
                 return Err("venue and association signers must differ");
             }
+            if p.dex.is_empty() || p.market.is_empty() {
+                return Err("missing funding venue");
+            }
             Ok(Some(p))
         }
-        _ if code.eq_ignore_ascii_case("pfeth") => Err("pfETH funding not configured"),
-        _ => Ok(None),
+        _ if !code.eq_ignore_ascii_case("pfeth") => Ok(None),
+        None if (1..=DEVNET2_LAST_PRE_FUNDING_HEIGHT).contains(&height)
+            && crate::genesis_hash(genesis) == DEVNET2_GENESIS_HASH =>
+        {
+            Ok(None)
+        }
+        _ => Err("pfETH funding not configured"),
     }
 }
 
@@ -46,8 +61,11 @@ pub fn approved_tree<'a>(
     exit: &'a AssetOrchardPrivateEgressActionPayload,
     height: u64,
 ) -> Result<Option<&'a AssociationProof>, &'static str> {
-    let Some(p) = policy(genesis, code, &exit.asset_id)? else {
-        return if exit.association.is_none() && exit.policy_id != "shielded-funding.v1" {
+    let Some(p) = policy(genesis, code, &exit.asset_id, height)? else {
+        return if genesis.shielded_funding.is_none()
+            && exit.association.is_none()
+            && exit.policy_id != "shielded-funding.v1"
+        {
             Ok(None)
         } else {
             Err("unknown funding route")
@@ -96,7 +114,7 @@ pub fn check_burn(
     burn: &VaultBridgeBurnToRedeemOperation,
     height: u64,
 ) -> Result<(), &'static str> {
-    let Some(p) = policy(genesis, code, &burn.asset_id)? else {
+    let Some(p) = policy(genesis, code, &burn.asset_id, height)? else {
         return if burn.venue.is_some() {
             Err("unknown venue route")
         } else {
@@ -104,9 +122,7 @@ pub fn check_burn(
         };
     };
     let v = burn.venue.as_ref().ok_or("missing venue admission")?;
-    if p.dex.is_empty()
-        || p.market.is_empty()
-        || v.dex != p.dex
+    if v.dex != p.dex
         || v.market != p.market
         || v.halt_trading
         || !v.available
@@ -148,6 +164,14 @@ mod tests {
             venue: None,
         };
         assert!(check_burn(&g, "pfETH", &burn, 7).is_err());
+        let mut archived = Genesis::new_with_validator_count("postfiat-wan-devnet-2", 6);
+        archived.consensus_v2_activation_height = Some(1);
+        let new = Genesis::for_new_chain(&archived.chain_id, 6);
+        for height in [972, 989, 990, 2259] {
+            assert_eq!(check_burn(&archived, "PFETH", &burn, height), Ok(()));
+            assert!(check_burn(&new, "PFETH", &burn, height).is_err());
+        }
+        assert!(check_burn(&archived, "pfETH", &burn, 2260).is_err());
         g.shielded_funding = Some(ShieldedFundingPolicy {
             asset_id: burn.asset_id.clone(),
             association_key: [4; 32],
@@ -174,6 +198,10 @@ mod tests {
             });
             let sig = key.sign(&venue_message(&g, 7, &burn));
             burn.venue.as_mut().unwrap().signature = sig.to_bytes().to_vec();
+            assert_eq!(
+                check_burn(&archived, "PFETH", &burn, 972),
+                Err("unknown venue route")
+            );
             assert_eq!(check_burn(&g, "pfETH", &burn, 7).is_ok(), ok);
             assert!(check_burn(&g, "pfETH", &burn, 8).is_err());
         }
