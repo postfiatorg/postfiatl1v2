@@ -28,6 +28,12 @@ def anchorRow (fault : String) : String :=
   let ok := anchor (· == ·) (fault != "set") (fault != "table") 100 vs
   s!"-|anchor {fault}|{ok}|-"
 
+def mainnetRow (fault : String) : String :=
+  let vs : List Validator := [⟨1, 70, 0⟩, ⟨if fault == "identity" then 0 else 2, 30, 0⟩]
+  let ok := registeredAnchor (fault != "genesis") (fault == "both") (· != 0)
+    (fault != "set") (fault != "table") (if fault == "total" then 101 else 100) vs
+  s!"-|mainnet {fault}|{ok}|-"
+
 def tieRow (order : String) : String :=
   let vs : List Validator := [⟨1, 50, 1⟩, ⟨2, 50, 2⟩]
   let ranked := if order == "ascending" then vs else vs.reverse
@@ -157,6 +163,7 @@ def ledgerRows := rows ledgerState ledgerStep
 
 def expected : List String :=
   ["valid", "pop", "duplicate", "rank", "table", "set"].map anchorRow ++
+    ["valid", "genesis", "identity", "total", "set", "table", "both"].map mainnetRow ++
     ["ascending", "descending"].map tieRow ++ solRows ++ beaconRows ++ arcRows ++ ledgerRows
 
 def accepts (input : List String) : Bool := !input.isEmpty && input == expected

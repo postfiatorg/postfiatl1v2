@@ -507,6 +507,7 @@ fn safety_profile() -> VaultBridgeRouteProfileV1 {
     pins.anchor.known_key_table_hash =
         "e913ff3506038867e327cf76a160d3bd16c385c68bfe1111a06d8080144da518".into();
     pins.safety = Some(postfiat_types::SolanaIngressSafety {
+        ranked_keys_hex: String::new(),
         ranked_pop_hex: concat!(
             "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb4600000000000000abd367bf7fe788f30632c5d7e92a9958da6164eea2f0cc2d4678a1bcc281f1bede7fc92f5624c84718da7c203f8f69cc016b555c691666c80d48dbebdbb5985eff6618683e563660d926ab2e336376e011717f4d35754ba8cac2b33e0ab21f9a",
             "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e1e00000000000000b9c8f3b4acd39eb4a9d1f9bf736202f76db8a1daccd74222b5ca83101fe6fa48c064c81279f3d068ab4cb087a20c317606a9354a75b0960210336f89eca4f7ee2595d5d77ba62d849c55f17fbdce7730766c4d252e5554eb50478ea41e08896e",
@@ -516,6 +517,86 @@ fn safety_profile() -> VaultBridgeRouteProfileV1 {
         window_blocks: 100,
     });
     candidate
+}
+
+fn registered_key_profile() -> VaultBridgeRouteProfileV1 {
+    let mut candidate = safety_profile();
+    let pins = candidate.solana.as_mut().unwrap();
+    pins.genesis_hash = postfiat_types::SOLANA_MAINNET_GENESIS_HASH.into();
+    let policy = pins.safety.as_mut().unwrap();
+    let pop = std::mem::take(&mut policy.ranked_pop_hex);
+    policy.ranked_keys_hex = format!("{}{}", &pop[..112], &pop[304..416]);
+    candidate
+}
+
+#[test]
+fn solana_safety_profile_hash_preserves_legacy_bytes_and_binds_registered_keys() {
+    let legacy = safety_profile();
+    let preimage = legacy.canonical_preimage().unwrap();
+    assert!(!preimage.contains("ranked_keys_hex"));
+    assert_eq!(serde_json::from_str::<VaultBridgeRouteProfileV1>(&preimage).unwrap(), legacy);
+    assert_eq!(legacy.profile_hash().unwrap(),
+        "f5fc90b652d9e17a2c2874ca0eceb160a2dbbc4e3753b7a018e40896b2dd04dd3f9d1b9ac884c01460b8a9f4a4a2ce0c");
+    let mut candidate = registered_key_profile();
+    let hash = candidate.profile_hash().unwrap();
+    assert_eq!(hash,
+        "bea008a01702f1a9448fc5d47243e74d4da5bbb370061164ac645c58c09d3f58f19b078a420777becf8730fecb0c9b76");
+    let policy = candidate.solana.as_mut().unwrap().safety.as_mut().unwrap();
+    policy.ranked_keys_hex.replace_range(..2, "ff");
+    assert_ne!(candidate.profile_hash().unwrap(), hash);
+}
+
+#[test]
+fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
+    let signer = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[81; 32]);
+    let (_, mut governance, mut ledger) = initial(&signer);
+    governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
+    let mut prior = profile();
+    prior.solana.as_mut().unwrap().genesis_hash = postfiat_types::SOLANA_MAINNET_GENESIS_HASH.into();
+    assert!(activate_route(&mut governance, &mut ledger, &prior).accepted);
+
+    let mut next = registered_key_profile();
+    next.route_epoch += 1;
+    next.activation_height = 6506;
+    next.expires_at_height = 10_000;
+    let pins = next.solana.as_mut().unwrap();
+    pins.anchor.epoch = 1114;
+    pins.anchor_slot = pins.anchor.epoch * pins.slots_per_epoch;
+    for fault in ["identity", "duplicate", "set", "table", "missing", "cap", "window", "both", "genesis"] {
+        let mut bad = next.clone();
+        let pins = bad.solana.as_mut().unwrap();
+        let policy = pins.safety.as_mut().unwrap();
+        let rows = &mut policy.ranked_keys_hex;
+        match fault {
+            "identity" => rows.replace_range(..96, &format!("c0{}", "00".repeat(47))),
+            "duplicate" => rows.replace_range(112..208, &rows[..96].to_owned()),
+            "set" => pins.anchor.validator_set_hash = "ff".repeat(32),
+            "table" => pins.anchor.known_key_table_hash = "ff".repeat(32),
+            "missing" => pins.safety = None,
+            "cap" => policy.cumulative_atoms += 1,
+            "window" => policy.window_blocks = 0,
+            "both" => policy.ranked_pop_hex = "01".repeat(152),
+            "genesis" => pins.genesis_hash = "01".repeat(32),
+            _ => unreachable!(),
+        }
+        if matches!(fault, "cap" | "window" | "both") {
+            // The amendment hash cannot even be constructed for malformed safety.
+            assert!(bad.profile_hash().is_err(), "{fault}");
+            continue;
+        }
+        let before = ledger.clone();
+        let rejection = activate_route(&mut governance, &mut ledger, &bad);
+        assert!(!rejection.accepted, "{fault}");
+        if fault == "genesis" {
+            assert!(rejection.message.contains("Mainnet genesis"), "{}", rejection.message);
+        }
+        assert_eq!(ledger, before);
+    }
+    let activated = activate_route(&mut governance, &mut ledger, &next);
+    assert!(activated.accepted, "{}", activated.message);
+    let installed = &ledger.additional_solana_routes[&next.profile_hash().unwrap()];
+    assert_eq!(installed.client.epoch, 1114);
+    assert_eq!(installed.profile, next);
 }
 
 #[test]

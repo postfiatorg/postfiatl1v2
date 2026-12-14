@@ -617,6 +617,26 @@ class ReplyTooLargeTest(unittest.TestCase):
 class ReanchorTest(unittest.TestCase):
     """reanchor-mainnet.py main() against a fake cluster, fake chain and fake systemd."""
 
+    def test_registered_key_profile_hash_matches_node(self):
+        # Same two registered keys and commitments as registered_key_profile in node tests.
+        p = json.loads((HERE.parents[1] / "crates/node/testdata/solana-bridge/profile.json").read_text())
+        p["activation_height"] = 32
+        pins = p["solana"]
+        pins["genesis_hash"] = "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0"
+        pins["anchor"].update(
+            validator_set_hash="039cb52b2242250d518dda5c5a538af2fabcd923cd2831b86283a1e4d548648f",
+            known_key_table_hash="e913ff3506038867e327cf76a160d3bd16c385c68bfe1111a06d8080144da518",
+        )
+        pins["safety"] = dict(
+            window_blocks=100, rolling_atoms=25_000_000, cumulative_atoms=500_000_000,
+            ranked_keys_hex=(
+                "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb4600000000000000"
+                "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e1e00000000000000"
+            ),
+        )
+        self.assertEqual(self.rm.profile_hash(p),
+                         "bea008a01702f1a9448fc5d47243e74d4da5bbb370061164ac645c58c09d3f58f19b078a420777becf8730fecb0c9b76")
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())
         self.rm = load("reanchor-mainnet")

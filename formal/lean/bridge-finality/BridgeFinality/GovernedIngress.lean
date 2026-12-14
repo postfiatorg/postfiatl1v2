@@ -156,4 +156,23 @@ theorem refund_excludes_credit {s pins start finality path h expected proven}
   obtain ⟨fresh, pos, bound⟩ := (safe_reachable r).2.2 _ mem
   exact ⟨fresh, pos, bound, hp, hf, hm⟩
 
+-- Governance authenticates the VoteStateV4 snapshot. Mainnet genesis equality,
+-- subgroup checks and commitment openings are external inputs, as are pairings
+-- for explicit proofs. The unused pop field is ignored only in this branch.
+def registeredAnchor (mainnet hasExplicitProofs : Bool) (validKey : Nat → Bool)
+    (opensSet opensTable : Bool) (total : Nat) (vs : List Validator) : Bool :=
+  mainnet && !hasExplicitProofs && decide ((vs.map Validator.stake).sum = total) &&
+    anchor (fun key _ => validKey key) opensSet opensTable total vs
+
+theorem registered_anchor_authenticated {m p a b : Bool} {validKey : Nat → Bool}
+    {n : Nat} {vs : List Validator} (h : registeredAnchor m p validKey a b n vs = true) :
+    m = true ∧ p = false ∧ (vs.map Validator.stake).sum = n ∧
+    (vs.map Validator.key).Nodup ∧
+    vs.Pairwise (fun x y => x.stake > y.stake ∨ (x.stake = y.stake ∧ x.key < y.key)) ∧
+    (∀ v ∈ vs, 0 < v.stake ∧ validKey v.key = true) ∧ a = true ∧ b = true := by
+  simp only [registeredAnchor, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  obtain ⟨⟨⟨genesis, single⟩, total⟩, accepted⟩ := h
+  obtain ⟨keys, ranks, valid, _, ha, hb⟩ := anchor_authenticated accepted
+  exact ⟨genesis, single, total, keys, ranks, valid, ha, hb⟩
+
 end BridgeFinality.GovernedIngress

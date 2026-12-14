@@ -14,8 +14,8 @@ def prove(address, kind, mode, witness, output):
     data = witness.read_bytes()
     with socket.socket(socket.AF_UNIX) as sock:
         # A stalled tunnel or server must fail the request so the relay retries; without a
-        # limit the deposit waits until someone restarts the relay. A proof takes about a minute.
-        sock.settimeout(300)
+        # limit the deposit waits until someone restarts the relay. Allow for a single L40S.
+        sock.settimeout(600)
         sock.connect(str(address))
         sock.sendall(f"{kind} {mode} {len(data)}\n".encode())
         sock.sendall(data)
