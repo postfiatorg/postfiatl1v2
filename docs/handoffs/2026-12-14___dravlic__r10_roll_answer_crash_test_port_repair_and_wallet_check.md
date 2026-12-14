@@ -159,3 +159,44 @@ Not checked:
 - Whether a validator moved back to r9 survives a replay from an older snapshot across a `tc-v3` block.
 
 The red check on main (`rust-ci` on `554b253c3`) passed on its second try at 13:11 UTC, so that commit is green and the test fails only sometimes. The checks on #745 were at 14 of 19 passed, none failed, at 13:10 UTC.
+
+## End of session, second part (15:50 UTC): the test on six machines
+
+On six separate machines with the live timings, the ordinary roll from r9 to r10 works. Two findings matter for the roll, and one of them corrects the section above.
+
+I ran the same test on six rented machines in six cities (Virginia, Oregon, Falkenstein, Helsinki, Nuremberg, Singapore), one validator each. They used the live start line (view timeout 120 s, cap 300 s, heartbeat 60 s) and the same builds as before, with payments running all the time. Difference from live: the validators signed with the file signer, not the separate signer.
+
+| Step | Result | Time |
+|---|---|---|
+| Three validators moved to r10, one by one | After each move all six on the same block, every transfer accepted on all six | about 50 s per move until all six agree |
+| 3 + 3, r9 leader killed | Block finished by the next leader | 4 min 8 s |
+| 3 + 3, r10 leader killed | Block finished by the next leader | 4 min 7 s |
+| The other three moved, all six on r10 | Same block on all six, 8 of 8 transfers | |
+| One validator back to r9, before any `tc-v3` block | Pass, all six on the same block | |
+| Forced `tc-v3`, five new + one old | Block final; the r9 validator stopped just before it and caught up within 30 s once it ran r10 | 4 min 6 s |
+| Way back to r9 on data that holds a `tc-v3` block | FAIL: `storage recovery failed: execution at height 47: consensus v2 TC schema or domain mismatch` | |
+| Forced `tc-v3`, three new + three old | One block, then the chain went on normally | 32 min 21 s |
+
+For the last row, the time per view was: view 0 (r9 leader) 4 min 2 s, view 1 (r10) 8 min 6 s, view 2 (r10) 10 min 5 s, view 3 (r10) 10 min 5 s, view 4 (r9 leader) 3 s.
+
+Correction to the section above. It says a validator moved back to r9 still runs on data that holds a `tc-v3` block. On six machines r9 refused to start on such data (three tries, on two validators), with the error in the table. The real r10 started on the same data. So the way back to r9 exists only as long as no block with a `tc-v3` certificate is final. After that, the only way is forward to r10. Why the one-machine run differed I did not measure. My guess: r9 re-checks recent blocks when it starts, and there the `tc-v3` block was older (about 17 blocks back, here 6 or 7).
+
+Correction of my estimate. The three-and-three delay is 32 min 21 s with the live timings, not the 15 to 20 minutes I estimated. The reason: each failed r10-led view costs twice its timeout. The r10 validators that voted for the failed proposal extend their timer once, and five timeout votes are needed before the view changes.
+
+What this means for the roll, as my recommendation to the person who rolls:
+
+- Move all six in one window.
+- After each validator, wait until all six report the same new block before moving the next one. Then two leaders never fail in a row inside one stuck round.
+- Keep `--max-view-timeout-ms 300000`.
+- If a `tc-v3` block appears during the roll, go forward to r10, not back.
+
+The alternative with no exposure stays the same as above: an own activation height for `tc-v3`. I still lean to roll r10 as it is.
+
+Not checked:
+
+- The separate signer, the signed release files and fast payments.
+- One new validator and five old.
+- Why the finished block of the killed leader in the three-and-three case never reached the other five, also not after its restart. The chain stayed one chain.
+- Six transfers sent during the 32-minute stall: they were not confirmed on all six within 300 s, and I did not follow them up.
+
+#745 "Keep crash-restart test ports below the ephemeral port range" is merged (95099fcc2) after all its checks passed. The six test machines are deleted.
