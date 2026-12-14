@@ -1821,7 +1821,11 @@ fn apply_asset_orchard_private_egress_action_to_state(
     };
     timing.payload_decode_ms = node_timing_elapsed_ms(stage_start);
 
-    let (verified_anchor, verified_nullifier) = if archived_pre_repin {
+    let code = ledger.asset_definition(&payload.asset_id).map_or("", |a| a.code.as_str());
+    let association = postfiat_execution::shielded_funding::approved_tree(
+        genesis, code, payload, block_height,
+    );
+    let (verified_anchor, verified_nullifier) = if archived_pre_repin && matches!(association, Ok(None)) {
         // The caller admits this only for an immutable chain/height/batch tuple
         // whose original certificate is verified by archive replay.  New and
         // non-allowlisted actions always execute the current proof verifier.
@@ -1871,10 +1875,6 @@ fn apply_asset_orchard_private_egress_action_to_state(
                 ));
             }
         };
-        let code = ledger.asset_definition(&payload.asset_id).map_or("", |a| a.code.as_str());
-        let association = postfiat_execution::shielded_funding::approved_tree(
-            genesis, code, payload, block_height,
-        );
         let approved = match association {
             Ok(None) => true,
             Ok(Some(witness)) if sound_circuits_active => {
