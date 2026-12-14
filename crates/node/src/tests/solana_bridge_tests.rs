@@ -569,7 +569,10 @@ fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
         let rows = &mut policy.ranked_keys_hex;
         match fault {
             "identity" => rows.replace_range(..96, &format!("c0{}", "00".repeat(47))),
-            "duplicate" => rows.replace_range(112..208, &rows[..96].to_owned()),
+            "duplicate" => {
+                let first = rows[..96].to_string();
+                rows.replace_range(112..208, &first);
+            }
             "set" => pins.anchor.validator_set_hash = "ff".repeat(32),
             "table" => pins.anchor.known_key_table_hash = "ff".repeat(32),
             "missing" => pins.safety = None,
