@@ -6,9 +6,9 @@
 
 **Check the registry at settlement.** An active holder proves control with a fresh presentation. An offline recipient can receive a transfer if the registry already holds valid credentials for every required topic. Both paths use the latest revocations.
 
-The [Rust identity implementation](../../crates/consensus_cobalt/src/identity.rs) is a deterministic state machine evaluated locally against a trusted Post Fiat ledger snapshot. It does not provide consensus admission, ledger persistence, asset freezes, transfer limits or token transfer dispatch. Integrators are responsible for authenticated finality, storage and atomic dispatch.
+At `4c467cf3f`, the [Rust identity implementation](../../crates/consensus_cobalt/src/identity.rs) is a deterministic state machine evaluated locally against a trusted Post Fiat ledger snapshot. It does not provide consensus admission, ledger persistence, asset freezes, transfer limits or token transfer dispatch. Integrators are responsible for authenticated finality, storage and atomic dispatch.
 
-Sections 1 through 4 govern conformance. A difference in the Rust implementation is a defect. **MUST** and **MUST NOT** indicate requirements. Section 5 and Appendix A are informative. Operational advice appears in block quotes.
+Sections 1 through 4 govern conformance. A difference in the Rust implementation is a defect. **MUST** and **MUST NOT** indicate requirements. Section 5 and the appendices are informative. Operational advice appears in block quotes.
 
 | Term | Meaning |
 | --- | --- |
@@ -103,6 +103,7 @@ Initial account bindings, cached claims, required topics, trusted issuers, statu
 
 One global sequence covers ordinary registry writes, status publication and recovery. Every successful operation MUST use the next unsigned 64-bit sequence value. Failed operations MUST leave the sequence and registry state unchanged.
 
+> **Concurrent writes.** Suppose the registry is at sequence 40. An issuer signs a revocation and guardians sign a recovery, both for 41. If the revocation executes first, recovery returns `Conflict`. The guardians must read the new state and sign for 42. If recovery wins, the issuer must sign again for the new owner and sequence. A stale signature cannot be repaired by changing the number. There is no reserved recovery sequence or batch mutation. A caller cannot infer a bound on recovery time under contention.
 
 ### 2.1 Signing a change
 
@@ -168,6 +169,8 @@ A malformed timestamp returns `InvalidDocument`. A wrong bitstring length or exp
 
 Store the ledger time, expiry, bits and issuer DID version. A later publication MUST preserve every previously set revocation bit. Clearing a set bit returns `Conflict`. Publishing with ledger time earlier than the prior list’s publication time also returns `Conflict`.
 
+The 16,384 bytes give **131,072 positions per issuer**, numbered 0 through 131,071. Index 8 selects the high bit of byte 1. Index 131,072 returns `InvalidDocument`. Two credentials using the same index share a revocation decision. A set bit cannot be recycled by republishing, rotating issuer keys or removing and restoring trust. The registry supplies no second list ID or automatic index allocator.
+
 ### 2.3 Guardian recovery
 
 Guardian membership and the threshold remain fixed for the registry’s lifetime. No registry mutation rotates, adds or removes guardians.
@@ -227,11 +230,19 @@ Resolve the successor and each approver as in §1.3. Check every supplied signat
 
 Credential verification requires the issuer’s current `assertionMethod`, current key and current DID version. Status lists also record the issuer version that published them.
 
-Any issuer DID version change makes existing credentials and cached claims fail current verification. The previous status list also becomes unavailable because its stored issuer version no longer matches. Settlement remains denied until credentials are reissued and a new status list is published. The replacement list MUST preserve all previous revocation bits.
+Consider a change from issuer version 7 to 8. Even retaining the same assertion key changes its method ID from `#assertionMethod-7` to `#assertionMethod-8`. The following results assume all unrelated checks pass.
 
-> **Plan for a settlement interruption.** Coordinate issuer rotation with list publication and credential reissue. Refresh passive caches and confirm that an active presentation and a passive receipt both succeed before resuming transfers.
+| Credential presented or cached | Stored status list | Result for this claim |
+| --- | --- | --- |
+| Signed under version 7 | Either version | `InvalidProof` at the current issuer method check |
+| Reissued under version 8 | Version 7 | `StatusUnavailable` |
+| Reissued under version 8 | Current version 8 | `Revoked` if the bit is set, otherwise the claim passes |
 
-## 3. Credentials, presentations and signing
+The replacement list MUST preserve all previous revocation bits. An issuer change interrupts settlement for holders relying on that issuer. Another trusted issuer can satisfy the same topic with its own valid evidence. There is no overlap period for two versions of one DID.
+
+> **Restoring service.** Publish the current list and reissue affected credentials. Test an active presentation with a new challenge. Replace each affected passive cache separately and check eligibility again. A valid active presentation never rewrites the passive cache.
+
+## 3. Credentials## 3. Credentials, presentations and signing
 
 [credential.rs](../../crates/consensus_cobalt/src/identity/credential.rs) defines a closed JSON profile of Verifiable Credentials Data Model v2.0.
 
@@ -335,7 +346,19 @@ An update supplies the exact current version and is signed by the current capabi
 
 Null `keys` deactivates the DID. Deactivation creates an irreversible tombstone. Resolution then returns a null document with `deactivated: true` metadata.
 
-Resolved method IDs use `<did>#<relationship>-<version>`. `publicKeyMultibase` uses lowercase base16 prefixed with `f`. The self-controlled DID document references one `PostFiatMlDsa65VerificationKey` method per relationship. Resolution metadata carries `created`, `updated`, decimal `versionId` and `deactivated`. Resolution failures report `invalidDid` or `notFound`.
+### Reading a resolution result
+
+`DidRegistry::resolve` matches the configured network and lowercase digest exactly. It performs no case folding or percent decoding. A path, query or fragment appended to the bare DID returns `InvalidDid`. Resolve the bare DID first, then compare the complete method ID against the relationship in the document. The registry offers no general DID URL dereferencer.
+
+| `DidRegistry::resolution` field | Active DID | Tombstone |
+| --- | --- | --- |
+| `didResolutionMetadata` | Empty object | `error` is `notFound` |
+| `didDocument` | `id` and `controller` equal the DID, with three methods and their references | JSON null |
+| `didDocumentMetadata` | `created`, `updated`, decimal string `versionId`, `deactivated: false` | Retains dates and final version with `deactivated: true` |
+
+Malformed and unknown DIDs also return a null document, with empty document metadata and respectively `invalidDid` or `notFound` in resolution metadata. The internal `resolve` call distinguishes `Deactivated` from `NotFound`.
+
+`Document::did_json` emits a `verificationMethod` array. Each object has `id` equal to `<did>#<relationship>-<version>`, type `PostFiatMlDsa65VerificationKey`, the DID as controller and `publicKeyMultibase` equal to `f` followed by lowercase base16. Each relationship is a one-element array referencing its method ID.
 
 DID state, registry state, status lists and ledger time MUST come from the same finalized snapshot. Historical verification requires replay through the target block. The DID method provides no recovery key or off-ledger reset.
 
@@ -349,8 +372,22 @@ DID state, registry state, status lists and ledger time MUST come from the same 
 | [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) and [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final) | ML-DSA-65, SHA3-384 and the Post Fiat domain and context encodings defined here | Cryptographic provider integration |
 | [ERC-3643](https://eips.ethereum.org/EIPS/eip-3643) | Account binding, issuer permissions and required claim topics | Token controls, freezes, limits and transfer dispatch |
 
+### What a token integration must supply
+
+ERC-3643 separates holder verification from transfer compliance. Here `Bind` associates an account with a subject, `Trust` permits an issuer for a topic, and `Require` sets the common policy. A successful `Cache` stores evidence. It does not reserve a future permission. A transfer simulation can pass and settlement can fail if a revocation intervenes. The caller must repeat §1.2 against the settlement snapshot, check independent token rules and couple any challenge consumption to the authorized action. No country field, compliance callback or token balance update follows from either Rust predicate.
+
+Guardian recovery replaces the registry owner. It cannot recover a lost holder key. Rebinding an account to another DID deletes its cache and supplies no proof of identity continuity. The caller must establish that continuity separately. Changes of method ID and version are observable on resolution. Monitoring successive finalized states and alerting on unexpected changes are caller responsibilities.
+
+See [registry.rs](../../crates/consensus_cobalt/src/identity/registry.rs) and [tests.rs](../../crates/consensus_cobalt/src/identity/tests.rs), especially `issuer_rotation_requires_reissue_and_fresh_status_and_owner_must_stay_active`, `passive_cache_observes_revocation_without_a_presentation` and `scoped_agent_and_threshold_recovery`.
+
 ## Appendix A. Shadow review history
 
 The October 2026 [advisory experiment](../archive/identity-flag-pipeline-20261023.md) asked a model to flag validator candidates for human review. “Shadow” means the review ran separately from the admission decision. A clear flag could never substitute for a signed credential. Missing evidence left the candidate pending. No flag can change a binding, grant a role or satisfy either check in §1.2.
 
 The [benchmark README](../../benchmarks/ai-governance/identity-flag-20261023/README.md) describes the fixtures, four-run comparison and reproduction commands. Its references to the original pipeline and Appendix A concern the archived experiment.
+
+## Appendix B. Standards and scope
+
+- [DID Core v1.0](https://www.w3.org/TR/did-core/) provides the resolution and relationship vocabulary used in §4. The method and ML-DSA key type are local to this profile.
+- [Verifiable Credentials Data Model v2.0](https://www.w3.org/TR/vc-data-model-2.0/) distinguishes issuer claims from holder presentations. Section 3 fixes the specific encoding and proofs accepted here.
+- [ERC-3643](https://eips.ethereum.org/EIPS/eip-3643) supplies the regulated-token comparison in §5. The registry alone cannot implement transfer compliance.

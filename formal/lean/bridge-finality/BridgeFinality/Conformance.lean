@@ -3,7 +3,11 @@ import BridgeFinality.GovernedIngress
 import BridgeFinality.ExternalFinality
 
 /-! Fixed independent fixtures. Rust supplies only the trace to compare. The
-state for each next action comes exclusively from the previous Lean step. -/
+state for each next action comes exclusively from the previous Lean step.
+
+The bridge trace in docs/specs/formal-proofs-v1.md checks both ingress
+admission and ledger consumption. A correct cap decision cannot compensate
+for consuming the wrong amount later in the trace. -/
 namespace BridgeFinality.Conformance
 
 def rows {S A : Type} (snapshot : S → String) (step : S → A → String × String × S)

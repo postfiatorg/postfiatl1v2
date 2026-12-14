@@ -3495,6 +3495,31 @@ fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens()
 }
 
 #[test]
+#[ignore = "local release timing"]
+fn wave_c_orchard_block_budget() {
+    let genesis = Genesis::for_new_chain("postfiat-local", 1);
+    assert!(genesis.orchard_resource_limits_v1);
+    let native = ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
+        action_json: String::new(),
+    });
+    let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        swap_json: String::new(),
+    });
+    let mut actions = vec![native; 8];
+    actions.extend(vec![swap; 4]);
+    let batch = build_shielded_action_batch(&genesis, actions).unwrap();
+    let check = || consensus_artifacts::check_orchard_block_budget(
+        std::hint::black_box(&genesis), std::hint::black_box(&batch),
+    ).unwrap();
+    check();
+    let start = std::time::Instant::now();
+    for _ in 0..1_000_000 {
+        check();
+    }
+    eprintln!("orchard_budget n=1000000 total_ns={}", start.elapsed().as_nanos());
+}
+
+#[test]
 fn orchard_new_chain_enforces_cutovers_and_mixed_block_budget_before_verification() {
     let genesis = Genesis::for_new_chain("postfiat-local", 1);
     let governance = genesis.initial_governance();

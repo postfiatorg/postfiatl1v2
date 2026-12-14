@@ -6,11 +6,29 @@ import NavcoinVault.Transitions
 import NavcoinVault.OptionDAndFeeSchedule
 
 /-!
-# Axiom Audit (`#print axioms`)
+# NAVCoin vault audit
 
-Verifies that every theorem in `NavcoinVault` depends ONLY on Lean's standard
-foundational axioms (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`,
-zero custom `axiom`, zero `Lean.ofReduceBool` / `Lean.trustCompiler`.
+docs/specs/navcoin-vault-v1.md §§2–6, SP1 reserve profile.
+
+* N2 and the §6 split example use x × F × W / (U × V). Round inflows up
+  and safety-active outflows down before applying multipliers. The split
+  bound assumes one price and redeem ≤ 10000 ≤ issue. The ceil-outflow
+  counterexamples and paused B23 mint describe legacy branches.
+* N3–N7 cover distinct checks. The model binds the submitted packet to
+  cutoff fields at finalization and separates issuer from operator. N4a
+  assumes decoded evidence and signature results. The oracle compares
+  governed registration and submission fixtures, not SP1 verification.
+* N8–N10 use rounded-up claim coverage and route guards. Arithmetic
+  capacity and authorized route supply are separate invariants. The route
+  model takes base values as inputs. These results do not prove all overlay
+  counters, private-path admission, checked overflow or N11 recovery.
+
+docs/specs/transparent-transaction-envelope.md §§1–2 separate asset operations and signing authority from ordinary transfers.
+The model starts after envelope decoding.
+
+The entries below audit public results. The repository checker also
+fingerprints private lemmas and restricts all declarations to the standard
+axioms `propext`, `Classical.choice` and `Quot.sound`.
 -/
 
 namespace NavcoinVault.Verify
@@ -81,5 +99,60 @@ namespace NavcoinVault.Verify
 #print axioms NavcoinVault.live_primary_market_requires_finalized_nav_packet
 #print axioms NavcoinVault.route_epoch_strictly_monotone
 #print axioms NavcoinVault.route_epoch_strictly_monotone_steps
+
+-- Arithmetic
+#print axioms NavcoinVault.mulDivCeilNat_eq_div_add
+#print axioms NavcoinVault.mulDivFloorNat_mono_left
+#print axioms NavcoinVault.mulDivFloorNat_mono_right
+#print axioms NavcoinVault.mulDivCeilNat_mono_left
+#print axioms NavcoinVault.mulDivCeilNat_mono_right
+#print axioms NavcoinVault.mulDivFloorNat_list_sum_le
+
+-- N2 scale conversion and N7 cutoff binding
+#print axioms NavcoinVault.reserve_scale_boundaries
+#print axioms NavcoinVault.strict_price_split_bound
+#print axioms NavcoinVault.cutoff_finalize_binding
+
+-- RouteState
+#print axioms NavcoinVault.AssocMap.lookup_upsert_self
+#print axioms NavcoinVault.AssocMap.lookup_upsert_ne
+#print axioms NavcoinVault.AssocMap.lookup_remove_self
+#print axioms NavcoinVault.AssocMap.lookup_remove_ne
+#print axioms NavcoinVault.AssocMap.noDupKeys_upsert
+#print axioms NavcoinVault.AssocMap.noDupKeys_remove
+#print axioms NavcoinVault.AssocMap.allPosVals_upsert
+#print axioms NavcoinVault.AssocMap.allPosVals_remove
+#print axioms NavcoinVault.AssocMap.lookup_le_sumVals
+#print axioms NavcoinVault.AssocMap.lookup_pos_of_allPosVals
+#print axioms NavcoinVault.AssocMap.sumVals_upsert_none
+#print axioms NavcoinVault.AssocMap.sumVals_upsert_some
+#print axioms NavcoinVault.AssocMap.sumVals_remove_some
+#print axioms NavcoinVault.AssocMap.sumVals_credit
+#print axioms NavcoinVault.AssocMap.noDupKeys_credit
+#print axioms NavcoinVault.AssocMap.allPosVals_credit
+#print axioms NavcoinVault.AssocMap.debit_spec
+
+-- Transitions
+#print axioms NavcoinVault.allValidPackets_upsert
+#print axioms NavcoinVault.lookup_validPacket
+#print axioms NavcoinVault.disjointKeys_upsert_left
+#print axioms NavcoinVault.disjointKeys_upsert_right
+#print axioms NavcoinVault.disjointKeys_remove_left
+#print axioms NavcoinVault.disjointKeys_remove_right
+#print axioms NavcoinVault.orderReserve_preserves_valid
+#print axioms NavcoinVault.orderReleaseReservation_preserves_valid
+#print axioms NavcoinVault.orderReleaseEntitlement_preserves_valid
+#print axioms NavcoinVault.primarySubscribeV2_preserves_valid
+#print axioms NavcoinVault.primaryRedeem_preserves_valid
+#print axioms NavcoinVault.exportDebitEntitled_preserves_valid
+#print axioms NavcoinVault.exportDebitOpening_preserves_valid
+#print axioms NavcoinVault.refundSource_preserves_valid
+#print axioms NavcoinVault.destinationConsume_preserves_valid
+#print axioms NavcoinVault.returnImport_preserves_valid
+#print axioms NavcoinVault.privatePrimaryIssue_preserves_valid
+#print axioms NavcoinVault.privatePrimaryRedeem_preserves_valid
+#print axioms NavcoinVault.pauseToggle_preserves_valid
+#print axioms NavcoinVault.b23FacilityCreditMintedInventory_preserves_valid
+#print axioms NavcoinVault.b23FacilityTransferOfferInventory_preserves_valid
 
 end NavcoinVault.Verify

@@ -1,5 +1,8 @@
 import AccountGovV1.StateMachine
 
+/-! The debit sequence in docs/specs/formal-proofs-v1.md tests the remaining
+allowance after a refusal. At height four the rejected 41 must leave all 40
+available at height five, before the next window begins at height six. -/
 namespace AccountGovV1.Conformance
 
 -- The execution fixture begins with one ML-DSA-87 appointment, width five,

@@ -1,105 +1,139 @@
 # The Closed Internet (PFNET/1)
 
-**Handshake library implemented · Gateway not deployed.**
-PFNET would admit an authenticated peer to one named service. It would confer no
-authority to sign, spend, vote or change routing policy. The design below replaces
-the draft's bespoke handshake, encrypted state cookies and block-height knocks.
-There is no interoperable `pflink/2` wire format in this release.
+PFNET/1 admits a provisioned peer to one named service. A caller needs a signed
+roster entry, the right static key and pair secret, and a credential the service
+still accepts. A valid channel gives no signing, spending or voting authority.
 
-## What an existing node checks
+The v1 rules below describe the in-process `Gateway` in `crates/network/src/pfnet.rs`.
+It consumes complete messages and returns encrypted replies. It opens no sockets.
+[Deployment](#operational-deployment-profile) is a separate step.
 
-`crates/network/src/lib.rs` defines `NetworkFrameProfile::Root` and `Legacy`.
-`check_frame_limit_for_profile` rejects zero and values above the respective
-`MAX_PROFILE_NETWORK_FRAME_BYTES` (128 MiB) and `MAX_LEGACY_NETWORK_FRAME_BYTES`
-(4 MiB). `check_complete_wire_frame` checks length and exactly one final newline.
-`network_payload_hash` binds the network domain and payload. A peer able to
-construct a frame can compute its hash. These checks cannot authenticate a
-remote service, hide a route or supply replay protection for a tunnel.
+## Provisioning and revocation
 
-Run `cargo test --manifest-path crates/network/Cargo.toml --lib`. The tests
-`exact_wire_edges`, `legacy_cannot_select_root_limit` and
-`payload_hash_commits_to_chain_domain` exercise this boundary. The frame ceiling
-is a limit on inner messages, never a pre-authentication allocation budget.
+Start with a pinned chain digest, local responder private key, fresh cookie secret,
+ML-DSA-65 authority key, revision floor and local `Limits`. `Gateway::new` derives the
+responder public key. No grant exists until `install` accepts a complete roster.
+No step depends on a newly finalized block.
 
-The node already has a narrower authenticated channel. In
-`crates/node/src/transport_session.rs`, `initiate` and `accept` exchange
-ephemeral ML-KEM-1024 material. `HelloMode` selects link or vote key
-authentication. `directional_records_bind_sequence_and_transcript` tests
-record separation. That validator channel does not provide PFNET routing,
-service capabilities or a peer admission roster.
+1. Sign `Roster::signing_bytes()` under context `PFNET/1/roster`. These are the compact
+   Serde JSON bytes of `chain`, `responder`, `revision` and `grants` in declaration order.
+   Keys and digests are 32-byte arrays. Supply the pair secrets separately in grant order.
+2. Match chain and responder, require a strictly newer revision and verify the signature.
+   Accept at most 256 grants, strictly ordered by initiator static key, service digest
+   and positive epoch. The initiator identifies the peer. Each grant binds one source IP,
+   capability digest, validity interval and SHA-256 digest of a nonzero pair secret.
+   Reject duplicate secrets, unspecified IPs, an invalid interval or a changed live grant
+   under the same tuple. A rejected update installs no partial list.
+3. Accept only grants with `starts ≤ now < expires`. Two live epochs for the same peer
+   and service must be consecutive. The newer one starts and expires no earlier than the
+   older one. Their overlap is at most 300 seconds. A third live epoch fails.
+4. A successful replacement drops queued hellos and pending handshakes. Only unchanged
+   grants retain sessions and used nonces. Omitting a grant revokes it immediately.
+   A signed empty roster revokes all grants. `tick` removes expired grants, sessions
+   and orphaned requests. Backward time fails closed.
 
-## Proposed admission model
+The gateway uses `Zeroizing` for its private key, cookie secret, installed pair secrets
+and queued cleartext. Dropping a channel replaces both live Snow traffic keys.
+These operations cover the library's owned state. External copies, crash dumps and
+compiler temporaries require separate controls.
 
-| Endpoint | Authority | Fail-closed behavior |
+## Admission and key confirmation
+
+`Gateway::challenge` and `respond_next` share fixed one-second budgets for all attempts,
+per source IP and per service. They check those budgets before cookie issuance or Noise
+allocation. Both resolve the presented `Admission` against local policy. A source IP alone
+never identifies a peer. Reject an unknown key, wrong chain, responder, service, epoch or
+capability digest, a zero or consumed nonce, or an exhausted admission budget.
+
+1. The initiator supplies a fresh 32-byte nonce. Encode context C as ASCII `PFNET/1`,
+   one zero byte, ASCII suite name, chain, service, capability digest, big-endian
+   64-bit epoch, initiator static, responder static and nonce. Each field after the
+   suite except the epoch occupies 32 bytes.
+2. `CookieKey::challenge` computes HMAC-SHA256 over ASCII `PFNET/1/cookie`, one zero
+   byte, IP version byte, raw IP, big-endian 16-bit source port, big-endian 64-bit
+   `floor(now/30)` and C. `respond_next` verifies the current slot and socket before
+   building the responder. A cookie only tests the return path. A replay in the same
+   slot can still cost a handshake.
+3. Snow 0.10.3 pins `Noise_IKpsk2_25519_ChaChaPoly_SHA256` with prologue `C || cookie`.
+   The responder static is the IK pre-message. The 96-byte first flight uses
+   `e, es, s, ss`. Check the decrypted static against the grant. The 48-byte reply
+   uses `e, ee, se, psk`. Both payloads are empty. The [Noise PSK modifier](https://noiseprotocol.org/noise.html#pattern-modifiers)
+   mixes the pair secret at the end of the second message. The first flight alone
+   cannot demonstrate possession.
+4. The initiator encrypts the final handshake hash as a 48-byte confirmation record.
+   `Gateway::confirm` consumes the pending entry for that binding and socket. Only
+   successful `Pending::confirm` and an unused nonce can open a session. A new exchange
+   has fresh ephemerals. Replaying the old confirmation against it fails.
+
+After confirmation the initiator's next sending nonce is 1 and the responder's is 0.
+Snow maintains independent directional keys and counters. The low-level `Initiator`
+and `CookieKey` APIs implement the handshake alone. Use the gateway for policy enforcement.
+
+## Bounded routing and replay protection
+
+| Capacity in `Limits` | Admission point | When full or expired |
 | --- | --- | --- |
-| Edge, for browsers and public clients | A public endpoint terminates an authenticated transport. It sees requests. A scoped, expiring capability names the service, caller, quota and policy epoch. | Reject a missing or stale capability for restricted calls. No route from the browser listener to consensus or signing sockets. |
-| Dark, for provisioned peers | A local signed roster binds peer ID, service, allowed addresses, static keys, pair PSK epoch, capability digest and validity interval. | No wildcard peer or IP-only pinhole. An unknown key can request no application work. |
-| Recovery | An independently provisioned management path checks a signed, monotonically newer roster against an offline trust anchor. | Refuse rollback, ambiguous key ownership or an expired roster. Resume through fresh admission only. |
+| `unverified` | `enqueue` accepts one fixed-size hello | Reject overflow without occupying control capacity |
+| `pending` | `respond_next` reserves a separate confirmation slot for 10 seconds | Leave new hellos queued until capacity returns |
+| `sessions`, `session_secs` | `confirm` installs the confirmed channel | Refuse excess sessions. Expire at the earlier of grant and session deadlines |
+| `requests` | `receive` checks capacity before decrypting | Close the affected session on overflow. Other queues retain their capacity |
+| `admissions_per_grant` | Retain each successfully admitted nonce for the live grant | Refuse further admissions instead of evicting replay history |
 
-Start from a pinned, expiring roster even when the chain has stopped. Use local
-monotonic deadlines for handshakes and sessions. Check roster validity against
-a trusted clock with a specified uncertainty bound. If time cannot be established,
-use recovery only. No knock depends on a newly finalized block. A lost peer
-key requires authenticated reprovisioning. During planned rotation allow two
-explicitly authorized epochs for a bounded overlap, then erase the old key and
-close its sessions. Revocation overrides overlap and cached capabilities.
+One ordered Noise transport carries 16 logical streams. They share the direction's
+counter. A request encrypts one stream byte (0–15), a 32-byte credential and 1–4,096
+body bytes. With the 16-byte tag, that is 50–4,145 bytes on the wire.
+`receive` pins the source socket and checks SHA-256 of the credential against the
+grant. A malformed, unauthenticated, replayed or out-of-order record on that socket
+closes the channel. A wrong socket cannot consume its session.
 
-## Dark-service handshake
+`dispatch` expires stale state first. It takes the oldest queued request for the
+local `Service::id` and calls `Service::authorize` with the peer and credential.
+Only acceptance reaches `handle`. The caller cannot select a different route inside
+the payload. Replies encrypt the same stream byte and at most 4,096 body bytes.
+A failed authorization closes the session. A service error or oversized reply can
+occur after handler execution. Applications must protect retries of state-changing work.
 
-`crates/network/src/pfnet.rs` pins [Noise revision 34](https://noiseprotocol.org/noise.html)
-`Noise_IKpsk2_25519_ChaChaPoly_SHA256` through Snow 0.10.3. Provision both static X25519 keys
-and a high-entropy, independent 32-byte pair PSK through an authenticated channel. A separate
-Rosenpass exchange can supply this PSK. The library assumes installation, epoch agreement and
-secrecy. It implements no KEM exchange or fallback. Compromise of the PSK removes the additional
-symmetric protection. The first IK message precedes PSK injection and must carry no service data.
+The exclusive `nonce_limit` applies to both directions and includes confirmation.
+Reconnect with fresh ephemerals and a new client nonce before the limit or deadline.
+Never resume traffic keys after losing the counters. Datagram reordering and independent
+per-stream flow control are outside v1.
 
-1. Resolve a **local**, authorized roster entry. Validate the capability, audience, expiry and
-   revocation before constructing `Admission`. The client contributes a fresh 32-byte nonce.
-   Encode C as ASCII `PFNET/1`, one zero byte, ASCII suite name, chain ID digest, service ID digest,
-   capability digest, BE64 epoch, initiator static, responder static and nonce. All digests are
-   SHA-256 of the provisioned canonical bytes. Each field except prefix, suite and epoch is 32 bytes.
-2. Rate-limit the listener before issuing a 32-byte challenge. Require at least that much request
-   data. `CookieKey::challenge` returns HMAC-SHA256 over ASCII `PFNET/1/cookie`, one zero byte,
-   IP version byte (4 or 6), raw address, BE16 source port, BE64 floor(responder seconds/30), C.
-   Use a fresh random responder secret on restart. Accept only the current slot. An address change
-   or slot boundary requires a new challenge. Check the tag before constructing responder Noise state.
-   This stateless path check conveys no identity, service privilege or replay immunity within a slot.
-3. The Noise prologue is `C || cookie`. The responder static is the IK pre-message.
-   The 96-byte initiator message uses `e, es, s, ss`. Verify the decrypted static against the roster.
-   The 48-byte response uses `e, ee, se, psk`. Both payloads are empty. Snow performs the standard
-   PSK-pattern ephemeral mixing and Split. No custom tokens or separate admission signatures exist.
-4. Use the final Noise handshake hash as channel binding. The initiator sends it as the first
-   encrypted transport record (48 bytes). Only `Pending::confirm` releases the responder stream.
-   A replayed first packet can cost a handshake but cannot reuse confirmation against fresh
-   responder ephemerals. The gateway must bound pending state, rate-limit even valid cookies,
-   recheck policy on dispatch and close on authentication failure, timeout or revocation.
-5. Use ordered streams with independent counters. Reconnect with fresh ephemerals and nonce
-   before key expiry or counter exhaustion. Never restore an old traffic key after losing its counter.
-   Datagram replay windows, automatic key installation, roster distribution and gateway routing
-   remain outside this library.
+## Regression checks
 
-`cookie_roster_prologue_and_key_confirmation` exercises both peers, changed capabilities,
-wrong pair PSKs or static keys, stale or rebound cookies, cross-handshake confirmation and transport replay.
-Independent interoperability vectors and review of provisioning and service policy remain release gates.
+Run `cargo test -p postfiat-network pfnet` from the repository root.
 
-## Service isolation and release evidence
+| Test | Boundary exercised |
+| --- | --- |
+| `signed_roster_checks_identity_time_audience_and_replacement` | Signature, revision, key binding, source, audience and expiry |
+| `rotation_bounds_overlap_and_expires_old_keys` | Rotation interval and expired session removal |
+| `quotas_precede_cookie_and_responder_allocation` | All three rate budgets on both paths |
+| `cookie_roster_prologue_and_key_confirmation` | Cookie slot, port, PSK, transcript, key confirmation and replay |
+| `separate_queues_keep_control_and_dispatch_available` | Saturated input, pending and request capacity |
+| `wrong_service_cannot_consume_work_and_revocation_closes_live_sessions` | Service isolation, queued work and pending revocation |
+| `authenticated_streams_require_live_credentials_and_reject_replay` | Directional counters, stream bounds, bad credentials and replay |
+| `confirmation_race_and_full_nonce_history_fail_closed` | Concurrent reuse of one nonce and exhaustion of the per-grant budget |
+| `reconnect_requires_fresh_admission_after_deadline_and_nonce_limit` | Counter exhaustion, time limits and fresh binding |
 
-Separate control traffic, authenticated service requests and unverified work
-into bounded queues with reserved capacity. Charge bytes, concurrent sessions
-and expensive operations independently. Dispatch only to the authorized
-service and recheck application credentials there. A future `ServiceBondV1`
-would require independently verifiable evidence and an adjudication rule.
-Disconnects, queue saturation and unauthenticated packets cannot establish fault.
-No bond or automatic penalty is defined here.
+## Operational deployment profile
 
-Before enabling a route, exercise both peers during a halted chain, stale or
-revoked keys, simultaneous replacement, counter exhaustion, duplicate packets,
-a full replay partition and a restart mid-handshake. Confirm that no plaintext
-reaches the service on any failed transcript, that an unrelated peer still
-progresses and that old keys cannot reopen the session. Measure amplification,
-peak memory, tail handshake latency and service throughput under contention.
-The gateway still observes timing and endpoints. Neither anonymity nor
-resistance to link saturation follows from encryption.
+No public edge, gateway daemon, key distribution service or production route is
+deployed by this library. Before exposing a service, the operator needs to supply
+the following controls.
+
+* Provision high-entropy independent pair secrets over an authenticated path.
+  Persist the accepted revision outside the process and protect against rollback.
+  On restart use fresh cookie material and a newer signed snapshot. Never reissue
+  retired secrets. Keep recovery independent of the live chain.
+* Supply trusted nondecreasing seconds, enforce clock uncertainty bounds, and call
+  `tick` while idle. Stop serving if time is unreliable. Bind the peer address to
+  the actual connection. Bound reads before allocation and require at least 32
+  request bytes before returning a challenge. Schedule the queues independently.
+* Register only intended service handlers. Keep browser traffic and signing sockets
+  isolated. Test restart, independent interoperability, memory bounds, contention
+  and latency before deployment. The gateway observes endpoints and timing.
+* Treat `crates/network/src/lib.rs` framing and `crates/node/src/transport_session.rs`
+  validator transport as separate protocols. Their frame ceilings and authentication
+  checks grant no PFNET access.
 
 ## Appendix: Academic Literature & Standards
 
@@ -110,9 +144,9 @@ The entries retain the catalog metadata. The current byline for entry 2 lists Fi
 3. [Rosenpass: Post-Quantum-Secure WireGuard Key Exchange](https://rosenpass.eu/whitepaper.pdf) — Karolin Varner, Benjamin Lipp, Lisa Schmidt, Franziskus Kiefer, Wanja Zaeske (2023).
 4. [The Noise Protocol Framework](https://noiseprotocol.org/noise.pdf) — Trevor Perrin (2018).
 
-| Paper invariant | Post Fiat design | Code location | Honest gap |
-| --- | --- | --- | --- |
-| [1] Peer key selects allowed routing scope | Bind a roster entry to one service and route | `crates/network/src/lib.rs` · `NetworkDomain` | No cryptokey routing or tunnel implementation |
-| [2] KEM exchanges authenticate peers and derive fresh keys | Require a pinned reviewed construction and per-session secrets | `verify_message_payload_for_profile` checks inner framing | No PFNET KEM integration or composition proof |
-| [3] A separate PQ exchange can refresh a tunnel PSK | Evaluate independent key refresh without exporting ephemeral state in cookies | `network_payload_hash` supplies no secret | No refresh daemon or authenticated key installation |
-| [4] Handshake transcript and directional cipher states evolve separately | Bind admission to the handshake and install independent send and receive keys | `check_complete_wire_frame` checks syntax only | Noise state machine in `crates/network/src/pfnet.rs`. Independent vectors remain open |
+| Source | PFNET/1 application | Limit |
+| --- | --- | --- |
+| [1] WireGuard peer routing | `Gateway::resolve` binds the peer key to a service and source. The cookie tests the return path. | Service dispatch only. No IP tunnel or link saturation guarantee. |
+| [2] Post-Quantum WireGuard | The roster authority uses ML-DSA-65. The transport uses X25519 and an independently provisioned PSK. | No integrated KEM or inherited post-quantum security proof. |
+| [3] Rosenpass | A separate authenticated exchange could supply pair secrets for `install`. | PFNET implements neither that exchange nor automatic distribution. |
+| [4] Noise | `handshake`, `Initiator::finish` and `Pending::confirm` bind the transcript and separate transport directions. | The service credential and local policy remain application responsibilities. |

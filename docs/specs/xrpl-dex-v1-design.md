@@ -15,7 +15,15 @@ each trade respects both owners' submitted limits. The incoming owner keeps
 price improvement as a refund when an order rests.
 A displayed price is no guarantee of a fill, even for a fully funded order.
 
-This specification describes source behavior, without assuming live activation.
+At `4c467cf3f`, first identify the pair and execution height. Three independent
+rules determine whether a quote can trade. No live activation is assumed.
+
+| Rule | What changes | What stays the same |
+| --- | --- | --- |
+| Pair grid | Both sides must fit a common base lot and price tick. Off-grid makers leave the candidate set. | Existing locks remain. A market without a schedule still allows rational quotes. |
+| Limit-price amendment | On unconfigured pairs, filter unsafe maker remainders and cap the sale left resting after improvement. | A grid already enforces both limits. Neither rule changes the 128-candidate window. |
+| Fill-budget amendment | Count actual fills toward 64 instead of all eligible candidates. | Exact-lot skips still consume window positions. |
+
 For the controlled write policy see
 [DEX-003](xrpl-dex-order-fairness-policy.md). Numbered source ranges refer to the historical
 baseline. Links to the amendment refer to `175616599`.
@@ -52,8 +60,10 @@ IDs and all quantities, fees and reserves are in atomic units.
 `crates/types/src/transactions_validation_helpers.rs:94-102`, `crates/types/src/core_chain.rs:131`.
 
 Terminal records remain addressable. The state commitment encodes both original
-and remaining quantities. Derived indexes group IDs by owner, directional book,
-state and nonzero expiry. `OfferRows` serializes exactly the original
+and remaining quantities. The ledger's `offer_indexes` view groups IDs by
+owner, book, state and nonzero expiry. The execution index in `offer_book.rs`
+keeps all IDs, open slots by owner and open directional price keys with
+expiry attached. `OfferRows` serializes exactly the original
 `ledger.offers` sequence. Its in-memory directional books contain only
 open slots. Snapshot decoding rebuilds them. Appends and point edits
 update the affected keys, including fills, cancels, pruning and clawbacks.
@@ -219,12 +229,13 @@ once per create. Only a subsequent create can cross resting liquidity.
 
 ### Select the opposing book
 
-1. Look up the reverse pair in `OfferRows::book`. Walk ascending `P/G`
+1. Look up the reverse pair in `OfferRows::book`. The iterator excludes
+   nonzero expiry at or below the block height. Walk ascending `P/G`
    using exact `u128` cross products. Stop at the first `P × T₀ > S₀ × G`.
 2. Break ties by ascending `created_height`, `owner_sequence`, lexicographic
    `offer_id`, then ledger slot. The sequence is local to an owner, so this
    preserves historical priority without guaranteeing same-height arrival FIFO.
-3. Skip expired entries. With limit protection or a pair grid, require
+3. With limit protection or a pair grid, require
    `G × original_taker_pays_amount ≤ P × original_taker_gets_amount`.
    With a grid, also skip off-grid remaining quotes. These exclusions precede
    the 128-candidate window. There is no same-owner exclusion.
@@ -260,6 +271,19 @@ Activation changes no existing lock, transaction bytes or genesis field.
 
 See `crates/types/src/dex_grid.rs` and `validate_offer_grid` in
 `crates/execution/src/fees_offer_planning.rs`.
+
+**Two regression cases.** In
+`crates/execution/src/fee_replay_execution_tests.rs`,
+`dex_grid_excludes_128_legacy_dust_quotes_before_window_and_refunds_sub_lot_residual`
+uses LOT 10 and TICK 2. The planner passes 128 older one-for-one quotes
+and reaches the 10-for-20 maker. It visits those keys without spending a
+candidate position on them.
+
+In the second case, sell 20 base for 24 quote. A maker pays 20 quote
+for the first 10 base. That leaves 10 base and a target of 4 quote.
+One signed lot needs 12 quote, so zero lots rest and the seller gets
+10 base back. The accounting is 20 base locked = 10 sold + 10 returned.
+The seller received 20 quote, short of the original target by 4.
 
 ### Cross budget and activation
 
@@ -567,8 +591,12 @@ separate decisions. The node HTTP read-only list is broader.
 `crates/node/src/rpc_dispatch.rs:3465-3478`, `crates/node/src/rpc_dispatch.rs:1744-1752`.
 
 Both offer lists default to 512 and accept 1–512. Inspect `truncated`.
-`book_offers` filters on open state and pair alone. It can show expired
-or ineligible records and legacy off-grid quotes. Neither list simulates lot sizing
+In `crates/node/src/lifecycle_queries.rs`, `book_offers` calls
+`OfferRows::book(gets, pays, 0)` and takes up to one more than the limit
+to detect truncation. At height zero every positive expiry passes. Execution
+passes its actual height to the same iterator. An offer expiring at 50 can
+therefore appear in a read while execution at 50 skips it. The display can also include
+ineligible records and legacy off-grid quotes. Neither list simulates lot sizing
 (`crates/node/src/block_finality.rs:6342-6363`, `crates/node/src/lifecycle_queries.rs:15`, `crates/node/src/lifecycle_queries.rs:5857-5934`).
 
 `mempool_submit_signed_offer_transaction` and
@@ -683,10 +711,27 @@ and [fee and execution paths](#6-fee-quote-admission-and-final-execution).
 
 The remaining capabilities listed above are **SPEC ONLY / NOT YET IMPLEMENTED**. The same applies to immediate-or-cancel and fill-or-kill instructions on this path. Neither a separate cancellation nor a later read can retroactively impose either condition on an entry fill. See `apply_offer_operation` in `crates/execution/src/fees_offer_planning.rs`.
 
+### When the book can remain crossed
+
+[Garg and Sarswat, §3](https://arxiv.org/pdf/2210.05447) test whether a
+matching step leaves any compatible pair. Consider a governed pair with
+LOT 10 and TICK 2. Assume funding, eligibility and reserves all pass.
+Put 65 asks of 10 base for 20 quote on the book. Submit a bid offering
+1,300 quote for 650 base. The first 64 makers receive 1,280 quote in
+total. The bid receives 640 base and rests 20 quote for 10 base opposite
+the untouched 65th ask. Both orders are valid, at the same price, and
+fully compatible. No rounding, expiration or off-grid price caused the stop.
+
+This counterexample separates conservation from a positive spread. Even
+with all three amendments active, the planner bounds work per create and
+does not continuously clear resting pairs. A client reconciling a crossed
+display must also check expiry, the active grid, exact lot size and holder
+eligibility (§7). A quote alone cannot identify which bound stopped a fill.
+
 ## 10. Formal proof boundary
 
-The `db159c4e1` tree contains **no `formal/lean/dex-orderbook` package**.
-Check with `git ls-tree -r db159c4e1 -- formal/lean/dex-orderbook`.
+The `4c467cf3f` tree contains **no `formal/lean/dex-orderbook` package**.
+Check with `git ls-tree -r 4c467cf3f -- formal/lean/dex-orderbook`.
 The relevant Lean 4 results concern the NAVCoin route inventory hook. They
 are conditional on a valid starting state and successful model transitions.
 
@@ -695,6 +740,13 @@ are conditional on a valid starting state and successful model transitions.
 | `NavcoinVault.b23FacilityTransferOfferInventory_preserves_valid` | A modeled wallet debit and credit preserve `RouteState.Valid`, including the native inventory sum. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:547-559`, `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:1265-1303`, `formal/lean/navcoin-vault/NavcoinVault/RouteState.lean:444-458` |
 | `NavcoinVault.step_preserves_valid` and `NavcoinVault.steps_preserves_valid` | Extend preservation to one modeled route action and a finite successful trace. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:1304-1343` |
 | Outside the proof | The model uses `Nat` and differs on absent routes. No Rust refinement, GCD sizing, priority, residual, budget, trustline, fee or MEV theorem follows. `formal/lean/navcoin-vault/NavcoinVault/Transitions.lean:6-24` |
+
+The index tests in `crates/types/src/offer_book.rs` compare the historical
+sort before and after edits (`offer_book_matches_historical_sort_before_and_after_edits`)
+and check that forks and reloads preserve canonical rows
+(`offer_book_point_edits_and_reloads_preserve_canonical_rows_and_forks`).
+`dex_grid_canonical_pair_exact_ticks_and_extreme_amounts` in `dex_grid.rs`
+checks both directions, invalid increments and the `u64` boundary.
 
 Section 4 derives the fill identities directly from the Rust operations. Rust regression cases cover
 partial fills, conservation through cancel and rejection, gated pruning, maker
@@ -733,4 +785,4 @@ especially when integer lots, eligibility or expiry remove candidates.
 | --- | --- | --- | --- |
 | 1. A funded offer crosses available liquidity and can rest at its limit. | At activation the planner caps the standing sale at the submitted rate, returns surplus and skips unsafe historical quotes. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches`, `offer_create_has_residual` | Rounding can improve the owner’s rate or eliminate dust. Historical replay retains the old rule. |
 | 2. Priority and lot granularity determine executable depth. | Open directional books preserve exact price and tie order. Governed pairs trade in whole base lots at integer ticks. | `crates/types/src/offer_book.rs` · `Priority` and `crates/types/src/dex_grid.rs` · `DexGrid::units` | Same-height sequence remains owner-local. Expired open keys can increase traversal. Valid orders can still fill the 128-candidate window. |
-| 3. Each continuous auction step respects price-time priority, conserves orders and leaves no matchable pair (§3). | The planner crosses at resting rates, accounts for residuals and limits the candidate scan. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` | Lot constraints can skip a better quote. Height and owner-local sequence cannot establish arrival order or prevent proposer reordering (§9). |
+| 3. Each continuous auction step respects price-time priority, conserves orders and leaves no matchable pair (§3). | The planner crosses at resting rates, accounts for residuals and limits the candidate scan. | `crates/execution/src/fees_offer_planning.rs` · `plan_offer_matches` | The 64-fill cap alone can leave compatible orders (§9). Lot constraints can skip a better quote. Height and owner-local sequence cannot establish arrival order or prevent proposer reordering (§9). |

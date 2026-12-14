@@ -8,40 +8,35 @@ does not prove that the model is a refinement of those bytes.
 
 ## Model inventory
 
-The source check covers **56 SHA-256 pins**. The five standalone packages
-account for 55 pins. The remaining pin binds PFSH02 to
-`docs/security/peel-binius-shielded-pq-payments.md`.
-Shared files count once per manifest that references them.
+The six `formal/lean/<suite>/lean-check.toml` manifests pin **756 theorem
+statements, 2,460 definitions and 94 source entries**. Shared files count
+once per manifest. The last row uses the separate Mathlib job.
 
-The five standalone packages passed kernel replay with `lean4checker v4.20.0`.
-Their manifests match **600 theorems and 2,098 definitions**. All five
-executables passed, as did **53/53 checker self-test fixtures**. The PFSH02
-Mathlib build has a separate job and its declarations are excluded from those
-totals. Each row comes from `formal/lean/<suite>/lean-check.toml`.
-
-| Suite | Theorem entries | Definition entries | Matching source pins | Example of the scope |
+| Suite | Theorems | Definitions | Source pins | Example of the scope |
 | --- | ---: | ---: | ---: | --- |
-| `account-gov-v1` | 59 | 182 | 10/10 | `AccountGovV1.allBoundsBefore_mono` concerns modeled bounds. |
-| `bridge-finality` | 106 | 585 | 15/15 | `BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness` reasons about committee ancestry. |
-| `consensus-v2` | 191 | 452 | 8/8 | `ConsensusV2.CompactVoteSet.decode_encode_eq` is a codec property. |
-| `fastpay-v3` | 135 | 517 | 7/7 | `FastPayV3.activeProfileCaps_post_activation` concerns a profile after activation. |
-| `navcoin-vault` | 109 | 362 | 15/15 | `NavcoinVault.AssocMap.allPosVals_credit` concerns a modeled map update. |
-| `PFSH02` | 112 | 122 | 1/1 | `PFSH02.AuthAndPrivacy.mode3_forge_dichotomy` has a security document as its source pin. |
+| `account-gov-v1` | 59 | 182 | 12 | `applyCheckEverydaySpend_ok` requires the next sequence and updates the meter. |
+| `bridge-finality` | 127 | 724 | 33 | `solana_no_duplicate_deposit_credit` concerns modeled deposit replay. |
+| `consensus-v2` | 191 | 452 | 10 | `timeout_blocks_signing` excludes fresh signing through the timeout mark. |
+| `fastpay-v3` | 150 | 615 | 14 | `permanent_redemption` assumes a live funded claim and inclusion. |
+| `navcoin-vault` | 109 | 362 | 18 | `strict_price_split_bound` bounds split payouts at one price. |
+| `PFSH02` | 120 | 125 | 7 | `draw_in_domain` bounds each decoded Round 34 index. |
 
-These proofs cover hand-written Lean models. Review changes in the referenced
-files against the modeled assumptions before updating a pin. The PFSH02
-source check covers its specification alone.
+Review changes in the referenced files against the modeled assumptions before
+updating a pin. A passing source check alone says nothing about kernel replay
+or trace results.
 
 ## Reproducing and interpreting the checks
 
 Run from the repository root. The first command checks all six suites without
-building Lean. For the other two, use Lean 4.20.0 and the pinned checker from
+building Lean. For proof checks, use Lean 4.20.0 and the pinned checker from
 `formal/lean/lean4checker.sha256` via `LEAN4CHECKER` or `PATH`.
 
 ```sh
 scripts/check-lean-formal-proofs --check-sources --strict-sources
 scripts/check-lean-formal-proofs --self-test
 scripts/check-lean-formal-proofs --strict-sources
+(cd formal/lean && lake exe cache get)
+scripts/check-lean-formal-proofs --pfsh02 --strict-sources
 ```
 
 In `scripts/check-lean-formal-proofs`, `check_source_drift` compares file bytes.
@@ -52,16 +47,51 @@ acceptance and examples. `check_pfsh02` has a separate Mathlib path. See
 definition cannot establish branch protection, successful execution or the
 results of an independent review.
 
-## Executable consensus conformance
+## Six executable comparisons
 
-The node test job in `.github/workflows/rust-ci.yml` runs
-`crates/node/tests/lean_consensus_v2_conformance.rs` with Lean 4.20.0.
-To export and replay the same trace locally, run
+### Five state and transaction traces
+
+Each Rust test exports observations for a fixed scenario. The matching
+`Conformance.lean` computes `expected` independently. Its `accepts` requires
+a nonempty list equal to the entire expected list. Each suite pins
+`accepted_trace_exact`. A missing row, extra row or changed intermediate
+decision fails even if the last balances agree. The tests first require a
+match, then require each deliberate error to fail at its edited row.
+
+| Suite | What crosses the Rust–Lean boundary | Negative checks |
+| --- | --- | --- |
+| Account governance | Guard edits after appointment, spending limits and deposit authority | 4 edits including accepting an over-limit debit and changing the post-deposit counter |
+| Bridge finality | Solana mint amounts and cap, Beacon node checks, Arc proof and sync decisions, ledger consumption | 8 edits including accepting a capped mint and doubling a consumed amount |
+| Consensus | Durable votes, signer decisions, lock recovery and compact vote encoding | 2 edits allowing a double vote or erasing a recovered lock |
+| FastPay | The same actions with activation at 120, 121 and 122, including recovery reveals, fences and object state | 4 edits including treating a refused reveal as confirmed |
+| NAVCoin | Reserve source binding, amounts and pledge exclusion | 3 edits including accepting a duplicate binding and a double pledge |
+
+The five trace commands in `.github/workflows/lean-formal-verification.yml` run
+the Rust producers and compiled Lean checkers. CI also checks each suite's
+success message, so selecting zero tests is insufficient. The account and
+NAVCoin harnesses use `crates/execution/tests/lean/mod.rs` to invoke the
+specific ignored library producer with `new-devnet-accounts` enabled.
 
 ```sh
-CONSENSUS_V2_TRACE=/tmp/consensus.trace cargo test -p postfiat-node --test lean_consensus_v2_conformance
-(cd formal/lean/consensus-v2 && lake exe consensus_v2_check --trace /tmp/consensus.trace)
+cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_account_gov_v1_conformance -- --nocapture
+cargo test --locked -p postfiat-execution --test lean_bridge_finality_conformance -- --nocapture
+cargo test --locked -p postfiat-node --test lean_consensus_v2_conformance -- --nocapture
+cargo test --locked -p postfiat-execution --test lean_fastpay_v3_conformance -- --nocapture
+cargo test --locked -p postfiat-execution --features new-devnet-accounts --test lean_navcoin_vault_conformance -- --nocapture
 ```
+
+For example, the account trace starts **after** appointment. Its spending
+window covers heights 1–5 with a limit of 100. A debit of 60 at height 3
+leaves 40. The attempt to debit 41 at height 4 fails, so 40 still succeeds
+at height 5. Height 6 admits 100 in a new window. This checks the decision
+and the state left by a refusal. The trace cannot establish that a real
+appointment signature is valid. See `crates/execution/tests/lean/account_trace.rs`.
+
+### Reading the consensus trace
+
+To inspect the rows, set `CONSENSUS_V2_TRACE=/tmp/consensus.trace` for the
+node command above. From `formal/lean/consensus-v2` run
+`lake exe consensus_v2_check --trace /tmp/consensus.trace` to replay them.
 
 For one validator at height 1 in a four-member committee, the test records
 `pre_state|action|decision|post_state`. It reads the three round floors,
@@ -82,11 +112,49 @@ in that view. With a stored timeout, recovery returns
 the identical signed vote without accessing a signing key. If signing
 fails after the safety write, the mark alone prevents signing on retry.
 
+The node job in `.github/workflows/rust-ci.yml` also includes this test.
 The 33 rows include a signed compact QC checked on both sides of activation
 and 13 codec cases comparing wire bytes, profile limits, decoding and slot checks.
 The trace trusts the Rust exporter, signature verification, the compilers and
 the filesystem. It maps verified blocks and QCs to symbolic IDs and uses fixed
 signature bytes for codec cases. Lean does not verify cryptography or disk barriers.
+
+A restart illustrates the abstraction. Rust reopens saved state. Lean's
+`.restart` returns the same durable state. Agreement tests what survived
+these chosen restarts. It assumes the exporter reads the right fields and
+cannot show what happens during a torn write. The tests never generate a new
+Lean schedule and drive Rust peers with it. Mutating output rows checks the
+comparator, without exploring new network schedules.
+
+### PFSH02 Round 34 sampler
+
+The sixth comparison runs in the Mathlib job. Rust supplies three SHA-512
+outputs to the Lean decoder. The test compares the PFSH03 parameters, prefix
+decision and all 52 ordered draws for a winning nonce and a one-bit mutation.
+A failed prefix must return 52 zeros. The test leaves hash computation in Rust.
+General verifier correspondence and the proposed PFSH04 relation remain open.
+
+```sh
+cargo test --locked --manifest-path tools/pft-binius-shielded-pq/rust-prover/Cargo.toml --test lean_pfsh02_conformance -- --nocapture
+```
+
+## What PFSH02 proves about proximity
+
+`formal/lean/PFSH02/Proximity.lean` models the two Round 34 column equations
+for fixed challenges and 163 embedded rows. Over 2,097,152 points, distinct
+polynomials of degree below 565 differ on at least 2,096,588 points
+(`masked_rs_distance`). Two candidate pairs each passing on more than
+1,048,858 columns must coincide (`unique_pair`).
+
+The sampling bounds have different premises. With one winning 20-bit prefix
+and 52 independent ideal draws with replacement, a fixed agreement set of
+at most 1,048,858 points gives a joint probability below 2⁻⁷¹ per trial.
+Under the stronger assumption `|good|² ≤ 2 × 565 × 2,097,152`,
+`round34_grind_bound` gives less than 2⁻²⁷⁵ across 2²⁷ trials by a union
+bound. This budget does not cap an adversary. `fixed_challenge_list` rules
+out 87 distinct pairs all exceeding that agreement threshold. It does
+not prove the assumption for the selected pair, correlated agreement,
+SHA-512 behavior or soundness of the full Rust verifier.
 
 ## Where the model stops
 
@@ -98,8 +166,8 @@ signature bytes for codec cases. Lean does not verify cryptography or disk barri
 | `crates/execution/src/nav_overlay.rs` · `projected` | `crates/execution/src/nav_overlay_tests.rs` · `n21_same_block_gross_and_exposure` checks a concrete ordering. | A lemma on crediting an abstract map does not bound total liabilities across backing buckets. |
 | `crates/privacy_binius/src/lib.rs` · `verify_l1_abortable_classified` | `published_statements_verify_on_this_arithmetic_backend` exercises published inputs. | Neither vectors nor an abstract forgery reduction prove correspondence for optimized arithmetic, transcript parsing and abort paths. |
 
-**Full static Rust-to-Lean refinement remains future work.** The executable
-check establishes agreement on this corpus. Proof-producing extraction and
+**Full static Rust-to-Lean refinement remains future work.** A successful replay
+establishes agreement only on that suite's projected observations. Proof-producing extraction and
 a relation covering all inputs, storage faults, epoch handoffs and external
 contracts are still open. Liveness also needs explicit fairness, clock and
 recovery assumptions. Eventual delivery alone cannot force a stopped validator
@@ -120,4 +188,4 @@ linearizability or liveness across those components.
 | --- | --- | --- | --- |
 | 1. Kernel checking validates terms against definitions and assumptions. | Manifests record theorem and definition fingerprints. Mathlib uses a separate check. | `scripts/check-lean-formal-proofs` · `audit_axioms`, `kernel_replay`, `check_pfsh02` | A checked term gives no equivalence to a separately compiled Rust handler. |
 | 2. Transfer invariants through explicit network semantics and verified transformations. | The node persists authorizations and reconstructs evidence across restarts. | `crates/node/src/consensus_v2_store.rs` · `persist_consensus_v2_prepare_authorization`, `consensus_v2_timeout_vote_once` | No verified transformer carries a model through file I/O, crashes and message loss here. |
-| 3. Generate traces from each side and check the other side against them, including intermediate states. | Lean computes expected rows for a fixed Rust trace. Two mutations must fail. | `crates/node/tests/lean_consensus_v2_conformance.rs` · `export` and `ConsensusV2/Conformance.lean` · `accepts` | No systematic exploration in both directions. Matching the corpus leaves untested schedules and crash points open. |
+| 3. Generate traces from each side and check the other side against them, including intermediate states. | Five suites require fixed Rust traces to match Lean and 21 targeted mutations to fail. | `crates/node/tests/lean_consensus_v2_conformance.rs` · `export` and `ConsensusV2/Conformance.lean` · `accepts` | No systematic exploration in both directions. Matching the corpus leaves untested schedules and crash points open. |

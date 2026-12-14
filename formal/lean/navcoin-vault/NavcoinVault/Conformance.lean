@@ -1,5 +1,8 @@
 import NavcoinVault.Provenance
 
+/-! The NAVCoin trace in docs/specs/formal-proofs-v1.md checks two distinct
+uniqueness rules. Registration excludes an account pledged across routes.
+Source binding checks the evidence for the existing route. -/
 namespace NavcoinVault.Conformance
 open Provenance
 
