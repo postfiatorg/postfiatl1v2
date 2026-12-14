@@ -3,7 +3,7 @@
 //!
 //! Spawns real `postfiat-node` OS processes (`validator-signer-serve`,
 //! `transport-validator-node`, and `rpc-serve`) on isolated temporary roots with
-//! ephemeral OS-assigned loopback ports, exercising deterministic `SIGKILL`
+//! free loopback ports below the kernel's ephemeral range, exercising deterministic `SIGKILL`
 //! cutpoints across all eight fault families (`C1`–`C8`, including `C6b-history`
 //! physical JSONL history recovery, `C3` locked-block reproposal, `C5`
 //! `lanes.wal` torn-line resilience, `C7` fault-budget & quorum-loss recovery,
@@ -52,6 +52,13 @@ use serde_json::{json, Value};
 const VALIDATORS: usize = 4;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+// Cluster ports must stay below the kernel's ephemeral range (Linux default
+// 32768-60999). While a validator is down, any outgoing connection on the host
+// may take its port as a source port and hold it (also in TIME_WAIT), so the
+// restarted node fails to bind with "Address already in use".
+const PORT_POOL_START: u16 = 20_000;
+const PORT_POOL_END: u16 = 32_768;
+
 static ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
 static PORT_ALLOC_LOCK: Mutex<u16> = Mutex::new(0);
 // Hold the lock across every phase, including cluster restarts and signer-only
@@ -80,12 +87,14 @@ fn alloc_disjoint_base_port(validators: usize) -> u16 {
     let span = u16::try_from(validators * 2).expect("port span");
     let step = span.max(16);
     let mut cursor = PORT_ALLOC_LOCK.lock().expect("port alloc lock");
+    let slots = u32::from((PORT_POOL_END - PORT_POOL_START) / step);
     if *cursor == 0 {
-        *cursor = 22_000 + ((std::process::id() % 180) as u16) * 140;
+        let slot = u16::try_from(std::process::id() % slots).expect("port slot");
+        *cursor = PORT_POOL_START + slot * step;
     }
     for _ in 0..500 {
-        if *cursor < 20_000 || cursor.saturating_add(span) > 58_000 {
-            *cursor = 22_000;
+        if *cursor < PORT_POOL_START || cursor.saturating_add(span) > PORT_POOL_END {
+            *cursor = PORT_POOL_START;
         }
         let candidate = *cursor;
         *cursor = cursor.saturating_add(step);
