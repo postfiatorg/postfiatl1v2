@@ -18,7 +18,9 @@ Replay tests whether the candidate can process the archived chain under its own 
 | 5. Operator upgrades | [Upgrade preflight](#upgrade-and-recovery), compatible backup and healthy canary | The sequence regresses, safety state is at risk or the fleet disagrees |
 | 6. Mainnet promotion review | Evidence for [every promotion gate](#pre-mainnet-gates) | Any gate remains open |
 
-For the separate **Testnet-1 build**, follow the [r9 install note](#testnet-1-r9-install-note).
+For **Testnet-1 r10**, use the [feature artifact](#artifact-coverage) and
+[operator runbook](https://github.com/postfiatorg/postfiatl1v2/blob/main/ops/testnet-1/r10-rollout-runbook.md).
+The [r9 install note](#testnet-1-r9-install-note) describes the earlier train.
 
 The table assigns operator responsibilities. Workflow dependencies define the automated checks.
 Except for explicitly linked historical material, `file:line` references use the [baseline tree](https://github.com/postfiatorg/postfiatl1v2/tree/db159c4e1ab2c84f4ade3bad07a0671ba6effac1).
@@ -85,10 +87,10 @@ scripts/verify-publication-candidate --repository . \
 | Input or output | Release control | Boundary |
 |---|---|---|
 | Rust | The native jobs use the multi-architecture Rust 1.95.0 Bookworm OCI image pinned by SHA-256 in `release-build.yml`. The compiler matches `rust-toolchain.toml`. | Default features exclude Testnet-1's `new-devnet-accounts`. |
-| Hosted runners | Each target builds twice on separate GitHub-hosted runners. Native `ubuntu-24.04` and `ubuntu-24.04-arm` jobs compare bytes before replay. | The digest pins container userspace. Host kernel, CPU, orchestration and packaging runners can vary. Both builds share a provider. |
+| Hosted runners | Each target builds twice on separate GitHub-hosted runners. Native `ubuntu-24.04` and `ubuntu-24.04-arm` jobs compare default builds before replay. Assembly compares both x86_64 Testnet-1 builds and their records. | The digest pins container userspace. Host kernel, CPU, orchestration and packaging runners can vary. Both builds share a provider. |
 | Cargo resolution | `cargo fetch --locked` precedes `cargo build --frozen` with Docker networking disabled. SBOM generation uses locked offline metadata after a separate fetch. | The fetch relies on external availability. No complete dependency mirror is archived. |
 | Vendored Halo2 | Compare with Zcash commit `f6200adaa6ca064d8d2eaa6fcc5e2671232d7249` under `LC_ALL=C`. Check the difference inventory, metadata, licenses and patch hash (`scripts/verify-vendored-halo2:3-10`, `scripts/verify-vendored-halo2:24-31`, `scripts/verify-vendored-halo2:34-97`). | The regression clones upstream and exercises rejection of altered files (`scripts/test-verify-vendored-halo2:6-30`). |
-| Node identity | Check HEAD against the triggering SHA. Require `release-build-info` to report the correct short revision, target and release profile. | The short embedded revision alone cannot identify the approved bytes. Check the full SHA and signed subjects. |
+| Node identity | Check HEAD against the triggering SHA. Require `release-build-info` to report the correct short revision, architecture, release profile and `new_devnet_accounts` flag. | The short embedded revision alone cannot identify the approved bytes. Check the full SHA and signed subjects. |
 | Tar metadata | USTAR, sorted repository-relative POSIX names, zero mtime/uid/gid, empty owner and group names, 0755 for Python and shell scripts, 0644 otherwise (`scripts/release-assemble:34-45`). | Assembly reads working-tree bytes. Use a clean checkout (`scripts/release-assemble:64-67`, `scripts/release-assemble:87-89`). |
 | CycloneDX 1.5 | Locked Cargo metadata, relative local references, sorted components and dependency lists, available licenses and checksums, lock-derived serial and version, sorted JSON keys (`scripts/generate-cargo-sbom:22-51`, `scripts/generate-cargo-sbom:52-86`, `scripts/generate-cargo-sbom:88-110`). | The SBOM regression compares bytes across checkout paths. It covers the Cargo graph, without certifying the OS or compiler (`scripts/test-generate-cargo-sbom:15-46`). |
 
@@ -109,19 +111,21 @@ External actions use full commit pins. The local lane workflow comes from the sa
 
 Each native job computes the file hash and executes `release-build-info`.
 Assembly checks ELF magic, 64-bit class, little-endian encoding and machine
-number. It sorts five filenames and writes their SHA-256 values to
-`SHA256SUMS` (`.github/workflows/release-build.yml:30-49`, `scripts/release-assemble:48-61`, `scripts/release-assemble:75-94`).
+number. `scripts/release-assemble` writes seven sorted entries to `SHA256SUMS`
+covering three binaries, the Testnet-1 build record, both tar files and the SBOM.
 The signed fields below come from `crates/node/src/release_upgrade.rs:132-153` and `crates/node/src/release_upgrade.rs:992-1004`.
 
 | File | Signed field under `artifacts` | Release coverage |
 |---|---|---|
 | `postfiat-node-linux-x86_64` | `linux-x86_64` | Machine 62, native self-report, full snapshot replay and local chains |
 | `postfiat-node-linux-aarch64` | `linux-aarch64` | Machine 183, native self-report and full snapshot replay. Local chains remain x86_64 only |
+| `postfiat-node-testnet1-linux-x86_64` | `linux-x86_64` in the separate Testnet-1 manifest | Machine 62, `--features new-devnet-accounts`, native self-report and byte comparison. Require separate Testnet-1 replay |
+| `build-manifest-testnet1-linux-x86_64.txt` | Via `checksums_sha256` | Pinned image, revision, feature selection, toolchain, flags and hashes |
 | `postfiat-units.tar` | `systemd_bundle_sha256` | Tracked files under `ops/validator-rpc`, `ops/validator-uptime-observer` and `systemd`, plus two observer scripts |
 | `postfiat-docker-profiles.tar` | `docker_profiles_sha256` | Empty tar with zero members. No container image is delivered here |
 | `postfiat-cargo-sbom.cdx.json` | `sbom_sha256` | Generated from this checkout's locked Cargo metadata |
 | `SHA256SUMS` | `checksums_sha256` | The manifest authenticates the list itself. The list excludes itself and the manifest |
-| Swap and private-egress circuit metadata | `swap_circuit_metadata_sha256`, `private_egress_circuit_metadata_sha256` | Two additional files supplied to manifest creation, outside the five-file list |
+| Swap and private-egress circuit metadata | `swap_circuit_metadata_sha256`, `private_egress_circuit_metadata_sha256` | Two additional files supplied to manifest creation, outside the checksum list |
 
 ### Verify build provenance
 
@@ -131,10 +135,11 @@ approval. Manual dispatch ends at `postfiat-release-unsigned`. The tag-only
 the assembled files without checking out or running project code.
 `actions/attest-build-provenance` records one signed SLSA v1 statement on
 GitHub. Publish its Sigstore bundle as `$BASE/$TAG/provenance.json` alongside
-all eight subjects. These are the five outputs, `SHA256SUMS` and
-`build-manifest-linux-{x86_64,aarch64}.txt`. The build records contain
-the full revision, image digest, compiler, LLVM, linker, flags, lockfile and
-binary hashes. They sit outside the existing five-entry checksum list.
+all ten subjects. These are the seven files in `SHA256SUMS`, the list itself
+and `build-manifest-linux-{x86_64,aarch64}.txt`. The two default build
+records remain separately attested. Only historical bundles may use the
+original five-entry list with eight subjects. Pass `--variant testnet1` to
+require all ten subjects, as the workflow does.
 
 The read-only `verify` job runs the same check required before signing,
 first install and upgrade. Use a trusted checkout and a current
@@ -150,7 +155,7 @@ The script reconstructs the exact list from local bytes, then calls
 `gh attestation verify` on `SHA256SUMS` with the supplied bundle. It requires
 GitHub Actions OIDC, a GitHub-hosted runner, the source tag, source and
 signer commit, and `postfiatorg/postfiatl1v2/.github/workflows/release-build.yml`.
-It checks the verified in-toto statement for all eight names and digests,
+It checks the verified in-toto statement for the exact set of names and digests,
 the push event, builder, invocation and source dependency. Stop on any
 failure. Match the printed run to the qualification logs. Require the same
 revision, tag and hashes in the separately approved v3 manifest.
@@ -166,12 +171,15 @@ The Sigstore trust root and the ML-DSA release keyset have separate lifecycles.
 On each clean native builder use a standalone Git checkout of the reviewed
 commit. Repeat the `node` job's Docker commands from that revision with
 `ARCH` set to `linux-x86_64` or `linux-aarch64`, `GITHUB_SHA` set to `COMMIT`
-and a fresh `RUNNER_TEMP`. Use the job's exact `BUILD_IMAGE` and `RUSTFLAGS`.
+and a fresh `RUNNER_TEMP`. Set `TARGET=$ARCH` for each default build. Repeat
+on x86_64 with `TARGET=testnet1-linux-x86_64` and a fresh target directory.
+Use the job's exact `BUILD_IMAGE` and `RUSTFLAGS`.
 The job takes `SOURCE_DATE_EPOCH` from `git show -s --format=%ct HEAD`, sets
 `CARGO_INCREMENTAL=0`, `LC_ALL=C`, `TZ=UTC` and umask 022, and remaps
 source, Cargo home, target and Rust sysroot paths with `--remap-path-prefix`.
 
-Collect both rebuilt executables in a fresh `rebuild/` directory. Compare
+Collect all three rebuilt executables and their build records in a fresh
+`rebuild/` directory. Compare
 the full assembly with the previously verified candidate.
 
 ```sh
@@ -230,7 +238,7 @@ rotation (`scripts/refresh-pft-lane-export-identity:89-136`, `scripts/refresh-pf
 
 ### Replay devnet-2 from height 1
 
-Run on each native target with its own empty work directory. Set `ARCH` as
+Run on each default native target with its own empty work directory. Set `ARCH` as
 above. Assembly compares both replayed binary hashes to the candidates
 and requires identical snapshot SHA-256 values. If the archive rotated
 between downloads, repeat qualification against a common snapshot.
@@ -330,6 +338,17 @@ Use threshold 2 and total 3. Rust permits larger sets with at least three
 signers and a threshold from two through the total. It checks distinct
 nonempty IDs, distinct valid ML-DSA-65 public keys, algorithm and context (`crates/node/src/release_upgrade.rs:93-111`, `crates/node/src/release_upgrade.rs:1053-1112`).
 
+The commands below cover the default channel. For Testnet-1 create a
+separate v3 manifest with `--chain-id postfiat-testnet-1`, include
+`new-devnet-accounts` in `--build-features` and pass
+`--binary-x86-64 release/postfiat-node-testnet1-linux-x86_64`.
+The creator uses the feature URL for that slot. The v3 schema still
+requires the default aarch64 file. It cannot run Testnet-1. For this
+manifest verify and admit only the feature x86_64 binary. Keep the
+Testnet-1 manifest separate from the default channel's `latest` manifest.
+The bootstrap verifier and upgraded node select the feature subject from
+the signed chain and features even when staged as `postfiat-node`.
+
 Choose the next sequence for this chain and verify the checkpoint on trusted
 nodes. Supply the actual build features. The creator accepts an HTTPS base
 without a trailing slash, defaults to 90 days of validity (allowed 1–366),
@@ -417,9 +436,9 @@ python3 scripts/verify-release --keyset-file release-keyset.json \
    policy equality, local chain identity or an installed sequence floor (`scripts/verify-release:40-45`, `scripts/verify-release:67-118`,
    `scripts/verify-release:121-140`, `python/tests/test_release_flow.py:114-161`).
 2. Before extracting anything, compare the raw `SHA256SUMS` digest to the
-   authenticated `checksums_sha256`. Check its five names against the coverage
+   authenticated `checksums_sha256`. Check its seven names against the coverage
    table, run `(cd release && sha256sum --check SHA256SUMS)` and compare each
-   digest to its signed field. Check both circuit files separately before use.
+   selected artifact to its signed field. Check both circuit files separately before use.
    The bootstrap script checks one binary only (`scripts/verify-release:159-165`, `crates/node/src/release_upgrade.rs:992-1004`).
 3. Install the verified keyset as root-owned mode 0644 at
    `/etc/postfiat/release-keyset.json`. Keep the manifest at
@@ -436,7 +455,7 @@ current validity or sequence freshness (`crates/node/src/release_upgrade.rs:847-
 
 **Required candidate verification.** Use a trusted Python 3 and GitHub CLI on the upgrade host. Supply `--binary-file` for `--check` and put `provenance.json` beside the local binary. For a downloaded binary, apply fetches attestation evidence through GitHub CLI. Missing tools, absent evidence and policy failures stop candidate admission before service shutdown. An already installed release can return current without admitting a candidate.
 
-Appendix [1], [Source requirements, Basics and Level 1](https://slsa.dev/spec/v1.2/source-requirements#basics), guides the source gate. `.github/workflows/release-build.yml` · `source` checks the protected tag, peeled commit and ancestry. Only `attest` has OIDC and attestation write permissions. It requires `source` and `bundle` and runs `actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8`. The read-only `verify` job checks the eight subjects before publication. These checks do not certify a SLSA level.
+Appendix [1], [Source requirements, Basics and Level 1](https://slsa.dev/spec/v1.2/source-requirements#basics), guides the source gate. `.github/workflows/release-build.yml` · `source` checks the protected tag, peeled commit and ancestry. Only `attest` has OIDC and attestation write permissions. It requires `source` and `bundle` and runs `actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8`. The read-only `verify` job checks the ten subjects before publication. These checks do not certify a SLSA level.
 
 For Appendix [1], [Verifying artifacts, steps 1 and 2](https://slsa.dev/spec/v1.2/verifying-artifacts#how-to-verify), require both the v3 threshold ML-DSA-65 signatures and platform-signed provenance for the same SHA-256. The signed release ID and full revision select the expected tag and commit. `scripts/verify-release-provenance` calls `gh attestation verify` with the GitHub OIDC issuer, repository, signer workflow, source and signer revisions, tagged push and hosted runner policy. It checks the verified in-toto statement, builder, invocation and architecture-specific subject.
 
@@ -619,8 +638,8 @@ or a change to self-hosted runners.
 | Build L3 | Repository-controlled attestation job | Require an isolated, ephemeral builder and trusted control plane. Bind OIDC identity to the approved issuer, repository, workflow and ref. Keep signing authority and provenance generation outside tenant steps. Check every subject at release approval, first install and upgrade. Reject unsigned or untrusted provenance. |
 | Custody | One holder can satisfy quorum | Demonstrate hardware-backed 2-of-3 signing across three independent holders and separate devices. Exercise rotation and loss of one holder. |
 | Build environment | Container pinned for node compilation only | Archive all inputs and record compiler, LLVM, linker, sysroot, flags, features, dependency hashes and exact invocation. |
-| Reproduction | Same-provider binary comparison and path-tested SBOM | Vary paths, clock, locale, timezone and umask across independent builders. Require byte equality for all five outputs and `SHA256SUMS`, with signed rebuild results tied to the revision and environment digest. Publish the signed results with the tag. |
-| Consensus | Both targets replay, only x86_64 runs local chains | Require native aarch64 local-chain parity. Compare roots and receipts with a separately trusted reference. |
+| Reproduction | Same-provider binary comparison and path-tested SBOM | Vary paths, clock, locale, timezone and umask across independent builders. Require byte equality for all seven listed files and `SHA256SUMS`, with signed rebuild results tied to the revision and environment digest. Publish the signed results with the tag. |
+| Consensus | Both default targets replay, only default x86_64 runs local chains | Require native aarch64 local-chain parity. Compare roots and receipts with a separately trusted reference. |
 | Deployment | Public candidate check and separate fleet publisher | Qualify `postfiat-node upgrade` on fleet validators with the same v3 and provenance checks. Retain host binding checks. Prove canary recovery, signer continuity, snapshot migration and fleet convergence. |
 | Recovery | Normal rotation assumes a trustworthy quorum | Exercise the compromise procedure below with independent operators and retain redacted recovery evidence. |
 
@@ -657,7 +676,7 @@ leaves that statement unverified.
 | Question | Available evidence | Limit of the evidence |
 | --- | --- | --- |
 | Did the release keys approve these bytes for this chain? | `crates/node/src/release_upgrade.rs` · `ReleaseManifestV3`, `release_manifest_signing_bytes`, `verify_release_manifest_v3` and `verify_installed_release` | A valid threshold says nothing about independent key holders or builder identity. |
-| Did this target execute the qualification workload? | `.github/workflows/release-build.yml` compares two native builds per target, replays each candidate and checks both hashes and snapshot equality before assembly. | Local chains run on x86_64 only. Replay logs have no separate signed certification. |
+| Did this target execute the qualification workload? | `.github/workflows/release-build.yml` compares two native builds per target, replays both default candidates and checks their hashes and snapshot equality before assembly. | Local chains run on default x86_64 only. Testnet-1 needs separate qualification. Replay logs have no separate signed certification. |
 | Can another builder reproduce it? | Compare the attested build manifests and subject digests with a fresh build using the pinned image and `scripts/release-assemble`. | CI compares node bytes within one provider. It cannot establish independent reproduction of all packages. |
 
 ### Acceptance procedure for stronger assurance

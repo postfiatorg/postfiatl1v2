@@ -38,7 +38,9 @@ This specification freezes four contracts required for Pillar 3 milestones M1, M
 
 Every tagged public release (`linux-x86_64` and `linux-aarch64`) publishes an immutable bundle containing:
 
-- `postfiat-node-linux-x86_64` and `postfiat-node-linux-aarch64` binaries;
+- Default `postfiat-node-linux-x86_64` and `postfiat-node-linux-aarch64` binaries;
+- `postfiat-node-testnet1-linux-x86_64` with `new-devnet-accounts` for a separate Testnet-1 v3 manifest;
+- All three build records and `provenance.json` as described in the [release process](../release-process.md#verify-build-provenance);
 - Packaged systemd unit templates (validator, two-user signer, private RPC replica, public RPC replica) and Docker Compose profiles;
 - Deterministic CycloneDX SBOM (`postfiat-cargo-sbom.cdx.json`);
 - `SHA256SUMS`;
@@ -103,7 +105,9 @@ A new keyset is accepted only when two signers of the keyset it replaces have si
 
 ### 2.3 Release Manifest Schema (`postfiat.release_manifest.v3`)
 
-This evolves `postfiat.deployment_manifest.v2` (see [`signed-deployment-manifest.md`](../runbooks/signed-deployment-manifest.md)) to a 2-of-3 multi-architecture public release manifest:
+The 2-of-3 public release manifest is separate from the [signed deployment manifest](../runbooks/signed-deployment-manifest.md).
+For Testnet-1, the signed chain and feature list select the x86_64 feature subject.
+The schema still requires the default aarch64 entry, which is ineligible for Testnet-1 admission.
 
 ```json
 {
@@ -117,7 +121,7 @@ This evolves `postfiat.deployment_manifest.v2` (see [`signed-deployment-manifest
   "genesis_hash": "<96-lowercase-hex-sha3-384>",
   "git_revision": "<40-lowercase-hex-commit-sha>",
   "build_profile": "release",
-  "build_features": ["privacy", "rpc", "transport"],
+  "build_features": ["new-devnet-accounts"],
   "protocol_version": 2,
   "min_compatible_protocol_version": 1,
   "rpc_schema": "postfiat-local-rpc-v1",
@@ -136,7 +140,7 @@ This evolves `postfiat.deployment_manifest.v2` (see [`signed-deployment-manifest
   },
   "artifacts": {
     "linux-x86_64": {
-      "binary_url": "https://releases.postfiat.org/v0.3.0-testnet/postfiat-node-linux-x86_64",
+      "binary_url": "https://releases.postfiat.org/v0.3.0-testnet/postfiat-node-testnet1-linux-x86_64",
       "binary_sha256": "<64-lowercase-hex-sha256>",
       "binary_size_bytes": 28412928
     },
@@ -225,7 +229,7 @@ postfiat-node upgrade [OPTIONS]
 
 ### 3.2 Mandatory Ordered Execution Sequence
 
-1. **Manifest & artifact verification:** Verify 2-of-3 ML-DSA-65 signatures against `--keyset-file`, validate `chain_id` and `genesis_hash` against local `status`, select the host architecture (`linux-x86_64` or `linux-aarch64`), download/stage the candidate binary, and verify `binary_sha256` and `binary_size_bytes`.
+1. **Manifest and artifact verification** requires 2-of-3 ML-DSA-65 signatures against `--keyset-file`. Validate `chain_id` and `genesis_hash` against local `status`, select the host architecture (x86_64 only for Testnet-1), stage the candidate and verify `binary_sha256`, `binary_size_bytes` and the matching SLSA subject.
 2. **Double-sign guard isolation check (HARD INVARIANT):** Canonicalize `--signer-guard-dir`, `--data-dir`, and `--backup-dir`. Refuse immediately (`exit 3`, error code `guard_path_overlap`) if `--signer-guard-dir` is equal to, nested inside, or an ancestor of `--data-dir` or `--backup-dir`. **The double-sign guard directory (`/var/lib/postfiat/signer-guard/`) is NEVER copied, backed up, modified, or rolled back.**
 3. **Disk-space preflight:** Compute total byte size `D` of `--data-dir` and `B` of the candidate binary. Verify free bytes on `--backup-dir`'s filesystem satisfy `free_bytes >= 2 * D + B + 536870912` (`2x` chain data + binary + 512 MiB headroom). Refuse with `exit 4` (`insufficient_disk_space`) before stopping any service.
 4. **In `--check` mode:** Stop here and emit the report (`exit 0` if already at `release_id`; `exit 10` if upgrade available; `exit 11` if `activation_height` is within `advance_warning_blocks`).
