@@ -28,7 +28,8 @@ pub fn verify_solana_anchor(
     };
     let Some(policy) = &pins.safety else {
         return if requires_safety(chain, height) {
-            Err("missing governed Solana limits and ranked BLS witness".into())
+            // Live postfiat-testnet-1 block 6506 persisted this. Keep byte-identical for replay.
+            Err("missing governed Solana limits and BLS proofs of possession".into())
         } else {
             Ok(())
         };
@@ -676,6 +677,10 @@ mod tests {
         let mut missing = pins.clone();
         missing.safety = None;
         assert!(check(&missing).is_err());
+        assert_eq!(
+            verify_solana_anchor(&missing, "postfiat-testnet-1", 6506).unwrap_err(),
+            "missing governed Solana limits and BLS proofs of possession"
+        );
         assert!(verify_solana_anchor(&missing, "new-chain", 1).is_err());
 
         let rows = &pins.safety.as_ref().unwrap().ranked_keys_hex;

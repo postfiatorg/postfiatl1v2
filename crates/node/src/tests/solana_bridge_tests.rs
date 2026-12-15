@@ -592,6 +592,11 @@ fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
         assert!(!rejection.accepted, "{fault}");
         if fault == "genesis" {
             assert!(rejection.message.contains("Mainnet genesis"), "{}", rejection.message);
+        } else if fault == "missing" {
+            assert_eq!(
+                rejection.message,
+                "missing governed Solana limits and BLS proofs of possession"
+            );
         }
         assert_eq!(ledger, before);
     }
