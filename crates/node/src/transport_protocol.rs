@@ -3264,6 +3264,28 @@ mod transport_cli_tests {
     }
 
     #[test]
+    fn oversized_json_stops_at_rpc_frame_limit_before_deserialization() {
+        let json = |len: usize| format!("\"{}\"\n", "x".repeat(len - 2));
+        let mut exact = std::io::Cursor::new(json(MAX_RPC_REQUEST_BYTES));
+        let line = read_rpc_line(&mut exact, "rpc").unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&line).unwrap().len(),
+            MAX_RPC_REQUEST_BYTES - 2
+        );
+
+        for len in [MAX_RPC_REQUEST_BYTES + 1, 2 * MAX_RPC_REQUEST_BYTES] {
+            let mut input = std::io::Cursor::new(json(len));
+            let error = read_rpc_line(&mut input, "rpc").unwrap_err();
+            assert_eq!(
+                error,
+                format!("rpc exceeded {MAX_RPC_REQUEST_BYTES} request bytes")
+            );
+            // The terminator allowance and one overflow byte are the only read-ahead.
+            assert_eq!(input.position(), MAX_RPC_REQUEST_BYTES as u64 + 2);
+        }
+    }
+
+    #[test]
     fn transport_local_file_reads_are_bounded_on_the_open_handle() {
         let dir = unique_transport_protocol_test_dir("bounded-read");
         std::fs::create_dir_all(&dir).expect("create test dir");

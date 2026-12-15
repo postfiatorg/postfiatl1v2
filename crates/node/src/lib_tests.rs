@@ -26,6 +26,7 @@ mod tests {
     mod archive_bridge_supply;
     mod atomic_swap_consensus;
     mod block_ledger_work;
+    mod cobalt_fault_tolerance;
     mod consensus_history;
     mod escrow_offer_quote_native_lock;
     mod external_lane_amendment_tests;

@@ -337,3 +337,78 @@ fn lone_lock_recovers_on_timeout_quorum_and_commits_after_restart() {
         second.block
     );
 }
+
+#[test]
+fn silent_view_zero_leader_is_absent_from_timeout_and_both_view_one_quorums() {
+    let fleet = Fleet::new();
+    let ids = fleet.validators.validator_ids();
+    let silent = leader_for_view(&ids, 1, 0).unwrap();
+    let online = || fleet.dirs.iter().zip(&ids).filter(|(_, id)| **id != silent);
+    let round = ConsensusV2Round { height: 1, view: 0 };
+    let votes = online()
+        .map(|(dir, id)| {
+            create_consensus_v2_timeout_vote(dir, round, &dir.join(VALIDATOR_KEYS_FILE), id)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let certify = |votes| {
+        certify_consensus_v2_timeouts(
+            &fleet.domain,
+            &fleet.validators,
+            round,
+            ConsensusV2Phase::Precommit,
+            votes,
+            &ConsensusV2QcGraph::default(),
+            None,
+        )
+    };
+    assert_eq!(votes.len(), fleet.validators.quorum);
+    assert!(certify(votes[1..].to_vec()).is_err());
+    let timeout = certify(votes).unwrap();
+    assert!(timeout.high_qc.is_none());
+
+    let proposal = fleet.proposal(1, "11", Some(&timeout));
+    assert_eq!(proposal.proposer, leader_for_view(&ids, 1, 1).unwrap());
+    assert_ne!(proposal.proposer, silent);
+    assert_eq!(
+        proposal.timeout_certificate_id.as_ref(),
+        Some(&timeout.certificate_id)
+    );
+    let quorum = |phase, votes| {
+        certify_consensus_v2_votes(
+            &fleet.domain,
+            &fleet.validators,
+            proposal.round,
+            phase,
+            Some(proposal.block.clone()),
+            votes,
+        )
+        .unwrap()
+    };
+    let prepares = online()
+        .map(|(dir, id)| {
+            create_consensus_v2_prepare_vote(
+                dir,
+                &proposal,
+                Some(&timeout),
+                &dir.join(VALIDATOR_KEYS_FILE),
+                id,
+            )
+            .unwrap()
+        })
+        .collect();
+    let prepared = quorum(ConsensusV2Phase::Prepare, prepares);
+    let precommits = online()
+        .map(|(dir, id)| {
+            create_consensus_v2_precommit_vote(dir, &prepared, &dir.join(VALIDATOR_KEYS_FILE), id)
+                .unwrap()
+        })
+        .collect();
+    let committed = quorum(ConsensusV2Phase::Precommit, precommits);
+    assert_eq!(committed.round, ConsensusV2Round { height: 1, view: 1 });
+    assert_eq!(
+        consensus_v2_commit_from_precommit_qc(&fleet.domain, &fleet.validators, &committed)
+            .unwrap(),
+        proposal.block,
+    );
+}

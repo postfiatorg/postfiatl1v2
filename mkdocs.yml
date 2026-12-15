@@ -35,6 +35,7 @@ exclude_docs: |
   !status/master-state.md
   !status/bridge-audit-map.md
   !status/chain-state-current.md
+  !status/cobalt-bft-fault-tolerance-20261215.md
   !status/testnet-path.md
   !status/release-gate-inventory.md
   !status/code-quality-baseline.md
@@ -251,6 +252,7 @@ nav:
       - Cobalt:
           - Cobalt: governance/cobalt.md
           - Cobalt Implementation: governance/cobalt-implementation.md
+          - Fault Tolerance and Recovery Tests: status/cobalt-bft-fault-tolerance-20261215.md
           - Cobalt Transition Safety Proof: governance/cobalt-transition-safety-proof.md
           - Cobalt Adversarial Verification Results: governance/cobalt-adversarial-verification-results.md
           - Cobalt Adversarial Verification Spec (locked): governance/cobalt-adversarial-verification-research-spec.md

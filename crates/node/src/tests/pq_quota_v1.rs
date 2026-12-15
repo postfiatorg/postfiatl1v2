@@ -1796,3 +1796,65 @@ fn rejected_quota_state_preserves_the_action_cause() {
     );
     assert!(shielded.pq_pool_v1.is_none());
 }
+
+#[test]
+fn cobalt_pq_block_and_fee_limits_precede_proof_verification() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("validator");
+    let g = rehearsal_genesis(&dir);
+    let store = NodeStore::new(&dir);
+    let mut gov = store.read_governance().unwrap();
+    for kind in [
+        GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+        postfiat_types::PQ_REHEARSAL_V1,
+        START,
+    ] {
+        gov.apply(change(&g, kind, 1));
+    }
+    store.write_governance(&gov).unwrap();
+    let quota = consensus_artifacts::quota_at(&g, &gov, 1).unwrap();
+    assert_eq!(quota, PqBlockQuota::default());
+    let full = batch(&g, 4);
+    let full_meter = meter(&g, &gov, 1, &full, 0).unwrap();
+    assert_eq!(full_meter.pq_verify_units, 4 * PQ_VERIFY_UNITS_SHIELD);
+    // Governance couples the two caps. Test the independent unit guard at
+    // the meter boundary with a partially consumed verification allowance.
+    let before = PqBlockMeter {
+        pq_verify_units: quota.max_pq_verify_units_per_block - PQ_VERIFY_UNITS_SHIELD + 1,
+        ..Default::default()
+    };
+    let mut charged = before;
+    assert_eq!(charged.charge(Mode::Shield, 1, quota), Err(BlockUnitLimit));
+    assert_eq!(charged, before);
+
+    let shield = payment("pft-shield");
+    let (terms, signature, inner) = shield.parts().unwrap();
+    let mut underpaid = inner.to_vec();
+    let floor = postfiat_execution::MIN_TRANSFER_FEE.max(postfiat_types::PQ_REHEARSAL_MIN_FEE);
+    underpaid[104..112].copy_from_slice(&(floor - 1).to_le_bytes());
+    let low = PqPayment::encode(&terms, signature, &underpaid).unwrap();
+    let cheap =
+        build_atomic_shielded_action_batch(&g, vec![ShieldedAction::PqPaymentV1(low)]).unwrap();
+    let file = dir.join("candidate.pqb");
+    let starts = workers::proof_verifications();
+    for (candidate, expected) in [(batch(&g, 5), BlockLimit), (cheap, MinimumFee)] {
+        assert_eq!(
+            meter(&g, &gov, 1, &candidate, 0).unwrap_err().to_string(),
+            expected.code()
+        );
+        // Use a wider encoding allowance to exercise the receiving node's own limit.
+        fs::write(
+            &file,
+            encode_binary_batch(&candidate, PqBlockQuota::new(8, 2048).unwrap()).unwrap(),
+        )
+        .unwrap();
+        // This fixture installs governance at genesis. Exercise the same
+        // proposal builder as the priced roundtrip without replaying a log.
+        let error = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+            &store, BATCH_KIND_SHIELDED, &file, None, None,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected.code());
+        assert_eq!(workers::proof_verifications(), starts);
+    }
+}
