@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Read validator status and proposer logs over SSH. Emit one JSON line per benchmark."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import PurePosixPath
+
+RPC_VERSION = "postfiat-local-rpc-v1"
+LOG_SCHEMA = "postfiat-validator-loop-event-v1"
+EVENTS = ("block", "view_change", "timeout_vote")
+DEFAULT_VALIDATORS_ID = "validators-online"
+DEFAULT_ROUNDS_ID = "empty-round-time"
+DEFAULT_PROFILE = "six-validators"
+REPLICA_LAG_METRIC = "replica_lag"
+DEFAULT_REPLICA_LAG_ID = REPLICA_LAG_METRIC.replace("_", "-")
+LAG_FIELD = f"{REPLICA_LAG_METRIC}_blocks"
+EMPTY_MIN_SAMPLES = 100
+SIZE_SAMPLE_LIMIT = 10
+DAY_MS = 86_400_000
+SSH_TIMEOUT_S = 30
+RPC_TIMEOUT_S = 4
+CURL_TIMEOUT_EXIT = 28
+READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError)
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def utc(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
+
+
+def natural(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("expected a nonnegative integer")
+    return value
+
+
+def nonnegative_int(value):
+    return natural(int(value))
+
+
+def round_targets(value):
+    median, p90 = map(nonnegative_int, value.split(","))
+    return {"p50_ms": median, "p90_ms": p90}
+
+
+def duration_ms(value):
+    if type(value) is float and math.isfinite(value) and value >= 0:
+        return value
+    return natural(value)
+
+
+def digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{96}", value):
+        raise ValueError("invalid digest")
+    return value
+
+
+def ssh(node, command, identity):
+    args = ["ssh", "-T", "-F", "/dev/null", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oConnectTimeout=6", "-oClearAllForwardings=yes"]
+    if identity:
+        args.extend(["-oIdentitiesOnly=yes", "-i", identity])
+    # Never include SSH diagnostics, hostnames or unfiltered RPC data in a result.
+    return subprocess.run(
+        [*args, "--", node["ssh"], command], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=SSH_TIMEOUT_S,
+    ).stdout
+
+
+def rpc(node, identity, height=None):
+    request = {"version": RPC_VERSION, "id": "benchmark", "method": "status", "params": {}}
+    if height is not None:
+        request.update(method="blocks", params={"from_height": height, "limit": 1})
+    payload = shlex.quote(json.dumps(request, separators=(",", ":")))
+    command = (f"printf '%s\\n' {payload} | curl -q -fsS -T - --noproxy '*' --max-time {RPC_TIMEOUT_S} "
+               f"telnet://127.0.0.1:{node['port']}")
+    try:
+        data = ssh(node, command, identity)
+    except subprocess.CalledProcessError as error:
+        # A keep-alive RPC can send a full JSON line and leave curl waiting for EOF.
+        if error.returncode != CURL_TIMEOUT_EXIT or not (error.stdout or b"").endswith(b"\n"):
+            raise
+        data = error.stdout
+    reply = json.loads(data)
+    if (reply["version"] != RPC_VERSION or reply["id"] != request["id"]
+            or reply["ok"] is not True):
+        raise ValueError("invalid RPC response")
+    return reply["result"]
+
+
+def read_status(node, args, index, *, replica=False):
+    sample = {"index": index, "observed_at": utc(now_ms())}
+    try:
+        status = rpc(node, args.identity)
+        revision = status["build_git_revision"]
+        if not re.fullmatch("[0-9a-f]{7,40}", revision) or not (
+            revision.startswith(args.commit) or args.commit.startswith(revision)
+        ):
+            raise ValueError("unexpected revision")
+        sample.update(height=natural(status["block_height"]),
+                      block_id=digest(status["block_tip_hash"]),
+                      state_root=digest(status["state_root"]),
+                      clock_warning=bool(status.get("clock_warning")))
+        if replica:
+            if type(status["replica_ready"]) is not bool:
+                raise ValueError("invalid replica readiness")
+            sample["replica_ready"] = status["replica_ready"]
+            sample[LAG_FIELD] = natural(status[LAG_FIELD])
+        elif status.get("node_role") == "rpc_follower":
+            raise ValueError("expected validator")
+        return sample, (status["node_id"], digest(status["genesis_hash"]),
+                        natural(status["validator_count"]))
+    except READ_ERRORS:
+        print(f"Status unavailable or invalid for input {index}", file=sys.stderr)
+        return {"index": index, "observed_at": sample["observed_at"]}, None
+
+
+def common_point(node, sample, height, identity):
+    if sample["height"] == height:
+        return {key: sample[key] for key in ("block_id", "state_root")}
+    try:
+        block, = rpc(node, identity, height)
+        header = block["header"]
+        if natural(header["height"]) != height:
+            raise ValueError("wrong height")
+        return {"block_id": digest(header["block_hash"]), "state_root": digest(header["state_root"])}
+    except READ_ERRORS:
+        return None
+
+
+def read_events(node, identity, index, expected_node, start, end):
+    path = PurePosixPath(node["data_dir"]) / "validator-loop" / "events.jsonl"
+    pattern = '"event"[[:space:]]*:[[:space:]]*"(' + "|".join(EVENTS) + ')"'
+    try:
+        data = ssh(node, f"grep -E {shlex.quote(pattern)} -- {shlex.quote(str(path))}", identity)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:  # grep found no events
+            return []
+        raise
+    samples = []
+    for line in data.splitlines():
+        event = json.loads(line)
+        if event["schema"] != LOG_SCHEMA or event["event"] not in EVENTS:
+            continue
+        stamp = natural(event["unix_ms"])
+        if not start <= stamp < end:
+            continue
+        if event["node_id"] != expected_node:
+            raise ValueError("unexpected proposer log")
+        kind = event["event"]
+        view = natural(event["to_view" if kind == "view_change" else "view"])
+        sample = dict(index=index, event=kind, unix_ms=stamp, height=natural(event["height"]), view=view)
+        if kind == "block":
+            count = event["transactions"]
+            sample.update(transactions=None if count is None else natural(count),
+                          round_ms=natural(event["round_ms"]),
+                          local_apply_ms=duration_ms(event["round_timings_ms"]["local_apply_ms"]))
+        samples.append(sample)
+    return samples
+
+
+def percentile(ordered, percent):
+    return ordered[math.ceil(len(ordered) * percent / 100) - 1]
+
+
+def distribution(values):
+    ordered = sorted(values)
+    if not ordered:
+        return {"count": 0}
+    return {"count": len(ordered), "p50": statistics.median(ordered),
+            "p90": percentile(ordered, 90), "p99": percentile(ordered, 99), "max": ordered[-1]}
+
+
+def timing(events, missing, args):
+    blocks = {}
+    changes = set()
+    timeouts = set()
+    for sample in events:
+        height = sample["height"]
+        if sample["event"] == "block":
+            if blocks.setdefault(height, sample) != sample:
+                raise ValueError("conflicting proposer observations")
+        elif sample["event"] == "view_change":
+            changes.add((height, sample["view"]))
+        else:
+            timeouts.add((height, sample["view"]))
+    ordered = [blocks[h] for h in sorted(blocks)]
+    intervals = [b["unix_ms"] - a["unix_ms"] for a, b in zip(ordered, ordered[1:])
+                 if b["height"] == a["height"] + 1 and b["unix_ms"] > a["unix_ms"]]
+    empty = [b["round_ms"] for b in ordered if b["transactions"] == 0]
+    metrics = {
+        "round_ms": distribution(b["round_ms"] for b in ordered),
+        "local_apply_ms": distribution(b["local_apply_ms"] for b in ordered),
+        "interval_ms": distribution(intervals),
+        "empty_blocks": len(empty),
+        "nonempty_blocks": sum(bool(b["transactions"]) for b in ordered),
+        "unknown_blocks": sum(b["transactions"] is None for b in ordered),
+        "view_changes": len(changes), "timeout_views": len(timeouts),
+        "view_change_events": sum(s["event"] == "view_change" for s in events),
+        "timeout_votes": sum(s["event"] == "timeout_vote" for s in events),
+        "unreadable_logs": missing, "samples": events,
+    }
+    summary = {"sample_count": len(empty) or len(ordered)}
+    if empty:
+        stats = distribution(empty)
+        summary["p50_ms"] = stats["p50"]
+        metrics.update(p90_ms=stats["p90"], empty_round_ms=stats)
+    targets = args.round_targets_ms
+    if empty and targets:
+        metrics["targets_ms"] = targets
+        metrics["min_samples"] = EMPTY_MIN_SAMPLES
+        metrics["meets_target"] = None if missing or len(empty) < EMPTY_MIN_SAMPLES else (
+            stats["p50"] <= targets["p50_ms"] and stats["p90"] <= targets["p90_ms"]
+        )
+    benchmark = args.rounds_id if empty else None
+    return benchmark, summary, metrics, ordered
+
+
+def growth(node, blocks, identity):
+    # Only use a preinstalled, operator-verified copy. Its store is an append log,
+    # so a single stat of the whole file cannot give per-height percentiles.
+    tool = node.get("block_byte_account")
+    if not tool or len(blocks) < 2:
+        return None
+    first, last = blocks[0], blocks[-1]
+    elapsed = last["unix_ms"] - first["unix_ms"]
+    if elapsed <= 0:
+        return None
+    # Each invocation loads the full store. Bound the work even for long windows.
+    if len(blocks) > SIZE_SAMPLE_LIMIT:
+        step = (len(blocks) - 1) / (SIZE_SAMPLE_LIMIT - 1)
+        blocks = [blocks[round(i * step)] for i in range(SIZE_SAMPLE_LIMIT)]
+    sizes = []
+    for block in blocks:
+        height = block["height"]
+        command = shlex.join(["python3", "-B", tool, node["data_dir"], "--height", str(height), "--json"])
+        result = json.loads(ssh(node, command, identity))
+        if result["height"] != height or not natural(result["record_bytes"]):
+            raise ValueError("invalid size observation")
+        sizes.append({"height": height, "bytes": result["record_bytes"]})
+    ordered = sorted(s["bytes"] for s in sizes)
+    daily = DAY_MS * (last["height"] - first["height"]) / elapsed
+    return {"metric": "block_record_bytes", "p50_bytes": statistics.median(ordered),
+            "p95_bytes": percentile(ordered, 95), "blocks_per_day": daily,
+            "bytes_per_day": round(statistics.mean(ordered) * daily),
+            "rate_samples": [{k: b[k] for k in ("height", "unix_ms")} for b in (first, last)],
+            "samples": sizes}
+
+
+def collect(config, args):
+    validators = config["validators"]
+    replicas = config.get("replicas", [])
+    count = len(validators)
+    if not count:
+        raise ValueError("empty validator list")
+    profile = args.profile or (DEFAULT_PROFILE if count == 6 else f"{count}-validators")
+    endpoints = set()
+    for node in validators + replicas:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*", node["ssh"]):
+            raise ValueError("invalid SSH destination")
+        if not 1 <= natural(node["port"]) <= 65535:
+            raise ValueError("invalid port")
+        endpoint = node["ssh"], node["port"]
+        if endpoint in endpoints:
+            raise ValueError("duplicate RPC endpoint")
+        endpoints.add(endpoint)
+    for node in validators:
+        if not PurePosixPath(node["data_dir"]).is_absolute():
+            raise ValueError("expected absolute data directory")
+        tool = node.get("block_byte_account")
+        if tool and (not tool.startswith("/") or not tool.endswith("/scripts/block-byte-account")):
+            raise ValueError("invalid byte reader")
+    start = now_ms()
+    if args.since >= start:
+        raise ValueError("invalid start time")
+    rows = []
+
+    def add(benchmark, summary, metrics, since, until):
+        metrics.update(window={"start": utc(since), "end": utc(until)}, validator_count=count)
+        rows.append(dict(benchmark_id=benchmark, commit_sha=args.commit, release_tag=args.release,
+                         topology_profile=profile, measured_at=utc(until), summary=summary,
+                         metrics=metrics, triggered_by="cli", is_rehearsal=False))
+
+    samples = []
+    nodes = {}
+    genesis = None
+    for i, node in enumerate(validators):
+        sample, info = read_status(node, args, i)
+        if info:
+            name, chain, reported_count = info
+            if reported_count != count:
+                raise ValueError("inventory and validator count disagree")
+            if not name or name in nodes.values() or genesis not in (None, chain):
+                raise ValueError("duplicate validator or mixed chains")
+            nodes[i] = name
+            genesis = chain
+        samples.append(sample)
+    heights = [s["height"] for s in samples if "height" in s]
+    online = len(heights)
+    replica_samples = []
+    for i, node in enumerate(replicas):
+        sample, info = read_status(node, args, i, replica=True)
+        if info and info[1] == genesis:
+            replica_samples.append(sample)
+    if replica_samples:
+        worst = max(s[LAG_FIELD] for s in replica_samples)
+        lag = {LAG_FIELD: worst, "replica_count": len(replicas),
+               "replica_ready": (len(replica_samples) == len(replicas)
+                                 and all(s["replica_ready"] for s in replica_samples)),
+               "samples": replica_samples}
+        if args.max_replica_lag is not None:
+            lag.update(targets={f"{LAG_FIELD}_max": args.max_replica_lag}, meets_target=(
+                worst <= args.max_replica_lag if len(replica_samples) == len(replicas) else None
+            ))
+        add(args.replica_lag_id, {"sample_count": len(replica_samples)}, lag, start, now_ms())
+    common = min(heights, default=None)
+    points = []
+    for node, sample in zip(validators, samples):
+        if "height" in sample:
+            sample["common"] = common_point(node, sample, common, args.identity)
+            if sample["common"]:
+                points.append(sample["common"])
+
+    def matches(field):
+        if len({point[field] for point in points}) > 1:
+            return False
+        return True if len(points) == online and online >= 2 else None
+
+    id_match = matches("block_id")
+    root_match = matches("state_root")
+    skew = max(heights) - common if heights else None
+    health = {"validators_up": online, "online_pct": 100 * online / count,
+              "height_skew_blocks": skew, "common_height": common,
+              "compared": len(points), "block_id_match": id_match, "state_root_match": root_match,
+              "agree": False if False in (id_match, root_match) else id_match and root_match,
+              "samples": samples}
+    targets = {}
+    meets_target = True
+    if args.min_validators_up is not None:
+        targets["validators_up_min"] = args.min_validators_up
+        meets_target = online >= args.min_validators_up
+    if args.max_height_skew is not None:
+        targets["height_skew_blocks_max"] = args.max_height_skew
+        meets_target = meets_target and skew is not None and skew <= args.max_height_skew
+    if targets:
+        health.update(targets=targets, meets_target=meets_target)
+    add(args.validators_id, {"sample_count": count, "success_rate": online / count},
+        health, start, now_ms())
+
+    events, missing = [], []
+    for i, node in enumerate(validators):
+        if i not in nodes:
+            missing.append(i)
+            continue
+        try:
+            events.extend(read_events(node, args.identity, i, nodes[i], args.since, start))
+        except READ_ERRORS:
+            missing.append(i)
+            print(f"Event log unavailable or invalid for input {i}", file=sys.stderr)
+    benchmark, summary, metrics, blocks = timing(events, missing, args)
+    if events:
+        metrics["metric"] = "proposer_timing"
+        add(benchmark, summary, metrics, args.since, start)
+        try:
+            sizes = growth(validators[0], blocks, args.identity) if 0 in nodes else None
+            if sizes:
+                add(None, {"sample_count": len(sizes["samples"])}, sizes, args.since, start)
+        except READ_ERRORS:
+            print("Block sizes unavailable", file=sys.stderr)
+    if not blocks:
+        print("No proposer blocks observed in the requested window", file=sys.stderr)
+    return rows
+
+
+def argument_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory", required=True,
+                        help="private JSON inventory or - for stdin")
+    parser.add_argument("--identity", help="optional SSH identity path")
+    parser.add_argument("--since", required=True, help="inclusive start in UTC, ending in Z")
+    parser.add_argument("--release", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--profile", help="topology profile for this validator set")
+    parser.add_argument("--validators-id", default=DEFAULT_VALIDATORS_ID)
+    parser.add_argument("--rounds-id", default=DEFAULT_ROUNDS_ID)
+    parser.add_argument("--replica-lag-id", default=DEFAULT_REPLICA_LAG_ID)
+    parser.add_argument("--round-targets-ms", type=round_targets, metavar="MEDIAN,P90")
+    parser.add_argument("--min-validators-up", type=nonnegative_int)
+    parser.add_argument("--max-height-skew", type=nonnegative_int)
+    parser.add_argument("--max-replica-lag", type=nonnegative_int)
+    return parser
+
+
+def main():
+    parser = argument_parser()
+    args = parser.parse_args()
+    try:
+        if not args.since.endswith("Z") or not re.fullmatch("[0-9a-f]{7,40}", args.commit):
+            raise ValueError("invalid arguments")
+        args.since = int(datetime.fromisoformat(args.since[:-1] + "+00:00").timestamp() * 1000)
+        if args.inventory == "-":
+            config = json.load(sys.stdin)
+        else:
+            with open(args.inventory, encoding="utf-8") as inventory:
+                config = json.load(inventory)
+        rows = collect(config, args)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        parser.error("check inventory, release, UTC window and consistency of observations")
+    for row in rows:
+        print(json.dumps(row, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()
