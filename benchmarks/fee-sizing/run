@@ -2,7 +2,7 @@
 # Emit only JSON Lines on stdout. Keep Cargo and libtest diagnostics on stderr.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-export RAYON_NUM_THREADS=8
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-8}"
 args=(empirical_fee -- --ignored --nocapture --test-threads=1)
 {
     PFT_TEST_ROOT_ACCOUNTS=1 cargo test --release --locked -p postfiat-execution \
