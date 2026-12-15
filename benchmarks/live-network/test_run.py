@@ -79,7 +79,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(row["summary"], {"sample_count": 2, "p50_ms": 3000})
         stats = row["metrics"]
         self.assertEqual(stats["p90_ms"], 3400)
-        self.assertTrue(stats["meets_target"])
+        self.assertIsNone(stats["meets_target"])
         self.assertEqual(stats["round_ms"], dict(count=4, p50=3650, p90=4500, p99=4500, max=4500))
         self.assertEqual(stats["local_apply_ms"]["p50"], 20)
         self.assertEqual(stats["interval_ms"]["count"], 2)
@@ -87,12 +87,39 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(stats["unknown_blocks"], 1)
         self.assertEqual(stats["nonempty_blocks"], 1)
         self.assertEqual((stats["view_changes"], stats["timeout_views"]), (1, 1))
+        self.assertEqual((stats["view_change_events"], stats["timeout_votes"]), (2, 1))
         growth = rows[None]["metrics"]
         self.assertEqual(growth["p50_bytes"], 1150)
         self.assertEqual(growth["p95_bytes"], 1400)
         self.assertEqual(growth["bytes_per_day"], round(1175 * 4 * 86400000 / 194000))
 
+    def test_fractional_local_apply_ms(self):
+        event = json.loads(EVENTS[1])
+        event["round_timings_ms"]["local_apply_ms"] = 12.375
+        self.logs[0] = json.dumps(event).encode()
+        stats = self.collect()["l1.consensus.round_empty.live6"]["metrics"]
+        self.assertEqual(stats["unreadable_logs"], [])
+        self.assertEqual(stats["samples"][0]["local_apply_ms"], 12.375)
+        self.assertEqual(stats["local_apply_ms"]["p50"], 25)
+        for invalid in (-0.1, True, "12", None, float("inf"), float("nan")):
+            with self.subTest(value=invalid), contextlib.redirect_stderr(io.StringIO()):
+                event["round_timings_ms"]["local_apply_ms"] = invalid
+                self.logs[0] = json.dumps(event).encode()
+                stats = self.collect()["l1.consensus.round_empty.live6"]["metrics"]
+                self.assertEqual(stats["unreadable_logs"], [0])
+
+    def test_empty_round_minimum_sample_count(self):
+        blocks = [dict(event="block", height=h, transactions=0, round_ms=3000,
+                       local_apply_ms=1.5, unix_ms=1000 * h) for h in range(100)]
+        self.assertIsNone(READER["timing"](blocks[:-1], 6, [])[2]["meets_target"])
+        self.assertTrue(READER["timing"](blocks, 6, [])[2]["meets_target"])
+        self.assertIsNone(READER["timing"](blocks, 6, [0])[2]["meets_target"])
+        for block in blocks[:11]:
+            block["round_ms"] = 3501
+        self.assertFalse(READER["timing"](blocks, 6, [])[2]["meets_target"])
+
     def test_status_and_replicas(self):
+        self.statuses[0]["clock_warning"] = "clock behind tip"
         self.config["replicas"] = [node(6), node(7)]
         self.statuses[6].update(block_height=19, replica_ready=True, replica_lag_blocks=2)
         self.statuses[7].update(block_height=20, replica_ready=True, replica_lag_blocks=1)
@@ -101,6 +128,8 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual((health["online_pct"], health["height_skew_blocks"]), (100, 1))
         self.assertEqual(health["common_height"], 20)
         self.assertTrue(health["agree"])
+        self.assertTrue(health["samples"][0]["clock_warning"])
+        self.assertFalse(health["samples"][1]["clock_warning"])
         self.assertEqual(rows["l1.replica.lag_blocks"]["metrics"]["replica_lag_blocks"], 2)
         self.root = "d" * 96
         health = self.collect()["l1.live.validators"]["metrics"]
@@ -120,6 +149,22 @@ class ReaderTests(unittest.TestCase):
             rows = self.collect()
             self.assertEqual(list(rows), ["l1.live.validators"])
             self.assertIsNone(rows["l1.live.validators"]["metrics"]["agree"])
+
+    def test_keep_alive_rpc_timeout_requires_a_complete_reply(self):
+        body = {"version": READER["RPC_VERSION"], "id": "benchmark", "ok": True, "result": status(0)}
+        line = json.dumps(body).encode() + b"\n"
+        with patch("subprocess.run", side_effect=subprocess.CalledProcessError(28, [], output=line)):
+            self.assertEqual(READER["rpc"](node(0), None), status(0))
+        for code, output in [(28, line[:-1]), (28, b""), (28, None), (255, line)]:
+            with self.subTest(code=code, output=output), patch(
+                "subprocess.run", side_effect=subprocess.CalledProcessError(code, [], output=output)
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    READER["rpc"](node(0), None)
+        for invalid in [b"{\n", line + line, line.replace(b"benchmark", b"other")]:
+            with patch("subprocess.run", side_effect=subprocess.CalledProcessError(28, [], output=invalid)):
+                with self.assertRaises(ValueError):
+                    READER["rpc"](node(0), None)
 
     def test_25_validators_never_score_as_six(self):
         self.config["validators"] = [node(i) for i in range(25)]

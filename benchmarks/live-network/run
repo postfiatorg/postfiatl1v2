@@ -19,11 +19,14 @@ RPC_VERSION = "postfiat-local-rpc-v1"
 LOG_SCHEMA = "postfiat-validator-loop-event-v1"
 EVENTS = ("block", "view_change", "timeout_vote")
 EMPTY_TARGET_MS = {"p50_ms": 3000, "p90_ms": 3500}
+EMPTY_MIN_SAMPLES = 100
 HEALTH_TARGET = {"validators_up_min": 5, "height_skew_blocks_max": 2}
 LAG_TARGET = {"replica_lag_blocks_max": 2}
 SIZE_SAMPLE_LIMIT = 10
 DAY_MS = 86_400_000
 SSH_TIMEOUT_S = 30
+RPC_TIMEOUT_S = 4
+CURL_TIMEOUT_EXIT = 28
 READ_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError)
 
 
@@ -41,6 +44,12 @@ def natural(value):
     if type(value) is not int or value < 0:
         raise ValueError("expected a nonnegative integer")
     return value
+
+
+def duration_ms(value):
+    if type(value) is float and math.isfinite(value) and value >= 0:
+        return value
+    return natural(value)
 
 
 def digest(value):
@@ -66,9 +75,16 @@ def rpc(node, identity, height=None):
     if height is not None:
         request.update(method="blocks", params={"from_height": height, "limit": 1})
     payload = shlex.quote(json.dumps(request, separators=(",", ":")))
-    command = (f"printf '%s\\n' {payload} | curl -q -fsS -T - --noproxy '*' --max-time 10 "
+    command = (f"printf '%s\\n' {payload} | curl -q -fsS -T - --noproxy '*' --max-time {RPC_TIMEOUT_S} "
                f"telnet://127.0.0.1:{node['port']}")
-    reply = json.loads(ssh(node, command, identity))
+    try:
+        data = ssh(node, command, identity)
+    except subprocess.CalledProcessError as error:
+        # A keep-alive RPC can send a full JSON line and leave curl waiting for EOF.
+        if error.returncode != CURL_TIMEOUT_EXIT or not (error.stdout or b"").endswith(b"\n"):
+            raise
+        data = error.stdout
+    reply = json.loads(data)
     if (reply["version"] != RPC_VERSION or reply["id"] != request["id"]
             or reply["ok"] is not True):
         raise ValueError("invalid RPC response")
@@ -86,7 +102,8 @@ def read_status(node, args, index, *, replica=False):
             raise ValueError("unexpected revision")
         sample.update(height=natural(status["block_height"]),
                       block_id=digest(status["block_tip_hash"]),
-                      state_root=digest(status["state_root"]))
+                      state_root=digest(status["state_root"]),
+                      clock_warning=bool(status.get("clock_warning")))
         if replica:
             if type(status["replica_ready"]) is not bool:
                 raise ValueError("invalid replica readiness")
@@ -140,7 +157,7 @@ def read_events(node, identity, index, expected_node, start, end):
             count = event["transactions"]
             sample.update(transactions=None if count is None else natural(count),
                           round_ms=natural(event["round_ms"]),
-                          local_apply_ms=natural(event["round_timings_ms"]["local_apply_ms"]))
+                          local_apply_ms=duration_ms(event["round_timings_ms"]["local_apply_ms"]))
         samples.append(sample)
     return samples
 
@@ -182,6 +199,8 @@ def timing(events, count, missing):
         "nonempty_blocks": sum(bool(b["transactions"]) for b in ordered),
         "unknown_blocks": sum(b["transactions"] is None for b in ordered),
         "view_changes": len(changes), "timeout_views": len(timeouts),
+        "view_change_events": sum(s["event"] == "view_change" for s in events),
+        "timeout_votes": sum(s["event"] == "timeout_vote" for s in events),
         "unreadable_logs": missing, "samples": events,
     }
     summary = {"sample_count": len(empty) or len(ordered)}
@@ -191,7 +210,8 @@ def timing(events, count, missing):
         metrics.update(p90_ms=stats["p90"], empty_round_ms=stats)
     if count == 6 and empty:
         metrics["targets_ms"] = EMPTY_TARGET_MS
-        metrics["meets_target"] = None if missing else (
+        metrics["min_samples"] = EMPTY_MIN_SAMPLES
+        metrics["meets_target"] = None if missing or len(empty) < EMPTY_MIN_SAMPLES else (
             stats["p50"] <= EMPTY_TARGET_MS["p50_ms"] and stats["p90"] <= EMPTY_TARGET_MS["p90_ms"]
         )
         benchmark = "l1.consensus.round_empty.live6"
