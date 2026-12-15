@@ -5,17 +5,17 @@
 
 ## BLUF
 
-I checked r11 on all six validators: every running program matches the signed release build, and all six agree on the block ID and state root at 7,007, 7,015, 7,119 and 7,382. The live genesis has no compact recovery height, so the chain stops at seven active validators; I propose the nine gates below for the 25-validator payment run and would run it on a separate network. I repeated all 14 fee cases and the Cobalt commands on a second machine: sizes and minimum fees match, the NAVCoin reserve check is the clearest underpriced operation, and two Cobalt findings block 25. The first live numbers of the six validators are measured: over 382 empty rounds since the r11 roll, the median time to agree on a block is 1.86 s and the p90 is 2.60 s, with all six online and no view change. This answers sections 5 and 6.E of the [handoff of 15 December](2026-12-15___antigravity__r10_rollout_solbridge_r11_tih_multimodel_and_0730_cet_overnight_plan.md) and the meeting's action on live benchmarks. The six validators were only read; nothing live was changed and no payment was sent.
+I checked r11 on all six validators: every running program matches the signed release build, and all six agree on the block ID and state root at 7,007, 7,015, 7,119 and 7,382. The live genesis has no compact recovery height, so the chain stops at seven active validators; I propose the nine gates below for the 25-validator payment run and would run it on a separate network. I repeated all 14 fee cases and the Cobalt commands on a second machine: sizes and minimum fees match, and two Cobalt findings block 25. Counted in processor time, which the clock had hidden, the AssetOrchard swap and private exit are the most expensive operations, 1,400 to 1,700 times a plain payment, ahead of the NAVCoin reserve check, and the tested paths accept zero fee. The first live numbers of the six validators are measured: over 382 empty rounds since the r11 roll, the median time to agree on a block is 1.86 s and the p90 is 2.60 s, with all six online and no view change. This answers sections 5 and 6.E of the [handoff of 15 December](2026-12-15___antigravity__r10_rollout_solbridge_r11_tih_multimodel_and_0730_cet_overnight_plan.md) and the meeting's action on live benchmarks. The six validators were only read; nothing live was changed and no payment was sent.
 
 | # | Work | Part on the map | State | What it needs next |
 |---|---|---|---|---|
 | 1 | Live performance reader and first numbers of the six validators | `networking`; Network P0s, Live System Spec & Benchmark Coverage | measured on the six live validators; [#761](https://github.com/postfiatorg/postfiatl1v2/pull/761) merged (`212a95791`) | me: the numbers onto the map. You: the map's current code on GitHub, or a way for me to load results into it |
 | 2 | r11 check and the gate list for 25 | `release-and-ops`, `validator-service`, `consensus`; Network P0s | read and compared; gates proposed | you: the r11 records, and separate network or growing the six |
-| 3 | Fee review on a second machine | `execution-and-state` | measured; no fee value changed | you: the founder packet and the Hive import steps; agree the fee inputs |
+| 3 | Fee review on a second machine, with processor time | `execution-and-state` | measured; no fee value changed; [#767](https://github.com/postfiatorg/postfiatl1v2/pull/767) merged (`2dc207248`) | you: agree to price the proof checks first; the founder packet and the Hive import steps |
 | 4 | Cobalt review | `consensus`, `validator-service` | run again; 171 of 171 passed | you: the list behind 199 |
 | 5 | The map and the first click-through on my side | `wallet`, `wallet-proxy` | wallet 404 reproduced and fixed locally; click-through not started | you: the map at `ed941c9`, starter funds, funded FastPay rewards, a second test wallet |
-| 6 | Follow-up tests for #677 | `networking` | four of five cases in [#762](https://github.com/postfiatorg/postfiatl1v2/pull/762), merged (`d209595da`); the fifth with a small repair in [#763](https://github.com/postfiatorg/postfiatl1v2/pull/763), open, written and tested on the build server, GitHub's checks running, not for install | me: merge #762 after its checks, then #763 |
-| 7 | The port repair of #745 for the other test files | `validator-service` | [#764](https://github.com/postfiatorg/postfiatl1v2/pull/764), open, GitHub's checks running | me: merge after its checks |
+| 6 | Follow-up tests for #677 | `networking` | four of five cases in [#762](https://github.com/postfiatorg/postfiatl1v2/pull/762), merged (`d209595da`); the fifth with a small repair in [#763](https://github.com/postfiatorg/postfiatl1v2/pull/763), merged (`7cf47de5b`) | me: nothing more; #763 reaches the validators with the next release |
+| 7 | The port repair of #745 for the other test files | `validator-service` | [#764](https://github.com/postfiatorg/postfiatl1v2/pull/764), merged (`38d432b33`) | nothing more |
 
 ## Current state
 
@@ -28,6 +28,8 @@ Task: `task_6b466a8f0820ed36a3b0e89ece5f0fe1`. Pull request: [#761](https://gith
 `benchmarks/live-network/run` is a read only reader. It reads each validator's status one at a time, compares the block ID and state root at the lowest common tip, and takes the proposer round timings from each validator's loop event log (`<data_dir>/validator-loop/events.jsonl`). It takes the validator list from outside the repository, so the same reader works unchanged for 25 validators. Replica status and block sizes are optional reads. It writes one JSON line per measurement in the record shape of the benchmark rows (`benchmark_id`, `topology_profile`, `summary`, `metrics`). The row names, the profile and the targets are inputs, so the names of the system that loads the records stay outside this repository. An empty-round result needs at least 100 rounds. Offline tests: `python3 benchmarks/live-network/test_run.py` passes. The page `docs/status/live-network-performance-20261215.md` gives the distributions, limits and how to repeat the read.
 
 All six answered between 10:38:48 and 10:39:26 UTC with the same tip, 7,399, and the same block ID and state root. Over 03:52:38 to 10:38:48 UTC, 382 empty rounds: median 1.8615 s, p90 2.604 s, p99 3.553 s, maximum 5.584 s, inside the targets given for the run (median 3.0 s, p90 3.5 s); the proposer's own apply step median 108.59 ms. The median gap between blocks was 63.47 s over 379 pairs, because the network waits a minute when idle. Zero view changes and zero timeout votes. Heights 7,020 and 7,072 have no proposer timing record (they are the blocks of the two Solana re-anchors of section 6.B), so no interval crosses them. Replica lag and block growth are not in this run: I had no confirmed replica endpoint, and the block store shares one database with state and indexes.
+
+A second read at 12:41 UTC, same window start: 497 empty rounds, median 1.870 s, p90 2.536 s, p99 3.492 s, all six online, at most one block apart during the read, the same block ID and state root at 7,514, zero view changes. I have these numbers in a local preview of the map.
 
 Loading into SuperStructure: my login cannot load benchmark results, so for now the numbers are a file. A reading counts as live there only for a short time, so the useful step is the reader running from the map's side on a schedule. GitHub's `superstructure-mvp` is at `8ebd83a` of 9 December and the running map is at `ed941c9`, so I cannot wire it in or run the same map here yet.
 
@@ -89,7 +91,7 @@ My lean on where to run it: a separate network of 25. It can start with compact 
 
 ### 3. `execution-and-state`: the fee review (5.2, 6.E.4)
 
-Task: `task_64cab94b56d6f5f3e44952d2b7388afe` (together with block 4). No pull request; no fee value is changed or proposed.
+Task: `task_64cab94b56d6f5f3e44952d2b7388afe` (together with block 4). Pull request: [#767](https://github.com/postfiatorg/postfiatl1v2/pull/767), merged (`2dc207248`, the processor time in the fee benchmark). No fee value is changed or proposed.
 
 What I reviewed: the fee benchmark and baseline of [#756](https://github.com/postfiatorg/postfiatl1v2/pull/756) (`23b8e39a4`), run at main `e365836f6` (same benchmark code). Second machine: Linux 7.0.0-44-generic, AMD EPYC-Genoa under KVM, 16 logical CPUs, rustc 1.95.0, nothing else heavy running (checked before and during the run). The runner uses eight Rayon workers, one test thread, locked release builds with `new-devnet-accounts` and `PFT_TEST_ROOT_ACCOUNTS=1` for execution, default features for the node.
 
@@ -134,16 +136,45 @@ Flagged fees, the clearest first:
 - AssetOrchard exit: a costly exit proof check, while the recorded state grows by only 67 bytes.
 - Signed governance amendment: adds 23,160 bytes with no relay fee. I would limit signed batches separately, because ordinary senders cannot authorise them.
 
+#### Processor time
+
+The clock hides work that several threads share, and the runner uses eight. [#767](https://github.com/postfiatorg/postfiatl1v2/pull/767) also records the processor time of the whole process for each sample. I ran all 14 cases twice more on the same machine, with eight workers and with one. Times are medians in milliseconds; work divides the processor median by the plain payment's in the same run. All floors, payload sizes and state changes match the earlier runs.
+
+| Operation | Clock ms, 8 | CPU ms, 8 | Clock ms, 1 | CPU ms, 1 | Work vs plain by CPU, 8 / 1 | Floor |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AssetOrchard private exit v3 | 77.281 | 382.565 | 361.736 | 361.691 | 1,715.28× / 1,417.27× | 0 |
+| AssetOrchard swap v5 | 81.339 | 381.113 | 391.611 | 391.515 | 1,708.77× / 1,534.13× | 0 |
+| NAVCoin reserve submission | 330.488 | 330.429 | 324.046 | 324.039 | 1,481.52× / 1,269.73× | 37 |
+| Orchard native action | 20.139 | 87.188 | 62.560 | 62.565 | 390.92× / 245.16× | 0 |
+| FastSwap settlement | 15.062 | 5.806 | 21.670 | 11.290 | 26.03× / 44.24× | 2 |
+| Root payment | 1.738 | 1.748 | 1.757 | 1.766 | 7.84× / 6.92× | 266 |
+| FastPay certificate | 1.556 | 1.563 | 1.516 | 1.521 | 7.01× / 5.96× | 35 |
+| Signed governance amendment | 1.517 | 1.521 | 1.546 | 1.551 | 6.82× / 6.08× | 0 |
+| FastPay unwrap | 1.427 | 1.432 | 1.356 | 1.361 | 6.42× / 5.33× | 28 |
+| NAVCoin mint | 0.683 | 0.694 | 0.703 | 0.714 | 3.11× / 2.80× | 23 |
+| NFT mint | 0.677 | 0.688 | 0.619 | 0.630 | 3.08× / 2.47× | 32 |
+| Everyday payment (ML-DSA-87) | 0.315 | 0.319 | 0.305 | 0.310 | 1.43× / 1.21× | 30 |
+| NFT offer acceptance | 0.238 | 0.242 | 0.239 | 0.243 | 1.09× / 0.95× | 22 |
+| Plain payment (ML-DSA-65) | 0.219 | 0.223 | 0.251 | 0.255 | 1.00× / 1.00× | 22 |
+
+- The two AssetOrchard checks move ahead of the NAVCoin reserve check in both runs. With eight workers the private exit takes 77 ms on the clock and 383 ms of processor time. I would budget and price these proof checks first.
+- With one worker the clock and the processor agree within 1.8% in 13 of 14 cases. FastSwap is the exception, because it waits for local storage.
+- For native Orchard I would use the one-worker value; with eight workers the process used 39% more processor time, part of it possibly waiting threads.
+- One verdict changes: the everyday payment moves from Fair to a repeat, at 1.21 to 1.43 times the work for 1.36 times the fee.
+- A thread that starts and ends between two readings can be missed, and waiting threads count as work.
+
+#### Limits
+
 What these measurements cannot show:
 
-- Each run times verification and application on one machine by the clock. It gives no CPU time per transaction. FastSwap includes storage and signing.
+- Each run covers verification and application on one machine. The first table is clock time, the second adds processor time. FastSwap includes storage and signing.
 - Each case starts from small reset data with three warm-ups and 40 successes; the median is sample 20 and p95 is sample 38.
 - FastPay uses the legacy profile and signs 100 atoms in both cases; the 35 and 28 floors are calculated. The plain and everyday cases sign 1,000 each and root signs 5,000.
 - Native Orchard starts from an empty tree with zero value and a real proof. The two asset cases use funded notes, and the swap skips price and governance checks.
 - Payload excludes the block's own wrapping. State size excludes history, indexes and actual disk writes; FastSwap uses CBOR and the others JSON.
-- Neither run measures sustained traffic, confirmation delay across regions or growth over time.
+- No run measures sustained traffic, confirmation delay across regions or growth over time.
 
-On the Hive points of 6.E.4: median ratios as starting weights, agreed, keeping the range across machines and measuring CPU separately before setting prices. p95 for block budgets, agreed for a first check, but full mixed blocks under load must be tested first, because adding single p95 times does not give a block p95. Separate rates for payload bytes and positive retained state, agreed, after measuring retention. Fixed fee inputs and one activation height, agreed: transaction type, signature and proof counts, exact byte encoding and state changes from the same parent, switched at one block height so every validator replays the same fee without a clock.
+On the Hive points of 6.E.4: median ratios as starting weights, agreed, taken from processor time and not from the clock, keeping the range across machines. p95 for block budgets, agreed for a first check, but full mixed blocks under load must be tested first, because adding single p95 times does not give a block p95. Separate rates for payload bytes and positive retained state, agreed, after measuring retention. Fixed fee inputs and one activation height, agreed: transaction type, signature and proof counts, exact byte encoding and state changes from the same parent, switched at one block height so every validator replays the same fee without a clock.
 
 Evidence packet: the team export at `e365836f6` matched its own SHA-256 (`5727b34b2ae2531037514d4242b5a4e8eb05391770222cef691d3d10b25c40db`); it covers readiness and has no raw fee samples. I could not verify the frozen founder JSON at `95e4ca606` (expected `cc3cde658eac3f149d149767733bb794b9fb7304f19d8deb958850c910f03e2f`); I need that file and the Hive import steps and destination. Nothing was imported.
 
@@ -193,7 +224,7 @@ The five cases that the review of #677 left without a test: a resend into a fill
 
 Four cases are in #762: the resend, the socket signer eviction, both start checks through the real start path, and a late vote carried into the next block over one session between four validators. Each test failed once with its guarded line switched off. 18 block-clock tests and 33 transport tests pass on the build server.
 
-The fifth case could not be tested as it was. When another writer really held the store at the first peer check of a request, the validator sent the busy reply and then closed the session, so the next request had to reconnect. No vote is lost by it. #763 keeps the session open in that case; an identity mismatch or any other error at that check still closes it, and nothing on the wire changes. Its test holds the receiver's store busy for the second of three requests and fails without the change. #763 is open, written and tested on the build server, GitHub's checks running, not for install; until its checks are back it is not for install.
+The fifth case could not be tested as it was. When another writer really held the store at the first peer check of a request, the validator sent the busy reply and then closed the session, so the next request had to reconnect. No vote is lost by it. #763 keeps the session open in that case; an identity mismatch or any other error at that check still closes it, and nothing on the wire changes. Its test holds the receiver's store busy for the second of three requests and fails without the change. #763 is merged (`7cf47de5b`). It is not in r11 and reaches the validators with the next release.
 
 ### 7. `validator-service`: the port repair of #745 for the remaining test files
 
@@ -201,7 +232,7 @@ Task: none. Pull request: [#764](https://github.com/postfiatorg/postfiatl1v2/pul
 
 #745 kept the crash-restart tests from failing with "Address already in use" by taking their ports from a pool below the system's range for outgoing connections. The same kind of failure hit `b23_facility_offer_finality` on main on 13 December (rpc port 37176). #764 gives the rule to the other tests that release a port before a service binds it: 17 test files now share one helper, `crates/node/tests/common/ports.rs` (pool 20,000 to 32,767, a start slot per process, a guard socket per block of 16 ports). Tests that keep their listener, or connect to a closed port on purpose, are unchanged.
 
-Checked on the build server: the six b23 tests three times, the five active crash-recovery tests and the other changed targets pass; 12 processes forced onto the same start slot got 1,128 distinct ports below 32,768; fmt, clippy and the test split check pass. Not run: GitHub's checks at the time of writing, and the ignored tests. One ignored AtomicSwap test fails the same way on the unchanged file; I did not look into it.
+Checked on the build server: the six b23 tests three times, the five active crash-recovery tests and the other changed targets pass; 12 processes forced onto the same start slot got 1,128 distinct ports below 32,768; fmt, clippy and the test split check pass, and GitHub's checks are green. Not run: the ignored tests. One ignored AtomicSwap test fails the same way on the unchanged file; I did not look into it.
 
 ### The USDC round trip (6.E.2)
 
@@ -213,15 +244,13 @@ Mine, in order:
 
 1. The live numbers onto the map, once its current code is on GitHub or I have a way to load results; until then the numbers are a file.
 2. The first rows of the gate list on a separate network of 25, once you agree.
-3. Merge #762 when its checks are back, then #763 with main merged in and one more check round.
-4. Merge #764 (the port repair for the other test files) when its checks are back.
-5. The test for a repeated confirmation promised on #688.
-6. The #604 follow-ups.
+3. The test for a repeated confirmation promised on #688.
+4. The #604 follow-ups.
 
 Yours, each with the date first asked:
 
 - A separate network of 25, or growing the live six to 25? My lean: separate (15 December). It decides how gates 2 and 7 run.
-- Price the NAVCoin reserve check apart from minting? My lean: yes (15 December).
+- Price the proof checks first: the AssetOrchard swap and private exit, and the NAVCoin reserve check apart from minting? My lean: yes (15 December).
 - The r11 records for the repository: the signed admission record, the replay output and the per-validator roll records (15 December). Gate 1 waits for them.
 - The map's current code on GitHub (`ed941c9`), or a way for me to load results into it (14 December). The live numbers wait for it.
 - For the click-through: starter funds, FastPay rewards enabled and funded, a second test wallet (15 December).
@@ -238,6 +267,8 @@ Yours, each with the date first asked:
 - Cobalt: [#753](https://github.com/postfiatorg/postfiatl1v2/pull/753), `docs/status/cobalt-bft-fault-tolerance-20261215.md`.
 - Live numbers: branch `live-network-benchmark`, `benchmarks/live-network/run`, `docs/status/live-network-performance-20261215.md`, pull request [#761](https://github.com/postfiatorg/postfiatl1v2/pull/761).
 - Follow-ups: [#762](https://github.com/postfiatorg/postfiatl1v2/pull/762), [#763](https://github.com/postfiatorg/postfiatl1v2/pull/763), [#764](https://github.com/postfiatorg/postfiatl1v2/pull/764).
+- Processor time: [#767](https://github.com/postfiatorg/postfiatl1v2/pull/767), `benchmarks/fee-sizing/processor-time-20261215.jsonl`.
+- Map: [#766](https://github.com/postfiatorg/postfiatl1v2/pull/766).
 - Wallet: `wallet-proxy/server.js`, `wallet-web`.
 - Priority page: "Network P0s", "Live System Spec & Benchmark Coverage".
 
@@ -245,16 +276,17 @@ Yours, each with the date first asked:
 
 - The two read replicas (no confirmed endpoint); the signed r11 admission record, the raw replay output and the roll records; why validators 0 and 4 started after the roll window.
 - The live numbers: replica lag, block growth per block or per day, payment times, continuous availability, 25 validators; whether the map's importer accepts the reader's file.
-- Fees: CPU time per operation, full block size, disk growth, sustained load; the founder packet; nothing imported into Hive.
+- Fees: full block size, disk growth, sustained load; the founder packet; nothing imported into Hive.
 - Cobalt: 28 of the reported 199 tests; an actual roster change; recovery across a network; a full archive replay.
 - The click-through: not run; the original host of the wallet 404; the map at `ed941c9`.
 - No fault test, load test or membership change on the live network.
 
 ## On the map
 
-Checked on the live map on 15 December at 12:20 UTC, before this handoff was merged:
+Checked on the live map on 15 December at 14:01 UTC, before this handoff was merged:
 
-- #761 shows with its task but under no part, because no part claims the folder `benchmarks/live-network/` yet. One line in the networking manifest on the branch `superstructure/manifests` ties it; I can add it if you agree.
-- #762 and #763 show under `validator-service` and `networking`, and #764 under `validator-service`, `fastpay` and `fastswap` (its test files). They have no task, as said above.
-- The three tasks show without a part. The r11 check and the two reviews changed no code, and a handoff belongs to no part; the task of #761 follows its pull request.
-- The earlier pull requests named here show with their parts. #660 is older than the map's feed of its last 500 items.
+- The live performance work shows under `networking` through its task. #761 itself still shows under no part: #766, merged into `superstructure/manifests` at 12:28 UTC (`d3756e655`), adds `benchmarks/live-network` to the networking component, and the live map had not picked it up at that time.
+- #762 and #763 show under `validator-service` and `networking`, and #764 under `validator-service`, `fastpay` and `fastswap` (its test files). They have no task, as said above. The map still shows #763, #764 and #766 as open; all three are merged.
+- #767 was merged minutes before this check and is not on the map yet.
+- The tasks of the r11 check and of the two reviews show without a part: their result is this handoff, and a handoff belongs to no part.
+- On `superstructure/manifests` two checks fail with or without #766: `docs/handoffs/index.md` is stale there, and `crates/types/src/consensus_v2_types.rs` does not match the hash its proof inventory expects. The versions on main match.

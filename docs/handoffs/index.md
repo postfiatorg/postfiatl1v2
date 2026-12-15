@@ -17,8 +17,8 @@ The filename and content rules are in the [handoff standard](https://github.com/
 
 | Date | Operator | Handoff |
 | --- | --- | --- |
-| 2026-12-15 | `dravlic` | [r11 checked on all six, gates for 25, fee and Cobalt review, and live round times](2026-12-15___dravlic__r11_checked_on_six_gates_for_25_fee_and_cobalt_review_and_live_round_times.md) |
 | 2026-12-15 | `antigravity` | [Post Fiat L1 & SuperStructure — Engineering Handoff (Dec 15, 2026) & Overnight Execution Plan (07:30 CET Cutoff)](2026-12-15___antigravity__r10_rollout_solbridge_r11_tih_multimodel_and_0730_cet_overnight_plan.md) |
+| 2026-12-15 | `dravlic` | [r11 checked on all six, gates for 25, fee and Cobalt review, and live round times](2026-12-15___dravlic__r11_checked_on_six_gates_for_25_fee_and_cobalt_review_and_live_round_times.md) |
 | 2026-12-14 | `antigravity` | [Post Fiat L1 & SuperStructure — 3-Day Engineering Handoff (Dec 11–14, 2026) & Overnight Iteration Plan (07:00 CET Cutoff)](2026-12-14___antigravity__three_day_l1_hardening_superstructure_4pillar_and_0700_cet_overnight_plan.md) |
 | 2026-12-14 | `dravlic` | [r10 roll answer, crash-test port repair, and the wallet check](2026-12-14___dravlic__r10_roll_answer_crash_test_port_repair_and_wallet_check.md) |
 | 2026-12-12 | `antigravity` | [Post Fiat L1 Overnight Hardening, Speedup & Conformance Sprint Report (2026-12-12)](2026-12-12___antigravity__overnight_hardening_speedup_conformance_sprint.md) |
