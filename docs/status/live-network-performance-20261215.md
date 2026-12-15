@@ -18,20 +18,25 @@ From heights 7,016 through 7,399, validators 0–5 logged 63, 64, 64, 64, 63 and
 
 Timestamps increased in height order and no validator reported a clock warning. This checks ordering only. Intervals use adjacent heights and skip both gaps. The reader uses the ordinary median and nearest-rank p90 and p99.
 
-**Unmeasured.** The client's probe tracks replica lag. Neither replica had a confirmed endpoint for this read. No verified byte tool was available and the active database combines blocks, state and indexes, so its size cannot give bytes per block or per day. This snapshot does not measure continuous uptime, payment confirmation or performance with 25 validators. No payment was sent.
+**Unmeasured.** Neither replica had a confirmed endpoint for this read. No verified byte tool was available and the active database combines blocks, state and indexes, so its size cannot give bytes per block or per day. This snapshot does not measure continuous uptime, payment confirmation or performance with 25 validators. No payment was sent.
 
 ## Reproduce the read
 
 `benchmarks/live-network/baseline-20261215.jsonl` contains the status and timing records with samples indexed by inventory position. Run `python3 benchmarks/live-network/test_run.py` for offline tests.
 
-For an authorized scan, pipe a private JSON inventory to stdin. Each entry in `validators` needs `ssh` (user and destination), `port` (local RPC port) and `data_dir` (absolute path). Optional `replicas` entries need only `ssh` and `port`. Use known SSH hosts and read-only access. Set the start time, release, revision and topology for the deployment.
+For an authorized scan, pipe a private JSON inventory to stdin. Each entry in `validators` needs `ssh` (user and destination), `port` (local RPC port) and `data_dir` (absolute path). Optional `replicas` entries need only `ssh` and `port`. Use known SSH hosts and read-only access. Set the start time, release and revision for the deployment. Supply the profile and row names expected by the system that loads the records. The example uses the targets from this run.
 
 ```sh
 benchmarks/live-network/run --inventory - --identity "$IDENTITY" \
   --since 2026-12-15T03:52:38Z --release pq-testnet-1-r11 \
-  --commit 4a05d74e6 --profile live-wan-6v-3c > observation.jsonl
+  --commit 4a05d74e6 --profile "$PROFILE" \
+  --validators-id "$VALIDATORS_ID" --rounds-id "$ROUNDS_ID" \
+  --replica-lag-id "$REPLICA_LAG_ID" --round-targets-ms 3000,3500 \
+  --min-validators-up 5 --max-height-skew 2 > observation.jsonl
 ```
+
+The default row names are `validators-online`, `empty-round-time` and `replica-lag`. The profile defaults to `six-validators` for six validators and uses the count otherwise, for example `25-validators`. Omit target options to record measurements without judging them. Use `--max-replica-lag` to set a limit in blocks when reading replicas.
 
 The reader visits one machine at a time and compares the lowest responding tip across validators. Only zero-transaction rounds count toward the target. Other distributions include all observed proposer blocks. The reader reports both raw event counts and distinct height/view pairs for view changes and timeout votes.
 
-For a compatible file-based store, `block_byte_account` on the first validator can name an installed, verified read-only `scripts/block-byte-account`. It samples up to ten records and estimates daily growth at the observed block rate, excluding batches, indexes and file overhead. For 25 validators, change the inventory and topology profile. The six-validator round ID and targets apply only to six validators.
+For a compatible file-based store, `block_byte_account` on the first validator can name an installed, verified read-only `scripts/block-byte-account`. It samples up to ten records and estimates daily growth at the observed block rate, excluding batches, indexes and file overhead. For 25 validators, change the inventory and use the names and targets for that deployment.

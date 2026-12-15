@@ -18,10 +18,13 @@ from pathlib import PurePosixPath
 RPC_VERSION = "postfiat-local-rpc-v1"
 LOG_SCHEMA = "postfiat-validator-loop-event-v1"
 EVENTS = ("block", "view_change", "timeout_vote")
-EMPTY_TARGET_MS = {"p50_ms": 3000, "p90_ms": 3500}
+DEFAULT_VALIDATORS_ID = "validators-online"
+DEFAULT_ROUNDS_ID = "empty-round-time"
+DEFAULT_PROFILE = "six-validators"
+REPLICA_LAG_METRIC = "replica_lag"
+DEFAULT_REPLICA_LAG_ID = REPLICA_LAG_METRIC.replace("_", "-")
+LAG_FIELD = f"{REPLICA_LAG_METRIC}_blocks"
 EMPTY_MIN_SAMPLES = 100
-HEALTH_TARGET = {"validators_up_min": 5, "height_skew_blocks_max": 2}
-LAG_TARGET = {"replica_lag_blocks_max": 2}
 SIZE_SAMPLE_LIMIT = 10
 DAY_MS = 86_400_000
 SSH_TIMEOUT_S = 30
@@ -44,6 +47,15 @@ def natural(value):
     if type(value) is not int or value < 0:
         raise ValueError("expected a nonnegative integer")
     return value
+
+
+def nonnegative_int(value):
+    return natural(int(value))
+
+
+def round_targets(value):
+    median, p90 = map(nonnegative_int, value.split(","))
+    return {"p50_ms": median, "p90_ms": p90}
 
 
 def duration_ms(value):
@@ -107,8 +119,8 @@ def read_status(node, args, index, *, replica=False):
         if replica:
             if type(status["replica_ready"]) is not bool:
                 raise ValueError("invalid replica readiness")
-            sample.update(replica_ready=status["replica_ready"],
-                          replica_lag_blocks=natural(status["replica_lag_blocks"]))
+            sample["replica_ready"] = status["replica_ready"]
+            sample[LAG_FIELD] = natural(status[LAG_FIELD])
         elif status.get("node_role") == "rpc_follower":
             raise ValueError("expected validator")
         return sample, (status["node_id"], digest(status["genesis_hash"]),
@@ -174,7 +186,7 @@ def distribution(values):
             "p90": percentile(ordered, 90), "p99": percentile(ordered, 99), "max": ordered[-1]}
 
 
-def timing(events, count, missing):
+def timing(events, missing, args):
     blocks = {}
     changes = set()
     timeouts = set()
@@ -208,15 +220,14 @@ def timing(events, count, missing):
         stats = distribution(empty)
         summary["p50_ms"] = stats["p50"]
         metrics.update(p90_ms=stats["p90"], empty_round_ms=stats)
-    if count == 6 and empty:
-        metrics["targets_ms"] = EMPTY_TARGET_MS
+    targets = args.round_targets_ms
+    if empty and targets:
+        metrics["targets_ms"] = targets
         metrics["min_samples"] = EMPTY_MIN_SAMPLES
         metrics["meets_target"] = None if missing or len(empty) < EMPTY_MIN_SAMPLES else (
-            stats["p50"] <= EMPTY_TARGET_MS["p50_ms"] and stats["p90"] <= EMPTY_TARGET_MS["p90_ms"]
+            stats["p50"] <= targets["p50_ms"] and stats["p90"] <= targets["p90_ms"]
         )
-        benchmark = "l1.consensus.round_empty.live6"
-    else:
-        benchmark = None
+    benchmark = args.rounds_id if empty else None
     return benchmark, summary, metrics, ordered
 
 
@@ -257,6 +268,7 @@ def collect(config, args):
     count = len(validators)
     if not count:
         raise ValueError("empty validator list")
+    profile = args.profile or (DEFAULT_PROFILE if count == 6 else f"{count}-validators")
     endpoints = set()
     for node in validators + replicas:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*", node["ssh"]):
@@ -281,7 +293,7 @@ def collect(config, args):
     def add(benchmark, summary, metrics, since, until):
         metrics.update(window={"start": utc(since), "end": utc(until)}, validator_count=count)
         rows.append(dict(benchmark_id=benchmark, commit_sha=args.commit, release_tag=args.release,
-                         topology_profile=args.profile, measured_at=utc(until), summary=summary,
+                         topology_profile=profile, measured_at=utc(until), summary=summary,
                          metrics=metrics, triggered_by="cli", is_rehearsal=False))
 
     samples = []
@@ -306,16 +318,16 @@ def collect(config, args):
         if info and info[1] == genesis:
             replica_samples.append(sample)
     if replica_samples:
-        worst = max(s["replica_lag_blocks"] for s in replica_samples)
-        lag = {"replica_lag_blocks": worst, "replica_count": len(replicas),
+        worst = max(s[LAG_FIELD] for s in replica_samples)
+        lag = {LAG_FIELD: worst, "replica_count": len(replicas),
                "replica_ready": (len(replica_samples) == len(replicas)
                                  and all(s["replica_ready"] for s in replica_samples)),
                "samples": replica_samples}
-        if count == 6:
-            lag.update(targets=LAG_TARGET, meets_target=(
-                worst <= LAG_TARGET["replica_lag_blocks_max"] if len(replica_samples) == 2 else None
+        if args.max_replica_lag is not None:
+            lag.update(targets={f"{LAG_FIELD}_max": args.max_replica_lag}, meets_target=(
+                worst <= args.max_replica_lag if len(replica_samples) == len(replicas) else None
             ))
-        add("l1.replica.lag_blocks", {"sample_count": len(replica_samples)}, lag, start, now_ms())
+        add(args.replica_lag_id, {"sample_count": len(replica_samples)}, lag, start, now_ms())
     common = min(heights, default=None)
     points = []
     for node, sample in zip(validators, samples):
@@ -337,11 +349,17 @@ def collect(config, args):
               "compared": len(points), "block_id_match": id_match, "state_root_match": root_match,
               "agree": False if False in (id_match, root_match) else id_match and root_match,
               "samples": samples}
-    if count == 6:
-        health.update(targets=HEALTH_TARGET, meets_target=(
-            online >= HEALTH_TARGET["validators_up_min"] and skew <= HEALTH_TARGET["height_skew_blocks_max"]
-        ))
-    add("l1.live.validators", {"sample_count": count, "success_rate": online / count},
+    targets = {}
+    meets_target = True
+    if args.min_validators_up is not None:
+        targets["validators_up_min"] = args.min_validators_up
+        meets_target = online >= args.min_validators_up
+    if args.max_height_skew is not None:
+        targets["height_skew_blocks_max"] = args.max_height_skew
+        meets_target = meets_target and skew is not None and skew <= args.max_height_skew
+    if targets:
+        health.update(targets=targets, meets_target=meets_target)
+    add(args.validators_id, {"sample_count": count, "success_rate": online / count},
         health, start, now_ms())
 
     events, missing = [], []
@@ -354,7 +372,7 @@ def collect(config, args):
         except READ_ERRORS:
             missing.append(i)
             print(f"Event log unavailable or invalid for input {i}", file=sys.stderr)
-    benchmark, summary, metrics, blocks = timing(events, count, missing)
+    benchmark, summary, metrics, blocks = timing(events, missing, args)
     if events:
         metrics["metric"] = "proposer_timing"
         add(benchmark, summary, metrics, args.since, start)
@@ -369,7 +387,7 @@ def collect(config, args):
     return rows
 
 
-def main():
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", required=True,
                         help="private JSON inventory or - for stdin")
@@ -377,7 +395,19 @@ def main():
     parser.add_argument("--since", required=True, help="inclusive start in UTC, ending in Z")
     parser.add_argument("--release", required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--profile", required=True, help="topology profile for this validator set")
+    parser.add_argument("--profile", help="topology profile for this validator set")
+    parser.add_argument("--validators-id", default=DEFAULT_VALIDATORS_ID)
+    parser.add_argument("--rounds-id", default=DEFAULT_ROUNDS_ID)
+    parser.add_argument("--replica-lag-id", default=DEFAULT_REPLICA_LAG_ID)
+    parser.add_argument("--round-targets-ms", type=round_targets, metavar="MEDIAN,P90")
+    parser.add_argument("--min-validators-up", type=nonnegative_int)
+    parser.add_argument("--max-height-skew", type=nonnegative_int)
+    parser.add_argument("--max-replica-lag", type=nonnegative_int)
+    return parser
+
+
+def main():
+    parser = argument_parser()
     args = parser.parse_args()
     try:
         if not args.since.endswith("Z") or not re.fullmatch("[0-9a-f]{7,40}", args.commit):
