@@ -5,10 +5,13 @@
 //! key lives only in the signer's directory, so readiness reports the shared
 //! user and no key copy in rpc-serve's data directory.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +22,7 @@ use postfiat_node::{
     NodeOptions, TopologyConsensusV2Options, VALIDATOR_KEYS_FILE,
 };
 
+const TRANSPORT_OFFSET: u16 = 20;
 const CHAIN_ID: &str = "validator-signer-two-user-units-test";
 const RELEASE: &str = "release-two-user-1";
 
@@ -107,21 +111,6 @@ fn require_temp_dir_custody_safe() {
     );
 }
 
-/// A port `p` with `p` (validator-0's RPC) and `p + 20` (its transport port)
-/// both free when probed, at most five tries. Another process can still take
-/// one before the child binds; the child then exits and `wait_for` fails with
-/// its log line.
-fn free_port_pair() -> u16 {
-    for _ in 0..5 {
-        let first = TcpListener::bind(("127.0.0.1", 0)).expect("probe port");
-        let port = first.local_addr().expect("port").port();
-        if port < u16::MAX - 20 && TcpListener::bind(("127.0.0.1", port + 20)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port pair on loopback after five tries");
-}
-
 /// The unit's `ExecStart=` arguments with the packet's paths mapped onto the
 /// test root, and its `EnvironmentFile=` read and mapped the same way.
 fn exec_start(unit: &str, map: &[(String, String)]) -> Vec<String> {
@@ -199,12 +188,12 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
     })
     .expect("status");
 
-    let port = free_port_pair();
+    let port = ports::free_base_port(TRANSPORT_OFFSET + 1);
     let topology = root.join("inputs/topology.json");
     write_consensus_v2_topology(TopologyConsensusV2Options {
         chain_id: CHAIN_ID.to_string(),
         validators: 6,
-        base_port: port.saturating_add(20),
+        base_port: port + TRANSPORT_OFFSET,
         rpc_base_port: Some(port),
         hosts: Some(vec!["127.0.0.1".to_string(); 6]),
         output_file: topology.clone(),

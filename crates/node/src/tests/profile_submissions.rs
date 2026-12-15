@@ -9,7 +9,7 @@ use postfiat_types::{
 };
 use std::{
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -17,9 +17,7 @@ use std::{
 fn with_rpc_server<T>(dir: &Path, requests: usize, call: impl FnOnce(u16) -> T) -> T {
     let exe = std::env::var_os("POSTFIAT_PROFILE_TEST_NODE")
         .expect("set POSTFIAT_PROFILE_TEST_NODE to the profile postfiat-node binary");
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = crate::tests::ports::free_base_port(1);
     let ready = dir.join(format!("ready-{port}.json"));
     let mut server = Command::new(exe)
         .args([

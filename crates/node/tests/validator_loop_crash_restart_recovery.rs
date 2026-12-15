@@ -15,7 +15,7 @@ mod local_chain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -52,15 +52,7 @@ use serde_json::{json, Value};
 const VALIDATORS: usize = 4;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-// Cluster ports must stay below the kernel's ephemeral range (Linux default
-// 32768-60999). While a validator is down, any outgoing connection on the host
-// may take its port as a source port and hold it (also in TIME_WAIT), so the
-// restarted node fails to bind with "Address already in use".
-const PORT_POOL_START: u16 = 20_000;
-const PORT_POOL_END: u16 = 32_768;
-
 static ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
-static PORT_ALLOC_LOCK: Mutex<u16> = Mutex::new(0);
 // Hold the lock across every phase, including cluster restarts and signer-only
 // recovery, so the real processes don't compete for CPU on small CI runners.
 static CRASH_RECOVERY_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -79,33 +71,6 @@ fn short_unique_root(tag: &str) -> PathBuf {
         .as_nanos()
         % 1_000_000;
     signer_safe_temp_dir().join(format!("pf-{tag}-{}-{seq}-{nanos}", std::process::id()))
-}
-
-/// Allocates `2 * validators` contiguous free loopback ports under a process-wide
-/// mutex so parallel tests in the same binary never collide.
-fn alloc_disjoint_base_port(validators: usize) -> u16 {
-    let span = u16::try_from(validators * 2).expect("port span");
-    let step = span.max(16);
-    let mut cursor = PORT_ALLOC_LOCK.lock().expect("port alloc lock");
-    let slots = u32::from((PORT_POOL_END - PORT_POOL_START) / step);
-    if *cursor == 0 {
-        let slot = u16::try_from(std::process::id() % slots).expect("port slot");
-        *cursor = PORT_POOL_START + slot * step;
-    }
-    for _ in 0..500 {
-        if *cursor < PORT_POOL_START || cursor.saturating_add(span) > PORT_POOL_END {
-            *cursor = PORT_POOL_START;
-        }
-        let candidate = *cursor;
-        *cursor = cursor.saturating_add(step);
-        let listeners = (0..span)
-            .map(|offset| TcpListener::bind(("127.0.0.1", candidate + offset)))
-            .collect::<Result<Vec<_>, _>>();
-        if listeners.is_ok() {
-            return candidate;
-        }
-    }
-    panic!("failed to allocate {span} contiguous loopback ports");
 }
 
 fn run_cli_json(args: &[&str]) -> Value {
@@ -280,7 +245,7 @@ impl CrashCluster {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod signer");
         }
 
-        let base_port = alloc_disjoint_base_port(VALIDATORS);
+        let base_port = local_chain::free_base_port(VALIDATORS as u32);
         let topology = root.join("topology.json");
         let topo_out = run_cli_json(&[
             "topology-consensus-v2",

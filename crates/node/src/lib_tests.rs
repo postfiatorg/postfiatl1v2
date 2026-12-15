@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    #[path = "../../tests/common/ports.rs"]
+    mod ports;
     #[path = "../../../../benchmarks/fee-sizing/measure.rs"]
     pub(crate) mod fee_measure;
     mod empirical_fee;
