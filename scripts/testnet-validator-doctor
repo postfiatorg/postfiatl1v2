@@ -143,6 +143,14 @@ def run_command(
     }
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout).strip()
+        # On a failed command postfiat-node prints `error: ...`, then its whole
+        # usage text (a `usage:` line and about 70 KB), then sometimes a second
+        # `error: ...` line (crates/node/src/main_parts/cli_dispatch.rs). Keep
+        # the error lines, not the tail of the usage text.
+        before, usage_line, usage = message.rpartition("\nusage:\n")
+        if usage_line:
+            closing = [line for line in usage.splitlines() if line.startswith("error: ")]
+            message = "\n".join([before.rstrip(), *closing])
         result["error"] = redact_text(message[-1000:] if message else "command failed")
     return result
 
