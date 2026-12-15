@@ -164,6 +164,21 @@ contract ExitExecutorV1Test {
         _exec(eoa).execute(calls, 0, deadline, sig);
     }
 
+    function testEdgeDeadlineIsInclusive() public {
+        uint256 amount = 1 ether;
+        ExitExecutorV1.Call[] memory calls = _lighterBatch(amount);
+        uint256 deadline = block.timestamp + 10;
+        uint256 nonceBefore = _exec(eoa).nonce();
+        bytes memory sig = _sign(PK, calls, nonceBefore, deadline);
+
+        vm.warp(deadline);
+        vm.prank(relayer);
+        _exec(eoa).execute(calls, nonceBefore, deadline, sig);
+
+        require(venue.credited(eoa) == amount, "wrong credit at deadline");
+        require(_exec(eoa).nonce() == nonceBefore + 1, "nonce did not advance once");
+    }
+
     function test_expired_rejected() public {
         ExitExecutorV1.Call[] memory calls = _lighterBatch(1 ether);
         uint256 deadline = block.timestamp + 10;

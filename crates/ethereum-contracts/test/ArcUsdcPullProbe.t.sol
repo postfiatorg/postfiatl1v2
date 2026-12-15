@@ -37,7 +37,23 @@ contract MockArcUsdc {
     }
 }
 
+contract ShortDeliveryUsdc {
+    uint8 public constant decimals = 6;
+    mapping(address => uint256) public balanceOf;
+
+    constructor(uint256 supply) {
+        balanceOf[msg.sender] = supply;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount - 1; // Burn one unit as a transfer fee.
+        return true;
+    }
+}
+
 interface VmArcUsdcPullProbe {
+    function expectRevert(bytes calldata revertData) external;
     function expectEmit(bool checkTopic1, bool checkTopic2, bool checkTopic3, bool checkData, address emitter) external;
 }
 
@@ -97,6 +113,17 @@ contract ArcUsdcPullProbeTest {
         require(token.balanceOf(address(this)) == 600_000, "sender balance mismatch");
         require(token.balanceOf(address(probe)) == amount, "probe balance mismatch");
         require(token.allowance(address(this), address(probe)) == 0, "allowance not consumed");
+    }
+
+    function testEdgeFeeOnTransferRejected() public {
+        uint256 amount = 1_000_000;
+        ShortDeliveryUsdc shortToken = new ShortDeliveryUsdc(amount);
+
+        vm.expectRevert(abi.encodeWithSelector(ArcUsdcPullProbe.BalanceDeltaMismatch.selector, amount, amount - 1));
+        probe.pull(address(shortToken), amount);
+
+        require(shortToken.balanceOf(address(this)) == amount, "sender debit persisted");
+        require(shortToken.balanceOf(address(probe)) == 0, "short credit persisted");
     }
 
     function testPullRejectsWithoutAllowance() public {

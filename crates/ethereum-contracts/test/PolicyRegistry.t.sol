@@ -87,6 +87,32 @@ contract PolicyRegistryTest {
         );
     }
 
+    function testEdgeParameterPinIsPerVenue() public {
+        bytes32 second_venue_id = bytes32(uint256(0x3a));
+        _registerPolicy(10, 0);
+        registry.registerPolicy(
+            PROGRAM_ID, POLICY_HASH, OTHER_PARAMETER_HASH, second_venue_id, POOL_CONFIG_HASH, HOOK_CODE_HASH, 10, 0
+        );
+
+        bytes32 first_key =
+            registry.parameterIdentityForFields(PROGRAM_ID, POLICY_HASH, VENUE_ID, POOL_CONFIG_HASH, HOOK_CODE_HASH);
+        bytes32 second_key = registry.parameterIdentityForFields(
+            PROGRAM_ID, POLICY_HASH, second_venue_id, POOL_CONFIG_HASH, HOOK_CODE_HASH
+        );
+        try registry.registerPolicy(
+            PROGRAM_ID, POLICY_HASH, OTHER_PARAMETER_HASH, VENUE_ID, POOL_CONFIG_HASH, HOOK_CODE_HASH, 10, 0
+        ) {
+            revert("first venue accepted a different parameter hash");
+        } catch (bytes memory reason) {
+            bytes memory expected = abi.encodeWithSelector(
+                PolicyRegistry.ParameterHashChanged.selector, first_key, PARAMETER_HASH, OTHER_PARAMETER_HASH
+            );
+            _assertEq(keccak256(reason), keccak256(expected), "wrong parameter change error");
+        }
+        _assertEq(registry.parameter_hash_by_identity(first_key), PARAMETER_HASH, "first pin changed");
+        _assertEq(registry.parameter_hash_by_identity(second_key), OTHER_PARAMETER_HASH, "second pin changed");
+    }
+
     function testSamePolicyHashRegistersDistinctRecordsAtDistinctVenues() public {
         bytes32 second_venue_id = bytes32(uint256(0x3a));
         bytes32 first_id = _registerPolicy(10, 0);
