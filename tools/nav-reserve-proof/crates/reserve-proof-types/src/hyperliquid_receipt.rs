@@ -1642,6 +1642,19 @@ mod tests {
             EvidenceDimensionV1::Valuation,
         )
         .unwrap();
+
+        // The receipt is valued in USD at 1e8; under any other valuation scale the
+        // same observation would be summed in the wrong unit, so it is refused.
+        let scaled_context = ReserveProofContextV1 {
+            valuation_scale: 1_000_000,
+            ..proof_context
+        };
+        for dimension in [EvidenceDimensionV1::Quantity, EvidenceDimensionV1::Valuation] {
+            let error =
+                verify_observation_evidence(&scaled_context, &entry, &observation, dimension)
+                    .unwrap_err();
+            assert!(error.contains("valuation_scale"), "{error}");
+        }
     }
 
     #[test]
