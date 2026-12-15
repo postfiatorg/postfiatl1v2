@@ -283,6 +283,36 @@
     }
 
     #[test]
+    fn cobalt_fixed_roster_quorums_preserve_honest_overlap_at_six_and_twenty_five() {
+        // Check each fixed roster independently. Membership changes need their own witness.
+        for (size, quorum, faults) in [(6, 5, 1), (25, 17, 8)] {
+            let mut roster = validators(size);
+            roster.sort();
+            let (domain, old, new) =
+                canonical_transition_fixture_with_quorum(roster.clone(), roster, quorum);
+            let mut profile = safety_witness_profile();
+            profile.byzantine_budget = faults;
+            let report = verify_cobalt_safety_witness(
+                &domain,
+                &old,
+                &new,
+                safety_witness_input(&old, &new, profile),
+            )
+            .unwrap();
+            assert!(report.accepted, "size {size}: {}", report.reason);
+            assert_eq!(report.intersections.len(), 1);
+            assert_eq!(report.intersections[0].intersection_size, size);
+            assert!(report.intersections[0].safe);
+            // Even if every faulty member is shared, an honest signer remains.
+            let left = &report.old_cover[0].validators[..quorum];
+            let right = &report.new_cover[0].validators[size - quorum..];
+            let shared = sorted_intersection(left, right);
+            assert_eq!(shared.len(), 2 * quorum - size);
+            assert!(shared.len() > faults);
+        }
+    }
+
+    #[test]
     fn cobalt_quorum_overlap_property_matches_minimum_possible_quorum_intersection() {
         for quorum in 4..=7 {
             for overlap in 0..=7 {

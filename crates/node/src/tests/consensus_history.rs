@@ -2003,7 +2003,7 @@ pub(super) fn write_split_validator_key_files(
         .collect()
 }
 
-fn copy_test_dir_recursive(from: &Path, to: &Path) {
+pub(super) fn copy_test_dir_recursive(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("create cloned test dir");
     for entry in fs::read_dir(from).expect("read source test dir") {
         let entry = entry.expect("read source test entry");
@@ -2519,7 +2519,7 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-local".to_string(),
         node_id: "validator-0".to_string(),
-        validator_count: 2,
+        validator_count: 6,
     })
     .expect("init block vote equivocation test");
     let first_batch_file = data_dir.join("first-transparent-batch.json");
@@ -2664,6 +2664,59 @@ fn block_vote_equivocation_evidence_detects_conflicting_signed_votes() {
     })
     .expect("verify block vote equivocation evidence");
     assert_eq!(verified, evidence);
+
+    // A signed vote for a different target cannot count toward this certificate.
+    let honest = &split_key_paths[1..];
+    let (_, certificate_file, certificate) = aggregate_proposal_certificate_from_split_keys(
+        &data_dir,
+        honest,
+        BATCH_KIND_TRANSPARENT,
+        &first_batch_file,
+        "honest",
+    );
+    let mut mixed: Vec<_> = honest[..3]
+        .iter()
+        .map(|(id, _)| data_dir.join(format!("honest.{id}.block_vote.json")))
+        .collect();
+    mixed.extend([first_vote_file.clone(), second_vote_file]);
+    let refused = data_dir.join("mixed.json");
+    let error = aggregate_block_certificate(BlockCertificateOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: true,
+        batch_file: Some(first_batch_file.clone()),
+        proposal_file: Some(first_proposal_file.clone()),
+        timeout_certificate_file: None,
+        block_height: Some(1),
+        vote_files: mixed,
+        certificate_file: refused.clone(),
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "block vote proposal hash mismatch");
+    assert!(!refused.exists());
+    assert_eq!(certificate.certificate.quorum, 5);
+    assert_eq!(certificate.certificate.votes.len(), 5);
+    assert!(certificate
+        .certificate
+        .votes
+        .legacy()
+        .unwrap()
+        .iter()
+        .all(|v| v.validator != evidence.validator));
+    apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        batch_file: first_batch_file,
+        certificate_file: Some(certificate_file),
+    })
+    .unwrap();
+    let committed = blocks(BlockQueryOptions {
+        data_dir: data_dir.clone(),
+        from_height: None,
+        limit: None,
+    })
+    .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].header.batch_id, first_proposal.batch_id);
+    assert_eq!(committed[0].header.certificate, certificate.certificate);
 
     let nonconflicting_error = detect_block_vote_equivocation(BlockVoteEquivocationOptions {
         data_dir: data_dir.clone(),
@@ -3049,7 +3102,7 @@ fn block_proposal_equivocation_evidence_requires_signed_conflicts() {
     std::fs::remove_dir_all(data_dir).expect("cleanup block proposal equivocation data");
 }
 
-fn aggregate_proposal_certificate_from_split_keys(
+pub(super) fn aggregate_proposal_certificate_from_split_keys(
     data_dir: &Path,
     split_key_paths: &[(String, PathBuf)],
     batch_kind: &str,

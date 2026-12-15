@@ -51,12 +51,33 @@ pub fn create_shielded_migrate_batch(
     Ok(batch)
 }
 
+// Builder-only preflight. Public data can rule out an underpayment before
+// proof verification. Execution still checks the verified balance and any
+// state-dependent fees, including when replaying an archived batch.
+fn check_orchard_builder_fee(
+    action: &OrchardShieldedAction,
+    paid: u64,
+    kind: &str,
+) -> io::Result<()> {
+    let minimum_fee = orchard_minimum_resource_fee_for_action(action);
+    if paid < minimum_fee {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("minimum Orchard {kind} fee is {minimum_fee}"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn create_orchard_action_batch(
     options: OrchardActionBatchOptions,
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let action = read_orchard_action_file(&options.action_file)?;
+    if action.value_balance > 0 {
+        check_orchard_builder_fee(&action, action.fee, "action")?;
+    }
     let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
     verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let action_json = serde_json::to_string(&action).map_err(invalid_data)?;
@@ -75,6 +96,7 @@ pub fn create_orchard_deposit_action_batch(
     let genesis = store.read_genesis()?;
     check_native_orchard_deposit_launch(&genesis)?;
     let file = read_orchard_deposit_action_file(&options.deposit_file)?;
+    check_orchard_builder_fee(&file.action, file.fee, "deposit")?;
     let domain = orchard_authorizing_domain(&genesis, &file.action.pool_id)?;
     let verified = verify_serialized_orchard_action_with_built_key(&file.action, &domain)
         .map_err(invalid_data)?;
@@ -123,13 +145,6 @@ pub fn create_orchard_deposit_action_batch(
             ),
         ));
     }
-    let minimum_fee = orchard_minimum_resource_fee_for_action(&file.action);
-    if payload.fee < minimum_fee {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("minimum Orchard deposit fee is {minimum_fee}"),
-        ));
-    }
     let actions = vec![ShieldedAction::OrchardDepositV1(payload)];
     let batch = build_shielded_action_batch(&genesis, actions)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
@@ -143,6 +158,7 @@ pub fn create_orchard_withdraw_action_batch(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let action = read_orchard_action_file(&options.action_file)?;
+    check_orchard_builder_fee(&action, options.fee, "withdraw")?;
     let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
     verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let (policy_id, disclosure_hash) =
@@ -354,6 +370,21 @@ pub fn assemble_shielded_atomic_batch_for_height(
         postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
     for action in &actions {
         match action {
+            ShieldedAction::OrchardV1(payload) => {
+                let native: OrchardShieldedAction =
+                    serde_json::from_str(&payload.action_json).map_err(invalid_data)?;
+                if native.value_balance > 0 {
+                    check_orchard_builder_fee(&native, native.fee, "action")?;
+                }
+            }
+            ShieldedAction::OrchardDepositV1(payload) => {
+                let native = serde_json::from_str(&payload.action_json).map_err(invalid_data)?;
+                check_orchard_builder_fee(&native, payload.fee, "deposit")?;
+            }
+            ShieldedAction::OrchardWithdrawV1(payload) => {
+                let native = serde_json::from_str(&payload.action_json).map_err(invalid_data)?;
+                check_orchard_builder_fee(&native, payload.fee, "withdraw")?;
+            }
             ShieldedAction::AssetOrchardIngressV2(ingress) => {
                 check_client_ingress_binding(genesis, &rules, height, ingress)?;
             }
