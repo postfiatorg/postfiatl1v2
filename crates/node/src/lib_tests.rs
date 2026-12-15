@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod tests {
+    #[path = "../../../../benchmarks/fee-sizing/measure.rs"]
+    pub(crate) mod fee_measure;
+    mod empirical_fee;
     include!("tests/helpers_orchard_transfer_escrow.rs");
     include!("tests/asset_orchard_issued_tests.rs");
     include!("tests/asset_nft_offer_tests.rs");

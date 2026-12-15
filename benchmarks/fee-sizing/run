@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Emit only JSON Lines on stdout. Keep Cargo and libtest diagnostics on stderr.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export RAYON_NUM_THREADS=8
+args=(empirical_fee -- --ignored --nocapture --test-threads=1)
+{
+    PFT_TEST_ROOT_ACCOUNTS=1 cargo test --release --locked -p postfiat-execution \
+        --features new-devnet-accounts --lib "${args[@]}"
+    cargo test --release --locked -p postfiat-node --lib --bin postfiat-node "${args[@]}"
+} | awk '/^\{.*"family":/ { print; rows++; next }
+         { print > "/dev/stderr" }
+         END { if (rows != 14) exit 1 }'

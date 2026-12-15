@@ -2249,6 +2249,7 @@ mod committee_migration_tests;
 
 #[cfg(test)]
 mod tests {
+    include!("empirical_fastswap_tests.rs");
     use super::*;
     use postfiat_crypto_provider::{
         address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed,

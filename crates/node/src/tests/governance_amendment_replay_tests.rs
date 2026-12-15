@@ -1041,3 +1041,43 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         assert!(err.to_string().contains("previous value mismatch"), "{kind}: {err}");
     }
 }
+
+#[test]
+#[ignore = "opt-in fee sizing"]
+fn empirical_fee_governance() {
+    let h = SignedGovernanceHarness::new("fee-sizing", None);
+    let path = h
+        .build_signed_batch("fee", GROUP_A_KINDS[0], 500, 0)
+        .unwrap();
+    let batch = read_governance_action_batch_file(&path).unwrap();
+    let registry = read_validator_registry_file(&h.data_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let parent = (
+        h.store.read_governance().unwrap(),
+        h.store.read_ledger().unwrap(),
+    );
+    assert!(batch.root_approval.is_none());
+    assert_eq!(batch.amendments.len(), 1);
+    super::fee_measure::measure(
+        "governance",
+        serde_json::to_vec(&batch).unwrap().len(),
+        0,
+        |_| parent.clone(),
+        |(gov, ledger)| {
+            verify_governance_action_batch_id(&h.genesis, &batch).unwrap();
+            crate::consensus_artifacts::verify_live_signed_governance_batch(
+                &h.genesis, gov, &registry, &batch, 1,
+            )
+            .unwrap();
+            let receipts = crate::execution_actions::execute_governance_batch(
+                gov,
+                Some(ledger),
+                Some(&h.genesis),
+                &batch,
+                1,
+            );
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted, "{receipts:?}");
+        },
+        |state| serde_json::to_vec(state).unwrap().len(),
+    );
+}
