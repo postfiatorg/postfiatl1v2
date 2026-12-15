@@ -1907,9 +1907,78 @@ mod tests {
             EvidenceDimensionV1::Valuation,
         )
         .unwrap();
+    }
 
+    /// Parts of the guest-dispatch case above, for the valuation-scale tests below.
+    fn aave_guest_dispatch_case() -> (
+        ReserveProofContextV1,
+        SourceManifestEntryV1,
+        SourceObservationV1,
+    ) {
+        let (proof, context) = synthetic_fixture();
+        let proof_context = ReserveProofContextV1 {
+            pftl_genesis_hash: context.pftl_genesis_hash.to_string(),
+            nav_asset_id: context.nav_asset_id.to_string(),
+            proof_profile_id: context.proof_profile_id.to_string(),
+            valuation_policy_hash: context.valuation_policy_hash.to_string(),
+            source_manifest_hash: context.source_manifest_hash.to_string(),
+            valuation_unit_id: "66".repeat(48),
+            valuation_scale: 100_000_000,
+            observation_epoch: 1,
+            observation_not_before: 199,
+            observation_not_after: 200,
+        };
+        let entry = SourceManifestEntryV1 {
+            source_id: context.source_id.to_string(),
+            adapter_kind: AAVE_V3_ADAPTER_KIND_V1.to_string(),
+            source_domain: context.source_domain.to_string(),
+            asset_or_position_id: context.asset_or_position_id.to_string(),
+            reserve_owner_commitment: context.reserve_owner_commitment.to_string(),
+            quantity_verifier_commitment: context.quantity_verifier_commitment.to_string(),
+            valuation_verifier_commitment: context.valuation_verifier_commitment.to_string(),
+            quantity_evidence_class: TrustClassV1::Cryptographic,
+            valuation_evidence_class: TrustClassV1::Cryptographic,
+            freshness_policy: FreshnessPolicyV1 {
+                max_age_blocks: 10,
+                max_observation_span_blocks: 10,
+            },
+            haircut_policy_hash: "77".repeat(48),
+            liability_treatment: LiabilityTreatmentV1::Asset,
+            adapter_schema_version: 1,
+        };
+        let evidence = SourceEvidenceV1::AaveV3 {
+            evidence_commitment: context.expected_evidence_commitment.to_string(),
+            proof: Box::new(proof),
+        };
+        let observation = SourceObservationV1 {
+            source_id: context.source_id.to_string(),
+            observed_at_block: 200,
+            gross_assets: 200_000_000,
+            total_liabilities: 0,
+            quantity_evidence: evidence.clone(),
+            valuation_evidence: evidence,
+            disclosure_commitment: "88".repeat(48),
+        };
+        (proof_context, entry, observation)
+    }
+
+    #[test]
+    fn guest_dispatch_accepts_aave_evidence_at_valuation_scale_1e8() {
+        let (proof_context, entry, observation) = aave_guest_dispatch_case();
+        assert_eq!(proof_context.valuation_scale, 100_000_000);
+        for dimension in [
+            EvidenceDimensionV1::Quantity,
+            EvidenceDimensionV1::Valuation,
+        ] {
+            verify_observation_evidence(&proof_context, &entry, &observation, dimension).unwrap();
+        }
+    }
+
+    #[test]
+    fn guest_dispatch_refuses_aave_evidence_at_valuation_scale_1e6() {
         // The leg is valued in USD at 1e8. Under a 1e6 valuation scale the same
         // observation would count $2 of collateral as $200, so it is refused.
+        let (proof_context, entry, observation) = aave_guest_dispatch_case();
         let scaled_context = ReserveProofContextV1 {
             valuation_scale: 1_000_000,
             ..proof_context
