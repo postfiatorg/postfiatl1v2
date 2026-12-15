@@ -3268,7 +3268,14 @@ mod validator_session_fixture {
                     let live = Arc::clone(&live_served);
                     live.fetch_add(1, Ordering::SeqCst);
                     thread::spawn(move || {
-                        serve_production(stream, &dir, &topology, idle_close_ms, events);
+                        serve_production(
+                            stream,
+                            &dir,
+                            &topology,
+                            idle_close_ms,
+                            events,
+                            listener_identity(&topology),
+                        );
                         live.fetch_sub(1, Ordering::SeqCst);
                     });
                     continue;
@@ -3423,28 +3430,10 @@ mod validator_session_fixture {
         }
     }
 
-    fn serve_production(
-        stream: TcpStream,
-        dir: &Path,
-        topology: &NetworkTopology,
-        idle: u64,
-        events: Arc<Mutex<Option<std::fs::File>>>,
-    ) {
-        let permits = || Arc::new((Mutex::new(1), Condvar::new()));
-        let slots = TransportValidatorRequestSlots {
-            priority_slots: std::array::from_fn(|_| Arc::new((Mutex::new(2), Condvar::new()))),
-            frame_slots: permits(),
-            address_slots: permits(),
-            address_frame_slots: permits(),
-            slots: permits(),
-            pass_ending: Arc::new(OnceLock::new()),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            idle_close_ms: idle,
-            request_timeout_ms: 30_000,
-        };
+    fn listener_identity(topology: &NetworkTopology) -> StatusReport {
         // The serve loop caches the identity fields at start; the fleet's
         // directories hold no node state, so they are given here.
-        let identity = serde_json::from_value(serde_json::json!({
+        serde_json::from_value(serde_json::json!({
             "chain_id": topology.chain_id,
             "genesis_hash": topology.genesis_hash,
             "protocol_version": topology.protocol_version,
@@ -3459,7 +3448,52 @@ mod validator_session_fixture {
             "block_tip_hash": "",
             "mempool_pending": 0,
         }))
+        .unwrap()
+    }
+
+    pub(super) fn serve_one_session(
+        listener: TcpListener,
+        dir: PathBuf,
+        topology: NetworkTopology,
+    ) -> thread::JoinHandle<()> {
+        let identity = status(NodeOptions {
+            data_dir: dir.clone(),
+        })
         .unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(listener);
+            serve_production(
+                stream,
+                &dir,
+                &topology,
+                30_000,
+                Arc::new(Mutex::new(None)),
+                identity,
+            );
+        })
+    }
+
+    fn serve_production(
+        stream: TcpStream,
+        dir: &Path,
+        topology: &NetworkTopology,
+        idle: u64,
+        events: Arc<Mutex<Option<std::fs::File>>>,
+        identity: StatusReport,
+    ) {
+        let permits = || Arc::new((Mutex::new(1), Condvar::new()));
+        let slots = TransportValidatorRequestSlots {
+            priority_slots: std::array::from_fn(|_| Arc::new((Mutex::new(2), Condvar::new()))),
+            frame_slots: permits(),
+            address_slots: permits(),
+            address_frame_slots: permits(),
+            slots: permits(),
+            pass_ending: Arc::new(OnceLock::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            idle_close_ms: idle,
+            request_timeout_ms: 30_000,
+        };
         let served = handle_transport_validator_connection(
             stream,
             dir.to_path_buf(),
@@ -4562,6 +4596,164 @@ mod attendance_relay_session_tests {
             .unwrap()
             .keys()
             .any(|id| id.0 == fleet.dialer)
+    }
+
+    /// On the first block validator-0 prepares, but the other three form
+    /// both certificates without it. No network timing determines the quorum.
+    fn commit_heartbeat(root: &Path, genesis: &postfiat_types::Genesis, height: u64) {
+        use postfiat_node::{
+            apply_batch, assemble_consensus_v2_commit, certify_and_persist_consensus_v2_votes,
+            create_consensus_v2_precommit_vote, create_consensus_v2_prepare_vote,
+            create_consensus_v2_proposal_for_block, propose_batch,
+            write_consensus_v2_block_certificate_file, ApplyBatchOptions, BatchProposalOptions,
+            VerifiedBlockCertificateFile,
+        };
+        use postfiat_types::ConsensusV2Phase;
+
+        let domain = postfiat_mempool_dag::MempoolBatchDomain {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            root_accounts: true,
+            account_verification_units: genesis.account_verification_units,
+            fastpay_compact_filings: false,
+        };
+        let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
+            .unwrap()
+            .batch;
+        let batch_file = root.join(format!("heartbeat-{height}.json"));
+        fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let proposer = format!("validator-{height}");
+        let dir = root.join(&proposer);
+        let keys = dir.join(VALIDATOR_KEYS_FILE);
+        let proposal = propose_batch(BatchProposalOptions {
+            data_dir: dir.clone(),
+            verify_block_log: false,
+            batch_kind: Some("transparent".into()),
+            batch_file: batch_file.clone(),
+            proposal_file: root.join(format!("proposal-{height}.json")),
+            view: Some(0),
+            timeout_certificate_file: None,
+            key_file: Some(keys.clone()),
+            validator_id: Some(proposer),
+        })
+        .unwrap();
+        let signed = create_consensus_v2_proposal_for_block(&dir, &proposal, None, &keys).unwrap();
+        let certify = |phase, votes| {
+            certify_and_persist_consensus_v2_votes(
+                &dir,
+                signed.round,
+                phase,
+                Some(signed.block.clone()),
+                votes,
+            )
+            .unwrap()
+        };
+        let mut prepares = Vec::new();
+        let mut voters = Vec::new();
+        for index in 0..genesis.validator_count {
+            let id = format!("validator-{index}");
+            let data = root.join(&id);
+            let key = data.join(VALIDATOR_KEYS_FILE);
+            let prepare =
+                create_consensus_v2_prepare_vote(&data, &signed, None, &key, &id).unwrap();
+            if height == 1 && index == 0 {
+                continue;
+            }
+            prepares.push(prepare);
+            voters.push((data, key, id));
+        }
+        let prepare = certify(ConsensusV2Phase::Prepare, prepares);
+        let precommits = voters
+            .iter()
+            .map(|(data, key, id)| {
+                create_consensus_v2_precommit_vote(data, &prepare, key, id).unwrap()
+            })
+            .collect();
+        let precommit = certify(ConsensusV2Phase::Precommit, precommits);
+        let commit =
+            assemble_consensus_v2_commit(&dir, &proposal, signed, None, prepare, precommit)
+                .unwrap();
+        let certificate =
+            VerifiedBlockCertificateFile::from_profile_commit(&dir, &proposal, commit).unwrap();
+        let file = root.join(format!("certificate-{height}.json"));
+        write_consensus_v2_block_certificate_file(&file, certificate.as_block_certificate_file())
+            .unwrap();
+        for index in 0..genesis.validator_count {
+            apply_batch(ApplyBatchOptions {
+                data_dir: root.join(format!("validator-{index}")),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(file.clone()),
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_session_carries_a_late_vote_into_the_next_committed_block() {
+        use super::validator_session_fixture::{init_profile_validators, session_listener};
+        use postfiat_node::block_clock::{own_attendance_after_apply, read_late_vote_pool};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count("session-late-vote", 4);
+        genesis.block_clock_activation_height = Some(1);
+        genesis.heartbeat_block_activation_height = Some(1);
+        init_profile_validators(root.path(), &mut genesis);
+        commit_heartbeat(root.path(), &genesis, 1);
+        let slow = root.path().join("validator-0");
+        let target = "validator-2";
+        let receiver = root.path().join(target);
+        let vote =
+            own_attendance_after_apply(&slow, &slow.join(VALIDATOR_KEYS_FILE), "validator-0", 1)
+                .unwrap()
+                .expect("validator-0 missed the certificate");
+        assert!(read_late_vote_pool(&receiver).unwrap().is_empty());
+        let local = status(NodeOptions {
+            data_dir: slow.clone(),
+        })
+        .unwrap();
+        let (topology, listener) = session_listener(&genesis, target);
+        transport_session::TEST_HELLO_MODE
+            .with(|mode| mode.set(Some(transport_session::HelloMode::V2)));
+        let server = super::validator_session_fixture::serve_one_session(
+            listener,
+            receiver.clone(),
+            topology.clone(),
+        );
+        let send = || {
+            transport_late_vote_relay_request(
+                &slow,
+                &topology,
+                &local,
+                target,
+                std::slice::from_ref(&vote),
+                AttendanceRelayMode::Session,
+            )
+            .unwrap()
+        };
+        let first = send();
+        assert_eq!((first.received, first.admitted), (1, 1));
+        assert_eq!(send().admitted, 0);
+        let (id, session) = validator_session_pool()
+            .lock()
+            .unwrap()
+            .extract_if(|id, _| id.0 == slow)
+            .next()
+            .expect("pooled relay session");
+        assert_eq!(id.5, SessionPurpose::Relay);
+        assert_eq!(session.requests, 3, "one hello and both relays");
+        drop(session);
+        server.join().unwrap();
+        assert_eq!(
+            read_late_vote_pool(&receiver).unwrap(),
+            std::slice::from_ref(&vote)
+        );
+
+        commit_heartbeat(root.path(), &genesis, 2);
+        let peer = root.path().join("validator-3");
+        let blocks = NodeStore::new(&peer).read_blocks().unwrap().blocks;
+        assert_eq!(blocks[1].header.late_votes, [vote]);
+        postfiat_node::verify_blocks(NodeOptions { data_dir: peer }).unwrap();
     }
 
     #[test]
