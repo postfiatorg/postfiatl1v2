@@ -175,6 +175,40 @@ fn three_blocks() -> Chain {
 }
 
 #[test]
+fn a_resend_into_a_filled_slot_costs_no_relay_budget() {
+    let chain = three_blocks();
+    let vote = chain.slow(3);
+    let dir = tempfile::tempdir().unwrap();
+    let store = NodeStore::new(dir.path());
+    store.write_genesis(&chain.genesis).unwrap();
+    store.write_governance(&chain.governance).unwrap();
+    write_validator_registry_file(&dir.path().join(VALIDATOR_REGISTRY_FILE), &chain.registry)
+        .unwrap();
+    store.write_ordered_batches(&[]).unwrap();
+    store
+        .write_blocks(&BlockLog {
+            blocks: chain.blocks,
+        })
+        .unwrap();
+    let tip = reconstruct_chain_tip_for_genesis(&store, &chain.genesis).unwrap();
+    store.write_chain_tip(&tip).unwrap();
+
+    // Fill the slot locally so even a resend across a minute boundary must
+    // leave the sender without a budget entry.
+    let votes = std::slice::from_ref(&vote);
+    assert_eq!(
+        admit_late_votes_to_pool(dir.path(), None, votes).unwrap(),
+        1
+    );
+    assert_eq!(read_late_vote_pool(dir.path()).unwrap(), votes);
+    assert_eq!(
+        admit_late_votes_to_pool(dir.path(), Some(SLOW), votes).unwrap(),
+        0
+    );
+    assert!(!RELAY_BUDGET.lock().unwrap().contains_key(SLOW));
+}
+
+#[test]
 fn a_block_time_must_follow_its_parent_and_not_run_ahead_of_the_voter() {
     let chain = three_blocks();
     refused(
