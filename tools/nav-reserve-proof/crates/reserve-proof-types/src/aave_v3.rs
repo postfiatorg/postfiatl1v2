@@ -1914,7 +1914,10 @@ mod tests {
             valuation_scale: 1_000_000,
             ..proof_context
         };
-        for dimension in [EvidenceDimensionV1::Quantity, EvidenceDimensionV1::Valuation] {
+        for dimension in [
+            EvidenceDimensionV1::Quantity,
+            EvidenceDimensionV1::Valuation,
+        ] {
             let error =
                 verify_observation_evidence(&scaled_context, &entry, &observation, dimension)
                     .unwrap_err();
