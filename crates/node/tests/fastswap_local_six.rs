@@ -1,6 +1,8 @@
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -103,23 +105,7 @@ fn rewrite_node_identity(data_dir: &Path, node_id: &str) {
 }
 
 fn free_base_port() -> u16 {
-    for base in (31_000u16..60_000).step_by(16) {
-        let mut listeners = Vec::new();
-        let mut available = true;
-        for offset in 0..VALIDATORS as u16 {
-            match TcpListener::bind(("127.0.0.1", base + offset)) {
-                Ok(listener) => listeners.push(listener),
-                Err(_) => {
-                    available = false;
-                    break;
-                }
-            }
-        }
-        if available {
-            return base;
-        }
-    }
-    panic!("no contiguous local port range available");
+    ports::free_base_port(VALIDATORS as u16)
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {

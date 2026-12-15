@@ -48,3 +48,24 @@ benchmarks/fee-sizing/run > fee-sizing.jsonl
 The runner uses locked release builds, the execution crate's `new-devnet-accounts` feature and default node features. All measurement tests are ignored by default. The capture used Rust 1.95.0 (59807616e, LLVM 22.1.2), Linux 6.8.0-55-generic x86-64 under KVM, AMD EPYC family 25 model 1, one virtual socket, 16 cores and 32 logical CPUs. The shared host ran one benchmark test at a time with eight Rayon workers configured. Allow several minutes for cold proof setup.
 
 Each of 14 cases resets to its own small parent for three warm-ups and 40 timed successes (560 observations). The nearest-rank p50 and p95 are samples 20 and 38. Fixture creation, input signing, proving, parent reset and size measurement are outside the timer. Root payments vary the amount to avoid cached verification. Fixture seeds and amounts are fixed in the tests. For example, the transfer keys derive from repeated bytes 1 and 2. Proof and signature randomness, generated governance keys and timings can vary. The payload sizes, state deltas and floors matched separate runs of all 14 cases. Raw sorted nanoseconds are in `benchmarks/fee-sizing/baseline-20261215.jsonl`.
+
+## Processor time
+
+In a separate Linux run with `RAYON_NUM_THREADS=8` (the default), both zero-fee AssetOrchard cases used more processor time than NAVCoin reserve submission. Private exit had the largest gap at 383 ms of processor time in 77 ms elapsed. The per-thread `schedstat` totals in `benchmarks/fee-sizing/processor-time-20261215.jsonl` include active waiting, can miss threads that start and finish between readings and do not measure throughput under load.
+
+| Transaction family | Clock median (ms) | Processor median (ms) | Processor time vs plain payment | Minimum fee (atoms) |
+| --- | ---: | ---: | ---: | ---: |
+| Transparent · ML-DSA-65 | 0.219 | 0.223 | 1.00× | 22 |
+| Transparent · everyday ML-DSA-87 | 0.315 | 0.319 | 1.43× | 30 |
+| Transparent · root payment | 1.738 | 1.748 | 7.84× | 266 |
+| FastPay v3 · certificate | 1.556 | 1.563 | 7.01× | 35 |
+| FastPay v3 · unwrap | 1.427 | 1.432 | 6.42× | 28 |
+| FastSwap · certified settlement | 15.062 | 5.806 | 26.03× | 2 |
+| NAVCoin · reserve submission | 330.488 | 330.429 | 1,481.52× | 37 |
+| NAVCoin · mint at NAV | 0.683 | 0.694 | 3.11× | 23 |
+| Orchard · native action | 20.139 | 87.188 | 390.92× | 0 |
+| AssetOrchard · swap v5 | 81.339 | 381.113 | 1,708.77× | 0 |
+| AssetOrchard · private egress v3 | 77.281 | 382.565 | 1,715.28× | 0 |
+| NFT · mint | 0.677 | 0.688 | 3.08× | 32 |
+| NFT · atomic `nft_offer` acceptance | 0.238 | 0.242 | 1.09× | 22 |
+| Governance · signed amendment batch | 1.517 | 1.521 | 6.82× | 0 |

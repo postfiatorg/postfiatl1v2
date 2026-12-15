@@ -3,9 +3,12 @@
 //! shielded withdrawal as a credit of the recipient account. Every response
 //! is checked with the Rust SDK response validator.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -50,11 +53,7 @@ fn unique_root() -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral local address")
-        .port()
+    ports::free_base_port(1)
 }
 
 fn wait_for_file(path: &Path) {

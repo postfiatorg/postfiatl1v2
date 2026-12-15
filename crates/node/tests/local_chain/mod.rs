@@ -14,9 +14,12 @@
 
 #![allow(dead_code)]
 
+#[path = "../common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -133,21 +136,7 @@ fn copy_dir(source: &Path, destination: &Path) {
 /// `base + 2i` (transport) and `base + 2i + 1` (RPC).
 pub fn free_base_port(validators: u32) -> u16 {
     let span = u16::try_from(validators * 2).expect("port span");
-    let start = 20_000 + (std::process::id() % 200) as u16 * 128;
-    let mut base = start;
-    for _ in 0..400 {
-        if base.checked_add(span).is_none_or(|end| end > 60_000) {
-            base = 20_000;
-        }
-        let held = (0..span)
-            .map(|offset| TcpListener::bind(("127.0.0.1", base + offset)))
-            .collect::<Result<Vec<_>, _>>();
-        if held.is_ok() {
-            return base;
-        }
-        base += span.max(64);
-    }
-    panic!("no free run of {span} loopback ports");
+    ports::free_base_port(span)
 }
 
 impl LocalChain {
