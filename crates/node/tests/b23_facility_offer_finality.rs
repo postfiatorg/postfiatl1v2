@@ -1,3 +1,6 @@
+#[path = "common/ports.rs"]
+mod ports;
+
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
     MlDsa65KeyPair, ML_DSA_65_ALGORITHM,
@@ -12,7 +15,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
@@ -111,19 +114,7 @@ impl Server {
         let mut state = peer.read_node_state().unwrap();
         state.node_id = "validator-1".into();
         peer.write_node_state(&state).unwrap();
-        let base = loop {
-            let first = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let base = first.local_addr().unwrap().port();
-            if base > 65531 {
-                continue;
-            }
-            let listeners = (1..4)
-                .map(|offset| TcpListener::bind(("127.0.0.1", base + offset)))
-                .collect::<Result<Vec<_>, _>>();
-            if listeners.is_ok() {
-                break base;
-            }
-        };
+        let base = ports::free_base_port(4);
         let topology = local_topology(
             NetworkDomain {
                 chain_id: genesis.chain_id.clone(),

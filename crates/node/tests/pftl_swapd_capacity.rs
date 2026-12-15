@@ -1,6 +1,9 @@
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -24,12 +27,8 @@ impl Drop for Fixture {
     }
 }
 
-fn free_loopback_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind probe listener")
-        .local_addr()
-        .expect("probe address")
-        .port()
+fn free_port() -> u16 {
+    ports::free_base_port(1)
 }
 
 /// A client that closes before pftl-swapd answers "connection capacity
@@ -65,7 +64,7 @@ fn swapd_survives_a_client_that_closes_before_the_capacity_refusal() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).expect("chmod key");
     }
-    let bind = format!("127.0.0.1:{}", free_loopback_port());
+    let bind = format!("127.0.0.1:{}", free_port());
     let path = |name: &str| root.join(name).to_str().expect("utf-8 path").to_string();
     let daemon = fixture.daemon.insert(
         Command::new(env!("CARGO_BIN_EXE_pftl_swapd"))

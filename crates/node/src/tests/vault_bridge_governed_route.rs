@@ -2122,9 +2122,7 @@ fn run_external_text(binary: &Path, args: &[String], label: &str) -> String {
 }
 
 fn start_governed_bridge_anvil(anvil: &Path, cast: &Path) -> GovernedBridgeAnvil {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve Anvil port");
-    let port = listener.local_addr().expect("Anvil port").port();
-    drop(listener);
+    let port = crate::tests::ports::free_base_port(1);
     let rpc_url = format!("http://127.0.0.1:{port}");
     let child = std::process::Command::new(anvil)
         .args([

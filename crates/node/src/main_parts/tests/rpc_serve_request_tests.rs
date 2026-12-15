@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[path = "../../../tests/common/ports.rs"]
+mod ports;
+
+#[cfg(test)]
 mod rpc_serve_request_tests {
     use super::*;
     use postfiat_node::read_consensus_v2_safety_state;
@@ -117,9 +121,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_keep_alive_records_each_request_and_closes_one_connection() {
         let root = node_serving_read_only_root("keep-alive-events");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, true);
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || rpc_serve(options));
@@ -155,9 +157,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_logs_completed_request_while_keep_alive_socket_is_open() {
         let root = node_serving_read_only_root("open-keep-alive-event");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 2;
         let ready_file = options.ready_file.clone();
@@ -199,11 +199,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_keep_alive_closes_at_retained_request_limit() {
         let root = node_serving_read_only_root("keep-alive-limit");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr()
-            .expect("test port address")
-            .port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.timeout_ms = 10_000;
         let ready_file = options.ready_file.clone();
@@ -242,9 +238,7 @@ mod rpc_serve_request_tests {
     #[test]
     fn rpc_serve_closes_idle_keep_alive_and_continues_accepting() {
         let root = node_serving_read_only_root("idle-keep-alive");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 3;
         options.timeout_ms = 200;
@@ -297,9 +291,7 @@ mod rpc_serve_request_tests {
         if mempool.exists() {
             fs::remove_file(&mempool).expect("remove mempool stamp fixture");
         }
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, false);
         let ready_file = options.ready_file.clone();
         let error = rpc_serve(options).expect_err("missing health stamp must fail startup");
@@ -376,9 +368,7 @@ mod rpc_serve_request_tests {
             }
         }
         let root = node_serving_read_only_root("budget-drain");
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve test port")
-            .local_addr().expect("test port address").port();
+        let port = ports::free_base_port(1);
         let mut options = node_serving_read_only_options(&root, port, true);
         options.max_requests = 1;
         let ready_file = options.ready_file.clone();
@@ -457,11 +447,7 @@ mod rpc_serve_request_tests {
             storage_activation_height: None,
         })
         .expect("initialize timeout vote RPC fixture");
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve timeout RPC port")
-            .local_addr()
-            .expect("timeout RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let topology_file = root.join("topology.json");
         write_consensus_v2_topology(TopologyConsensusV2Options {
             chain_id: "timeout-vote-rpc-test".to_string(),
@@ -591,11 +577,7 @@ mod rpc_serve_request_tests {
             storage_activation_height: None,
         })
         .expect("initialize stalled client RPC fixture");
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve stalled client RPC port")
-            .local_addr()
-            .expect("stalled client RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let ready_file = root.join("readiness/stalled-client-rpc.json");
         let server_root = root.clone();
         let server = std::thread::spawn(move || {
@@ -856,11 +838,7 @@ mod rpc_serve_request_tests {
         };
         let signed_order_json = serde_json::to_string(&signed_order).expect("encode signed order");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve loopback port")
-            .local_addr()
-            .expect("read loopback port")
-            .port();
+        let port = ports::free_base_port(1);
         let ready_file = root.join("readiness/fastpay-v3-rpc.json");
         let server_root = root.clone();
         let server = std::thread::spawn(move || {
@@ -1187,11 +1165,7 @@ mod rpc_serve_request_tests {
         }
         store.write_ledger(&ledger).expect("write committees");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve loopback port")
-            .local_addr()
-            .expect("read loopback port")
-            .port();
+        let port = ports::free_base_port(1);
         let options = RpcServeOptions {
             max_requests: 5,
             ..node_serving_read_only_options(&root, port, false)
@@ -1870,11 +1844,7 @@ mod rpc_serve_request_tests {
         };
         assert_ne!(verified(&summary), verified(&store), "the condition");
 
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve port")
-            .local_addr()
-            .expect("port")
-            .port();
+        let port = ports::free_base_port(1);
         let options = node_serving_read_only_options(&root, port, false);
         let ready_file = options.ready_file.clone();
         let server = std::thread::spawn(move || {
@@ -2753,11 +2723,7 @@ mod rpc_serve_request_tests {
                 "invalid_recipient_checksum",
             ),
         ];
-        let rpc_port = TcpListener::bind(("127.0.0.1", 0))
-            .expect("reserve recipient format RPC port")
-            .local_addr()
-            .expect("recipient format RPC address")
-            .port();
+        let rpc_port = ports::free_base_port(1);
         let ready_file = root.join("readiness/recipient-format-rpc.json");
         let server_root = root.clone();
         let max_requests = cases.len();

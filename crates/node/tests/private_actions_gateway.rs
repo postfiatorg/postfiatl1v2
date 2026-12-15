@@ -8,9 +8,12 @@
 //! finality, and the gateway's refusals. Skipped when Node.js or the proxy's
 //! npm dependencies are absent.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -82,23 +85,7 @@ fn proxy_available() -> bool {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local address")
-        .port()
-}
-
-fn free_base_port() -> u16 {
-    for base in (41_000u16..60_000).step_by(16) {
-        let listeners: Vec<_> = (0..4)
-            .map_while(|offset| TcpListener::bind(("127.0.0.1", base + offset)).ok())
-            .collect();
-        if listeners.len() == 4 {
-            return base;
-        }
-    }
-    panic!("no contiguous local port range available");
+    ports::free_base_port(1)
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -589,7 +576,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
             protocol_version: genesis.protocol_version,
         },
         VALIDATORS as u32,
-        free_base_port(),
+        ports::free_base_port(2 * VALIDATORS as u16),
     )
     .expect("two-validator topology");
     let rpc_ports: Vec<u16> = topology.peers.iter().map(|peer| peer.rpc_port).collect();
@@ -1606,7 +1593,7 @@ fn pq_gateway_and_legacy_routes_follow_validator_activation() {
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
             };
-            let topology = local_topology(net, 6, free_base_port()).unwrap();
+            let topology = local_topology(net, 6, ports::free_base_port(2 * 6)).unwrap();
             let path = dir.join("topology.json");
             fs::write(&path, serde_json::to_vec(&topology).unwrap()).unwrap();
             let port = free_port();
