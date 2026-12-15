@@ -2459,7 +2459,13 @@ fn transport_request_store_and_status(
     }
     #[cfg(feature = "new-devnet-accounts")]
     if let Some(channel) = session {
-        channel.check_peer(data_dir, topology)?;
+        // The identity read can open the store before the explicit lease below.
+        channel
+            .check_peer(data_dir, topology)
+            .map_err(|error| PreHandlerRefusal {
+                busy: error.starts_with("storage_writer_busy:"),
+                error,
+            })?;
     }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {
