@@ -317,8 +317,9 @@ def collect(config, args):
         sample, info = read_status(node, args, i, replica=True)
         if info and info[1] == genesis:
             replica_samples.append(sample)
-    if replica_samples:
-        worst = max(s[LAG_FIELD] for s in replica_samples)
+    if replicas:
+        # Also record a set with no usable sample: replicas down or unable to tell their lag.
+        worst = max((s[LAG_FIELD] for s in replica_samples), default=None)
         lag = {LAG_FIELD: worst, "replica_count": len(replicas),
                "replica_ready": (len(replica_samples) == len(replicas)
                                  and all(s["replica_ready"] for s in replica_samples)),
