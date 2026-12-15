@@ -192,6 +192,9 @@ executables = ["bridge_finality_check"]
 "BridgeFinality.GovernedIngress.no_overmint" = "e610a55e3996ab18501c5ce45050ec30b79aa4ecc7a7ecfeb6db31b86d00f3bb"
 "BridgeFinality.GovernedIngress.refund_excludes_credit" = "4163d241352263724b0d0f70adf9f44c5cb3b427f43f33979ad689c10734fe41"
 "BridgeFinality.GovernedIngress.safe_reachable" = "40a44cabae912b8be4909ded21cf3a474cf1520527c6cf8d35919e1eead5f1cb"
+"BridgeFinality.GovernedIngress.safetyGate_error_iff" = "fb607e84a8a819a8c32a005ab076d77daea78abcf9d14045b1c6d37a77348748"
+"BridgeFinality.GovernedIngress.safetyGate_ok_iff" = "6f3eb6fbc9e70b17e06893f2bfe00e2d217ea4a62bd191aad192866839564a43"
+"BridgeFinality.GovernedIngress.testnet_6506_missing_safety" = "b28b0ac3b838f2c247646c5978d9ce1c029722b5725c95641c9fdaf7d67768d4"
 
 [definitions]
 "BridgeFinality.CheckpointAuthority.Call" = "c1c5972ea97a017541694674745d2b889c267026d92e05e23018d23c37b7a93f"
@@ -894,6 +897,9 @@ executables = ["bridge_finality_check"]
 "BridgeFinality.GovernedIngress.Validator.stake" = "2d05ed1d5635135cc6a6e3d99d4a7af5d54374b97300ca8a6ed9772646bb1147"
 "BridgeFinality.GovernedIngress.anchor" = "d0a9141b84ac0396a426d241ea565f6af246156fba4d2e023e2a7f9fc7101add"
 "BridgeFinality.GovernedIngress.registeredAnchor" = "0ceff660a24fa8d53f34722773a7b744d7ed3549b5d39274f4afd287a248bd19"
+"BridgeFinality.GovernedIngress.safetyGate" = "40aaddc5e6ffa162a22812e54ddd61e3f380fb49ca4c92363910f6f29b6dfd43"
+"BridgeFinality.GovernedIngress.safetyGate.match_1" = "f43c8ab23827f406f923e63d1ad3be2b8c5a89ff365457f69e1b1a3c8065fa1e"
+"BridgeFinality.GovernedIngress.safetyHeight" = "72486928b9605dde23d9a037a5d276e14c4b9c4d84d3bf504cb6b12e96176be8"
 "BridgeFinality.GovernedIngress.credit" = "ca7b7ae7d0103417c96270fa4fea46920ef088d56fcd448d7264fafe577b30e9"
 "BridgeFinality.GovernedIngress.exclude" = "42c49fd43c4bd80d73b6034f4834739047c218550abc922b7b920345be6cc759"
 "BridgeFinality.GovernedIngress.gross" = "03f22b5bb2fe7b99f9b4f7cd03d87c54dabdb258f99fba5930b714b11e7b12b6"

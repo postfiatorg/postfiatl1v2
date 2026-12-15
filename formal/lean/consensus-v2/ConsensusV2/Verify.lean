@@ -13,7 +13,7 @@ import ConsensusV2.BugHunt
 # Consensus v2 agreement and recovery audit
 
 docs/architecture/finality.md “One Consensus v2 height” and “Safety argument
-and verification boundary”, docs/specs/mempool-and-ordering-v1.md §§4.3–4.7, 6.
+and verification boundary”, docs/specs/mempool-and-ordering-v1.md §§4.3–4.7, 6–7.
 
 * Fresh Prepare, Precommit and Timeout must all exceed the timeout mark.
   A verified TC at or above a lone lock with no elected QC or a lower one
@@ -22,8 +22,9 @@ and verification boundary”, docs/specs/mempool-and-ordering-v1.md §§4.3–4.
   intersect a committed quorum honestly. See timeout_covers_precommit and
   cross_view_no_conflicting_prepare_qc. This excludes the lone-lock case
   for a commit. The proof assumes neither Cobalt handoff nor network progress.
-* MergeSameBlock chooses the least certificate ID at the maximum rank
-  and rejects competing blocks there. Strict remains the historical comparator.
+* Strict applies without a merge height or below it. From that height,
+  MergeSameBlock chooses the least certificate ID at the maximum rank
+  and rejects competing blocks there. Both rules agree whenever Strict succeeds.
   Compact agreement uses aligned targets. The V2 results below check the
   profile byte and decoder caps separately from V1 activation equivalence.
 
@@ -112,6 +113,8 @@ axioms `propext`, `Classical.choice` and `Quot.sound`.
 #print axioms ConsensusV2.highestTimeoutQcFixed_perm
 #print axioms ConsensusV2.strictGo_ok_spec
 #print axioms ConsensusV2.highestTimeoutQcFixed_extends_strict
+#print axioms ConsensusV2.highestTimeoutQcAtHeight_extends_strict
+#print axioms ConsensusV2.highestTimeoutQcAtHeight_repairs_iff
 #print axioms ConsensusV2.verifyTimeoutCertificate_highQc
 #print axioms ConsensusV2.tc_high_qc_dominates_reported
 #print axioms ConsensusV2.tc_high_qc_none_iff
