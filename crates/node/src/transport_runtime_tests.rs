@@ -3463,13 +3463,18 @@ mod validator_session_fixture {
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             drop(listener);
-            serve_production(
-                stream,
-                &dir,
-                &topology,
-                30_000,
-                Arc::new(Mutex::new(None)),
-                identity,
+            postfiat_storage::transactional::with_writer_lease_deadline(
+                Duration::from_millis(100),
+                || {
+                    serve_production(
+                        stream,
+                        &dir,
+                        &topology,
+                        30_000,
+                        Arc::new(Mutex::new(None)),
+                        identity,
+                    );
+                },
             );
         })
     }
@@ -4346,6 +4351,60 @@ mod validator_session_refusal_tests {
         let after = send(&fleet, &refused_request()).unwrap();
         assert!(after.contains("block_vote_request"), "{after}");
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+    }
+
+    #[test]
+    fn a_held_writer_lease_refuses_a_request_and_keeps_the_session() {
+        use super::validator_session_fixture::{
+            init_profile_validators, serve_one_session, session_listener,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count("lease-busy", 2);
+        genesis.ordered_history_v2_activation_height = Some(1);
+        init_profile_validators(root.path(), &mut genesis);
+        let dialer = root.path().join("validator-0");
+        let receiver = root.path().join("validator-1");
+        let (topology, listener) = session_listener(&genesis, "validator-1");
+        let address = listener.local_addr().unwrap().to_string();
+        let server = serve_one_session(listener, receiver.clone(), topology.clone());
+        transport_session::TEST_HELLO_MODE
+            .with(|mode| mode.set(Some(transport_session::HelloMode::V2)));
+        let request = || {
+            profile_transport_exchange(
+                &dialer,
+                &topology,
+                "validator-0",
+                "validator-1",
+                &address,
+                &refused_request(),
+                10_000,
+                None,
+                1 << 20,
+                10_000,
+            )
+            .map(|reply| reply.0)
+        };
+        let before = request().unwrap();
+        assert!(before.contains("block_vote_request"), "{before}");
+
+        let store = NodeStore::new(&receiver);
+        assert!(store.transactional_store_lease().unwrap().is_some());
+        // A separate writer, outside the process-wide shared handle registry.
+        let writer = store.open_transactional_store().unwrap();
+        let busy = request().unwrap();
+        drop(writer);
+        assert!(busy.contains("storage_writer_busy"), "{busy}");
+        assert!(busy.contains("writer lease deadline exhausted"), "{busy}");
+
+        // The listener dropped after accepting one connection, so a reconnect cannot pass.
+        let after = request().expect("peer closed the established session after the busy refusal");
+        assert!(after.contains("block_vote_request"), "{after}");
+        validator_session_pool()
+            .lock()
+            .unwrap()
+            .retain(|id, _| id.0 != dialer);
+        server.join().unwrap();
     }
 
     /// Opens a session by hand and returns its stream and channel.
