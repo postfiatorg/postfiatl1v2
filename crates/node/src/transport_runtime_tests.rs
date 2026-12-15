@@ -3014,6 +3014,39 @@ mod validator_session_fixture {
         include!("../../types/test_support/validator_registrations.rs");
     }
 
+    /// A common genesis and faucet, with each validator's own vote and link keys.
+    pub(super) fn init_profile_validators(root: &Path, genesis: &mut postfiat_types::Genesis) {
+        use postfiat_types::root_accounts;
+        genesis.root_account_hash = Some(root_accounts::ChainHash::Sha3_384);
+        let (_, members) = registrations::register(genesis).unwrap();
+        let genesis_file = root.join("genesis.json");
+        fs::write(&genesis_file, serde_json::to_vec(genesis).unwrap()).unwrap();
+        let faucet = root.join("faucet-public.json");
+        let public = postfiat_crypto_provider::signature::keygen(root_accounts::ROOT)
+            .unwrap()
+            .public_key;
+        fs::write(
+            &faucet,
+            serde_json::json!({"public_key_hex": bytes_to_hex(&public)}).to_string(),
+        )
+        .unwrap();
+        for (i, (active, _, link)) in members.iter().enumerate() {
+            let node_id = format!("validator-{i}");
+            let data_dir = root.join(&node_id);
+            postfiat_node::init_chain_from_genesis_file(
+                postfiat_node::InitFromGenesisFileOptions {
+                    data_dir: data_dir.clone(),
+                    node_id,
+                    genesis_file: genesis_file.clone(),
+                },
+                postfiat_node::GenesisFaucetKeyTarget::PublicAccountFile(faucet.clone()),
+            )
+            .unwrap();
+            write_key(&data_dir.join(VALIDATOR_KEYS_FILE), i, active);
+            write_key(&data_dir.join("validator_link_keys.json"), i, link);
+        }
+    }
+
     pub(super) struct Fleet {
         pub(super) dialer: PathBuf,
         pub(super) listener: PathBuf,
@@ -3941,6 +3974,69 @@ mod link_key_cache_tests {
         let second = transport_protocol::link_signing_key(&path, "validator-0", |_| true).unwrap();
         assert_eq!(reads(&path), 1);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_registered_socket_signer_evicts_the_cached_link_key_on_use() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        own_cache();
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count("link-cache-socket", 1);
+        super::validator_session_fixture::init_profile_validators(root.path(), &mut genesis);
+        let dir = root.path().join("validator-0");
+        let path = dir.join("validator_link_keys.json");
+        let signer = "validator-0";
+        transport_protocol::link_signing_key(&path, signer, |_| true).unwrap();
+        assert!(transport_protocol::link_key_cached(&path, signer));
+
+        // One describe request registers the signer for this directory only.
+        let socket = root.path().join("signer.sock");
+        let options = postfiat_node::ValidatorSignerServeOptions {
+            state_dir: root.path().join("guard"),
+            initialize_state: true,
+            chain_id: Some(genesis.chain_id.clone()),
+            genesis_hash: Some(postfiat_execution::genesis_hash(&genesis)),
+            min_height: None,
+            import_owned_locks: None,
+            import_fastswap_state: None,
+            import_consensus_marks: None,
+            key_file: dir.join(VALIDATOR_KEYS_FILE),
+            proposal_key_file: None,
+            socket: socket.clone(),
+            allowed_peer_uids: vec![fs::metadata(root.path()).unwrap().uid()],
+            socket_group: None,
+            deadline_ms: 5_000,
+            max_connections: Some(1),
+        };
+        let (ready, started) = std::sync::mpsc::channel();
+        let link = path.clone();
+        let server = thread::spawn(move || {
+            postfiat_node::validator_signer_serve_with_link(options, Some(&link), |_| {
+                ready.send(()).unwrap();
+            })
+            .unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let registration = postfiat_node::register_validator_signer_socket(
+            &socket,
+            &dir,
+            signer,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap();
+        server.join().unwrap();
+        let error = transport_protocol::link_signing_key(&path, signer, |_| true)
+            .err()
+            .expect("socket mode must refuse the file");
+        assert!(
+            error.contains("validator_signer_file_refused_in_socket_mode"),
+            "{error}"
+        );
+        assert!(!transport_protocol::link_key_cached(&path, signer));
+        drop(registration);
     }
 
     #[test]
