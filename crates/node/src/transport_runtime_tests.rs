@@ -3014,6 +3014,32 @@ mod validator_session_fixture {
         include!("../../types/test_support/validator_registrations.rs");
     }
 
+    pub(super) fn session_listener(
+        genesis: &postfiat_types::Genesis,
+        receiver: &str,
+    ) -> (NetworkTopology, TcpListener) {
+        let domain = postfiat_network::NetworkDomain {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+        };
+        // Keep the reservation below the kernel's ephemeral range.
+        const PORTS: std::ops::Range<u16> = 20_000..32_768;
+        for base in PORTS {
+            let topology =
+                postfiat_network::local_topology(domain.clone(), genesis.validator_count, base)
+                    .unwrap();
+            let port = topology.peer(receiver).unwrap().p2p_port;
+            if !PORTS.contains(&port) {
+                break;
+            }
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                return (topology, listener);
+            }
+        }
+        panic!("no free validator session port");
+    }
+
     /// A common genesis and faucet, with each validator's own vote and link keys.
     pub(super) fn init_profile_validators(root: &Path, genesis: &mut postfiat_types::Genesis) {
         use postfiat_types::root_accounts;
@@ -4763,6 +4789,76 @@ mod attendance_relay_session_tests {
             outcome(&line),
             "request differs from authenticated validator session"
         );
+    }
+
+    #[test]
+    fn validator_start_refuses_session_relay_without_registered_links_or_v2_hello() {
+        use super::validator_session_fixture::{init_profile_validators, session_listener};
+        use transport_session::{HelloMode, TEST_HELLO_MODE};
+
+        // The relay mode is read once per process. Keep the setting out of
+        // other tests, including those starting a one-shot validator.
+        const CHILD: &str = "POSTFIAT_TEST_SESSION_RELAY_START";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env(ATTENDANCE_RELAY_ENV, "session")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+
+        announce_attendance_relay_setting(None).unwrap();
+        for (hello, reason) in [
+            (HelloMode::V2, "require registered profile links"),
+            (HelloMode::V1, transport_session::HELLO_ENV),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("validator-0");
+            if hello == HelloMode::V1 {
+                let mut genesis =
+                    postfiat_types::Genesis::new_with_validator_count("relay-start", 1);
+                init_profile_validators(root.path(), &mut genesis);
+            } else {
+                postfiat_node::init_consensus_v2(InitConsensusV2Options {
+                    data_dir: dir.clone(),
+                    chain_id: "relay-start-legacy".into(),
+                    node_id: "validator-0".into(),
+                    validator_count: 1,
+                    activation_height: 1,
+                    storage_activation_height: None,
+                })
+                .unwrap();
+            }
+            let genesis = NodeStore::new(&dir).read_genesis().unwrap();
+            let (topology, listener) = session_listener(&genesis, "validator-0");
+            let topology_file = root.path().join("topology.json");
+            fs::write(&topology_file, serde_json::to_vec(&topology).unwrap()).unwrap();
+            TEST_HELLO_MODE.with(|mode| mode.set(Some(hello)));
+            // If either check disappears, stop at the first accept instead of waiting.
+            let error = transport_validator_serve_inner(
+                dir.clone(),
+                topology_file,
+                dir.join(VALIDATOR_KEYS_FILE),
+                dir.join("votes"),
+                Some("127.0.0.1".into()),
+                1,
+                10_000,
+                None,
+                true,
+                None,
+                false,
+                &mut Some(listener),
+                &std::sync::atomic::AtomicBool::new(true),
+            )
+            .expect_err("invalid session relay setting must prevent startup");
+            assert!(
+                error.starts_with(ATTENDANCE_RELAY_ENV) && error.contains(reason),
+                "{error}"
+            );
+        }
     }
 
     #[test]
