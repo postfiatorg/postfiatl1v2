@@ -106,6 +106,7 @@ paths = [
     "crates/node/src/transport_runtime.rs",
     "crates/node/src/transport_runtime",
     "crates/node/src/transport_runtime_tests.rs",
+    "benchmarks/live-network",
 ]
 keywords = []   # source files that name one of these belong to this component
 
