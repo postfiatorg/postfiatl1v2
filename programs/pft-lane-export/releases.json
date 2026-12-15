@@ -795,6 +795,38 @@
       "program_vkey": "0x00e658aaf4a1db675bbb4a50acd8c42dba32f645a49e1b451f0f6541fbf0b8d7",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261214",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "f3a37124338fe9e09f09071c4937effb745bd796",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Add ranked_keys_hex on postfiat-types SolanaIngressSafety for governed Solana Mainnet VoteStateV4 anchors (#750)",
+      "runs": [
+        {
+          "run_id": 49413998034,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "f3a37124338fe9e09f09071c4937effb745bd796",
+          "artifact_id": 16820995811,
+          "artifact_digest": "sha256:10aa38de4859f1eb2cd38c2461fc07d049cfc9a19f54ecdf886826017d0d4926"
+        },
+        {
+          "run_id": 49420316130,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "f3a37124338fe9e09f09071c4937effb745bd796",
+          "artifact_id": 16824689046,
+          "artifact_digest": "sha256:d174c7a805d600769436b6441b7f55d735c86b9953f0127b355dc8ff2fe2ce2a"
+        }
+      ],
+      "elf_sha256": "895b4a6c9f9f760289bf557d08d1ade6df533ac0125fec0cc77e2a44777d6129",
+      "program_vkey": "0x000c3c40c03d2c6d543ed82fe6804313d86d74d31e5b4e0461bccfdd0ec84de9",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
