@@ -150,4 +150,104 @@ This is the `01:15 UTC` snapshot. See [Current State](../status/chain-state-curr
 
 ---
 
-## 6. 07:30 CET (06:30 UTC) Morning Delta (To be appended at cutoff)
+## 6. 07:30 CET (06:30 UTC) Morning Delta
+
+**Freeze — `2026-12-15 05:45 UTC` / `06:45 CET`.** **`r11` is live.** Both Solana re-anchors landed. The relay matches finalized epoch **`1115`**. SuperStructure went from **`5/27 → 12/27` `LIVE`**, short of the `15+/27` target. The two council receipts confirm the route updates. We did not run a live USDC deposit or withdrawal.
+
+### A. What Merged on `public/main`
+
+**HEAD `95e4ca6066e778f879a30d51b3b551742c8d67de`.** All eight PRs went in on **`100%` green CI**. Counts exclude skipped jobs. We deployed the signed Testnet-1 build of **`#754`**. The four later merges are outside that build.
+
+| PR | Merge | Green CI | What shipped |
+|---|---|---:|---|
+| `#750` | `f3a371243` | `21/21` | Mainnet-only governed `ranked_keys_hex` witness, Lean `registered_anchor_authenticated` and `--finality-signer-socket` for `transport-peer-certified-batch-round`. |
+| `#751` | `13a1affac` | `18/18` | Refreshed the `pft-lane-export` SP1 guest identity after two independent runs reproduced the same ELF and vkey. |
+| `#752` | `63184dc80` | `18/18` | Added this Dec 15 handoff and its `docs/handoffs/index.md` entry. |
+| **`#754`** | **`4a05d74e6`** | `21/21` | Restored the exact block `6,506` rejection text for replay — `missing governed Solana limits and BLS proofs of possession`. |
+| `#753` · Track 2 | `ca6173ae4` | `18/18` | [Cobalt BFT & admission quotas](../status/cobalt-bft-fault-tolerance-20261215.md) in `crates/node/src/tests/cobalt_fault_tolerance.rs` + companion suites (`199` distinct tests passed). Added the builder-only Orchard fee preflight in `crates/node/src/shielded_batch_actions.rs`. |
+| `#755` · Track 3 | `6548f9bbe` | `21/21` | Reconciled the five specs in Section 6C + [release qualification](../release-qualification.md). Preserved all `22` original academic appendix URLs and `94/94` Lean pins. Added `scripts/check-wallet-spec-symbols` to CI. |
+| `#756` · Track 1B | `23b8e39a4` | `18/18` | Added `benchmarks/fee-sizing/run`, `benchmarks/fee-sizing/baseline-20261215.jsonl` and the [release-build measurements](../status/empirical-fee-sizing-and-soak-20261215.md) across `14` transaction families. |
+| `#758` | `95e4ca606` | `21/21` | Proved three new Solana safety-gate theorems in `formal/lean/bridge-finality` and two height-dependent timeout-QC theorems in `formal/lean/consensus-v2`. **`0` `sorry`, `0` custom axioms.** |
+
+### B. Live Testnet-1 — `pq-testnet-1-r11` & Two Solana Mainnet Re-Anchors
+
+- **Why we moved past `v0.6.2-testnet1`.** Replay reached the same rejection at `6,506` but changed the message in the persisted receipt. We held the roll until `#754` reproduced the original receipt.
+- **Signed `v0.6.3-testnet1`** (`4a05d74e6`, SLSA `release-build` run `49451131558`, `14/14` green). The admitted `postfiat-node-testnet1-linux-x86_64` SHA-256 was `fc1225a317f2dd68be68d05ce4f900ec427fa3c755a7645abf6dba5d7796cefc`. Pre-roll `verify-blocks` replayed **`7,007/7,007` live blocks**, including `6,506`, with an exact `tip_hash` and `state_root` match.
+- **Zero downtime, `validator-0` → `validator-5`.** Started `03:42:11Z`, converged `03:52:35Z` and confirmed all six at height `7,015` by `03:52:38Z` (**`10m27s`**). Both local read replicas followed. The `05:42:59Z` live probe found **`6/6` validators at `7,119` with `0` blocks of skew** and **`2/2` replicas** (`:39700`, `:39701`) at `0` blocks of lag. All eight agreed on the state root. See [Current State](../status/chain-state-current.md) for subsequent operating updates.
+
+Both council batches supplied **`642` keys** in `ranked_keys_hex` and kept the same mint limits — `500,000,000` cumulative atoms / `100,000,000` rolling atoms / `1,440` blocks. The explorer returned the following receipts.
+
+| `solana-mainnet-usdc-v1` | Epoch `1114` | Epoch `1115` |
+|---|---|---|
+| Testnet-1 block / votes | `7,020` · `6/6` | `7,072` · `6/6` |
+| `route_epoch` / `GOV_NONCE` | `3` / `9` | `4` / `10` |
+| `anchor_slot` / `certified_bank_slot` | `481248000` / `481512323` | `481680000` / `481680785` |
+| `validator_set_hash` | `ff75af7c215357d59d5ec3123b3330215eab1233b800e12f8ca36d227a5950ac` | `f750238f3d692cdabdba3d2e11db179b49ae39192e0ec8dbfc6732af6e662bd3` |
+| `known_key_table_hash` | `36927772c22861c543caa8f94ef0ae88648cf2b4b8370a643c2dc584389cb09e` | `a9503ff451c959b238744cc4b6c798128e2f5793460370d0cb4db6ea074bc64f` |
+| `profile_hash` | `a86a36315b6e510be1d5b780846997901e10370b76016da813a2246c76b24667a34472bf4e6e437c87f82e69cd162f36` | `0ecf61c4a777d1bfeef026557c9312c985fb0e32bea1537f9868a811f3d2958e242df5b388793ea3740f22a104732a3a` |
+| On-chain result | **`accepted=True`** | **`accepted=True`** |
+
+Solana rolled to `1115` at `04:47 UTC`. The new certified bank was from `04:50 UTC`. The first explorer check failed, but the certified round and the subsequent block `7,072` read-back both show acceptance. Updated `pft-sol-testnet-1-relay.service` and verified **`[PASS] solana-bridge`** against finalized epoch `1115`. That leaves `~48h` to the next rollover. **Next council `GOV_NONCE=11`.**
+
+### C. SuperStructure → Hive Governance Evidence Packet
+
+- **`superstructure-mvp` HEAD `ed941c9`.** Track 4 (`a587fb1`) exports JSON + Markdown from the same records at `/api/governance-packet` with zero hardcoded scores. Track 1A (`003427e`) expanded the live probes. `df5088c` added companion-spec `CODE` checks and a bounded retry on explorer `404`. `ed941c9` refreshed the last five manifests against `95e4ca606`.
+- **Founder packet** at the full `public/main` HEAD in Section 6A, `generated_at=2026-12-15T05:43:05.016769Z`. Recomputed `content_sha256=cc3cde658eac3f149d149767733bb794b9fb7304f19d8deb958850c910f03e2f`. The export is ready for Hive. We have no Hive import receipt.
+
+**`0/108` RED** across `CODE`, `FORMAL`, `TIH` and `LIT`. Of the `27` boxes, `8` have a `FORMAL` score. The other `19` are unscored there.
+
+| Surface | Founder packet at freeze |
+|---|---|
+| **`CODE`** | **`27/27` GREEN** · `0` amber · `0` red · `0` open code P0s. |
+| **`FORMAL`** | **`8/8` boxes · `6/6` Lean 4 packages GREEN** · `100.0 VERIFIED · ORACLE` · `verified_at_head=True`. The `main` `lean-models` run `49471438695` passed `4/4`, including `PFSH02` Gate 9. |
+| **`TIH`** | **`27/27` current** · `19` green · `8` amber · `0` red · `0` stale. Fable + Neon, `3` runs per model on `25` specs (`6` total per spec). `fastpay` and `fastswap` each show `12` runs across the two models. Map green starts at `80`. The spec lock gate remains `86`. |
+| **`LIT`** | **`27/27` current** · `27` amber · `0` red · `0` critical breaches. Refreshed `18/18` papers across the five specs below + `solana-bridge`. The lowest three remain `consensus` (`64`), `orchard` (`65`) and `fastswap` (`66`). |
+| **`LIVE`** | **`12/27` PASS** — `consensus`, `validator-service`, `networking`, `ledger-state`, `execution-and-state`, `mempool-and-ordering`, `signatures`, `navcoin`, `bridge-core`, `wallet-proxy`, `fastpay` and `solana-bridge`. The separate `orchard` integration check passed for `orchard_delivery` wiring. It stays `REPO ONLY`. |
+| **`SOAK`** | **`4` recorded** — `consensus`, `validator-service`, `networking` and `ledger-state` share the Dec 10 `120`-block observation. No fresh `r11` soak in the packet. |
+
+**Bottom five — archived multi-model means.** The earlier `62.0` for `shielded-funding` was a single Fable run. The comparable baseline is Section 2E.
+
+| Spec | `TIH` at `01:15 UTC` | `TIH` at freeze | `LIT` at freeze |
+|---|---:|---:|---:|
+| `shielded-funding` | `71.0` | **`79.8`** | `67` |
+| `nft` | `73.7` | **`79.2`** | `70` |
+| `release-and-ops` | `75.3` | **`79.2`** | `76` |
+| `mempool-and-ordering` | `77.3` | **`82.0`** | `68` |
+| `wallet` | `77.5` | **`80.2`** | `76` |
+
+**OpenRouter fell below the `$80` reserve.** The `05:46 UTC` account read-back showed **`$67.36` remaining** (`$44,964.64` used / `$45,032.00` total). Hold further scoring until the reserve is restored.
+
+### D. Empirical Fee Sizing & Isolated Cobalt Results
+
+**Track 1B — [local release build](../status/empirical-fee-sizing-and-soak-20261215.md).** Each of `14` families ran `3` warm-ups + `40` timed successes (**`560` observations**). Times cover verification + application on one machine. Payload excludes the block envelope. State Δ measures serialized growth. WAN confirmation latency, CPU time and on-disk growth remain unmeasured here.
+
+| Family | Payload (B) | State Δ (B) | `p50` / `p95` (ms) | Floor (atoms) | Work vs. ML-DSA-65 |
+|---|---:|---:|---:|---:|---:|
+| Transparent · ML-DSA-65 | `11,022` | `-1` | `0.217` / `0.240` | `22` | `1.00×` |
+| Transparent · everyday ML-DSA-87 | `14,986` | `+48` | `0.294` / `0.324` | `30` | `1.35×` |
+| Transparent · root payment | `69,684` | `+17` | `1.734` / `1.771` | `266` | `7.99×` |
+| FastPay v3 · certificate | `48,577` | `+49,436` | `1.486` / `1.578` | `35` | `6.85×` |
+| FastPay v3 · unwrap | `44,696` | `+41,600` | `1.333` / `1.358` | `28` | `6.14×` |
+| FastSwap · certified settlement | `183,049` | `+9,405` | `19.541` / `23.173` | `2` | `90.04×` |
+| NAVCoin · reserve submission | `14,801` | `+4,965` | `325.363` / `328.150` | `37` | `1,499.19×` |
+| NAVCoin · mint at NAV | `11,465` | `+3,901` | `0.654` / `0.710` | `23` | `3.01×` |
+| Orchard · native action | `18,929` | `+4,010` | `19.866` / `33.455` | `0` | `91.54×` |
+| AssetOrchard · swap v5 | `20,999` | `+4,063` | `77.690` / `95.089` | `0` | `357.97×` |
+| AssetOrchard · private egress v3 | `16,488` | `+67` | `77.478` / `82.943` | `0` | `357.00×` |
+| NFT · mint | `11,264` | `+892` | `0.243` / `0.287` | `32` | `1.12×` |
+| NFT · atomic `nft_offer` acceptance | `11,205` | `-207` | `0.264` / `0.421` | `22` | `1.22×` |
+| Governance · signed amendment batch | `22,538` | `+23,160` | `1.478` / `3.118` | `0` | `6.81×` |
+
+**Price NAVCoin reserve verification separately from minting.** The reserve took `1,499.19×` the baseline work at a `37`-atom floor. The mint took `3.01×` at `23` atoms. FastSwap carried the largest payload at a `2`-atom floor. The FastPay certificate added the most state. All three measured Orchard paths accepted zero fees. Native Orchard used a zero-balance bundle. Deposits and positive exits still use the resource schedule.
+
+**Track 2 — [all six local Cobalt scenarios passed](../status/cobalt-bft-fault-tolerance-20261215.md).** Temporary stores and in-memory requests only. No fault injection on live Testnet-1.
+
+- **Safety & recovery.** Two `5/6` quorums overlap by at least `4` validators and two `17/25` quorums by at least `9`, above fault budgets of `1` and `8`. Five validators certified the original batch after equivocation. With a silent leader, `3/4` formed a timeout certificate in view `0` and precommitted in view `1`. A rejoining validator matched height, tip and state root through three blocks and signed at height `4`.
+- **Admission.** JSON overflow consumed at most `2` extra bytes. The Orchard meter admitted `128` units and rejected the extra bundle before decoding. Native and atomic builders now check the fee before Halo2 verification. Execution retains its balance and state-dependent fee checks. PQ rejected a fifth proof and a fee one unit below the floor. Invalid governance and bridge requests left the affected state unchanged.
+
+### E. Still Open for Alex & Domagoj at `07:30 CET`
+
+1. **Run the user flows inside Task Node.** The wallet app returned `404` on this host. `wallet-proxy` passed. Serve the app on Domagoj's machine and follow a task reward through FastPay send/unwrap. Compare balances and receipts, then check NAVCoin and NFT. Wallet UX, FastSwap settlement and the Orchard transfer still need live evidence. Keep the remaining `REPO ONLY` and `SPEC ONLY` boxes out of the live count.
+2. **Close the USDC round trip.** The `pfusdc-bridge` withdrawal service wasn't deployed on this host. Its endpoint gave no response. Decide where to run it and verify the active route. Check a live Solana USDC deposit and withdrawal against both chains. Neither leg ran overnight. Assign the next epoch watch and recheck the council nonce before signing.
+3. **Decide what gates the 25-validator payment run.** We stayed at six. Review multi-region recovery and agree on the live load, confirmation latency and block-growth measurements needed before expansion. The local harness measured neither WAN recovery time nor a live roster change.
+4. **Review fees in Hive.** Import the packet and check its digest. Use the median ratios as starting weights, `p95` for block budgets and separate rates for payload bytes and positive retained state. Agree on deterministic fee inputs and an activation height before proposing a schedule. **No consensus fee amendment was submitted.**
