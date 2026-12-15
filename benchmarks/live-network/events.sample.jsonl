@@ -1,0 +1,9 @@
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":999,"node_id":"a","event":"block","height":9,"view":0,"kind":"heartbeat","transactions":0,"round_ms":100,"round_timings_ms":{"local_apply_ms":8}}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":1000,"node_id":"a","event":"block","height":10,"view":0,"kind":"heartbeat","transactions":0,"round_ms":2600,"round_timings_ms":{"local_apply_ms":10}}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":62000,"node_id":"b","event":"block","height":11,"view":0,"kind":"heartbeat","transactions":0,"round_ms":3400,"round_timings_ms":{"local_apply_ms":25}}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":66000,"node_id":"a","event":"block","height":12,"view":0,"kind":"transactions","transactions":1,"round_ms":3900,"round_timings_ms":{"local_apply_ms":15}}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":190000,"node_id":"a","event":"timeout_vote","height":14,"view":0,"waited_ms":120000,"view_timeout_ms":120000}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":191000,"node_id":"b","event":"view_change","height":14,"from_view":0,"to_view":1}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":191100,"node_id":"a","event":"view_change","height":14,"from_view":0,"to_view":1}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":195000,"node_id":"b","event":"block","height":14,"view":1,"kind":"reproposal","transactions":null,"round_ms":4500,"round_timings_ms":{"local_apply_ms":40}}
+{"schema":"postfiat-validator-loop-event-v1","unix_ms":200000,"node_id":"b","event":"block","height":15,"view":0,"kind":"heartbeat","transactions":0,"round_ms":5000,"round_timings_ms":{"local_apply_ms":50}}
