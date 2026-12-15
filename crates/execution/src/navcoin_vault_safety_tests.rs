@@ -1278,3 +1278,33 @@ fn paused_or_value_disabled_route_refuses_reserve_funding() {
         }
     }
 }
+
+#[test]
+#[ignore = "opt-in fee sizing"]
+fn empirical_fee_mint() {
+    let _profile = crate::tests::pin_historical_fixture();
+    let (genesis, ledger, key, op) = b23_mint_fixture(false, true);
+    let tx = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &key,
+        NAV_MINT_AT_NAV_TRANSACTION_KIND,
+        ledger.account(&op.issuer).unwrap().sequence + 1,
+        AssetTransactionOperation::NavMintAtNav(op),
+    );
+    let rules = AssetExecutionCompatibility::strict()
+        .with_navcoin_vault_safety_v1_activation_height(Some(HEIGHT));
+    crate::tests::fee_measure::measure(
+        "nav_mint",
+        serde_json::to_vec(&tx).unwrap().len(),
+        minimum_asset_transaction_fee_for_ledger(&ledger, &tx),
+        |_| ledger.clone(),
+        |state| {
+            let r = crate::execute_asset_transaction_with_compatibility(
+                &genesis, state, &tx, HEIGHT, rules,
+            );
+            assert!(r.accepted, "{r:?}");
+        },
+        |state| serde_json::to_vec(state).unwrap().len(),
+    );
+}

@@ -38,6 +38,7 @@ exclude_docs: |
   !status/testnet-path.md
   !status/release-gate-inventory.md
   !status/code-quality-baseline.md
+  !status/empirical-fee-sizing-and-soak-20261215.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -313,6 +314,7 @@ nav:
       - Postmortems: postmortems/README.md
       - Status Log: status/README.md
       - Code Quality Baseline: status/code-quality-baseline.md
+      - Empirical Fee Sizing and Soak: status/empirical-fee-sizing-and-soak-20261215.md
 
 plugins:
   - search
