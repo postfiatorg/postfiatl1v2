@@ -1,5 +1,5 @@
 /-!
-The post-activation Solana gates. One ledger per stable source domain, across
+Solana anchor activation and ingress gates. One ledger per stable source domain, across
 profile revisions. Keys are ordered compressed byte strings represented by
 big-endian naturals. Pairing checks and commitment openings are external inputs.
 -/
@@ -174,5 +174,46 @@ theorem registered_anchor_authenticated {m p a b : Bool} {validKey : Nat → Boo
   obtain ⟨⟨⟨genesis, single⟩, total⟩, accepted⟩ := h
   obtain ⟨keys, ranks, valid, _, ha, hb⟩ := anchor_authenticated accepted
   exact ⟨genesis, single, total, keys, ranks, valid, ha, hb⟩
+
+/-- First executing block requiring safety, from `requires_safety` in
+    `crates/execution/src/solana_bridge.rs`. A proposed profile's activation
+    height has no effect on this check. Other chains require safety even at zero. -/
+def safetyHeight (chain : String) : Nat :=
+  if chain = "postfiat-wan-devnet-2" ∨ chain = "postfiat-testnet-1" then 4096
+  else if chain = "postfiat-local" ∨ chain = "" then 32
+  else 0
+
+/-- First branch of `verify_solana_anchor`. Only `.ok none` bypasses validation.
+    A present policy continues to the limits and witness checks. In particular,
+    a Mainnet `ranked_keys_hex` witness uses `registeredAnchor` even though the
+    historical missing-policy receipt mentions proofs of possession. -/
+def safetyGate (chain : String) (height : Nat) (policy : Option Policy) :
+    Except String (Option Policy) :=
+  match policy with
+  | some p => .ok (some p)
+  | none =>
+    if safetyHeight chain ≤ height then
+      .error "missing governed Solana limits and BLS proofs of possession"
+    else .ok none
+
+theorem safetyGate_error_iff {chain height policy message} :
+    safetyGate chain height policy = .error message ↔
+      policy = none ∧ safetyHeight chain ≤ height ∧
+      message = "missing governed Solana limits and BLS proofs of possession" := by
+  cases policy with
+  | some => simp [safetyGate]
+  | none => by_cases h : safetyHeight chain ≤ height <;> simp [safetyGate, h, eq_comm]
+
+theorem safetyGate_ok_iff {chain height policy next} :
+    safetyGate chain height policy = .ok next ↔
+      next = policy ∧ (policy ≠ none ∨ height < safetyHeight chain) := by
+  cases policy with
+  | some => simp [safetyGate, eq_comm]
+  | none => by_cases h : safetyHeight chain ≤ height <;> simp [safetyGate, h, eq_comm, ← Nat.not_le]
+
+theorem testnet_6506_missing_safety :
+    safetyGate "postfiat-testnet-1" 6506 none =
+      .error "missing governed Solana limits and BLS proofs of possession" := by
+  rfl
 
 end BridgeFinality.GovernedIngress
