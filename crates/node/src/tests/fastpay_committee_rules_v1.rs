@@ -5,7 +5,7 @@
 
 use super::fastpay_payment_safety::{
     commit_fastlane_primary_for_test, copy_fastpay_node_dir, rewrite_fastpay_node_id,
-    signed_owned_deposit_for_test,
+    signed_owned_deposit_for_test, CERT_FEE,
 };
 use super::*;
 
@@ -359,7 +359,7 @@ impl Chain {
             .unwrap()
             .owned_objects
             .into_iter()
-            .find(|object| object.owner_pubkey_hex == owner_hex && object.value == 100)
+            .find(|object| object.owner_pubkey_hex == owner_hex && object.value == 99 + CERT_FEE)
             .expect("funded input");
         let height = self.tip();
         let mut order = postfiat_types::OwnedTransferOrderV3 {
@@ -382,7 +382,7 @@ impl Chain {
                 value: 99,
                 asset: input.asset.clone(),
             }],
-            fee: 1,
+            fee: CERT_FEE,
             nonce: 1,
             memos: Vec::new(),
         };
@@ -730,7 +730,7 @@ fn fastpay_rules_v1_activate_through_governance() {
 #[test]
 fn fastpay_rules_v1_recover_a_lapsed_window_and_stop_deposits_meanwhile() {
     let mut chain = Chain::new("lapse", 4, 9);
-    chain.deposit(100);
+    chain.deposit(99 + CERT_FEE);
     while chain.tip() < 11 {
         chain.deposit(1);
     }
@@ -812,7 +812,7 @@ fn fastpay_rules_v1_recover_a_lapsed_window_and_stop_deposits_meanwhile() {
 fn fastpay_rotating_a_key_back_restores_the_epoch_one_spare() {
     let mut chain = Chain::new("rotate-back", 6, 40);
     let first = chain.keys.validators[5].clone();
-    chain.deposit(100);
+    chain.deposit(99 + CERT_FEE);
     chain.rotate_key("validator-5", &ml_dsa_65_keygen_from_seed(&[55; 32]));
     let drift = chain.health();
     assert_eq!(drift.active.as_ref().unwrap().eligible_signers, 5);

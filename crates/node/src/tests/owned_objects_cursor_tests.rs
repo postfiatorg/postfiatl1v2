@@ -425,7 +425,10 @@ fn owned_objects_continuation_across_a_real_fastpay_apply_is_refused() {
     let owner_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
     let base = options(&dirs[0], &owner_hex);
     let before = owned_objects(base.clone()).expect("before");
-    assert_eq!((before.object_count, before.total_value), (1, 100));
+    assert_eq!(
+        (before.object_count, before.total_value),
+        (1, super::fastpay_payment_safety::ACTIVE_INPUT)
+    );
     // A continuation positioned before the only object, at the read view.
     let cursor = format!(
         "ooc2.{}.-.{}.{}.{}.0",

@@ -50,6 +50,7 @@ fn ar10_execute_issue(archive_replay: bool) -> Receipt {
     let mut ledger = LedgerState::new(Vec::new());
     let mut shielded = ShieldedState::empty();
     crate::execution_actions::execute_asset_orchard_private_primary_issue_action(
+        &mut false,
         &genesis,
         &mut ledger,
         &mut shielded,
@@ -67,6 +68,7 @@ fn ar10_execute_redeem(archive_replay: bool) -> Receipt {
     let mut ledger = LedgerState::new(Vec::new());
     let mut shielded = ShieldedState::empty();
     crate::execution_actions::execute_asset_orchard_private_primary_redeem_action(
+        &mut false,
         &genesis,
         &mut ledger,
         &mut shielded,

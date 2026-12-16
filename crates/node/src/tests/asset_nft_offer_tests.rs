@@ -3049,7 +3049,9 @@
             taker_quote.max_dex_crosses_per_transaction,
             postfiat_types::MAX_DEX_CROSSES_PER_TRANSACTION as u64
         );
-        assert_eq!(taker_quote.match_fee, postfiat_execution::OFFER_MATCH_CROSS_FEE);
+        // V1 still plans the cross but charges no separate matching fee.
+        assert_eq!(taker_quote.match_fee, 0);
+        assert_eq!(taker_quote.minimum_fee, taker_quote.base_offer_fee);
         assert_eq!(taker_quote.state_expansion_fee, 0);
         assert!(!taker_quote.will_create_residual_offer);
         assert_eq!(taker_quote.offer_object_reserve, 0);

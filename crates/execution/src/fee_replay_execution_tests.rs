@@ -3789,3 +3789,185 @@
         assert_eq!(plan.taker_sell_refund, 10);
         assert!(!offer_create_has_residual(&plan));
     }
+
+    #[test]
+    fn fee_schedule_v1_sp1_cutover_rejects_before_signature_and_burns_exact_floor() {
+        let _pin = pin_historical_fixture();
+        let f = ar07_reserve_fixture();
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(5));
+        let sign = |fee| {
+            signed_asset_transaction(
+                &f.genesis,
+                &f.operator_key,
+                NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+                fee,
+                f.ledger.account(&f.operator).unwrap().sequence + 1,
+                AssetTransactionOperation::NavReserveSubmit(f.operation.clone()),
+            )
+        };
+        let run = |tx, height| {
+            crate::execute_asset_transaction_with_compatibility(
+                &f.genesis,
+                &mut f.ledger.clone(),
+                tx,
+                height,
+                rules,
+            )
+        };
+        let legacy = sign(37);
+        assert_eq!(
+            crate::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                &f.ledger, &legacy, 4, rules
+            ),
+            37
+        );
+        assert_eq!(run(&legacy, 4).minimum_fee, 37);
+        let mut cheap = sign(35_058);
+        cheap.signature_hex = "00".repeat(cheap.signature_hex.len() / 2);
+        crate::verification::CALLS.set(0);
+        let rejected = run(&cheap, 5);
+        assert_eq!(crate::verification::CALLS.get(), 0);
+        assert_eq!(rejected.code, "fee_too_low", "{rejected:?}");
+        assert_eq!(rejected.minimum_fee, 35_059);
+        assert_eq!(rejected.fee_burned, 0);
+        let accepted = run(&sign(35_059), 5);
+        assert!(accepted.accepted, "{accepted:?}");
+        assert_eq!(
+            (accepted.fee_charged, accepted.fee_burned),
+            (35_059, 35_059)
+        );
+    }
+
+    #[test]
+    fn fee_schedule_v1_tec_invalid_proof_requires_exact_signed_proof_and_consumes_sequence_once() {
+        let _pin = pin_historical_fixture();
+        let f = ar07_reserve_fixture();
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(5));
+        let sequence = f.ledger.account(&f.operator).unwrap().sequence + 1;
+        let sign = |op| {
+            signed_asset_transaction(
+                &f.genesis,
+                &f.operator_key,
+                NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+                40_000,
+                sequence,
+                AssetTransactionOperation::NavReserveSubmit(op),
+            )
+        };
+        let mut altered = sign(f.operation.clone());
+        let AssetTransactionOperation::NavReserveSubmit(op) = &mut altered.unsigned.operation else {
+            unreachable!()
+        };
+        op.sp1_proof_bytes[8] ^= 1;
+        let authorized = sign(op.clone());
+        let mut ledger = f.ledger.clone();
+        let run = |state: &mut LedgerState, tx: &SignedAssetTransaction| {
+            let rejected =
+                crate::execute_asset_transaction_with_compatibility(&f.genesis, state, tx, 5, rules);
+            assert!(!rejected.accepted);
+            crate::claim_rejected_asset_transaction_fee(&f.genesis, state, tx, rejected, 5, rules)
+        };
+        assert_eq!(run(&mut ledger, &altered).fee_burned, 0);
+        assert_eq!(ledger, f.ledger);
+        let receipt = run(&mut ledger, &authorized);
+        assert_eq!(receipt.code, "tec_invalid_proof", "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
+        let mut expected = f.ledger.clone();
+        let payer = expected.account_mut(&f.operator).unwrap();
+        payer.balance -= 40_000;
+        payer.sequence = sequence;
+        assert_eq!(ledger, expected);
+        assert_eq!(run(&mut ledger, &authorized).fee_burned, 0);
+        assert_eq!(ledger, expected);
+    }
+
+    #[test]
+    fn fee_schedule_v1_transfer_reprices_against_pre_transaction_state() {
+        let _pin = pin_historical_fixture();
+        let g = Genesis::new("fee-schedule");
+        let key = ml_dsa_65_keygen_from_seed(&[9; 32]);
+        let payee = fixture_address(&ml_dsa_65_keygen_from_seed(&[10; 32]).public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
+            fixture_address(&key.public_key),
+            1_000_000,
+            Some(fixture_public(&key)),
+        )]);
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(8));
+        let tx = signed_transfer(&g, &key, payee.clone(), 1_000, 100, 1);
+        let legacy = crate::execute_transfer_with_compatibility(&g, &mut ledger.clone(), &tx, 7, rules);
+        assert_eq!(
+            legacy.minimum_fee,
+            crate::minimum_transfer_fee_for_ledger(&ledger, &tx)
+        );
+        let first = crate::execute_transfer_with_compatibility(&g, &mut ledger, &tx, 8, rules);
+        assert!(first.accepted, "{first:?}");
+        let second = signed_transfer(&g, &key, payee, 1_000, 100, 2);
+        let next = crate::execute_transfer_with_compatibility(&g, &mut ledger, &second, 8, rules);
+        assert!(next.accepted, "{next:?}");
+        assert_eq!(first.minimum_fee, next.minimum_fee + 11);
+    }
+
+    #[test]
+    fn fee_schedule_v1_nft_mint_and_offer_work_before_authentication() {
+        let _pin = pin_historical_fixture();
+        let mut genesis = Genesis::new("fee-nft");
+        genesis.fee_schedule_v1_activation_height = Some(8);
+        let key = ml_dsa_65_keygen_from_seed(&[19; 32]);
+        let owner = fixture_address(&key.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
+            owner.clone(),
+            1_000_000,
+            Some(fixture_public(&key)),
+        )]);
+        let run = |tx, h| {
+            crate::execute_nft_transaction_with_compatibility(
+                &genesis,
+                &mut ledger.clone(),
+                tx,
+                h,
+                crate::AssetExecutionCompatibility::strict(),
+            )
+        };
+        let mint = signed_nft_transaction(
+            &genesis,
+            &key,
+            postfiat_types::NFT_MINT_TRANSACTION_KIND,
+            100,
+            1,
+            nft_mint_operation(owner.clone(), owner, 1, NFT_FLAG_TRANSFERABLE),
+        );
+        assert_eq!(
+            run(&mint, 7).minimum_fee,
+            crate::minimum_nft_transaction_fee_for_ledger(&ledger, &mint)
+        );
+        let receipt = run(&mint, 8);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(
+            receipt.minimum_fee,
+            54 + (serde_json::to_vec(&mint).unwrap().len() as u64).div_ceil(512)
+        );
+        let accept = signed_nft_transaction(
+            &genesis,
+            &key,
+            "nft_offer",
+            30,
+            1,
+            NftTransactionOperation::NftOffer(postfiat_types::NftOfferOperation {
+                nft_id: "11".repeat(48),
+                action: postfiat_types::NftOfferAction::Accept {
+                    id: "22".repeat(48),
+                },
+            }),
+        );
+        crate::verification::CALLS.set(0);
+        let rejected = run(&accept, 8);
+        assert_eq!(rejected.code, "fee_too_low", "{rejected:?}");
+        assert_eq!(crate::verification::CALLS.get(), 0);
+        assert_eq!(
+            rejected.minimum_fee,
+            20 + (serde_json::to_vec(&accept).unwrap().len() as u64).div_ceil(512)
+        );
+    }

@@ -54,6 +54,19 @@ pub fn create_shielded_migrate_batch(
 // Builder-only preflight. Public data can rule out an underpayment before
 // proof verification. Execution still checks the verified balance and any
 // state-dependent fees, including when replaying an archived batch.
+fn check_native_builder_v1(action: &ShieldedAction, ledger: &LedgerState) -> io::Result<u64> {
+    let json = match action {
+        ShieldedAction::OrchardV1(p) => &p.action_json,
+        ShieldedAction::OrchardDepositV1(p) => &p.action_json,
+        ShieldedAction::OrchardWithdrawV1(p) => &p.action_json,
+        _ => return Err(invalid_data("expected native Orchard")),
+    };
+    let len = serde_json::to_vec(action).map_err(invalid_data)?.len() as u64;
+    let (_, _, floor) =
+        fee_schedule_v1::native_gate(action, ledger, json, len).map_err(invalid_data)?;
+    Ok(floor)
+}
+
 fn check_orchard_builder_fee(
     action: &OrchardShieldedAction,
     paid: u64,
@@ -84,6 +97,9 @@ pub fn create_orchard_action_batch(
     let actions = vec![ShieldedAction::OrchardV1(OrchardActionPayload {
         action_json,
     })];
+    if fee_schedule_next(&store, &genesis)? {
+        check_native_builder_v1(&actions[0], &store.read_ledger()?)?;
+    }
     let batch = build_shielded_action_batch(&genesis, actions)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
@@ -146,6 +162,9 @@ pub fn create_orchard_deposit_action_batch(
         ));
     }
     let actions = vec![ShieldedAction::OrchardDepositV1(payload)];
+    if fee_schedule_next(&store, &genesis)? {
+        check_native_builder_v1(&actions[0], &store.read_ledger()?)?;
+    }
     let batch = build_shielded_action_batch(&genesis, actions)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
@@ -194,6 +213,9 @@ pub fn create_orchard_withdraw_action_batch(
         ));
     }
     let actions = vec![ShieldedAction::OrchardWithdrawV1(payload)];
+    if fee_schedule_next(&store, &genesis)? {
+        check_native_builder_v1(&actions[0], &store.read_ledger()?)?;
+    }
     let batch = build_shielded_action_batch(&genesis, actions)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
@@ -206,6 +228,45 @@ pub fn create_shielded_swap_action_batch(
     let genesis = store.read_genesis()?;
     let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let raw_swap_json = read_bounded_json_text_file(&options.swap_file, "shielded swap action")?;
+    if fee_schedule_next(&store, &genesis)? {
+        // Preserve the exact swap_json bytes covered by the relayer signature.
+        let signed: ShieldedAction = serde_json::from_str(&raw_swap_json)
+            .map_err(|_| invalid_data("expected a signed shielded_swap_v1 envelope"))?;
+        let ShieldedAction::ShieldedSwapV1(payload) = &signed else {
+            return Err(invalid_data("expected shielded_swap_v1"));
+        };
+        let Some((metrics, Some(fee))) = fee_schedule_v1::asset_metrics(&signed) else {
+            return Err(invalid_data("missing_relayer_fee"));
+        };
+        let floor = postfiat_execution::fee_schedule_v1::minimum_fee_v1(&metrics)
+            .ok_or_else(|| invalid_data("fee_overflow"))?;
+        postfiat_mempool_dag::check_fee_v1(
+            fee.relayer_fee_pft,
+            floor,
+            metrics.payload_bytes as usize,
+        )
+        .map_err(invalid_data)?;
+        fee_schedule_v1::authorize(
+            &genesis,
+            &store.read_ledger()?,
+            &signed,
+            fee,
+            &mut fee_schedule_v1::Budget::default(),
+        )
+        .map_err(invalid_data)?;
+        let swap: AssetOrchardSwapAction =
+            serde_json::from_str(&payload.swap_json).map_err(invalid_data)?;
+        let domain = orchard_authorizing_domain(&genesis, &swap.pool_id)?;
+        verify_serialized_asset_orchard_swap_action_with_cutover(
+            &swap,
+            &domain,
+            sound_circuits_active,
+        )
+        .map_err(invalid_data)?;
+        let batch = build_shielded_action_batch(&genesis, vec![signed])?;
+        write_shielded_action_batch_file(&options.batch_file, &batch)?;
+        return Ok(batch);
+    }
     let swap_json =
         if let Ok(action) = serde_json::from_str::<AssetOrchardSwapAction>(&raw_swap_json) {
             let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
@@ -224,11 +285,34 @@ pub fn create_shielded_swap_action_batch(
             serde_json::to_string(&action).map_err(invalid_data)?
         };
     let actions = vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        relayer: None,
         swap_json,
     })];
     let batch = build_shielded_action_batch(&genesis, actions)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
+}
+
+/// The local signer takes the raw swap file. RPC callers instead supply
+/// an already signed envelope to create_shielded_swap_action_batch.
+pub fn create_sponsored_swap_batch(
+    options: ShieldedSwapActionBatchOptions,
+    relayer_key_file: PathBuf,
+) -> io::Result<ShieldedActionBatch> {
+    let store = NodeStore::new(&options.data_dir);
+    let genesis = store.read_genesis()?;
+    if !fee_schedule_next(&store, &genesis)? {
+        return create_shielded_swap_action_batch(options);
+    }
+    let raw = read_bounded_json_text_file(&options.swap_file, "shielded swap action")?;
+    let swap: AssetOrchardSwapAction = serde_json::from_str(&raw).map_err(invalid_data)?;
+    let domain = orchard_authorizing_domain(&genesis, &swap.pool_id)?;
+    verify_serialized_asset_orchard_swap_action_with_cutover(
+        &swap, &domain, sound_circuits_v1_active_for_next_block(&store, &genesis)?,
+    ).map_err(invalid_data)?;
+    create_verified_asset_orchard_swap_action_batch_with_relayer(
+        options.data_dir, &swap, options.batch_file, Some(relayer_key_file),
+    )
 }
 
 #[derive(Deserialize)]
@@ -368,7 +452,43 @@ pub fn assemble_shielded_atomic_batch_for_height(
     let active = rules.asset_orchard_sound_circuits_v1_active(height);
     let egress_id =
         postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
+    let mut budget = fee_schedule_v1::Budget::default();
     for action in &actions {
+        if fee_schedule_v1::active(genesis, governance, height) {
+            if let Some((metrics, fee)) = fee_schedule_v1::asset_metrics(action) {
+                let fee = fee.ok_or_else(|| invalid_data("missing_relayer_fee"))?;
+                let floor = postfiat_execution::fee_schedule_v1::minimum_fee_v1(&metrics)
+                    .ok_or_else(|| invalid_data("fee_overflow"))?;
+                postfiat_mempool_dag::check_fee_v1(
+                    fee.relayer_fee_pft,
+                    floor,
+                    metrics.payload_bytes as usize,
+                )
+                .map_err(invalid_data)?;
+                budget = budget.next(&metrics).map_err(invalid_data)?;
+            } else if let ShieldedAction::PqPaymentV1(_) = action {
+                use postfiat_execution::fee_schedule_v1::{TxFamily, TxMetrics};
+                let mut metrics = TxMetrics::new(TxFamily::PqBiniusShielded, 0);
+                metrics.proof_count = 1;
+                budget = budget.next(&metrics).map_err(invalid_data)?;
+            } else {
+                let json = match action {
+                    ShieldedAction::OrchardV1(p) => Some(&p.action_json),
+                    ShieldedAction::OrchardDepositV1(p) => Some(&p.action_json),
+                    ShieldedAction::OrchardWithdrawV1(p) => Some(&p.action_json),
+                    _ => None,
+                };
+                if let Some(json) = json {
+                    // This pure assembler has no ledger. Defer the recipient
+                    // creation reserve to the stateful builder and execution.
+                    let bytes = serde_json::to_vec(action).map_err(invalid_data)?.len() as u64;
+                    let (m, _, _) =
+                        fee_schedule_v1::native_gate_with_reserve(action, json, bytes, 0)
+                            .map_err(invalid_data)?;
+                    budget = budget.next(&m).map_err(invalid_data)?;
+                }
+            }
+        }
         match action {
             ShieldedAction::OrchardV1(payload) => {
                 let native: OrchardShieldedAction =
@@ -510,6 +630,14 @@ pub fn create_shielded_atomic_batch(
         }
         actions.push(source.actions[0].clone());
     }
+    if fee_schedule_v1::active(&genesis, &governance, execution_height) {
+        let ledger = store.read_ledger()?;
+        for action in &actions {
+            if matches!(action, ShieldedAction::OrchardWithdrawV1(_)) {
+                check_native_builder_v1(action, &ledger)?;
+            }
+        }
+    }
     let batch = assemble_shielded_atomic_batch_for_height(
         &genesis,
         &governance,
@@ -550,6 +678,18 @@ pub fn create_verified_asset_orchard_swap_action_batch(
     action: &AssetOrchardSwapAction,
     batch_file: PathBuf,
 ) -> io::Result<ShieldedActionBatch> {
+    create_verified_asset_orchard_swap_action_batch_with_relayer(
+        data_dir, action, batch_file, None,
+    )
+}
+
+/// Local CLI only. Never select a validator key or a faucet key implicitly.
+pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
+    data_dir: PathBuf,
+    action: &AssetOrchardSwapAction,
+    batch_file: PathBuf,
+    relayer_key_file: Option<PathBuf>,
+) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis()?;
     let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
@@ -564,11 +704,27 @@ pub fn create_verified_asset_orchard_swap_action_batch(
             ),
         ));
     }
-    let swap_json = serde_json::to_string(action).map_err(invalid_data)?;
-    let actions = vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
-        swap_json,
-    })];
-    let batch = build_shielded_action_batch(&genesis, actions)?;
+    let mut envelope = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        relayer: None,
+        swap_json: serde_json::to_string(action).map_err(invalid_data)?,
+    });
+    if fee_schedule_next(&store, &genesis)? {
+        let path = relayer_key_file.ok_or_else(|| invalid_data("missing --relayer-key-file"))?;
+        let key = read_transfer_key_file(&data_dir, Some(path))?;
+        let ledger = store.read_ledger()?;
+        let sequence = ledger.account(&key.address)
+            .and_then(|a| a.sequence.checked_add(1))
+            .ok_or_else(|| invalid_data("relayer account or sequence unavailable"))?;
+        let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(invalid_data)?);
+        let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
+        sign_orchard_relayer_fee(&genesis.chain_id, &mut envelope, sequence, &public, &secret, None)?;
+        let Some((_, Some(fee))) = fee_schedule_v1::asset_metrics(&envelope) else {
+            return Err(invalid_data("missing_relayer_fee"));
+        };
+        fee_schedule_v1::authorize(&genesis, &ledger, &envelope, fee,
+            &mut fee_schedule_v1::Budget::default()).map_err(invalid_data)?;
+    }
+    let batch = build_shielded_action_batch(&genesis, vec![envelope])?;
     write_shielded_action_batch_file(&batch_file, &batch)?;
     Ok(batch)
 }

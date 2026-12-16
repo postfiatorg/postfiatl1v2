@@ -937,6 +937,8 @@ pub struct AssetExecutionRules<'g> {
     /// refused. `None` refuses every export.
     pub external_lane_export_root_activation_height: Option<u64>,
     /// Train A governance activation heights (`activation_height.is_some_and(|a| a > 0 && h >= a)`).
+    pub fee_schedule_v1_activation_height: Option<u64>,
+    pub fastpay_pruning_v1_activation_height: Option<u64>,
     pub fastpay_fee_v1_activation_height: Option<u64>,
     pub nft_scaling_v1_activation_height: Option<u64>,
     pub asset_gate_v1_activation_height: Option<u64>,
@@ -1048,6 +1050,9 @@ impl<'g> AssetExecutionRules<'g> {
 
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
         self.root_accounts_active = genesis.root_account_hash.is_some();
+        self = self.with_fee_schedule_v1_genesis(genesis);
+        self.fastpay_pruning_v1_activation_height = genesis.fastpay_pruning_v1_activation_height
+            .or(self.fastpay_pruning_v1_activation_height);
         self.deposit_account_hash = genesis.root_account_hash;
         self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
         self.fastpay_require_input_commitment = genesis.fastpay_require_input_commitment;
@@ -1122,6 +1127,8 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fee_schedule_v1_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
@@ -1181,6 +1188,8 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fee_schedule_v1_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
@@ -1240,6 +1249,8 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fee_schedule_v1_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
@@ -1299,6 +1310,8 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fee_schedule_v1_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
@@ -1358,6 +1371,8 @@ impl<'g> AssetExecutionRules<'g> {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fee_schedule_v1_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
@@ -1545,6 +1560,44 @@ impl<'g> AssetExecutionRules<'g> {
     pub fn asset_orchard_pricing_enforced(&self, block_height: u64) -> bool {
         self.asset_orchard_pricing_enforcement_activation_height
             .is_some_and(|activation_height| block_height >= activation_height)
+    }
+
+    pub const fn with_fee_schedule_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fee_schedule_v1_activation_height = activation_height;
+        self
+    }
+
+    fn with_fee_schedule_v1_genesis(mut self, genesis: &Genesis) -> Self {
+        self.fee_schedule_v1_activation_height = self.fee_schedule_v1_activation_height
+            .into_iter().chain(genesis.fee_schedule_v1_activation_height)
+            .filter(|&h| h > 0).min();
+        self
+    }
+
+    pub fn fee_schedule_v1_active(&self, block_height: u64) -> bool {
+        self.fee_schedule_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    fn fee_schedule_v1_for_genesis(&self, genesis: &Genesis, height: u64) -> bool {
+        self.fee_schedule_v1_active(height)
+            || genesis.fee_schedule_v1_activation_height.is_some_and(|h| h > 0 && height >= h)
+    }
+
+    pub const fn with_fastpay_pruning_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_pruning_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_pruning_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_pruning_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
     }
 
     pub const fn with_fastpay_fee_v1_activation_height(
@@ -1998,7 +2051,8 @@ fn apply_asset_operation(
                 return Err(("wrong_transaction_kind", "target submission transaction kind differs".to_string()));
             }
             require_yolo_target_activation(compatibility, block_height)?;
-            submit_yolo_target_receipt(ledger, operation, &asset_transaction_tx_id(transaction), block_height)
+            submit_yolo_target_with_schedule(ledger, operation, &asset_transaction_tx_id(transaction),
+                block_height, compatibility.fee_schedule_v1_active(block_height))
         }
         AssetTransactionOperation::AssetCreate(operation) => {
             if transaction.unsigned.transaction_kind != ASSET_CREATE_TRANSACTION_KIND {

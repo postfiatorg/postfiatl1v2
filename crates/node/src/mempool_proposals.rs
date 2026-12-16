@@ -46,7 +46,19 @@ pub fn transfer(options: TransferOptions) -> io::Result<Receipt> {
         options.amount,
     )?;
 
-    let receipt = execute_transfer(&genesis, &mut ledger, &signed);
+    let height = next_block_height_from_chain_tip(&store, &genesis)?;
+    let governance = store.read_governance()?;
+    let receipt = if fee_schedule_v1::active(&genesis, &governance, height) {
+        execute_transfer_with_compatibility(
+            &genesis,
+            &mut ledger,
+            &signed,
+            height,
+            asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
+        )
+    } else {
+        execute_transfer(&genesis, &mut ledger, &signed)
+    };
     if receipt.accepted {
         store.write_ledger(&ledger)?;
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
@@ -107,13 +119,15 @@ pub fn submit_transfer_to_mempool(options: TransferOptions) -> io::Result<Mempoo
             PendingStage::Transfers,
         )
         .map_err(|e| e.into_error("mempool dry-run"))?;
-    let signed = build_signed_transfer_for_key(
+    let signed = crate::storage_commit::build_transfer_at_schedule(
         &genesis,
         &fee_ledger,
         &key_file,
         options.to,
         options.amount,
         sequence,
+        None,
+        asset_execution_compatibility.fee_schedule_v1_active(block_height),
     )?;
     admit_signed_transfer_to_mempool(&options.data_dir, signed)
 }
@@ -289,6 +303,13 @@ fn admit_signed_transfer_to_mempool(
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.from,
+            signed.unsigned.sequence,
+        )?;
+    }
     mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = transfer_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -318,7 +339,12 @@ fn admit_signed_transfer_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::Transfers)
         .map_err(|stale| stale.into_error("mempool admission"))?;
-    precheck_transfer(&before, &signed).map_err(precheck_refusal)?;
+    precheck_transfer(
+        &before,
+        &signed,
+        asset_execution_compatibility.fee_schedule_v1_active(block_height),
+    )
+    .map_err(precheck_refusal)?;
     let mut dry_run_ledger = (*before).clone();
     let dry_run_receipt = admission_exec::transfer(
         &genesis,
@@ -419,6 +445,13 @@ fn admit_signed_payment_v2_to_mempool(
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.from,
+            signed.unsigned.sequence,
+        )?;
+    }
     mempool.enforce_limits(&signed.unsigned.from)?;
     let tx_id = payment_v2_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -445,7 +478,12 @@ fn admit_signed_payment_v2_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::PaymentV2)
         .map_err(|stale| stale.into_error("mempool admission"))?;
-    precheck_payment_v2(&before, &signed).map_err(precheck_refusal)?;
+    precheck_payment_v2(
+        &before,
+        &signed,
+        asset_execution_compatibility.fee_schedule_v1_active(block_height),
+    )
+    .map_err(precheck_refusal)?;
     let mut dry_run_ledger = (*before).clone();
     let dry_run_receipt = admission_exec::payment_v2(
         &genesis,
@@ -565,7 +603,36 @@ fn admit_signed_asset_transaction_to_mempool(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.source,
+            signed.unsigned.sequence,
+        )?;
+    }
     let mempool = admission_snapshot(&store)?;
+    let proof_key = if asset_execution_compatibility.fee_schedule_v1_active(block_height)
+        && fee_schedule_v1::sp1(&signed)
+    {
+        let wire = serde_json::to_vec(&signed).map_err(invalid_data)?;
+        let floor = postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+            &ledger,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+        );
+        postfiat_mempool_dag::check_fee_v1(signed.unsigned.fee, floor, wire.len())
+            .map_err(invalid_data)?;
+        let digest = hash_hex("postfiat.tx_id.v1", &wire);
+        fee_schedule_v1::ADMISSION
+            .lock()
+            .unwrap()
+            .check(&digest, Some(&signed.unsigned.source))
+            .map_err(invalid_data)?;
+        Some(digest)
+    } else {
+        None
+    };
     if signed.unsigned.uses_root_authority() {
         if genesis.root_account_hash.is_none() {
             return Err(io::Error::new(
@@ -659,6 +726,16 @@ fn admit_signed_asset_transaction_to_mempool(
             &[],
         );
         if !receipt.accepted {
+            if let Some(key) = proof_key {
+                let payer =
+                    (receipt.code == "invalid_proof").then(|| signed.unsigned.source.clone());
+                if payer.is_some() || receipt.code == "bad_signature" {
+                    fee_schedule_v1::ADMISSION
+                        .lock()
+                        .unwrap()
+                        .penalize(key, payer);
+                }
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{}: {}", receipt.code, receipt.message),
@@ -737,6 +814,16 @@ fn admit_signed_asset_transaction_to_mempool(
         orchard_balances,
     );
     if !dry_run_receipt.accepted {
+        if let Some(key) = proof_key {
+            let payer =
+                (dry_run_receipt.code == "invalid_proof").then(|| signed.unsigned.source.clone());
+            if payer.is_some() || dry_run_receipt.code == "bad_signature" {
+                fee_schedule_v1::ADMISSION
+                    .lock()
+                    .unwrap()
+                    .penalize(key, payer);
+            }
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -872,6 +959,13 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         }
     }
     for leg in [&signed.unsigned.leg_0, &signed.unsigned.leg_1] {
+        if compatibility.fee_schedule_v1_active(block_height) && leg.root_authority.is_none() {
+            crate::private_action_admission::check_pending_relayer(
+                data_dir,
+                &leg.owner,
+                leg.sequence,
+            )?;
+        }
         if mempool.has_account_sequence(&leg.owner, leg.sequence, leg.root_authority.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -898,7 +992,12 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::AtomicSwaps)
         .map_err(|stale| stale.into_error_with_code("mempool admission"))?;
-    precheck_atomic_swap_owners(&before, &signed).map_err(|(code, message)| {
+    precheck_atomic_swap_owners(
+        &before,
+        &signed,
+        compatibility.fee_schedule_v1_active(block_height),
+    )
+    .map_err(|(code, message)| {
         #[cfg(test)]
         crate::mempool_pending_view::test_support::count_precheck_refusal();
         io::Error::new(
@@ -1205,6 +1304,13 @@ fn admit_signed_escrow_transaction_to_mempool(
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.source,
+            signed.unsigned.sequence,
+        )?;
+    }
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = escrow_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1267,7 +1373,12 @@ fn admit_signed_escrow_transaction_to_mempool(
             })?
         }
     };
-    precheck_escrow_transaction(&before, &signed).map_err(precheck_refusal)?;
+    precheck_escrow_transaction(
+        &before,
+        &signed,
+        asset_execution_compatibility.fee_schedule_v1_active(block_height),
+    )
+    .map_err(precheck_refusal)?;
     let mut dry_run_ledger = (*before).clone();
     let dry_run_receipt = admission_exec::escrow(
         &genesis,
@@ -1342,6 +1453,13 @@ fn admit_signed_nft_transaction_to_mempool(
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.source,
+            signed.unsigned.sequence,
+        )?;
+    }
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = nft_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1374,7 +1492,12 @@ fn admit_signed_nft_transaction_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::Nfts)
         .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
-    precheck_nft_transaction(&before, &signed).map_err(precheck_refusal)?;
+    precheck_nft_transaction(
+        &before,
+        &signed,
+        asset_execution_compatibility.fee_schedule_v1_active(block_height),
+    )
+    .map_err(precheck_refusal)?;
     let mut dry_run_ledger = (*before).clone();
     let dry_run_receipt = admission_exec::nft(
         &genesis,
@@ -1433,6 +1556,13 @@ fn admit_signed_offer_transaction_to_mempool(
     let bridge_governance = store.read_governance()?;
     let asset_execution_compatibility =
         asset_execution_compatibility_from_store(&store, &bridge_governance)?;
+    if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+        crate::private_action_admission::check_pending_relayer(
+            data_dir,
+            &signed.unsigned.source,
+            signed.unsigned.sequence,
+        )?;
+    }
     mempool.enforce_limits(&signed.unsigned.source)?;
     let tx_id = offer_transaction_tx_id(&signed);
     if mempool.contains_tx(&tx_id) {
@@ -1555,8 +1685,22 @@ fn no_pending_after(mempool: &MempoolState, stage: PendingStage) -> bool {
 fn precheck_transfer(
     ledger: &LedgerState,
     signed: &SignedTransfer,
+    v1: bool,
 ) -> Result<(), (&'static str, String)> {
-    let minimum_fee = postfiat_execution::minimum_transfer_fee_for_ledger(ledger, signed);
+    let minimum_fee = if v1 {
+        let reserve = postfiat_execution::transfer_state_expansion_fee(ledger, signed);
+        postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(signed),
+            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+            &signed.algorithm_id,
+            false,
+            reserve,
+            reserve > 0,
+        )
+        .ok_or(("fee_overflow", "fee_overflow".into()))?
+    } else {
+        postfiat_execution::minimum_transfer_fee_for_ledger(ledger, signed)
+    };
     if signed.unsigned.fee < minimum_fee {
         return Err((
             "fee_too_low",
@@ -1576,8 +1720,22 @@ fn precheck_transfer(
 fn precheck_payment_v2(
     ledger: &LedgerState,
     signed: &SignedPaymentV2,
+    v1: bool,
 ) -> Result<(), (&'static str, String)> {
-    let minimum_fee = postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, signed);
+    let minimum_fee = if v1 {
+        let reserve = postfiat_execution::payment_v2_state_expansion_fee(ledger, signed);
+        postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(signed),
+            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+            &signed.algorithm_id,
+            false,
+            reserve,
+            reserve > 0,
+        )
+        .ok_or(("fee_overflow", "fee_overflow".into()))?
+    } else {
+        postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, signed)
+    };
     if signed.unsigned.fee < minimum_fee {
         return Err((
             "fee_too_low",
@@ -1801,6 +1959,7 @@ fn precheck_asset_transaction(
 fn precheck_escrow_transaction(
     ledger: &LedgerState,
     signed: &SignedEscrowTransaction,
+    v1: bool,
 ) -> Result<(), (&'static str, String)> {
     let source = precheck_signer_account(
         ledger,
@@ -1813,13 +1972,31 @@ fn precheck_escrow_transaction(
             SignerRole::Source
         },
     )?;
-    let minimum_fee = postfiat_execution::minimum_escrow_transaction_fee_for_ledger(ledger, signed);
+    let minimum_fee = if v1 {
+        let reserve = postfiat_execution::escrow_transaction_state_expansion_fee(ledger, signed);
+        postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(signed),
+            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+            &signed.algorithm_id,
+            signed
+                .unsigned
+                .root_business
+                .as_ref()
+                .is_some_and(|a| a.everyday_approval.is_some()),
+            reserve,
+            false,
+        )
+        .ok_or(("fee_overflow", "fee_overflow".into()))?
+    } else {
+        postfiat_execution::minimum_escrow_transaction_fee_for_ledger(ledger, signed)
+    };
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "escrow")
 }
 
 fn precheck_nft_transaction(
     ledger: &LedgerState,
     signed: &SignedNftTransaction,
+    v1: bool,
 ) -> Result<(), (&'static str, String)> {
     let source = precheck_signer_account(
         ledger,
@@ -1832,7 +2009,24 @@ fn precheck_nft_transaction(
             SignerRole::Source
         },
     )?;
-    let minimum_fee = postfiat_execution::minimum_nft_transaction_fee_for_ledger(ledger, signed);
+    let minimum_fee = if v1 {
+        let reserve = postfiat_execution::nft_transaction_state_expansion_fee(ledger, signed);
+        postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(signed),
+            postfiat_execution::nft_fee_family_v1(&signed.unsigned.operation),
+            &signed.algorithm_id,
+            signed
+                .unsigned
+                .root_business
+                .as_ref()
+                .is_some_and(|a| a.everyday_approval.is_some()),
+            reserve,
+            false,
+        )
+        .ok_or(("fee_overflow", "fee_overflow".into()))?
+    } else {
+        postfiat_execution::minimum_nft_transaction_fee_for_ledger(ledger, signed)
+    };
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "nft")
 }
 
@@ -1841,6 +2035,7 @@ fn precheck_nft_transaction(
 fn precheck_atomic_swap_owners(
     ledger: &LedgerState,
     signed: &SignedAtomicSwapTransaction,
+    v1: bool,
 ) -> Result<(), (&'static str, String)> {
     for (leg, authorization) in [
         (&signed.unsigned.leg_0, &signed.authorization_0),
@@ -1895,8 +2090,7 @@ fn precheck_atomic_swap_owners(
                 ),
             ));
         }
-        let minimum_fee =
-            postfiat_execution::minimum_atomic_swap_leg_fee_for_ledger(ledger, signed, leg);
+        let minimum_fee = postfiat_execution::effective_atomic_leg_fee(ledger, signed, leg, v1);
         if leg.fee < minimum_fee {
             return Err((
                 "fee_too_low",
@@ -4450,10 +4644,44 @@ fn create_mempool_batch_with_max_bytes_inner(
             remaining_payments_v2.push(entry);
         }
     }
-    let pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
+    let mut pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
+    let mut budget = fee_schedule_v1::Budget::default();
+    if v1 {
+        // Only SP1 transactions compete in this payload. All cost one SP1
+        // slot. Preserve sender order for dependent sequences.
+        let mut counts = BTreeMap::new();
+        for entry in &pending_asset_transactions {
+            *counts
+                .entry(entry.transaction.unsigned.source.clone())
+                .or_insert(0usize) += 1;
+        }
+        pending_asset_transactions.sort_by_key(|e| {
+            if fee_schedule_v1::sp1(&e.transaction) && counts[&e.transaction.unsigned.source] == 1 {
+                Some((
+                    std::cmp::Reverse(e.transaction.unsigned.fee),
+                    e.tx_id.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+    }
     let export_bound = external_lane_export_block_bound();
     let mut exports = 0_usize;
     for entry in pending_asset_transactions {
+        let mut next = budget;
+        if v1 && fee_schedule_v1::sp1(&entry.transaction) {
+            use postfiat_execution::fee_schedule_v1::{TxFamily, TxMetrics};
+            match budget.next(&TxMetrics::new(TxFamily::Sp1Groth16Asset, 0)) {
+                Ok(b) => next = b,
+                Err(_) => {
+                    deferred_senders.insert(entry.transaction.unsigned.source.clone());
+                    remaining_asset_transactions.push(entry);
+                    continue;
+                }
+            }
+        }
         let is_export = entry.transaction.unsigned.transaction_kind
             == postfiat_types::EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1;
         if selected_count >= options.max_transactions
@@ -4497,6 +4725,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         );
         if receipt.accepted {
             selected_tx_ids.insert(entry.tx_id);
+            budget = next;
             exports += usize::from(is_export);
             asset_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
@@ -5595,6 +5824,18 @@ fn build_transparent_batch_proposal(
         &shielded,
         &fastpay_pre_state_effects,
     )?;
+    if fee_schedule_v1::active(&genesis, &governance, block_height)
+        && batch
+            .asset_transactions
+            .iter()
+            .filter(|tx| fee_schedule_v1::sp1(tx))
+            .any(|tx| {
+                let id = asset_transaction_tx_id(tx);
+                !receipts.iter().any(|r| r.tx_id == id && r.accepted)
+            })
+    {
+        return Err(invalid_data("cannot propose a rejected SP1 transaction"));
+    }
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch_id, block_height)?;
@@ -5855,6 +6096,14 @@ fn build_shielded_batch_proposal_with_timings(
         true,
         &fastpay_pre_state_effects,
     )?;
+    if fee_schedule_v1::active(&genesis, &governance, block_height) {
+        if let Some(r) = receipts.iter().find(|r| !r.accepted) {
+            return Err(invalid_data(format!(
+                "shielded candidate rejected: {}",
+                r.code
+            )));
+        }
+    }
     timings.state_exec_ms = node_timing_elapsed_ms(stage_start);
     let private_egress_verifier_breakdown = take_asset_orchard_private_egress_timings();
     let private_egress_state_breakdown = take_asset_orchard_private_egress_node_timings();

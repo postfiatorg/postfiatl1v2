@@ -1622,7 +1622,8 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 .unwrap_or("0")
                 .parse::<usize>()
                 .map_err(|_| "--memo-bytes must be a usize".to_string())?;
-            let estimated_weight_bytes = flag_value(flags, "--estimated-weight-bytes")
+            let estimated_weight_bytes = flag_value(flags, "--certificate-bytes")
+                .or_else(|| flag_value(flags, "--estimated-weight-bytes"))
                 .map(|value| {
                     value
                         .parse::<usize>()

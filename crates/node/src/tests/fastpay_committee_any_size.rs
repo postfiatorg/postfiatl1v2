@@ -1,6 +1,6 @@
 use super::fastpay_payment_safety::{
     commit_fastlane_primary_for_test, copy_fastpay_node_dir, rewrite_fastpay_node_id,
-    signed_owned_deposit_for_test,
+    signed_owned_deposit_for_test, CERT_FEE,
 };
 use super::*;
 
@@ -46,10 +46,10 @@ fn owner_signed_transfer(
         inputs: vec![input],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: "committee-any-size-recipient".to_string(),
-            value: value - 1,
+            value: value - CERT_FEE,
             asset,
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce,
         memos: Vec::new(),
     };
@@ -218,7 +218,7 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
                 id: "11".repeat(48),
                 version: 1,
             },
-            100,
+            99 + CERT_FEE,
             "PFT".to_string(),
             1,
         );
@@ -834,7 +834,7 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
         assert!(receipt.accepted, "{receipt:?}");
     };
     for _ in 0..size {
-        deposit(100, &mut sequence);
+        deposit(99 + CERT_FEE, &mut sequence);
     }
     while tip(&store) < epoch2.valid_from_height {
         deposit(1, &mut sequence);
@@ -858,7 +858,7 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
         .unwrap()
         .owned_objects
         .into_iter()
-        .filter(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 100)
+        .filter(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE)
         .collect();
     assert_eq!(inputs.len(), size);
     step(

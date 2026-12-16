@@ -268,3 +268,10 @@ fn nft() {
         fixture_address(&buyer.public_key)
     );
 }
+
+#[test]
+#[ignore = "opt-in fee sizing, same-host ML-DSA-65 control"]
+fn provisional_shapes_plain() {
+    let _profile = pin_historical_fixture();
+    transfer_pair();
+}

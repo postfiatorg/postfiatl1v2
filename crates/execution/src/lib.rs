@@ -13,6 +13,7 @@ mod input_commitment;
 mod verification;
 pub use input_commitment::fastpay_input_commitment;
 pub use verification::with_transaction_verification;
+pub mod fee_schedule_v1;
 pub mod pq_proof_quota;
 pub mod shielded_funding;
 

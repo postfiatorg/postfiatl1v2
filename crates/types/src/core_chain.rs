@@ -313,6 +313,42 @@ pub const MAX_PAYMENT_MEMO_TOTAL_BYTES: usize = 512;
 pub const MAX_OWNED_INPUTS_PER_TRANSFER: usize = 2048;
 pub const MAX_OWNED_OUTPUTS_PER_TRANSFER: usize = 8;
 pub const MAX_OWNED_OBJECTS: usize = 100_000;
+// Consensus parameters from FeeScheduleV1.v1Params.
+pub const FEE_V1_BASE_TX_FEE_ATOMS: u64 = 1;
+pub const FEE_V1_PAYLOAD_BYTE_QUANTUM: u64 = 512;
+pub const FEE_V1_STATE_BYTE_QUANTUM: u64 = 256;
+pub const FEE_V1_ML_DSA_65_VERIFY_FEE_ATOMS: u64 = 0;
+pub const FEE_V1_ML_DSA_87_VERIFY_FEE_ATOMS: u64 = 10;
+pub const FEE_V1_SLH_DSA_VERIFY_FEE_ATOMS: u64 = 128;
+pub const FEE_V1_EVERYDAY_APPROVAL_FEE_ATOMS: u64 = 1;
+pub const FEE_V1_FASTPAY_BASE_FEE_ATOMS: u64 = 25;
+pub const FEE_V1_FASTPAY_VOTE_VERIFY_FEE_ATOMS: u64 = 16;
+pub const FEE_V1_FASTPAY_INPUT_FEE_ATOMS: u64 = 1;
+pub const FEE_V1_FASTPAY_NEW_OBJECT_FEE_ATOMS: u64 = 1_000;
+pub const FEE_V1_FASTPAY_PRUNABLE_STATE_FEE_ATOMS: u64 = 20;
+pub const FEE_V1_FASTPAY_DEPOSIT_MIN_FEE_ATOMS: u64 = 22;
+pub const FEE_V1_FASTSWAP_EXEC_SURCHARGE_ATOMS: u64 = 500;
+pub const FEE_V1_FASTSWAP_SETTLEMENT_MIN_FEE_ATOMS: u64 = 1_000;
+pub const FEE_V1_SP1_GROTH16_VERIFY_FEE_ATOMS: u64 = 35_000;
+pub const FEE_V1_ORCHARD_ACTION_PROOF_FEE_ATOMS: u64 = 6_000;
+pub const FEE_V1_ORCHARD_BUNDLE_PROOF_MIN_FEE_ATOMS: u64 = 14_000;
+pub const FEE_V1_ASSET_ORCHARD_PROOF_FEE_ATOMS: u64 = 42_000;
+pub const FEE_V1_PQ_BINIUS_PROOF_FEE_ATOMS: u64 = 4_500;
+pub const FEE_V1_NAV_MINT_WORK_FEE_ATOMS: u64 = 40;
+pub const FEE_V1_NFT_MINT_WORK_FEE_ATOMS: u64 = 40;
+pub const FEE_V1_NFT_OFFER_ACCEPT_WORK_FEE_ATOMS: u64 = 20;
+pub const FEE_V1_BLOCK_PROOF_COMPUTE_UNITS_MAX: u64 = 4_000;
+pub const FEE_V1_BLOCK_DISCRETIONARY_PROOF_UNITS_MAX: u64 = 3_000;
+pub const FEE_V1_SP1_GROTH16_PROOF_UNITS: u64 = 1_000;
+pub const FEE_V1_ASSET_ORCHARD_PROOF_UNITS: u64 = 1_050;
+pub const FEE_V1_ORCHARD_ACTION_PROOF_UNITS: u64 = 125;
+pub const FEE_V1_ORCHARD_BUNDLE_PROOF_MIN_UNITS: u64 = 325;
+pub const FEE_V1_PQ_BINIUS_PROOF_UNITS: u64 = 250;
+pub const FEE_V1_PQ_MAX_PROOFS_PER_BLOCK: u64 = 4;
+pub const FEE_V1_MAX_ORCHARD_ACTIONS_PER_BLOCK: u64 = 16;
+pub const FEE_V1_MAX_GOV_AMENDMENTS_PER_BLOCK: u64 = 4;
+pub const FEE_V1_MAX_GOV_BATCH_BYTES_PER_BLOCK: u64 = 262_144;
+
 /// Sui-inspired FastPay fee constants (active at `fastpay_fee_v1_activation_height`).
 pub const FASTPAY_MIN_BASE_FEE_ATOMS: u64 = 25;
 pub const FASTPAY_FEE_BYTE_QUANTUM: usize = 512;
@@ -431,6 +467,9 @@ pub struct Genesis {
     /// Require the signed input commitment for FastPay v3 from genesis.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fastpay_require_input_commitment: bool,
+    /// Earliest scheduled cutover to the v1 fee and proof-unit tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_schedule_v1_activation_height: Option<u64>,
     /// Reclaim terminal FastPay obligations at and after this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_pruning_v1_activation_height: Option<u64>,
@@ -532,6 +571,18 @@ pub fn governance_bft_quorum_v1_active(
 ) -> bool {
     governance_bft_quorum_v1_activation_height(genesis, governance)
         .is_some_and(|activation| height >= activation)
+}
+
+/// Governance may advance the genesis cutover, but cannot postpone it.
+pub fn fee_schedule_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis.fee_schedule_v1_activation_height
+        .into_iter()
+        .chain(governance.fee_schedule_v1_activation_height())
+        .filter(|&height| height > 0)
+        .min()
 }
 
 /// The FastPay recovery v2 activation height: genesis first, else governance.
@@ -714,6 +765,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
+            fee_schedule_v1_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -754,6 +806,7 @@ impl Genesis {
             orchard_resource_limits_v1: true,
             dex_fill_budget_v1_activation_height: Some(1),
             orchard_deposit_binding_v1_activation_height: Some(1),
+            fee_schedule_v1_activation_height: Some(1),
             fastpay_pruning_v1_activation_height: Some(1),
             escrow_security_v2_activation_height: Some(1),
             solana_epoch_history_bounds_v1_activation_height: Some(1),
@@ -784,6 +837,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             fastpay_compact_recovery_activation_height: None,
             fastpay_require_input_commitment: false,
+            fee_schedule_v1_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
             escrow_security_v2_activation_height: None,
             solana_epoch_history_bounds_v1_activation_height: None,
@@ -961,6 +1015,9 @@ impl Genesis {
             if height == 0 || self.root_account_hash.is_none() {
                 return Err("genesis fastpay_compact_recovery_activation_height must be positive and needs the root-key profile".to_string());
             }
+        }
+        if self.fee_schedule_v1_activation_height == Some(0) {
+            return Err("genesis fee_schedule_v1_activation_height must be positive".to_string());
         }
         if self.fastpay_pruning_v1_activation_height == Some(0) {
             return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());

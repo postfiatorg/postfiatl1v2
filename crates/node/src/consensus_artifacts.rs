@@ -2582,6 +2582,25 @@ pub(super) fn check_orchard_block_budget(
     Ok(())
 }
 
+pub(super) fn check_shielded_budget_at(
+    g: &Genesis,
+    gov: &GovernanceState,
+    height: u64,
+    batch: &ShieldedActionBatch,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<()> {
+    if !crate::fee_schedule_v1::active(g, gov, height) {
+        return check_orchard_block_budget(g, batch);
+    }
+    crate::fee_schedule_v1::check_batch(batch)?;
+    let work = shielded_account_work_for_height(gov, g, height, batch).map_err(invalid_data)?;
+    crate::account_block_budget::check_v1(
+        g,
+        effects,
+        work.saturating_add(crate::fee_schedule_v1::additional_signature_work(batch)),
+    )
+}
+
 /// The v1 caller has already checked the complete logical batch ID in the
 /// height-aware meter. Preserve legacy shape, ID and domain rules otherwise.
 pub(super) fn verify_shielded_for_height(
@@ -2591,7 +2610,7 @@ pub(super) fn verify_shielded_for_height(
     b: &ShieldedActionBatch,
     class: PqWorkClass,
 ) -> io::Result<(PqPins, PqProofLatencyMetrics)> {
-    check_orchard_block_budget(g, b)?;
+    check_shielded_budget_at(g, gov, h, b, &[])?;
     pq_payment_fixture::check_batch_domain(g, b)?;
     check_pq_shape(g, gov, h, b)?;
     if !active_pq(g, gov, h, b) && g.root_account_hash.is_some() {
@@ -4367,6 +4386,9 @@ pub(super) fn verify_signed_governance_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    if crate::fee_schedule_v1::active(genesis, governance, proposal_slot) {
+        crate::fee_schedule_v1::governance_gate(batch).map_err(invalid_data)?;
+    }
     check_quota_domains(genesis, batch)?;
     if let Some(change) = &batch.validator_change {
         if batch.root_approval.is_some() {

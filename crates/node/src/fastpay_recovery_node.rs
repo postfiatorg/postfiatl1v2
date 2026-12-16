@@ -263,6 +263,10 @@ struct FastPayLedgerSnapshotSidecarV1<L = LedgerState> {
     genesis: Genesis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fastpay_fee_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fee_schedule_v1_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fastpay_pruning_v1_activation_height: Option<u64>,
     base_pending_unanchored_count: usize,
 }
 
@@ -278,7 +282,7 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
     meta: &postfiat_storage::TransactionalStoreMetaV1,
     ledger: SidecarLedger<'_>,
     genesis: &Genesis,
-    fastpay_fee_v1_activation_height: Option<u64>,
+    governance: &GovernanceState,
     base_pending_unanchored_count: usize,
 ) -> io::Result<()> {
     // The keyed engine already supplies the authenticated ledger on a cold read.
@@ -299,7 +303,13 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         scheduled_activation_height: meta.scheduled_activation_height,
         ledger,
         genesis: genesis.clone(),
-        fastpay_fee_v1_activation_height,
+        fastpay_fee_v1_activation_height: governance.fastpay_fee_v1_activation_height(),
+        fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ),
+        fastpay_pruning_v1_activation_height: postfiat_types::fastpay_pruning_v1_activation_height(
+            genesis, governance,
+        ),
         base_pending_unanchored_count,
     };
 
@@ -433,9 +443,13 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            crate::block_replay_wallet::FastPayFenceRules::at(
+            crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                postfiat_execution::FastPayFeeSchedule {
+                    activation: snapshot.fee_schedule_v1_activation_height,
+                    pruning: snapshot.fastpay_pruning_v1_activation_height,
+                },
                 sidecar.finalized_height.saturating_add(1),
             ),
         )?;
@@ -630,9 +644,13 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            crate::block_replay_wallet::FastPayFenceRules::at(
+            crate::block_replay_wallet::FastPayFenceRules::with_fees(
                 &snapshot.genesis,
                 snapshot.fastpay_fee_v1_activation_height,
+                postfiat_execution::FastPayFeeSchedule {
+                    activation: snapshot.fee_schedule_v1_activation_height,
+                    pruning: snapshot.fastpay_pruning_v1_activation_height,
+                },
                 sidecar.finalized_height.saturating_add(1),
             ),
         )
@@ -1496,7 +1514,8 @@ fn load_fastpay_state(
 
                 let base_ledger = store.read_ledger()?;
                 let genesis = store.read_genesis()?;
-                let fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
+                let governance = store.read_governance()?;
+                let fee_v1_activation = governance.fastpay_fee_v1_activation_height();
                 let base_pending_unanchored_count =
                     fastpay_pre_state_effects_for_next_block(store, &base_ledger)?.len();
                 let _ = write_fastpay_ledger_snapshot_sidecar(
@@ -1504,7 +1523,7 @@ fn load_fastpay_state(
                     &meta,
                     SidecarLedger::Decoded(&base_ledger),
                     &genesis,
-                    fee_v1_activation,
+                    &governance,
                     base_pending_unanchored_count,
                 );
                 let _ = write_chain_tip_generation_sidecar(
@@ -1630,7 +1649,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             }
             continue;
         }
-        let fastpay_fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
+        let governance = store.read_governance()?;
         if store.read_chain_tip()? != tip {
             continue;
         }
@@ -1647,7 +1666,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             &effects,
             crate::block_replay_wallet::FastPayFenceRules::at(
                 &store.read_genesis()?,
-                fastpay_fee_v1_activation,
+                &governance,
                 tip.height.saturating_add(1),
             ),
         )?;
@@ -3571,6 +3590,9 @@ pub(super) fn owned_apply_v3_with_result(
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
+        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
+            .check_transfer(&certificate, next_block_height(height))
+            .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
@@ -3728,6 +3750,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         let prior_issued_line = next_ledger
             .trustline_for_account_asset(&certificate.order.to_address, &certificate.order.asset)
             .cloned();
+        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &store.read_governance()?)
+            .check_unwrap(&certificate, next_block_height(height))
+            .map_err(|error| fastpay_invalid_data(format!("FastPay fee: {error:?}")))?;
         let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,

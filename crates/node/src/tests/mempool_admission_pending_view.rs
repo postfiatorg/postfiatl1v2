@@ -104,8 +104,10 @@ fn sign_transfer(
 
 /// The minimum fee of a transfer between two accounts that both exist.
 fn transfer_fee(net: &Net, ledger: &LedgerState, key: &DevKeyFile, to: &str) -> u64 {
-    let probe = sign_transfer(net, key, to, 1, 0, 1);
-    postfiat_execution::minimum_transfer_fee_for_ledger(ledger, &probe)
+    build_signed_transfer_for_key(&net.genesis, ledger, key, to.to_owned(), 1, 1)
+        .expect("price transfer for pending view")
+        .unsigned
+        .fee
 }
 
 fn sign_payment_v2(

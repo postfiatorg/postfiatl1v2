@@ -4884,21 +4884,8 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
 
 #[test]
 fn external_proposal_certificates_apply_non_transparent_batches() {
-    let data_dir = std::env::temp_dir().join(format!(
-        "postfiat-external-certificate-apply-test-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-
-    init(InitOptions {
-        data_dir: data_dir.clone(),
-        chain_id: "postfiat-local".to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 2,
-    })
-    .expect("init external certificate apply test");
+    // The first certified batch is a historical cleartext migration.
+    let (data_dir, _) = pre_cutover_shielded_store("postfiat-external-certificate-apply-test", 2);
     let validator_keys =
         read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
     let split_key_paths = write_split_validator_key_files(&data_dir, &validator_keys);
@@ -5510,13 +5497,8 @@ fn corrupt_chain_tip_fails_closed_for_commit() {
     })
     .expect("apply first batch");
 
-    let store = NodeStore::new(&data_dir);
-    let mut corrupt_tip = store.read_chain_tip().expect("chain tip");
-    corrupt_tip.schema = "postfiat-chain-tip-corrupt-test".to_string();
-    store
-        .write_chain_tip(&corrupt_tip)
-        .expect("write corrupt chain tip");
-
+    // Fee quoting reads the tip. Corrupt it only after building a valid batch
+    // so this exercises the commit path.
     let second_batch_file = data_dir.join("second-batch.json");
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.clone(),
@@ -5526,6 +5508,13 @@ fn corrupt_chain_tip_fails_closed_for_commit() {
         batch_file: second_batch_file.clone(),
     })
     .expect("second batch");
+
+    let store = NodeStore::new(&data_dir);
+    let mut corrupt_tip = store.read_chain_tip().expect("chain tip");
+    corrupt_tip.schema = "postfiat-chain-tip-corrupt-test".to_string();
+    store
+        .write_chain_tip(&corrupt_tip)
+        .expect("write corrupt chain tip");
     let error = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.clone(),
         batch_file: second_batch_file,

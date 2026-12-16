@@ -984,7 +984,7 @@ mod transport_batch_payload_tests {
             data_dir: data_dirs[funding_index].clone(),
             key_file: Some(data_dirs[0].join("faucet_key.json")),
             to: fresh_address.clone(),
-            amount: 100,
+            amount: 200,
             batch_file: funding_batch.clone(),
         })
         .expect("create fresh wallet funding batch");
@@ -1028,6 +1028,7 @@ mod transport_batch_payload_tests {
             .expect("pre-deposit source")
             .balance;
         let before_owned_count = before_deposit.owned_objects.len();
+        const DEPOSIT_FEE: u64 = 64;
         let deposit = postfiat_types::OwnedDepositV1 {
             everyday_intent: None,
             domain: postfiat_types::FastSwapChainDomainV1 {
@@ -1042,7 +1043,7 @@ mod transport_batch_payload_tests {
                 .expect("deposit source")
                 .sequence
                 + 1,
-            fee_pft: 2,
+            fee_pft: DEPOSIT_FEE,
             destination_owner_pubkey: deposit_source_pubkey,
             asset: "PFT".to_owned(),
             amount_atoms: 40,
@@ -1098,17 +1099,17 @@ mod transport_batch_payload_tests {
                 .expect("owned deposit receipt");
             assert!(receipt.accepted);
             assert_eq!(receipt.code, "owned_deposit_applied");
-            assert_eq!(receipt.fee_burned, 2);
+            assert_eq!(receipt.fee_burned, DEPOSIT_FEE);
             let ledger = store.read_ledger().expect("post-deposit ledger");
             let account = ledger
                 .account(&fresh_address)
                 .expect("post-deposit source");
-            assert_eq!(account.balance, before_deposit_balance - 42);
+            assert_eq!(account.balance, before_deposit_balance - 40 - DEPOSIT_FEE);
             assert_eq!(ledger.owned_objects.len(), before_owned_count + 1);
             let owned = ledger.owned_objects.last().expect("deposited object");
             assert_eq!(owned.value, 40);
             assert_eq!(owned.asset, "PFT");
-            assert_eq!(account.balance + owned.value + 2, before_deposit_balance);
+            assert_eq!(account.balance + owned.value + DEPOSIT_FEE, before_deposit_balance);
             assert!(verify_blocks(NodeOptions {
                 data_dir: data_dir.clone(),
             })

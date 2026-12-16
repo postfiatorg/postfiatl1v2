@@ -945,6 +945,7 @@ fn private_issue_payload(
         .unwrap()
         .primary_market_policy;
     AssetOrchardPrivatePrimaryIssueActionPayload {
+        relayer: None,
         version: 1,
         schema: "postfiat-asset-orchard-private-primary-issue-action-v1".to_string(),
         pool_id: "asset-orchard-v1".to_string(),

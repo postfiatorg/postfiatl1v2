@@ -751,12 +751,23 @@ pub(super) fn apply_with_pricing(
         .pq_quota_active_at(chain.id, genesis_digest, chain.protocol, height)
         .then(|| governance.pq_block_quota_at(chain.id, genesis_digest, chain.protocol, height))
         .transpose()?;
+    let v1_fee = if postfiat_types::fee_schedule_v1_activation_height(genesis, governance)
+        .is_some_and(|start| height >= start)
+    {
+        Some(postfiat_execution::pq_proof_quota::check_pq_fee_at_height(
+            genesis, governance, payment, height, pricing,
+        )?)
+    } else {
+        None
+    };
     let (next, receipt) =
         pq_pool_state::prepare_pair_for_class(pool, payment, chain, height, class, quota)?;
     let pair = next.pending.back().ok_or("pq_missing_pair")?;
     let native = terms.asset == [0; 48];
-    let (fee, base_minimum) =
-        fee_terms_with_pricing(governance, &terms, pair.fee, height, pricing)?;
+    let (fee, base_minimum) = match v1_fee {
+        Some(fees) => fees,
+        None => fee_terms_with_pricing(governance, &terms, pair.fee, height, pricing)?,
+    };
     let issued_spend = !native && terms.mode != Mode::Shield;
     let mut collector = None;
     let payer = terms

@@ -59,6 +59,8 @@ pub struct AtomicSwapFeeQuoteOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapLegFeeQuoteReport {
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub owner: String,
     pub sender_balance: u64,
     pub sender_sequence: u64,
@@ -73,6 +75,10 @@ pub struct AtomicSwapLegFeeQuoteReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapFeeQuoteReport {
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub parent_height: u64,
@@ -293,21 +299,21 @@ pub fn atomic_swap_fee_quote(
             )
         },
     )?;
+    let v1 = compatibility.fee_schedule_v1_active(quote_height);
     let mut stabilized = false;
     for _ in 0..32 {
-        let base_fee = minimum_atomic_swap_fee(&quote_transaction);
-        let minimum_0 = base_fee
-            .checked_add(atomic_swap_leg_state_expansion_fee(
-                &ledger,
-                &quote_transaction.unsigned.leg_0,
-            ))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "leg_0 fee overflow"))?;
-        let minimum_1 = base_fee
-            .checked_add(atomic_swap_leg_state_expansion_fee(
-                &ledger,
-                &quote_transaction.unsigned.leg_1,
-            ))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "leg_1 fee overflow"))?;
+        let minimum_0 = postfiat_execution::effective_atomic_leg_fee(
+            &ledger,
+            &quote_transaction,
+            &quote_transaction.unsigned.leg_0,
+            v1,
+        );
+        let minimum_1 = postfiat_execution::effective_atomic_leg_fee(
+            &ledger,
+            &quote_transaction,
+            &quote_transaction.unsigned.leg_1,
+            v1,
+        );
         if quote_transaction.unsigned.leg_0.fee == minimum_0
             && quote_transaction.unsigned.leg_1.fee == minimum_1
         {
@@ -324,7 +330,6 @@ pub fn atomic_swap_fee_quote(
         ));
     }
 
-    let base_fee = minimum_atomic_swap_fee(&quote_transaction);
     let state_expansion_0 =
         atomic_swap_leg_state_expansion_fee(&ledger, &quote_transaction.unsigned.leg_0);
     let state_expansion_1 =
@@ -337,9 +342,19 @@ pub fn atomic_swap_fee_quote(
         postfiat_execution::required_account_reserve(&quote_transaction.unsigned.leg_0.owner);
     let reserve_1 =
         postfiat_execution::required_account_reserve(&quote_transaction.unsigned.leg_1.owner);
-    let weight = atomic_swap_transaction_weight_bytes(&quote_transaction);
+    let weight = if v1 {
+        serde_json::to_vec(&quote_transaction)
+            .map_err(invalid_data)?
+            .len()
+    } else {
+        atomic_swap_transaction_weight_bytes(&quote_transaction)
+    };
 
     Ok(AtomicSwapFeeQuoteReport {
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_0
+            .checked_add(minimum_1)
+            .ok_or_else(|| invalid_data("fee_overflow"))?,
         schema: ATOMIC_SWAP_FEE_QUOTE_SCHEMA.to_string(),
         transaction_kind: postfiat_types::ATOMIC_SWAP_TRANSACTION_KIND.to_string(),
         parent_height: parent.height,
@@ -356,7 +371,8 @@ pub fn atomic_swap_fee_quote(
             sender_sequence: owner_0_sequence,
             sequence: sequence_0,
             mempool_pending_for_owner: pending_0,
-            base_atomic_swap_fee: base_fee,
+            effective_minimum_fee: minimum_0,
+            base_atomic_swap_fee: minimum_0 - state_expansion_0,
             state_expansion_fee: state_expansion_0,
             minimum_fee: minimum_0,
             sender_balance_after_fee: balance_after_0,
@@ -369,7 +385,8 @@ pub fn atomic_swap_fee_quote(
             sender_sequence: owner_1_sequence,
             sequence: sequence_1,
             mempool_pending_for_owner: pending_1,
-            base_atomic_swap_fee: base_fee,
+            effective_minimum_fee: minimum_1,
+            base_atomic_swap_fee: minimum_1 - state_expansion_1,
             state_expansion_fee: state_expansion_1,
             minimum_fee: minimum_1,
             sender_balance_after_fee: balance_after_1,

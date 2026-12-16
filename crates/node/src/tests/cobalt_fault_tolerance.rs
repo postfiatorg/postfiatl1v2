@@ -358,7 +358,7 @@ fn native_orchard_builders_reject_underpayment_before_proof_checks() {
         circuit_id: OrchardCircuitId::action_v2(),
         flags: OrchardFlags::enabled(),
         anchor: OrchardAnchor::from_bytes(&[1; 32]).unwrap(),
-        nullifiers: vec![],
+        nullifiers: vec![OrchardNullifier::parse_hex("01".repeat(32)).unwrap()],
         randomized_verification_keys: vec![],
         value_commitments: vec![],
         output_commitments: vec![],
@@ -405,9 +405,9 @@ fn native_orchard_builders_reject_underpayment_before_proof_checks() {
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().unwrap();
     let governance = store.read_governance().unwrap();
-    let native = |balance, fee| {
+    let native = |fee: u64| {
         let mut item = action.clone();
-        item.value_balance = balance;
+        item.value_balance = fee.try_into().unwrap();
         item.fee = fee;
         ShieldedAction::OrchardV1(postfiat_types::OrchardActionPayload {
             action_json: serde_json::to_string(&item).unwrap(),
@@ -415,12 +415,18 @@ fn native_orchard_builders_reject_underpayment_before_proof_checks() {
     };
     let assemble =
         |actions| assemble_shielded_atomic_batch_for_height(&genesis, &governance, 1, actions);
-    // A fee-free internal action and a fee exactly at the floor pass this
-    // preflight. A later underpayment must still refuse the entire batch.
-    let mut actions = vec![native(0, 0), native(minimum as i64, minimum)];
-    assemble(actions.clone()).unwrap();
-    actions.push(native(fee as i64, fee));
-    refused(assemble(actions).unwrap_err(), "action");
+
+    // Price the complete envelope, including the decimal fee and balance.
+    // A synthetic proof can pass preflight but cannot pass verification.
+    let quote = |fee| orchard_wire_floor(&native(fee), action.nullifiers.len(), 0).unwrap();
+    let floor = quote(postfiat_types::FEE_V1_ORCHARD_BUNDLE_PROOF_MIN_FEE_ATOMS);
+    assert_eq!(quote(floor), floor);
+    assemble(vec![native(floor)]).unwrap();
+    for paid in [0, floor - 1] {
+        let error = assemble(vec![native(floor), native(paid)]).unwrap_err();
+        assert_eq!(error.to_string(), "rejectedFeeTooLow");
+        assert!(!batch_file.exists());
+    }
 
     let deposit_file = dir.join("deposit.json");
     let deposit = OrchardDepositActionFile {

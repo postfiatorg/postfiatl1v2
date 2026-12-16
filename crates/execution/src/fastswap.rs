@@ -71,6 +71,47 @@ pub struct PreparedFastSwapV1 {
     pub effects: FastSwapEffectsV1,
 }
 
+/// Before voting, the certificates do not exist yet. At settlement both
+/// certificates, including every carried vote, contribute to the exact split.
+pub fn check_fastswap_fee(
+    signed: &SignedFastSwapIntentV1,
+    certificates: Option<(
+        &postfiat_types::FastSwapCertificateV1,
+        &postfiat_types::FastSwapCertificateV1,
+    )>,
+    height: u64,
+    activation: Option<u64>,
+) -> Result<(), FastSwapAdmissionError> {
+    use crate::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};
+    if activation.is_none_or(|a| a == 0 || height < a) {
+        return Ok(());
+    }
+    let (bytes, votes) = match certificates {
+        Some((lock, decision)) => (
+            serde_json::to_vec(&(signed, lock, decision)),
+            lock.votes
+                .len()
+                .checked_add(decision.votes.len())
+                .ok_or(FastSwapAdmissionError::AmountOverflow)? as u64,
+        ),
+        None => (
+            serde_json::to_vec(signed),
+            2 * u64::from(signed.intent.domain.quorum),
+        ),
+    };
+    let payload = bytes.map_err(|_| FastSwapAdmissionError::AmountOverflow)?;
+    let floor = minimum_fee_v1(&TxMetrics {
+        quorum_votes: votes,
+        ..TxMetrics::new(TxFamily::FastSwapSettlement, payload.len() as u64)
+    })
+    .ok_or(FastSwapAdmissionError::AmountOverflow)?;
+    let half = floor.div_ceil(2);
+    if signed.intent.party_0.fee_burn_pft < half || signed.intent.party_1.fee_burn_pft < half {
+        return Err(FastSwapAdmissionError::FeeConservation);
+    }
+    Ok(())
+}
+
 pub fn validate_fastswap_admission(
     state: &FastLaneStateV1,
     signed: &SignedFastSwapIntentV1,
@@ -1003,6 +1044,54 @@ mod tests {
                 deposit_id: postfiat_types::FastSwapDepositIdV1([id; 48]),
             },
         }
+    }
+
+    #[test]
+    fn fee_schedule_v1_fastswap_height_and_party_split() {
+        let mut signed = fixture().signed;
+        assert!(check_fastswap_fee(&signed, None, 9, Some(10)).is_ok());
+        assert!(check_fastswap_fee(&signed, None, 10, None).is_ok());
+        assert_eq!(
+            check_fastswap_fee(&signed, None, 10, Some(10)),
+            Err(FastSwapAdmissionError::FeeConservation)
+        );
+        signed.intent.party_0.fee_burn_pft = 501;
+        signed.intent.party_1.fee_burn_pft = 499;
+        assert!(check_fastswap_fee(&signed, None, 10, Some(10)).is_err());
+        signed.intent.party_0.fee_burn_pft = 500;
+        signed.intent.party_1.fee_burn_pft = 500;
+        assert!(check_fastswap_fee(&signed, None, 10, Some(10)).is_ok());
+
+        // A larger carried quorum exceeds the flat floor at settlement.
+        use postfiat_types::{
+            FastSwapCertificateV1, FastSwapEffectsDigestV1, FastSwapIdV1, FastSwapPhaseV1,
+            FastSwapVoteV1,
+        };
+        let cert = FastSwapCertificateV1 {
+            votes: (0..17)
+                .map(|i| FastSwapVoteV1 {
+                    domain: signed.intent.domain.clone(),
+                    swap_id: FastSwapIdV1::ZERO,
+                    phase: FastSwapPhaseV1::Precommit,
+                    round: 0,
+                    decision: None,
+                    justification_digest: None,
+                    effects_digest: FastSwapEffectsDigestV1::ZERO,
+                    receipt_digest: None,
+                    validator_id: format!("validator-{i}"),
+                    signature: vec![255; postfiat_crypto_provider::ML_DSA_65_SIGNATURE_BYTES],
+                })
+                .collect(),
+        };
+        let settlement = Some((&cert, &cert));
+        assert!(check_fastswap_fee(&signed, settlement, 10, Some(10)).is_err());
+        let bytes = serde_json::to_vec(&(&signed, &cert, &cert)).unwrap().len() as u64;
+        let half = (bytes.div_ceil(512) + 34 * 16 + 500 + 37).div_ceil(2);
+        signed.intent.party_0.fee_burn_pft = half;
+        signed.intent.party_1.fee_burn_pft = half;
+        assert!(check_fastswap_fee(&signed, settlement, 10, Some(10)).is_ok());
+        signed.intent.party_1.fee_burn_pft -= 1;
+        assert!(check_fastswap_fee(&signed, settlement, 10, Some(10)).is_err());
     }
 
     fn fixture() -> Fixture {

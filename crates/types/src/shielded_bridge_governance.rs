@@ -56,6 +56,8 @@ pub const GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT: &str =
 /// `recipient_format_activation_height`.
 pub const GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT: &str =
     "recipient_format_v2_activation_height";
+pub const GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT: &str =
+    "fee_schedule_v1_activation_height";
 /// Train A governance activation gates (latest committed amendment wins).
 pub const GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_fee_v1_activation_height";
@@ -627,7 +629,19 @@ pub struct OrchardDepositActionPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchardRelayerFeeV1 {
+    pub fee_payer: String,
+    pub sequence: u64,
+    pub relayer_fee_pft: u64,
+    pub algorithm_id: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedSwapActionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayer: Option<OrchardRelayerFeeV1>,
     pub swap_json: String,
 }
 
@@ -775,6 +789,8 @@ pub struct VenueAdmission {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardPrivateEgressActionPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayer: Option<OrchardRelayerFeeV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub association: Option<AssociationProof>,
     pub version: u16,
     pub schema: String,
@@ -809,6 +825,8 @@ pub struct AssetOrchardPrivateEgressActionPayload {
 /// entitlement atomically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardPrivatePrimaryIssueActionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayer: Option<OrchardRelayerFeeV1>,
     pub version: u16,
     pub schema: String,
     pub pool_id: String,
@@ -2146,6 +2164,10 @@ impl GovernanceState {
     /// Execution gate for require-memo; latest amendment wins.
     pub fn require_memo_v2_activation_height(&self) -> Option<u64> {
         self.latest_amendment_value(GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT)
+    }
+
+    pub fn fee_schedule_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT)
     }
 
     /// Execution gate for Train A FastPay fee & owned-object spam guard; one-way.
@@ -3542,6 +3564,27 @@ mod shielded_bridge_governance_tests {
         let encoded = serde_json::to_value(&governance).expect("serialize governance");
         assert!(encoded.get("rejected_tx_fee_activation_height").is_none());
         assert!(encoded.get("require_memo_activation_height").is_none());
+    }
+
+    #[test]
+    fn fee_schedule_v1_is_optional_and_one_way() {
+        let mut gov = GovernanceState::new(6);
+        let mut g = Genesis::new("legacy");
+        assert_eq!(fee_schedule_v1_activation_height(&g, &gov), None);
+        assert!(!g.to_json().unwrap().contains("fee_schedule_v1"));
+        assert_eq!(Genesis::new_with_validator_count("legacy", 6).fee_schedule_v1_activation_height, None);
+        let fresh = Genesis::for_new_chain("new", 25);
+        assert_eq!(fresh.fee_schedule_v1_activation_height, Some(1));
+        assert_eq!(fresh.fastpay_pruning_v1_activation_height, Some(1));
+        g.fee_schedule_v1_activation_height = Some(0);
+        assert!(g.validate().is_err());
+        for h in [0, 80, 40, 90] {
+            gov.apply(amendment(GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT, h));
+        }
+        assert_eq!(fee_schedule_v1_activation_height(&g, &gov), Some(40));
+        g.fee_schedule_v1_activation_height = Some(60);
+        assert_eq!(fee_schedule_v1_activation_height(&g, &gov), Some(40));
+        assert_eq!(fee_schedule_v1_activation_height(&fresh, &gov), Some(1));
     }
 
     #[test]

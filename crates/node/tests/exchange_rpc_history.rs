@@ -126,7 +126,16 @@ fn finalize_memo_payment(data_dir: &Path) -> String {
             public_key_hex: key.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&signature),
         };
-        let minimum = postfiat_execution::minimum_payment_v2_fee_for_ledger(&ledger, &signed);
+        let reserve = postfiat_execution::payment_v2_state_expansion_fee(&ledger, &signed);
+        let minimum = postfiat_execution::signed_fee_v1(
+            serde_json::to_vec(&signed),
+            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+            &signed.algorithm_id,
+            false,
+            reserve,
+            reserve > 0,
+        )
+        .expect("payment fee");
         if fee >= minimum {
             break signed;
         }

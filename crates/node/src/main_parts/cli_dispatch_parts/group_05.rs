@@ -1861,10 +1861,11 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let swap_create_ms = monotonic_elapsed_ms(swap_create_start);
 
             let batch_wrap_start = Instant::now();
-            let batch = create_verified_asset_orchard_swap_action_batch(
+            let batch = postfiat_node::create_verified_asset_orchard_swap_action_batch_with_relayer(
                 data_dir.clone(),
                 &verified_action,
                 batch_file.clone(),
+                flag_value(flags, "--relayer-key-file").map(PathBuf::from),
             )
             .map_err(|error| {
                 format!("asset-orchard-swap-live-round batch create failed: {error}")
@@ -2413,11 +2414,15 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let swap_file = flag_value(flags, "--swap-file").ok_or("missing --swap-file")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let batch = create_shielded_swap_action_batch(ShieldedSwapActionBatchOptions {
+            let options = ShieldedSwapActionBatchOptions {
                 data_dir: PathBuf::from(data_dir),
                 swap_file: PathBuf::from(swap_file),
                 batch_file: PathBuf::from(batch_file),
-            })
+            };
+            let batch = match flag_value(flags, "--relayer-key-file") {
+                Some(path) => postfiat_node::create_sponsored_swap_batch(options, PathBuf::from(path)),
+                None => create_shielded_swap_action_batch(options),
+            }
             .map_err(|error| format!("shield-batch-swap failed: {error}"))?;
             let json = serde_json::to_string_pretty(&batch)
                 .map_err(|error| format!("ShieldedSwap batch serialization failed: {error}"))?;

@@ -1,0 +1,14 @@
+name = "fee_schedule_v1"
+version = "0.1.0"
+defaultTargets = ["FeeScheduleV1", "fee_schedule_v1_check"]
+
+# Strict gate: any warning (unused variable, deprecated lemma, `sorry`) fails the build.
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "FeeScheduleV1"
+
+[[lean_exe]]
+name = "fee_schedule_v1_check"
+root = "Main"

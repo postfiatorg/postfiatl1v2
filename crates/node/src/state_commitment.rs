@@ -2694,6 +2694,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         governance_bft_quorum_v1_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         fastpay_recovery_v2_activation_height: _,
+        fee_schedule_v1_activation_height: _,
         fastpay_pruning_v1_activation_height: _,
         escrow_security_v2_activation_height: _,
         solana_epoch_history_bounds_v1_activation_height: _,

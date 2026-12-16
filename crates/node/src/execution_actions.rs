@@ -261,6 +261,13 @@ pub(super) fn execute_transparent_batch_with_limits(
     shielded: &ShieldedState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    if fee_schedule_v1::active(genesis, governance, block_height) {
+        account_block_budget::check_v1(
+            genesis,
+            effects,
+            postfiat_mempool_dag::account_verification_units(batch),
+        )?;
+    }
     postfiat_mempool_dag::check_pre_execution_budget(batch)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     with_fastpay_block_pruning(
@@ -353,6 +360,7 @@ fn execute_transparent_batch_with_limits_inner(
     let mut inputs = inputs.into_iter().peekable();
     let offset = batch.transactions.len() + batch.payments_v2.len();
     let mut accepted = vec![false; edits.len()];
+    let mut proof_budget = fee_schedule_v1::Budget::default();
     let mut receipts = Vec::with_capacity(batch.transaction_count() + effects.len());
     let direct = crate::account_direct::phases(&staged, effects)?;
     for (phase, confirmations) in direct.into_iter().enumerate() {
@@ -360,11 +368,7 @@ fn execute_transparent_batch_with_limits_inner(
             &mut staged,
             shielded,
             &confirmations,
-            crate::block_replay_wallet::FastPayFenceRules::at(
-                genesis,
-                governance.fastpay_fee_v1_activation_height(),
-                block_height,
-            ),
+            crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, block_height),
             block_height,
         )?);
         while inputs
@@ -373,6 +377,7 @@ fn execute_transparent_batch_with_limits_inner(
         {
             let (_, index, input) = inputs.next().expect("peeked input");
             let receipt = execute_transparent_input(
+                &mut proof_budget,
                 input,
                 genesis,
                 governance,
@@ -449,6 +454,7 @@ fn execute_transparent_inputs(
     let compatibility =
         transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+    let mut proof_budget = fee_schedule_v1::Budget::default();
     let mut indexed = transparent_inputs(batch);
     if genesis.root_account_hash.is_some() {
         indexed.sort_by_key(|(_, input)| input.phase(ledger));
@@ -459,6 +465,7 @@ fn execute_transparent_inputs(
             (
                 index,
                 execute_transparent_input(
+                    &mut proof_budget,
                     input,
                     genesis,
                     governance,
@@ -501,6 +508,7 @@ fn transparent_inputs(batch: &TransactionBatch) -> Vec<(usize, TransparentInput<
 }
 
 fn execute_transparent_input(
+    proof_budget: &mut fee_schedule_v1::Budget,
     input: TransparentInput<'_>,
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -545,6 +553,33 @@ fn execute_transparent_input(
             )
         }
         TransparentInput::Asset(transaction) => {
+            let mut next = None;
+            if fee_schedule_v1::active(genesis, governance, block_height)
+                && fee_schedule_v1::sp1(transaction)
+            {
+                let floor =
+                    postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                        ledger,
+                        transaction,
+                        block_height,
+                        compatibility,
+                    );
+                if transaction.unsigned.fee < floor {
+                    return Receipt::rejected(
+                        asset_transaction_tx_id(transaction),
+                        "rejectedFeeTooLow",
+                        "SP1 fee below floor",
+                    )
+                    .with_fee_policy(0, 0, floor, ACCOUNT_RESERVE);
+                }
+                use postfiat_execution::fee_schedule_v1::{TxFamily, TxMetrics};
+                next = match proof_budget.next(&TxMetrics::new(TxFamily::Sp1Groth16Asset, 0)) {
+                    Ok(b) => Some(b),
+                    Err(code) => {
+                        return Receipt::rejected(asset_transaction_tx_id(transaction), code, code)
+                    }
+                };
+            }
             let receipt = governed_vault_bridge_route_rejection(
                 transaction,
                 governance,
@@ -561,6 +596,17 @@ fn execute_transparent_input(
                     orchard_balances,
                 )
             });
+            if let Some(next) = next {
+                // The asset executor attaches the preflight minimum to every
+                // operation result, including proof and later apply failures.
+                if receipt.accepted
+                    || (receipt.minimum_fee > 0 && receipt.code != "below_account_reserve")
+                {
+                    *proof_budget = next;
+                } else {
+                    return receipt;
+                }
+            }
             claim_rejected_asset_transaction_fee(
                 genesis,
                 ledger,
@@ -971,6 +1017,12 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
         )
+        .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ))
+        .with_fastpay_pruning_v1_activation_height(
+            postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        )
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
@@ -1060,6 +1112,12 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_external_lane_committees(governance.external_lane_committees(genesis))
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
+        )
+        .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ))
+        .with_fastpay_pruning_v1_activation_height(
+            postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         )
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
@@ -1173,7 +1231,9 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
     ensure_atomic_swap_batch_allowed(batch, block.header.height, compatibility)?;
-    if genesis.root_account_hash.is_some() {
+    if genesis.root_account_hash.is_some()
+        || fee_schedule_v1::active(genesis, governance, block.header.height)
+    {
         return execute_transparent_batch_with_limits(
             genesis,
             governance,
@@ -1854,7 +1914,7 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
 
 /// The account envelope carries raw key and signature bytes. The legacy action
 /// body retains its existing encoding.
-fn governance_relay_minimum(batch: &GovernanceActionBatch) -> Result<u64, String> {
+fn governance_relay_minimum(batch: &GovernanceActionBatch, v1: bool) -> Result<u64, String> {
     let Some(approval) = &batch.root_approval else {
         return Ok(0);
     };
@@ -1862,6 +1922,30 @@ fn governance_relay_minimum(batch: &GovernanceActionBatch) -> Result<u64, String
         return Ok(0);
     };
     let length = serde_json::to_vec(batch).map_err(|e| e.to_string())?.len();
+    if v1 {
+        use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, SigScheme, TxFamily, TxMetrics};
+        let root = SigScheme::SlhDsaRoot.fee();
+        let mut work = u128::from(root) * approval.witnesses.len() as u128
+            + u128::from(SigScheme::for_algorithm(&fee.scheme, false).fee());
+        for signed in batch
+            .fastswap_bootstraps
+            .iter()
+            .flat_map(|b| &b.payload.issuer_approvals)
+        {
+            use postfiat_types::FastSwapOwnerAuthority::*;
+            work += u128::from(match signed.instruction.authority {
+                Everyday { .. } => SigScheme::for_algorithm(&signed.algorithm_id, false).fee(),
+                Dual { .. } => SigScheme::SlhDsaRootWithEveryday.fee(),
+                Recovery { .. } => root,
+            });
+        }
+        return minimum_fee_v1(&TxMetrics {
+            governance_work: work.try_into().map_err(|_| "governance work overflow")?,
+            amendment_count: batch.amendments.len() as u64,
+            ..TxMetrics::new(TxFamily::GovernanceRelayedBatch, length as u64)
+        })
+        .ok_or_else(|| "governance fee overflow".into());
+    }
     let hex_overhead = approval
         .witnesses
         .iter()
@@ -1979,7 +2063,9 @@ pub(super) fn verify_account_governance(
         );
     }
     if let Some(fee) = &approval.relay_fee {
-        if fee.fee < governance_relay_minimum(batch)? {
+        let v1 = postfiat_types::fee_schedule_v1_activation_height(genesis, state)
+            .is_some_and(|h| height >= h);
+        if fee.fee < governance_relay_minimum(batch, v1)? {
             return Err("governance relay fee below signed size and verification minimum".into());
         }
     }
@@ -2048,6 +2134,11 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
+    if genesis.is_some_and(|g| fee_schedule_v1::active(g, governance, block_height)) {
+        if let Err(code) = fee_schedule_v1::governance_gate(batch) {
+            return vec![Receipt::rejected(batch.batch_id.clone(), code, code)];
+        }
+    }
     let uses_profile_governance =
         batch.validator_change.is_some() || batch.profile_approval.is_some();
     if batch.validator_change.is_some() && batch.root_approval.is_some() {
@@ -2237,8 +2328,11 @@ pub(super) fn execute_governance_batch_with_replay(
             let receipt = &mut receipts[0];
             receipt.fee_charged = fee.fee;
             receipt.fee_burned = fee.fee;
+            let v1 = genesis
+                .and_then(|g| postfiat_types::fee_schedule_v1_activation_height(g, governance))
+                .is_some_and(|h| block_height >= h);
             receipt.minimum_fee =
-                governance_relay_minimum(batch).expect("validated governance relay minimum");
+                governance_relay_minimum(batch, v1).expect("validated governance relay minimum");
             receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
         }
         shadow.account_governance_nonce = approval.nonce;
@@ -4095,6 +4189,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "recipient-format",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT,
+            "invalid_fee_schedule_v1_activation_height",
+            "fee-schedule-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             "invalid_fastpay_fee_v1_activation_height",
             "fastpay-fee-v1",
@@ -4484,6 +4583,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
                 .and_then(|height| u32::try_from(height).ok())
                 .unwrap_or(0)
         }
+        postfiat_types::GOVERNANCE_KIND_FEE_SCHEDULE_V1_ACTIVATION_HEIGHT => governance
+            .fee_schedule_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => governance
             .fastpay_fee_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -5601,7 +5704,7 @@ pub(super) fn execute_shielded_batch_for_class(
     archive_replay: bool,
     class: pq_payment_actions::PqWorkClass,
 ) -> io::Result<Vec<Receipt>> {
-    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
+    consensus_artifacts::check_shielded_budget_at(genesis, governance, block_height, batch, &[])?;
     #[cfg(all(test, feature = "keyed-ledger"))]
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         use crate::keyed_ledger::fixture_audit as audit;
@@ -5688,21 +5791,43 @@ pub(super) fn execute_shielded_batch_for_class(
         return Ok(receipts);
     }
 
-    Ok(receipts
+    // Atomic rollback discards business effects, but never an authenticated
+    // relayer burn. Reconstruct only fee debits from the pre-batch state.
+    let v1 = fee_schedule_v1::active(genesis, governance, block_height);
+    if v1 && class == pq_payment_actions::PqWorkClass::Consensus {
+        fee_schedule_v1::retain_atomic_burns(ledger, batch, &receipts)?;
+    }
+    Ok(aborted_shielded_receipts(batch, receipts, v1))
+}
+
+fn aborted_shielded_receipts(
+    batch: &ShieldedActionBatch,
+    receipts: Vec<Receipt>,
+    v1: bool,
+) -> Vec<Receipt> {
+    receipts
         .into_iter()
         .enumerate()
         .map(|(index, receipt)| {
-            if receipt.accepted {
-                Receipt::rejected(
-                    shielded_action_rejection_id(&batch.batch_id, index, "atomic_batch_aborted"),
-                    "atomic_batch_aborted",
-                    "action validated, but the atomic shielded batch contained a rejected action",
-                )
-            } else {
-                receipt
+            if !receipt.accepted {
+                return receipt;
             }
+            let mut aborted = Receipt::rejected(
+                shielded_action_rejection_id(&batch.batch_id, index, "atomic_batch_aborted"),
+                "atomic_batch_aborted",
+                "action validated, but the atomic shielded batch contained a rejected action",
+            );
+            if v1 && fee_schedule_v1::asset_metrics(&batch.actions[index]).is_some() {
+                aborted = aborted.with_fee_policy(
+                    receipt.fee_charged,
+                    receipt.fee_burned,
+                    receipt.minimum_fee,
+                    receipt.account_reserve,
+                );
+            }
+            aborted
         })
-        .collect())
+        .collect()
 }
 
 pub(super) fn execute_ordered_shielded_block(
@@ -5717,7 +5842,7 @@ pub(super) fn execute_ordered_shielded_block(
     check_atomic: bool,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
-    consensus_artifacts::check_orchard_block_budget(genesis, batch)?;
+    consensus_artifacts::check_shielded_budget_at(genesis, governance, height, batch, effects)?;
     let active = consensus_artifacts::active_pq(genesis, governance, height, batch);
     if active {
         consensus_artifacts::check_pq_candidate(
@@ -5762,7 +5887,10 @@ fn execute_ordered_shielded_block_inner(
 ) -> io::Result<Vec<Receipt>> {
     let validate = |receipts: &[Receipt]| {
         pq_payment_fixture::ensure_valid(batch, receipts)?;
-        if check_atomic {
+        if check_atomic
+            && (!fee_schedule_v1::active(genesis, governance, height)
+                || consensus_artifacts::active_pq(genesis, governance, height, batch))
+        {
             ensure_atomic_shielded_batch_accepted(batch, receipts).map_err(|e| {
                 if consensus_artifacts::active_pq(genesis, governance, height, batch) {
                     io::Error::new(e.kind(), format!("pq_state_rejected: {e}"))
@@ -5831,11 +5959,7 @@ fn execute_ordered_shielded_block_inner(
             &mut staged_ledger,
             &staged_pool,
             &group,
-            crate::block_replay_wallet::FastPayFenceRules::at(
-                genesis,
-                governance.fastpay_fee_v1_activation_height(),
-                height,
-            ),
+            crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
             height,
         )?);
         if !range.is_empty() {
@@ -5857,8 +5981,33 @@ fn execute_ordered_shielded_block_inner(
         }
     }
     validate(&payload)?;
-    if batch.atomic {
-        ensure_atomic_shielded_batch_accepted(batch, &payload)?;
+    if batch.atomic && payload.iter().any(|r| !r.accepted) {
+        if !fee_schedule_v1::active(genesis, governance, height)
+            || consensus_artifacts::active_pq(genesis, governance, height, batch)
+        {
+            ensure_atomic_shielded_batch_accepted(batch, &payload)?;
+        }
+        // Anchored effects survive an aborted payload. Replay only those
+        // effects against the original ledger, never the failed proofs.
+        let [_, roots, daily] = crate::account_direct::phases(ledger, effects)?;
+        staged_ledger = ledger.clone();
+        staged_pool = shielded.clone();
+        receipts.clear();
+        let aborted = aborted_shielded_receipts(batch, payload, true);
+        for (group, rows) in [
+            (roots, &aborted[..root_count]),
+            (daily, &aborted[root_count..]),
+        ] {
+            receipts.extend(crate::account_direct::settle(
+                &mut staged_ledger,
+                &staged_pool,
+                &group,
+                crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
+                height,
+            )?);
+            receipts.extend_from_slice(rows);
+        }
+        fee_schedule_v1::retain_atomic_burns(&mut staged_ledger, batch, &aborted)?;
     }
     *ledger = staged_ledger;
     *shielded = staged_pool;
@@ -5936,179 +6085,172 @@ fn execute_shielded_batch_actions(
     let debug_pool_enabled =
         debug_shielded_pool_enabled_for_chain(&genesis.chain_id, &genesis_hash_hex);
     let egress_policies = governance.asset_orchard_egress_policy_registry();
+    let active = fee_schedule_v1::active(genesis, governance, block_height);
+    let mut budget = fee_schedule_v1::Budget::default();
     for index in range {
         let action = &batch.actions[index];
-        let receipt = match action {
-            ShieldedAction::PqPaymentV1(payment) if batch.atomic => {
-                match pq_payment_actions::apply_for_class(
-                    genesis,
-                    &genesis_hash_hex,
-                    ledger,
-                    shielded,
-                    payment,
-                    block_height,
-                    asset_execution_compatibility,
-                    governance,
-                    &egress_policies,
-                    class,
-                ) {
-                    Ok(receipt) => receipt,
-                    Err(pq_payment_actions::ApplyError::Local(e)) => return Err(invalid_data(e)),
-                    Err(pq_payment_actions::ApplyError::Rejected(code)) => Receipt::rejected(
-                        shielded_action_rejection_id(&batch.batch_id, index, code),
-                        code,
-                        code,
-                    ),
-                }
-            }
-            ShieldedAction::PqPaymentV1(_) => Receipt::rejected(
-                shielded_action_rejection_id(&batch.batch_id, index, "pq_settlement_inactive"),
-                "pq_settlement_inactive",
-                "PQ settlement awaits pool and account activation",
-            ),
-            ShieldedAction::PqFixtureHop { payment_hex } => {
-                match pq_payment_fixture::apply(&genesis_hash_hex, shielded, payment_hex) {
-                    Ok(id) => Receipt::accepted(id, "PFSH02 fixture hop"),
-                    Err(code) => Receipt::rejected(
-                        shielded_action_rejection_id(&batch.batch_id, index, code),
-                        code,
-                        code,
-                    ),
-                }
-            }
-            ShieldedAction::Mint(action) => {
-                if !archive_replay {
-                    legacy_cleartext_shielded_action_disabled_receipt(
-                        &batch.batch_id,
-                        index,
-                        "mint",
-                    )
-                } else if !debug_pool_enabled {
-                    debug_shielded_pool_disabled_receipt(
-                        &batch.batch_id,
-                        index,
-                        "mint",
-                        &genesis.chain_id,
-                    )
-                } else {
-                    match mint_debug_note_with_creator_for_chain(
-                        shielded,
-                        postfiat_privacy::ShieldedChainContext {
-                            chain_id: &genesis.chain_id,
-                            genesis_hash: &genesis_hash_hex,
-                        },
-                        action.owner.clone(),
-                        action.asset_id.clone(),
-                        action.amount,
-                        action.memo.clone(),
-                        ordered_shielded_mint_creator(&batch.batch_id, index),
-                    ) {
-                        Ok(note) => Receipt::accepted(note.note_id, "shielded mint action applied"),
-                        Err(error) => Receipt::rejected(
-                            shielded_action_rejection_id(&batch.batch_id, index, error.code()),
-                            error.code(),
-                            error.to_string(),
-                        ),
-                    }
-                }
-            }
-            ShieldedAction::Spend(action) => {
-                if !archive_replay {
-                    legacy_cleartext_shielded_action_disabled_receipt(
-                        &batch.batch_id,
-                        index,
-                        "spend",
-                    )
-                } else if !debug_pool_enabled {
-                    debug_shielded_pool_disabled_receipt(
-                        &batch.batch_id,
-                        index,
-                        "spend",
-                        &genesis.chain_id,
-                    )
-                } else {
-                    match spend_debug_note_for_chain(
-                        shielded,
-                        &genesis.chain_id,
+        let run = |ledger: &mut LedgerState,
+                   shielded: &mut ShieldedState,
+                   proof_verified: &mut bool| {
+            Ok(match action {
+                ShieldedAction::PqPaymentV1(payment) if batch.atomic => {
+                    match pq_payment_actions::apply_for_class(
+                        genesis,
                         &genesis_hash_hex,
-                        &action.note_id,
-                        action.to.clone(),
-                        action.amount,
-                        action.memo.clone(),
+                        ledger,
+                        shielded,
+                        payment,
+                        block_height,
+                        asset_execution_compatibility,
+                        governance,
+                        &egress_policies,
+                        class,
                     ) {
-                        Ok(result) => {
-                            Receipt::accepted(result.spend_id, "shielded spend action applied")
+                        Ok(receipt) => receipt,
+                        Err(pq_payment_actions::ApplyError::Local(e)) => {
+                            return Err(invalid_data(e))
                         }
-                        Err(error) => Receipt::rejected(
-                            shielded_action_rejection_id(&batch.batch_id, index, error.code()),
-                            error.code(),
-                            error.to_string(),
+                        Err(pq_payment_actions::ApplyError::Rejected(code)) => Receipt::rejected(
+                            shielded_action_rejection_id(&batch.batch_id, index, code),
+                            code,
+                            code,
                         ),
                     }
                 }
-            }
-            ShieldedAction::Migrate(action) => {
-                if !debug_pool_enabled {
-                    debug_shielded_pool_disabled_receipt(
+                ShieldedAction::PqPaymentV1(_) => Receipt::rejected(
+                    shielded_action_rejection_id(&batch.batch_id, index, "pq_settlement_inactive"),
+                    "pq_settlement_inactive",
+                    "PQ settlement awaits pool and account activation",
+                ),
+                ShieldedAction::PqFixtureHop { payment_hex } => {
+                    match pq_payment_fixture::apply(&genesis_hash_hex, shielded, payment_hex) {
+                        Ok(id) => Receipt::accepted(id, "PFSH02 fixture hop"),
+                        Err(code) => Receipt::rejected(
+                            shielded_action_rejection_id(&batch.batch_id, index, code),
+                            code,
+                            code,
+                        ),
+                    }
+                }
+                ShieldedAction::Mint(action) => {
+                    if !archive_replay {
+                        legacy_cleartext_shielded_action_disabled_receipt(
+                            &batch.batch_id,
+                            index,
+                            "mint",
+                        )
+                    } else if !debug_pool_enabled {
+                        debug_shielded_pool_disabled_receipt(
+                            &batch.batch_id,
+                            index,
+                            "mint",
+                            &genesis.chain_id,
+                        )
+                    } else {
+                        match mint_debug_note_with_creator_for_chain(
+                            shielded,
+                            postfiat_privacy::ShieldedChainContext {
+                                chain_id: &genesis.chain_id,
+                                genesis_hash: &genesis_hash_hex,
+                            },
+                            action.owner.clone(),
+                            action.asset_id.clone(),
+                            action.amount,
+                            action.memo.clone(),
+                            ordered_shielded_mint_creator(&batch.batch_id, index),
+                        ) {
+                            Ok(note) => {
+                                Receipt::accepted(note.note_id, "shielded mint action applied")
+                            }
+                            Err(error) => Receipt::rejected(
+                                shielded_action_rejection_id(&batch.batch_id, index, error.code()),
+                                error.code(),
+                                error.to_string(),
+                            ),
+                        }
+                    }
+                }
+                ShieldedAction::Spend(action) => {
+                    if !archive_replay {
+                        legacy_cleartext_shielded_action_disabled_receipt(
+                            &batch.batch_id,
+                            index,
+                            "spend",
+                        )
+                    } else if !debug_pool_enabled {
+                        debug_shielded_pool_disabled_receipt(
+                            &batch.batch_id,
+                            index,
+                            "spend",
+                            &genesis.chain_id,
+                        )
+                    } else {
+                        match spend_debug_note_for_chain(
+                            shielded,
+                            &genesis.chain_id,
+                            &genesis_hash_hex,
+                            &action.note_id,
+                            action.to.clone(),
+                            action.amount,
+                            action.memo.clone(),
+                        ) {
+                            Ok(result) => {
+                                Receipt::accepted(result.spend_id, "shielded spend action applied")
+                            }
+                            Err(error) => Receipt::rejected(
+                                shielded_action_rejection_id(&batch.batch_id, index, error.code()),
+                                error.code(),
+                                error.to_string(),
+                            ),
+                        }
+                    }
+                }
+                ShieldedAction::Migrate(action) => {
+                    if !debug_pool_enabled {
+                        debug_shielded_pool_disabled_receipt(
+                            &batch.batch_id,
+                            index,
+                            "migrate",
+                            &genesis.chain_id,
+                        )
+                    } else {
+                        match migrate_debug_note(
+                            shielded,
+                            &action.note_id,
+                            action.target_pool.clone(),
+                            action.memo.clone(),
+                        ) {
+                            Ok(event) => Receipt::accepted(
+                                event.event_id,
+                                "shielded turnstile migration recorded",
+                            ),
+                            Err(error) => Receipt::rejected(
+                                shielded_action_rejection_id(&batch.batch_id, index, error.code()),
+                                error.code(),
+                                error.to_string(),
+                            ),
+                        }
+                    }
+                }
+                ShieldedAction::OrchardV1(action) => execute_orchard_shielded_action(
+                    genesis,
+                    shielded,
+                    &batch.batch_id,
+                    index,
+                    action,
+                ),
+                ShieldedAction::OrchardWithdrawV1(action) => {
+                    execute_orchard_withdraw_shielded_action(
+                        genesis,
+                        ledger,
+                        shielded,
                         &batch.batch_id,
                         index,
-                        "migrate",
-                        &genesis.chain_id,
+                        action,
                     )
-                } else {
-                    match migrate_debug_note(
-                        shielded,
-                        &action.note_id,
-                        action.target_pool.clone(),
-                        action.memo.clone(),
-                    ) {
-                        Ok(event) => Receipt::accepted(
-                            event.event_id,
-                            "shielded turnstile migration recorded",
-                        ),
-                        Err(error) => Receipt::rejected(
-                            shielded_action_rejection_id(&batch.batch_id, index, error.code()),
-                            error.code(),
-                            error.to_string(),
-                        ),
-                    }
                 }
-            }
-            ShieldedAction::OrchardV1(action) => {
-                execute_orchard_shielded_action(genesis, shielded, &batch.batch_id, index, action)
-            }
-            ShieldedAction::OrchardWithdrawV1(action) => execute_orchard_withdraw_shielded_action(
-                genesis,
-                ledger,
-                shielded,
-                &batch.batch_id,
-                index,
-                action,
-            ),
-            ShieldedAction::OrchardDepositV1(action) => execute_orchard_deposit_shielded_action(
-                genesis,
-                ledger,
-                shielded,
-                &batch.batch_id,
-                index,
-                action,
-                block_height,
-                asset_execution_compatibility,
-            ),
-            ShieldedAction::ShieldedSwapV1(action) => execute_shielded_swap_action(
-                genesis,
-                ledger,
-                shielded,
-                &batch.batch_id,
-                block_height,
-                index,
-                action,
-                archive_replay,
-                asset_execution_compatibility,
-            ),
-            ShieldedAction::AssetOrchardIngressV1(action) => {
-                if archive_replay {
-                    execute_asset_orchard_ingress_action(
+                ShieldedAction::OrchardDepositV1(action) => {
+                    execute_orchard_deposit_shielded_action(
                         genesis,
                         ledger,
                         shielded,
@@ -6118,81 +6260,129 @@ fn execute_shielded_batch_actions(
                         block_height,
                         asset_execution_compatibility,
                     )
-                } else {
-                    Receipt::rejected(
-                        shielded_action_rejection_id(
+                }
+                ShieldedAction::ShieldedSwapV1(action) => execute_shielded_swap_action(
+                    proof_verified,
+                    genesis,
+                    ledger,
+                    shielded,
+                    &batch.batch_id,
+                    block_height,
+                    index,
+                    action,
+                    archive_replay,
+                    asset_execution_compatibility,
+                ),
+                ShieldedAction::AssetOrchardIngressV1(action) => {
+                    if archive_replay {
+                        execute_asset_orchard_ingress_action(
+                            genesis,
+                            ledger,
+                            shielded,
                             &batch.batch_id,
                             index,
+                            action,
+                            block_height,
+                            asset_execution_compatibility,
+                        )
+                    } else {
+                        Receipt::rejected(
+                            shielded_action_rejection_id(
+                                &batch.batch_id,
+                                index,
+                                "asset_orchard_ingress_v1_privacy_disabled",
+                            ),
                             "asset_orchard_ingress_v1_privacy_disabled",
-                        ),
-                        "asset_orchard_ingress_v1_privacy_disabled",
-                        "AssetOrchard ingress v1 exposes the note opening and is historical-replay-only",
+                            "AssetOrchard ingress v1 exposes the note opening and is historical-replay-only",
+                        )
+                    }
+                }
+                ShieldedAction::AssetOrchardIngressV2(action) => {
+                    execute_asset_orchard_ingress_v2_action(
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        index,
+                        action,
+                        block_height,
+                        asset_execution_compatibility,
                     )
                 }
-            }
-            ShieldedAction::AssetOrchardIngressV2(action) => {
-                execute_asset_orchard_ingress_v2_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    index,
-                    action,
-                    block_height,
-                    asset_execution_compatibility,
-                )
-            }
-            ShieldedAction::AssetOrchardEgressV1(action) => execute_asset_orchard_egress_action(
+                ShieldedAction::AssetOrchardEgressV1(action) => {
+                    execute_asset_orchard_egress_action(
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        block_height,
+                        index,
+                        action,
+                        &egress_policies,
+                        asset_execution_compatibility,
+                    )
+                }
+                ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
+                    execute_asset_orchard_private_egress_action(
+                        proof_verified,
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        block_height,
+                        index,
+                        action,
+                        &egress_policies,
+                        archive_replay,
+                        asset_execution_compatibility,
+                    )
+                }
+                ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(action) => {
+                    execute_asset_orchard_private_primary_issue_action(
+                        proof_verified,
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        block_height,
+                        index,
+                        action,
+                        archive_replay,
+                        asset_execution_compatibility,
+                    )
+                }
+                ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(action) => {
+                    execute_asset_orchard_private_primary_redeem_action(
+                        proof_verified,
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        block_height,
+                        index,
+                        action,
+                        archive_replay,
+                        asset_execution_compatibility,
+                    )
+                }
+            })
+        };
+        let receipt = if active {
+            fee_schedule_v1::execute(
                 genesis,
+                block_height,
+                asset_execution_compatibility,
                 ledger,
                 shielded,
-                &batch.batch_id,
-                block_height,
-                index,
                 action,
-                &egress_policies,
-                asset_execution_compatibility,
-            ),
-            ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
-                execute_asset_orchard_private_egress_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    block_height,
-                    index,
-                    action,
-                    &egress_policies,
-                    archive_replay,
-                    asset_execution_compatibility,
-                )
-            }
-            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(action) => {
-                execute_asset_orchard_private_primary_issue_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    block_height,
-                    index,
-                    action,
-                    archive_replay,
-                    asset_execution_compatibility,
-                )
-            }
-            ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(action) => {
-                execute_asset_orchard_private_primary_redeem_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    block_height,
-                    index,
-                    action,
-                    archive_replay,
-                    asset_execution_compatibility,
-                )
-            }
+                &mut budget,
+                class == pq_payment_actions::PqWorkClass::Admission,
+                &batch.batch_id,
+                index,
+                run,
+            )?
+        } else {
+            run(ledger, shielded, &mut false)?
         };
         receipts.push(receipt);
     }
@@ -6671,6 +6861,7 @@ pub(super) fn asset_orchard_egress_policy_refusal(
 }
 
 pub(super) fn execute_asset_orchard_private_egress_action(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -6716,6 +6907,7 @@ pub(super) fn execute_asset_orchard_private_egress_action(
         batch_id,
     );
     match apply_asset_orchard_private_egress_action_to_state(
+        proof_verified,
         genesis,
         ledger,
         shielded,
@@ -6739,6 +6931,7 @@ pub(super) fn execute_asset_orchard_private_egress_action(
 }
 
 pub(super) fn execute_asset_orchard_private_primary_issue_action(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -6791,6 +6984,7 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
         );
     }
     match apply_asset_orchard_private_primary_issue_action_to_state(
+        proof_verified,
         genesis,
         ledger,
         shielded,
@@ -6813,6 +7007,7 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
 }
 
 pub(super) fn execute_asset_orchard_private_primary_redeem_action(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -6848,6 +7043,7 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
         );
     }
     match apply_asset_orchard_private_primary_redeem_action_to_state(
+        proof_verified,
         genesis,
         ledger,
         shielded,
@@ -7012,6 +7208,7 @@ pub(super) fn apply_archived_wan_devnet2_pre_pricing_swap(
 }
 
 pub(super) fn execute_shielded_swap_action(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -7065,6 +7262,7 @@ pub(super) fn execute_shielded_swap_action(
                 );
             }
         };
+        *proof_verified = true;
         let enforcement =
             asset_orchard_pricing_enforcement_at(&asset_execution_compatibility, block_height);
         let fx_fix_plan = match asset_orchard_swap_pricing_plan_with_enforcement(

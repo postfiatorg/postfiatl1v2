@@ -139,7 +139,12 @@ fn real_groth16_credit_replay_and_handoff_converge_on_six_replicas() {
             }
             assert_eq!(ledger.trustlines.len(), 1);
             let bucket = &ledger.vault_bridge_bucket_states[0];
-            assert_eq!(profile.bucket_source_series_id(&genesis.chain_id, bucket).unwrap(), ledger.trustlines[0].asset_id);
+            assert_eq!(
+                profile
+                    .bucket_source_series_id(&genesis.chain_id, bucket)
+                    .unwrap(),
+                ledger.trustlines[0].asset_id
+            );
             assert_eq!(
                 ledger.trustlines[0].account,
                 format!("pf{}", "33".repeat(20))
@@ -217,8 +222,13 @@ fn separate_solana_clusters_keep_their_governed_clients() {
     let pins = second.solana.as_mut().unwrap();
     pins.genesis_hash = "ce59db5080fc2c6d3bcf7ca90712d3c2e5e6c28f27f0dfbb9953bdb0894c03ab".into();
     pins.route_binding = postfiat_types::solana_deposit_route_binding(
-        &genesis.chain_id, &genesis_hash(&genesis), &second.route_id, &pins.genesis_hash, &second.vault_address
-    ).unwrap();
+        &genesis.chain_id,
+        &genesis_hash(&genesis),
+        &second.route_id,
+        &pins.genesis_hash,
+        &second.vault_address,
+    )
+    .unwrap();
     let receipt = activate_route(&mut governance, &mut ledger, &second);
     assert!(receipt.accepted, "{}", receipt.message);
     assert!(!activate_route(&mut governance, &mut ledger, &second).accepted);
@@ -227,7 +237,12 @@ fn separate_solana_clusters_keep_their_governed_clients() {
     let receipt = execute_route_candidate(&genesis, &governance, &mut ledger, handoff, 12);
     assert!(receipt.accepted, "{}", receipt.message);
     assert_eq!(ledger.solana_route, previous);
-    assert_eq!(ledger.additional_solana_routes[&second.profile_hash().unwrap()].client.epoch, 1);
+    assert_eq!(
+        ledger.additional_solana_routes[&second.profile_hash().unwrap()]
+            .client
+            .epoch,
+        1
+    );
 }
 
 #[test]
@@ -247,9 +262,15 @@ fn governed_solana_revision_keeps_backing_and_retires_the_old_client() {
     let updated = activate_route(&mut governance, &mut ledger, &second);
     assert!(updated.accepted, "{}", updated.message);
     let old = signed_proof(&genesis, &ledger, &first, &key, SOLANA_DEPOSIT_PROOF, 2);
-    assert_eq!(execute_route_candidate(&genesis, &governance, &mut ledger, old, 12).code, "solana_route_superseded");
+    assert_eq!(
+        execute_route_candidate(&genesis, &governance, &mut ledger, old, 12).code,
+        "solana_route_superseded"
+    );
     let replay = signed_proof(&genesis, &ledger, &second, &key, SOLANA_DEPOSIT_PROOF, 2);
-    assert_eq!(execute_route_candidate(&genesis, &governance, &mut ledger, replay, 12).code, "duplicate_solana_deposit");
+    assert_eq!(
+        execute_route_candidate(&genesis, &governance, &mut ledger, replay, 12).code,
+        "duplicate_solana_deposit"
+    );
     assert_eq!(ledger.trustlines[0].balance, 5_000_000);
 }
 
@@ -273,7 +294,10 @@ fn key_only_revision_inherits_the_proved_client() {
     assert!(!activate_route(&mut governance, &mut ledger, &changed).accepted);
     let update = activate_route(&mut governance, &mut ledger, &next);
     assert!(update.accepted, "{}", update.message);
-    assert_eq!(ledger.additional_solana_routes[&next.profile_hash().unwrap()].client, client);
+    assert_eq!(
+        ledger.additional_solana_routes[&next.profile_hash().unwrap()].client,
+        client
+    );
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -345,7 +369,8 @@ fn solana_proofs_from_an_appointed_everyday_key() {
         tx.public_key_hex = bytes_to_hex(&key.public_key);
         tx.signature_hex = "00".repeat(EVERYDAY.signature_len());
         for _ in 0..3 {
-            tx.unsigned.fee = minimum_asset_transaction_fee_for_ledger(&ledger, &tx);
+            tx.unsigned.fee =
+                postfiat_execution::minimum_asset_transaction_fee_for_ledger(&ledger, &tx);
         }
         tx.signature_hex = bytes_to_hex(
             &sign(
@@ -433,7 +458,8 @@ fn solana_proofs_from_an_appointed_everyday_key() {
                 everyday_approval: Some("00".repeat(EVERYDAY.signature_len())),
             });
             for _ in 0..3 {
-                dual.unsigned.fee = minimum_asset_transaction_fee_for_ledger(&guarded, &dual);
+                dual.unsigned.fee =
+                    postfiat_execution::minimum_asset_transaction_fee_for_ledger(&guarded, &dual);
             }
             let approval = sign(
                 EVERYDAY,
@@ -534,7 +560,10 @@ fn solana_safety_profile_hash_preserves_legacy_bytes_and_binds_registered_keys()
     let legacy = safety_profile();
     let preimage = legacy.canonical_preimage().unwrap();
     assert!(!preimage.contains("ranked_keys_hex"));
-    assert_eq!(serde_json::from_str::<VaultBridgeRouteProfileV1>(&preimage).unwrap(), legacy);
+    assert_eq!(
+        serde_json::from_str::<VaultBridgeRouteProfileV1>(&preimage).unwrap(),
+        legacy
+    );
     assert_eq!(legacy.profile_hash().unwrap(),
         "f5fc90b652d9e17a2c2874ca0eceb160a2dbbc4e3753b7a018e40896b2dd04dd3f9d1b9ac884c01460b8a9f4a4a2ce0c");
     let mut candidate = registered_key_profile();
@@ -552,7 +581,8 @@ fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
     let (_, mut governance, mut ledger) = initial(&signer);
     governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
     let mut prior = profile();
-    prior.solana.as_mut().unwrap().genesis_hash = postfiat_types::SOLANA_MAINNET_GENESIS_HASH.into();
+    prior.solana.as_mut().unwrap().genesis_hash =
+        postfiat_types::SOLANA_MAINNET_GENESIS_HASH.into();
     assert!(activate_route(&mut governance, &mut ledger, &prior).accepted);
 
     let mut next = registered_key_profile();
@@ -562,7 +592,17 @@ fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
     let pins = next.solana.as_mut().unwrap();
     pins.anchor.epoch = 1114;
     pins.anchor_slot = pins.anchor.epoch * pins.slots_per_epoch;
-    for fault in ["identity", "duplicate", "set", "table", "missing", "cap", "window", "both", "genesis"] {
+    for fault in [
+        "identity",
+        "duplicate",
+        "set",
+        "table",
+        "missing",
+        "cap",
+        "window",
+        "both",
+        "genesis",
+    ] {
         let mut bad = next.clone();
         let pins = bad.solana.as_mut().unwrap();
         let policy = pins.safety.as_mut().unwrap();
@@ -591,7 +631,11 @@ fn governed_mainnet_reanchor_accepts_only_capped_committed_registered_keys() {
         let rejection = activate_route(&mut governance, &mut ledger, &bad);
         assert!(!rejection.accepted, "{fault}");
         if fault == "genesis" {
-            assert!(rejection.message.contains("Mainnet genesis"), "{}", rejection.message);
+            assert!(
+                rejection.message.contains("Mainnet genesis"),
+                "{}",
+                rejection.message
+            );
         } else if fault == "missing" {
             assert_eq!(
                 rejection.message,
