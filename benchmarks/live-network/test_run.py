@@ -231,6 +231,31 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(lag[LAG_FIELD], 5)
         self.assertIsNone(rows["empty-round-time"]["metrics"]["meets_target"])
 
+    def test_unready_replica_set_still_reports_replica_lag(self):
+        self.config["replicas"] = [node(6)]
+        self.statuses[6].update({"node_role": "rpc_follower", "replica_ready": False, LAG_FIELD: None})
+        self.args.max_replica_lag = 5
+        with contextlib.redirect_stderr(io.StringIO()):
+            rows = self.collect()
+        self.assertEqual(rows["replica-lag"]["summary"], {"sample_count": 0})
+        lag = rows["replica-lag"]["metrics"]
+        self.assertEqual(lag["replica_count"], 1)
+        self.assertIs(lag["replica_ready"], False)
+        self.assertIsNone(lag[LAG_FIELD])
+        self.assertEqual(lag["targets"], {f"{LAG_FIELD}_max": 5})
+        self.assertIsNone(lag["meets_target"])
+        self.assertEqual(lag["samples"], [])
+
+    def test_down_replica_still_reports_replica_lag(self):
+        self.config["replicas"] = [node(6)]
+        self.statuses[6] = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            rows = self.collect()
+        self.assertEqual(rows["replica-lag"]["summary"], {"sample_count": 0})
+        lag = rows["replica-lag"]["metrics"]
+        self.assertEqual((lag["replica_count"], lag["replica_ready"], lag[LAG_FIELD]), (1, False, None))
+        self.assertTrue({"targets", "meets_target"}.isdisjoint(lag))
+
     def test_conflicting_heights_and_no_empty_blocks(self):
         block = dict(event="block", height=5, transactions=1, round_ms=2500,
                      local_apply_ms=11, unix_ms=1000)
