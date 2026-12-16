@@ -712,12 +712,19 @@ pub fn create_verified_asset_orchard_swap_action_batch_with_relayer(
         let path = relayer_key_file.ok_or_else(|| invalid_data("missing --relayer-key-file"))?;
         let key = read_transfer_key_file(&data_dir, Some(path))?;
         let ledger = store.read_ledger()?;
-        let sequence = ledger.account(&key.address)
+        let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
+        let profile = genesis.root_account_hash.filter(|hash| {
+            ledger.account(&postfiat_types::fee_payer_address_v1(Some(*hash), &public)).is_some()
+        });
+        // An existing legacy relayer can still pay when no profile account was funded.
+        let payer = postfiat_types::fee_payer_address_v1(profile, &public);
+        let sequence = ledger.account(&payer)
             .and_then(|a| a.sequence.checked_add(1))
             .ok_or_else(|| invalid_data("relayer account or sequence unavailable"))?;
         let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(invalid_data)?);
-        let public = hex_to_bytes(&key.public_key_hex).map_err(invalid_data)?;
-        sign_orchard_relayer_fee(&genesis.chain_id, &mut envelope, sequence, &public, &secret, None)?;
+        sign_orchard_relayer_fee_for_profile(
+            &genesis.chain_id, profile, &mut envelope, sequence, &public, &secret, None,
+        )?;
         let Some((_, Some(fee))) = fee_schedule_v1::asset_metrics(&envelope) else {
             return Err(invalid_data("missing_relayer_fee"));
         };

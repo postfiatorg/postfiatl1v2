@@ -14,6 +14,8 @@ on:
     branches: [main]
     paths: &lean-paths
       - ".github/workflows/lean-formal-verification.yml"
+      - "docs/specs/fee-schedule-v1.md"
+      - "crates/**/fee_schedule_v1.rs"
       - "crates/bridge/src/ethereum_beacon.rs"
       - "crates/bridge/src/ethereum_receipt.rs"
       - "crates/bridge/src/ethereum_state.rs"

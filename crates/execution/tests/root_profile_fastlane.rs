@@ -715,6 +715,109 @@ fn check_everyday_intents(
     }
 }
 
+fn check_certificate_fee(
+    ledger: &LedgerState,
+    transaction: &FastLanePrimaryTransactionV1,
+    height: u64,
+    rules: postfiat_execution::AssetExecutionCompatibility,
+    issuer_fee: u64,
+) {
+    use postfiat_crypto_provider::{
+        ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, ML_DSA_65_SIGNATURE_BYTES,
+    };
+    use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility as apply;
+    let key = ml_dsa_65_keygen_from_seed(&[89; 32]);
+    let payer = fee_payer_address_v1(Some(ChainHash::Sha3_384), &key.public_key);
+    let mut parent = ledger.clone();
+    parent.ensure_account(&payer).balance = 1_000_000;
+    let mut legacy = parent.clone();
+    let old = apply(&mut legacy, transaction, height, rules);
+    assert!(old.accepted, "{old:?}");
+    assert!(!serde_json::to_string(transaction)
+        .unwrap()
+        .contains("submission_fee"));
+    let mut before = parent.clone();
+    let pre = apply(
+        &mut before,
+        transaction,
+        height,
+        rules.with_fee_schedule_v1_activation_height(Some(height + 1)),
+    );
+    assert_eq!(
+        serde_json::to_vec(&(pre, &before)).unwrap(),
+        serde_json::to_vec(&(&old, &legacy)).unwrap()
+    );
+    let active = rules.with_fee_schedule_v1_activation_height(Some(height));
+    let mut trial = parent.clone();
+    let mut paid = transaction.clone();
+    let mut sign = |amount| {
+        *paid.operation.submission_fee_slot().unwrap() = Some(FastLaneSubmissionFeeV1 {
+            fee_payer: payer.clone(),
+            sequence: 1,
+            fee_pft: amount,
+            public_key_hex: bytes_to_hex(&key.public_key),
+            signature_hex: String::new(),
+        });
+        let signature = ml_dsa_65_sign_with_context(
+            &key.private_key,
+            &paid.submission_fee_signing_bytes().unwrap(),
+            FASTLANE_SUBMISSION_FEE_CONTEXT_V1,
+        )
+        .unwrap();
+        assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_BYTES);
+        paid.operation
+            .submission_fee_slot()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .signature_hex = bytes_to_hex(&signature);
+        paid.clone()
+    };
+    let quote = |tx: &FastLanePrimaryTransactionV1| {
+        1 + 16 * 5 + 10 + issuer_fee + (serde_json::to_vec(tx).unwrap().len() as u64).div_ceil(512)
+    };
+    let floor = quote(&sign(999));
+    let exact = sign(floor);
+    assert_eq!(quote(&exact), floor);
+    assert_ne!(exact.tx_id(), transaction.tx_id());
+    for tx in [transaction, &sign(0), &sign(floor - 1)] {
+        let r = apply(&mut trial, tx, height, active);
+        assert_eq!(r.code, "fee_too_low");
+        assert_eq!((r.fee_charged, r.fee_burned), (0, 0));
+        assert_eq!(trial, parent);
+    }
+    let mut tampered = exact.clone();
+    tampered
+        .operation
+        .submission_fee_slot()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fee_pft += 1;
+    assert_eq!(
+        apply(&mut trial, &tampered, height, active).code,
+        "bad_signature"
+    );
+    assert_eq!(trial, parent);
+    let r = apply(&mut trial, &exact, height, active);
+    assert!(r.accepted, "{r:?}");
+    assert_eq!(r.minimum_fee, floor);
+    assert_eq!(
+        (r.fee_charged, r.fee_burned),
+        (floor + old.fee_burned, floor + old.fee_burned)
+    );
+    let sponsor = legacy.account_mut(&payer).unwrap();
+    sponsor.balance -= floor;
+    sponsor.sequence += 1;
+    sponsor.public_key_hex = Some(bytes_to_hex(&key.public_key));
+    assert_eq!(trial, legacy);
+    assert_eq!(
+        apply(&mut trial, &exact, height, active).code,
+        "bad_sequence"
+    );
+    assert_eq!(trial, legacy);
+}
+
 fn exercise_issuer_controls(
     genesis: &Genesis,
     base: &LedgerState,
@@ -801,7 +904,10 @@ fn exercise_issuer_controls(
     let mut redirect = redeem.clone();
     redirect.claim.destination_address = RootAddress([33; 32]).to_string();
     let transaction = |signed| FastLanePrimaryTransactionV1 {
-        operation: FastLanePrimaryOperationV1::Redeem { signed },
+        operation: FastLanePrimaryOperationV1::Redeem {
+            submission_fee: None,
+            signed,
+        },
     };
     let (valid, invalid) = (transaction(redeem), transaction(redirect));
     let mut parent = ledger.clone();
@@ -812,6 +918,7 @@ fn exercise_issuer_controls(
     let mut trial = parent.clone();
     let rules =
         postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    check_certificate_fee(&parent, &valid, 8, rules, 0);
     let refused = apply(&mut trial, &invalid, 8, rules);
     assert!(!refused.accepted);
     assert_eq!((refused.fee_burned, refused.fee_charged), (0, 0));
@@ -831,7 +938,7 @@ fn exercise_issuer_controls(
     // The original ML-DSA-87 exit also pays exactly once after rotation.
     let mut rotated = parent.clone();
     let mut lane = FastLaneStateV1::empty(committee.domain.clone());
-    let FastLanePrimaryOperationV1::Redeem { signed } = &valid.operation else {
+    let FastLanePrimaryOperationV1::Redeem { signed, .. } = &valid.operation else {
         unreachable!()
     };
     lane.exit_claims
@@ -863,9 +970,11 @@ fn exercise_issuer_controls(
     let certificate = FastLaneCheckpointCertificateV1 { votes };
     let anchor = FastLanePrimaryTransactionV1 {
         operation: FastLanePrimaryOperationV1::AnchorCheckpoint {
+            submission_fee: None,
             certificate: certificate.clone(),
         },
     };
+    check_certificate_fee(&rotated, &anchor, 8, rules, 0);
     let anchor_receipt = apply(&mut rotated, &anchor, 8, rules);
     assert!(anchor_receipt.accepted, "{anchor_receipt:?}");
     let mut successor = committee.clone();
@@ -926,8 +1035,15 @@ fn exercise_issuer_controls(
     };
     permit.permit_id = permit.computed_id().unwrap();
     let rules = postfiat_execution::AssetExecutionCompatibility::strict()
-        .with_asset_gate_v1_activation_height(Some(1));
+        .with_asset_gate_v1_activation_height(Some(1))
+        .with_account_profile(genesis);
     for (height, action) in [
+        (
+            3,
+            Action::ActivateProtocol {
+                activation_height: 25,
+            },
+        ),
         (4, Action::RegisterAssetRule { rule: rule.clone() }),
         (
             5,
@@ -972,9 +1088,21 @@ fn exercise_issuer_controls(
         let previous = ledger.clone();
         let bare = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: certificate.clone(),
             },
         };
+        if height == 3 {
+            let mut scheduled = ledger.clone();
+            scheduled.scheduled_lane_control = Some(root_accounts::ScheduledLaneControl {
+                governance_nonce: 1,
+                effective_height: height,
+                committee: committee.domain.clone(),
+                action_digest: action.digest().unwrap(),
+            });
+            check_certificate_fee(&scheduled, &bare, height, rules, 0);
+            continue;
+        }
         assert!(!apply(&mut ledger, &bare, height, rules).accepted);
         assert_eq!(ledger, previous);
         let dual = height < 10;
@@ -1084,6 +1212,7 @@ fn exercise_issuer_controls(
         }
         let tx = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::IssuerControl {
+                submission_fee: None,
                 certificate: certificate.clone(),
                 approval: signed.clone(),
             },
@@ -1103,6 +1232,7 @@ fn exercise_issuer_controls(
         .unwrap();
         let daily = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::IssuerControl {
+                submission_fee: None,
                 certificate,
                 approval: altered,
             },
@@ -1127,6 +1257,7 @@ fn exercise_issuer_controls(
                 .guard = false;
             assert!(apply(&mut ordinary, &daily, height, rules).accepted);
         }
+        check_certificate_fee(&ledger, &tx, height, rules, if dual { 129 } else { 128 });
         let receipt = apply(&mut ledger, &tx, height, rules);
         assert!(receipt.accepted, "{receipt:?}");
         assert_eq!(ledger.account(issuer), previous.account(issuer));

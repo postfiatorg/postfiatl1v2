@@ -31,6 +31,7 @@ mod release_height_fastlane_cases {
         let checkpoint = build_fastlane_checkpoint(&state, &ledger, None, 1).unwrap();
         let tx = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: sign_checkpoint(&fx, &checkpoint),
             },
         };

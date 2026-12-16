@@ -3897,3 +3897,110 @@ fn fee_schedule_v1_relayer_authentication_burn_and_replay() {
         (50_000, 2)
     );
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fee_schedule_v1_root_transfer_funds_private_relayer() {
+    use crate::fee_schedule_v1::{active, asset_metrics, authorize, Budget};
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_control, Domain, EverydayBackup, Operation, RootBackup,
+    };
+    use postfiat_types::root_accounts::{ChainHash, RootAddress};
+    let mut g = Genesis::new("postfiat-local");
+    g.root_account_hash = Some(ChainHash::Sha3_384);
+    g.fee_schedule_v1_activation_height = Some(1);
+    super::fastpay_account_epoch::registrations::register(&mut g).unwrap();
+    let governance = g.initial_governance();
+    assert!(active(&g, &governance, 2));
+    let domain = Domain {
+        chain_hash: g.root_account_hash.unwrap(),
+        chain_id: g.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&g)).unwrap().try_into().unwrap(),
+        protocol_version: g.protocol_version,
+    };
+    let root = RootBackup::generate(&domain).unwrap();
+    let day = EverydayBackup::generate().unwrap();
+    let mut ledger = LedgerState::new(vec![Account::new(
+        root.address.to_string(),
+        5_000_000,
+        None,
+    )]);
+    ledger.everyday_key_owners = Some(Default::default());
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&g, &governance);
+    let appoint = sign_control(
+        &root,
+        &domain,
+        Operation::Appoint(day.consent(&domain, root.address, 0).unwrap()),
+        1,
+        0,
+        1500,
+    )
+    .unwrap();
+    let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+        &g,
+        &mut ledger,
+        &serde_json::from_slice(&appoint).unwrap(),
+        1,
+        rules,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    let key = ml_dsa_65_keygen_from_seed(&[43; 32]);
+    let payer = postfiat_types::fee_payer_address_v1(g.root_account_hash, &key.public_key);
+    assert!(RootAddress::is_canonical(&payer));
+    let transfer = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
+            backup: &day,
+            owner: root.address,
+            epoch: 1,
+            chain_id: &g.chain_id,
+            genesis_hash: &genesis_hash(&g),
+            protocol_version: g.protocol_version,
+        },
+        postfiat_rpc_sdk::WalletSignTransferFields {
+            chain_id: g.chain_id.clone(),
+            genesis_hash: genesis_hash(&g),
+            protocol_version: g.protocol_version,
+            to: payer.clone(),
+            amount: 1_000_000,
+            fee: 1500,
+            sequence: 1,
+        },
+    )
+    .unwrap();
+    let receipt = postfiat_execution::execute_transfer_with_compatibility(
+        &g,
+        &mut ledger,
+        &transfer,
+        2,
+        rules,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.account(&payer).unwrap().balance, 1_000_000);
+
+    let mut action =
+        ShieldedAction::ShieldedSwapV1(cutover_swap_payload(&g, ASSET_ORCHARD_CIRCUIT_ID_V5));
+    let amount = sign_orchard_relayer_fee_for_profile(
+        &g.chain_id,
+        g.root_account_hash,
+        &mut action,
+        1,
+        &key.public_key,
+        &key.private_key,
+        None,
+    )
+    .unwrap();
+    let (_, Some(fee)) = asset_metrics(&action).unwrap() else {
+        panic!("missing carrier")
+    };
+    assert_eq!(fee.fee_payer, payer);
+    let debited = authorize(&g, &ledger, &action, fee, &mut Budget::default()).unwrap();
+    assert_eq!((debited.balance, debited.sequence), (1_000_000 - amount, 1));
+    let mut unrelated = fee.clone();
+    unrelated.fee_payer = root.address.to_string();
+    unrelated.sequence = ledger.account(&unrelated.fee_payer).unwrap().sequence + 1;
+    assert_eq!(
+        authorize(&g, &ledger, &action, &unrelated, &mut Budget::default()),
+        Err("sender_mismatch")
+    );
+}

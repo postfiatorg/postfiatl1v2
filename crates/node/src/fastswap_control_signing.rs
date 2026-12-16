@@ -647,6 +647,11 @@ mod tests {
         };
         epoch1.domain.committee_root = epoch1.computed_root().unwrap();
         let mut ledger = store.read_ledger().unwrap();
+        let sponsor = ml_dsa_65_keygen_from_seed(&[88; 32]);
+        ledger.accounts[0].balance -= 1_000_000;
+        ledger
+            .ensure_account(&address_from_public_key(&sponsor.public_key))
+            .balance = 1_000_000;
         ledger.fastswap_committees.push(epoch1.clone());
         store.write_ledger(&ledger).unwrap();
         Fixture { root, epoch1 }
@@ -754,6 +759,7 @@ mod tests {
         let checkpoint = build_fastlane_checkpoint(&state, &ledger, None, 1).unwrap();
         let tx = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: sign_checkpoint(&fx, &checkpoint),
             },
         };
@@ -768,6 +774,25 @@ mod tests {
         assert_eq!(ledger.fast_lane_reserves[0].amount_atoms, 7);
     }
 
+    fn sponsor(fx: &Fixture, tx: &mut postfiat_types::FastLanePrimaryTransactionV1) -> u64 {
+        let key = ml_dsa_65_keygen_from_seed(&[88; 32]);
+        let store = NodeStore::new(&fx.root);
+        let ledger = store.read_ledger().unwrap();
+        let sequence = ledger
+            .account(&address_from_public_key(&key.public_key))
+            .unwrap()
+            .sequence
+            + 1;
+        sign_fastlane_submission_fee(
+            &store.read_genesis().unwrap(),
+            tx,
+            sequence,
+            &key.public_key,
+            &key.private_key,
+        )
+        .unwrap()
+    }
+
     /// Executes `operation` as block execution does and asserts the RPC
     /// finality handler reports its receipt as success.
     fn execute_reported_success(
@@ -778,7 +803,8 @@ mod tests {
     ) {
         let store = NodeStore::new(&fx.root);
         let mut ledger = store.read_ledger().unwrap();
-        let transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let floor = sponsor(fx, &mut transaction);
         let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
             &store.read_genesis().unwrap(),
             &mut ledger,
@@ -787,6 +813,7 @@ mod tests {
         );
         assert!(receipt.accepted, "{receipt:?}");
         assert_eq!(receipt.code, expected_code);
+        assert_eq!((receipt.minimum_fee, receipt.fee_burned), (floor, floor));
         assert!(
             crate::fastlane_primary_receipt_is_success(&transaction.operation, &receipt),
             "finality submit must report {expected_code} as success"
@@ -801,7 +828,10 @@ mod tests {
         assert_eq!(certificate.votes.len(), 5);
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate,
+            },
             1,
             postfiat_execution::fastlane_primary::FASTLANE_CHECKPOINT_ANCHORED,
         );
@@ -813,7 +843,10 @@ mod tests {
         let certificate = assemble(&fx, &control, votes).unwrap();
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::Control { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
             1,
             postfiat_execution::fastlane_primary::FASTLANE_CONTROL_APPLIED,
         );
@@ -823,6 +856,7 @@ mod tests {
         let rejected = postfiat_types::Receipt::rejected("x", "fastlane_control_rejected", "no");
         assert!(!crate::fastlane_primary_receipt_is_success(
             &postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: FastLaneCheckpointCertificateV1 { votes: Vec::new() },
             },
             &rejected
@@ -840,7 +874,10 @@ mod tests {
         let certificate = assemble(&fx, &control, votes).unwrap();
         execute_reported_success(
             &fx,
-            postfiat_types::FastLanePrimaryOperationV1::Control { certificate },
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
             7,
             postfiat_execution::fastlane_primary::FASTLANE_CONTROL_APPLIED,
         );
@@ -1075,11 +1112,15 @@ mod tests {
         assert_eq!(certificate.votes.len(), 5);
 
         // Mempool admission and the block execution path both accept it.
-        let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
+        let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: certificate.clone(),
             },
         };
+        let unpaid = admit_fastlane_primary_to_mempool(&fx.root, transaction.clone()).unwrap_err();
+        assert!(unpaid.to_string().contains("fee_too_low"));
+        sponsor(&fx, &mut transaction);
         admit_fastlane_primary_to_mempool(&fx.root, transaction.clone())
             .expect("mempool admission");
         let store = NodeStore::new(&fx.root);

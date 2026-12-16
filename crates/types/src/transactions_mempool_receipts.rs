@@ -7008,7 +7008,7 @@ impl MempoolState {
                 FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
                     signed.deposit.source_address == from && signed.deposit.sequence == sequence
                 }
-                _ => false,
+                op => op.submission_fee().is_some_and(|f| f.fee_payer == from && f.sequence == sequence),
             }
         }) || self.pending_escrow_transactions.iter().any(|entry| {
             entry.transaction.unsigned.source == from

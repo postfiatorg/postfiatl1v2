@@ -519,6 +519,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let transaction = FastLanePrimaryTransactionV1 {
                 operation: FastLanePrimaryOperationV1::IssuerControl {
+                    submission_fee: None,
                     certificate,
                     approval,
                 },

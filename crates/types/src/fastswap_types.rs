@@ -844,20 +844,58 @@ impl SignedFastLaneIssuerInstruction {
     }
 }
 
+/// Optional on the wire to preserve historical primary bytes and ids.
+/// The sponsor signs the entire primary with only signature_hex cleared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastLaneSubmissionFeeV1 {
+    pub fee_payer: String,
+    pub sequence: u64,
+    pub fee_pft: u64,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
+pub const FASTLANE_SUBMISSION_FEE_CONTEXT_V1: &[u8] = b"postfiat.fastlane.submission_fee.v1";
+
+/// Dedicated ML-DSA-65 fee accounts are fundable by ordinary transfers on
+/// both profiles. A fee key never authorizes a root or appointed account.
+pub fn fee_payer_address_v1(hash: Option<root_accounts::ChainHash>, key: &[u8]) -> String {
+    match hash {
+        None => postfiat_crypto_provider::address_from_public_key(key),
+        Some(hash) => {
+            let digest = hash.digest(&[b"postfiat.address.v2\0ML-DSA-65\0", key]);
+            root_accounts::RootAddress(digest[..32].try_into().expect("fixed hash prefix")).to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FastLanePrimaryOperationV1 {
     Deposit { signed: SignedFastLaneDepositV1 },
     OwnedDeposit { signed: SignedOwnedDepositV1 },
-    Redeem { signed: SignedFastLaneRedeemV1 },
+    Redeem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_fee: Option<FastLaneSubmissionFeeV1>,
+        signed: SignedFastLaneRedeemV1,
+    },
     AnchorCheckpoint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_fee: Option<FastLaneSubmissionFeeV1>,
         certificate: FastLaneCheckpointCertificateV1,
     },
     Control {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_fee: Option<FastLaneSubmissionFeeV1>,
         certificate: FastLaneControlCertificateV1,
     },
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
-    IssuerControl { certificate: FastLaneControlCertificateV1, approval: SignedFastLaneIssuerInstruction },
+    IssuerControl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_fee: Option<FastLaneSubmissionFeeV1>,
+        certificate: FastLaneControlCertificateV1,
+        approval: SignedFastLaneIssuerInstruction,
+    },
     FastPayRecoveryReveal {
         certificate: FastPayCertificateV1,
     },
@@ -1029,8 +1067,38 @@ pub struct FastLanePrimaryTransactionV1 {
     pub operation: FastLanePrimaryOperationV1,
 }
 
+impl FastLanePrimaryOperationV1 {
+    pub fn submission_fee(&self) -> Option<&FastLaneSubmissionFeeV1> {
+        match self {
+            Self::Redeem { submission_fee, .. }
+            | Self::AnchorCheckpoint { submission_fee, .. }
+            | Self::Control { submission_fee, .. }
+            | Self::IssuerControl { submission_fee, .. } => submission_fee.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn submission_fee_slot(&mut self) -> Option<&mut Option<FastLaneSubmissionFeeV1>> {
+        match self {
+            Self::Redeem { submission_fee, .. }
+            | Self::AnchorCheckpoint { submission_fee, .. }
+            | Self::Control { submission_fee, .. }
+            | Self::IssuerControl { submission_fee, .. } => Some(submission_fee),
+            _ => None,
+        }
+    }
+}
+
 impl FastLanePrimaryTransactionV1 {
+    pub fn submission_fee_signing_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
+        self.encode_primary(false)
+    }
+
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
+        self.encode_primary(true)
+    }
+
+    fn encode_primary(&self, signed_fee: bool) -> Result<Vec<u8>, FastSwapCodecError> {
         let mut encoder = match &self.operation {
             FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
             | FastLanePrimaryOperationV1::Control { .. }
@@ -1046,16 +1114,16 @@ impl FastLanePrimaryTransactionV1 {
                 encoder.string(&signed.algorithm_id)?;
                 encoder.bytes(&signed.signature)?;
             }
-            FastLanePrimaryOperationV1::Redeem { signed } => {
+            FastLanePrimaryOperationV1::Redeem { signed, .. } => {
                 encoder.u8(2);
                 encoder.bytes(&signed.claim.canonical_bytes()?)?;
                 encode_exit_certificate(&mut encoder, &signed.exit_effects_qc)?;
             }
-            FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } => {
+            FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } => {
                 encoder.u8(3);
                 encode_checkpoint_certificate(&mut encoder, certificate)?;
             }
-            FastLanePrimaryOperationV1::Control { certificate } | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+            FastLanePrimaryOperationV1::Control { certificate, .. } | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
                 if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &self.operation {
                     if !cfg!(feature = "new-devnet-accounts") || approval.instruction.action != certificate.action { return Err(FastSwapCodecError::NonCanonical("issuer control domain")); }
                     encoder.u8(8);
@@ -1101,6 +1169,14 @@ impl FastLanePrimaryTransactionV1 {
                 self.expanded()?;
                 return Ok(compact.clone());
             }
+        }
+        if let Some(fee) = self.operation.submission_fee() {
+            encoder.fixed(b"PFFASTLANEFEE1")?;
+            encoder.string(&fee.fee_payer)?;
+            encoder.u64(fee.sequence);
+            encoder.u64(fee.fee_pft);
+            encoder.bytes(fee.public_key_hex.as_bytes())?;
+            encoder.bytes(if signed_fee { fee.signature_hex.as_bytes() } else { &[] })?;
         }
         Ok(encoder.finish())
     }

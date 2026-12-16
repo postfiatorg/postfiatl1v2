@@ -47,6 +47,7 @@ pub enum TxFamily {
     FastPayCert,
     FastPayUnwrap,
     FastPayDeposit,
+    FastLaneCertificate,
     FastSwapSettlement,
     Sp1Groth16Asset,
     NavCoinMint,
@@ -120,6 +121,7 @@ pub fn canonical_state_bytes(m: &TxMetrics) -> Option<u64> {
         FastPayCert => 49_408,
         FastPayUnwrap => 41_472,
         FastPayDeposit | AssetOrchardPrivateEgress => 256,
+        FastLaneCertificate => 0,
         FastSwapSettlement => 9_472,
         Sp1Groth16Asset => m.proof_count.max(1).checked_mul(5_120)?,
         NavCoinMint | AssetOrchardSwap | AssetOrchardPrivatePrimary => 4_096,
@@ -166,6 +168,7 @@ pub fn minimum_fee_v1(m: &TxMetrics) -> Option<u64> {
                 + u128::from(new) * u128::from(FEE_V1_FASTPAY_NEW_OBJECT_FEE_ATOMS)
         }
         FastPayDeposit => u128::from(FEE_V1_FASTPAY_DEPOSIT_MIN_FEE_ATOMS).max(b + v + reserve),
+        FastLaneCertificate => base + b + votes + v + reserve,
         FastSwapSettlement => u128::from(FEE_V1_FASTSWAP_SETTLEMENT_MIN_FEE_ATOMS)
             .max(b + votes + u128::from(FEE_V1_FASTSWAP_EXEC_SURCHARGE_ATOMS) + s),
         Sp1Groth16Asset => {
@@ -221,6 +224,7 @@ pub fn tx_proof_units_v1(m: &TxMetrics) -> Option<u64> {
         | FastPayCert
         | FastPayUnwrap
         | FastPayDeposit
+        | FastLaneCertificate
         | FastSwapSettlement
         | NavCoinMint
         | NftMint
@@ -229,6 +233,36 @@ pub fn tx_proof_units_v1(m: &TxMetrics) -> Option<u64> {
         | GovernanceRelayedBatch => return Some(0),
     };
     units.checked_mul(count)
+}
+
+/// Only a fee key whose address matches the funded account may sponsor
+/// submissions. Preserve the legacy address even on a root-profile chain.
+pub fn fee_payer_witness(
+    hash: Option<root_accounts::ChainHash>,
+    payer: &Account,
+    public_key_hex: &str,
+    signature_hex: &str,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    use postfiat_crypto_provider::{
+        bytes_to_hex, hex_to_bytes, ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
+    };
+    let key = hex_to_bytes(public_key_hex).map_err(|_| "bad_public_key")?;
+    let signature = hex_to_bytes(signature_hex).map_err(|_| "bad_signature")?;
+    if key.len() != ML_DSA_65_PUBLIC_KEY_BYTES
+        || signature.len() != ML_DSA_65_SIGNATURE_BYTES
+        || bytes_to_hex(&key) != public_key_hex
+        || bytes_to_hex(&signature) != signature_hex
+        || payer.root_authority.is_some()
+        || (fee_payer_address_v1(None, &key) != payer.address
+            && fee_payer_address_v1(hash, &key) != payer.address)
+        || payer
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|k| k != public_key_hex)
+    {
+        return Err("sender_mismatch");
+    }
+    Ok((key, signature))
 }
 
 #[cfg(test)]

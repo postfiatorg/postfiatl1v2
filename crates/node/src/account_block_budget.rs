@@ -582,9 +582,9 @@ mod pricing_v1 {
                 deposit(&signed.algorithm_id, &signed.signature, true)?
             }
             Lane::Deposit { signed } => deposit(&signed.algorithm_id, &signed.signature, false)?,
-            Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
-            Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
-            Lane::Control { certificate } | Lane::IssuerControl { certificate, .. } => {
+            Lane::Redeem { signed, .. } => signed.exit_effects_qc.votes.len() as u64,
+            Lane::AnchorCheckpoint { certificate, .. } => certificate.votes.len() as u64,
+            Lane::Control { certificate, .. } | Lane::IssuerControl { certificate, .. } => {
                 let checkpoint = match &certificate.action {
                     postfiat_types::FastLaneControlActionV1::ActivateCommittee {
                         final_checkpoint,
@@ -606,7 +606,7 @@ mod pricing_v1 {
                 return Err(invalid("unclassified recovery transaction"))
             }
         };
-        mul(2, units)
+        mul(2, add(units, u64::from(op.submission_fee().is_some()))?)
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

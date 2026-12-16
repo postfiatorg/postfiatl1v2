@@ -2382,7 +2382,7 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
     };
     let check_admission = |state: &LedgerState, certificate: &FastLaneControlCertificateV1,
                            height: u64, expected: bool| {
-        check_primary(state, FastLanePrimaryOperationV1::Control { certificate: certificate.clone() }, height, expected);
+        check_primary(state, FastLanePrimaryOperationV1::Control { submission_fee: None, certificate: certificate.clone() }, height, expected);
     };
     let certificate = cert(action);
     let batch = signed_batch(1, 2, reservation.clone());
@@ -2596,8 +2596,8 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
     let final_checkpoint = FastLaneCheckpointCertificateV1 { votes };
     let mut short_checkpoint = final_checkpoint.clone();
     short_checkpoint.votes.pop();
-    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { certificate: short_checkpoint }, 15, false);
-    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { certificate: final_checkpoint.clone() }, 15, true);
+    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { submission_fee: None, certificate: short_checkpoint }, 15, false);
+    check_primary(&ledger, FastLanePrimaryOperationV1::AnchorCheckpoint { submission_fee: None, certificate: final_checkpoint.clone() }, 15, true);
     postfiat_execution::fastswap_checkpoint::anchor_fastlane_checkpoint(
         &mut ledger,
         &final_checkpoint,

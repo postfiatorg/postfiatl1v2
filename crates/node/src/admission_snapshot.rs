@@ -190,7 +190,11 @@ impl AdmissionSnapshot {
                     1,
                     signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
                 ),
-                _ => {}
+                op => {
+                    if let Some(fee) = op.submission_fee() {
+                        add(&fee.fee_payer, fee.sequence, false, 1, false);
+                    }
+                }
             }
         }
         Self {

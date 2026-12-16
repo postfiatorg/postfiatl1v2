@@ -10,7 +10,7 @@ structure FeeVector where
   expectedProofUnits : Nat
   deriving DecidableEq, Repr
 
-/-- Canonical 16-vector suite matching `docs/specs/fee-schedule-v1.md` Section 4.3 (14 families + pruned FastPay). -/
+/-- Section 4.3 fixtures and two synthetic Section 3.4 FastLane vectors. -/
 def canonicalVectors : List FeeVector :=
   [ { label := "transparent", metrics := benchPlain, expectedFee := 22, expectedProofUnits := 0 }
   , { label := "everyday", metrics := benchEveryday, expectedFee := 40, expectedProofUnits := 0 }
@@ -19,6 +19,8 @@ def canonicalVectors : List FeeVector :=
   , { label := "fastpay_cert_pruned", metrics := benchFastPayCertPruned, expectedFee := 221, expectedProofUnits := 0 }
   , { label := "fastpay_unwrap_unpruned", metrics := benchFastPayUnwrapUnpruned, expectedFee := 356, expectedProofUnits := 0 }
   , { label := "fastpay_unwrap_pruned", metrics := benchFastPayUnwrapPruned, expectedFee := 214, expectedProofUnits := 0 }
+  , { label := "fastlane_certificate", metrics := mkBench .fastLaneCertificate .mlDsa65 65536 false 10 5 0 0 0 0 0 false, expectedFee := 219, expectedProofUnits := 0 }
+  , { label := "fastlane_dual", metrics := mkBench .fastLaneCertificate .slhDsaRootWithEveryday 65536 false 10 5 0 0 0 0 0 false, expectedFee := 348, expectedProofUnits := 0 }
   , { label := "fastswap", metrics := benchFastSwap, expectedFee := 1055, expectedProofUnits := 0 }
   , { label := "nav_reserve", metrics := benchNavReserve, expectedFee := 35059, expectedProofUnits := 1000 }
   , { label := "nav_mint", metrics := benchNavMint, expectedFee := 79, expectedProofUnits := 0 }

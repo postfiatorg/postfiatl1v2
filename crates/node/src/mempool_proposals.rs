@@ -1189,6 +1189,8 @@ pub fn admit_fastlane_primary_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
+    let bridge_governance = store.read_governance()?;
+    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let account_debit = match &transaction.operation {
         postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
             &signed.deposit.source_address,
@@ -1200,6 +1202,18 @@ pub fn admit_fastlane_primary_to_mempool(
             signed.deposit.sequence,
             signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
         )),
+        op if fee_schedule_v1::active(&genesis, &bridge_governance, block_height) => {
+            if let Some(fee) = op.submission_fee() {
+                crate::private_action_admission::check_pending_relayer(
+                    data_dir,
+                    &fee.fee_payer,
+                    fee.sequence,
+                )?;
+                Some((&fee.fee_payer, fee.sequence, false))
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     if let Some((source_address, sequence, root)) = account_debit {
@@ -1211,8 +1225,6 @@ pub fn admit_fastlane_primary_to_mempool(
             ));
         }
     }
-    let bridge_governance = store.read_governance()?;
-    let compatibility = asset_execution_compatibility_from_store(&store, &bridge_governance)?;
     let execution = PendingExecution {
         genesis: &genesis,
         block_height,
@@ -3078,6 +3090,17 @@ fn verify_mempool_with_prefix(
                 ),
             ));
         }
+        if asset_execution_compatibility.fee_schedule_v1_active(block_height) {
+            if let Some(fee) = entry.transaction.operation.submission_fee() {
+                if !sender_sequences.insert((fee.fee_payer.clone(), fee.sequence)) {
+                    return Err(invalid_data("duplicate mempool sponsor sequence"));
+                }
+                senders.insert(fee.fee_payer.clone());
+                total_fee = total_fee
+                    .checked_add(fee.fee_pft)
+                    .ok_or_else(|| invalid_data("mempool fee total overflow"))?;
+            }
+        }
         match &entry.transaction.operation {
             postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => {
                 let sender_sequence = (
@@ -3131,7 +3154,7 @@ fn verify_mempool_with_prefix(
                         io::Error::new(io::ErrorKind::InvalidData, "mempool fee total overflow")
                     })?;
             }
-            postfiat_types::FastLanePrimaryOperationV1::Redeem { signed } => {
+            postfiat_types::FastLanePrimaryOperationV1::Redeem { signed, .. } => {
                 total_amount = total_amount
                     .checked_add(signed.claim.amount_atoms)
                     .ok_or_else(|| {
@@ -3947,7 +3970,9 @@ fn fastlane_primary_sender_sequence(
             signed.deposit.source_address.as_str(),
             signed.deposit.sequence,
         )),
-        _ => None,
+        op => op
+            .submission_fee()
+            .map(|f| (f.fee_payer.as_str(), f.sequence)),
     }
 }
 
@@ -7544,25 +7569,20 @@ mod mempool_batch_tests {
             ("fastlane-idempotent-redb", true),
         ] {
             let data_dir = fresh_mempool_test_dir(label);
+            // Exercise pre-activation idempotence. After activation the sponsor
+            // sequence itself makes the committed transaction non-replayable.
+            let mut genesis = Genesis::for_new_chain("postfiat-mempool-fastlane-test", 4);
+            genesis.fee_schedule_v1_activation_height = Some(100);
             if transactional {
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
-                    node_id: "validator-0".to_string(),
-                    validator_count: 4,
-                    activation_height: 100,
-                    storage_activation_height: Some(1),
-                })
-                .expect("init transactional node");
-            } else {
-                init(InitOptions {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
-                    node_id: "validator-0".to_string(),
-                    validator_count: 4,
-                })
-                .expect("init legacy node");
+                genesis.consensus_v2_activation_height = Some(100);
+                genesis.ordered_history_v2_activation_height = Some(1);
             }
+            crate::lifecycle_queries::init_with_genesis(
+                data_dir.clone(),
+                "validator-0".into(),
+                genesis,
+            )
+            .expect("init pre-activation node");
 
             let store = NodeStore::new(&data_dir);
             let genesis = store.read_genesis().expect("genesis");
@@ -7678,6 +7698,7 @@ mod mempool_batch_tests {
                 .collect();
             let tx = postfiat_types::FastLanePrimaryTransactionV1 {
                 operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+                    submission_fee: None,
                     certificate: postfiat_types::FastLaneControlCertificateV1 { action, votes },
                 },
             };
