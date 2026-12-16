@@ -3971,3 +3971,43 @@
             20 + (serde_json::to_vec(&accept).unwrap().len() as u64).div_ceil(512)
         );
     }
+
+    #[test]
+    fn fee_schedule_v1_reserve_checks_price_before_proof_and_charges_once_after_verification() {
+        let _pin = pin_historical_fixture();
+        let mut f = ar07_reserve_fixture();
+        f.ledger.account_mut(&f.operator).unwrap().public_key_hex = None;
+        let sequence = f.ledger.account(&f.operator).unwrap().sequence + 1;
+        let sign = |op| signed_asset_transaction(
+            &f.genesis, &f.operator_key, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+            40_000, sequence, AssetTransactionOperation::NavReserveSubmit(op),
+        );
+        let mut price = ar07_supply_nav_context_operation(&f);
+        price.nav_per_unit -= 1;
+        let mut context = ar07_supply_nav_context_operation(&f);
+        context.source_root = "11".repeat(48);
+        let (early, late) = (sign(price), sign(context));
+        for claims in [None, Some(1)] {
+            let rules = fee_claim_rules(claims).with_fee_schedule_v1_activation_height(Some(5));
+            let mut ledger = f.ledger.clone();
+            crate::SP1_VERIFY_CALLS.set(0);
+            let skipped = asset_in_block(&f.genesis, &mut ledger, &early, 5, rules);
+            assert_eq!(skipped.code, "nav_reserve_nav_floor_mismatch");
+            assert_eq!((skipped.fee_charged, skipped.fee_burned), (0, 0));
+            assert_eq!(crate::SP1_VERIFY_CALLS.get(), 0);
+            assert_eq!(ledger, f.ledger);
+
+            let receipt = asset_in_block(&f.genesis, &mut ledger, &late, 5, rules);
+            assert_eq!(receipt.code, "nav_reserve_source_root_mismatch");
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
+            let mut expected = f.ledger.clone();
+            let payer = expected.account_mut(&f.operator).unwrap();
+            payer.balance -= late.unsigned.fee;
+            payer.sequence = sequence;
+            assert_eq!(ledger, expected);
+            let replay = asset_in_block(&f.genesis, &mut ledger, &late, 5, rules);
+            assert_eq!(replay.fee_burned, 0);
+            assert_eq!(crate::SP1_VERIFY_CALLS.get(), 1);
+            assert_eq!(ledger, expected);
+        }
+    }

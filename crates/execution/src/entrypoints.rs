@@ -1673,13 +1673,28 @@ fn execute_asset_transaction_with_checked_preimage(
         }
         // A historical replay preimage cannot authorize a different proof.
         if asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset)
-            && signing_bytes != transaction.unsigned.signing_bytes()
+            && (signing_bytes != transaction.unsigned.signing_bytes()
+                || tx_id != asset_transaction_tx_id(transaction))
         {
             return Receipt::rejected(
                 tx_id,
                 "bad_signature",
                 "v1 requires the canonical proof preimage",
             );
+        }
+        if let AssetTransactionOperation::NavReserveSubmit(op) = &transaction.unsigned.operation {
+            if ledger.nav_proof_profile(&op.proof_profile).is_some_and(|profile| {
+                profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+            }) {
+                if let Some(asset) = ledger.asset_definition(&op.asset_id) {
+                    let Some(scale) = 10_u128.checked_pow(asset.precision.into()) else {
+                        return Receipt::rejected(tx_id, "bad_nav_asset_precision", "nav asset precision scale would overflow");
+                    };
+                    if let Err((code, message)) = check_reserve_nav_floor(op, scale) {
+                        return Receipt::rejected(tx_id, code, message);
+                    }
+                }
+            }
         }
         Some((minimum, reserve))
     } else {
@@ -1857,17 +1872,40 @@ fn execute_asset_transaction_with_checked_preimage(
     }
 
     let mut bridge_hold_events = Vec::new();
-    if let Err((code, message)) = apply_asset_operation(
-        genesis,
-        ledger,
-        &mut next_ledger,
-        transaction,
-        block_height,
-        bridge_rules,
-        orchard_balances,
-        &mut bridge_hold_events,
-    )
-    .and_then(|()| {
+    let (applied, verified) = track_sp1_verification(|| {
+        apply_asset_operation(
+            genesis,
+            ledger,
+            &mut next_ledger,
+            transaction,
+            block_height,
+            bridge_rules,
+            orchard_balances,
+            &mut bridge_hold_events,
+        )
+    });
+    let reject = |ledger: &mut LedgerState, code: &'static str, message: String| {
+        let fee = if v1 && verified
+            && asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset)
+        {
+            // Commit only the authenticated fee and replay protection. A root
+            // recovery may need to initialize its counter on first use.
+            let payer = ledger.account_mut(&transaction.unsigned.source).expect("verified payer");
+            payer.balance = source_after_fee;
+            if control.is_some() {
+                commit_family_signer(payer, true, &transaction.public_key_hex, block_height, expected_sequence);
+            } else {
+                payer.sequence = expected_sequence;
+            }
+            transaction.unsigned.fee
+        } else {
+            0
+        };
+        Receipt::rejected(tx_id.clone(), code, message).with_fee_policy_and_state_expansion(
+            fee, fee, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee,
+        )
+    };
+    if let Err((code, message)) = applied.and_then(|()| {
         if postfiat_types::solana_exit::release_height(
             &genesis.chain_id,
             &transaction.unsigned.genesis_hash,
@@ -1896,13 +1934,7 @@ fn execute_asset_transaction_with_checked_preimage(
         } else {
             code
         };
-        return Receipt::rejected(tx_id, code, message).with_fee_policy_and_state_expansion(
-            0,
-            0,
-            minimum_fee,
-            ACCOUNT_RESERVE,
-            state_expansion_fee,
-        );
+        return reject(ledger, code, message);
     }
     if control.is_some() {
         #[cfg(feature = "new-devnet-accounts")]
@@ -1919,36 +1951,15 @@ fn execute_asset_transaction_with_checked_preimage(
         auth.root_sequence = (expected_sequence != auth.epoch).then_some(expected_sequence);
     }
     if let Err(error) = next_ledger.validate_asset_state(&genesis.chain_id) {
-        return Receipt::rejected(tx_id, "invalid_asset_state", error)
-            .with_fee_policy_and_state_expansion(
-                0,
-                0,
-                minimum_fee,
-                ACCOUNT_RESERVE,
-                state_expansion_fee,
-            );
+        return reject(ledger, "invalid_asset_state", error);
     }
     if compatibility.reject_legacy_domainless_withdrawal_packet_state {
         if let Some(error) = legacy_domainless_withdrawal_packet_state_error(&next_ledger) {
-            return Receipt::rejected(tx_id, "invalid_asset_state", error)
-                .with_fee_policy_and_state_expansion(
-                    0,
-                    0,
-                    minimum_fee,
-                    ACCOUNT_RESERVE,
-                    state_expansion_fee,
-                );
+            return reject(ledger, "invalid_asset_state", error);
         }
     }
     if let Err(error) = next_ledger.validate_nav_state(&genesis.chain_id) {
-        return Receipt::rejected(tx_id, "invalid_nav_state", error)
-            .with_fee_policy_and_state_expansion(
-                0,
-                0,
-                minimum_fee,
-                ACCOUNT_RESERVE,
-                state_expansion_fee,
-            );
+        return reject(ledger, "invalid_nav_state", error);
     }
 
     *ledger = next_ledger;

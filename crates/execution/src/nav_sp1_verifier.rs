@@ -87,6 +87,25 @@ pub enum NavSp1VerifyError {
     OverlayPolicyInvalid,
 }
 
+thread_local! {
+    static SP1_VERIFIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static SP1_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// SP1 verifiers run synchronously inside one authenticated asset operation.
+// A nested execution or unwinding must not change its caller's result.
+fn track_sp1_verification<T>(apply: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SP1_VERIFIED.set(self.0);
+        }
+    }
+    let _restore = Restore(SP1_VERIFIED.replace(false));
+    (apply(), SP1_VERIFIED.get())
+}
+
 /// Verify a bounded SP1 Groth16 proof without imposing the NAV aggregate
 /// program's ABI. Dedicated bridge programs decode and bind their own public
 /// values after this cryptographic check.
@@ -141,12 +160,15 @@ pub fn verify_bounded_sp1_groth16_with_config(
     if sp1_public_values.len() as u64 > max_public_values_bytes {
         return Err(NavSp1VerifyError::PublicValuesTooLarge);
     }
+    #[cfg(test)]
+    SP1_VERIFY_CALLS.set(SP1_VERIFY_CALLS.get() + 1);
     Groth16Verifier::verify(
         sp1_proof_bytes,
         sp1_public_values,
         sp1_program_vkey,
         &GROTH16_VK_BYTES,
     )
+    .inspect(|_| SP1_VERIFIED.set(true))
     .map_err(|_| NavSp1VerifyError::Groth16Invalid)
 }
 
@@ -479,12 +501,15 @@ pub fn verify_sp1_groth16_with_options(
         return Err(NavSp1VerifyError::PublicValuesTooLarge);
     }
 
+    #[cfg(test)]
+    SP1_VERIFY_CALLS.set(SP1_VERIFY_CALLS.get() + 1);
     Groth16Verifier::verify(
         sp1_proof_bytes,
         sp1_public_values,
         &profile.sp1_program_vkey,
         &GROTH16_VK_BYTES,
     )
+    .inspect(|_| SP1_VERIFIED.set(true))
     .map_err(|_| NavSp1VerifyError::Groth16Invalid)?;
 
     let decoded = decode_aggregate_v2_totals(sp1_public_values)?;

@@ -5,7 +5,7 @@
 // rejects. Before `rejected_tx_fee_activation_height` such a rejection is free.
 // From that height, the batch executor passes every rejected receipt through a
 // `claim_rejected_*_fee` function. The claim re-verifies, against the ledger as
-// it stood before the transaction (rejections never mutate it), that the
+// it stood before the transaction (excluding fees already consumed), that the
 // transaction:
 //
 // 1. passes its envelope `validate()` (well formed, within size limits);
@@ -412,9 +412,9 @@ pub fn claim_rejected_asset_transaction_fee(
     let v1 = compatibility.fee_schedule_v1_active(block_height);
     if v1 {
         if asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset) {
-            // Only a verifier failure may trigger the proof claim. In particular an
-            // admission, precondition or authentication failure is a free skip.
-            if receipt.code != "invalid_proof" || receipt.tx_id != asset_transaction_tx_id(transaction) {
+            // A verified proof's apply failure already consumed its fee and sequence.
+            // Only a failed verification needs a separate claim.
+            if receipt.fee_charged != 0 || receipt.code != "invalid_proof" || receipt.tx_id != asset_transaction_tx_id(transaction) {
                 return receipt;
             }
             compatibility = compatibility.with_rejected_tx_fee_activation_height(Some(block_height));
