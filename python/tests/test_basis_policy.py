@@ -85,6 +85,38 @@ class StakeAccountCountedOnceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(_descriptor(), [account], _hyperliquid("100.0"), Decimal("150"))
 
+    def test_delegation_equal_to_balance_is_counted_once(self):
+        account = _stake_account(100 * LAMPORTS_PER_SOL, 100 * LAMPORTS_PER_SOL)
+        result = evaluate(_descriptor(), [account], _hyperliquid("100.0"), Decimal("150"))
+        self.assertEqual(Decimal(result["staked_qty"]), Decimal(100))
+        self.assertEqual(Decimal(result["nav"]), Decimal(100 * 150 + 5000))
+        self.assertTrue(result["strategy_pass"])
+
+    def test_delegation_one_lamport_above_balance_is_refused(self):
+        account = _stake_account(100 * LAMPORTS_PER_SOL, 100 * LAMPORTS_PER_SOL + 1)
+        with self.assertRaises(ValueError):
+            evaluate(_descriptor(), [account], _hyperliquid("100.0"), Decimal("150"))
+
+    def test_refusal_checks_every_account(self):
+        accounts = [
+            _stake_account(5 * LAMPORTS_PER_SOL, 0, "StakeAcc1"),
+            _stake_account(1 * LAMPORTS_PER_SOL, 2 * LAMPORTS_PER_SOL, "StakeAcc2"),
+        ]
+        with self.assertRaises(ValueError):
+            evaluate(_descriptor(), accounts, _hyperliquid("5.0"), Decimal("150"))
+
+    def test_two_accounts_are_summed(self):
+        accounts = [
+            _stake_account(
+                100 * LAMPORTS_PER_SOL, 100 * LAMPORTS_PER_SOL - RENT_EXEMPT_RESERVE, "StakeAcc1"
+            ),
+            _stake_account(7 * LAMPORTS_PER_SOL, 0, "StakeAcc2"),
+        ]
+        result = evaluate(_descriptor(), accounts, _hyperliquid("107.0"), Decimal("150"))
+        self.assertEqual(Decimal(result["staked_qty"]), Decimal(107))
+        self.assertEqual(Decimal(result["nav"]), Decimal(107 * 150 + 5000))
+        self.assertTrue(result["strategy_pass"])
+
     def test_plain_wallet_is_unchanged(self):
         wallet = {
             "address": "Wallet1",
