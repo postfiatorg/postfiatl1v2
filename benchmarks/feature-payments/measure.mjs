@@ -129,7 +129,7 @@ async function settle(ctx, log, plan) {
       outcome = plan.quorum ? await certify(ctx.call, plan, digest => {
         p.certificate_digest = digest;
         log.save();
-      }) : receipt(await ctx.call(plan.method, plan.params, submission), p.id);
+      }, ctx.cert) : receipt(await ctx.call(plan.method, plan.params, submission), p.id);
     } catch (e) {
       error = e;
     }
@@ -147,8 +147,16 @@ async function settle(ctx, log, plan) {
   if (!p.outcome) {
     const timed = !resumed && (!p.quorum || outcome.acknowledgements);
     p.wait_ms = timed && outcome.accepted ? elapsed(start) : null;
-    if (p.wait_ms == null) delete outcome.substeps_ms;
-    else if (p.step === 'normal-payment' && direct) outcome.substeps_ms = normalSteps(p.wait_ms, submission);
+    if (p.wait_ms == null) {
+      delete outcome.substeps_ms;
+      delete outcome.clocks_ms;
+    } else if (p.step === 'fast-payment') {
+      p.wait_ms = outcome.clocks_ms.APPLY;
+      if (p.wait_ms > 1000) outcome.apply_over_1s = true;
+    } else if (p.step === 'normal-payment') {
+      outcome.clocks_ms = { L1: p.wait_ms };
+      if (direct) outcome.substeps_ms = normalSteps(p.wait_ms, submission);
+    }
     p.outcome = outcome;
     log.save();
   }
@@ -219,6 +227,7 @@ export async function measure(options, call, wallets, domain, validators) {
     ...Array(perCycle).fill('fast-payment'), 'out-of-fastpay',
   ] : [step];
   const identity = { domain, addresses: wallets.map(w => w.address), count, series, amount, wrap, maxFee, maxTotal };
+  if (options.cert) identity.cert = true;
   const log = dryRun ? null : results(dir, identity, meta);
   let previewSpent = 0;
   const ctx = { ...options, call, wallets, domain, validators, log, previewKeys: new Set(), preview: [],
