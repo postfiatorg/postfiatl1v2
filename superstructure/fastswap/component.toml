@@ -147,3 +147,6 @@ year = 2023
 kind = "paper"
 venue = "arXiv:2310.14821"
 note = "Benchmarks fast-path owned-object settlement against sub-second DAG consensus for shared-object swaps."
+
+[[docs]]
+path = "docs/specs/fee-schedule-v1.md"

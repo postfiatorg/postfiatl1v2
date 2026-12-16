@@ -1312,6 +1312,13 @@ def main(root=ROOT, argv=None, now=None):
         spec = (m.get("spec") or {}).get("path", "")
         if spec and not exists(spec, root=root):
             errors.append(f"{where}: spec.path does not exist: {spec}")
+        elif spec and os.path.isfile(os.path.join(root, spec)):
+            try:
+                spec_text = open(os.path.join(root, spec), encoding="utf-8", errors="ignore").read()
+                if re.search(r"(?im)^#{1,6}\s+.*(?:choices?|decisions?)\s+for\s+the\s+founder\b", spec_text):
+                    errors.append(f"{where}: spec '{spec}' contains banned 'Choices/Decision for the founder' section")
+            except OSError:
+                pass
         if not spec:
             (gaps if m.get("core") else warnings).append(
                 f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else "")
@@ -1339,6 +1346,13 @@ def main(root=ROOT, argv=None, now=None):
                 p = item.get(key, "")
                 if p and not exists(p, root=root):
                     errors.append(f"{where}: {sect}.{key} does not exist: {p}")
+                elif sect == "docs" and p and p.endswith(".md") and os.path.isfile(os.path.join(root, p)):
+                    try:
+                        doc_text = open(os.path.join(root, p), encoding="utf-8", errors="ignore").read()
+                        if re.search(r"(?im)^#{1,6}\s+.*(?:choices?|decisions?)\s+for\s+the\s+founder\b", doc_text):
+                            errors.append(f"{where}: doc '{p}' contains banned 'Choices/Decision for the founder' section")
+                    except OSError:
+                        pass
                 if sect == "live" and not (p or item.get("unit") or item.get("address")):
                     errors.append(f"{where}: a live entry needs a path, a unit or an address")
         # What the proofs mean in plain words. Every theorem named must be pinned in the package's lean-check.toml.

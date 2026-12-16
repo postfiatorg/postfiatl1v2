@@ -189,3 +189,6 @@ year = 2019
 kind = "paper"
 venue = "ACM PODC '19"
 note = "Proves that single-owner asset transfers require only consistent broadcast rather than full consensus total ordering."
+
+[[docs]]
+path = "docs/specs/fee-schedule-v1.md"

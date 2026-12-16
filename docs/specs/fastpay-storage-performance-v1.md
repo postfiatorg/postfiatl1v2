@@ -7,23 +7,23 @@
 5. An empty block reuses the previous FastPay root. A payment changes only the records it touches.
 6. Validators still pay for the proofs on disk, in backups and when a new validator joins.
 7. The present chain needs a rehearsed switch at a future block. No height has been set.
-8. The new chain can start with these records. The founder must choose when a recipient can spend.
-9. The founder must also choose how many coins one new-chain payment may consume and who keeps old proofs.
+8. The new chain starts with these records; recipients wait for block settlement before spending received coins.
+9. New-chain fast payments cap inputs at 64, and validators retain every confirmed certificate body on first activation.
 10. Nothing here has been built. The acceptance test measures work from a cold start through a durable block.
 
-## Decision for the founder
+## Engineering baseline and launch constraints
 
-Build and benchmark the keyed layout, or keep the current layout and its cheaper caching improvement? **Recommend building the candidate.** Caching cut time in a one-block offline trial but still scanned every fence. At the archive's average payment size, the current 256 MiB ledger limit would fit roughly 4,900 direct payments if the rest of the ledger stayed fixed. The protocol permits 65,536 decisions. Keyed storage removes the growing scan and moves the proofs outside that single-record limit. It still requires every validator to retain and back up those proofs. At the sample mean they alone would take about 3.45 GB at the cap. [Archive sizes](https://github.com/postfiatorg/postfiatl1v2/tree/d5d400b3e9f41e45bb32b09b448c563d4a3a278c/benchmarks/ledger-growth-profile-20261204), [caching trial](https://github.com/postfiatorg/postfiatl1v2/tree/d809972f8090c64c795eaf6d64d0ccc0cb72442d/benchmarks/ledger-once)
+Build and benchmark the keyed layout rather than keeping the legacy layout with caching alone. Caching cut time in a one-block offline trial but still scanned every fence. At the archive's average payment size, the current 256 MiB ledger limit would fit roughly 4,900 direct payments if the rest of the ledger stayed fixed. The protocol permits 65,536 decisions. Keyed storage removes the growing scan and moves the proofs outside that single-record limit. It still requires every validator to retain and back up those proofs. At the sample mean they alone would take about 3.45 GB at the cap. [Archive sizes](https://github.com/postfiatorg/postfiatl1v2/tree/d5d400b3e9f41e45bb32b09b448c563d4a3a278c/benchmarks/ledger-growth-profile-20261204), [caching trial](https://github.com/postfiatorg/postfiatl1v2/tree/d809972f8090c64c795eaf6d64d0ccc0cb72442d/benchmarks/ledger-once)
 
-The decision on switching the present chain comes later. It needs agreement on the same root, a successful restore after two prunes, a quorum ready at the switch and a cold-start growth test. The measurements below give today's baseline. Engineering time, migration downtime margin and production block time have yet to be measured.
+Switching the present chain requires agreement on the same root, a successful restore after two prunes, a quorum ready at the switch and a cold-start growth test. The measurements below give today's baseline. Engineering time, migration downtime margin and production block time remain to be measured before activation.
 
-## Choices for the founder
+### Settled launch parameters
 
-| Decision | A | B | Recommendation |
-|---|---|---|---|
-| May a recipient spend before its payment reaches a block on the new chain? | Wait for the block to settle before spending the received coins. | Permit early spending. Validators must reserve space and persist their promises for the same parent block. Test how the next committee takes them over. | **A** for launch. Measure how often waiting for a block matters before taking on B. |
-| Maximum inputs per new-chain fast payment? | Keep today's 2,048. Larger consolidations fit, but verification, fence bytes and worst-case writes grow. | Cap at 64. Larger consolidations need several payments and may pay more fees. | **B** to bound work. This is distinct from today's 64 pre-state effects per block (`crates/types/src/core_chain.rs:306` and `fastpay_recovery_types.rs:52`). |
-| Serve older certificates from an archive? | Validators retain every confirmed body. Disk and checkpoint size grow, and late reads remain local. | Allow body retirement at a governed age. Keep the commitment and permanent spent guard. Fund replicated archives, retrieval proofs and restore tests. Late decisions must have a deterministic witness available even during an archive outage. | **A** for the first activation. B needs a separate availability rule, such as carrying a verifiable body in late requests. Age alone cannot authorize deletion. |
+| Parameter | Launch baseline | Rationale and future extension |
+|---|---|---|
+| Recipient spend timing on the new chain | Wait for the block to settle before spending received coins. | Avoids pre-block promise reservation and cross-committee handover complexity; measure waiting frequency before considering early spend. |
+| Maximum inputs per new-chain fast payment | Cap at 64 inputs per payment. | Bounds verification, fence bytes, and worst-case writes. Distinct from the legacy 64 pre-state effects per block (`crates/types/src/core_chain.rs:306` and `fastpay_recovery_types.rs:52`). |
+| Historical certificate retention | Validators retain every confirmed body on first activation. | Keeps late reads local and deterministic. Body retirement at a governed age requires replicated archives, retrieval proofs, restore tests, and deterministic witnesses during archive outages; age alone cannot authorize deletion. |
 
 ## What a validator keeps
 
