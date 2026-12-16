@@ -859,6 +859,38 @@
       "program_vkey": "0x008f89a89dc4d946ae64a8980e5d8cea2cdded8c6aa3d6d868f33a41edda0eb3",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261216-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "3b298d94fa9d69d57fc4afcdc6224c9ff536d18c",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh pft-lane-export guest ELF identity after fee-schedule-v1 updates in #781 and #789",
+      "runs": [
+        {
+          "run_id": 49858329895,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3b298d94fa9d69d57fc4afcdc6224c9ff536d18c",
+          "artifact_id": 17028833118,
+          "artifact_digest": "sha256:b2cb922c20431b1498a7c48f9f0418c289f5c60691a84a09b11ee317b443758b"
+        },
+        {
+          "run_id": 49858387523,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3b298d94fa9d69d57fc4afcdc6224c9ff536d18c",
+          "artifact_id": 17030601542,
+          "artifact_digest": "sha256:f9f870840e88b3ed9a4502ab3d98cef1ffdbfa6e05f7d3abff27b320740a1aee"
+        }
+      ],
+      "elf_sha256": "1eacc4a6cbf399841cfc744128069b85f88fca3e135437361d407d1db8b82945",
+      "program_vkey": "0x00823003fd56374f594c29f9ad09ff457828fd56412ccc68c4af5bd2a037f4f1",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
