@@ -2663,6 +2663,34 @@ pub fn owned_sign_v3(
     serde_json::to_string(&vote).map_err(invalid_data)
 }
 
+/// A vote has a fixed-width hex signature. The longest JSON-encoded member
+/// IDs bound every quorum, regardless of which validators respond first.
+fn fastpay_quorum_votes<T>(
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+    vote: impl Fn(String, String) -> T,
+) -> io::Result<Vec<T>> {
+    let signature = "0".repeat(
+        committee
+            .scheme()
+            .map_err(fastpay_invalid_data)?
+            .signature_len()
+            * 2,
+    );
+    let mut ids: Vec<_> = committee
+        .validators
+        .iter()
+        .map(|v| &v.validator_id)
+        .collect();
+    ids.sort_by_cached_key(|id| {
+        std::cmp::Reverse(serde_json::to_string(id).expect("JSON string").len())
+    });
+    Ok(ids
+        .into_iter()
+        .take(committee.quorum)
+        .map(|id| vote(id.clone(), signature.clone()))
+        .collect())
+}
+
 pub fn owned_sign_v3_typed(
     options: NodeOptions,
     signed: postfiat_types::SignedOwnedTransferOrderV3,
@@ -2723,6 +2751,32 @@ pub fn owned_sign_v3_typed(
             format_fastpay_owned_transfer_error("FastPay v3 transfer admission failed", error),
         )
     })?;
+    let governance = store.read_governance()?;
+    let settlement_height = next_block_height(height);
+    if crate::fee_schedule_v1::active(&state.genesis, &governance, settlement_height) {
+        let certificate = postfiat_types::OwnedTransferCertificateV3 {
+            order: signed.order.clone(),
+            owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes: fastpay_quorum_votes(&committee, |validator_id, signature_hex| {
+                postfiat_types::OwnedTransferVote {
+                    validator_id,
+                    signature_hex,
+                }
+            })?,
+        };
+        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &governance)
+            .check_transfer(&certificate, settlement_height)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format_fastpay_owned_transfer_error(
+                        "FastPay v3 transfer admission failed",
+                        error,
+                    ),
+                )
+            })?;
+    }
     let signing_bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&signed.order);
     let order_digest = bytes_to_hex(&hash_bytes(
         FASTPAY_V3_TRANSFER_ORDER_HASH_DOMAIN,
@@ -2823,6 +2877,32 @@ pub fn owned_unwrap_sign_v3(
             format_fastpay_owned_transfer_error("FastPay v3 unwrap admission failed", error),
         )
     })?;
+    let governance = store.read_governance()?;
+    let settlement_height = next_block_height(height);
+    if crate::fee_schedule_v1::active(&state.genesis, &governance, settlement_height) {
+        let certificate = postfiat_types::OwnedUnwrapCertificateV3 {
+            order: signed.order.clone(),
+            owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes: fastpay_quorum_votes(&committee, |validator_id, signature_hex| {
+                postfiat_types::OwnedUnwrapVote {
+                    validator_id,
+                    signature_hex,
+                }
+            })?,
+        };
+        postfiat_execution::FastPayFeeSchedule::resolve(&state.genesis, &governance)
+            .check_unwrap(&certificate, settlement_height)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format_fastpay_owned_transfer_error(
+                        "FastPay v3 unwrap admission failed",
+                        error,
+                    ),
+                )
+            })?;
+    }
     let signing_bytes = postfiat_execution::owned_unwrap_v3_signing_bytes(&signed.order);
     let order_digest = bytes_to_hex(&hash_bytes(
         FASTPAY_V3_UNWRAP_ORDER_HASH_DOMAIN,

@@ -17,7 +17,7 @@ for private primary). PQ Binius retains 4,500 base atoms and 250 units.
 `v1_proof_fee_covers_cpu_work` proves a bound of at least `626 * 22` atoms for
 every positive native action count, including the one-action case (`496 * 22`).
 `v1_calibrated_fixtures` checks the follow-up payloads separately from the
-18 canonical vectors. These are arithmetic checks. Timing and signed payload
+23 canonical vectors. These are arithmetic checks. Timing and signed payload
 size still require release measurements.
 
 ## Modules
@@ -25,7 +25,7 @@ size still require release measurements.
 - `FeeScheduleV1/Types.lean` — Transaction families, `FeeParams`, `v1Params`, `TxMetrics`, `ActivationConfig`, `BlockBudgetState`.
 - `FeeScheduleV1/Schedule.lean` — `ceilDiv`, `minimumFee`, `effectiveActivationHeight`, `effectiveMinimumFee`, `txProofUnits`, `admitBlockTx`, `admitBlockSeq`, `applyFeeBurn`.
 - `FeeScheduleV1/Safety.lean` — Machine-checked safety, proportionality, replay, burn, and block-budget theorems.
-- `FeeScheduleV1/Conformance.lean` — Canonical 18-vector conformance checker and `--trace FILE` differential oracle interface.
+- `FeeScheduleV1/Conformance.lean` — Canonical 23-vector conformance checker and `--trace FILE` differential oracle interface.
 - `FeeScheduleV1/Verify.lean` — `#print axioms` audit for every theorem.
 - `Main.lean` — Executable `fee_schedule_v1_check` entrypoint.
 

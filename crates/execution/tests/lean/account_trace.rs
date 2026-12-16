@@ -69,10 +69,19 @@ fn export() {
             enabled: true,
             limit: Some(100),
         };
+        let op = postfiat_types::AssetTransactionOperation::SetFastPayGuard(edit.clone());
+        let fee = u64::from(!op.has_prepaid_edit(ledger.account(&source).unwrap()));
         let result =
-            apply_fastpay_guard(&mut ledger, &edit, height, 1).map_or_else(|e| e.0, |_| "ok");
+            apply_fastpay_guard(&mut ledger, &edit, height, fee).map_or_else(|e| e.0, |_| "ok");
+        let remaining = ledger
+            .account(&source)
+            .unwrap()
+            .root_authority
+            .as_ref()
+            .unwrap()
+            .free_edit;
         rows.push(format!(
-            "{before}|guard {height} {epoch} 100|{result}|{}",
+            "{before}|guard {height} {epoch} 100|{result}|{}|edit {fee} {remaining}",
             state(&ledger, &source)
         ));
     }

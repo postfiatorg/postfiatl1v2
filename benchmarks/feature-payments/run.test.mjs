@@ -270,6 +270,7 @@ test('CLI traces all calls and splits normal confirmation without logging payloa
       end_ms: row.end_ms, ok: true, route_refused: false, ...(row.method.startsWith('mempool_') ? timings : {}) });
   }
   const [sample] = f.rows();
+  assert.equal(sample.clocks_ms.L1, sample.wait_ms);
   assert.deepEqual(sample.substeps_ms, { admission: 0.1, certification: 0.1,
     route: Math.round((sample.wait_ms - 0.2) * 10) / 10 });
   const report = JSON.parse(result.stdout);
@@ -305,16 +306,21 @@ test('trace numbers signing slots across retries and keeps only allowed reply fi
   calls.finish(first, { ok: true, proxy_route: { convergence_wait_ms: 30, convergence_attempts: 2,
     converged_count: 5, endpoint: 'omit' }, result: { signature_hex: 'omit' } });
   calls.finish(retry, { ok: true, result: { convergence_wait_ms: 'omit' } });
+  calls.finish(calls.start('owned_apply_v3', { return_on_durable_enqueue: true }), {
+    ok: true, result: { proxy_verify_ms: 6, proxy_enqueue_ms: 7, certificate_digest: 'omit' } });
   calls.finish(calls.start('owned_apply_v3', {}), { ok: true,
     result: { apply_acknowledgements: [{ signature_hex: 'omit' }, {}] } });
   calls.close();
   const raw = readFileSync(file, 'utf8');
   assert.doesNotMatch(raw, /omit|first|second|validator_id|signature|endpoint|order_json/);
   const rows = raw.trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(rows.map(r => [r.seq, r.slot]), [[2, 2], [1, 1], [3, 2], [4, undefined]]);
+  assert.deepEqual(rows.map(r => [r.seq, r.slot]), [[2, 2], [1, 1], [3, 2], [4, undefined], [5, undefined]]);
   assert.equal(rows[0].route_refused, true);
   assert.deepEqual([rows[1].convergence_wait_ms, rows[1].convergence_attempts, rows[1].converged_count], [30, 2, 5]);
-  assert.equal(rows[3].acks, 2);
+  assert.equal(rows[3].clock, 'CERT');
+  assert.equal(rows[3].proxy_enqueue_ms, 7);
+  assert.equal(rows[3].proxy_verify_ms, 6);
+  assert.equal(rows[4].acks, 2);
 });
 
 test('signing starts with the first request and ends at the fifth matching signed reply', async () => {
@@ -406,4 +412,55 @@ test('page route traces a late first signer without waiting for it to start appl
   assert.equal(lines[5].acks, 5);
   assert.equal(lines[6].slot, 1);
   assert.equal(lines[6].ok, true);
+});
+
+test('durable_certificate_clock verifies votes, durable receipt and later APPLY separately', async () => {
+  const { certify } = await import('./wallet.mjs');
+  const fixture = createRequire(import.meta.url)('../../wallet-proxy/fixtures/fastpay-transfer');
+  const plan = { ...await fixture(), operation: 'transfer', weight: 120000 };
+  const certificate_id = 'aa'.repeat(32);
+  let saved, stored, fail = false;
+  async function call(method, params, timing) {
+    timing.start_ms = performance.now();
+    if (method === 'owned_sign_v3') {
+      timing.proxy_vote_ms = 3;
+      timing.end_ms = performance.now();
+      return plan.votes.find(v => v.validator_id === params.validator_id);
+    }
+    assert.equal(method, 'owned_apply_v3');
+    assert.equal(saved, plan.certificate_digest);
+    if (params.return_on_durable_enqueue) {
+      stored = params.cert_json;
+      timing.proxy_enqueue_ms = 4;
+      timing.end_ms = performance.now();
+      return { schema: 'postfiat-fastpay-durable-certificate-v1', durable: !fail, certificate_id,
+        committee_epoch: 1, certificate_quorum: 5, certificate_digest: saved, lock_id: plan.id };
+    }
+    assert.equal(params.cert_json, stored);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    timing.proxy_durable_quorum_ms = 12;
+    timing.end_ms = performance.now();
+    return { certificate_id, certificate_final: true, apply_acknowledgements: plan.acks.slice(0, 5) };
+  }
+  const send = () => certify(call, plan, digest => { saved = digest; }, true);
+  const sample = await send();
+  assert(sample.clocks_ms.CERT > 0 && sample.clocks_ms.APPLY > sample.clocks_ms.CERT);
+  assert.equal(sample.substeps_ms.proxy_enqueue_ms, 4);
+  assert.equal(sample.substeps_ms.proxy_durable_quorum_ms, 12);
+  fail = true;
+  await assert.rejects(send, /Missing durable/);
+  plan.votes = plan.votes.map(v => ({ ...v, signature_hex: plan.acks[0].signature_hex }));
+  await assert.rejects(send, /No vote quorum/);
+});
+
+test('separate nearest-rank clocks and tails exclude refused samples', () => {
+  const rows = Array.from({ length: 200 }, (_, i) => ({ step: 'fast-payment', accepted: true,
+    wait_ms: 901 + i, clocks_ms: { CERT: i + 1, APPLY: 901 + i } }));
+  const [r] = summary([...rows, { ...rows[0], accepted: false }], {});
+  assert.equal(r.clocks_ms.CERT.p99, 198);
+  assert.equal(r.clocks_ms.APPLY.over_1s, 100);
+  assert.equal(r.clocks_ms.APPLY.samples, 200);
+  const [short] = summary(rows.slice(0, 50), {});
+  assert.equal(short.clocks_ms.CERT.p95, 48);
+  assert.equal(short.clocks_ms.CERT.p99, undefined);
 });

@@ -3195,11 +3195,24 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     .unwrap_or(u64::MAX);
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
+    let everyday_intent = if v1 {
+        genesis
+            .root_account_hash
+            .zip(sender.root_authority.as_ref())
+            .map(
+                |(chain_hash, authority)| postfiat_types::root_accounts::EverydayIntent {
+                    chain_hash,
+                    epoch: authority.epoch,
+                },
+            )
+    } else {
+        None
+    };
     let mut fee = MIN_TRANSFER_FEE;
     let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, weight_bytes) =
             if memos.is_empty() {
-                let signed = quote_signed_transfer(
+                let mut signed = quote_signed_transfer(
                     &genesis,
                     quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
@@ -3208,6 +3221,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     fee,
                     sequence,
                 )?;
+                signed.unsigned.everyday_intent = everyday_intent;
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
@@ -3232,7 +3246,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     },
                 )
             } else {
-                let signed = quote_signed_payment_v2(
+                let mut signed = quote_signed_payment_v2(
                     &genesis,
                     quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
@@ -3242,6 +3256,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     sequence,
                     memos.clone(),
                 )?;
+                signed.unsigned.everyday_intent = everyday_intent;
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
@@ -3532,7 +3547,8 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let mempool_pending_for_sender = mempool.count(&options.source);
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
-    let mut fee = MIN_TRANSFER_FEE;
+    let prepaid = operation.has_prepaid_edit(sender);
+    let mut fee = if v1 && prepaid { 0 } else { MIN_TRANSFER_FEE };
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = crate::storage_commit::quote_asset_for_scheme(
             &genesis,
@@ -3542,6 +3558,14 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             sequence,
             operation.clone(),
         )?;
+        if v1 && prepaid {
+            break (
+                0,
+                0,
+                0,
+                serde_json::to_vec(&signed).map_err(invalid_data)?.len(),
+            );
+        }
         let base_asset_fee = minimum_asset_transaction_fee(&signed);
         let state_expansion_fee = asset_transaction_state_expansion_fee_with_compatibility(
             &quote_ledger,
@@ -3580,11 +3604,6 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
 
     let root_control = operation.is_root_control();
-    let prepaid = operation.can_use_prepaid_edit(sender)
-        && sender
-            .root_authority
-            .as_ref()
-            .is_some_and(|authority| authority.free_edit);
     let minimum_fee = if prepaid { 0 } else { minimum_fee };
     let spendable_fee = operation.spendable_fee(sender, minimum_fee);
     let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
@@ -5827,22 +5846,48 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
             .fastpay_fee_v1_activation_height()
             .is_some_and(|activation| activation > 0 && tip_height >= activation);
 
-    // Conservative upper bound when estimated_weight_bytes is omitted.
-    let weight_bytes = options.estimated_weight_bytes.unwrap_or_else(|| {
-        256_usize
+    let weight_bytes = match options.estimated_weight_bytes {
+        Some(bytes) => bytes,
+        None if v1 => {
+            // Include the owner, full recipient keys and two hex digits per
+            // signature byte. A JSON control character can occupy six bytes.
+            use postfiat_types::{root_accounts, validator_profile};
+            const ORDER_FIELDS: usize = 2_048;
+            const INPUT_BYTES: usize = 160;
+            const OUTPUT_FIELDS: usize = 192;
+            const VOTE_FIELDS: usize = 48;
+            const ESCAPED_ID_BYTES: usize = 6 * validator_profile::MAX_VALIDATOR_ID_BYTES;
+            let (key_bytes, signature_bytes) = if genesis.root_account_hash.is_some() {
+                (
+                    root_accounts::object_key::max_descriptor_bytes() * 2,
+                    root_accounts::EVERYDAY.signature_len() * 2,
+                )
+            } else {
+                (
+                    postfiat_types::MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+                    postfiat_types::MAX_TRANSFER_SIGNATURE_HEX_LEN,
+                )
+            };
+            let vote_bytes =
+                VOTE_FIELDS + ESCAPED_ID_BYTES + 2 * validator_profile::ACTIVE.signature_len();
+            let chain_bytes = serde_json::to_string(&genesis.chain_id)
+                .map_err(invalid_data)?
+                .len();
+            [
+                Some(ORDER_FIELDS + chain_bytes + key_bytes + signature_bytes),
+                options.inputs_count.checked_mul(INPUT_BYTES),
+                effective_outputs.checked_mul(OUTPUT_FIELDS + key_bytes),
+                options.memo_bytes.checked_mul(2),
+                (quorum_votes as usize).checked_mul(vote_bytes),
+            ]
+            .into_iter()
+            .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
+            .ok_or_else(|| invalid_data("certificate size overflow"))?
+        }
+        None => 256_usize
             .saturating_add(options.inputs_count.saturating_mul(128))
             .saturating_add(effective_outputs.saturating_mul(160))
-            .saturating_add(options.memo_bytes.saturating_mul(2))
-    });
-    // Under v1 an explicit estimate covers the complete signed certificate.
-    // Otherwise allow room for the owner and each committee vote.
-    let weight_bytes = if v1 && options.estimated_weight_bytes.is_none() {
-        weight_bytes
-            .checked_add(12_000)
-            .and_then(|n| n.checked_add(quorum_votes as usize * 10_000))
-            .ok_or_else(|| invalid_data("certificate size overflow"))?
-    } else {
-        weight_bytes
+            .saturating_add(options.memo_bytes.saturating_mul(2)),
     };
     let (base_fee, byte_fee, new_object_fee, input_fee, vote_fee, state_fee, minimum_fee) = if v1 {
         use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};

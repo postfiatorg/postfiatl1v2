@@ -282,10 +282,32 @@ pub fn setup_seeded_root_chain_with(
     input_count: usize,
     compact_activation: Option<u64>,
 ) -> SeededRootChain {
+    setup_seeded_root_chain_with_fees(
+        root_dir,
+        name,
+        validator_count,
+        committee_members,
+        input_count,
+        compact_activation,
+        None,
+    )
+}
+
+pub fn setup_seeded_root_chain_with_fees(
+    root_dir: &Path,
+    name: &str,
+    validator_count: u32,
+    committee_members: &[(String, signature::SignatureKeyPair)],
+    input_count: usize,
+    compact_activation: Option<u64>,
+    fee_activation: Option<u64>,
+) -> SeededRootChain {
     let data_dir = root_dir.join(name);
     let mut genesis = Genesis::new_with_validator_count("root-fastpay-test", validator_count);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     genesis.fastpay_compact_recovery_activation_height = compact_activation;
+    genesis.fee_schedule_v1_activation_height = fee_activation;
+    genesis.fastpay_pruning_v1_activation_height = fee_activation;
     let (_, keys) = registrations::register(&mut genesis).unwrap();
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
