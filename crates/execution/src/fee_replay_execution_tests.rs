@@ -3997,9 +3997,17 @@
 
     #[test]
     fn fee_schedule_v1_reserve_checks_price_before_proof_and_charges_once_after_verification() {
-        let _pin = pin_historical_fixture();
         let mut f = ar07_reserve_fixture();
-        f.ledger.account_mut(&f.operator).unwrap().public_key_hex = None;
+        let payer = f.ledger.account_mut(&f.operator).unwrap();
+        let mismatch = if let Some(auth) = &mut payer.root_authority {
+            auth.spending.used = 3;
+            auth.spending.limit = Some(40_003);
+            // The qualified proof is bound to the historical genesis.
+            "nav_reserve_genesis_mismatch"
+        } else {
+            payer.public_key_hex = None;
+            "nav_reserve_source_root_mismatch"
+        };
         let sequence = f.ledger.account(&f.operator).unwrap().sequence + 1;
         let sign = |op| signed_asset_transaction(
             &f.genesis, &f.operator_key, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
@@ -4021,12 +4029,17 @@
             assert_eq!(ledger, f.ledger);
 
             let receipt = asset_in_block(&f.genesis, &mut ledger, &late, 5, rules);
-            assert_eq!(receipt.code, "nav_reserve_source_root_mismatch");
+            assert_eq!(receipt.code, mismatch);
             assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
             let mut expected = f.ledger.clone();
             let payer = expected.account_mut(&f.operator).unwrap();
             payer.balance -= late.unsigned.fee;
             payer.sequence = sequence;
+            if let Some(auth) = &mut payer.root_authority {
+                auth.spending.used += u128::from(late.unsigned.fee);
+                let actual = ledger.account(&f.operator).unwrap().root_authority.as_ref().unwrap();
+                assert_eq!(actual.spending, auth.spending);
+            }
             assert_eq!(ledger, expected);
             let replay = asset_in_block(&f.genesis, &mut ledger, &late, 5, rules);
             assert_eq!(replay.fee_burned, 0);

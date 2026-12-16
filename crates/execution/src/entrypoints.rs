@@ -1871,6 +1871,7 @@ fn execute_asset_transaction_with_checked_preimage(
         authority.protection_fees -= protected_charge;
     }
 
+    let spending_after_fee = source.root_authority.as_ref().map(|auth| auth.spending);
     let mut bridge_hold_events = Vec::new();
     let (applied, verified) = track_sp1_verification(|| {
         apply_asset_operation(
@@ -1895,6 +1896,9 @@ fn execute_asset_transaction_with_checked_preimage(
             if control.is_some() {
                 commit_family_signer(payer, true, &transaction.public_key_hex, block_height, expected_sequence);
             } else {
+                if let (Some(auth), Some(spending)) = (&mut payer.root_authority, spending_after_fee) {
+                    auth.spending = spending;
+                }
                 payer.sequence = expected_sequence;
             }
             transaction.unsigned.fee
