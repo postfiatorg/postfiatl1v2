@@ -1,6 +1,6 @@
 use super::fastpay_payment_safety::{
     commit_fastlane_primary_for_test, copy_fastpay_node_dir, rewrite_fastpay_node_id,
-    signed_owned_deposit_for_test,
+    signed_owned_deposit_for_test, CERT_FEE,
 };
 use super::*;
 
@@ -155,7 +155,7 @@ fn fastpay_non_signer_view_zero_proposer_anchors_held_effect() {
             &source,
             owner.public_key.clone(),
             sequence,
-            100,
+            99 + CERT_FEE,
             [95; 32],
         ),
     );
@@ -185,7 +185,7 @@ fn fastpay_non_signer_view_zero_proposer_anchors_held_effect() {
         .unwrap()
         .owned_objects
         .into_iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 100)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE)
         .expect("payer object");
 
     let mut data_dirs = vec![source_dir.clone()];
@@ -220,7 +220,7 @@ fn fastpay_non_signer_view_zero_proposer_anchors_held_effect() {
             value: 99,
             asset: input.asset.clone(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 1,
         memos: Vec::new(),
     };

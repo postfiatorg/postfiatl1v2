@@ -143,6 +143,12 @@ pub(super) fn rewrite_fastpay_node_id(data_dir: &Path, node_id: &str) {
         .expect("write copied node identity");
 }
 
+// Budget for the signed deposit and for a one-input certificate with up
+// to six votes. Fund chained transfers before signing their first order.
+const DEPOSIT_FEE: u64 = 64;
+pub(super) const CERT_FEE: u64 = 300;
+pub(super) const ACTIVE_INPUT: u64 = 2_000;
+
 pub(super) fn signed_owned_deposit_for_test(
     genesis: &postfiat_types::Genesis,
     source: &DevKeyFile,
@@ -167,7 +173,7 @@ pub(super) fn signed_owned_deposit_for_test(
         source_pubkey: postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex)
             .expect("source public key"),
         sequence,
-        fee_pft: 1,
+        fee_pft: DEPOSIT_FEE,
         destination_owner_pubkey,
         asset: "PFT".to_string(),
         amount_atoms,
@@ -439,7 +445,7 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
         source_address: source.address.clone(),
         source_pubkey: source_pubkey.clone(),
         sequence: 1,
-        fee_pft: 2,
+        fee_pft: DEPOSIT_FEE,
         destination_owner_pubkey: source_pubkey,
         asset: "PFT".to_string(),
         amount_atoms: 40,
@@ -481,7 +487,7 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
     assert!(receipts[0].accepted);
     assert_eq!(receipts[0].tx_id, entry.tx_id);
     assert_eq!(receipts[0].code, "owned_deposit_applied");
-    assert_eq!(receipts[0].fee_burned, 2);
+    assert_eq!(receipts[0].fee_burned, DEPOSIT_FEE);
 
     // Reproduce a non-proposer that admitted the same transaction before
     // learning the certified block from the actual proposer.
@@ -510,11 +516,11 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
 
     let after = store.read_ledger().expect("ledger after");
     let account = after.account(&source.address).expect("source account after");
-    assert_eq!(account.balance, before_balance - 42);
+    assert_eq!(account.balance, before_balance - 40 - DEPOSIT_FEE);
     assert_eq!(account.sequence, 1);
     assert_eq!(after.owned_objects.len(), 1);
     assert_eq!(after.owned_objects[0].value, 40);
-    assert_eq!(account.balance + after.owned_objects[0].value + 2, before_balance);
+    assert_eq!(account.balance + after.owned_objects[0].value + DEPOSIT_FEE, before_balance);
     let replay = verify_blocks(NodeOptions { data_dir: data_dir.clone() })
         .expect("replay verification");
     assert!(replay.verified);
@@ -1275,7 +1281,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let first_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-one",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 1, 100, [81; 32]),
+        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 1, 99 + CERT_FEE, [81; 32]),
     );
     assert!(first_deposit.accepted, "{first_deposit:?}");
     assert_eq!(first_deposit.code, "owned_deposit_applied");
@@ -1285,7 +1291,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .expect("ledger after first deposit")
         .owned_objects
         .into_iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 100)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE)
         .expect("first deposited object");
 
     let signed_order = |object: &postfiat_types::OwnedObject,
@@ -1310,10 +1316,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
             }],
             outputs: vec![postfiat_types::OwnedOutputSpec {
                 owner_pubkey_hex: "ordered-recovery-recipient".to_string(),
-                value: object.value - 1,
+                value: object.value - CERT_FEE,
                 asset: object.asset.clone(),
             }],
-            fee: 1,
+            fee: CERT_FEE,
             nonce,
             memos: Vec::new(),
         };
@@ -1359,7 +1365,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let second_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-two",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 2, 20, [82; 32]),
+        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 2, 19 + CERT_FEE, [82; 32]),
     );
     assert!(second_deposit.accepted, "{second_deposit:?}");
     assert_eq!(store.read_chain_tip().expect("tip after second deposit").height, 3);
@@ -1368,7 +1374,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .expect("ledger after second deposit")
         .owned_objects
         .into_iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 20)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 19 + CERT_FEE)
         .expect("second deposited object");
     let partial_signed = signed_order(&second_object, 3, 3, 4, 2);
     let partial_json = serde_json::to_string(&partial_signed).expect("partial order JSON");
@@ -1507,7 +1513,10 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .account(&source.address)
         .expect("faucet after deposits")
         .balance;
-    assert_eq!(final_account_balance + 100 + 20 + 2, initial_balance);
+    assert_eq!(
+        final_account_balance + first_object.value + second_object.value + 2 * DEPOSIT_FEE,
+        initial_balance
+    );
 
     let before_late = recovered.clone();
     let late_apply = owned_apply_v3(
@@ -1546,7 +1555,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     let third_deposit = commit_fastlane_primary_for_test(
         &data_dir,
         "recovery-deposit-three",
-        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 3, 30, [83; 32]),
+        signed_owned_deposit_for_test(&genesis, &source, owner.public_key.clone(), 3, 29 + CERT_FEE, [83; 32]),
     );
     assert!(third_deposit.accepted, "{third_deposit:?}");
     let third_object = store
@@ -1554,7 +1563,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .expect("ledger after third deposit")
         .owned_objects
         .into_iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 30)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 29 + CERT_FEE)
         .expect("third deposited object");
     let lagging_snapshot_dir = data_dir.with_file_name(format!(
         "{}-lagging-snapshot",
@@ -1948,7 +1957,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
             &source,
             owner.public_key.clone(),
             1,
-            100,
+            99 + CERT_FEE,
             [91; 32],
         ),
     );
@@ -1958,7 +1967,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         .expect("six-validator deposited ledger")
         .owned_objects
         .into_iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 100)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 99 + CERT_FEE)
         .expect("six-validator deposited object");
 
     let mut data_dirs = vec![source_dir.clone()];
@@ -1989,7 +1998,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
             value: 99,
             asset: input.asset.clone(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 1,
         memos: Vec::new(),
     };
@@ -2069,7 +2078,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         &source,
         owner.public_key.clone(),
         2,
-        10,
+        9 + CERT_FEE,
         [92; 32],
     );
     admit_fastlane_primary_to_mempool(&source_dir, anchor_transaction)
@@ -2188,7 +2197,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     let minority_input = terminal_ledgers[0]
         .owned_objects
         .iter()
-        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 10)
+        .find(|object| object.owner_pubkey_hex == owner_pubkey_hex && object.value == 9 + CERT_FEE)
         .cloned()
         .expect("minority FastPay input");
     let mut minority_order = postfiat_types::OwnedUnwrapOrderV3 {
@@ -2209,7 +2218,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
         to_address: "pf-minority-unwrap-recipient".to_string(),
         amount: 9,
         asset: minority_input.asset.clone(),
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 2,
         memos: Vec::new(),
     };
@@ -2973,7 +2982,7 @@ pub(super) fn active_fastpay_fixture_with_accounts(
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
-    active_fastpay_fixture_with_value(root, extra_accounts, 100)
+    active_fastpay_fixture_with_value(root, extra_accounts, ACTIVE_INPUT)
 }
 
 pub(super) fn active_fastpay_fixture_with_value(
@@ -3172,10 +3181,10 @@ pub(super) fn active_fastpay_transfer(
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[81; 32]).public_key),
-            value: 99,
+            value: ACTIVE_INPUT - CERT_FEE,
             asset: "PFT".into(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 42,
         memos: Vec::new(),
     };
@@ -3349,7 +3358,7 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
         id: expected[0].id.clone(),
         version: 1,
     }];
-    child.outputs[0].value = 98;
+    child.outputs[0].value -= child.fee;
     child.outputs[0].owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     for nonce in 100..10_000 {
         child.nonce = nonce;
@@ -3546,8 +3555,8 @@ fn fastpay_active_storage_minority_omission_then_unwrap_at_later_height() {
         recovery: certificate.order.recovery.clone(),
         inputs: certificate.order.inputs.clone(),
         to_address: "pfactiveunwraprecipient00000000000000001".into(),
-        amount: 99,
-        fee: 1,
+        amount: ACTIVE_INPUT - CERT_FEE,
+        fee: CERT_FEE,
         asset: "PFT".into(),
         nonce: 43,
         memos: Vec::new(),
@@ -3616,7 +3625,7 @@ fn fastpay_active_storage_minority_omission_then_unwrap_at_later_height() {
     );
     assert_eq!(
         account(options, &unwrap.order.to_address).unwrap().balance,
-        99
+        ACTIVE_INPUT - CERT_FEE
     );
     assert!(
         read_fastpay_ledger(&NodeStore::new(&dirs[1]))
@@ -3696,10 +3705,10 @@ fn fastpay_v3_transactional_apply_avoids_full_block_scan_and_invalidates_cache()
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: bytes_to_hex(&recip2.public_key),
-            value: 98,
+            value: out1[0].value - CERT_FEE,
             asset: "PFT".into(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 43,
         memos: Vec::new(),
     };
@@ -3856,10 +3865,10 @@ fn fastpay_v3_w2_warm_cache_hit_opens_redb_once_torn_wal_tail_and_export_v1() {
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: bytes_to_hex(&recip2.public_key),
-            value: 98,
+            value: out1[0].value - CERT_FEE,
             asset: "PFT".into(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 43,
         memos: Vec::new(),
     };
@@ -4016,6 +4025,7 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
     let attacker = ml_dsa_65_keygen_from_seed(&[92; 32]);
 
     // 2-output transfer (payee + change back to owner) exercises owner_is_change_recipient flag!
+    const TWO_OUTPUT_FEE: u64 = 1_300;
     let mut order1 = postfiat_types::OwnedTransferOrderV3 {
         domain: domain.clone(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
@@ -4039,11 +4049,11 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
             },
             postfiat_types::OwnedOutputSpec {
                 owner_pubkey_hex: bytes_to_hex(&owner.public_key),
-                value: input_obj.value - 41,
+                value: input_obj.value - 40 - TWO_OUTPUT_FEE,
                 asset: "PFT".into(),
             },
         ],
-        fee: 1,
+        fee: TWO_OUTPUT_FEE,
         nonce: 77,
         memos: Vec::new(),
     };
@@ -4256,10 +4266,10 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_rebuild_cold_cache_with_one_redb_op
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: bytes_to_hex(&recip2.public_key),
-            value: 98,
+            value: out1[0].value - CERT_FEE,
             asset: "PFT".into(),
         }],
-        fee: 1,
+        fee: CERT_FEE,
         nonce: 99,
         memos: Vec::new(),
     };

@@ -794,7 +794,7 @@ mod rpc_serve_request_tests {
             id: "fastpay-v3-rpc-input".to_string(),
             version: 7,
             owner_pubkey_hex: owner_pubkey_hex.clone(),
-            value: 100,
+            value: 300,
             asset: "PFT".to_string(),
         });
         store.write_ledger(&ledger).expect("activate v3 RPC policy");
@@ -817,10 +817,10 @@ mod rpc_serve_request_tests {
             }],
             outputs: vec![postfiat_types::OwnedOutputSpec {
                 owner_pubkey_hex: "fastpay-v3-rpc-recipient".to_string(),
-                value: 99,
+                value: 100,
                 asset: "PFT".to_string(),
             }],
-            fee: 1,
+            fee: 200,
             nonce: 1,
             memos: Vec::new(),
         };
@@ -957,7 +957,7 @@ mod rpc_serve_request_tests {
                 .iter()
                 .find(|object| object.owner_pubkey_hex == "fastpay-v3-rpc-recipient")
                 .map(|object| object.value),
-            Some(99)
+            Some(100)
         );
         assert_eq!(
             applied
@@ -967,7 +967,7 @@ mod rpc_serve_request_tests {
                 .map(|object| object.value)
                 .sum::<u64>()
                 + certificate.order.fee,
-            100
+            300
         );
 
         let lock_id = certificate.order.recovery.lock_id.clone();

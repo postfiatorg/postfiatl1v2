@@ -104,6 +104,18 @@
         );
     }
 
+    // Cleartext migration, the original ShieldedSwapAction wire format and
+    // zero-value Orchard outputs predate fee_schedule_v1. Keep the other
+    // chain rules intact and bind proofs to this pre-cutover genesis.
+    fn pre_cutover_shielded_store(prefix: &str, validators: u32) -> (PathBuf, Genesis) {
+        let data_dir = unique_test_dir(prefix);
+        let mut genesis = Genesis::for_new_chain("postfiat-local", validators);
+        genesis.fee_schedule_v1_activation_height = Some(10);
+        lifecycle_queries::init_with_genesis(data_dir.clone(), "validator-0".into(), genesis.clone())
+            .expect("init pre-cutover shielded store");
+        (data_dir, genesis)
+    }
+
     fn shielded_swap_test_dir(prefix: &str) -> (PathBuf, Genesis) {
         let data_dir = unique_test_dir(prefix);
         init(InitOptions {
@@ -3347,14 +3359,7 @@
 
     #[test]
     fn orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers() {
-        let data_dir = unique_test_dir("postfiat-orchard-action-test");
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init node");
+        let (data_dir, _) = pre_cutover_shielded_store("postfiat-orchard-action-test", 1);
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("read genesis");
@@ -4166,14 +4171,7 @@
         assert_eq!(shielded_report.orchard_withdraw_total, 1);
         assert_eq!(shielded_report.orchard_value_balance_total, -2);
 
-        let batch_data_dir = unique_test_dir("postfiat-orchard-action-batch-test");
-        init(InitOptions {
-            data_dir: batch_data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init batch node");
+        let (batch_data_dir, _) = pre_cutover_shielded_store("postfiat-orchard-action-batch-test", 1);
         let batch_action_file = batch_data_dir.join("orchard-action.json");
         atomic_write(&batch_action_file, format!("{action_json}\n")).expect("write batch action");
         let batch_file = batch_data_dir.join("orchard-shielded-batch.json");
@@ -4272,7 +4270,7 @@
     #[test]
     fn shielded_swap_action_batch_fails_closed_without_consensus_conservation_proof() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-action-batch-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-action-batch-test", 1);
         assert_shielded_swap_unavailable(data_dir, genesis);
         #[cfg(feature = "new-devnet-accounts")]
         {
@@ -4347,7 +4345,7 @@
     #[test]
     fn shielded_swap_fails_closed_before_duplicate_state_checks() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-duplicate-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-duplicate-test", 1);
 
         let mut duplicate_nullifier =
             valid_shielded_swap_action_for_genesis(&genesis, orchard_empty_anchor(), "swap-dupe-nf");
@@ -4402,7 +4400,7 @@
     #[test]
     fn shielded_swap_rejects_wrong_anchor_wrong_domain_tampered_binding_and_oversized_payload() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-shielded-swap-adversarial-test");
+            pre_cutover_shielded_store("postfiat-shielded-swap-adversarial-test", 1);
 
         let wrong_anchor = OrchardAnchor::parse_hex("22".repeat(32)).expect("wrong anchor");
         let wrong_anchor_action =
@@ -4609,14 +4607,8 @@
 
     #[test]
     fn legacy_cleartext_shielded_actions_are_historical_replay_only() {
-        let local_dir = unique_test_dir("postfiat-legacy-cleartext-shielded-disabled-test");
-        init(InitOptions {
-            data_dir: local_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init local historical-replay chain");
+        let (local_dir, _) =
+            pre_cutover_shielded_store("postfiat-legacy-cleartext-shielded-disabled-test", 1);
         let store = NodeStore::new(&local_dir);
         let direct_state_before = store.read_shielded().expect("read pre-direct-mint state");
         let direct_error = shield_mint(ShieldMintOptions {
@@ -4733,7 +4725,7 @@
     #[test]
     fn atomic_shielded_batch_rolls_back_earlier_accepted_action() {
         let (data_dir, genesis) =
-            shielded_swap_test_dir("postfiat-atomic-shielded-batch-rollback");
+            pre_cutover_shielded_store("postfiat-atomic-shielded-batch-rollback", 1);
         let store = NodeStore::new(&data_dir);
         let mut ledger = store.read_ledger().expect("read atomic test ledger");
         let mut shielded = store
