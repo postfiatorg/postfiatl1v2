@@ -24,7 +24,7 @@ executables = ["navcoin_vault_check"]
 "crates/types/src/market_nav_asset_types.rs" = "60de81227b550149b7193bd98b67ea87ed9f19ac18f60e07bf11f1be1251bb95"
 "crates/types/src/nav_provenance.rs" = "8df84fa9144ae9078d41f1c679f920ba93a85257274b51711adac94b4d2d3657"
 "crates/types/src/nav_reserve_public_values.rs" = "ffe01da1eefffa33d1f283ba0248e5e7f572e0537b88a794435aa43e2a3c5cf6"
-"crates/types/src/transactions_mempool_receipts.rs" = "8add98d3d6d04e7de0a6f7cf3e718e722fec72109502820adec6bbd14a9e9f18"
+"crates/types/src/transactions_mempool_receipts.rs" = "06fc9400910d8d07a4100a873fbba0120facbf17103c4423b25f457804a2d81b"
 
 [theorems]
 "NavcoinVault.AssocMap.allPosVals_credit" = "9da1b41ffc074d4bd365788a8f696b0295bb5e3f76ea8fb77ab3734ab31a86cd"

@@ -65,14 +65,9 @@ fn sha256_file(path: &Path) -> String {
         .collect()
 }
 
-/// The key-file (single-user) units, byte for byte as before the two-user
-/// shape existed: the digests were measured on `5a69b481a`, the RPC unit's
-/// again after the finality vote deadline and explicit owned-lane switches were added.
-/// The transport unit includes the request-worker task limit.
-/// The live validators run these until they move to the signer; the shape is
-/// no longer the default and is asked for with `--signer-shape key-file`.
+/// Pin the staged r12 key-file units and their signed environments.
 #[test]
-fn key_file_stage_writes_the_single_user_units_unchanged() {
+fn key_file_stage_matches_r12_artifacts() {
     let root = unique_test_dir("postfiat-two-user-default");
     let report = stage_deployment_validator_units(stage_inputs(&root)).expect("stage");
     let row = &report.validators[0];
@@ -89,18 +84,16 @@ fn key_file_stage_writes_the_single_user_units_unchanged() {
             "dc93f0c8fb8adb580c7debfd078bc1555c461441eac9922627369ac9821e999f",
             "3f010ff03c5430bff047d0e443ab00ec9991480d57af9ac2fa81066c14b32698",
             PINNED_DEFAULT_TRANSPORT_UNITS[0],
-            "c7c02c1bfe86ca1f76d893820f7c0db0a11079664d56907ac57a5d8096f3d1d0",
+            "2a1e14fd4ce2be516522c5eeaaa8aa8590a82f6cb2dcf28666ef40d7e2f3fc00",
             "579174bdbeb27cbcac0d804750add15da014d23e30c8f69c6e5ff86ae32dc3f9",
         ]
     );
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
-/// Every validator's key-file transport unit, byte for byte as before the
-/// transport process could sign through the signer: the digests were
-/// updated for the transport worker limit (`TasksMax=4096`).
+/// Cover every validator's host, port and path substitutions.
 #[test]
-fn key_file_stage_writes_every_transport_unit_unchanged() {
+fn key_file_stage_matches_each_r12_transport_unit() {
     let root = unique_test_dir("postfiat-two-user-default-transport");
     let report = stage_deployment_validator_units(stage_inputs(&root)).expect("stage");
     let digests = report
@@ -116,12 +109,12 @@ fn key_file_stage_writes_every_transport_unit_unchanged() {
 }
 
 const PINNED_DEFAULT_TRANSPORT_UNITS: [&str; 6] = [
-    "511e8de31791bdb1785fce7776457e34f6aef4dd95883c218c028ee7136c82f3",
-    "a8d8a010ad3a329f52e5c5b138b9eb79ba2acf08b2c1733a1c93e4f447f4600c",
-    "e77812c8b05dc4358d034a394885c7cdffed3d5c7a2eec9cca2645c65f97d722",
-    "ad2ab56658514bc95ed4b21068eec82cfc40a86f85b4084a9e15c6689e5935e6",
-    "799543c3df247f034af358a0fc63d57ab369002be0648c1842036724bcf288f4",
-    "0afb43ef301d3856e3a8ae9d6bd1f632fb3405824bad902a13b059a76f35e731",
+    "741d1d1cb3bbfc421149f94edb01ded7b96021f0c2dc4aaf07612ea35d0d6021",
+    "d1eb70796b48a885661e370b48ba16abd5a53ebfeab7f48e2d620ced5d032393",
+    "1d3295af4e145b286a99bf09ca7164905e350f31ded7ba220aef937bc0453f61",
+    "ae9531b576d3417f823b71e44049fbde82e7f74d12a377da492cef48bc9ef9fb",
+    "ada7c0e95070c6df917aa65615690b10ae1256d736100fb64ba56d0c4d515fb2",
+    "4e8bd30252c6e177c4bd7f221cc67923cd1852364951cf369d4ef26a1f69d0ca",
 ];
 
 #[test]
@@ -134,6 +127,13 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
     let signer_file = row.signer_unit_file.as_ref().expect("signer unit");
     assert!(signer_file.ends_with("etc/systemd/system/postfiat-validator-0-signer.service"));
     let signer = std::fs::read_to_string(signer_file).expect("signer unit");
+    let transport = std::fs::read_to_string(&row.transport_unit_file).unwrap();
+    let env = std::fs::read_to_string(&row.transport_environment_file).unwrap();
+    assert!(transport.contains(" transport-validator-node "));
+    assert!(transport.contains(" --timeout-ms 90000 --heartbeat-ms 60000 --view-timeout-ms 120000 --max-view-timeout-ms 300000 --poll-ms 250 --round-timeout-ms 60000 "));
+    assert!(env.lines().any(|l| l == "POSTFIAT_VALIDATOR_SESSION_HELLO=v2"));
+    assert!(env.lines().any(|l| l == "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session"));
+    assert!(signer.contains(" --link-key-file /var/lib/postfiat-signer/validator-0/validator_link_keys.json "));
     let rpc = std::fs::read_to_string(&row.rpc_unit_file).expect("rpc unit");
     let release = "/etc/postfiat/releases/release-test-1";
     let binary = "/opt/postfiat/releases/release-test-1/postfiat-node";
@@ -142,7 +142,7 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
     assert_eq!(
         signer,
         format!(
-            "[Unit]\nDescription=PostFiat L1 validator signer validator-0\nBefore=postfiat-validator-0.service postfiat-validator-0-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser=postfiat-signer\nGroup=postfiat-signer-clients\nEnvironmentFile={release}/validator-0.signer.env\nEnvironmentFile=/etc/postfiat/signer/validator-0.env\nExecStartPre={verify}\nExecStart={binary} validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id postfiat-stage-test --genesis-hash {genesis} --socket /run/postfiat-signer/validator-0/signer.sock --socket-group postfiat-signer-clients --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory=postfiat-signer/validator-0\nRuntimeDirectoryMode=0750\nStateDirectory=postfiat-signer/validator-0\nStateDirectoryMode=0700\n{hardening}PrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription=PostFiat L1 validator signer validator-0\nBefore=postfiat-validator-0.service postfiat-validator-0-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser=postfiat-signer\nGroup=postfiat-signer-clients\nEnvironmentFile={release}/validator-0.signer.env\nEnvironmentFile=/etc/postfiat/signer/validator-0.env\nExecStartPre={verify}\nExecStart={binary} validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --link-key-file /var/lib/postfiat-signer/validator-0/validator_link_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id postfiat-stage-test --genesis-hash {genesis} --socket /run/postfiat-signer/validator-0/signer.sock --socket-group postfiat-signer-clients --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory=postfiat-signer/validator-0\nRuntimeDirectoryMode=0750\nStateDirectory=postfiat-signer/validator-0\nStateDirectoryMode=0700\n{hardening}PrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
             genesis = "11".repeat(48),
         )
     );

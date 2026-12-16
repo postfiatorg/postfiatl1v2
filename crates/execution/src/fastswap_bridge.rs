@@ -1510,6 +1510,71 @@ mod tests {
     }
 
     #[test]
+    fn fee_schedule_v1_checkpoint_reserve_burn_never_pays_the_submission_fee() {
+        use crate::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility as apply;
+        use postfiat_types::{
+            FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1, FastLaneSubmissionFeeV1,
+            FASTLANE_SUBMISSION_FEE_CONTEXT_V1,
+        };
+        let (mut ledger, mut lane, committee, keys, _) = certified_exit();
+        ledger.fastswap_committees.push(committee);
+        lane.pending_fee_burns
+            .insert(FastAssetIdV1::native_pft(), 5_000);
+        ledger.fast_lane_reserves[0].amount_atoms += 5_000;
+        let key = ml_dsa_65_keygen_from_seed(&[77; 32]);
+        let sponsor = address_from_public_key(&key.public_key);
+        ledger.ensure_account(&sponsor).balance = 10_000;
+        let certificate = sign_handoff(&ledger, &lane, &keys);
+        let tx = |sequence, fee_pft| {
+            let mut tx = FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::AnchorCheckpoint {
+                    certificate: certificate.clone(),
+                    submission_fee: Some(FastLaneSubmissionFeeV1 {
+                        fee_payer: sponsor.clone(),
+                        sequence,
+                        fee_pft,
+                        public_key_hex: bytes_to_hex(&key.public_key),
+                        signature_hex: String::new(),
+                    }),
+                },
+            };
+            let sig = ml_dsa_65_sign_with_context(
+                &key.private_key,
+                &tx.submission_fee_signing_bytes().unwrap(),
+                FASTLANE_SUBMISSION_FEE_CONTEXT_V1,
+            )
+            .unwrap();
+            tx.operation
+                .submission_fee_slot()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .signature_hex = bytes_to_hex(&sig);
+            tx
+        };
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(2));
+        let before = ledger.clone();
+        assert_eq!(apply(&mut ledger, &tx(1, 0), 2, rules).code, "fee_too_low");
+        assert_eq!(
+            apply(&mut ledger, &tx(1, 10_001), 2, rules).code,
+            "insufficient_funds"
+        );
+        assert_eq!(ledger, before);
+        let paid = tx(1, 1_000);
+        let receipt = apply(&mut ledger, &paid, 2, rules);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (6_000, 6_000));
+        assert_eq!(ledger.account(&sponsor).unwrap().balance, 9_000);
+        assert_eq!(ledger.fast_lane_reserves[0].amount_atoms, 10);
+        let settled = ledger.clone();
+        let duplicate = apply(&mut ledger, &tx(2, 1_000), 3, rules);
+        assert!(!duplicate.accepted);
+        assert_eq!(duplicate.fee_burned, 0);
+        assert_eq!(ledger, settled);
+    }
+
+    #[test]
     fn fastswap_handoff_preserves_live_value_and_original_exit_qc_across_epochs() {
         use crate::fastlane_primary::execute_fastlane_primary_transaction;
         use crate::fastswap_checkpoint::{anchor_fastlane_checkpoint, FastLaneCheckpointError};
@@ -1540,6 +1605,7 @@ mod tests {
         ledger.fast_lane_reserves[0].amount_atoms += 30;
         let tx = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::Redeem {
+                submission_fee: None,
                 signed: redeem.clone(),
             },
         };

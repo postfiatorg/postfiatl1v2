@@ -1574,6 +1574,7 @@ fn fastlane_revoke_holder_permit_is_refused_before_the_asset_gate() {
     let fixture = fastlane_permit_fixture(5);
     let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
         operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+            submission_fee: None,
             certificate: fixture.cert.clone(),
         },
     };

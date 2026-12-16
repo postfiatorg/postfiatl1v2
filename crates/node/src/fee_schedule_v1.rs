@@ -216,10 +216,31 @@ pub fn sign_orchard_relayer_fee(
     private_key: &[u8],
     declared: Option<u64>,
 ) -> io::Result<u64> {
+    sign_orchard_relayer_fee_for_profile(
+        chain,
+        None,
+        action,
+        sequence,
+        public_key,
+        private_key,
+        declared,
+    )
+}
+
+/// Use the same account derivation as the transfer that funds the relayer.
+pub fn sign_orchard_relayer_fee_for_profile(
+    chain: &str,
+    hash: Option<postfiat_types::root_accounts::ChainHash>,
+    action: &mut ShieldedAction,
+    sequence: u64,
+    public_key: &[u8],
+    private_key: &[u8],
+    declared: Option<u64>,
+) -> io::Result<u64> {
     let mut candidate = action.clone();
     *relayer_slot(&mut candidate).ok_or_else(|| invalid_data("not AssetOrchard"))? =
         Some(OrchardRelayerFeeV1 {
-            fee_payer: address_from_public_key(public_key),
+            fee_payer: postfiat_types::fee_payer_address_v1(hash, public_key),
             sequence,
             relayer_fee_pft: declared.unwrap_or(0),
             algorithm_id: ML_DSA_65_ALGORITHM.into(),
@@ -253,6 +274,65 @@ pub fn sign_orchard_relayer_fee(
     fee.signature_hex = bytes_to_hex(&sig);
     let amount = fee.relayer_fee_pft;
     *action = candidate;
+    Ok(amount)
+}
+
+/// Attach an exact-floor sponsor signature to a finalized FastLane certificate.
+/// The caller supplies the sponsor's next account sequence on this chain.
+pub fn sign_fastlane_submission_fee(
+    genesis: &Genesis,
+    transaction: &mut postfiat_types::FastLanePrimaryTransactionV1,
+    sequence: u64,
+    public_key: &[u8],
+    private_key: &[u8],
+) -> io::Result<u64> {
+    use postfiat_types::{FastLaneSubmissionFeeV1, FASTLANE_SUBMISSION_FEE_CONTEXT_V1};
+    let mut candidate = transaction.clone();
+    *candidate
+        .operation
+        .submission_fee_slot()
+        .ok_or_else(|| invalid_data("not a FastLane certificate"))? =
+        Some(FastLaneSubmissionFeeV1 {
+            fee_payer: postfiat_types::fee_payer_address_v1(genesis.root_account_hash, public_key),
+            sequence,
+            fee_pft: 0,
+            public_key_hex: bytes_to_hex(public_key),
+            signature_hex: "00".repeat(ML_DSA_65_SIGNATURE_BYTES),
+        });
+    let amount = loop {
+        let floor = postfiat_execution::fastlane_primary::certificate_floor_v1(&candidate)
+            .ok_or_else(|| invalid_data("fee_overflow"))?;
+        let fee = candidate
+            .operation
+            .submission_fee_slot()
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        if fee.fee_pft == floor {
+            break floor;
+        }
+        fee.fee_pft = floor;
+    };
+    let bytes = candidate
+        .submission_fee_signing_bytes()
+        .map_err(|_| invalid_data("invalid certificate"))?;
+    let sig = ml_dsa_65_sign_with_context(private_key, &bytes, FASTLANE_SUBMISSION_FEE_CONTEXT_V1)
+        .map_err(invalid_data)?;
+    if !ml_dsa_65_verify_with_context(public_key, &bytes, &sig, FASTLANE_SUBMISSION_FEE_CONTEXT_V1)
+    {
+        return Err(invalid_data("sponsor key mismatch"));
+    }
+    candidate
+        .operation
+        .submission_fee_slot()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .signature_hex = bytes_to_hex(&sig);
+    candidate
+        .canonical_bytes()
+        .map_err(|_| invalid_data("invalid signed certificate"))?;
+    *transaction = candidate;
     Ok(amount)
 }
 
@@ -350,21 +430,12 @@ pub(super) fn authorize(
         .checked_sub(fee.relayer_fee_pft)
         .filter(|b| *b >= postfiat_execution::required_account_reserve(&fee.fee_payer))
         .ok_or("insufficient_funds")?;
-    let key = hex_to_bytes(&fee.public_key_hex).map_err(|_| "bad_public_key")?;
-    let signature = hex_to_bytes(&fee.signature_hex).map_err(|_| "bad_signature")?;
-    if key.len() != ML_DSA_65_PUBLIC_KEY_BYTES
-        || signature.len() != ML_DSA_65_SIGNATURE_BYTES
-        || bytes_to_hex(&key) != fee.public_key_hex
-        || bytes_to_hex(&signature) != fee.signature_hex
-        || payer.root_authority.is_some()
-        || address_from_public_key(&key) != fee.fee_payer
-        || payer
-            .public_key_hex
-            .as_ref()
-            .is_some_and(|k| k != &fee.public_key_hex)
-    {
-        return Err("sender_mismatch");
-    }
+    let (key, signature) = postfiat_execution::fee_schedule_v1::fee_payer_witness(
+        g.root_account_hash,
+        &payer,
+        &fee.public_key_hex,
+        &fee.signature_hex,
+    )?;
     let bytes =
         orchard_relayer_signing_bytes(&g.chain_id, action).map_err(|_| "invalid_relayer")?;
     // Reserve the entire Stage 4 cost even if the first signature fails.

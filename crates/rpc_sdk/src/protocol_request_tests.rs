@@ -322,7 +322,7 @@
         };
         let anchor: FastLanePrimaryTransactionV1 =
             serde_json::from_str(EPOCH1_ANCHOR_JSON).expect("anchor fixture parses");
-        let FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } = anchor.operation else {
+        let FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } = anchor.operation else {
             panic!("fixture is an AnchorCheckpoint");
         };
         let current = certificate.votes[0].checkpoint.committee.clone();
@@ -341,6 +341,7 @@
         committee.domain.committee_root = committee.computed_root().expect("committee root");
         let transaction = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: FastLaneControlCertificateV1 {
                     action: FastLaneControlActionV1::ActivateCommittee {
                         committee,

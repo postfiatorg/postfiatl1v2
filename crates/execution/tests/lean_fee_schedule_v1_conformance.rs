@@ -17,7 +17,20 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         input_count: 1,
         ..metrics(FastPayUnwrap, 44_696)
     };
+    let lane = TxMetrics {
+        quorum_votes: 5,
+        creation_reserve: 10,
+        ..metrics(FastLaneCertificate, 65_536)
+    };
     let vectors = [
+        ("fastlane_certificate", lane),
+        (
+            "fastlane_dual",
+            TxMetrics {
+                sig_scheme: SigScheme::SlhDsaRootWithEveryday,
+                ..lane
+            },
+        ),
         ("transparent", metrics(TransparentTransfer, 11_022)),
         (
             "everyday",
@@ -159,7 +172,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         let units = tx_proof_units_v1(&m).unwrap();
         rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
     }
-    assert_eq!(labels.len(), 21);
+    assert_eq!(labels.len(), 23);
     fs::write(&trace, &rows).unwrap();
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
     let executable = "fee_schedule_v1_check";
@@ -188,6 +201,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         String::from_utf8_lossy(&result.stderr)
     );
     for mutated in [
+        rows.replace("fastlane_dual\t348", "fastlane_dual\t347"),
         rows.replace("nav_reserve\t35059", "nav_reserve\t35058"),
         rows.replace("fastpay_cert_pruned\t221", "fastpay_cert_pruned\t191"),
         rows.replace("fastswap\t1055", "fastswap\t1000"),
@@ -201,5 +215,5 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         fs::write(&trace, mutated).unwrap();
         assert_eq!(check().status.code(), Some(1));
     }
-    println!("fee-schedule-v1 differential oracle passed (21 vectors)");
+    println!("fee-schedule-v1 differential oracle passed (23 vectors)");
 }

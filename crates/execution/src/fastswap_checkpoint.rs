@@ -566,6 +566,7 @@ mod tests {
             assert!(bytes.len() > 128 * 1024 && bytes.len() <= postfiat_types::FASTLANE_QC_BYTES);
             let tx = postfiat_types::FastLanePrimaryTransactionV1 {
                 operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                    submission_fee: None,
                     certificate: qc.clone(),
                 },
             };
@@ -611,6 +612,7 @@ mod tests {
         assert_eq!(ledger, before);
         let primary = postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: certificate.clone(),
             },
         };

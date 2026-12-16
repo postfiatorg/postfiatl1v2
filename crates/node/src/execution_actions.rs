@@ -58,7 +58,7 @@ pub(super) fn execute_fastlane_primary_for_chain_with_compatibility(
             );
         }
     }
-    if let postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } =
+    if let postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } =
         &transaction.operation
     {
         if postfiat_types::solana_exit::release_height(&genesis.chain_id, &genesis_hash(genesis))

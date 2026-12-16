@@ -1339,7 +1339,10 @@ pub(super) fn next_pending_sender_sequence(
                 {
                     Some(signed.deposit.sequence)
                 }
-                _ => None,
+                op => op
+                    .submission_fee()
+                    .filter(|f| f.fee_payer == sender)
+                    .map(|f| f.sequence),
             }
         }))
         .chain(

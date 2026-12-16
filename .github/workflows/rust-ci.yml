@@ -169,7 +169,7 @@ jobs:
             -- --ignored --exact --nocapture
           cargo test --locked -p postfiat-node --bin postfiat-node \
             validator_signer_socket_tests -- --ignored
-          cargo test --locked -p postfiat-node --test validator_signer_two_user_units_process \
+          cargo test --locked -p postfiat-node --features new-devnet-accounts --test validator_signer_two_user_units_process \
             two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key -- --ignored --exact
       - name: Transport timing tests, alone on one thread
         # Their wall-clock bounds hold for a round with nothing running beside

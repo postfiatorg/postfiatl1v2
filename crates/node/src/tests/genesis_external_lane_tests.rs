@@ -2796,6 +2796,7 @@ pub(super) mod release_path {
         apply_fastlane_primary(
             chain,
             postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
                 certificate: final_checkpoint.clone(),
             },
             "anchor-final",
@@ -2829,6 +2830,7 @@ pub(super) mod release_path {
         apply_fastlane_primary(
             chain,
             postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
                 certificate: postfiat_types::FastLaneControlCertificateV1 { action, votes },
             },
             "activate-committee",

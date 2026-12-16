@@ -33,7 +33,7 @@ CPU processor-time benchmarks across 14 validator operation families ([`benchmar
 
 | Status | Items |
 |---|---|
-| Machine-checked in Lean (compiles, no `sorry`) | Fee formulas, the 16 floor vectors, budget soundness, the reserved SP1 slot, burn conservation, fee and budget rejection before verification, activation (Section 5) |
+| Machine-checked in Lean (compiles, no `sorry`) | Fee formulas, the 18 floor vectors, budget soundness, the reserved SP1 slot, burn conservation, fee and budget rejection before verification, activation (Section 5) |
 | Rust and release verification scope | Stages 1, 3, 4, and 6, fee-authorization commitment, signature-unit accounting, mempool rules, the parallel schedule (Section 6.2) |
 | Measured and calibrated (Section 3.3) | FastPay at 17/25, native Orchard at 1, 2 and 8 actions, private primary issue and redeem, internal PQ Binius |
 | Remaining T-13 measurements | Six SP1 operations, dual-proof egress and FastSwap at the larger quorum |
@@ -85,7 +85,7 @@ CPU processor-time benchmarks across 14 validator operation families ([`benchmar
 | **`payload_bytes`** | Length of the full canonical serialized transaction, including signatures, certificates, and proofs. |
 | **`canonical_state_bytes`** | Consensus-fixed retained-state size per family (Section 3.4). Never measured from disk or fixtures. |
 | **`ceil_div(n, q)`** | `0` if `n == 0` or `q == 0`, else `(n + q - 1) / q` (`FeeScheduleV1.ceilDiv`). |
-| **`creation_reserve`** | Atoms for objects the transaction creates, determined from the transaction and `pre_tx_state`: `10` per new account, trustline, escrow, NFT, offer, packet, or FastPay owned object; `20` per asset definition; `30 × receipts.len()` for bridge deposit receipts; otherwise `0`. It is part of the minimum fee and is burned. |
+| **`creation_reserve`** | Atoms for objects the transaction creates, determined from the transaction and `pre_tx_state`: `10` per new account, trustline, escrow, NFT, offer, packet, FastPay owned object or FastLane primary certificate record; `20` per asset definition; `30 × receipts.len()` for bridge deposit receipts; otherwise `0`. It is part of the minimum fee and is burned. |
 | **`governance_work`** | For a relayed governance batch: the sum of `sig_fee(alg)` (Section 4.2) over every signature in the batch. |
 | **`tx_sig_units`** | The existing per-transaction signature-verification weight from `crates/node/src/account_block_budget.rs`, metered against the per-block counter `account_verification_units` (cap `DEFAULT_VERIFICATION_UNITS = 4096`). |
 | **Proof unit** | Abstract weight of one proof verification against the block budget (Section 3.3). |
@@ -280,6 +280,7 @@ For the native 1- and 2-action controls, divide CPU p95 by the follow-up plain p
 | `fastPayCert` | `OwnedTransferOrderV3` certificate | `49_408` | 193 | +49,436 legacy, +67,832 / +179,494 active (5 / 17 votes) |
 | `fastPayUnwrap` | `OwnedUnwrapOrderV3` | `41_472` | 162 | +41,600 legacy, +57,269 / +168,931 active (5 / 17 votes) |
 | `fastPayDeposit` | `OwnedDeposit`, FastLane `Deposit` | `256` (not charged; Section 4.2 item 3) | — | — |
+| `fastLaneCertificate` | FastLane `Redeem`, `AnchorCheckpoint`, `Control`, `IssuerControl` | `0` (fixed record reserve below) | 0 | — |
 | `fastSwapSettlement` | FastSwap certified settlement | `9_472` | 37 | +9,405 |
 | `sp1Groth16Asset` | The 7 SP1 Groth16 asset ops | `5_120 × max(1, proof_count)` | 20 per proof | +4,965 |
 | `navCoinMint` | NAVCoin mint at NAV | `4_096` | 16 | +3,901 |
@@ -292,6 +293,21 @@ For the native 1- and 2-action controls, divide CPU p95 by the follow-up plain p
 | `nftOfferAccept` | NFT offer accept | `0` | 0 | -207 |
 | `governanceQuorumBatch` | Validator-quorum `GovernanceActionBatch` | `23_296 × max(1, amendment_count)` | 91 per amendment | +23,160 |
 | `governanceRelayedBatch` | `GovernanceActionBatch` with `root_approval.relay_fee` | `23_296 × max(1, amendment_count)` | 91 per amendment | — |
+
+**FastLane primary certificates.** At and after activation, let `B = ceil_div(payload_bytes, 512)` for the complete signed primary JSON transaction and `V` count every vote, including votes on a final checkpoint nested in `ActivateCommittee`. Each accepted filing pays the 1-atom base, the existing 16-atom FastPay rate per vote and a 10-atom reserve for the retained record. This uses the deposit reserve and the measured quorum rate from Section 3.2. The reserve replaces a separate state-byte charge. These are extrapolations from existing rates, without a new CPU measurement.
+
+| Operation | Minimum submission fee in native atoms | Record priced |
+|---|---|---|
+| `Redeem` | `1 + B + 16 × V + 10` | Spent exit claim ID |
+| `AnchorCheckpoint` | `1 + B + 16 × V + 10` | Checkpoint anchor |
+| `Control` | `1 + B + 16 × V + 10` | Certified control state |
+| `IssuerControl` | `1 + B + 16 × V + 10 + sig_fee(issuer)` | Certified control state and issuer authorization |
+
+The additional issuer verification costs 10 for ML-DSA-87, 128 for SLH-DSA alone or 129 with everyday approval. The ML-DSA-65 sponsor signature costs zero beyond its payload bytes. For a synthetic 65,536-byte filing with five votes the minimum is 219 atoms, or 348 with dual issuer approval.
+
+The submitter attaches `submission_fee` (`fee_payer`, `sequence`, `fee_pft`, `public_key_hex`, `signature_hex`) to the operation. A funded fee account as defined in Section 4.4 signs the entire canonical primary, including the chain-bound certificate and fee fields with only `signature_hex` cleared, under `postfiat.fastlane.submission_fee.v1`. The transaction ID includes the signature. Missing or insufficient payment fails before verification. A successful filing consumes the sponsor's next sequence and burns the full declared fee while preserving the account reserve. Rejection consumes neither funds nor sequence.
+
+A sponsor can pay for any exit, including an issued-asset exit. The destination receives the full certified amount. A checkpoint's pending native reserve burn is additional to the submission fee and cannot satisfy the minimum. The receipt reports their checked sum once. An already anchored certificate cannot be charged again. Before activation the legacy form omits the fee in both JSON and canonical bytes and retains the original execution and receipts.
 
 **Classification (fail-closed).**
 - A transaction is classified by its type, using the row that lists it.
@@ -337,7 +353,9 @@ Let:
 - `state_fee = ceil_div(canonical_state_bytes(tx), 256)`
 - `sig_fee(alg)`: `0` for ML-DSA-65; `10` for ML-DSA-87; `128` for SLH-DSA root/successor; `129` for SLH-DSA root with everyday approval (`FeeScheduleV1.sigVerifyFee`).
 
-The equations below are identical to `FeeScheduleV1.minimumFee`.
+The equations below give the resource price in `FeeScheduleV1.minimumFee`.
+
+**Prepaid everyday key change.** The first appointment prepays one everyday key change. While `free_edit` remains available, quote, admission and execution allow `ReplaceEverydayKey` for **0 atoms** under v1. A successful zero-fee replacement consumes the credit. Enabling the FastPay guard or tightening an existing spending limit can use the same credit under `can_use_prepaid_edit`. Once consumed, the ordinary minimum applies. The credit is applied outside the Lean resource price.
 
 1. **Transparent (`transparentTransfer`):** `max(1, byte_fee + sig_fee + state_fee + creation_reserve)`
 2. **FastPay v3 certificate and unwrap:**
@@ -345,6 +363,7 @@ The equations below are identical to `FeeScheduleV1.minimumFee`.
    - Unwrap (`fastPayUnwrap`): `25 + byte_fee + 16 × quorum_votes + input_count + fastpay_state_fee`
    - `fastpay_state_fee = 20` if the pruning flag is set, else `state_fee`. `byte_fee` covers the full certificate bytes.
 3. **FastPay deposit (`fastPayDeposit`):** `max(22, byte_fee + sig_fee + creation_reserve)`, with `creation_reserve = 10` for the created owned object. There is no `state_fee` term; the reserve prices the object.
+   - **FastLane primary certificates** use the separate `fastLaneCertificate` equation in Section 3.4. Its `sigScheme` denotes the issuer scheme when present and ML-DSA-65 otherwise.
 4. **FastSwap settlement (`fastSwapSettlement`):** `max(1_000, byte_fee + 16 × quorum_votes + 500 + state_fee)`
    - `declared_fee` is the sum of both parties' `fee_burn_pft`.
    - Each party **MUST** burn at least `ceil_div(minimum_fee_v1, 2)`. This split is not modeled in Lean.
@@ -396,7 +415,7 @@ Each floor is the Section 4.2 formula applied to the Lean `bench*` fixture metri
 - **Proof families.** Every measured proof-bearing floor exceeds both its p50 ratio and its like-for-like p95 ratio.
 - **Non-proof families** are calibrated to p50. Two fall below p95: pruned FastPay cert (`10.05×` against `13.23×`) and FastSwap (`47.95×` against `54.22×`). The gap is under `3 ms` CPU per transaction and is accepted (L-7).
 
-**Follow-up fixtures.** These totals project the calibrated rules onto the measured JSON payloads, with no new accounts and the minimum PQ multiplier. The signed v1 envelope can change the byte fee. `FeeScheduleV1.v1_calibrated_fixtures` checks the pruned FastPay and proof rows separately from the 16 canonical vectors.
+**Follow-up fixtures.** These totals project the calibrated rules onto the measured JSON payloads, with no new accounts and the minimum PQ multiplier. The signed v1 envelope can change the byte fee. `FeeScheduleV1.v1_calibrated_fixtures` checks the pruned FastPay and proof rows separately from the 18 canonical vectors.
 
 | Shape | Calculation in atoms | Floor | Units |
 |---|---|---:|---:|
@@ -420,7 +439,7 @@ A 17-signature governance amendment is about `100–130 KiB`. One fits within `M
 
 | Class | Fee authenticated by | Transactions |
 |---|---|---|
-| **S** (signature-authenticated) | A transparent account's signature that satisfies the commitment rule below | The 7 SP1 Groth16 ops; all four AssetOrchard actions; `OrchardDepositV1`; a `PqPaymentV1` whose fee is debited from a signing transparent account |
+| **S** (signature-authenticated) | A transparent account's signature that satisfies the commitment rule below | FastLane primary certificate submissions, the 7 SP1 Groth16 ops, all four AssetOrchard actions, `OrchardDepositV1`; a `PqPaymentV1` whose fee is debited from a signing transparent account |
 | **P** (proof-authenticated) | The ZK proof itself (the fee comes from shielded value) | `OrchardV1`; `OrchardWithdrawV1`; every other `PqPaymentV1` |
 
 **Fee-authorization commitment (consensus rule).** A carrier is class S only if its fee-authorizing signature covers a preimage that commits to all of:
@@ -435,6 +454,8 @@ Consequences:
 - Replacing or altering the proof invalidates the signature. The transaction then fails Stage 4 and is skipped with no fee burned. A third party, including the block proposer, cannot turn a payer's valid authorization into a `tec_invalid_proof` burn.
 - A fee is burned on an invalid proof only when the payer signed over that exact proof.
 - If the existing signing preimage of a listed class-S type omits any item above, the Rust PR **MUST** either extend the preimage (gated on v1 activation) or classify the type as class P. Whether each existing preimage already complies is **not verified** at `2449b304b`; test T-6 checks it per type.
+
+**Fee accounts.** An ML-DSA-65 fee key can use its legacy 20-byte address. On a root-profile chain, `fee_payer_address_v1` also derives a fundable address as `pf` plus the lowercase hex of the first 32 bytes of the genesis-selected chain hash over `"postfiat.address.v2\0ML-DSA-65\0" ‖ public_key`. A normal root-profile transfer can fund this dedicated fee account. The key must derive the address and match any recorded public key. Accounts with root authority cannot be debited by this mechanism.
 
 **AssetOrchard (`relayer_fee_pft`).** AssetOrchard notes carry issued assets, so the fee cannot come from shielded value.
 
@@ -598,8 +619,8 @@ Eight two-action bundles consume `2,600` units. A swap or four PQ proofs would e
 
 **Status.**
 
-- **Done.** The Lean 4 package [`formal/lean/fee-schedule-v1`](../../formal/lean/fee-schedule-v1/README.md) (`FeeScheduleV1`: `Types.lean`, `Schedule.lean`, [`Safety.lean`](../../formal/lean/fee-schedule-v1/FeeScheduleV1/Safety.lean); Mathlib-free, no `sorry`) compiles. Its executable `fee_schedule_v1_check` passes the 16 canonical floor vectors offline.
-- **Rust comparison.** The [differential test](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) compares all 16 Rust fee and unit pairs to the Lean executable and checks that mutated traces fail.
+- **Done.** The Lean 4 package [`formal/lean/fee-schedule-v1`](../../formal/lean/fee-schedule-v1/README.md) (`FeeScheduleV1`: `Types.lean`, `Schedule.lean`, [`Safety.lean`](../../formal/lean/fee-schedule-v1/FeeScheduleV1/Safety.lean); Mathlib-free, no `sorry`) compiles. Its executable `fee_schedule_v1_check` passes the 18 canonical floor vectors offline.
+- **Rust comparison.** The [differential test](../../crates/execution/tests/lean_fee_schedule_v1_conformance.rs) compares all 18 Rust fee and unit pairs to the Lean executable and checks that mutated traces fail.
 
 | Claim in this spec | Lean theorem | Exact scope |
 |---|---|---|
@@ -661,7 +682,7 @@ The matrix defines release checks. Local fixture results do not establish archiv
 | **T-9** | Mempool | Single-transaction cap refusals. Acceptance is independent of other pending load. The three conflict checks refuse without cryptography. A corrupted proof is dropped, never forwarded or proposed, and lowers the peer's score. |
 | **T-10** | Structure and inventory | A zero-`value_balance` `OrchardV1`, a 9-action bundle, and a two-proof `PqPaymentV1` are rejected. Every transaction type maps to an explicit family, and an unlisted proof-bearing type is rejected at Stage 1. |
 | **T-11** | Sequential state | Two transfers in one block to the same new account: the first is priced with new-account terms, the second without. |
-| **T-12** | Lean differential oracle | `crates/execution/tests/lean_fee_schedule_v1_conformance.rs` matches Rust `minimum_fee_v1` and `tx_proof_units_v1` against `fee_schedule_v1_check` on all 16 vectors. Check admission results at boundary heights separately under T-2. |
+| **T-12** | Lean differential oracle | `crates/execution/tests/lean_fee_schedule_v1_conformance.rs` matches Rust `minimum_fee_v1` and `tx_proof_units_v1` against `fee_schedule_v1_check` on all 18 vectors. Check admission results at boundary heights separately under T-2. |
 | **T-13** | New benchmarks (**pre-reset gate**) | Retain the 13 fixtures in Section 3.3, qualify funded v1 encodings and benchmark each remaining row. Refit any failed assumption before reset. |
 | **T-14** | Schedule equivalence | Block results are byte-identical to the sequential reference with `RAYON_NUM_THREADS` = `1`, `4`, `8`, with the cache on and off. This includes a block where a later transaction depends on the effects of an earlier class-S transaction with a corrupted proof. Apply wall clock for a 4-SP1 block on the 8-core reference machine is recorded, cached and uncached. |
 | **T-15** | Soak | On the fresh 25-validator network, the Gate 8/9 mixed-block load runs with each composition of Section 4.7. Record the 25-validator empty-round baseline, proposer apply wall clock, round p50 and p90 against `< 3.0 s` / `< 3.5 s`, and backlog growth. |

@@ -466,14 +466,15 @@ pub fn account_verification_units(batch: &TransactionBatch) -> u64 {
             continue;
         };
         let tx = expanded.as_ref();
+        units += u64::from(tx.operation.submission_fee().is_some());
         units += match &tx.operation {
             Lane::OwnedDeposit { signed } => {
                 owned_deposit_work(&signed.algorithm_id, &signed.signature)
             }
             Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
-            Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
-            Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
-            Lane::Control { certificate } | Lane::IssuerControl { certificate, .. } => {
+            Lane::Redeem { signed, .. } => signed.exit_effects_qc.votes.len() as u64,
+            Lane::AnchorCheckpoint { certificate, .. } => certificate.votes.len() as u64,
+            Lane::Control { certificate, .. } | Lane::IssuerControl { certificate, .. } => {
                 let checkpoint_votes = match &certificate.action {
                     postfiat_types::FastLaneControlActionV1::ActivateCommittee {
                         final_checkpoint,
@@ -815,10 +816,10 @@ fn reference_for_batch_with_fastlane_primary(
             FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
                 fastlane_chain_domain_matches(domain, &signed.deposit.domain)
             }
-            FastLanePrimaryOperationV1::Redeem { signed } => {
+            FastLanePrimaryOperationV1::Redeem { signed, .. } => {
                 fastlane_chain_domain_matches(domain, &signed.claim.committee.chain)
             }
-            FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } => {
+            FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } => {
                 let chain = &certificate
                     .votes
                     .first()
@@ -828,7 +829,7 @@ fn reference_for_batch_with_fastlane_primary(
                     .chain;
                 fastlane_chain_domain_matches(domain, chain)
             }
-            FastLanePrimaryOperationV1::Control { certificate }
+            FastLanePrimaryOperationV1::Control { certificate, .. }
             | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
                 let chain = &certificate
                     .votes

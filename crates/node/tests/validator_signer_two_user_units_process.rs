@@ -2,32 +2,39 @@
 //! --signer-shape two-user` writes the signer, rpc and transport units,
 //! `systemd-analyze verify` checks them when it exists, and the three
 //! processes start from the units' own command lines under one OS user. The
-//! key lives only in the signer's directory, so readiness reports the shared
+//! profile key material lives only in the signer's directory, so readiness reports the shared
 //! user and no key copy in rpc-serve's data directory.
 
+use postfiat_node::{init_consensus_v2, InitConsensusV2Options};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CHAIN_ID: &str = "validator-signer-two-user-units-test";
+
+#[cfg(feature = "new-devnet-accounts")]
 #[path = "common/ports.rs"]
 mod ports;
+#[cfg(feature = "new-devnet-accounts")]
+mod registrations {
+    include!("../../types/test_support/validator_registrations.rs");
+}
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use postfiat_node::{
-    init_consensus_v2, stage_deployment_validator_units, status, write_consensus_v2_topology,
-    DeploymentSignerShape, DeploymentValidatorUnitsStageOptions, InitConsensusV2Options,
-    NodeOptions, TopologyConsensusV2Options, VALIDATOR_KEYS_FILE,
+#[cfg(feature = "new-devnet-accounts")]
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
+    path::PathBuf,
+    process::{Child, Stdio},
+    time::{Duration, Instant},
 };
 
-const TRANSPORT_OFFSET: u16 = 20;
-const CHAIN_ID: &str = "validator-signer-two-user-units-test";
-const RELEASE: &str = "release-two-user-1";
-
+#[cfg(feature = "new-devnet-accounts")]
 struct Children(Vec<Child>, PathBuf);
 
+#[cfg(feature = "new-devnet-accounts")]
 impl Drop for Children {
     fn drop(&mut self) {
         for child in &mut self.0 {
@@ -47,6 +54,7 @@ fn path(p: &Path) -> String {
     p.to_str().expect("UTF-8 path").to_string()
 }
 
+#[cfg(feature = "new-devnet-accounts")]
 fn wait_for(what: &str, children: &mut Children, ready: impl Fn() -> bool) {
     let started = Instant::now();
     while !ready() {
@@ -71,6 +79,7 @@ fn wait_for(what: &str, children: &mut Children, ready: impl Fn() -> bool) {
     }
 }
 
+#[cfg(feature = "new-devnet-accounts")]
 fn rpc(port: u16, request: serde_json::Value) -> serde_json::Value {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect RPC");
     stream
@@ -91,6 +100,7 @@ fn rpc(port: u16, request: serde_json::Value) -> serde_json::Value {
 /// `TMPDIR` no other user can write through: run it with `-- --ignored` (CI
 /// does); under an unsafe `TMPDIR` it fails saying so rather than pass
 /// without running.
+#[cfg(feature = "new-devnet-accounts")]
 fn require_temp_dir_custody_safe() {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -113,6 +123,7 @@ fn require_temp_dir_custody_safe() {
 
 /// The unit's `ExecStart=` arguments with the packet's paths mapped onto the
 /// test root, and its `EnvironmentFile=` read and mapped the same way.
+#[cfg(feature = "new-devnet-accounts")]
 fn exec_start(unit: &str, map: &[(String, String)]) -> Vec<String> {
     let line = unit
         .lines()
@@ -125,6 +136,7 @@ fn exec_start(unit: &str, map: &[(String, String)]) -> Vec<String> {
     line.split_whitespace().map(str::to_string).collect()
 }
 
+#[cfg(feature = "new-devnet-accounts")]
 fn environment(file: &Path, map: &[(String, String)]) -> BTreeMap<String, String> {
     let mut text = fs::read_to_string(file).expect("environment file");
     for (from, to) in map {
@@ -139,9 +151,19 @@ fn environment(file: &Path, map: &[(String, String)]) -> BTreeMap<String, String
         .collect()
 }
 
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 #[ignore = "starts the signer, which needs a TMPDIR no other user can write; run with --ignored"]
 fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
+    use postfiat_crypto_provider::{bytes_to_hex, signature::keygen};
+    use postfiat_node::{
+        stage_deployment_validator_units, DeploymentSignerShape,
+        DeploymentValidatorUnitsStageOptions, VALIDATOR_KEYS_FILE,
+    };
+    use postfiat_types::{root_accounts, Genesis};
+    use std::os::unix::fs::OpenOptionsExt;
+    const RELEASE: &str = "release-two-user-1";
+    const TRANSPORT_OFFSET: u16 = 20;
     require_temp_dir_custody_safe();
     let root = std::env::temp_dir().join(format!(
         "pf-vsig-units-{}-{}",
@@ -152,19 +174,17 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             .as_nanos()
     ));
     let mut children = Children(Vec::new(), root.clone());
-    // The packet stage takes the controlled testnet's six validators. The
-    // two-user units carry no --unsafe-devnet-json-storage, so the chain is on
-    // the transactional store from height 1.
+    // The signed session settings require registered Link keys. Exercise
+    // the unmodified r12 arguments against a fresh, isolated profile.
     let data_dir = root.join("node");
-    init_consensus_v2(InitConsensusV2Options {
-        data_dir: data_dir.clone(),
-        chain_id: CHAIN_ID.to_string(),
-        node_id: "validator-0".to_string(),
-        validator_count: 6,
-        activation_height: 1,
-        storage_activation_height: Some(1),
-    })
-    .expect("init chain");
+    let mut genesis = Genesis::new_with_validator_count(CHAIN_ID, 6);
+    genesis.root_account_hash = Some(root_accounts::ChainHash::Sha3_384);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(0);
+    genesis.heartbeat_block_activation_height = Some(1);
+    let (_, members) = registrations::register(&mut genesis).unwrap();
     let signer_dir = root.join("signer");
     let log_dir = root.join("log");
     for directory in [&signer_dir, &log_dir, &root.join("inputs")] {
@@ -177,29 +197,60 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
                 .expect("custody mode");
         }
     }
-    // The key moves: only the signer's directory holds it.
-    fs::rename(
-        data_dir.join(VALIDATOR_KEYS_FILE),
-        signer_dir.join(VALIDATOR_KEYS_FILE),
+    let genesis_file = root.join("genesis.json");
+    fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let faucet = root.join("faucet-public.json");
+    let public = keygen(root_accounts::ROOT).unwrap().public_key;
+    fs::write(
+        &faucet,
+        serde_json::json!({"public_key_hex": bytes_to_hex(&public)}).to_string(),
     )
-    .expect("move key");
-    let local = status(NodeOptions {
-        data_dir: data_dir.clone(),
-    })
-    .expect("status");
+    .unwrap();
+    let local = postfiat_node::init_chain_from_genesis_file(
+        postfiat_node::InitFromGenesisFileOptions {
+            data_dir: data_dir.clone(),
+            node_id: "validator-0".into(),
+            genesis_file: genesis_file.clone(),
+        },
+        postfiat_node::GenesisFaucetKeyTarget::PublicAccountFile(faucet),
+    )
+    .expect("init profile");
+    let (active, _, link) = members.into_iter().next().unwrap();
+    for (file, key) in [
+        (VALIDATOR_KEYS_FILE, active),
+        ("validator_link_keys.json", link),
+    ] {
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(signer_dir.join(file))
+            .unwrap();
+        serde_json::to_writer(
+            writer,
+            &postfiat_node::ValidatorKeyFile {
+                validators: vec![postfiat_node::ValidatorKeyRecord {
+                    node_id: "validator-0".into(),
+                    algorithm_id: key.scheme.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&key.public_key),
+                    private_key_hex: bytes_to_hex(&key.private_key),
+                }],
+            },
+        )
+        .unwrap();
+    }
 
     let port = ports::free_base_port(TRANSPORT_OFFSET + 1);
     let topology = root.join("inputs/topology.json");
-    write_consensus_v2_topology(TopologyConsensusV2Options {
-        chain_id: CHAIN_ID.to_string(),
-        validators: 6,
-        base_port: port + TRANSPORT_OFFSET,
-        rpc_base_port: Some(port),
-        hosts: Some(vec!["127.0.0.1".to_string(); 6]),
-        output_file: topology.clone(),
-        activation_height: 1,
-        storage_activation_height: Some(1),
-    })
+    postfiat_node::write_topology_from_genesis_file(
+        postfiat_node::TopologyFromGenesisFileOptions {
+            genesis_file,
+            base_port: port + TRANSPORT_OFFSET,
+            rpc_base_port: Some(port),
+            hosts: Some(vec!["127.0.0.1".to_string(); 6]),
+            output_file: topology.clone(),
+        },
+    )
     .expect("topology");
     let inputs = root.join("inputs");
     fs::copy(node_bin(), inputs.join("postfiat-node")).expect("stage binary input");
@@ -323,10 +374,10 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             .stdout(Stdio::null())
             .stderr(fs::File::create(root.join("transport.stderr")).expect("stderr"))
             .spawn()
-            .expect("spawn transport-validator-serve"),
+            .expect("spawn transport-validator-node"),
     );
     // Its ready file follows the signer check, the verifier prewarm and bind.
-    wait_for("transport-validator-serve", &mut children, || {
+    wait_for("transport-validator-node", &mut children, || {
         transport_ready.is_file()
     });
 

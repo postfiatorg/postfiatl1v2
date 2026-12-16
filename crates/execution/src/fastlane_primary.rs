@@ -128,6 +128,82 @@ pub fn deposit_floor_v1(transaction: &FastLanePrimaryTransactionV1) -> Option<u6
     )
 }
 
+/// Price the complete signed JSON envelope, including any nested handoff QC.
+/// A sponsor uses a fixed-width zero signature when computing the quote.
+pub fn certificate_floor_v1(transaction: &FastLanePrimaryTransactionV1) -> Option<u64> {
+    use crate::fee_schedule_v1::{minimum_fee_v1, SigScheme, TxFamily, TxMetrics};
+    use postfiat_types::{FastLaneControlActionV1, FastSwapOwnerAuthority};
+    let votes = match &transaction.operation {
+        FastLanePrimaryOperationV1::Redeem { signed, .. } => signed.exit_effects_qc.votes.len(),
+        FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } => certificate.votes.len(),
+        FastLanePrimaryOperationV1::Control { certificate, .. }
+        | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+            let nested = match &certificate.action {
+                FastLaneControlActionV1::ActivateCommittee {
+                    final_checkpoint, ..
+                } => final_checkpoint.votes.len(),
+                _ => 0,
+            };
+            certificate.votes.len().checked_add(nested)?
+        }
+        FastLanePrimaryOperationV1::Deposit { .. }
+        | FastLanePrimaryOperationV1::OwnedDeposit { .. }
+        | FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+        | FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => return None,
+    };
+    let bytes = serde_json::to_vec(transaction).ok()?.len();
+    let mut metrics = TxMetrics::new(TxFamily::FastLaneCertificate, bytes.try_into().ok()?);
+    metrics.quorum_votes = votes.try_into().ok()?;
+    metrics.creation_reserve = crate::TRANSFER_ACCOUNT_CREATION_FEE;
+    if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &transaction.operation {
+        metrics.sig_scheme = SigScheme::for_algorithm(
+            &approval.algorithm_id,
+            matches!(
+                approval.instruction.authority,
+                FastSwapOwnerAuthority::Dual { .. }
+            ),
+        );
+    }
+    minimum_fee_v1(&metrics)
+}
+
+fn authorize_submission(
+    ledger: &LedgerState,
+    transaction: &FastLanePrimaryTransactionV1,
+    fee: &postfiat_types::FastLaneSubmissionFeeV1,
+    rules: crate::AssetExecutionRules<'_>,
+) -> Result<(), &'static str> {
+    let payer = ledger.account(&fee.fee_payer).ok_or("missing_sender")?;
+    if payer.sequence.checked_add(1) != Some(fee.sequence) {
+        return Err("bad_sequence");
+    }
+    payer
+        .balance
+        .checked_sub(fee.fee_pft)
+        .filter(|b| *b >= crate::required_account_reserve(&fee.fee_payer))
+        .ok_or("insufficient_funds")?;
+    let (key, signature) = crate::fee_schedule_v1::fee_payer_witness(
+        rules.deposit_account_hash,
+        payer,
+        &fee.public_key_hex,
+        &fee.signature_hex,
+    )?;
+    let bytes = transaction
+        .submission_fee_signing_bytes()
+        .map_err(|_| "fastlane_bad_envelope")?;
+    if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+        &key,
+        &bytes,
+        &signature,
+        postfiat_types::FASTLANE_SUBMISSION_FEE_CONTEXT_V1,
+    ) {
+        return Err("bad_signature");
+    }
+    Ok(())
+}
+
 pub fn execute_fastlane_primary_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &FastLanePrimaryTransactionV1,
@@ -245,7 +321,37 @@ pub fn execute_fastlane_primary_transaction_with_policy(
     } else {
         1
     };
-    match &expanded.operation {
+    let submission = if compatibility.fee_schedule_v1_active(finalized_height)
+        && matches!(
+            &expanded.operation,
+            FastLanePrimaryOperationV1::Redeem { .. }
+                | FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
+                | FastLanePrimaryOperationV1::Control { .. }
+                | FastLanePrimaryOperationV1::IssuerControl { .. }
+        ) {
+        let Some(floor) = certificate_floor_v1(transaction) else {
+            return Receipt::rejected(tx_id, "fee_overflow", "invalid certificate fee metrics");
+        };
+        let Some(fee) = transaction
+            .operation
+            .submission_fee()
+            .filter(|fee| fee.fee_pft >= floor)
+        else {
+            return Receipt::rejected(
+                tx_id,
+                "fee_too_low",
+                format!("minimum certificate fee is {floor}"),
+            )
+            .with_fee_policy(0, 0, floor, 0);
+        };
+        if let Err(code) = authorize_submission(ledger, transaction, fee, compatibility) {
+            return Receipt::rejected(tx_id, code, "FastLane fee authorization failed");
+        }
+        Some((fee, floor))
+    } else {
+        None
+    };
+    let receipt = match &expanded.operation {
         FastLanePrimaryOperationV1::Deposit { signed } => {
             let Some(rule) = ledger.fast_lane_asset_rules.iter().find(|rule| {
                 rule.rule_hash().ok() == Some(signed.deposit.asset_rule_hash)
@@ -334,7 +440,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 ),
             }
         }
-        FastLanePrimaryOperationV1::Redeem { signed } => {
+        FastLanePrimaryOperationV1::Redeem { signed, .. } => {
             if (compatibility.root_accounts_active || ledger.everyday_key_owners.is_some())
                 && !postfiat_types::root_accounts::RootAddress::is_canonical(
                     &signed.claim.destination_address,
@@ -376,7 +482,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 ),
             }
         }
-        FastLanePrimaryOperationV1::AnchorCheckpoint { certificate } => {
+        FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } => {
             let native_fee_burn = match certificate
                 .votes
                 .first()
@@ -398,6 +504,23 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                     );
                 }
             };
+            if let Some((fee, _)) = submission {
+                // An idempotent re-anchor cannot report the same reserve burn twice.
+                if ledger.fast_lane_checkpoint_anchors.contains(certificate) {
+                    return Receipt::rejected(
+                        tx_id,
+                        "fastlane_checkpoint_rejected",
+                        "checkpoint already anchored",
+                    );
+                }
+                if native_fee_burn.checked_add(fee.fee_pft).is_none() {
+                    return Receipt::rejected(
+                        tx_id,
+                        "fee_overflow",
+                        "combined checkpoint burn overflow",
+                    );
+                }
+            }
             match anchor_fastlane_checkpoint(ledger, certificate) {
                 Ok(_) => {
                     let receipt = Receipt::accepted(tx_id, "FastLane checkpoint anchored")
@@ -415,7 +538,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 ),
             }
         }
-        FastLanePrimaryOperationV1::Control { certificate }
+        FastLanePrimaryOperationV1::Control { certificate, .. }
         | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
             let approval = match &transaction.operation {
                 FastLanePrimaryOperationV1::IssuerControl { approval, .. } => Some(approval),
@@ -666,7 +789,26 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             "fastlane_bad_envelope",
             "compact FastPay filing did not expand",
         ),
-    }
+    };
+    let Some((fee, floor)) = submission.filter(|_| receipt.accepted) else {
+        return receipt;
+    };
+    // These certificate operations never remove or debit an account. Debit
+    // after success so even a redemption to the sponsor retains its credit.
+    let payer = ledger
+        .account_mut(&fee.fee_payer)
+        .expect("authorized sponsor");
+    payer.balance -= fee.fee_pft;
+    payer.sequence = fee.sequence;
+    payer.public_key_hex = Some(fee.public_key_hex.clone());
+    // The only other native burn is checked before anchoring above.
+    let total = receipt.fee_burned + fee.fee_pft;
+    receipt.with_fee_policy(
+        total,
+        total,
+        floor,
+        crate::required_account_reserve(&fee.fee_payer),
+    )
 }
 
 fn fastlane_redemption_committee_active(

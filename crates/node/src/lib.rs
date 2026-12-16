@@ -557,7 +557,10 @@ use state_commitment::{
 pub use store_lease::hold_transactional_store;
 mod execution_actions;
 mod fee_schedule_v1;
-pub use fee_schedule_v1::{orchard_relayer_signing_bytes, sign_orchard_relayer_fee};
+pub use fee_schedule_v1::{
+    orchard_relayer_signing_bytes, sign_fastlane_submission_fee, sign_orchard_relayer_fee,
+    sign_orchard_relayer_fee_for_profile,
+};
 #[cfg(test)]
 use storage_commit::build_signed_transfer_for_key;
 mod pq_payment_actions;
