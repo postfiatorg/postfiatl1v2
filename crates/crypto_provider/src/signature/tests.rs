@@ -662,6 +662,72 @@ fn acvp_external_pure_sigver_and_siggen_known_answer_vectors() {
 }
 
 #[test]
+fn ml_dsa_matches_0_4_6_bytes_and_cross_verifies_with_registry() {
+    use fips204_reference::traits::{KeyGen as _, Signer as _};
+    use sha3::{Digest, Sha3_256};
+
+    const MESSAGE: &[u8] = b"ML-DSA compatibility";
+    const KEY_SEED: [u8; 32] = [7; 32];
+    const SIGN_SEED: [u8; 32] = [9; 32];
+
+    // Pin the fixed-width public key, private key and signature from crates.io
+    // 0.4.6 without keeping the old library in the dependency graph.
+    macro_rules! check {
+        ($module:ident, $scheme:ident, $legacy_digest:literal) => {{
+            let scheme = SignatureScheme::$scheme;
+            let pair = keygen_from_seed(scheme, &KEY_SEED).expect("provider keygen");
+            let signature = sign_with_seed(
+                scheme,
+                &pair.private_key,
+                TX_SIGNATURE_CONTEXT,
+                MESSAGE,
+                &SIGN_SEED,
+            )
+            .expect("provider sign");
+            let digest = Sha3_256::new()
+                .chain_update(&pair.public_key)
+                .chain_update(pair.private_key.as_slice())
+                .chain_update(&signature)
+                .finalize();
+            assert_eq!(crate::bytes_to_hex(&digest), $legacy_digest);
+
+            let (pk, sk) = fips204_reference::$module::KG::keygen_from_seed(&KEY_SEED);
+            let reference = sk
+                .try_sign_with_seed(&SIGN_SEED, MESSAGE, TX_SIGNATURE_CONTEXT)
+                .expect("registry sign");
+            assert!(pk.verify(
+                MESSAGE,
+                signature.as_slice().try_into().expect("signature length"),
+                TX_SIGNATURE_CONTEXT
+            ));
+            let public_key = pk.into_bytes();
+            verify(
+                scheme,
+                &public_key,
+                TX_SIGNATURE_CONTEXT,
+                MESSAGE,
+                &reference,
+            )
+            .expect("provider verifies registry signature");
+            assert_eq!(pair.public_key, public_key);
+            assert!(pair.private_key.as_slice() == sk.into_bytes());
+            assert_eq!(signature, reference);
+        }};
+    }
+
+    check!(
+        ml_dsa_65,
+        MlDsa65,
+        "fdce03ccf77a4e7b44f1bb5c684c01e893b8e4333c445b224b5505bb7c39576b"
+    );
+    check!(
+        ml_dsa_87,
+        MlDsa87,
+        "b55aeadb64fbcb368637d419f17aac772c3253513d6db7986eb9bad8d6c2c9c5"
+    );
+}
+
+#[test]
 fn ml_dsa_87_verify_matches_upstream_fips204_reference() {
     fn reference_verify_87(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
         let Ok(pk): Result<[u8; reference_ml_dsa_87::PK_LEN], _> = pk.try_into() else {

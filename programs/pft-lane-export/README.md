@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `895b4a6c9f9f760289bf557d08d1ade6df533ac0125fec0cc77e2a44777d6129`
-- Verifying key: `0x000c3c40c03d2c6d543ed82fe6804313d86d74d31e5b4e0461bccfdd0ec84de9`
+- ELF sha256: `1952af930e9c88dd24f16fa5f2214bb90823a91b3b407790cc02ee06620807eb`
+- Verifying key: `0x008f89a89dc4d946ae64a8980e5d8cea2cdded8c6aa3d6d868f33a41edda0eb3`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **16 December 2026 (`22456cbc5`)**. The guest links the types changed by the fee schedule in #775 and the local fips204 fork with the 0.5.1 arithmetic fix. [Run 49752516628](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49752516628) and [run 49752521919](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49752521919) produced four byte-identical builds from clean trees and the same verifying key. No proof was generated. No verifier pins this key.
 
 - **14 December 2026 (`f3a371243`)**. #750 added `ranked_keys_hex` to `SolanaIngressSafety` in `postfiat-types` for governed Solana Mainnet VoteStateV4 anchors. [Run 49413998034](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49413998034) and [run 49420316130](https://github.com/postfiatorg/postfiatl1v2/actions/runs/49420316130) produced four identical clean-tree builds and the same verifying key. No proof was generated. No verifier pins this key.
 
