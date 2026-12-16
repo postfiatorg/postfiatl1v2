@@ -905,9 +905,15 @@ const FASTPAY_COMMITTEE_CACHE_MS = parseBoundedIntegerEnv(
     600_000,
 );
 const FASTPAY_ROUTE_WARMUP_ENABLED = parseBooleanEnv('FASTPAY_ROUTE_WARMUP_ENABLED', true);
+// Refresh halfway through the shorter enabled TTL. A disabled cache
+// should not cause a 250 ms polling loop. Keep idle sockets warm too.
 const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     'FASTPAY_ROUTE_REFRESH_MS',
-    Math.max(250, Math.floor(FASTPAY_FLEET_STATUS_CACHE_MS / 2)),
+    Math.max(250, Math.floor(Math.min(
+        FASTPAY_FLEET_STATUS_CACHE_MS || Infinity,
+        FASTPAY_COMMITTEE_CACHE_MS || Infinity,
+        10_000,
+    ) / 2)),
     250,
     600_000,
 );
@@ -971,8 +977,6 @@ const FASTPAY_BROADCAST_METHODS = new Set([
     'owned_unwrap_apply_v3',
 ]);
 
-let fastpayFleetStatusCache = null;
-let fastpayFleetStatusInFlight = null;
 const navswapRuns = new Map();
 const navswapRunStreams = new Map();
 const navswapDevnetFundingUsage = new Map();
@@ -1097,8 +1101,6 @@ queueMutationAdmission,
 crypto,
 execFileAsync,
 fastpayCertificateOutbox,
-fastpayFleetStatusCache,
-fastpayFleetStatusInFlight,
 fs,
 http,
 navswapDevnetFundingUsage,

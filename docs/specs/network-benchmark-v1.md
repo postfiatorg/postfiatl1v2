@@ -189,6 +189,8 @@ W2, W3 and W5 to W7 run at 25 under L1 with the transfer, and W4 is L4: they tes
 
 A run passes when every correctness condition holds and every budget the owner has set holds.
 
+**FastPay T2 release gate.** At L0, require 50/50 sends through the wallet proxy with **p50 ≤ 500 ms and p95 ≤ 1,000 ms**. Fail if either limit is exceeded. Flag each send over 1 s as unacceptable and retain its trace. Use nearest ranks 25 and 48. Time from the first parallel `owned_sign_v3` request through the `owned_apply_v3` response with a distinct signed committee quorum (5/6 or 17/25), including retries. Report the Task Node route separately under the same limits. Separate each committee size, route and load. Record the maximum, convergence wait, proxy enqueue, durable quorum and terminal write times. Report block anchoring apart. The [six-validator WAN baseline](fast-lanes-v1.md#4-speed-and-the-receipt-being-timed) measured 563.8 ms median for both rounds, so this median gate is stricter.
+
 ### 8.1 Correctness: every run, no exceptions
 
 - **No stop.** While at most `f` validators are off, every gap between two blocks while a transaction is waiting is shorter than the view timeouts of the views it spans plus one round timeout: 30 s for view 0, doubling with each further view (`DEFAULT_VIEW_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:46`), plus 15 s (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `:49`).
