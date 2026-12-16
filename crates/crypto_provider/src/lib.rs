@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn accelerated_verify_matches_fips204_0_4_6_on_valid_and_negative_cases() {
+    fn accelerated_verify_matches_registry_on_valid_and_negative_cases() {
         for case in 0u8..16 {
             let mut key_seed = [0u8; 32];
             for (index, byte) in key_seed.iter_mut().enumerate() {

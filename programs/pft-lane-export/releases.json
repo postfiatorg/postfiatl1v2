@@ -827,6 +827,38 @@
       "program_vkey": "0x000c3c40c03d2c6d543ed82fe6804313d86d74d31e5b4e0461bccfdd0ec84de9",
       "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261216",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "22456cbc5c9bb7edf4d95b932d284656d886ab75",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh after the fee schedule and the fips204 0.5.1 update",
+      "runs": [
+        {
+          "run_id": 49752516628,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "22456cbc5c9bb7edf4d95b932d284656d886ab75",
+          "artifact_id": 16978986052,
+          "artifact_digest": "sha256:4382fd4c78c2325dff2c4297ea5a144494641d69f11d2d080c69fef26a413d81"
+        },
+        {
+          "run_id": 49752521919,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "22456cbc5c9bb7edf4d95b932d284656d886ab75",
+          "artifact_id": 16979156339,
+          "artifact_digest": "sha256:4333ce1347a49be079ba23a9202c3f6f772a0cca08bdad6c02d6e6867e61243c"
+        }
+      ],
+      "elf_sha256": "1952af930e9c88dd24f16fa5f2214bb90823a91b3b407790cc02ee06620807eb",
+      "program_vkey": "0x008f89a89dc4d946ae64a8980e5d8cea2cdded8c6aa3d6d868f33a41edda0eb3",
+      "cargo_lock_sha256": "6cbe1813523f8b7aef385178106aef19972bd09d88852e4cf003b2a1d502db25",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
