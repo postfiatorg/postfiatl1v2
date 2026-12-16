@@ -10,7 +10,7 @@ structure FeeVector where
   expectedProofUnits : Nat
   deriving DecidableEq, Repr
 
-/-- Canonical 16-vector suite matching `docs/specs/fee-schedule-v1.md` Section 4.3 (14 families + pruned FastPay). -/
+/-- Fee vectors for the calibrated families and certificate and signing boundaries. -/
 def canonicalVectors : List FeeVector :=
   [ { label := "transparent", metrics := benchPlain, expectedFee := 22, expectedProofUnits := 0 }
   , { label := "everyday", metrics := benchEveryday, expectedFee := 40, expectedProofUnits := 0 }
@@ -28,6 +28,11 @@ def canonicalVectors : List FeeVector :=
   , { label := "nft_mint", metrics := benchNftMint, expectedFee := 76, expectedProofUnits := 0 }
   , { label := "nft_offer", metrics := benchNftOffer, expectedFee := 42, expectedProofUnits := 0 }
   , { label := "governance_quorum", metrics := benchGovernance, expectedFee := 0, expectedProofUnits := 0 }
+  , { label := "fastswap_two_quorums", metrics := { benchFastSwap with payloadBytes := 183355 }, expectedFee := 1056, expectedProofUnits := 0 }
+  , { label := "fastpay_cert_quorum_17", metrics := { benchFastPayCertPruned with payloadBytes := 178635, quorumVotes := 17 }, expectedFee := 667, expectedProofUnits := 0 }
+  , { label := "fastpay_unwrap_quorum_17", metrics := { benchFastPayUnwrapPruned with payloadBytes := 173498, quorumVotes := 17 }, expectedFee := 657, expectedProofUnits := 0 }
+  , { label := "fastpay_eight_outputs", metrics := { benchFastPayCertPruned with payloadBytes := 76238, outputCount := 8 }, expectedFee := 7275, expectedProofUnits := 0 }
+  , { label := "everyday_signed_payment", metrics := { benchEveryday with payloadBytes := 15376, createsNewAccount := true, creationReserve := 10 }, expectedFee := 52, expectedProofUnits := 0 }
   ]
 
 def checkVector (v : FeeVector) : Bool :=
@@ -53,6 +58,16 @@ def checkTraceLine (line : String) : Bool :=
 
 def checkTraceText (content : String) : Bool :=
   (content.splitOn "\n").all checkTraceLine
+
+/-- The first root-authorized SP1 proof and the ordinary proofs share one block. -/
+theorem shared_sp1_budget :
+    let cfg : ActivationConfig := ⟨some 1, none⟩
+    let empty : BlockBudgetState := ⟨0, 0, 0, 0, 0, 0⟩
+    let proof := (benchNavReserve, 0, minimumFee v1Params benchNavReserve)
+    let root := admitBlockSeq cfg v1Params 1 empty [proof]
+    let block := admitBlockSeq cfg v1Params 1 root (List.replicate 4 proof)
+    root.usedProofUnits = 1000 ∧ block.usedProofUnits = 4000 := by
+  decide
 
 theorem canonical_vectors_exact : checkAllCanonicalVectors = true := by
   decide

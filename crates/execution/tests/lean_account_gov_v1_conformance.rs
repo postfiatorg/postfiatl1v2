@@ -8,6 +8,7 @@ fn rust_trace_matches_lean_and_mutations_are_rejected() {
         "account_conformance::export",
         &[
             ("|guard 1 1 100|ok|2,2,", "|guard 1 1 100|ok|1,2,"),
+            ("|edit 0 false", "|edit 0 true"),
             ("|guard_limit_exceeded|", "|ok|"),
             (
                 "|deposit 10 4 true false|rejected|",
