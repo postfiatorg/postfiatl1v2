@@ -5,6 +5,8 @@ import { results } from './results.mjs';
 
 const POLL_MS = 500;
 const POLLS = 20;
+const BLOCK_WAIT_MS = 360_000;
+const BLOCK_POLL_MS = 2500;
 const elapsed = start => Math.round((performance.now() - start) * 10) / 10;
 
 function receipt(result, id) {
@@ -39,6 +41,24 @@ async function anchor(ctx, row) {
   }
   if (heights.size < row.quorum) return null;
   return { anchor_height_bound: Math.max(...heights.values()), anchor_observed_at: new Date().toISOString() };
+}
+
+// A signed apply makes a balance visible before its output can be spent.
+// Never start the next vote while the preceding output is provisional.
+async function waitForBlock(ctx) {
+  const row = ctx.log?.samples.at(-1);
+  if (!row?.quorum || row.anchor_height_bound || !row.accepted) return;
+  const deadline = Date.now() + BLOCK_WAIT_MS;
+  do {
+    const proof = await anchor(ctx, row);
+    if (proof) {
+      Object.assign(row, proof);
+      ctx.log.publish();
+      return;
+    }
+    await sleep(BLOCK_POLL_MS);
+  } while (Date.now() < deadline);
+  throw new Failure('FastPay applied but not yet observed in a block. Resume this run.');
 }
 
 async function lookup(ctx, pending) {
@@ -183,15 +203,12 @@ export async function measure(options, call, wallets, domain, validators) {
     },
   };
   if (log?.state.pending) await settle(ctx, log);
+  await waitForBlock(ctx);
   check(!log?.samples.some(r => !r.accepted), 'Run already stopped after a refusal');
   for (let i = log?.state.next ?? 0; i < count * series.length; i++) {
     await execute(ctx, series[i % series.length]);
+    await waitForBlock(ctx);
   }
   if (dryRun) return JSON.stringify({ dry_run: true, preview: ctx.preview }) + '\n';
-  for (const row of log.samples) {
-    if (!row.quorum || row.anchor_height_bound) continue;
-    const proof = await anchor(ctx, row).catch(() => null);
-    if (proof) Object.assign(row, proof);
-  }
   return log.publish();
 }
