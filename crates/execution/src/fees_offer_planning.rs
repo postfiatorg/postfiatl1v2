@@ -318,11 +318,12 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
 ) -> u64 {
     let compatibility = compatibility.without_bridge_bindings();
     let base = asset_transaction_state_expansion_fee(ledger, transaction);
-    let base = if compatibility.fee_schedule_v1_active(block_height)
-        && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
+    let v1 = compatibility.fee_schedule_v1_active(block_height);
+    let base = if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
         base.min(TRUSTLINE_STATE_EXPANSION_FEE)
     } else { base };
-    if !compatibility.asset_gate_v1_active(block_height) {
+    let gate = compatibility.asset_gate_v1_active(block_height);
+    if !gate && !v1 {
         return base;
     }
     let extra = match &transaction.unsigned.operation {
@@ -343,7 +344,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::NavMintAtNav(operation)
-            if operation.to != operation.issuer
+            if gate && operation.to != operation.issuer
                 && ledger
                     .trustline_for_account_asset(&operation.to, &operation.asset_id)
                     .is_none() =>
@@ -351,7 +352,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::BridgeHoldClaim(operation)
-            if ledger
+            if gate && ledger
                 .trustline_for_account_asset(&operation.recipient, &operation.asset_id)
                 .is_none() =>
         {
