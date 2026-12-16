@@ -8,8 +8,8 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `1952af930e9c88dd24f16fa5f2214bb90823a91b3b407790cc02ee06620807eb`
-- Verifying key: `0x008f89a89dc4d946ae64a8980e5d8cea2cdded8c6aa3d6d868f33a41edda0eb3`
+- ELF sha256: `1eacc4a6cbf399841cfc744128069b85f88fca3e135437361d407d1db8b82945`
+- Verifying key: `0x00823003fd56374f594c29f9ad09ff457828fd56412ccc68c4af5bd2a037f4f1`
 
 `releases.json` records how they were produced, the latest release last:
 
