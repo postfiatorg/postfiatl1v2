@@ -16,7 +16,10 @@ path = "docs/specs/fast-lanes-v1.md"
 path = "docs/specs/fastpay-payment-recovery-v1.md"
 
 [code]
-paths = ["crates/fastpay-prototype"]
+paths = [
+    "crates/fastpay-prototype",
+    "benchmarks/feature-payments",
+]
 keywords = ["fastpay"]   # source files that name one of these belong to this component
 
 [[docs]]

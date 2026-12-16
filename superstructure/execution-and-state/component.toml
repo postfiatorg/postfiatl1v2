@@ -12,7 +12,12 @@ summary = "Transparent Transaction Envelope v1"
 path = "docs/specs/transparent-transaction-envelope.md"
 
 [code]
-paths = ["crates/execution", "crates/storage", "crates/types"]
+paths = [
+    "crates/execution",
+    "crates/storage",
+    "crates/types",
+    "benchmarks/feature-payments",
+]
 keywords = []   # source files that name one of these belong to this component
 
 [[docs]]
