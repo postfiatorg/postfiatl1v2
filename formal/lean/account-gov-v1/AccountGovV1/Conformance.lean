@@ -46,7 +46,7 @@ def stateText (s : AccountState) : String :=
   String.intercalate "," [toString a.epoch, toString a.rootSequence, toString a.guard.enabled,
     field a.spending.limit, toString a.spending.window, toString a.spending.used, history]
 
-def rows (s : AccountState) : List Action → List String
+def rows (s : AccountState) (freeEdit : Bool) : List Action → List String
   | [] => []
   | a :: tail =>
     let (result, next) := match step s (operation s a) with
@@ -56,7 +56,13 @@ def rows (s : AccountState) : List Action → List String
         match a with
         | .deposit .. => ("rejected", s)
         | _ => (err, s)
-    s!"{stateText s}|{actionText a}|{result}|{stateText next}" :: rows next tail
+    let (suffix, remaining) := match a with
+      | .guard .. =>
+        let prepaid := freeEdit && !s.authority.guard.enabled
+        let available := freeEdit && !(prepaid && result == "ok")
+        (s!"|edit {if prepaid then 0 else 1} {available}", available)
+      | _ => ("", freeEdit)
+    s!"{stateText s}|{actionText a}|{result}|{stateText next}{suffix}" :: rows next remaining tail
 
 def expected : List String :=
   match initAccount address "root" 5 (some 10) with
@@ -64,7 +70,7 @@ def expected : List String :=
   | .ok s =>
     match step s (.appointEverydayKey (root 0) ⟨address, 0, .mlDsa87, "day", none, true⟩ 0) with
     | .error _ => []
-    | .ok appointed => rows appointed actions
+    | .ok appointed => rows appointed true actions
 
 def accepts (input : List String) : Bool := !input.isEmpty && input == expected
 

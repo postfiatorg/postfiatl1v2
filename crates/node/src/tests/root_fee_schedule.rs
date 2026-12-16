@@ -178,3 +178,79 @@ fn root_and_everyday_sp1_share_the_block_budget() {
     .expect("one root proof and three everyday proofs fit");
     assert_eq!(build().batch_id, first.batch_id);
 }
+
+#[test]
+fn prepaid_replacement_uses_its_zero_quote_once() {
+    let f = setup();
+    let dir = f.dir.path();
+    let store = NodeStore::new(dir);
+    let next = EverydayBackup::generate()
+        .unwrap()
+        .consent(&f.domain, f.root.address, 1)
+        .unwrap();
+    let quote = asset_fee_quote(AssetFeeQuoteOptions {
+        data_dir: dir.into(),
+        source: f.root.address.to_string(),
+        operation_json: serde_json::to_string(&AssetTransactionOperation::ReplaceEverydayKey(
+            next.clone(),
+        ))
+        .unwrap(),
+        sequence: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            quote.sequence,
+            quote.effective_minimum_fee,
+            quote.base_asset_fee
+        ),
+        (2, 0, 0)
+    );
+    let sign = |fee| {
+        sign_control(
+            &f.root,
+            &f.domain,
+            Operation::Replace(next.clone()),
+            quote.sequence,
+            1,
+            fee,
+        )
+        .unwrap()
+    };
+    assert!(admit(dir, sign(1))
+        .unwrap_err()
+        .to_string()
+        .contains("fee_too_low"));
+    let signed = sign(quote.effective_minimum_fee);
+    admit(dir, signed.clone()).expect("admit prepaid replacement");
+    let mut ledger = store.read_ledger().unwrap();
+    let governance = store.read_governance().unwrap();
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&f.genesis, &governance);
+    let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+        &f.genesis,
+        &mut ledger,
+        &serde_json::from_slice(&signed).unwrap(),
+        4,
+        rules,
+    );
+    assert!(receipt.accepted, "{}", receipt.code);
+    assert_eq!(
+        (receipt.minimum_fee, receipt.fee_charged, receipt.fee_burned),
+        (0, 0, 0)
+    );
+    let account = ledger.account(&f.root.address.to_string()).unwrap();
+    assert!(!account.root_authority.as_ref().unwrap().free_edit);
+    let later = EverydayBackup::generate()
+        .unwrap()
+        .consent(&f.domain, f.root.address, 2)
+        .unwrap();
+    let unpaid = sign_control(&f.root, &f.domain, Operation::Replace(later), 3, 2, 0).unwrap();
+    let refused = postfiat_execution::execute_asset_transaction_with_compatibility(
+        &f.genesis,
+        &mut ledger,
+        &serde_json::from_slice(&unpaid).unwrap(),
+        5,
+        rules,
+    );
+    assert_eq!(refused.code, "fee_too_low");
+}

@@ -1936,10 +1936,7 @@ fn precheck_asset_transaction(
         if epoch != auth.map_or(0, |a| a.epoch) {
             return Err(("bad_key_epoch", "root appointment mismatch".into()));
         }
-        if signed.unsigned.operation.can_use_prepaid_edit(source)
-            && auth.is_some_and(|a| a.free_edit)
-            && signed.unsigned.fee == 0
-        {
+        if signed.unsigned.fee == 0 && signed.unsigned.operation.has_prepaid_edit(source) {
             return Ok(());
         }
         if signed.unsigned.fee >= minimum_fee {

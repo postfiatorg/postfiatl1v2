@@ -3532,7 +3532,8 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let mempool_pending_for_sender = mempool.count(&options.source);
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
-    let mut fee = MIN_TRANSFER_FEE;
+    let prepaid = operation.has_prepaid_edit(sender);
+    let mut fee = if v1 && prepaid { 0 } else { MIN_TRANSFER_FEE };
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = crate::storage_commit::quote_asset_for_scheme(
             &genesis,
@@ -3542,6 +3543,9 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             sequence,
             operation.clone(),
         )?;
+        if v1 && prepaid {
+            break (0, 0, 0, serde_json::to_vec(&signed).map_err(invalid_data)?.len());
+        }
         let base_asset_fee = minimum_asset_transaction_fee(&signed);
         let state_expansion_fee = asset_transaction_state_expansion_fee_with_compatibility(
             &quote_ledger,
@@ -3580,11 +3584,6 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
 
     let root_control = operation.is_root_control();
-    let prepaid = operation.can_use_prepaid_edit(sender)
-        && sender
-            .root_authority
-            .as_ref()
-            .is_some_and(|authority| authority.free_edit);
     let minimum_fee = if prepaid { 0 } else { minimum_fee };
     let spendable_fee = operation.spendable_fee(sender, minimum_fee);
     let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);

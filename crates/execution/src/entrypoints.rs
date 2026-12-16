@@ -1639,7 +1639,10 @@ fn execute_asset_transaction_with_checked_preimage(
             "appointment requires an active scheme",
         );
     }
-    // Historical ordering and prepaid-edit behavior stay below the signature check.
+    let prepaid = transaction.unsigned.fee == 0
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|source| transaction.unsigned.operation.has_prepaid_edit(source));
     let preflight = if v1 {
         if asset_fee_family_v1(&transaction.unsigned.operation).is_none() {
             return Receipt::rejected(
@@ -1657,6 +1660,7 @@ fn execute_asset_transaction_with_checked_preimage(
         let Some(minimum) = asset_fee_v1(transaction, reserve) else {
             return Receipt::rejected(tx_id, "fee_overflow", "invalid v1 asset metrics");
         };
+        let minimum = if prepaid { 0 } else { minimum };
         if transaction.unsigned.fee < minimum {
             return Receipt::rejected(
                 tx_id,
@@ -1771,9 +1775,6 @@ fn execute_asset_transaction_with_checked_preimage(
             ),
         )
     });
-    let prepaid = transaction.unsigned.operation.can_use_prepaid_edit(source)
-        && transaction.unsigned.fee == 0
-        && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
     let spendable_charge = transaction
         .unsigned
         .operation
