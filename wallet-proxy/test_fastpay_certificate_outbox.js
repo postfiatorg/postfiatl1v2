@@ -115,5 +115,35 @@ fs.writeFileSync(legacyFile, `${JSON.stringify({
 const migrated = new FastpayCertificateOutbox(legacyFile);
 assert.strictEqual(migrated.pending().length, 1);
 assert.strictEqual(JSON.parse(fs.readFileSync(legacyFile, 'utf8')).schema, SCHEMA);
-fs.rmSync(dir, { recursive: true, force: true });
-console.log('PASS FastPay certificate outbox is bounded, durable, conflict-safe, and replayable');
+
+async function testGroupedWrites() {
+  const file = path.join(dir, 'grouped.json');
+  const outbox = new FastpayCertificateOutbox(file);
+  outbox.enqueue({ certificate_id: 'grouped', method: 'owned_apply_v3',
+    request: { ...request, method: 'owned_apply_v3' } });
+  const persist = outbox.persist.bind(outbox);
+  let writes = 0;
+  outbox.persist = () => {
+    writes++;
+    if (writes === 1) throw new Error('simulated disk error');
+    persist();
+  };
+  const submit = () => ['a', 'b', 'c', 'd', 'e'].map(validator_id =>
+    outbox.markAppliedTogether('grouped', validator_id, { ...signedAck, validator_id }));
+  const failed = submit();
+  assert.deepStrictEqual(outbox.pendingRecord('grouped').applied_validators, []);
+  await Promise.all(failed.map(p => assert.rejects(p, /simulated disk error/)));
+  assert.deepStrictEqual(outbox.pendingRecord('grouped').applied_validators, []);
+  assert.equal(writes, 1);
+  await Promise.all(submit());
+  assert.equal(writes, 2);
+  const stored = new FastpayCertificateOutbox(file).pendingRecord('grouped');
+  assert.deepStrictEqual(stored.apply_acknowledgements.map(a => a.validator_id), ['a', 'b', 'c', 'd', 'e']);
+}
+
+testGroupedWrites().then(() => {
+  console.log('PASS FastPay certificate outbox is bounded, durable, conflict-safe, and replayable');
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
