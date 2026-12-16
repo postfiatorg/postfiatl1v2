@@ -139,3 +139,6 @@ year = 2014
 kind = "paper"
 venue = "IEEE S&P '14 / ePrint 2014/349"
 note = "Foundational note-commitment and nullifier-set shielded ledger construction."
+
+[[docs]]
+path = "docs/specs/fee-schedule-v1.md"

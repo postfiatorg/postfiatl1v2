@@ -19,6 +19,9 @@ keywords = []   # source files that name one of these belong to this component
 path = "docs/specs/account-key-rotation-boundary.md"
 
 [[docs]]
+path = "docs/specs/fee-schedule-v1.md"
+
+[[docs]]
 path = "docs/research/ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md"
 
 [[proofs]]
@@ -339,3 +342,32 @@ year = 2024
 kind = "spec"
 venue = "Sui Docs"
 note = "Reference separation between single-owner objects (fast path) and shared objects (ordered consensus)."
+
+[[proofs]]
+package = "formal/lean/fee-schedule-v1"
+covers = "docs/specs/fee-schedule-v1.md (normative v1 integer fee arithmetic, activation-height replay preservation, zero-fee DoS elimination, CPU work-ratio coverage, invalid-proof fee burn, pre-verification admission order, and unified 4,000-unit per-block proof compute budget with 3,000-unit discretionary sub-cap)"
+
+[[proofs.rules_out]]
+says = "No open paying transaction family can run for zero fee once fee-schedule-v1 activates."
+detail = "Every paying family including native Orchard, AssetOrchard swap/egress/primary, SP1 Groth16 asset operations, FastSwap, FastPay v3, and PQ Binius requires at least BASE_TX_FEE_ATOMS >= 1."
+theorems = ["FeeScheduleV1.v1_fee_strictly_positive_all_paying_families", "FeeScheduleV1.v1_proof_fee_covers_cpu_work"]
+
+[[proofs.rules_out]]
+says = "Historical blocks before activation cannot diverge during archive replay, and governance cannot postpone activation."
+detail = "Effective activation takes the earliest positive height min(genesis, governance); below activation or when unset, exact legacy fees apply verbatim."
+theorems = ["FeeScheduleV1.effective_activation_one_way_earliest", "FeeScheduleV1.legacy_replay_preserved_before_activation"]
+
+[[proofs.rules_out]]
+says = "Underpaying transactions and over-budget proof blocks are rejected before cryptographic verification, and invalid ZK proofs in blocks still burn fees."
+detail = "Admission rejects insufficient fees or proof-budget overflow before invoking crypto verification, bounds total block proof units to <= 4,000 (reserving >= 1,000 units for SP1 bridge/reserve proofs), and burns full declared fees on invalid proofs without mutating state."
+theorems = ["FeeScheduleV1.v1_preflight_rejects_before_verify", "FeeScheduleV1.v1_block_proof_budget_sound", "FeeScheduleV1.v1_bridge_reserve_slot_preserved", "FeeScheduleV1.v1_fee_burn_conservation", "FeeScheduleV1.v1_invalid_proof_still_burns_fee"]
+
+[[proofs.rules_out]]
+says = "All 16 concrete v1 benchmark floor calculations match the normative equations atom-for-atom."
+detail = "Machine-checked across all 14 benchmarked families plus pruned FastPay variants and verified by the executable conformance binary."
+theorems = ["FeeScheduleV1.v1_params_concrete_floors", "FeeScheduleV1.canonical_vectors_exact", "FeeScheduleV1.v1_fee_deterministic", "FeeScheduleV1.v1_fee_monotone_in_payload"]
+
+[[proofs.not_covered]]
+says = "Rust implementation parity, real Halo2/Groth16/Binius CPU timings, and WAN multi-validator mixed-block latency."
+checked_by = "tests"
+detail = "The Lean model formalizes the specification arithmetic and admission logic; Rust differential conformance tests and 25-validator mixed-block soak benchmarks validate runtime behavior."
