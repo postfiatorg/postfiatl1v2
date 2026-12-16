@@ -636,9 +636,9 @@ pub(super) fn execute(
                 return Ok(reject("orchard_deposit_bad_payload"));
             }
             let tx = &p.funding_transfer;
-            if !ledger
+            if ledger
                 .account(&tx.unsigned.from)
-                .is_some_and(|a| a.sequence.checked_add(1) == Some(tx.unsigned.sequence))
+                .is_none_or(|a| a.sequence.checked_add(1) != Some(tx.unsigned.sequence))
             {
                 return Ok(reject("bad_sequence"));
             }
