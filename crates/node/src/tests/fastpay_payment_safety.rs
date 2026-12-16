@@ -4533,12 +4533,18 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
 
 #[test]
 fn fastpay_votes_price_the_settlement_quorum() {
-    check_fastpay_settlement_fee("transfer", 1);
-    check_fastpay_settlement_fee("unwrap", 0);
-    check_fastpay_settlement_fee("transfer", 8);
+    check_fastpay_settlement_fee("transfer", 1, false);
+    check_fastpay_settlement_fee("unwrap", 0, false);
+    check_fastpay_settlement_fee("transfer", 8, false);
 }
 
-fn check_fastpay_settlement_fee(operation: &str, outputs: usize) {
+#[test]
+fn fastpay_default_quote_covers_multiple_recipients() {
+    check_fastpay_settlement_fee("transfer", 8, true);
+    check_fastpay_settlement_fee("unwrap", 0, true);
+}
+
+fn check_fastpay_settlement_fee(operation: &str, outputs: usize, default_quote: bool) {
     const BALANCE: u64 = 100_000;
     let (data_dir, owner, validators) = fastpay_fee_fixture(6, Some(1), BALANCE);
     let options = || NodeOptions { data_dir: data_dir.clone() };
@@ -4609,13 +4615,14 @@ fn check_fastpay_settlement_fee(operation: &str, outputs: usize) {
         assert!(error.to_string().contains(&format!("minimum {minimum},")), "{error}");
         assert!(crate::consensus_artifacts::load_owned_input_locks_for_test(&data_dir).unwrap().is_empty());
     }
-    let mut certificate = order(minimum);
+    let mut certificate = order(if default_quote { estimate.effective_minimum_fee } else { minimum });
     let signed = certificate.to_string();
     certificate["votes"] = validators.iter().take(quorum).map(|(id, _)| {
         serde_json::from_str::<serde_json::Value>(&sign(options(), &signed, id).unwrap()).unwrap()
     }).collect();
     let json = certificate.to_string();
     assert_eq!(json.len(), sample.to_string().len());
+    assert!(json.len() <= estimate.weight_bytes);
     apply(options(), &json, "validator-0").unwrap();
     std::fs::remove_dir_all(data_dir).unwrap();
 }

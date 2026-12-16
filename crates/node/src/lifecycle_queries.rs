@@ -5827,22 +5827,45 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
             .fastpay_fee_v1_activation_height()
             .is_some_and(|activation| activation > 0 && tip_height >= activation);
 
-    // Conservative upper bound when estimated_weight_bytes is omitted.
-    let weight_bytes = options.estimated_weight_bytes.unwrap_or_else(|| {
-        256_usize
+    let weight_bytes = match options.estimated_weight_bytes {
+        Some(bytes) => bytes,
+        None if v1 => {
+            // Include the owner, full recipient keys and two hex digits per
+            // signature byte. A JSON control character can occupy six bytes.
+            use postfiat_types::{root_accounts, validator_profile};
+            const ORDER_FIELDS: usize = 2_048;
+            const INPUT_BYTES: usize = 160;
+            const OUTPUT_FIELDS: usize = 192;
+            const VOTE_FIELDS: usize = 48;
+            const ESCAPED_ID_BYTES: usize = 6 * validator_profile::MAX_VALIDATOR_ID_BYTES;
+            let (key_bytes, signature_bytes) = if genesis.root_account_hash.is_some() {
+                (
+                    root_accounts::object_key::max_descriptor_bytes() * 2,
+                    root_accounts::EVERYDAY.signature_len() * 2,
+                )
+            } else {
+                (
+                    postfiat_types::MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+                    postfiat_types::MAX_TRANSFER_SIGNATURE_HEX_LEN,
+                )
+            };
+            let vote_bytes = VOTE_FIELDS + ESCAPED_ID_BYTES + 2 * validator_profile::ACTIVE.signature_len();
+            let chain_bytes = serde_json::to_string(&genesis.chain_id).map_err(invalid_data)?.len();
+            [
+                Some(ORDER_FIELDS + chain_bytes + key_bytes + signature_bytes),
+                options.inputs_count.checked_mul(INPUT_BYTES),
+                effective_outputs.checked_mul(OUTPUT_FIELDS + key_bytes),
+                options.memo_bytes.checked_mul(2),
+                (quorum_votes as usize).checked_mul(vote_bytes),
+            ]
+            .into_iter()
+            .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
+            .ok_or_else(|| invalid_data("certificate size overflow"))?
+        }
+        None => 256_usize
             .saturating_add(options.inputs_count.saturating_mul(128))
             .saturating_add(effective_outputs.saturating_mul(160))
-            .saturating_add(options.memo_bytes.saturating_mul(2))
-    });
-    // Under v1 an explicit estimate covers the complete signed certificate.
-    // Otherwise allow room for the owner and each committee vote.
-    let weight_bytes = if v1 && options.estimated_weight_bytes.is_none() {
-        weight_bytes
-            .checked_add(12_000)
-            .and_then(|n| n.checked_add(quorum_votes as usize * 10_000))
-            .ok_or_else(|| invalid_data("certificate size overflow"))?
-    } else {
-        weight_bytes
+            .saturating_add(options.memo_bytes.saturating_mul(2)),
     };
     let (base_fee, byte_fee, new_object_fee, input_fee, vote_fee, state_fee, minimum_fee) = if v1 {
         use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};

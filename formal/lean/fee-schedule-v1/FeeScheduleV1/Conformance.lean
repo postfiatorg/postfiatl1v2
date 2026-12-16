@@ -31,6 +31,7 @@ def canonicalVectors : List FeeVector :=
   , { label := "fastswap_two_quorums", metrics := { benchFastSwap with payloadBytes := 183355 }, expectedFee := 1056, expectedProofUnits := 0 }
   , { label := "fastpay_cert_quorum_17", metrics := { benchFastPayCertPruned with payloadBytes := 178635, quorumVotes := 17 }, expectedFee := 667, expectedProofUnits := 0 }
   , { label := "fastpay_unwrap_quorum_17", metrics := { benchFastPayUnwrapPruned with payloadBytes := 173498, quorumVotes := 17 }, expectedFee := 657, expectedProofUnits := 0 }
+  , { label := "fastpay_eight_outputs", metrics := { benchFastPayCertPruned with payloadBytes := 76238, outputCount := 8 }, expectedFee := 7275, expectedProofUnits := 0 }
   ]
 
 def checkVector (v : FeeVector) : Bool :=

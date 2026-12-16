@@ -127,6 +127,15 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
                 ..unwrap
             },
         ),
+        (
+            "fastpay_eight_outputs",
+            TxMetrics {
+                fastpay_pruning_active: true,
+                payload_bytes: 76_238,
+                output_count: 8,
+                ..cert
+            },
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("rust.trace");
@@ -138,7 +147,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         let units = tx_proof_units_v1(&m).unwrap();
         rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
     }
-    assert_eq!(labels.len(), 19);
+    assert_eq!(labels.len(), 20);
     fs::write(&trace, &rows).unwrap();
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
     let executable = "fee_schedule_v1_check";
@@ -180,5 +189,5 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         fs::write(&trace, mutated).unwrap();
         assert_eq!(check().status.code(), Some(1));
     }
-    println!("fee-schedule-v1 differential oracle passed (19 vectors)");
+    println!("fee-schedule-v1 differential oracle passed (20 vectors)");
 }
