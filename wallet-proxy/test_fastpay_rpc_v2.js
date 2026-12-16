@@ -1,0 +1,111 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { once } = require('node:events');
+const net = require('node:net');
+const tls = require('node:tls');
+const fixture = require('./fixtures/fastpay-transfer');
+const { createClient, encodeFrame, decodeResponse, field, fields } = require('./fastpay-rpc-v2-client');
+const { create } = require('./rpc-routing');
+
+const raw = v => Buffer.from(v, 'hex');
+function responseBody(ack) {
+  const d = ack.domain;
+  const domain = Buffer.concat([field(1, d.schema), field(2, d.chain_id), field(3, raw(d.genesis_hash)),
+    field(4, d.protocol_version), field(5, raw(d.registry_id))]);
+  return Buffer.concat([field(1, ack.schema), field(2, domain), field(3, ack.committee_epoch),
+    field(4, raw(ack.lock_id)), field(5, raw(ack.order_digest)), field(6, raw(ack.certificate_digest)),
+    field(7, raw(ack.terminal_state_digest)), field(8, ack.validator_id), field(9, raw(ack.signature_hex)), field(10, 1)]);
+}
+
+async function main() {
+  const { cert, votes, signed, acks } = await fixture(false);
+  const sign = encodeFrame(1, 1, 'v0', signed);
+  assert.equal(sign[0], 2);
+  assert.equal(sign.readUInt32BE(1), sign.length - 5);
+  assert.equal(sign.subarray(5, 13).toString('hex'), '080110011a027630');
+  assert(sign.length < 8192);
+  const fast = encodeFrame(2, 2, 'v0', cert);
+  assert(fast.length > 16500 && fast.length < 17000);
+  assert(!fast.includes(raw(cert.owner_pubkey_hex)));
+  assert(fast.includes(raw(cert.order.recovery.lock_id)));
+  assert(fast.includes(raw(votes[4].signature_hex)));
+  assert(encodeFrame(3, 3, 'v0', cert).includes(sign.subarray(16)));
+  assert.throws(() => encodeFrame(1, 1, 'v0', { ...signed, owner_signature_hex: 'zz' }));
+  assert.throws(() => decodeResponse(Buffer.from([8, 2]), 1, 1, 'v0', 3309), /id/);
+  assert.throws(() => fields(Buffer.from([10, 3, 1])), /truncated/);
+  const large = await fixture(true, 25);
+  assert.equal(large.quorum, 17);
+  for (const method of [2, 3]) {
+    const frame = encodeFrame(4, method, 'v0', large.cert);
+    assert(frame.length > 65536 && frame.length <= 131077);
+  }
+
+  // Ephemeral loopback credentials only, generated and consumed in memory.
+  const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-keyout', '-', '-out', '-'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const credentials = { cert: pem, key: pem, ca: pem };
+  const codes = [];
+  let miss = true;
+  const server = tls.createServer({ ...credentials, requestCert: true, rejectUnauthorized: true }, socket => {
+    assert(socket.authorized);
+    assert.equal(socket.getProtocol(), 'TLSv1.3');
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < 5 || buf.length < 5 + buf.readUInt32BE(1)) return;
+      const body = fields(buf.subarray(5));
+      const code = Number(body.uint(2));
+      codes.push(code);
+      assert(buf.equals(encodeFrame(body.uint(1), code, 'v0', code === 1 ? signed : cert)));
+      buf = Buffer.alloc(0);
+      const vote = Buffer.concat([field(1, 'v0'), field(2, raw(votes[0].signature_hex))]);
+      const result = code === 1 ? field(4, vote) : code === 2 && miss ? field(2, 3) : field(5, responseBody(acks[0]));
+      const response = Buffer.concat([field(1, body.uint(1)), result]);
+      const header = Buffer.from([2, 0, 0, 0, 0]);
+      header.writeUInt32BE(response.length, 1);
+      socket.write(header.subarray(0, 2));
+      setImmediate(() => socket.write(Buffer.concat([header.subarray(2), response])));
+    });
+  });
+  const legacy = net.createServer(socket => socket.once('data', line => {
+    const request = JSON.parse(line);
+    socket.end(JSON.stringify({ id: request.id, ok: true, result: votes[1] }) + '\n');
+  }));
+  for (const listener of [server, legacy]) {
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+  }
+  const fleet = [{ validatorId: 'v0' }, { validatorId: 'v1' }];
+  const env = { FASTPAY_RPC_V2_FLEET: 'v0=127.0.0.1:' + server.address().port };
+  assert.equal(createClient(fleet, {}), null);
+  assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'unpaired' }));
+  const client = createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'cert',
+    FASTPAY_RPC_V2_KEY_FILE: 'key', FASTPAY_RPC_V2_CA_FILE: 'ca' }, name => credentials[name]);
+  const router = create({ net, fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
+  const send = (validator_id, apply = false) => router.rpcTcpRequest('127.0.0.1', legacy.address().port, {
+    id: 'test', method: apply ? 'owned_apply_v3' : 'owned_sign_v3',
+    params: { validator_id, ...(apply ? { cert_json: JSON.stringify(cert) } : { order_json: JSON.stringify(signed) }) },
+  });
+  try {
+    const untrusted = createClient(fleet, { ...env, FASTPAY_RPC_V2_CA_FILE: 'ca' }, () => pem);
+    await assert.rejects(untrusted.request({ method: 'owned_sign_v3', params: { validator_id: 'v0',
+      order_json: JSON.stringify(signed) } }, 2000));
+    untrusted.close();
+    assert.deepEqual((await send('v0')).result, votes[0]);
+    assert.deepEqual((await send('v1')).result, votes[1]);
+    assert.deepEqual((await send('v0', true)).result, acks[0]);
+    miss = false;
+    assert.deepEqual((await send('v0', true)).result, acks[0]);
+    assert.deepEqual(codes, [1, 2, 3, 2]);
+    console.log('PASS order_not_cached, mixed_v1_v2, mutual_tls_only', sign.length, fast.length);
+  } finally {
+    router.stopUpstreamRpc();
+    legacy.close();
+    server.close();
+  }
+}
+
+main().catch(e => { console.error(e.message?.slice(0, 200)); process.exit(1); });

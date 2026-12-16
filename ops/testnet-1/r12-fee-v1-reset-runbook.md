@@ -374,3 +374,18 @@ then signers. Fence all 25 before any old writer resumes.
   decision. Never silently discard finalized work, rewind signing marks,
   import replica state into a signer or resubmit across domains. A failed
   restore test keeps the host offline. Any retry starts with fresh evidence.
+
+### Optional Gate 3 transport trial
+
+On an approved isolated proxy and then one validator at a time, record
+`./fastpay-tcp-idle.sh check` per host **before** any change. Compare warm
+and idle sends with identical payloads and placement. Run
+`sudo ./fastpay-tcp-idle.sh apply` to set `net.ipv4.tcp_slow_start_after_idle = 0`
+in the current network namespace. The script reads back the setting and
+skips redundant writes. It changes no boot configuration. Monitor retransmits,
+queue growth and signing before proceeding. Restore the original value with
+`sudo ./fastpay-tcp-idle.sh restore "$saved"` and repeat the check after the
+trial or on any regression. Do not infer a transport win from a sysctl read.
+
+Follow [Payment latency v1](../../docs/specs/payment-latency-v1.md) for mixed
+v1/v2 routing, required mutual TLS, rollback and separate CERT and APPLY runs.

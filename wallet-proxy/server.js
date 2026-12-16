@@ -935,7 +935,9 @@ const FASTPAY_CERTIFICATE_FINALITY_ENABLED = parseBooleanEnv('FASTPAY_CERTIFICAT
 const FASTPAY_CERTIFICATE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_CERTIFICATE_RETRY_MS', 2000, 250, 600_000);
 const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_PATH
     || path.join(os.homedir(), '.postfiat', 'wallet-proxy', 'fastpay-certificate-outbox.json');
-const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH);
+const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH, {
+    wal: parseBooleanEnv('FASTPAY_OUTBOX_WAL_ENABLED', false),
+});
 const WALLET_SUBSCRIPTION_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_INTERVAL_MS', 1500, 3_600_000);
 const WALLET_SUBSCRIPTION_MIN_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_MIN_INTERVAL_MS', 750, 3_600_000);
 const WALLET_SUBSCRIPTION_READ_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_READ_TIMEOUT_MS', 5000, 600_000);
@@ -1115,10 +1117,16 @@ Object.assign(walletProxyRuntime, {
     execFile,
     execFileSync,
     spawn,
+    fastpayV2: require('./fastpay-rpc-v2-client').createClient(RPC_FLEET),
+    FASTPAY_CERTIFY_ENABLED: parseBooleanEnv('FASTPAY_CERTIFY_ENABLED', false),
+    PROPOSER_REFRESH_ENABLED: parseBooleanEnv('PROPOSER_REFRESH_ENABLED', false),
     FASTPAY_ROUTE_WARMUP_ENABLED,
     FASTPAY_ROUTE_REFRESH_MS,
     requestHostForOriginCheck,
 });
+if (!FASTPAY_CERTIFICATE_FINALITY_ENABLED && (walletProxyRuntime.fastpayV2 || walletProxyRuntime.FASTPAY_CERTIFY_ENABLED)) {
+    throw new Error('FastPay v2 and durable certification require certificate finality');
+}
 Object.assign(walletProxyRuntime, require('./rpc-routing').create(walletProxyRuntime));
 const { UpstreamRpcConnection,
 FINALITY_UPSTREAM_CHANNEL,
@@ -1164,6 +1172,7 @@ sendWalletNotification,
 sleep,
 startFastpayCertificateRecovery,
 startFastpayRouteWarmup,
+startProposerRefresh,
 startWalletSubscription,
 stopWalletSubscription,
 upstreamEndpointKey,
@@ -2263,17 +2272,37 @@ wss.on('connection', (ws, req) => {
             const timeoutMs = isFinalityMethod(parsed.method)
                 ? FINALITY_TCP_TIMEOUT_MS
                 : TCP_TIMEOUT_MS;
-            const outbound = compactFastpayVoteRequest(parsed);
+            const binaryVote = parsed.method === 'owned_sign_v3'
+                && walletProxyRuntime.fastpayV2?.has(target.endpoint.validatorId) && parsed.params.order_json;
+            const outbound = binaryVote ? parsed : compactFastpayVoteRequest(parsed);
+            const annotateProxyCapabilities = (method, rawLine) => {
+                if (method !== 'owned_recovery_capabilities'
+                    || !walletProxyRuntime.FASTPAY_CERTIFY_ENABLED
+                    || !FASTPAY_CERTIFICATE_FINALITY_ENABLED
+                    || !fastpayCertificateOutbox) {
+                    return rawLine;
+                }
+                try {
+                    const parsedReply = parseJsonWithBigInts(rawLine);
+                    if (parsedReply?.ok === true && parsedReply.result
+                        && typeof parsedReply.result === 'object' && !Array.isArray(parsedReply.result)) {
+                        parsedReply.result = { ...parsedReply.result, durable_enqueue: true };
+                        return stringifyJsonWithBigInts(parsedReply);
+                    }
+                } catch (_) { /* ignore malformed upstream response */ }
+                return rawLine;
+            };
             if (PUBLIC_READ_CACHE_METHODS.has(parsed.method)) {
                 const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => {
                     const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
                     return parseJsonWithBigInts(forwarded.line);
                 }, `${target.endpoint.host}:${target.endpoint.port}`);
-                safeWsSend(ws, addProxyRouteEvent(stringifyJsonWithBigInts(response), target.route));
+                safeWsSend(ws, addProxyRouteEvent(annotateProxyCapabilities(parsed.method, stringifyJsonWithBigInts(response)), target.route));
                 return;
             }
             let line;
             if (isFastpayVote) {
+                const started = performance.now();
                 line = await rpcTcpRequestLine(
                     target.endpoint.host,
                     target.endpoint.port,
@@ -2298,6 +2327,7 @@ wss.on('connection', (ws, req) => {
                         }
                     } catch (_) { /* preserve the original response */ }
                 }
+                target.route.proxy_vote_ms = performance.now() - started;
             } else if (mempoolSubmitKind(parsed.method) !== null) {
                 const channel = isFinalityMethod(parsed.method) ? FINALITY_UPSTREAM_CHANNEL : 'default';
                 const forwarded = await inWalletSubmitOrder(
@@ -2337,7 +2367,7 @@ wss.on('connection', (ws, req) => {
                     }
                 } catch (_) { /* ignore malformed upstream response */ }
             }
-            safeWsSend(ws, addProxyRouteEvent(line, target.route));
+            safeWsSend(ws, addProxyRouteEvent(annotateProxyCapabilities(parsed.method, line), target.route));
         } catch (initialError) {
             // S3.3: Don't leak internal error details — send generic message
             safeWsSend(ws, JSON.stringify({
@@ -2361,6 +2391,7 @@ wss.on('connection', (ws, req) => {
 if (require.main === module) {
     startMutationAdmissionPruner();
     startFastpayRouteWarmup();
+    startProposerRefresh();
     startFastpayCertificateRecovery();
     const navswapStoreLoad = loadNavswapRunStore();
     const navswapIdempotencyStoreLoad = loadNavswapIdempotencyStore();
@@ -2600,6 +2631,7 @@ module.exports = {
     rpcForwardLine,
     rpcTcpRequest,
     startFastpayRouteWarmup,
+    startProposerRefresh,
     startFastpayCertificateRecovery,
     verifyAtomicTemplateResult,
     verifyAtomicTemplateSymmetry,

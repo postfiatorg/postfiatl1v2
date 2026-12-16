@@ -34,3 +34,22 @@ Where timings are available, samples include `substeps_ms` and summaries include
 
 - FastPay sends and withdrawals measure the first signing request through the vote that reaches quorum (five of six here). The proxy agreement check on that reply is **inside** this interval. Parallel checks overlap. Applying runs from the apply request to its reply. The full time also includes local certificate work and acknowledgement checks.
 - For a normal payment, admission is `mempool_submit_ms` and the wait for certification is `certified_round_ms`. The route is the rest of the client wait, including any readiness and local overhead. It is not a measure of network travel alone. A later receipt lookup or missing validator timings leave this breakdown absent.
+
+## Durable FastPay clock
+
+Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
+The runner verifies each vote before counting it. It saves the certificate
+digest, requests durable enqueue, checks the receipt against that digest
+and joins delivery with the identical certificate. On an unavailable apply
+quorum it can rejoin twice at two-second intervals. APPLY includes those
+waits. The proxy continues delivery independently. Leave the option off
+for older proxies. Use a new run directory when changing modes.
+
+`samples.jsonl` records `clocks_ms.CERT` and `clocks_ms.APPLY` from the first
+vote, or `clocks_ms.L1` for ordinary transfers. FastPay `wait_ms` remains
+APPLY. The clock summaries include sample counts, nearest-rank p95 and, for
+a separate 200-sample series, p99. Keep the trace for every APPLY over
+1,000 ms. The client trace includes proxy vote, verification, enqueue,
+durable quorum and grouped ack times when available. Ack time is contained
+in quorum time. A deferred terminal write is timed in the proxy log by
+certificate ID. It can occur after the client has received its result.
