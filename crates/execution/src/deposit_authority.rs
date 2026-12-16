@@ -38,7 +38,7 @@ impl VerifiedDeposit {
         encoded: &[u8],
         height: u64,
         sequence: u64,
-        fee: u64,
+        legacy_fee: Option<u64>,
     ) -> Option<Self> {
         let witness = deposit::DepositWitness::decode(encoded).ok()?;
         let dual = witness.everyday.is_some();
@@ -52,22 +52,25 @@ impl VerifiedDeposit {
         {
             return None;
         }
-        let signed_size = body.len().checked_add(encoded.len())?;
-        let minimum = u64::try_from(signed_size.div_ceil(crate::TRANSFER_FEE_BYTE_QUANTUM))
-            .ok()?
-            .checked_mul(crate::TRANSFER_FEE_PER_QUANTUM)?
-            .checked_add(
-                postfiat_types::root_accounts::ROOT_VERIFY_FEE
-                    + witness.everyday.map_or(0, |s| {
-                        if s.len() == ROOT.signature_len() {
-                            postfiat_types::root_accounts::ROOT_VERIFY_FEE
-                        } else {
-                            1
-                        }
-                    }),
-            )?;
-        if fee < minimum {
-            return None;
+        // V1 has already priced the full primary transaction, including its witness.
+        if let Some(fee) = legacy_fee {
+            let signed_size = body.len().checked_add(encoded.len())?;
+            let minimum = u64::try_from(signed_size.div_ceil(crate::TRANSFER_FEE_BYTE_QUANTUM))
+                .ok()?
+                .checked_mul(crate::TRANSFER_FEE_PER_QUANTUM)?
+                .checked_add(
+                    postfiat_types::root_accounts::ROOT_VERIFY_FEE
+                        + witness.everyday.map_or(0, |s| {
+                            if s.len() == ROOT.signature_len() {
+                                postfiat_types::root_accounts::ROOT_VERIFY_FEE
+                            } else {
+                                1
+                            }
+                        }),
+                )?;
+            if fee < minimum {
+                return None;
+            }
         }
         if let Some(day) = witness.everyday {
             let scheme =
@@ -155,7 +158,7 @@ mod tests {
                 &encoded,
                 h,
                 1,
-                fee,
+                Some(fee),
             )
         };
         assert!(verify(&ledger, 9, body, 500).is_none());

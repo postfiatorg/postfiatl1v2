@@ -1986,16 +1986,39 @@ pub fn migrate_nfts_to_keyed_state_if_needed(
     }
 }
 
+fn check_reserve_nav_floor(
+    operation: &NavReserveSubmitOperation,
+    nav_unit_scale: u128,
+) -> Result<(), (&'static str, String)> {
+    if operation.circulating_supply != 0 {
+        let exact_nav = nav_per_unit_floor_with_unit_scale(
+            operation.verified_net_assets,
+            operation.circulating_supply,
+            nav_unit_scale,
+        )
+        .map_err(|error| ("nav_reserve_nav_floor_mismatch", error))?;
+        if operation.nav_per_unit != exact_nav {
+            return Err((
+                "nav_reserve_nav_floor_mismatch",
+                "provider-neutral reserve packet NAV must equal the exact conservative floor of verified assets over circulating supply"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_asset_operation(
+fn apply_asset_operation<'a>(
     genesis: &Genesis,
-    prior: &LedgerState,
+    prior: &'a LedgerState,
     ledger: &mut LedgerState,
-    transaction: &SignedAssetTransaction,
+    transaction: &'a SignedAssetTransaction,
     block_height: u64,
     compatibility: AssetExecutionRules<'_>,
     orchard_balances: &[AssetOrchardAssetBalance],
     bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
+    reserve_proof: &mut Option<ReserveProof<'a>>,
 ) -> Result<(), (&'static str, String)> {
     let bridge_rules = compatibility;
     let compatibility = compatibility.without_bridge_bindings();
@@ -2869,7 +2892,7 @@ fn apply_asset_operation(
                     "nav reserve packet already exists".to_string(),
                 ));
             }
-            let profile = nav_profile_for_asset(ledger, &nav_asset).cloned();
+            let profile = nav_profile_for_asset(prior, &nav_asset);
             // Registration is issuer-controlled. A genesis route pins the actual
             // profile and cannot be bypassed by switching to a legacy verifier.
             let route = genesis.nav_reserve_route(&operation.asset_id);
@@ -2889,7 +2912,16 @@ fn apply_asset_operation(
             let mut decoded_reserve_public_values = None;
             let mut reserve_overlay_value = 0_u64;
             let mut cutoff_snapshot = None;
-            if let Some(profile) = &profile {
+            if let Some(profile) = profile {
+                let mut check_proof = |kind| {
+                    let proof = ReserveProof { profile, operation, kind };
+                    if compatibility.fee_schedule_v1_active(block_height) {
+                        *reserve_proof = Some(proof);
+                        Ok(())
+                    } else {
+                        proof.verify()
+                    }
+                };
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_MULTI_FETCH
                     && operation.reserve_accounts.is_empty()
                 {
@@ -2934,11 +2966,12 @@ fn apply_asset_operation(
                     }
                 }
                 if profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_GROTH16 && nav_gate.is_some() {
-                    verify_sp1_groth16(
+                    check_proof(NAV_PROFILE_VERIFIER_SP1_GROTH16)?;
+                    validate_aggregate_values(
                         profile,
                         operation.verified_net_assets,
-                        &operation.sp1_proof_bytes,
                         &operation.sp1_public_values,
+                        NavSp1VerifyOptions::strict(),
                     )
                     .map_err(|e| (e.code(), e.message()))?;
                     if operation.source_root
@@ -2974,10 +3007,10 @@ fn apply_asset_operation(
                     } else {
                         operation.verified_net_assets
                     };
-                    let decoded = match verify_sp1_groth16_with_options(
+                    check_proof(NAV_PROFILE_VERIFIER_SP1_GROTH16)?;
+                    let decoded = match validate_aggregate_values(
                         profile,
                         verified_net_assets_for_sp1,
-                        &operation.sp1_proof_bytes,
                         &operation.sp1_public_values,
                         NavSp1VerifyOptions {
                             allow_legacy_cash_omitted_verified_net_assets:
@@ -3009,7 +3042,14 @@ fn apply_asset_operation(
                 if let Some(gate) = nav_gate
                     .filter(|_| profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)
                 {
-                    let (values, snapshot) = nav_overlay::submit(
+                    if operation.sp1_public_values.len() != postfiat_types::NAV_RESERVE_PUBLIC_VALUES_V1_BYTES {
+                        let error = NavSp1VerifyError::PublicValuesDecode;
+                        return Err((error.code(), error.message()));
+                    }
+                    check_proof(NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)?;
+                    let values = decode_nav_v2(&operation.sp1_public_values)
+                        .map_err(|error| (error.code(), error.message()))?;
+                    let (values, snapshot) = nav_overlay::bind_submission(
                         ledger,
                         genesis,
                         &nav_asset,
@@ -3017,6 +3057,7 @@ fn apply_asset_operation(
                         operation,
                         block_height,
                         gate,
+                        values,
                     )?;
                     reserve_overlay_value = snapshot.overlay_value;
                     decoded_reserve_public_values = Some(values);
@@ -3063,27 +3104,13 @@ fn apply_asset_operation(
                             .as_ref()
                             .map_or(0, |value| value.value_nav_units),
                     };
-                    let decoded = verify_nav_reserve_sp1_groth16(
-                        profile,
-                        &context,
-                        &operation.sp1_proof_bytes,
-                        &operation.sp1_public_values,
-                    )
-                    .map_err(|error| (error.code(), error.message()))?;
-                    if operation.circulating_supply != 0 {
-                        let exact_nav = nav_per_unit_floor_with_unit_scale(
-                            operation.verified_net_assets,
-                            operation.circulating_supply,
-                            nav_unit_scale,
-                        )
-                        .map_err(|error| ("nav_reserve_nav_floor_mismatch", error))?;
-                        if operation.nav_per_unit != exact_nav {
-                            return Err((
-                                "nav_reserve_nav_floor_mismatch",
-                                "provider-neutral reserve packet NAV must equal the exact conservative floor of verified assets over circulating supply"
-                                    .to_string(),
-                            ));
-                        }
+                    check_proof(NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1)?;
+                    let decoded = decode_nav_v2(&operation.sp1_public_values)
+                        .map_err(|error| (error.code(), error.message()))?;
+                    validate_nav_reserve_public_values_context(profile, &decoded, &context)
+                        .map_err(|error| (error.code(), error.message()))?;
+                    if !compatibility.fee_schedule_v1_active(block_height) {
+                        check_reserve_nav_floor(operation, nav_unit_scale)?;
                     }
                     reserve_overlay_value = context.subscription_overlay_value;
                     decoded_reserve_public_values = Some(decoded);

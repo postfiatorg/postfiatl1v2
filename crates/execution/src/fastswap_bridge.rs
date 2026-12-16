@@ -505,15 +505,39 @@ pub fn execute_fastlane_deposit_with_compatibility(
             compatibility
         )
     );
+    if compatibility.fee_schedule_v1_active(finalized_height) {
+        let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::Deposit {
+                signed: signed.clone(),
+            },
+        };
+        if crate::fastlane_primary::deposit_floor_v1(&transaction)
+            .is_none_or(|required| signed.deposit.fee_pft < required)
+        {
+            return Err(FastLaneBridgeError::InsufficientFee);
+        }
+    }
+    apply_fastlane_deposit_after_fee_check(
+        ledger,
+        signed,
+        expected_domain,
+        rule,
+        finalized_height,
+        compatibility,
+    )
+}
+
+pub(super) fn apply_fastlane_deposit_after_fee_check(
+    ledger: &mut LedgerState,
+    signed: &SignedFastLaneDepositV1,
+    expected_domain: &postfiat_types::FastSwapChainDomainV1,
+    rule: &FastAssetRuleV1,
+    finalized_height: u64,
+    compatibility: crate::AssetExecutionCompatibility,
+) -> Result<FastLaneDepositReceiptV1, FastLaneBridgeError> {
     let root_accounts_active =
         compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
-    if compatibility.fee_schedule_v1_active(finalized_height)
-        && crate::deposit_floor_v1(serde_json::to_vec(signed), &signed.algorithm_id)
-            .is_none_or(|required| deposit.fee_pft < required)
-    {
-        return Err(FastLaneBridgeError::InsufficientFee);
-    }
     if !crate::everyday_intent_matches(
         deposit.everyday_intent,
         compatibility.deposit_account_hash,
@@ -547,7 +571,8 @@ pub fn execute_fastlane_deposit_with_compatibility(
                 &signed.signature,
                 finalized_height,
                 deposit.sequence,
-                deposit.fee_pft,
+                (!compatibility.fee_schedule_v1_active(finalized_height))
+                    .then_some(deposit.fee_pft),
             )
             .ok_or(FastLaneBridgeError::InvalidSignature)?,
         )

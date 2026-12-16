@@ -48,6 +48,29 @@
         assert_eq!(OFFER_OBJECT_RESERVE, offer.reserve_paid);
         assert_eq!(40, offer.taker_gets_amount_remaining);
 
+        #[cfg(feature = "new-devnet-accounts")]
+        if root_fixture_enabled() {
+            let actor = appointed_fixture::by_address(&owner).unwrap();
+            // The root and everyday sequences can have the same number.
+            let mut quote = create.clone();
+            quote.algorithm_id = postfiat_types::root_accounts::ROOT.algorithm_id().into();
+            quote.unsigned.signature_algorithm_id.clone_from(&quote.algorithm_id);
+            quote.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                epoch: 1,
+                everyday_approval: None,
+            });
+            quote.public_key_hex.clone_from(&actor.root_public);
+            let intent_id = quote.account_intent().unwrap().object_id(b"postfiat.offer.v2").unwrap();
+            assert_ne!(intent_id, created_offer_id);
+            let rules = AssetExecutionCompatibility::strict().with_fee_schedule_v1_activation_height(Some(2));
+            let expansion = |height| {
+                offer_fee_estimate_with_compatibility(&genesis, &ledger, &quote, height, rules)
+                    .state_expansion_fee
+            };
+            assert_eq!(expansion(1), 0);
+            assert_eq!(expansion(2), OFFER_STATE_EXPANSION_FEE);
+        }
+
         let replay = execute_offer_transaction(&genesis, &mut ledger.clone(), &create, 1);
         assert!(!replay.accepted);
         assert_eq!("bad_sequence", replay.code);
@@ -3970,4 +3993,73 @@
             rejected.minimum_fee,
             20 + (serde_json::to_vec(&accept).unwrap().len() as u64).div_ceil(512)
         );
+    }
+
+    #[test]
+    fn fee_schedule_v1_reserve_checks_terms_before_proof_and_meters_only_the_fee_due() {
+        let mut f = ar07_reserve_fixture();
+        let payer = f.ledger.account_mut(&f.operator).unwrap();
+        let mismatch = if let Some(auth) = &mut payer.root_authority {
+            auth.spending.used = 3;
+            auth.spending.limit = Some(40_003);
+            // The qualified proof is bound to the historical genesis.
+            "nav_reserve_genesis_mismatch"
+        } else {
+            payer.public_key_hex = None;
+            "nav_reserve_source_root_mismatch"
+        };
+        let sequence = payer.sequence + 1;
+        let sign = |op| signed_asset_transaction(
+            &f.genesis, &f.operator_key, NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+            40_000, sequence, AssetTransactionOperation::NavReserveSubmit(op),
+        );
+        let mut price = ar07_supply_nav_context_operation(&f);
+        price.nav_per_unit -= 1;
+        let mut context = ar07_supply_nav_context_operation(&f);
+        context.source_root = "11".repeat(48);
+        let mut invalid = ar07_supply_nav_context_operation(&f);
+        let mut values = postfiat_types::NavReservePublicValuesV1::decode(&invalid.sp1_public_values).unwrap();
+        values.pftl_genesis_hash = genesis_hash(&f.genesis);
+        values.nav_asset_id.clone_from(&invalid.asset_id);
+        values.proof_profile_id.clone_from(&invalid.proof_profile);
+        invalid.sp1_public_values = values.encode().unwrap();
+        invalid.sp1_proof_bytes[8] ^= 1;
+        let (price, context, invalid) = (sign(price), sign(context), sign(invalid));
+        for claims in [None, Some(1)] {
+            let rules = fee_claim_rules(claims).with_fee_schedule_v1_activation_height(Some(5));
+            let mut ledger = f.ledger.clone();
+            crate::SP1_VERIFY_CALLS.set(0);
+            for (tx, code) in [(&price, "nav_reserve_nav_floor_mismatch"), (&context, mismatch)] {
+                let skipped = asset_in_block(&f.genesis, &mut ledger, tx, 5, rules);
+                assert_eq!(skipped.code, code);
+                assert_eq!((skipped.fee_charged, skipped.fee_burned), (0, 0));
+                assert_eq!(skipped.minimum_fee, 0);
+                assert_eq!(crate::SP1_VERIFY_CALLS.get(), 0);
+                assert_eq!(ledger, f.ledger);
+            }
+            if !root_fixture_enabled() {
+                let stale = sign(f.operation.clone());
+                let skipped = asset_in_block(&f.genesis, &mut ledger, &stale, 10_005, rules);
+                assert_eq!(skipped.code, "nav_reserve_observation_stale");
+                assert_eq!((skipped.fee_burned, crate::SP1_VERIFY_CALLS.get()), (0, 0));
+                assert_eq!(ledger, f.ledger);
+            }
+            let receipt = asset_in_block(&f.genesis, &mut ledger, &invalid, 5, rules);
+            assert_eq!(receipt.code, "tec_invalid_proof");
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (40_000, 40_000));
+            let mut expected = f.ledger.clone();
+            let payer = expected.account_mut(&f.operator).unwrap();
+            payer.balance -= invalid.unsigned.fee;
+            payer.sequence = sequence;
+            if let Some(auth) = &mut payer.root_authority {
+                auth.spending.used += u128::from(invalid.unsigned.fee);
+                let actual = ledger.account(&f.operator).unwrap().root_authority.as_ref().unwrap();
+                assert_eq!(actual.spending, auth.spending);
+            }
+            assert_eq!(ledger, expected);
+            let replay = asset_in_block(&f.genesis, &mut ledger, &invalid, 5, rules);
+            assert_eq!(replay.fee_burned, 0);
+            assert_eq!(crate::SP1_VERIFY_CALLS.get(), 1);
+            assert_eq!(ledger, expected);
+        }
     }

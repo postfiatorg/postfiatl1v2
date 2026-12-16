@@ -8,11 +8,8 @@ use postfiat_types::{
 use postfiat_types::NAV_SP1_POLICY_HASH_HEX_LEN;
 use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
 
-/// Public values decoded from the SP1 aggregate proof after Groth16 verification.
-///
-/// The verifier binds the proof to the SP1 program vkey stored in the
-/// `sp1-groth16` NAV proof profile, then decodes the aggregate public-values
-/// blob and checks both the valuation-policy hash and `verified_net_assets`.
+/// Decoded aggregate values become authoritative only when the SP1 proof
+/// verifies against the registered program key and the policy and totals match.
 /// The resulting `verified_net_assets` backs the floating-NAV floor invariant:
 /// `verified_net_assets >= circulating_supply * nav_per_unit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +84,29 @@ pub enum NavSp1VerifyError {
     OverlayPolicyInvalid,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SP1_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ReserveProof<'a> {
+    profile: &'a NavProofProfile,
+    operation: &'a NavReserveSubmitOperation,
+    kind: &'static str,
+}
+
+impl ReserveProof<'_> {
+    fn verify(self) -> Result<(), (&'static str, String)> {
+        verify_bounded_sp1_groth16(
+            self.profile,
+            self.kind,
+            &self.operation.sp1_proof_bytes,
+            &self.operation.sp1_public_values,
+        )
+        .map_err(|error| (error.code(), error.message()))
+    }
+}
+
 /// Verify a bounded SP1 Groth16 proof without imposing the NAV aggregate
 /// program's ABI. Dedicated bridge programs decode and bind their own public
 /// values after this cryptographic check.
@@ -141,6 +161,8 @@ pub fn verify_bounded_sp1_groth16_with_config(
     if sp1_public_values.len() as u64 > max_public_values_bytes {
         return Err(NavSp1VerifyError::PublicValuesTooLarge);
     }
+    #[cfg(test)]
+    SP1_VERIFY_CALLS.set(SP1_VERIFY_CALLS.get() + 1);
     Groth16Verifier::verify(
         sp1_proof_bytes,
         sp1_public_values,
@@ -231,9 +253,8 @@ impl NavSp1VerifyError {
     }
 }
 
-/// Validate the provider-neutral reserve ABI after proof verification. Kept as
-/// a separate function so every context and arithmetic binding can be tested
-/// without manufacturing a Groth16 proof for each negative case.
+/// Check the statement against the reserve profile and the inclusion height.
+/// This does not authenticate the supplied values.
 fn validate_nav_statement(
     profile: &NavProofProfile,
     values: &NavReservePublicValuesV1,
@@ -422,7 +443,7 @@ pub fn verify_nav_reserve_sp1_groth16(
 
 /// Verify a NAV reserve packet against an SP1 Groth16 aggregate proof.
 ///
-/// This is the consensus entry point for `sp1-groth16` NAV profiles. It rejects
+/// This standalone verifier for `sp1-groth16` NAV profiles rejects
 /// missing or oversized proof material before invoking the SP1 Groth16 verifier,
 /// verifies the proof against the profile's SP1 program vkey and the SP1
 /// verifier crate's Groth16 verifying key, then decodes the aggregate
@@ -456,37 +477,21 @@ pub fn verify_sp1_groth16_with_options(
     sp1_public_values: &[u8],
     options: NavSp1VerifyOptions,
 ) -> Result<DecodedSp1PublicValues, NavSp1VerifyError> {
-    if profile.verifier_kind != NAV_PROFILE_VERIFIER_SP1_GROTH16 {
-        return Err(NavSp1VerifyError::Groth16Invalid);
-    }
-    if sp1_proof_bytes.is_empty() || sp1_public_values.is_empty() {
-        return Err(NavSp1VerifyError::MissingProof);
-    }
-    let max_proof_bytes = if profile.max_proof_bytes == 0 {
-        DEFAULT_MAX_NAV_SP1_PROOF_BYTES
-    } else {
-        profile.max_proof_bytes
-    };
-    let max_public_values_bytes = if profile.max_public_values_bytes == 0 {
-        DEFAULT_MAX_NAV_SP1_PUBLIC_VALUES_BYTES
-    } else {
-        profile.max_public_values_bytes
-    };
-    if sp1_proof_bytes.len() as u64 > max_proof_bytes {
-        return Err(NavSp1VerifyError::ProofTooLarge);
-    }
-    if sp1_public_values.len() as u64 > max_public_values_bytes {
-        return Err(NavSp1VerifyError::PublicValuesTooLarge);
-    }
-
-    Groth16Verifier::verify(
+    verify_bounded_sp1_groth16(
+        profile,
+        NAV_PROFILE_VERIFIER_SP1_GROTH16,
         sp1_proof_bytes,
         sp1_public_values,
-        &profile.sp1_program_vkey,
-        &GROTH16_VK_BYTES,
-    )
-    .map_err(|_| NavSp1VerifyError::Groth16Invalid)?;
+    )?;
+    validate_aggregate_values(profile, verified_net_assets, sp1_public_values, options)
+}
 
+fn validate_aggregate_values(
+    profile: &NavProofProfile,
+    verified_net_assets: u64,
+    sp1_public_values: &[u8],
+    options: NavSp1VerifyOptions,
+) -> Result<DecodedSp1PublicValues, NavSp1VerifyError> {
     let decoded = decode_aggregate_v2_totals(sp1_public_values)?;
     let matches_cash_included = decoded.verified_net_assets == verified_net_assets;
     let matches_legacy_cash_omitted = options.allow_legacy_cash_omitted_verified_net_assets

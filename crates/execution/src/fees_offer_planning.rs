@@ -318,11 +318,12 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
 ) -> u64 {
     let compatibility = compatibility.without_bridge_bindings();
     let base = asset_transaction_state_expansion_fee(ledger, transaction);
-    let base = if compatibility.fee_schedule_v1_active(block_height)
-        && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
+    let v1 = compatibility.fee_schedule_v1_active(block_height);
+    let base = if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
         base.min(TRUSTLINE_STATE_EXPANSION_FEE)
     } else { base };
-    if !compatibility.asset_gate_v1_active(block_height) {
+    let gate = compatibility.asset_gate_v1_active(block_height);
+    if !gate && !v1 {
         return base;
     }
     let extra = match &transaction.unsigned.operation {
@@ -343,7 +344,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::NavMintAtNav(operation)
-            if operation.to != operation.issuer
+            if gate && operation.to != operation.issuer
                 && ledger
                     .trustline_for_account_asset(&operation.to, &operation.asset_id)
                     .is_none() =>
@@ -351,7 +352,7 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
             TRUSTLINE_STATE_EXPANSION_FEE
         }
         AssetTransactionOperation::BridgeHoldClaim(operation)
-            if ledger
+            if gate && ledger
                 .trustline_for_account_asset(&operation.recipient, &operation.asset_id)
                 .is_none() =>
         {
@@ -611,6 +612,17 @@ fn signed_grid_units(
     .map_err(|code| (code, "offer must use whole base lots and exact quote ticks per lot".into()))
 }
 
+fn offer_creation_id(
+    transaction: &SignedOfferTransaction,
+    operation: &OfferCreateOperation,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) -> Result<String, String> {
+    match intent {
+        Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+        None => offer_id(&transaction.unsigned.chain_id, &operation.owner, transaction.unsigned.sequence),
+    }
+}
+
 pub fn offer_fee_estimate_with_compatibility(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -622,8 +634,11 @@ pub fn offer_fee_estimate_with_compatibility(
     if let OfferTransactionOperation::OfferCreate(op) = &transaction.unsigned.operation {
         rules.grid = compatibility.offer_grid(op, block_height);
     }
-    let mut estimate = offer_fee_estimate(ledger, transaction, block_height, rules);
-    if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
+    let v1 = compatibility.fee_schedule_v1_for_genesis(genesis, block_height);
+    let mut estimate = offer_fee_estimate(
+        ledger, transaction, block_height, rules, v1.then_some(&compatibility),
+    );
+    if v1 {
         // Keep the planner’s cross-cost estimate. The v1 floor only prices creation.
         estimate.minimum_fee = signed_fee_v1(serde_json::to_vec(transaction),
             TxFamily::TransparentTransfer, &transaction.algorithm_id,
@@ -638,22 +653,21 @@ fn offer_fee_estimate(
     transaction: &SignedOfferTransaction,
     block_height: u64,
     rules: DexMatchRules,
+    v1_rules: Option<&AssetExecutionRules<'_>>,
 ) -> OfferFeeEstimate {
     let (estimated_cross_count, will_create_residual_offer, state_expansion_fee) =
         match &transaction.unsigned.operation {
             OfferTransactionOperation::OfferCreate(operation) => {
-                // Fee planning has historically ignored maker eligibility.
+                // Historical quotes used every maker and the sequence-based offer ID.
+                let gate = v1_rules.is_some_and(|rules| rules.asset_gate_v1_active(block_height));
                 let (cross_count, residual) =
-                    plan_offer_matches(ledger, operation, block_height, false, rules)
+                    plan_offer_matches(ledger, operation, block_height, gate, rules)
                         .map(|(plan, _)| (plan.fills.len(), offer_create_has_residual(&plan)))
                         .unwrap_or((0, true));
+                let intent = v1_rules.and_then(|_| transaction.account_intent());
                 let expansion_fee = if residual
-                    && offer_id(
-                        &transaction.unsigned.chain_id,
-                        &operation.owner,
-                        transaction.unsigned.sequence,
-                    )
-                    .is_ok_and(|id| ledger.offer(&id).is_none())
+                    && offer_creation_id(transaction, operation, intent.as_ref())
+                        .is_ok_and(|id| ledger.offer(&id).is_none())
                 {
                     OFFER_STATE_EXPANSION_FEE
                 } else {
@@ -681,7 +695,7 @@ pub fn offer_transaction_state_expansion_fee(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).state_expansion_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).state_expansion_fee
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -690,7 +704,7 @@ pub fn offer_transaction_estimated_cross_count(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> usize {
-    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).estimated_cross_count
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).estimated_cross_count
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -699,7 +713,7 @@ pub fn offer_transaction_will_create_residual_offer(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> bool {
-    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).will_create_residual_offer
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).will_create_residual_offer
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -708,7 +722,7 @@ pub fn offer_transaction_match_fee(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).match_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).match_fee
 }
 
 /// Legacy fee planning for callers without chain activation information.
@@ -717,7 +731,7 @@ pub fn minimum_offer_transaction_fee_for_ledger(
     transaction: &SignedOfferTransaction,
     block_height: u64,
 ) -> u64 {
-    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default()).minimum_fee
+    offer_fee_estimate(ledger, transaction, block_height, DexMatchRules::default(), None).minimum_fee
 }
 
 fn offer_maker_is_eligible_at_height(
@@ -866,11 +880,8 @@ fn apply_offer_operation(
                 ));
             }
             let intent = transaction.account_intent();
-            let offer_id = match &intent {
-                Some(intent) => intent.object_id(b"postfiat.offer.v2"),
-                None => offer_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
-            }
-            .map_err(|error| ("bad_offer_id", error))?;
+            let offer_id = offer_creation_id(transaction, operation, intent.as_ref())
+                .map_err(|error| ("bad_offer_id", error))?;
             if ledger.offer(&offer_id).is_some() {
                 return Err((
                     "duplicate_offer",

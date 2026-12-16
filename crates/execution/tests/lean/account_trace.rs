@@ -140,7 +140,7 @@ fn export() {
             witness,
             height,
             sequence,
-            500,
+            Some(500),
         ) {
             verified.commit(ledger.account_mut(&source).unwrap(), height, sequence);
             "ok"
