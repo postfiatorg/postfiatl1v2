@@ -9,7 +9,8 @@ It performs exactly two kinds of network I/O, both reads:
 1. HTTP GET of the wallet API routes endpoint (`postfiat.navcoin.routes.v1`,
    ``--routes-url``, required, no default);
 2. read-only `eth_call` against an Ethereum RPC for the pfUSDC vault's
-   USDC balance, its `totalObligations()` and `paused()`.
+   USDC balance, its `totalObligations()` and `paused()`, and for the USDC
+   token's `isBlacklisted(vault)` and `paused()` (an issuer freeze).
 
 It never signs, submits, pauses, proposes or deploys anything.
 
@@ -91,8 +92,12 @@ def selector(signature: str) -> str:
         #   totalObligations() -> 0xfbe1f9eb
         #   paused()           -> 0x5c975abb
         #   balanceOf(address) -> 0x70a08231 (used inline above)
+        # Derived 2026-12-16 as the first 4 bytes of Keccak-256 of the
+        # signature, with a Keccak checked against the three selectors above:
+        #   isBlacklisted(address) -> 0xfe575a87 (USDC FiatToken)
         "totalObligations()": "0x" + "fbe1f9eb",
         "paused()": "0x" + "5c975abb",
+        "isBlacklisted(address)": "0x" + "fe575a87",
     }
     if signature in known:
         return known[signature]
@@ -104,8 +109,26 @@ def balance_of_data(address: str) -> str:
     return "0x70a08231" + address.lower().replace("0x", "").rjust(64, "0")
 
 
+def is_blacklisted_data(address: str) -> str:
+    return (selector("isBlacklisted(address)")
+            + address.lower().replace("0x", "").rjust(64, "0"))
+
+
 def read_uint(result: str) -> int:
     return int(result, 16)
+
+
+def read_bool(result: str) -> bool:
+    # A boolean return is one 32-byte word holding 0 or 1. Anything else (the
+    # empty "0x" of a contract without the function, a short or long answer,
+    # another value) is unreadable: raise, so the run exits 4 instead of
+    # passing a gate on a guessed answer.
+    if len(result) != 66:
+        raise ValueError(f"expected one 32-byte boolean word, got {result!r}")
+    value = int(result, 16)
+    if value not in (0, 1):
+        raise ValueError(f"boolean word holds {value}, not 0 or 1")
+    return value == 1
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +207,12 @@ def check(routes_url: str, eth_rpc: str, config: dict[str, Any],
                                          timeout))
     paused = read_uint(eth_call(eth_rpc, vault, selector("paused()"),
                                 timeout)) == 1
+    # Issuer freeze: the USDC issuer can blacklist any address or pause the
+    # token. Either leaves the vault's balance on chain but unable to move.
+    vault_blacklisted = read_bool(eth_call(eth_rpc, usdc,
+                                           is_blacklisted_data(vault), timeout))
+    usdc_paused = read_bool(eth_call(eth_rpc, usdc, selector("paused()"),
+                                     timeout))
     ethereum = {
         "rpc": eth_rpc,
         "pfusdc_vault": vault,
@@ -235,6 +264,20 @@ def check(routes_url: str, eth_rpc: str, config: dict[str, Any],
         "why": (
             "the vault must hold at least its obligations in physical USDC "
             "and not be paused"
+        ),
+    }
+
+    gates["usdc_issuer_freeze"] = {
+        "pass": not vault_blacklisted and not usdc_paused,
+        "measured": {
+            "usdc_token": usdc,
+            "pfusdc_vault": vault,
+            "vault_blacklisted": vault_blacklisted,
+            "usdc_paused": usdc_paused,
+        },
+        "why": (
+            "the USDC issuer must not have blacklisted the vault or paused "
+            "USDC; either freezes the vault's USDC, so it cannot pay exits"
         ),
     }
 

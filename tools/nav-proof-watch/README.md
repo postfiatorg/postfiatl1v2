@@ -96,7 +96,9 @@ nothing else alarms).
 `exit_capacity.py` measures each route's sell lane and settlement reserve
 (scaled by `settlement_asset_precision`; refused as malformed if absent), the
 pfUSDC vault's USDC balance against `totalObligations()` and its `paused()`
-flag. The pfUSDC-to-USDC lane status is not exposed publicly; the operator
+flag, and whether the USDC issuer has frozen that balance: USDC's
+`isBlacklisted(vault)` and USDC's own `paused()` (gate `usdc_issuer_freeze`;
+an unreadable answer exits 4). The pfUSDC-to-USDC lane status is not exposed publicly; the operator
 supplies it with `--usdc-lane-status`. A failed measured gate gives exit 2 even
 when the lane file is missing; a missing lane file alone gives exit 3.
 

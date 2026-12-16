@@ -273,14 +273,19 @@ class EvaluationTests(unittest.TestCase):
 
 class ExitCapacityTests(unittest.TestCase):
     def fake_eth(self, vault_usdc=76_067_140, obligations=76_067_140,
-                 paused=0):
+                 paused=0, blacklisted=0, usdc_paused=0):
+        usdc = ec.DEFAULT_CONFIG["usdc_token"].lower()
+
         def fake_call(rpc, to, data, timeout=20.0):
             if data.startswith("0x70a08231"):
                 return "0x" + hex(vault_usdc)[2:].rjust(64, "0")
             if data.startswith("0xfbe1f9eb"):
                 return "0x" + hex(obligations)[2:].rjust(64, "0")
+            if data.startswith("0xfe575a87"):
+                return "0x" + hex(blacklisted)[2:].rjust(64, "0")
             if data.startswith("0x5c975abb"):
-                return "0x" + hex(paused)[2:].rjust(64, "0")
+                value = usdc_paused if to.lower() == usdc else paused
+                return "0x" + hex(value)[2:].rjust(64, "0")
             raise AssertionError(f"unexpected call {data}")
         return fake_call
 
@@ -372,6 +377,7 @@ class ExitCapacityTests(unittest.TestCase):
         self.assertEqual(ec.selector("paused()"), "0x5c975abb")
         self.assertEqual(ec.balance_of_data(
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")[:10], "0x70a08231")
+        self.assertEqual(ec.selector("isBlacklisted(address)"), "0xfe575a87")
 
 
 def single(tmp, recorded_ms, *, route="synthetic", epoch=10, observation_ms=None,
@@ -533,6 +539,69 @@ class ExitCapacityGateTests(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()):
             code = ec.main(["--routes-url", URL, "--eth-rpc", "file://eth"])
         self.assertEqual(code, 4)
+
+    @staticmethod
+    def healthy_exit(fake):
+        """Run the CLI on a synthetic exit that verifies unless `fake` says
+        otherwise: open sell lanes with reserve, a live lane, a covered vault."""
+        payload = json.loads(json.dumps(load_fixture()))
+        for route in payload["routes"]:
+            route["state"] = {"buy": True, "sell": True, "state": "Open"}
+            supply = (route.get("source") or {}).get("supply") or {}
+            supply["settlement_reserve_atoms"] = "50000000"
+        lane = {"live_value_enabled": True, "operator_test_only": False,
+                "observed_at_unix_ms": 1794340224000, "source": "synthetic test"}
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(ec, "fetch_routes", return_value=payload), \
+             mock.patch.object(ec, "eth_call", fake), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            lane_path = Path(tmp) / "lane.json"
+            lane_path.write_text(json.dumps(lane), encoding="utf-8")
+            code = ec.main(["--routes-url", URL, "--eth-rpc", "file://eth",
+                            "--usdc-lane-status", str(lane_path)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_blacklisted_vault_fails_issuer_freeze_gate(self):
+        code, out, _ = self.healthy_exit(
+            ExitCapacityTests.fake_eth(None, blacklisted=1))
+        self.assertEqual(code, 2, out)
+        self.assertIn("failed gates: usdc_issuer_freeze", out)
+
+    def test_paused_usdc_token_fails_issuer_freeze_gate(self):
+        code, out, _ = self.healthy_exit(
+            ExitCapacityTests.fake_eth(None, usdc_paused=1))
+        self.assertEqual(code, 2, out)
+        self.assertIn("failed gates: usdc_issuer_freeze", out)
+
+    def test_unreadable_freeze_answer_exits_4(self):
+        healthy = ExitCapacityTests.fake_eth(None)
+
+        def answering(answer):
+            def fake(rpc, to, data, timeout=20.0):
+                if data.startswith("0xfe575a87"):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                return healthy(rpc, to, data, timeout)
+            return fake
+
+        for answer in ("0x", "0x" + "0" * 62, "0x" + "0" * 63 + "2",
+                       ValueError("eth_call error: execution reverted")):
+            with self.subTest(answer=answer):
+                code, out, err = self.healthy_exit(answering(answer))
+                self.assertEqual(code, 4, out + err)
+                self.assertIn("read failed", err)
+                self.assertNotIn("buyer exit VERIFIED", out)
+
+    def test_unfrozen_vault_passes_issuer_freeze_gate(self):
+        code, out, _ = self.healthy_exit(ExitCapacityTests.fake_eth(None))
+        self.assertEqual(code, 0, out)
+        verdict = json.loads(out[:out.rindex("\nVERDICT")])
+        gate = verdict["gates"]["usdc_issuer_freeze"]
+        self.assertTrue(gate["pass"])
+        self.assertFalse(gate["measured"]["vault_blacklisted"])
+        self.assertFalse(gate["measured"]["usdc_paused"])
 
 
 class LogIntegrityTests(unittest.TestCase):
