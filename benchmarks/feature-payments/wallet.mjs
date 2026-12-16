@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 import { appointmentId, transferId, depositId } from './ids.mjs';
@@ -10,6 +11,7 @@ const DEPOSIT_FEE = 1000;
 const DEPOSIT_HEIGHTS = 100;
 const CONSENT_BYTES = 4627;
 const PFT = 'PFT';
+const VOTE_ROUTE_RETRY_MS = 1500;
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const bytes = value => Array.from(Buffer.from(value, 'hex'));
 
@@ -150,7 +152,7 @@ export async function quoteFast(ctx, unwrap, inputs, quorum) {
   return { fee, weight };
 }
 
-export async function fast(ctx, unwrap, a, owned, recipient) {
+export async function fast(ctx, unwrap, a, owned, recipient, resume) {
   const { call, wallets, domain, validators, budget, amount: payment } = ctx;
   const index = unwrap ? 1 : 0;
   const w = wallets[index];
@@ -170,20 +172,22 @@ export async function fast(ctx, unwrap, a, owned, recipient) {
   check(total > fee + (unwrap ? 0 : payment), 'Insufficient FastPay objects');
   const amount = unwrap ? total - fee : payment;
   budget(fee, amount);
-  const start = natural(c.current_height);
+  const start = natural(resume?.valid_from_height ?? c.current_height);
   const expires = start + natural(c.policy.max_validity_blocks);
+  check(c.current_height <= expires, 'FastPay vote window expired');
   const order = {
     domain: c.domain,
     recovery: { schema: 'postfiat-fastpay-order-recovery-v1', owner_key_epoch: a.epoch,
       committee_epoch: c.committee_epoch, lock_id: '00'.repeat(48), valid_from_height: start,
       expires_at_height: expires, recovery_closes_at_height: expires + natural(c.policy.max_recovery_blocks) },
-    inputs, fee, nonce: Date.now() * 1000,
+    inputs, fee, nonce: resume?.nonce ?? Date.now() * 1000,
     ...(unwrap ? { to_address: w.address, amount, asset: PFT } : { outputs: [
       { owner_pubkey_hex: wallets[1].publicKey, value: amount, asset: PFT },
       { owner_pubkey_hex: w.publicKey, value: total - amount - fee, asset: PFT },
     ] }),
   };
   const id = wasm['wallet_fastpay_' + operation + '_lock_id'](JSON.stringify(order));
+  check(!resume || id === resume.id, 'FastPay order changed during recovery');
   order.recovery.lock_id = id;
   const signed = w.sign(a.epoch, 'fastpay-' + operation, order);
   return { id, amount, fee, quorum, members, operation, weight, signed,
@@ -195,13 +199,26 @@ export async function certify(call, plan, save) {
   const { operation, signed, members, quorum, id } = plan;
   const prefix = operation === 'unwrap' ? 'owned_unwrap_' : 'owned_';
   const order_json = JSON.stringify(signed);
+  async function voteFor(validator_id) {
+    const method = prefix + 'sign_v3';
+    const params = { validator_id, order_json };
+    try {
+      return await call(method, params);
+    } catch (e) {
+      // A route failure occurs before dispatch. Retry only that vote, with
+      // identical signed bytes. Never retry a certificate application.
+      if (e.code !== 'proxy_fastpay_vote_route_unavailable') throw e;
+      await sleep(VOTE_ROUTE_RETRY_MS);
+      if (votes.length < quorum) return call(method, params);
+    }
+  }
   // Only validator votes for this one payment are concurrent.
   const votes = [];
   await new Promise((resolve, reject) => {
     let remaining = members.size;
     let failure;
     for (const validator_id of members.keys()) {
-      call(prefix + 'sign_v3', { validator_id, order_json }).then(vote => {
+      voteFor(validator_id).then(vote => {
         if (votes.length < quorum && vote.validator_id === validator_id && vote.signature_hex) {
           votes.push({ validator_id, signature_hex: vote.signature_hex });
         }

@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
-import { summary } from './results.mjs';
+import { results, summary } from './results.mjs';
+import { measure } from './measure.mjs';
 import { fast, deposit } from './wallet.mjs';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 
@@ -199,4 +200,51 @@ test('wallet signs deposit, FastPay transfer and withdrawal with the quoted fees
     assert.equal(plan.signed.order.fee, 0);
     assert.equal(plan.amount, unwrap ? 20000 : 2000);
   }
+});
+
+test('restart after FastPay apply requires matching block evidence without another vote', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'payments-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wallets = pair.map(w => ({ address: w.address }));
+  const step = 'fast-payment';
+  const options = { dir, count: 1, step, perCycle: 1, amount: 2000, wrap: 20000,
+    maxFee: 1800, maxTotal: 5000, meta: { validators: 6 } };
+  const { count, amount, wrap, maxFee, maxTotal, meta } = options;
+  const identity = { domain, addresses: wallets.map(w => w.address), count, series: [step],
+    amount, wrap, maxFee, maxTotal };
+  const log = results(dir, identity, meta);
+  const row = { step, id: 'ab'.repeat(48), amount_atoms: amount, fee_atoms: 0, accepted: true,
+    wait_ms: 12, quorum: 5, acknowledgements: 5, terminal_digest: 'cd'.repeat(48),
+    certificate_digest: 'ef'.repeat(48), measured_at: new Date().toISOString() };
+  log.finish(row);
+  const validators = Array.from({ length: 6 }, (_, i) => ({ validator_id: 'validator-' + i }));
+  const registry = 'ab'.repeat(48);
+  const group = { ...domain, registry_root: registry, quorum: 5, committee_epoch: 1,
+    valid_from_height: 1, new_orders_through_height: 100, validators };
+  let reads = 0;
+  async function call(method, params) {
+    if (method === 'owned_recovery_capabilities') return {
+      domain: { ...domain, registry_id: registry }, committee_epoch: 1,
+      validator_count: 6, quorum: 5, current_height: 10,
+    };
+    if (method === 'fastpay_recovery_committee') return { active: true, committee: group };
+    assert.equal(method, 'owned_fence_status');
+    assert.equal(params.lock_id, row.id);
+    reads++;
+    return { answers: validators.map(({ validator_id }, i) => ({
+      ok: true, validator_id,
+      status: { ...domain, validator_id, lock_id: row.id, signature_hex: 'placeholder',
+        committee_epoch: 1, registry_root: registry, fence_digest: row.terminal_digest,
+        decision: { confirmed: { certificate_digest: i < 2 && reads === 1 ? 'other' : row.certificate_digest } },
+        anchored_at_or_before_height: 10 },
+    })) };
+  }
+  for (let i = 0; i < 2; i++) {
+    const report = JSON.parse(await measure(options, call, wallets, domain, 6));
+    assert.equal(report.wait_ms.p50, 12);
+    assert.equal(report.confirmed, 1);
+    assert.equal(report.note, '');
+  }
+  assert.equal(reads, 2);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'samples.jsonl'))).anchor_height_bound, 10);
 });

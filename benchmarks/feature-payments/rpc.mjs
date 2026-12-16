@@ -121,8 +121,13 @@ export async function connect({ proxy, port, dryRun = false }) {
       const reply = await socket.send({ version: VERSION, id, method, params }, write ? SUBMIT_MS : READ_MS)
         .catch(() => { throw new Failure(method + ' lost its reply'); });
       const code = reply?.error?.code;
-      check(reply?.id === id && reply.ok === true, method + ' failed (' +
-        (/^[a-z][a-z0-9_]{0,62}$/.test(code) ? code : 'unknown') + ')');
+      check(reply?.id === id, 'Unexpected RPC response');
+      if (reply.ok !== true) {
+        const name = /^[a-z][a-z0-9_]{0,62}$/.test(code) ? code : 'unknown';
+        const failure = new Failure(method + ' failed (' + name + ')');
+        failure.code = name;
+        throw failure;
+      }
       return reply.result;
     },
   };

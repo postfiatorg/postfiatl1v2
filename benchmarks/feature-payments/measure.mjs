@@ -94,11 +94,33 @@ async function poll(read) {
   return null;
 }
 
+async function resumeVotes(ctx, pending) {
+  // The digest is flushed before apply. With no digest only votes could
+  // have been requested, and only the identical order may collect more.
+  try {
+    await ctx.call('owned_certificate', { lock_id: pending.id });
+    throw new Failure('Unexpected existing certificate. Stopped.');
+  } catch (e) {
+    if (e.code !== 'owned_certificate_failed') throw e;
+  }
+  const unwrap = pending.step === 'out-of-fastpay';
+  const w = ctx.wallets[unwrap ? 1 : 0];
+  const a = await account(ctx.call, w);
+  const owned = await inventory(ctx.call, w, ctx.domain);
+  const recipient = unwrap ? null : await inventory(ctx.call, ctx.wallets[1], ctx.domain);
+  const plan = await fast(ctx, unwrap, a, owned, recipient, pending);
+  check(plan.fee === pending.fee_atoms && plan.amount === pending.amount_atoms,
+    'FastPay cost changed during recovery');
+  return plan;
+}
+
 async function settle(ctx, log, plan) {
   const p = log.state.pending;
   let start;
   let outcome = p.outcome;
   let error;
+  const resumed = !plan;
+  if (resumed && p.quorum && p.nonce && !p.certificate_digest) plan = await resumeVotes(ctx, p);
   if (plan) {
     start = performance.now();
     try {
@@ -117,10 +139,10 @@ async function settle(ctx, log, plan) {
       error ??= e;
     }
     if (!outcome) throw new Failure((error instanceof Failure ? error.message + '. ' : '') +
-      'Unresolved ' + p.step + '. Rerun with the same output directory for lookup only.');
+      'Unresolved ' + p.step + '. Resume with the same output directory.');
   }
   if (!p.outcome) {
-    const timed = start != null && (!p.quorum || outcome.acknowledgements);
+    const timed = !resumed && (!p.quorum || outcome.acknowledgements);
     p.wait_ms = timed && outcome.accepted ? elapsed(start) : null;
     p.outcome = outcome;
     log.save();
@@ -128,8 +150,8 @@ async function settle(ctx, log, plan) {
   if (outcome.accepted) {
     check(await poll(() => visible(ctx, p.expected)), 'Confirmed, waiting for matching balances. Resume this run.');
   }
-  const { expected, outcome: saved, ...row } = p;
-  log.finish({ ...row, ...saved, balance_visible_ms: start != null && outcome.accepted ? elapsed(start) : null });
+  const { expected, nonce, valid_from_height, outcome: saved, ...row } = p;
+  log.finish({ ...row, ...saved, balance_visible_ms: !resumed && outcome.accepted ? elapsed(start) : null });
   check(outcome.accepted, 'Payment refused by execution. Stopped.');
 }
 
@@ -141,6 +163,7 @@ async function perform(ctx, step, plan, setup = false) {
   const { log } = ctx;
   if (log.samples.length) await sleep(ctx.gap);
   log.state.pending = { step, setup, id: plan.id, amount_atoms: plan.amount, fee_atoms: plan.fee,
+    nonce: plan.signed?.order.nonce, valid_from_height: plan.signed?.order.recovery.valid_from_height,
     measured_at: new Date().toISOString(), quorum: plan.quorum, expected: plan.expected };
   log.save();
   await settle(ctx, log, plan);

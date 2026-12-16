@@ -20,7 +20,7 @@ benchmarks/feature-payments/run --proxy "$PROXY_URL" \
 
 ## Restart and results
 
-Use a fresh output directory for a new run. Resume with the same directory, wallets, network, limits and series. Keep all files together. The runner saves the transaction ID or FastPay lock before sending and saves the certificate digest before apply. A lost reply triggers lookup. An unresolved ID, missing quorum or balance mismatch stops progress without resubmitting. A vote interrupted before a certificate exists may require independent recovery. An explicit negative receipt stops the series.
+Use a fresh output directory for a new run. Resume with the same directory, wallets, network, limits and series. Keep all files together. The runner saves the transaction ID or FastPay lock before sending and saves the certificate digest before apply. A lost reply triggers lookup. An unresolved ID, missing quorum or balance mismatch stops progress without resubmitting. Before apply, an interrupted vote can resume only for the identical lock ID after checking for an existing certificate. An expired order needs independent recovery. An explicit negative receipt stops the series.
 
 `measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
 
