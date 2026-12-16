@@ -161,7 +161,9 @@ pub(super) fn governance(
     if crate::fee_schedule_v1::active(genesis, governance, height) {
         crate::fee_schedule_v1::governance_gate(batch).map_err(crate::invalid_data)?;
         crate::account_block_budget::check_v1(
-            genesis, effects, crate::fee_schedule_v1::governance_signature_work(batch),
+            genesis,
+            effects,
+            crate::fee_schedule_v1::governance_signature_work(batch),
         )?;
     }
     let root_payer = batch

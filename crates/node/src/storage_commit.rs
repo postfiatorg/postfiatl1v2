@@ -958,7 +958,13 @@ pub(super) fn build_signed_transfer_for_key(
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
     build_transfer_at_schedule(
-        genesis, ledger, key_file, to, amount, sequence, None,
+        genesis,
+        ledger,
+        key_file,
+        to,
+        amount,
+        sequence,
+        None,
         fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1),
     )
 }

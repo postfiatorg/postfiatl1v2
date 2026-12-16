@@ -757,7 +757,9 @@ pub(super) fn apply_with_pricing(
         Some(postfiat_execution::pq_proof_quota::check_pq_fee_at_height(
             genesis, governance, payment, height, pricing,
         )?)
-    } else { None };
+    } else {
+        None
+    };
     let (next, receipt) =
         pq_pool_state::prepare_pair_for_class(pool, payment, chain, height, class, quota)?;
     let pair = next.pending.back().ok_or("pq_missing_pair")?;

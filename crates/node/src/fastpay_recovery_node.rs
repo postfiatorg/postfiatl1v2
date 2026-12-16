@@ -304,8 +304,12 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         ledger,
         genesis: genesis.clone(),
         fastpay_fee_v1_activation_height: governance.fastpay_fee_v1_activation_height(),
-        fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(genesis, governance),
-        fastpay_pruning_v1_activation_height: postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        fee_schedule_v1_activation_height: postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ),
+        fastpay_pruning_v1_activation_height: postfiat_types::fastpay_pruning_v1_activation_height(
+            genesis, governance,
+        ),
         base_pending_unanchored_count,
     };
 

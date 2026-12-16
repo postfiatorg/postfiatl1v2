@@ -628,9 +628,11 @@ mod tests {
         let mut genesis = Genesis::new("pq-test");
         genesis.fee_schedule_v1_activation_height = Some(5);
         let gov = GovernanceState::new(1);
-        let original = PqPayment::from_bytes(include_bytes!(
-            "../../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin"
-        ).to_vec()).unwrap();
+        let original = PqPayment::from_bytes(
+            include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin")
+                .to_vec(),
+        )
+        .unwrap();
         let (terms, signature, inner) = original.parts().unwrap();
         let minimum = 4_508 + (original.bytes().len() as u64).div_ceil(512);
         let check = |fee: u64, height| {
@@ -649,7 +651,10 @@ mod tests {
         assert_eq!(pq_minimum_v1(Mode::Shield, 9, None, 513), Ok(4_510));
         let mut state = PqPricingState::initial(1);
         state.current_multiplier_bps = 160_000;
-        assert_eq!(pq_minimum_v1(Mode::Internal, 9, Some(&state), 512), Ok(72_009));
+        assert_eq!(
+            pq_minimum_v1(Mode::Internal, 9, Some(&state), 512),
+            Ok(72_009)
+        );
         assert_eq!(pq_minimum_v1(Mode::Exit, 9, Some(&state), 512), Ok(9_009));
     }
 

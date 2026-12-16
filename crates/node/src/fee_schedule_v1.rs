@@ -10,6 +10,8 @@ use postfiat_types::{
 };
 use std::sync::{LazyLock, Mutex};
 
+const ORCHARD_RELAYER_FEE_SIGNING_CONTEXT: &[u8] = b"postfiat.orchard_relayer_fee.v1";
+
 pub(super) static ADMISSION: LazyLock<Mutex<postfiat_mempool_dag::ProofAdmission>> =
     LazyLock::new(Default::default);
 
@@ -237,8 +239,14 @@ pub fn sign_orchard_relayer_fee(
         fee.relayer_fee_pft = floor;
     }
     let bytes = orchard_relayer_signing_bytes(chain, &candidate)?;
-    let sig = ml_dsa_65_sign(private_key, &bytes).map_err(invalid_data)?;
-    if !ml_dsa_65_verify(public_key, &bytes, &sig) {
+    let sig = ml_dsa_65_sign_with_context(private_key, &bytes, ORCHARD_RELAYER_FEE_SIGNING_CONTEXT)
+        .map_err(invalid_data)?;
+    if !ml_dsa_65_verify_with_context(
+        public_key,
+        &bytes,
+        &sig,
+        ORCHARD_RELAYER_FEE_SIGNING_CONTEXT,
+    ) {
         return Err(invalid_data("relayer key mismatch"));
     }
     let fee = relayer_slot(&mut candidate).unwrap().as_mut().unwrap();
@@ -361,7 +369,12 @@ pub(super) fn authorize(
         orchard_relayer_signing_bytes(&g.chain_id, action).map_err(|_| "invalid_relayer")?;
     // Reserve the entire Stage 4 cost even if the first signature fails.
     budget.charge_signatures(relayed_signature_work(action))?;
-    if !ml_dsa_65_verify(&key, &bytes, &signature) {
+    if !ml_dsa_65_verify_with_context(
+        &key,
+        &bytes,
+        &signature,
+        ORCHARD_RELAYER_FEE_SIGNING_CONTEXT,
+    ) {
         return Err("bad_signature");
     }
     payer.sequence = fee.sequence;

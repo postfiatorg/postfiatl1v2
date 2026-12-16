@@ -368,11 +368,7 @@ fn execute_transparent_batch_with_limits_inner(
             &mut staged,
             shielded,
             &confirmations,
-            crate::block_replay_wallet::FastPayFenceRules::at(
-                genesis,
-                governance,
-                block_height,
-            ),
+            crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, block_height),
             block_height,
         )?);
         while inputs
@@ -1021,9 +1017,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance<'g>(
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
         )
-        .with_fee_schedule_v1_activation_height(
-            postfiat_types::fee_schedule_v1_activation_height(genesis, governance),
-        )
+        .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ))
         .with_fastpay_pruning_v1_activation_height(
             postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         )
@@ -1117,9 +1113,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation<'g>(
         .with_external_lane_export_root_activation_height(
             postfiat_types::external_lane_export_root_activation_height(genesis, governance),
         )
-        .with_fee_schedule_v1_activation_height(
-            postfiat_types::fee_schedule_v1_activation_height(genesis, governance),
-        )
+        .with_fee_schedule_v1_activation_height(postfiat_types::fee_schedule_v1_activation_height(
+            genesis, governance,
+        ))
         .with_fastpay_pruning_v1_activation_height(
             postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
         )
@@ -1235,7 +1231,9 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
     ensure_atomic_swap_batch_allowed(batch, block.header.height, compatibility)?;
-    if genesis.root_account_hash.is_some() || fee_schedule_v1::active(genesis, governance, block.header.height) {
+    if genesis.root_account_hash.is_some()
+        || fee_schedule_v1::active(genesis, governance, block.header.height)
+    {
         return execute_transparent_batch_with_limits(
             genesis,
             governance,
@@ -1929,7 +1927,11 @@ fn governance_relay_minimum(batch: &GovernanceActionBatch, v1: bool) -> Result<u
         let root = SigScheme::SlhDsaRoot.fee();
         let mut work = u128::from(root) * approval.witnesses.len() as u128
             + u128::from(SigScheme::for_algorithm(&fee.scheme, false).fee());
-        for signed in batch.fastswap_bootstraps.iter().flat_map(|b| &b.payload.issuer_approvals) {
+        for signed in batch
+            .fastswap_bootstraps
+            .iter()
+            .flat_map(|b| &b.payload.issuer_approvals)
+        {
             use postfiat_types::FastSwapOwnerAuthority::*;
             work += u128::from(match signed.instruction.authority {
                 Everyday { .. } => SigScheme::for_algorithm(&signed.algorithm_id, false).fee(),
@@ -1941,7 +1943,8 @@ fn governance_relay_minimum(batch: &GovernanceActionBatch, v1: bool) -> Result<u
             governance_work: work.try_into().map_err(|_| "governance work overflow")?,
             amendment_count: batch.amendments.len() as u64,
             ..TxMetrics::new(TxFamily::GovernanceRelayedBatch, length as u64)
-        }).ok_or_else(|| "governance fee overflow".into());
+        })
+        .ok_or_else(|| "governance fee overflow".into());
     }
     let hex_overhead = approval
         .witnesses
@@ -2325,7 +2328,8 @@ pub(super) fn execute_governance_batch_with_replay(
             let receipt = &mut receipts[0];
             receipt.fee_charged = fee.fee;
             receipt.fee_burned = fee.fee;
-            let v1 = genesis.and_then(|g| postfiat_types::fee_schedule_v1_activation_height(g, governance))
+            let v1 = genesis
+                .and_then(|g| postfiat_types::fee_schedule_v1_activation_height(g, governance))
                 .is_some_and(|h| block_height >= h);
             receipt.minimum_fee =
                 governance_relay_minimum(batch, v1).expect("validated governance relay minimum");
@@ -5955,11 +5959,7 @@ fn execute_ordered_shielded_block_inner(
             &mut staged_ledger,
             &staged_pool,
             &group,
-            crate::block_replay_wallet::FastPayFenceRules::at(
-                genesis,
-                governance,
-                height,
-            ),
+            crate::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
             height,
         )?);
         if !range.is_empty() {
@@ -6107,7 +6107,9 @@ fn execute_shielded_batch_actions(
                         class,
                     ) {
                         Ok(receipt) => receipt,
-                        Err(pq_payment_actions::ApplyError::Local(e)) => return Err(invalid_data(e)),
+                        Err(pq_payment_actions::ApplyError::Local(e)) => {
+                            return Err(invalid_data(e))
+                        }
                         Err(pq_payment_actions::ApplyError::Rejected(code)) => Receipt::rejected(
                             shielded_action_rejection_id(&batch.batch_id, index, code),
                             code,
@@ -6157,7 +6159,9 @@ fn execute_shielded_batch_actions(
                             action.memo.clone(),
                             ordered_shielded_mint_creator(&batch.batch_id, index),
                         ) {
-                            Ok(note) => Receipt::accepted(note.note_id, "shielded mint action applied"),
+                            Ok(note) => {
+                                Receipt::accepted(note.note_id, "shielded mint action applied")
+                            }
                             Err(error) => Receipt::rejected(
                                 shielded_action_rejection_id(&batch.batch_id, index, error.code()),
                                 error.code(),
@@ -6228,27 +6232,35 @@ fn execute_shielded_batch_actions(
                         }
                     }
                 }
-                ShieldedAction::OrchardV1(action) => {
-                    execute_orchard_shielded_action(genesis, shielded, &batch.batch_id, index, action)
+                ShieldedAction::OrchardV1(action) => execute_orchard_shielded_action(
+                    genesis,
+                    shielded,
+                    &batch.batch_id,
+                    index,
+                    action,
+                ),
+                ShieldedAction::OrchardWithdrawV1(action) => {
+                    execute_orchard_withdraw_shielded_action(
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        index,
+                        action,
+                    )
                 }
-                ShieldedAction::OrchardWithdrawV1(action) => execute_orchard_withdraw_shielded_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    index,
-                    action,
-                ),
-                ShieldedAction::OrchardDepositV1(action) => execute_orchard_deposit_shielded_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    index,
-                    action,
-                    block_height,
-                    asset_execution_compatibility,
-                ),
+                ShieldedAction::OrchardDepositV1(action) => {
+                    execute_orchard_deposit_shielded_action(
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        index,
+                        action,
+                        block_height,
+                        asset_execution_compatibility,
+                    )
+                }
                 ShieldedAction::ShieldedSwapV1(action) => execute_shielded_swap_action(
                     proof_verified,
                     genesis,
@@ -6297,17 +6309,19 @@ fn execute_shielded_batch_actions(
                         asset_execution_compatibility,
                     )
                 }
-                ShieldedAction::AssetOrchardEgressV1(action) => execute_asset_orchard_egress_action(
-                    genesis,
-                    ledger,
-                    shielded,
-                    &batch.batch_id,
-                    block_height,
-                    index,
-                    action,
-                    &egress_policies,
-                    asset_execution_compatibility,
-                ),
+                ShieldedAction::AssetOrchardEgressV1(action) => {
+                    execute_asset_orchard_egress_action(
+                        genesis,
+                        ledger,
+                        shielded,
+                        &batch.batch_id,
+                        block_height,
+                        index,
+                        action,
+                        &egress_policies,
+                        asset_execution_compatibility,
+                    )
+                }
                 ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
                     execute_asset_orchard_private_egress_action(
                         proof_verified,
@@ -6355,9 +6369,17 @@ fn execute_shielded_batch_actions(
         };
         let receipt = if active {
             fee_schedule_v1::execute(
-                genesis, block_height, asset_execution_compatibility, ledger, shielded,
-                action, &mut budget, class == pq_payment_actions::PqWorkClass::Admission,
-                &batch.batch_id, index, run,
+                genesis,
+                block_height,
+                asset_execution_compatibility,
+                ledger,
+                shielded,
+                action,
+                &mut budget,
+                class == pq_payment_actions::PqWorkClass::Admission,
+                &batch.batch_id,
+                index,
+                run,
             )?
         } else {
             run(ledger, shielded, &mut false)?

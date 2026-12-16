@@ -5819,10 +5819,13 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
                 )
             })
             .ok_or_else(|| invalid_data("missing committee size"))? as u64
-    } else { 0 };
-    let fee_v1_active = v1 || governance
-        .fastpay_fee_v1_activation_height()
-        .is_some_and(|activation| activation > 0 && tip_height >= activation);
+    } else {
+        0
+    };
+    let fee_v1_active = v1
+        || governance
+            .fastpay_fee_v1_activation_height()
+            .is_some_and(|activation| activation > 0 && tip_height >= activation);
 
     // Conservative upper bound when estimated_weight_bytes is omitted.
     let weight_bytes = options.estimated_weight_bytes.unwrap_or_else(|| {

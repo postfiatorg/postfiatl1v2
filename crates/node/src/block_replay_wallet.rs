@@ -2669,11 +2669,7 @@ fn verify_replayed_blocks_observing(
                     Some(probe.restored_effects(
                         &shielded,
                         &reverse,
-                        FastPayFenceRules::at(
-                            genesis,
-                            &governance,
-                            block.header.height,
-                        ),
+                        FastPayFenceRules::at(genesis, &governance, block.header.height),
                     )?)
                 } else {
                     None
@@ -2694,11 +2690,7 @@ fn verify_replayed_blocks_observing(
                 &mut ledger,
                 &shielded,
                 effects,
-                FastPayFenceRules::at(
-                    genesis,
-                    &governance,
-                    block.header.height,
-                ),
+                FastPayFenceRules::at(genesis, &governance, block.header.height),
                 |_effect| {
                     #[cfg(all(test, feature = "keyed-ledger"))]
                     if keyed_probe.is_some() {
@@ -3252,13 +3244,13 @@ pub struct FastPayFenceRules {
 }
 
 impl FastPayFenceRules {
-    pub(crate) fn at(
-        genesis: &Genesis,
-        governance: &GovernanceState,
-        anchor_height: u64,
-    ) -> Self {
-        Self::with_fees(genesis, governance.fastpay_fee_v1_activation_height(),
-            postfiat_execution::FastPayFeeSchedule::resolve(genesis, governance), anchor_height)
+    pub(crate) fn at(genesis: &Genesis, governance: &GovernanceState, anchor_height: u64) -> Self {
+        Self::with_fees(
+            genesis,
+            governance.fastpay_fee_v1_activation_height(),
+            postfiat_execution::FastPayFeeSchedule::resolve(genesis, governance),
+            anchor_height,
+        )
     }
 
     pub(crate) fn with_fees(
@@ -3304,7 +3296,9 @@ pub(super) fn replay_confirmed_fastpay_fence(
             "FastPay confirmed fence omitted its certificate",
         )
     })?;
-    rules.fees.check_certificate(certificate, rules.anchor_height)
+    rules
+        .fees
+        .check_certificate(certificate, rules.anchor_height)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("FastPay fee: {e:?}")))?;
     let policy = ledger.fastpay_recovery_policy.clone().ok_or_else(|| {
         io::Error::new(
@@ -3683,11 +3677,8 @@ fn project_fastpay_block_effects(
     }
     let mut next = ledger.clone();
     rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
-    let activation = FastPayFenceRules::at(
-        &store.read_genesis()?,
-        &store.read_governance()?,
-        height,
-    );
+    let activation =
+        FastPayFenceRules::at(&store.read_genesis()?, &store.read_governance()?, height);
     let local_locks: BTreeSet<_> = local.iter().map(|f| &f.lock_id).collect();
     let mut eligible: Vec<_> = ledger
         .fastpay_version_fences
