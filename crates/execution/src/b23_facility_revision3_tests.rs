@@ -401,6 +401,7 @@ fn b23_rev3_private_redemption_is_explicitly_disabled() {
     let owner = redeem.owner.clone();
     enable_facility(&mut ledger, &mut redeem, &owner);
     let private_redeem = AssetOrchardPrivatePrimaryRedeemActionPayload {
+        relayer: None,
         version: 1,
         schema: "postfiat-asset-orchard-private-primary-redeem-action-v1".to_string(),
         pool_id: "asset-orchard-v1".to_string(),

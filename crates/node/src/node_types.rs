@@ -2569,6 +2569,12 @@ pub struct BridgeMetrics {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transaction_kind: Option<String>,
@@ -2925,6 +2931,20 @@ pub struct FastPayFeeQuoteOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastPayFeeQuoteReport {
+    #[serde(default)]
+    pub quorum_votes: u64,
+    #[serde(default)]
+    pub vote_fee: u64,
+    #[serde(default)]
+    pub state_fee: u64,
+    #[serde(default)]
+    pub estimated: bool,
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub chain_id: String,
     pub block_height: u64,
@@ -3002,6 +3022,12 @@ pub struct AssetBridgeHoldsReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3046,6 +3072,12 @@ pub struct AssetOperationRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscrowFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3111,6 +3143,12 @@ pub struct BookOffersOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,
@@ -3141,6 +3179,12 @@ pub struct NftFeeQuoteReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferFeeQuoteReport {
+    #[serde(default)]
+    pub quote_height: u64,
+    #[serde(default)]
+    pub fee_schedule_v1_active: bool,
+    #[serde(default)]
+    pub effective_minimum_fee: u64,
     pub schema: String,
     pub transaction_kind: String,
     pub chain_id: String,

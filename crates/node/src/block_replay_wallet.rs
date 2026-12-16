@@ -2669,11 +2669,7 @@ fn verify_replayed_blocks_observing(
                     Some(probe.restored_effects(
                         &shielded,
                         &reverse,
-                        FastPayFenceRules::at(
-                            genesis,
-                            governance.fastpay_fee_v1_activation_height(),
-                            block.header.height,
-                        ),
+                        FastPayFenceRules::at(genesis, &governance, block.header.height),
                     )?)
                 } else {
                     None
@@ -2694,11 +2690,7 @@ fn verify_replayed_blocks_observing(
                 &mut ledger,
                 &shielded,
                 effects,
-                FastPayFenceRules::at(
-                    genesis,
-                    governance.fastpay_fee_v1_activation_height(),
-                    block.header.height,
-                ),
+                FastPayFenceRules::at(genesis, &governance, block.header.height),
                 |_effect| {
                     #[cfg(all(test, feature = "keyed-ledger"))]
                     if keyed_probe.is_some() {
@@ -3223,7 +3215,7 @@ fn verify_replayed_blocks_observing(
         &tip_fastpay_effects,
         FastPayFenceRules::at(
             genesis,
-            governance.fastpay_fee_v1_activation_height(),
+            &governance,
             crate::lifecycle_queries::logical_next_height(store, blocks)?,
         ),
     )?;
@@ -3246,17 +3238,31 @@ fn verify_replayed_blocks_observing(
 #[derive(Clone, Copy, Debug)]
 pub struct FastPayFenceRules {
     pub fee_v1_activation_height: Option<u64>,
+    fees: postfiat_execution::FastPayFeeSchedule,
+    anchor_height: u64,
     pub profile: postfiat_types::FastPayProfileRules,
 }
 
 impl FastPayFenceRules {
-    pub(crate) fn at(
+    pub(crate) fn at(genesis: &Genesis, governance: &GovernanceState, anchor_height: u64) -> Self {
+        Self::with_fees(
+            genesis,
+            governance.fastpay_fee_v1_activation_height(),
+            postfiat_execution::FastPayFeeSchedule::resolve(genesis, governance),
+            anchor_height,
+        )
+    }
+
+    pub(crate) fn with_fees(
         genesis: &Genesis,
         fee_v1_activation_height: Option<u64>,
+        fees: postfiat_execution::FastPayFeeSchedule,
         anchor_height: u64,
     ) -> Self {
         Self {
             fee_v1_activation_height,
+            fees,
+            anchor_height,
             profile: genesis.fastpay_profile_rules_at(anchor_height),
         }
     }
@@ -3290,6 +3296,10 @@ pub(super) fn replay_confirmed_fastpay_fence(
             "FastPay confirmed fence omitted its certificate",
         )
     })?;
+    rules
+        .fees
+        .check_certificate(certificate, rules.anchor_height)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("FastPay fee: {e:?}")))?;
     let policy = ledger.fastpay_recovery_policy.clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3592,7 +3602,7 @@ fn execute_engine_pre_state_effects(
         supplied,
         FastPayFenceRules::at(
             &store.read_genesis()?,
-            store.read_governance()?.fastpay_fee_v1_activation_height(),
+            &store.read_governance()?,
             fastpay_recovery_node::fastpay_height(store)?.saturating_add(1),
         ),
     )?;
@@ -3667,11 +3677,8 @@ fn project_fastpay_block_effects(
     }
     let mut next = ledger.clone();
     rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
-    let activation = FastPayFenceRules::at(
-        &store.read_genesis()?,
-        store.read_governance()?.fastpay_fee_v1_activation_height(),
-        height,
-    );
+    let activation =
+        FastPayFenceRules::at(&store.read_genesis()?, &store.read_governance()?, height);
     let local_locks: BTreeSet<_> = local.iter().map(|f| &f.lock_id).collect();
     let mut eligible: Vec<_> = ledger
         .fastpay_version_fences
@@ -3766,7 +3773,7 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
     }
     let fastpay_fee_v1_activation = FastPayFenceRules::at(
         &store.read_genesis()?,
-        store.read_governance()?.fastpay_fee_v1_activation_height(),
+        &store.read_governance()?,
         fastpay_recovery_node::fastpay_height(store)?.saturating_add(1),
     );
     replay_confirmed_fastpay_fences_dependency_ordered(

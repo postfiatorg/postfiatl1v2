@@ -20,6 +20,7 @@ pub enum FastLaneBridgeError {
     SourceKeyMismatch,
     InvalidSequence,
     ZeroAmount,
+    InsufficientFee,
     AssetRuleMismatch,
     AssetRuleInactive,
     AssetDefinitionMismatch,
@@ -507,6 +508,12 @@ pub fn execute_fastlane_deposit_with_compatibility(
     let root_accounts_active =
         compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
+    if compatibility.fee_schedule_v1_active(finalized_height)
+        && crate::deposit_floor_v1(serde_json::to_vec(signed), &signed.algorithm_id)
+            .is_none_or(|required| deposit.fee_pft < required)
+    {
+        return Err(FastLaneBridgeError::InsufficientFee);
+    }
     if !crate::everyday_intent_matches(
         deposit.everyday_intent,
         compatibility.deposit_account_hash,

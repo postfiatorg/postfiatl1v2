@@ -291,6 +291,7 @@ fn reject_split_mixed_and_nonatomic_before_crypto() {
             payment_hex: String::new(),
         },
         ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+            relayer: None,
             swap_json: "{}".into(),
         }),
     ] {

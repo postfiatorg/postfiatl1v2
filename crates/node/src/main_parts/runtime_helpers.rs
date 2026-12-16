@@ -993,7 +993,7 @@ fn print_usage() {
   postfiat-node asset-orchard-note-status [--data-dir PATH] --note-file PATH
   postfiat-node asset-orchard-scan [--data-dir PATH] --note-seed-hex HEX --note-file PATH [--overwrite]
   postfiat-node asset-orchard-swap-create [--data-dir PATH] --input-note-file-a PATH --input-note-file-b PATH --output-note-seed-hex-a HEX --output-note-seed-hex-b HEX --pricing-claim-file PATH --action-file PATH --output-note-file-a PATH --output-note-file-b PATH [--overwrite]
-  postfiat-node asset-orchard-swap-live-round [--data-dir PATH] --topology PATH --input-note-file-a PATH --input-note-file-b PATH --output-note-seed-hex-a HEX --output-note-seed-hex-b HEX --pricing-claim-file PATH --action-file PATH --output-note-file-a PATH --output-note-file-b PATH --batch-file PATH --key-file PATH --artifact-dir PATH [round flags]
+  postfiat-node asset-orchard-swap-live-round [--data-dir PATH] [--relayer-key-file PATH] --topology PATH --input-note-file-a PATH --input-note-file-b PATH --output-note-seed-hex-a HEX --output-note-seed-hex-b HEX --pricing-claim-file PATH --action-file PATH --output-note-file-a PATH --output-note-file-b PATH --batch-file PATH --key-file PATH --artifact-dir PATH [round flags]
   postfiat-node orchard-spend-create [--data-dir PATH] (--key-file PATH | --spending-key-hex HEX) --input-output-index N (--recipient-view-key-file PATH | --recipient-key-file PATH | --recipient-address-raw-hex HEX) --action-file PATH [--amount N] [--change-recipient-view-key-file PATH | --change-recipient-key-file PATH | --change-recipient-address-raw-hex HEX] [--memo-hex HEX] [--fee N] [--overwrite]
   postfiat-node orchard-withdraw-create [--data-dir PATH] (--key-file PATH | --spending-key-hex HEX) --input-output-index N --to ADDRESS --amount N --action-file PATH [--change-recipient-view-key-file PATH | --change-recipient-key-file PATH | --change-recipient-address-raw-hex HEX] [--memo-hex HEX] [--fee N] [--policy-id ID] [--disclosure-hash HEX] [--overwrite]
   postfiat-node orchard-keygen (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH [--overwrite]
@@ -1014,7 +1014,7 @@ fn print_usage() {
   postfiat-node shield-batch-asset-orchard-private-primary-issue [--data-dir PATH] --action-file PATH --batch-file PATH
   postfiat-node shield-batch-asset-orchard-private-primary-redeem [--data-dir PATH] --action-file PATH --batch-file PATH
   postfiat-node shield-batch-orchard-withdraw [--data-dir PATH] --action-file PATH --to ADDRESS --amount N --fee N --batch-file PATH [--policy-id ID] [--disclosure-hash HEX]
-  postfiat-node shield-batch-swap [--data-dir PATH] --swap-file PATH --batch-file PATH
+  postfiat-node shield-batch-swap [--data-dir PATH] [--relayer-key-file PATH] --swap-file PATH --batch-file PATH
   postfiat-node shield-batch-atomic [--data-dir PATH] --source-batch-files PATH[,PATH] --batch-file PATH
   postfiat-node shield-batch-simulate [--data-dir PATH] --batch-file PATH
   postfiat-node shield-batch-conformance [--data-dir PATH] [--prefix-batch-files PATH[,PATH]] --batch-file PATH

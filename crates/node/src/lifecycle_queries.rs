@@ -3194,6 +3194,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     )
     .unwrap_or(u64::MAX);
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
     let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, weight_bytes) =
@@ -3210,9 +3211,25 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
-                    minimum_transfer_fee(&signed),
+                    if v1 {
+                        postfiat_execution::signed_fee_v1(
+                            serde_json::to_vec(&signed),
+                            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                            &signed.algorithm_id,
+                            false,
+                            0,
+                            transfer_state_expansion_fee(&quote_ledger, &signed) > 0,
+                        )
+                        .ok_or_else(|| invalid_data("fee_overflow"))?
+                    } else {
+                        minimum_transfer_fee(&signed)
+                    },
                     transfer_state_expansion_fee(&quote_ledger, &signed),
-                    transfer_weight_bytes(&signed),
+                    if v1 {
+                        serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                    } else {
+                        transfer_weight_bytes(&signed)
+                    },
                 )
             } else {
                 let signed = quote_signed_payment_v2(
@@ -3228,9 +3245,25 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
-                    minimum_payment_v2_fee(&signed),
+                    if v1 {
+                        postfiat_execution::signed_fee_v1(
+                            serde_json::to_vec(&signed),
+                            postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                            &signed.algorithm_id,
+                            false,
+                            0,
+                            payment_v2_state_expansion_fee(&quote_ledger, &signed) > 0,
+                        )
+                        .ok_or_else(|| invalid_data("fee_overflow"))?
+                    } else {
+                        minimum_payment_v2_fee(&signed)
+                    },
                     payment_v2_state_expansion_fee(&quote_ledger, &signed),
-                    payment_v2_weight_bytes(&signed),
+                    if v1 {
+                        serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                    } else {
+                        payment_v2_weight_bytes(&signed)
+                    },
                 )
             };
         let minimum_fee = base_transfer_fee.saturating_add(state_expansion_fee);
@@ -3284,6 +3317,9 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     };
 
     Ok(TransferFeeQuoteReport {
+        quote_height: block_height,
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_fee,
         schema: "postfiat-transfer-fee-quote-v1".to_string(),
         transaction_kind: Some(quote_transaction_kind.to_string()),
         chain_id: genesis.chain_id.clone(),
@@ -3495,6 +3531,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
     let mempool_pending_for_sender = mempool.count(&options.source);
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = crate::storage_commit::quote_asset_for_scheme(
@@ -3512,13 +3549,31 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             block_height,
             asset_execution_compatibility,
         );
-        let minimum_fee = base_asset_fee.saturating_add(state_expansion_fee);
+        let minimum_fee =
+            postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                &quote_ledger,
+                &signed,
+                block_height,
+                asset_execution_compatibility,
+            );
+        if v1 && minimum_fee == u64::MAX {
+            return Err(invalid_data("unsupported or overflowing fee family"));
+        }
+        let base_asset_fee = if v1 {
+            minimum_fee - state_expansion_fee
+        } else {
+            base_asset_fee
+        };
         if fee >= minimum_fee {
             break (
                 base_asset_fee,
                 state_expansion_fee,
                 minimum_fee,
-                asset_transaction_weight_bytes(&signed),
+                if v1 {
+                    serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                } else {
+                    asset_transaction_weight_bytes(&signed)
+                },
             );
         }
         fee = minimum_fee;
@@ -3578,6 +3633,9 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let export_refusal = export_check.flatten();
 
     Ok(AssetFeeQuoteReport {
+        quote_height: block_height,
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_fee,
         schema: "postfiat-asset-fee-quote-v1".to_string(),
         transaction_kind: operation.transaction_kind().to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -3690,6 +3748,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     })?;
     let mempool_pending_for_sender = mempool.count(&options.source);
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
     let (base_escrow_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = quote_signed_escrow_transaction(
@@ -3699,7 +3758,19 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
             sequence,
             operation.clone(),
         )?;
-        let base_escrow_fee = minimum_escrow_transaction_fee(&signed);
+        let base_escrow_fee = if v1 {
+            postfiat_execution::signed_fee_v1(
+                serde_json::to_vec(&signed),
+                postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                &signed.algorithm_id,
+                false,
+                0,
+                false,
+            )
+            .ok_or_else(|| invalid_data("fee_overflow"))?
+        } else {
+            minimum_escrow_transaction_fee(&signed)
+        };
         let state_expansion_fee = escrow_transaction_state_expansion_fee(&quote_ledger, &signed);
         let minimum_fee = base_escrow_fee.saturating_add(state_expansion_fee);
         if fee >= minimum_fee {
@@ -3707,7 +3778,11 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
                 base_escrow_fee,
                 state_expansion_fee,
                 minimum_fee,
-                escrow_transaction_weight_bytes(&signed),
+                if v1 {
+                    serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                } else {
+                    escrow_transaction_weight_bytes(&signed)
+                },
             );
         }
         fee = minimum_fee;
@@ -3737,6 +3812,9 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     };
 
     Ok(EscrowFeeQuoteReport {
+        quote_height: block_height,
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_fee,
         schema: "postfiat-escrow-fee-quote-v1".to_string(),
         transaction_kind: operation.transaction_kind().to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -3826,6 +3904,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
     })?;
     let mempool_pending_for_sender = mempool.count(&options.source);
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
     let (base_nft_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = quote_signed_nft_transaction(
@@ -3835,7 +3914,19 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
             sequence,
             operation.clone(),
         )?;
-        let base_nft_fee = minimum_nft_transaction_fee(&signed);
+        let base_nft_fee = if v1 {
+            postfiat_execution::signed_fee_v1(
+                serde_json::to_vec(&signed),
+                postfiat_execution::nft_fee_family_v1(&signed.unsigned.operation),
+                &signed.algorithm_id,
+                false,
+                0,
+                false,
+            )
+            .ok_or_else(|| invalid_data("fee_overflow"))?
+        } else {
+            minimum_nft_transaction_fee(&signed)
+        };
         let state_expansion_fee = nft_transaction_state_expansion_fee(&quote_ledger, &signed);
         let minimum_fee = base_nft_fee.saturating_add(state_expansion_fee);
         if fee >= minimum_fee {
@@ -3843,7 +3934,11 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
                 base_nft_fee,
                 state_expansion_fee,
                 minimum_fee,
-                nft_transaction_weight_bytes(&signed),
+                if v1 {
+                    serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                } else {
+                    nft_transaction_weight_bytes(&signed)
+                },
             );
         }
         fee = minimum_fee;
@@ -3866,6 +3961,9 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
     };
 
     Ok(NftFeeQuoteReport {
+        quote_height: block_height,
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_fee,
         schema: "postfiat-nft-fee-quote-v1".to_string(),
         transaction_kind: operation.transaction_kind().to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -3988,6 +4086,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
     })?;
     let mempool_pending_for_sender = mempool.count(&options.source);
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
     let mut fee = MIN_TRANSFER_FEE;
     let (
         base_offer_fee,
@@ -4021,13 +4120,21 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
         );
         if fee >= minimum_fee {
             break (
-                base_offer_fee,
-                match_fee,
+                if v1 {
+                    minimum_fee - state_expansion_fee
+                } else {
+                    base_offer_fee
+                },
+                if v1 { 0 } else { match_fee },
                 state_expansion_fee,
                 estimated_cross_count,
                 will_create_residual_offer,
                 minimum_fee,
-                offer_transaction_weight_bytes(&signed),
+                if v1 {
+                    serde_json::to_vec(&signed).map_err(invalid_data)?.len()
+                } else {
+                    offer_transaction_weight_bytes(&signed)
+                },
             );
         }
         fee = minimum_fee;
@@ -4068,6 +4175,9 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
     };
 
     Ok(OfferFeeQuoteReport {
+        quote_height: block_height,
+        fee_schedule_v1_active: v1,
+        effective_minimum_fee: minimum_fee,
         schema: "postfiat-offer-fee-quote-v1".to_string(),
         transaction_kind: operation.transaction_kind().to_string(),
         chain_id: genesis.chain_id.clone(),
@@ -5689,10 +5799,33 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
     let genesis = store.read_genesis()?;
     let governance = store.read_governance()?;
     let ledger = store.read_ledger()?;
-    let tip_height = store.read_chain_tip().map(|tip| tip.height).unwrap_or(0);
-    let fee_v1_active = governance
-        .fastpay_fee_v1_activation_height()
-        .is_some_and(|activation| activation > 0 && tip_height >= activation);
+    let tip_height = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?.height;
+    let quote_height = tip_height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("height overflow"))?;
+    let v1 = fee_schedule_v1::active(&genesis, &governance, quote_height);
+    let quorum_votes = if v1 {
+        ledger
+            .fastpay_recovery_committees
+            .iter()
+            .filter(|c| {
+                c.valid_from_height <= quote_height && quote_height <= c.new_orders_through_height
+            })
+            .max_by_key(|c| c.committee_epoch)
+            .map(|c| c.quorum)
+            .or_else(|| {
+                postfiat_types::FastPayRecoveryCommitteeV1::expected_quorum(
+                    governance.active_validator_count as usize,
+                )
+            })
+            .ok_or_else(|| invalid_data("missing committee size"))? as u64
+    } else {
+        0
+    };
+    let fee_v1_active = v1
+        || governance
+            .fastpay_fee_v1_activation_height()
+            .is_some_and(|activation| activation > 0 && tip_height >= activation);
 
     // Conservative upper bound when estimated_weight_bytes is omitted.
     let weight_bytes = options.estimated_weight_bytes.unwrap_or_else(|| {
@@ -5701,7 +5834,52 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
             .saturating_add(effective_outputs.saturating_mul(160))
             .saturating_add(options.memo_bytes.saturating_mul(2))
     });
-    let (base_fee, byte_fee, new_object_fee, input_fee, minimum_fee) = if fee_v1_active {
+    // Under v1 an explicit estimate covers the complete signed certificate.
+    // Otherwise allow room for the owner and each committee vote.
+    let weight_bytes = if v1 && options.estimated_weight_bytes.is_none() {
+        weight_bytes
+            .checked_add(12_000)
+            .and_then(|n| n.checked_add(quorum_votes as usize * 10_000))
+            .ok_or_else(|| invalid_data("certificate size overflow"))?
+    } else {
+        weight_bytes
+    };
+    let (base_fee, byte_fee, new_object_fee, input_fee, vote_fee, state_fee, minimum_fee) = if v1 {
+        use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};
+        let family = if operation == "unwrap" {
+            TxFamily::FastPayUnwrap
+        } else {
+            TxFamily::FastPayCert
+        };
+        let mut metrics = TxMetrics::new(family, weight_bytes as u64);
+        metrics.input_count = options.inputs_count as u64;
+        metrics.output_count = effective_outputs as u64;
+        metrics.quorum_votes = quorum_votes;
+        metrics.fastpay_pruning_active =
+            postfiat_types::fastpay_pruning_v1_activation_height(&genesis, &governance)
+                .is_some_and(|h| quote_height >= h);
+        let total = minimum_fee_v1(&metrics).ok_or_else(|| invalid_data("fee_overflow"))?;
+        // A successful checked total bounds every non-negative component.
+        let state_fee = if metrics.fastpay_pruning_active {
+            postfiat_types::FEE_V1_FASTPAY_PRUNABLE_STATE_FEE_ATOMS
+        } else {
+            postfiat_execution::fee_schedule_v1::canonical_state_bytes(&metrics)
+                .ok_or_else(|| invalid_data("fee_overflow"))?
+                .div_ceil(postfiat_types::FEE_V1_STATE_BYTE_QUANTUM)
+        };
+        (
+            postfiat_types::FEE_V1_FASTPAY_BASE_FEE_ATOMS,
+            metrics
+                .payload_bytes
+                .div_ceil(postfiat_types::FEE_V1_PAYLOAD_BYTE_QUANTUM),
+            metrics.output_count.saturating_sub(metrics.input_count)
+                * postfiat_types::FEE_V1_FASTPAY_NEW_OBJECT_FEE_ATOMS,
+            metrics.input_count * postfiat_types::FEE_V1_FASTPAY_INPUT_FEE_ATOMS,
+            quorum_votes * postfiat_types::FEE_V1_FASTPAY_VOTE_VERIFY_FEE_ATOMS,
+            state_fee,
+            total,
+        )
+    } else if fee_v1_active {
         let base = postfiat_types::FASTPAY_MIN_BASE_FEE_ATOMS;
         let quanta =
             (weight_bytes as u64).div_ceil(postfiat_types::FASTPAY_FEE_BYTE_QUANTUM as u64);
@@ -5718,15 +5896,22 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
                         format!("fastpay fee calculation overflow: {error:?}"),
                     )
                 })?;
-        (base, byte_f, new_obj_f, input_f, total)
+        (base, byte_f, new_obj_f, input_f, 0, 0, total)
     } else {
-        (0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0)
     };
     let owner_current_object_count = options.owner_pubkey_hex.as_deref().map_or(0, |key| {
         postfiat_execution::owned_object_count_for_quota(&ledger, key) as u64
     });
     let global_current_object_count = ledger.owned_objects.len() as u64;
     Ok(FastPayFeeQuoteReport {
+        fee_schedule_v1_active: v1,
+        quote_height,
+        effective_minimum_fee: minimum_fee,
+        quorum_votes,
+        vote_fee,
+        state_fee,
+        estimated: options.estimated_weight_bytes.is_none(),
         schema: "postfiat-fastpay-fee-quote-v1".to_string(),
         chain_id: genesis.chain_id,
         block_height: tip_height,

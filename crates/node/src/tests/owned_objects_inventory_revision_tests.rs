@@ -213,7 +213,7 @@ fn owned_inventory_revision_follows_the_restored_view_after_snapshot_restore() {
         id: source.objects[0].id.clone(),
         version: source.objects[0].version,
     }];
-    child.outputs[0].value = 98;
+    child.outputs[0].value -= child.fee;
     child.outputs[0].owner_pubkey_hex = bytes_to_hex(&owner.public_key);
     child.nonce = 100;
     child.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&child);

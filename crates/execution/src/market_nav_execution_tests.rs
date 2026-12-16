@@ -6820,6 +6820,7 @@ operator: operator.clone(),
 
     let mut private_issue_ledger = ledger.clone();
     let private_issue = AssetOrchardPrivatePrimaryIssueActionPayload {
+        relayer: None,
         version: 1,
         schema: "postfiat-asset-orchard-private-primary-issue-action-v1".to_string(),
         pool_id: "asset-orchard-v1".to_string(),
@@ -6957,6 +6958,7 @@ operator: operator.clone(),
 
     let mut private_redeem_ledger = ledger.clone();
     let private_redeem = AssetOrchardPrivatePrimaryRedeemActionPayload {
+        relayer: None,
         version: 1,
         schema: "postfiat-asset-orchard-private-primary-redeem-action-v1".to_string(),
         pool_id: "asset-orchard-v1".to_string(),

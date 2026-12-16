@@ -150,6 +150,7 @@ fn swap_json(extra: Option<(&str, Value)>) -> String {
 
 fn private_egress() -> AssetOrchardPrivateEgressActionPayload {
     AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
         association: None,
         version: ao::ASSET_ORCHARD_ACTION_VERSION_V1,
         schema: ao::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
@@ -239,6 +240,7 @@ fn vectors() -> String {
     });
     let bound_ingress = ShieldedAction::AssetOrchardIngressV2(bound_payload);
     let swap = ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+        relayer: None,
         swap_json: swap_json(None),
     });
     let ShieldedAction::ShieldedSwapV1(payload) = &swap else {
@@ -320,6 +322,7 @@ fn vectors() -> String {
         negative(
             "swap_json_unknown_field",
             serde_json::to_string(&ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: swap_json(Some(("note_opening", json!(field(30))))),
             }))
             .expect("json"),

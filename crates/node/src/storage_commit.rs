@@ -878,8 +878,11 @@ pub(super) fn build_signed_transfer(
     to: String,
     amount: u64,
 ) -> io::Result<SignedTransfer> {
-    build_signed_transfer_with_orchard_deposit_binding(
-        genesis, ledger, data_dir, key_file, to, amount, None,
+    let store = NodeStore::new(data_dir);
+    let height = next_block_height_from_chain_tip(&store, genesis)?;
+    let active = fee_schedule_v1::active(genesis, &store.read_governance()?, height);
+    build_signed_transfer_at_tip(
+        genesis, ledger, data_dir, key_file, to, amount, None, active,
     )
 }
 
@@ -892,6 +895,30 @@ pub(super) fn build_signed_transfer_with_orchard_deposit_binding(
     to: String,
     amount: u64,
     orchard_deposit_binding: Option<String>,
+) -> io::Result<SignedTransfer> {
+    // Funding uses execute_orchard_deposit_funding_transfer. The separate
+    // deposit envelope carries the height-dependent Orchard fee.
+    build_signed_transfer_at_tip(
+        genesis,
+        ledger,
+        data_dir,
+        key_file,
+        to,
+        amount,
+        orchard_deposit_binding,
+        false,
+    )
+}
+
+fn build_signed_transfer_at_tip(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    data_dir: &Path,
+    key_file: Option<PathBuf>,
+    to: String,
+    amount: u64,
+    orchard_deposit_binding: Option<String>,
+    v1: bool,
 ) -> io::Result<SignedTransfer> {
     let key_file = read_transfer_key_file(data_dir, key_file)?;
     let sender = ledger.account(&key_file.address).ok_or_else(|| {
@@ -909,7 +936,7 @@ pub(super) fn build_signed_transfer_with_orchard_deposit_binding(
             ),
         )
     })?;
-    build_signed_transfer_for_key_with_orchard_deposit_binding(
+    build_transfer_at_schedule(
         genesis,
         ledger,
         &key_file,
@@ -917,9 +944,11 @@ pub(super) fn build_signed_transfer_with_orchard_deposit_binding(
         amount,
         sequence,
         orchard_deposit_binding,
+        v1,
     )
 }
 
+#[cfg(test)]
 pub(super) fn build_signed_transfer_for_key(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -928,12 +957,19 @@ pub(super) fn build_signed_transfer_for_key(
     amount: u64,
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
-    build_signed_transfer_for_key_with_orchard_deposit_binding(
-        genesis, ledger, key_file, to, amount, sequence, None,
+    build_transfer_at_schedule(
+        genesis,
+        ledger,
+        key_file,
+        to,
+        amount,
+        sequence,
+        None,
+        fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1),
     )
 }
 
-pub(super) fn build_signed_transfer_for_key_with_orchard_deposit_binding(
+pub(super) fn build_transfer_at_schedule(
     genesis: &Genesis,
     ledger: &LedgerState,
     key_file: &DevKeyFile,
@@ -941,6 +977,7 @@ pub(super) fn build_signed_transfer_for_key_with_orchard_deposit_binding(
     amount: u64,
     sequence: u64,
     orchard_deposit_binding: Option<String>,
+    v1: bool,
 ) -> io::Result<SignedTransfer> {
     let _sender = ledger.account(&key_file.address).ok_or_else(|| {
         io::Error::new(
@@ -979,7 +1016,20 @@ pub(super) fn build_signed_transfer_for_key_with_orchard_deposit_binding(
             public_key_hex: key_file.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&signature),
         };
-        let minimum_fee = minimum_transfer_fee_for_ledger(ledger, &signed);
+        let minimum_fee = if v1 {
+            let reserve = postfiat_execution::transfer_state_expansion_fee(ledger, &signed);
+            postfiat_execution::signed_fee_v1(
+                serde_json::to_vec(&signed),
+                postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                &signed.algorithm_id,
+                false,
+                reserve,
+                reserve > 0,
+            )
+            .ok_or_else(|| invalid_data("fee_overflow"))?
+        } else {
+            minimum_transfer_fee_for_ledger(ledger, &signed)
+        };
         if fee >= minimum_fee {
             return Ok(signed);
         }
@@ -3014,14 +3064,6 @@ pub(super) fn apply_transactional_ordered_commit_delta(
                 updated_meta.finalized_height,
                 ledger.as_ref(),
             );
-            let fee_v1_activation = match journal.governance.as_ref() {
-                Some(gov) => gov.fastpay_fee_v1_activation_height(),
-                None => transactional
-                    .governance()
-                    .ok()
-                    .flatten()
-                    .and_then(|gov| gov.fastpay_fee_v1_activation_height()),
-            };
             let base_pending_unanchored_count =
                 fastpay_pre_state_effects_for_next_block(store, ledger.as_ref())
                     .map(|effects| effects.len())
@@ -3036,14 +3078,6 @@ pub(super) fn apply_transactional_ordered_commit_delta(
                 Some(raw) => SidecarLedger::Encoded(raw),
                 None => SidecarLedger::Decoded(ledger.as_ref()),
             };
-            let _ = crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
-                store.data_dir(),
-                &updated_meta,
-                sidecar_ledger,
-                genesis,
-                fee_v1_activation,
-                base_pending_unanchored_count,
-            );
             let governance = match journal.governance.as_ref() {
                 Some(governance) => Some(std::borrow::Cow::Borrowed(governance)),
                 None => transactional
@@ -3053,6 +3087,14 @@ pub(super) fn apply_transactional_ordered_commit_delta(
                     .map(std::borrow::Cow::Owned),
             };
             if let Some(governance) = governance {
+                let _ = crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
+                    store.data_dir(),
+                    &updated_meta,
+                    sidecar_ledger,
+                    genesis,
+                    governance.as_ref(),
+                    base_pending_unanchored_count,
+                );
                 crate::rpc_read_summary::write_rpc_read_summary(
                     store,
                     genesis,

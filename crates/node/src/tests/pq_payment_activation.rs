@@ -36,7 +36,10 @@ pub(super) fn amendment(genesis: &Genesis, height: u32) -> GovernanceAmendment {
 #[test]
 fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
     let rehearsal = rehearsal_genesis(&unique_test_dir("pq-init-rehearsal"));
-    assert_eq!(genesis_hash(&rehearsal), postfiat_types::PQ_REHEARSAL_GENESIS_HASH);
+    assert_eq!(
+        genesis_hash(&rehearsal),
+        postfiat_types::PQ_REHEARSAL_GENESIS_HASH
+    );
 
     let dir = unique_test_dir("pq-init-new-chain");
     init_consensus_v2(InitConsensusV2Options {
@@ -52,20 +55,39 @@ fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
         .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
     expected.consensus_v2_activation_height = Some(1000);
     let written = NodeStore::new(&dir).read_genesis().unwrap();
-    assert_eq!(serde_json::to_vec(&written).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        serde_json::to_vec(&written).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
     assert_eq!(written.dex_fill_budget_v1_activation_height, Some(1));
-    assert_eq!(written.orchard_ingress_binding_v1_activation_height, Some(1));
-    assert_eq!(written.asset_orchard_sound_circuits_v1_activation_height, Some(1));
+    assert_eq!(
+        written.orchard_ingress_binding_v1_activation_height,
+        Some(1)
+    );
+    assert_eq!(
+        written.asset_orchard_sound_circuits_v1_activation_height,
+        Some(1)
+    );
     assert!(written.orchard_resource_limits_v1);
     assert_eq!(written.inbound_proof_height, Some(1));
     assert_eq!(written.nav_authentication_height, Some(1));
+    assert_eq!(written.fastpay_pruning_v1_activation_height, Some(1));
+    assert_eq!(written.fee_schedule_v1_activation_height, Some(1));
     assert_eq!(
         genesis_hash(&written),
+        "c86c95cb1b4bb0a4151c4d99c28959c23db2bfe81ef57099431748409a7c11cd39124c509c19ddcd5f550d47dd7e188b"
+    );
+
+    // Removing only the fee-schedule-v1 default reproduces the Wave C chain.
+    let mut wave_c = written.clone();
+    wave_c.fee_schedule_v1_activation_height = None;
+    assert_eq!(
+        genesis_hash(&wave_c),
         "ec7ca46807510462523c50a0c0c0e802514bd7f28c690185cb1910284e8cc005f31fa39c1f5d742c22142e4f4256990c"
     );
 
-    // Removing only the two Wave C activation defaults must reproduce the prior chain.
-    let mut previous = written.clone();
+    // Removing the two Wave C activation defaults as well reproduces the prior chain.
+    let mut previous = wave_c;
     previous.inbound_proof_height = None;
     previous.nav_authentication_height = None;
     assert_eq!(
@@ -117,7 +139,10 @@ fn pq_rehearsal_chain_id_with_other_settings_is_refused_before_writing() {
     })
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(
+        error.to_string().contains("pq_fixture_wrong_genesis"),
+        "{error}"
+    );
     assert!(!data_dir.exists());
 
     let output_file = root.join("rehearsal.topology.json");
@@ -133,7 +158,10 @@ fn pq_rehearsal_chain_id_with_other_settings_is_refused_before_writing() {
     })
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains("pq_fixture_wrong_genesis"), "{error}");
+    assert!(
+        error.to_string().contains("pq_fixture_wrong_genesis"),
+        "{error}"
+    );
     assert!(!output_file.exists());
 }
 
@@ -143,7 +171,11 @@ fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
     let genesis = Genesis {
         root_account_hash: Some(postfiat_types::root_accounts::ChainHash::Sha3_384),
         account_governance: Some(postfiat_types::root_accounts::GovernanceRoster {
-            members: vec![postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap().member("governor".into())],
+            members: vec![
+                postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate()
+                    .unwrap()
+                    .member("governor".into()),
+            ],
             threshold: 1,
         }),
         ..Genesis::new("root-accounts")
@@ -154,24 +186,53 @@ fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
     let initial = LedgerState::new(vec![Account::new("funded", 10_000, None)]);
     let pool = ShieldedState::empty();
     for name in ["pft-shield", "pft-pay", "pft-exit"] {
-        let batch = ShieldedActionBatch::new_atomic(name, vec![ShieldedAction::PqPaymentV1(payment(name))]);
-        assert!(consensus_artifacts::check_pq_block(&genesis, &governance, 2, [&batch].into_iter())
-            .unwrap_err().to_string().contains("pq_settlement_inactive"));
+        let batch =
+            ShieldedActionBatch::new_atomic(name, vec![ShieldedAction::PqPaymentV1(payment(name))]);
+        assert!(consensus_artifacts::check_pq_block(
+            &genesis,
+            &governance,
+            2,
+            [&batch].into_iter()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("pq_settlement_inactive"));
         for archive in [false, true] {
             let mut accounts = initial.clone();
             let mut notes = pool.clone();
             let receipts = crate::execution_actions::execute_shielded_batch(
-                &genesis, &mut accounts, &mut notes, &batch, 2, rules, false, Some(1), &governance, archive);
+                &genesis,
+                &mut accounts,
+                &mut notes,
+                &batch,
+                2,
+                rules,
+                false,
+                Some(1),
+                &governance,
+                archive,
+            );
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].code, "pq_settlement_inactive");
             assert_eq!((receipts[0].fee_charged, receipts[0].fee_burned), (0, 0));
             assert_eq!((accounts, notes), (initial.clone(), pool.clone()));
         }
     }
-    let hop = ShieldedActionBatch::new("legacy-hop", vec![ShieldedAction::PqFixtureHop { payment_hex: String::new() }]);
-    assert!(pq_payment_fixture::check_batch_domain(&genesis, &hop).unwrap_err().to_string().contains("pq_fixture_wrong_genesis"));
+    let hop = ShieldedActionBatch::new(
+        "legacy-hop",
+        vec![ShieldedAction::PqFixtureHop {
+            payment_hex: String::new(),
+        }],
+    );
+    assert!(pq_payment_fixture::check_batch_domain(&genesis, &hop)
+        .unwrap_err()
+        .to_string()
+        .contains("pq_fixture_wrong_genesis"));
     let mut notes = pool.clone();
-    assert_eq!(pq_payment_fixture::apply(&genesis_hash(&genesis), &mut notes, ""), Err("pq_fixture_wrong_genesis"));
+    assert_eq!(
+        pq_payment_fixture::apply(&genesis_hash(&genesis), &mut notes, ""),
+        Err("pq_fixture_wrong_genesis")
+    );
     assert_eq!(notes, pool);
 }
 
@@ -195,6 +256,7 @@ fn candidate_height_and_limits_cover_every_batch_and_non_atomic_attempt() {
         vec![
             pay.clone(),
             ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: "{}".into(),
             }),
         ],
@@ -524,7 +586,10 @@ fn pq_registry_threshold_applies_to_signed_schedule_and_withdrawal() {
                         .expect_err(
                             "bare pause after a fee schedule must still enforce the BFT floor",
                         );
-                assert!(pause_err.to_string().contains("BFT threshold"), "{pause_err}");
+                assert!(
+                    pause_err.to_string().contains("BFT threshold"),
+                    "{pause_err}"
+                );
             }
             continue;
         }
@@ -900,16 +965,17 @@ fn two_tier_pq_pause_keeps_exits_open_and_emergency_freeze_auto_expires() {
         let file = dir.join(format!("freeze-{quorum}-{value}.json"));
         write_amendment_file(&file, &a).unwrap();
         for v in &support {
-            let auth = sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-                data_dir: dir.clone(),
-                amendment_file: file.clone(),
-                validator: v.clone(),
-                validator_key_file: split.iter().find(|(id, _)| id == v).unwrap().1.clone(),
-                proposal_slot: slot,
-                expires_at_height: slot + 20,
-                authorization_file: dir.join(format!("auth-{v}-{quorum}-{value}.json")),
-            })
-            .unwrap();
+            let auth =
+                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                    data_dir: dir.clone(),
+                    amendment_file: file.clone(),
+                    validator: v.clone(),
+                    validator_key_file: split.iter().find(|(id, _)| id == v).unwrap().1.clone(),
+                    proposal_slot: slot,
+                    expires_at_height: slot + 20,
+                    authorization_file: dir.join(format!("auth-{v}-{quorum}-{value}.json")),
+                })
+                .unwrap();
             a.signed_authorizations.push(auth);
         }
         a
@@ -947,7 +1013,10 @@ fn two_tier_pq_pause_keeps_exits_open_and_emergency_freeze_auto_expires() {
         &low_freeze,
     )
     .unwrap_err();
-    assert!(cobalt_err.contains("pq_exit_freeze_threshold"), "{cobalt_err}");
+    assert!(
+        cobalt_err.contains("pq_exit_freeze_threshold"),
+        "{cobalt_err}"
+    );
     let low_quorum = GovernanceActionBatch::new("low-q", vec![low_freeze]);
     let err = verify_live_signed_governance_batch(&genesis, &g, &registry, &low_quorum, 1)
         .unwrap_err()
@@ -956,7 +1025,8 @@ fn two_tier_pq_pause_keeps_exits_open_and_emergency_freeze_auto_expires() {
 
     // Indefinite / oversized freeze (> MAX_PQ_EXIT_FREEZE_BLOCKS past slot) is rejected.
     let over_cap_val = (1 + postfiat_types::MAX_PQ_EXIT_FREEZE_BLOCKS + 1) as u32;
-    let over_cap = GovernanceActionBatch::new("over-cap", vec![make_signed_freeze(6, over_cap_val, 1)]);
+    let over_cap =
+        GovernanceActionBatch::new("over-cap", vec![make_signed_freeze(6, over_cap_val, 1)]);
     let err = verify_live_signed_governance_batch(&genesis, &g, &registry, &over_cap, 1)
         .unwrap_err()
         .to_string();

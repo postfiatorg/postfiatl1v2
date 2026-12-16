@@ -82,6 +82,7 @@ mod pq_payment_local_chain_tests {
         let actions = vec![
             l1_action("pft-pay"),
             ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: "{}".into(),
             }),
         ];

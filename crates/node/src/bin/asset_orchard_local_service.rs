@@ -3987,6 +3987,7 @@ mod tests {
         );
         let genesis = store.read_genesis().unwrap();
         let actions = vec![postfiat_types::ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+            relayer: None,
             swap_json: json!({"schema": "postfiat-asset-orchard-swap-action-v1", "circuit_id": active_asset_orchard_swap_circuit_id(false)}).to_string(),
         })];
         let id = postfiat_crypto_provider::hash_hex(

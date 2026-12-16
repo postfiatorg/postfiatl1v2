@@ -99,7 +99,7 @@ fn sign_deposit(
         source_address: key.address.clone(),
         source_pubkey: public_key.clone(),
         sequence,
-        fee_pft: 2,
+        fee_pft: 100,
         destination_owner_pubkey: public_key,
         destination_holder_permit_id: None,
         asset_id: rule.asset_id,

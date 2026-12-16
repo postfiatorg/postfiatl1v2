@@ -54,6 +54,11 @@ pub fn check_pq_block_v1(
     let h = view.candidate_height;
     let quota = gov.pq_block_quota_at(chain, digest, protocol, h)?;
     let count = u64::try_from(batch.actions.len()).map_err(|_| MeterOverflow)?;
+    let schedule = postfiat_types::fee_schedule_v1_activation_height(view.genesis, gov)
+        .is_some_and(|start| h >= start);
+    if schedule && count > postfiat_types::FEE_V1_PQ_MAX_PROOFS_PER_BLOCK {
+        return Err(BlockLimit);
+    }
     if !(1..=quota.max_pq_proofs_per_block).contains(&count) {
         return Err(BlockLimit);
     }
@@ -92,10 +97,9 @@ pub fn check_pq_block_v1(
             }
         }
         meter.charge(terms.mode, archive_charge(batch, payment)?, quota)?;
-        let inner_fee = u64::from_le_bytes(inner[104..112].try_into().map_err(|_| Encoding)?);
         let pricing = pricing_for_candidate(gov, chain, digest, protocol, h, view.pricing_state)?;
         // Destination creation is assessed after applying earlier account effects.
-        check_pq_fee_terms_v1(gov, &terms, inner_fee, h, pricing.as_ref(), false)?;
+        check_pq_fee_at_height(view.genesis, gov, payment, h, pricing.as_ref())?;
         let body = u64::try_from(payment.bytes().len()).map_err(|_| MeterOverflow)?;
         batch_bytes = batch_bytes
             .checked_add(4)
@@ -208,6 +212,52 @@ pub fn effective_pq_fee_requirements_v1(
             exit,
         },
     })
+}
+
+/// Parse the single proof envelope and check its fee before Binius verification.
+/// Destination creation is still charged against sequential pre-transaction state.
+pub fn check_pq_fee_at_height(
+    genesis: &Genesis,
+    gov: &GovernanceState,
+    payment: &postfiat_types::pq_payment::PqPayment,
+    h: u64,
+    pricing: Option<&PqPricingState>,
+) -> Result<(u64, u64), PqQuotaError> {
+    let (terms, _, inner) = payment.parts().map_err(|_| Encoding)?;
+    let inner_fee = u64::from_le_bytes(
+        inner
+            .get(104..112)
+            .ok_or(Encoding)?
+            .try_into()
+            .map_err(|_| Encoding)?,
+    );
+    let (paid, legacy) = check_pq_fee_terms_v1(gov, &terms, inner_fee, h, pricing, false)?;
+    if postfiat_types::fee_schedule_v1_activation_height(genesis, gov).is_none_or(|a| h < a) {
+        return Ok((paid, legacy));
+    }
+    let minimum = pq_minimum_v1(terms.mode, h, pricing, payment.bytes().len() as u64)?;
+    if paid < minimum {
+        return Err(MinimumFee);
+    }
+    Ok((paid, minimum))
+}
+
+fn pq_minimum_v1(
+    mode: Mode,
+    height: u64,
+    pricing: Option<&PqPricingState>,
+    bytes: u64,
+) -> Result<u64, PqQuotaError> {
+    use crate::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};
+    let initial = PqPricingState::initial(height);
+    minimum_fee_v1(&TxMetrics {
+        proof_count: 1,
+        pq_multiplier_bps: pricing
+            .unwrap_or(&initial)
+            .effective_multiplier_bps(height, mode),
+        ..TxMetrics::new(TxFamily::PqBiniusShielded, bytes)
+    })
+    .ok_or(MeterOverflow)
 }
 
 /// Returns the actual paid fee and required minimum, in the payment's fee asset.
@@ -572,6 +622,42 @@ mod tests {
             Err(PricingRoot)
         );
     }
+    #[test]
+    fn fee_schedule_v1_pq_activation_checks_full_wire_size() {
+        use postfiat_types::pq_payment::PqPayment;
+        let mut genesis = Genesis::new("pq-test");
+        genesis.fee_schedule_v1_activation_height = Some(5);
+        let gov = GovernanceState::new(1);
+        let original = PqPayment::from_bytes(
+            include_bytes!("../../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin")
+                .to_vec(),
+        )
+        .unwrap();
+        let (terms, signature, inner) = original.parts().unwrap();
+        let minimum = 4_508 + (original.bytes().len() as u64).div_ceil(512);
+        let check = |fee: u64, height| {
+            let mut body = inner.to_vec();
+            body[104..112].copy_from_slice(&fee.to_le_bytes());
+            let tx = PqPayment::encode(&terms, signature, &body).unwrap();
+            check_pq_fee_at_height(&genesis, &gov, &tx, height, None)
+        };
+        assert_eq!(check(1, 4), Ok((1, 1)));
+        assert_eq!(check(minimum - 1, 5), Err(MinimumFee));
+        assert_eq!(check(minimum, 5), Ok((minimum, minimum)));
+    }
+
+    #[test]
+    fn fee_schedule_v1_pq_scaled_proof_and_exit_cap() {
+        assert_eq!(pq_minimum_v1(Mode::Shield, 9, None, 513), Ok(4_510));
+        let mut state = PqPricingState::initial(1);
+        state.current_multiplier_bps = 160_000;
+        assert_eq!(
+            pq_minimum_v1(Mode::Internal, 9, Some(&state), 512),
+            Ok(72_009)
+        );
+        assert_eq!(pq_minimum_v1(Mode::Exit, 9, Some(&state), 512), Ok(9_009));
+    }
+
     #[test]
     fn issued_shield_and_native_creation() {
         let gov = GovernanceState::new(1);

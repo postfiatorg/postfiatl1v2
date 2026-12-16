@@ -2122,6 +2122,42 @@ pub fn verify_serialized_orchard_action(
     verify_authorized_bundle(&bundle, verifying_key, &context)
 }
 
+/// Signature-first verification for height-gated fee-schedule-v1 execution.
+/// Historical verification intentionally retains its original error order.
+pub fn verify_serialized_orchard_action_v1(
+    action: &OrchardShieldedAction,
+    domain: &OrchardAuthorizingDomain,
+) -> Result<VerifiedOrchardBundle, OrchardVerificationError> {
+    if action.pool_id != domain.pool_id {
+        return Err(OrchardVerificationError::new(
+            "pool_id_mismatch",
+            "wrong Orchard pool",
+        ));
+    }
+    let bundle = orchard_bundle_from_action(action)?;
+    let context = OrchardVerificationContext::for_bundle_with_external_binding(
+        domain,
+        action.fee,
+        action.external_binding_hash.as_deref(),
+        &bundle,
+    )?;
+    context.validate()?;
+    let count = bundle.actions().iter().count();
+    if count > context.max_actions {
+        return Err(OrchardVerificationError::new(
+            "too_many_actions",
+            "Orchard bundle too large",
+        ));
+    }
+    verify_bundle_signatures(&bundle, &context.authorizing_sighash)?;
+    bundle
+        .verify_proof(cached_orchard_verifying_key())
+        .map_err(|error| {
+            OrchardVerificationError::new("proof_verification_failed", error.to_string())
+        })?;
+    extract_verified_bundle(&bundle, &context, count)
+}
+
 pub fn verify_serialized_orchard_action_with_built_key(
     action: &OrchardShieldedAction,
     domain: &OrchardAuthorizingDomain,

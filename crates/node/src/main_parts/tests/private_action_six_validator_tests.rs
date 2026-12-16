@@ -109,7 +109,12 @@ mod private_action_six_validator_tests {
                 public_key_hex: key.public_key_hex.clone(),
                 signature_hex: postfiat_crypto_provider::bytes_to_hex(&signature),
             };
-            let minimum = postfiat_execution::minimum_asset_transaction_fee_for_ledger(ledger, &signed);
+            let minimum = postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                ledger,
+                &signed,
+                1,
+                postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis),
+            );
             if fee >= minimum {
                 return signed;
             }
@@ -726,7 +731,7 @@ mod private_action_six_validator_tests {
                 key_file: self.holder_key_file.clone(),
                 asset_id: asset_id.to_string(),
                 amount,
-                fee: 0,
+                fee: 100,
                 note_seed_hex: Some(postfiat_crypto_provider::bytes_to_hex(&[seed; 32])),
                 encrypted_output_hex: None,
                 ingress_file: ingress_file.clone(),

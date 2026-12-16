@@ -1779,6 +1779,7 @@ fn apply_asset_orchard_egress_action_to_state(
 }
 
 fn apply_asset_orchard_private_egress_action_to_state(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -1866,7 +1867,16 @@ fn apply_asset_orchard_private_egress_action_to_state(
                         "asset_orchard_private_egress_legacy_circuit_replay_only",
                     )
                 } else {
-                    ("bad_payload", "asset_orchard_private_egress_bad_payload")
+                    if compatibility.fee_schedule_v1_active(block_height)
+                        && error.code() == "asset_orchard_private_egress_proof_verification_failed"
+                    {
+                        (
+                            "bad_proof",
+                            "asset_orchard_private_egress_proof_verification_failed",
+                        )
+                    } else {
+                        ("bad_payload", "asset_orchard_private_egress_bad_payload")
+                    }
                 };
                 finish_receipt!(Receipt::rejected(
                     asset_orchard_private_egress_receipt_id(genesis, payload, receipt_suffix)?,
@@ -1875,6 +1885,7 @@ fn apply_asset_orchard_private_egress_action_to_state(
                 ));
             }
         };
+        *proof_verified = true;
         let approved = match association {
             Ok(None) => true,
             Ok(Some(witness)) if sound_circuits_active => {
@@ -2036,6 +2047,7 @@ fn apply_asset_orchard_private_egress_action_to_state(
 }
 
 fn apply_asset_orchard_private_primary_issue_action_to_state(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -2045,6 +2057,7 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
     compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
     apply_asset_orchard_private_primary_action_to_state(
+        proof_verified,
         genesis,
         ledger,
         shielded,
@@ -2057,6 +2070,7 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
 }
 
 fn apply_asset_orchard_private_primary_redeem_action_to_state(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -2066,6 +2080,7 @@ fn apply_asset_orchard_private_primary_redeem_action_to_state(
     compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
     apply_asset_orchard_private_primary_action_to_state(
+        proof_verified,
         genesis,
         ledger,
         shielded,
@@ -2100,6 +2115,7 @@ fn private_primary_receipt_message(route_id: &str, is_redeem: bool) -> &'static 
 }
 
 fn apply_asset_orchard_private_primary_action_to_state(
+    proof_verified: &mut bool,
     genesis: &Genesis,
     ledger: &mut LedgerState,
     shielded: &mut ShieldedState,
@@ -2161,6 +2177,8 @@ fn apply_asset_orchard_private_primary_action_to_state(
                 && error.code() == "asset_orchard_private_egress_legacy_circuit_replay_only"
             {
                 "asset_orchard_private_egress_legacy_circuit_replay_only"
+            } else if compatibility.fee_schedule_v1_active(block_height) {
+                error.code()
             } else {
                 "asset_orchard_private_primary_issue_bad_proof"
             };
@@ -2168,6 +2186,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
         }
     };
 
+    *proof_verified = true;
     let Some(pool) = shielded.orchard.as_ref() else {
         return reject(
             "asset_orchard_private_primary_issue_empty_pool",

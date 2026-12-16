@@ -92,9 +92,9 @@ use postfiat_execution::{
     execute_payment_v2_with_compatibility, execute_transfer, execute_transfer_with_compatibility,
     fastpay_minimum_fee_atoms, genesis_hash, issued_asset_supply,
     issued_asset_supply_legacy_non_nav_spread_omitted, migrate_nfts_to_keyed_state_if_needed,
-    minimum_asset_transaction_fee, minimum_atomic_swap_fee, minimum_escrow_transaction_fee,
-    minimum_nft_transaction_fee, minimum_offer_transaction_fee, minimum_payment_v2_fee,
-    minimum_transfer_fee, minimum_transfer_fee_for_ledger, nft_transaction_destination_addresses,
+    minimum_asset_transaction_fee, minimum_escrow_transaction_fee, minimum_nft_transaction_fee,
+    minimum_offer_transaction_fee, minimum_payment_v2_fee, minimum_transfer_fee,
+    minimum_transfer_fee_for_ledger, nft_transaction_destination_addresses,
     nft_transaction_state_expansion_fee, nft_transaction_tx_id, nft_transaction_weight_bytes,
     nft_transfer_issuer_fee_terms, offer_transaction_tx_id, offer_transaction_weight_bytes,
     payment_v2_destination_addresses, payment_v2_state_expansion_fee, payment_v2_tx_id,
@@ -556,6 +556,10 @@ use state_commitment::{
 };
 pub use store_lease::hold_transactional_store;
 mod execution_actions;
+mod fee_schedule_v1;
+pub use fee_schedule_v1::{orchard_relayer_signing_bytes, sign_orchard_relayer_fee};
+#[cfg(test)]
+use storage_commit::build_signed_transfer_for_key;
 mod pq_payment_actions;
 mod pq_payment_fixture;
 mod pq_pool_state;
@@ -616,11 +620,11 @@ use storage_commit::{
     apply_verified_validator_registry_update_to_registry,
     apply_verified_validator_registry_update_to_registry_for_domain,
     apply_verified_validator_registry_update_to_registry_inner, bridge_witness_chain_domain_error,
-    build_signed_transfer, build_signed_transfer_for_key, chain_tip_after_delta,
-    cobalt_domain_from_validator_registry_update, create_dev_key_file, create_validator_key_record,
-    derive_wallet_dev_key_file, dev_key_self_check_message,
-    empty_apply_batch_prepare_timing_report, empty_apply_batch_write_timing_report,
-    ensure_output_can_be_written, ensure_registry_record_matches_entry, ensure_validator_keys,
+    build_signed_transfer, chain_tip_after_delta, cobalt_domain_from_validator_registry_update,
+    create_dev_key_file, create_validator_key_record, derive_wallet_dev_key_file,
+    dev_key_self_check_message, empty_apply_batch_prepare_timing_report,
+    empty_apply_batch_write_timing_report, ensure_output_can_be_written,
+    ensure_registry_record_matches_entry, ensure_validator_keys,
     ensure_validator_keys_for_validators, ensure_validator_registry_for_validators,
     ensure_validator_registry_genesis, fixed_32_byte_hex, historical_replay_commit_inputs,
     mutate_first_hex_nibble, next_pending_sender_sequence, ordered_commit_delta_journal,
