@@ -354,6 +354,7 @@ impl Chain {
         let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x63; 32]);
         let tx = signed_asset_transaction(&self.g, &key, op.transaction_kind(), 10, h, op.clone());
         let mut next = self.l.clone();
+        let mut reserve_proof = None;
         apply_asset_operation(
             &self.g,
             &self.l,
@@ -363,8 +364,11 @@ impl Chain {
             compatibility,
             &[],
             &mut vec![],
+            &mut reserve_proof,
         )?;
-
+        if let Some(proof) = reserve_proof {
+            proof.verify()?;
+        }
         self.l = next;
         Ok(())
     }
@@ -836,6 +840,59 @@ fn n16_window_expiry_and_refresh() {
     c.refresh(1101, 104_000);
     c.issue(1111, 10).unwrap();
 }
+#[test]
+fn fee_schedule_v1_reserve_checks_cutoff_before_proof() {
+    let _pin = crate::tests::pin_historical_fixture();
+    let mut c = Chain::setup();
+    let cutoff = 1000;
+    c.freeze(cutoff);
+    c.l.nav_assets[0].reserve_operator = c.owner.clone();
+    let values = c.values(8, 920, cutoff, 100_000);
+    let mut op = c.proposal(&values, cutoff + 1, 101_000).unwrap();
+    op.submitter = c.owner.clone();
+    let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x63; 32]);
+    let rules = rules()
+        .with_rejected_tx_fee_activation_height(Some(1))
+        .with_fee_schedule_v1_activation_height(Some(1));
+    let run = |op, height| {
+        let tx = signed_asset_transaction(
+            &c.g,
+            &key,
+            NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+            40_000,
+            c.l.account(&c.owner).unwrap().sequence + 1,
+            Op::NavReserveSubmit(op),
+        );
+        let mut ledger = c.l.clone();
+        crate::SP1_VERIFY_CALLS.set(0);
+        let receipt =
+            execute_asset_transaction_with_compatibility(&c.g, &mut ledger, &tx, height, rules);
+        let receipt =
+            claim_rejected_asset_transaction_fee(&c.g, &mut ledger, &tx, receipt, height, rules);
+        (receipt, ledger, crate::SP1_VERIFY_CALLS.get())
+    };
+    let last = cutoff + MAX_SUBMISSION_LAG_BLOCKS;
+    let (receipt, ledger, calls) = run(op.clone(), last);
+    assert_eq!(receipt.code, "tec_invalid_proof");
+    assert_eq!((calls, receipt.fee_burned), (1, 40_000));
+    assert!(receipt.minimum_fee > 0);
+    assert_eq!(ledger.account(&c.owner).unwrap().sequence, 1);
+
+    let mut wrong_root = op.clone();
+    wrong_root.source_root = "11".repeat(48);
+    for (op, height, code) in [
+        (op.clone(), last + 1, "nav_cutoff_lag_invalid"),
+        (op, cutoff, "nav_cutoff_lag_invalid"),
+        (wrong_root, last, "nav_reserve_source_root_mismatch"),
+    ] {
+        let (receipt, ledger, calls) = run(op, height);
+        assert_eq!(receipt.code, code);
+        assert_eq!((calls, receipt.fee_charged, receipt.fee_burned), (0, 0, 0));
+        assert_eq!(receipt.minimum_fee, 0);
+        assert_eq!(ledger, c.l);
+    }
+}
+
 #[test]
 fn n17_lag_eviction_restore_corruption() {
     let mut c = Chain::setup();

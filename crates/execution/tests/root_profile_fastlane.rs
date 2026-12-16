@@ -282,7 +282,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         exit.intent.amount_atoms -= 1;
         assert!(check(&exit, 10).is_err());
     }
-    let signed = |sequence, dual| {
+    let sign_deposit = |sequence, dual, fee_pft| {
         let body = FastLaneDepositV1 {
             everyday_intent: None,
             domain: domain.clone(),
@@ -293,7 +293,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
                 root.public_key.clone()
             },
             sequence,
-            fee_pft: 500,
+            fee_pft,
             destination_owner_pubkey: day.public_key.clone(),
             destination_holder_permit_id: None,
             asset_id: native,
@@ -341,6 +341,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
             compatibility,
         )
     };
+    let signed = |sequence, dual| sign_deposit(sequence, dual, 500);
     let both = signed(2, true);
     let receipt_id = |signed: &SignedFastLaneDepositV1| {
         FastLanePrimaryTransactionV1 {
@@ -354,6 +355,55 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     let mut parent = ledger.clone();
     parent.fastswap_committees.push(registered_committee);
     parent.fast_lane_asset_rules.push(rule.clone());
+    use postfiat_execution::fastlane_primary::{
+        deposit_floor_v1, execute_fastlane_primary_transaction_with_compatibility as execute,
+    };
+    use postfiat_execution::fastswap_bridge::FastLaneBridgeError;
+    let v1 = compatibility.with_fee_schedule_v1_activation_height(Some(8));
+    let wrap = |signed| FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::Deposit { signed },
+    };
+    let bytes = |tx: &FastLanePrimaryTransactionV1| serde_json::to_vec(tx).unwrap().len() as u64;
+    for (sample, dual, height, signature_fee) in [
+        (both.clone(), true, 8, 129),
+        (signed(2, false), false, 10, 128),
+    ] {
+        let size = bytes(&wrap(sample));
+        let floor = size.div_ceil(512) + signature_fee + 10;
+        if dual {
+            assert_eq!(floor, 268, "signed deposit of {size} bytes");
+        }
+        for fee in [floor - 1, floor] {
+            let deposit = sign_deposit(2, dual, fee);
+            let mut direct = parent.clone();
+            let result = execute_fastlane_deposit_with_compatibility(
+                &mut direct,
+                &deposit,
+                &domain,
+                &rule,
+                height,
+                v1,
+            );
+            let tx = wrap(deposit);
+            assert_eq!(bytes(&tx), size);
+            assert_eq!(deposit_floor_v1(&tx), Some(floor));
+            let mut state = parent.clone();
+            let receipt = execute(&mut state, &tx, height, v1);
+            assert_eq!(receipt.minimum_fee, floor);
+            if fee < floor {
+                assert_eq!(result, Err(FastLaneBridgeError::InsufficientFee));
+                assert_eq!(receipt.code, "fee_too_low");
+                assert_eq!(receipt.fee_burned, 0);
+                assert_eq!(state, parent);
+            } else {
+                assert!(result.unwrap().accepted);
+                assert!(receipt.accepted, "{}", receipt.code);
+                assert_eq!((receipt.fee_charged, receipt.fee_burned), (floor, floor));
+                assert_eq!(state.account(&address).unwrap().balance, 9_900 - floor);
+            }
+            assert_eq!(direct, state);
+        }
+    }
     check_everyday_intents(&genesis, &parent, &day, &address, &both.deposit);
     let owned_deposit = OwnedDepositV1 {
         everyday_intent: None,
@@ -398,6 +448,13 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         algorithm_id: EVERYDAY.algorithm_id().into(),
     };
     let to_primary = |operation| FastLanePrimaryTransactionV1 { operation };
+    let root_tx = to_primary(FastLanePrimaryOperationV1::OwnedDeposit {
+        signed: owned_root_only.clone(),
+    });
+    assert_eq!(
+        deposit_floor_v1(&root_tx),
+        Some(bytes(&root_tx).div_ceil(512) + 129 + 10)
+    );
     let mut wrong_owned = owned.clone();
     wrong_owned.deposit.amount_atoms += 1;
     let mut wrong_lane = both.clone();

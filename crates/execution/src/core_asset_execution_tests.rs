@@ -3572,3 +3572,73 @@
             "minimum order must not exceed maximum order"
         );
     }
+
+    #[test]
+    fn fee_schedule_v1_issued_payment_prices_only_the_first_balance_record() {
+        let _pin = pin_historical_fixture();
+        let genesis = Genesis::for_new_chain("issued-payment", 25);
+        let f = fee_claim_fixture(10_000);
+        let asset = AssetDefinition::new(&genesis.chain_id, &f.sender, "USD", 1, 6).unwrap();
+        let id = asset.asset_id.clone();
+        let mut initial = f.ledger.clone();
+        initial.asset_definitions.push(asset);
+        let bytes = |tx: &SignedAssetTransaction| {
+            (serde_json::to_vec(tx).unwrap().len() as u64).div_ceil(512)
+        };
+        for operation in [
+            AssetTransactionOperation::IssuedPayment(IssuedPaymentOperation {
+                from: f.sender.clone(),
+                issuer: f.sender.clone(),
+                to: f.recipient.clone(),
+                asset_id: id.clone(),
+                amount: 10,
+            }),
+            AssetTransactionOperation::IssuedPaymentV2(postfiat_types::IssuedPaymentV2Operation {
+                from: f.sender.clone(),
+                issuer: f.sender.clone(),
+                to: f.recipient.clone(),
+                asset_id: id.clone(),
+                amount: 10,
+                memos: vec![],
+            }),
+        ] {
+            let sign = |fee, sequence| {
+                signed_asset_transaction(
+                    &genesis, &f.sender_key, operation.transaction_kind(), fee, sequence,
+                    operation.clone(),
+                )
+            };
+            let base = bytes(&sign(20, 1));
+            let floor = base + 10;
+            for gate in [Some(1), None] {
+                let mut state = initial.clone();
+                let rules = AssetExecutionCompatibility::strict()
+                    .with_require_memo_activation_height(Some(1))
+                    .with_asset_gate_v1_activation_height(gate);
+                let tx = sign(base, 1);
+                assert_eq!(
+                    asset_transaction_state_expansion_fee_with_compatibility(&state, &tx, 3, rules),
+                    if gate.is_some() { 10 } else { 0 }
+                );
+                let rules = rules.with_account_profile(&genesis);
+                for fee in [base, floor - 1] {
+                    let r = asset_in_block(&genesis, &mut state, &sign(fee, 1), 3, rules);
+                    assert_eq!(r.code, "fee_too_low");
+                    assert_eq!((r.minimum_fee, r.fee_burned), (floor, 0));
+                    assert_eq!(state, initial);
+                }
+                for (sequence, fee) in [(1, floor), (2, base)] {
+                    let tx = sign(fee, sequence);
+                    assert_eq!(bytes(&tx), base);
+                    assert_eq!(
+                        minimum_asset_transaction_fee_for_ledger_with_compatibility(&state, &tx, 3, rules),
+                        fee
+                    );
+                    let r = asset_in_block(&genesis, &mut state, &tx, 3, rules);
+                    assert!(r.accepted, "{r:?}");
+                    assert_eq!((r.minimum_fee, r.fee_burned, r.state_expansion_fee), (fee, fee, fee - base));
+                    assert_eq!(state.trustline_for_account_asset(&f.recipient, &id).unwrap().balance, sequence * 10);
+                }
+            }
+        }
+    }

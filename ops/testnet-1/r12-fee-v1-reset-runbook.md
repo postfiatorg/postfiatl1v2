@@ -119,9 +119,18 @@ per-host measurements and full common-height headers under E.
 | 9. Growth | ≤530,000 B for a comparable single-transfer block. Over 60 min steady load record bytes/block, disk growth/payment, median and p95 CPU seconds/block on all 25. Zero size refusals or growing queues. |
 
 Time transfers from first submit through confirmation including retries.
-Time FastPay from first sign request to applied certificate and record block
-inclusion separately. Freeze proxy and request limits. Set separate FastPay
-latency and growth targets from the six-host comparison.
+Freeze proxy and request limits. Set the FastPay growth target from the
+six-host comparison.
+
+**Gate 3 fails if FastPay p50 exceeds 500 ms or p95 exceeds 1,000 ms.**
+Run the [T2 L0 proxy test](../../docs/specs/network-benchmark-v1.md#8-what-passes)
+on the isolated candidate. Time 50 consecutive sends from the first
+`owned_sign_v3` request through the `owned_apply_v3` reply with 17 distinct
+signed committee acknowledgements, including retries. Require 50/50.
+Flag every send over 1 s as unacceptable. Record the maximum, convergence
+wait, proxy apply timings and later block inclusion separately. Repeat
+through Task Node and report each route separately. Never pool committee
+sizes or substitute a certificate-only measurement.
 
 For independent reads use the [fleet reader](../../benchmarks/live-network/run)
 with an approved private inventory including both replicas. Supply `SINCE`
@@ -276,6 +285,11 @@ printf '%s  %s\n' "${SHA:?}" "$BIN" | sha256sum -c -
   25-entry `RPC_FLEET` (`validator-N=host:port`, comma separated). Replace the
   six-host default, separate the `FASTPAY_CERTIFICATE_OUTBOX_PATH`, refresh
   committee caches and serve the rebuilt wallet via `WALLET_STATIC_DIR`.
+  Verify current RPC read summaries and `rpc-serve --keep-alive` on each
+  validator. Check the effective proxy settings
+  `FASTPAY_ROUTE_WARMUP_ENABLED=true`, `ENABLE_UPSTREAM_KEEPALIVE=true`
+  and `FASTPAY_CERTIFICATE_FINALITY_ENABLED=true`. Confirm background
+  refresh completes within both cache lifetimes without stalling blocks.
   Check HTTP 200 for the app, domain, fee quotes and read/write routing.
 - [ ] Repoint `navcoin-relay.service` and its authenticated upstreams. Refresh
   NAV issuer, asset IDs, proof profiles, finalized reserve packet and pricing

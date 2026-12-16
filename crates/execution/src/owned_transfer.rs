@@ -1502,14 +1502,6 @@ pub fn apply_owned_deposit(
     apply_owned_deposit_for_profile(ledger, signed, finalized_height, crate::AssetExecutionCompatibility::strict())
 }
 
-fn deposit_floor_v1(
-    payload: serde_json::Result<Vec<u8>>,
-    algorithm: &str,
-) -> Option<u64> {
-    signed_fee_v1(payload, TxFamily::FastPayDeposit, algorithm, false,
-        TRANSFER_ACCOUNT_CREATION_FEE, false)
-}
-
 fn apply_owned_deposit_for_profile(
     ledger: &mut LedgerState,
     signed: &postfiat_types::SignedOwnedDepositV1,
@@ -1518,13 +1510,6 @@ fn apply_owned_deposit_for_profile(
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
     let root_accounts_active = compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
-    if compatibility.fee_schedule_v1_active(finalized_height) {
-        let required = deposit_floor_v1(serde_json::to_vec(signed), &signed.algorithm_id)
-            .ok_or(OwnedTransferError::Overflow)?;
-        if deposit.fee_pft < required {
-            return Err(OwnedTransferError::InsufficientFee { fee: deposit.fee_pft, required });
-        }
-    }
     if !crate::everyday_intent_matches(deposit.everyday_intent, compatibility.deposit_account_hash, ledger,
         &deposit.source_address, &signed.algorithm_id) {
         return Err(OwnedTransferError::OwnerAuthFailed);

@@ -116,6 +116,7 @@ class FastpayCertificateOutbox {
       : COMPLETED_RETENTION_MS;
     this.records = new Map();
     this.completedRecords = new Map();
+    this.applyBatches = new Map();
     this.load();
   }
 
@@ -220,6 +221,11 @@ class FastpayCertificateOutbox {
     return [...this.records.values()].map(clone);
   }
 
+  pendingRecord(certificateId) {
+    const record = this.records.get(certificateId);
+    return record ? clone(record) : null;
+  }
+
   completed() {
     this.compact();
     return [...this.completedRecords.values()].map(clone);
@@ -269,35 +275,61 @@ class FastpayCertificateOutbox {
     return clone(stored);
   }
 
-  markApplied(certificateId, validatorId, acknowledgement = null) {
-    const record = this.records.get(certificateId);
-    if (!record) return null;
-    const before = clone(record);
-    let changed = false;
-    if (!record.applied_validators.includes(validatorId)) {
-      record.applied_validators.push(validatorId);
-      record.applied_validators.sort();
-      changed = true;
+  // Group receipts already arriving in the same event-loop turn. Every
+  // waiter observes the same durable write or the same failure. No timer
+  // waits for a straggler and no acknowledgement counts before fsync.
+  markAppliedTogether(certificateId, validatorId, acknowledgement) {
+    let batch = this.applyBatches.get(certificateId);
+    if (!batch) {
+      const entries = [];
+      const flushed = new Promise((resolve, reject) => {
+        setImmediate(() => {
+          this.applyBatches.delete(certificateId);
+          try {
+            resolve(this.markAppliedBatch(certificateId, entries));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      batch = { entries, flushed };
+      this.applyBatches.set(certificateId, batch);
     }
-    if (acknowledgement !== null) {
+    batch.entries.push({ validatorId, acknowledgement: clone(acknowledgement) });
+    return batch.flushed;
+  }
+
+  markApplied(certificateId, validatorId, acknowledgement = null) {
+    return this.markAppliedBatch(certificateId, [{ validatorId, acknowledgement }]);
+  }
+
+  markAppliedBatch(certificateId, entries) {
+    const before = this.records.get(certificateId);
+    if (!before) return null;
+    const record = clone(before);
+    const applied = new Set(record.applied_validators);
+    const acknowledgements = new Map(record.apply_acknowledgements.map(ack => [ack.validator_id, ack]));
+    let changed = false;
+    for (const { validatorId, acknowledgement } of entries) {
+      applied.add(validatorId);
+      if (acknowledgement === null) continue;
       if (acknowledgement?.schema !== 'postfiat-fastpay-apply-ack-v1'
           || acknowledgement.validator_id !== validatorId) {
         throw new Error('FastPay apply acknowledgement does not match its validator');
       }
-      const withoutValidator = record.apply_acknowledgements
-        .filter(value => value.validator_id !== validatorId);
-      withoutValidator.push(clone(acknowledgement));
-      withoutValidator.sort((left, right) => left.validator_id.localeCompare(right.validator_id));
-      record.apply_acknowledgements = withoutValidator;
+      acknowledgements.set(validatorId, clone(acknowledgement));
       changed = true;
     }
-    if (changed) {
-      try {
-        this.persist();
-      } catch (error) {
-        this.records.set(certificateId, before);
-        throw error;
-      }
+    if (!changed && applied.size === record.applied_validators.length) return record;
+    record.applied_validators = [...applied].sort();
+    record.apply_acknowledgements = [...acknowledgements.values()]
+      .sort((left, right) => left.validator_id.localeCompare(right.validator_id));
+    this.records.set(certificateId, record);
+    try {
+      this.persist();
+    } catch (error) {
+      this.records.set(certificateId, before);
+      throw error;
     }
     return clone(record);
   }
@@ -380,7 +412,7 @@ class FastpayCertificateOutbox {
       schema: SCHEMA,
       records: [...this.records.values()],
       completed: [...this.completedRecords.values()],
-    }, null, 2)}\n`;
+    })}\n`;
     if (Buffer.byteLength(body, 'utf8') > MAX_OUTBOX_BYTES) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
     }

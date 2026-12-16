@@ -305,12 +305,13 @@ async function main() {
         pool.close();
     });
 
-    // Both reads of 4 December: only finality submits get more than one
-    // connection; everything else keeps one per channel, as before.
-    await check('only the finality channel is pooled', async () => {
+    await check('only finality and apply pool connections, with a single spare for apply', async () => {
         const { routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true });
         assert.ok(routing.upstreamRpcConnection('fixture', 1, routing.FINALITY_UPSTREAM_CHANNEL) instanceof routing.UpstreamRpcLanePool);
-        for (const channel of ['default', 'status', 'fastpay-vote', 'fastpay-apply']) {
+        const apply = routing.upstreamRpcConnection('fixture', 1, 'fastpay-apply');
+        assert.ok(apply instanceof routing.UpstreamRpcLanePool);
+        assert.strictEqual(apply.laneLimit, 2);
+        for (const channel of ['default', 'status', 'fastpay-committee', 'fastpay-vote']) {
             assert.ok(routing.upstreamRpcConnection('fixture', 1, channel) instanceof routing.UpstreamRpcConnection, channel);
         }
         routing.closeUpstreamRpcConnections();
