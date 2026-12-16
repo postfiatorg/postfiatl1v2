@@ -224,20 +224,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
         let deposit = match &expanded.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => Some(signed.deposit.fee_pft),
             FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some(signed.deposit.fee_pft),
-            FastLanePrimaryOperationV1::Redeem { .. }
-            | FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
-            | FastLanePrimaryOperationV1::Control { .. }
-            | FastLanePrimaryOperationV1::IssuerControl { .. } => {
-                return Receipt::rejected(
-                    tx_id,
-                    "unsupported_fee_family",
-                    "unlisted v1 proof or certificate",
-                );
-            }
-            FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
-            | FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
-            | FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
-            | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => None,
+            _ => None,
         };
         if let Some(paid) = deposit {
             let Some(floor) = deposit_floor_v1(transaction) else {
