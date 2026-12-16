@@ -3195,11 +3195,24 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     .unwrap_or(u64::MAX);
 
     let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
+    let everyday_intent = if v1 {
+        genesis
+            .root_account_hash
+            .zip(sender.root_authority.as_ref())
+            .map(
+                |(chain_hash, authority)| postfiat_types::root_accounts::EverydayIntent {
+                    chain_hash,
+                    epoch: authority.epoch,
+                },
+            )
+    } else {
+        None
+    };
     let mut fee = MIN_TRANSFER_FEE;
     let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let (quote_from, quote_to, base_transfer_fee, state_expansion_fee, weight_bytes) =
             if memos.is_empty() {
-                let signed = quote_signed_transfer(
+                let mut signed = quote_signed_transfer(
                     &genesis,
                     quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
@@ -3208,6 +3221,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     fee,
                     sequence,
                 )?;
+                signed.unsigned.everyday_intent = everyday_intent;
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
@@ -3232,7 +3246,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     },
                 )
             } else {
-                let signed = quote_signed_payment_v2(
+                let mut signed = quote_signed_payment_v2(
                     &genesis,
                     quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
@@ -3242,6 +3256,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                     sequence,
                     memos.clone(),
                 )?;
+                signed.unsigned.everyday_intent = everyday_intent;
                 (
                     signed.unsigned.from.clone(),
                     signed.unsigned.to.clone(),
@@ -3544,7 +3559,12 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             operation.clone(),
         )?;
         if v1 && prepaid {
-            break (0, 0, 0, serde_json::to_vec(&signed).map_err(invalid_data)?.len());
+            break (
+                0,
+                0,
+                0,
+                serde_json::to_vec(&signed).map_err(invalid_data)?.len(),
+            );
         }
         let base_asset_fee = minimum_asset_transaction_fee(&signed);
         let state_expansion_fee = asset_transaction_state_expansion_fee_with_compatibility(
@@ -5848,8 +5868,11 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
                     postfiat_types::MAX_TRANSFER_SIGNATURE_HEX_LEN,
                 )
             };
-            let vote_bytes = VOTE_FIELDS + ESCAPED_ID_BYTES + 2 * validator_profile::ACTIVE.signature_len();
-            let chain_bytes = serde_json::to_string(&genesis.chain_id).map_err(invalid_data)?.len();
+            let vote_bytes =
+                VOTE_FIELDS + ESCAPED_ID_BYTES + 2 * validator_profile::ACTIVE.signature_len();
+            let chain_bytes = serde_json::to_string(&genesis.chain_id)
+                .map_err(invalid_data)?
+                .len();
             [
                 Some(ORDER_FIELDS + chain_bytes + key_bytes + signature_bytes),
                 options.inputs_count.checked_mul(INPUT_BYTES),

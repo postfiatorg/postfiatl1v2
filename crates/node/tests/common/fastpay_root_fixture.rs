@@ -283,7 +283,13 @@ pub fn setup_seeded_root_chain_with(
     compact_activation: Option<u64>,
 ) -> SeededRootChain {
     setup_seeded_root_chain_with_fees(
-        root_dir, name, validator_count, committee_members, input_count, compact_activation, None,
+        root_dir,
+        name,
+        validator_count,
+        committee_members,
+        input_count,
+        compact_activation,
+        None,
     )
 }
 

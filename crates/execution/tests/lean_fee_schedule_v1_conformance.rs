@@ -136,6 +136,15 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
                 ..cert
             },
         ),
+        (
+            "everyday_signed_payment",
+            TxMetrics {
+                sig_scheme: SigScheme::MlDsa87,
+                creates_new_account: true,
+                creation_reserve: 10,
+                ..metrics(TransparentTransfer, 15_376)
+            },
+        ),
     ];
     let proof = tx_proof_units_v1(&metrics(Sp1Groth16Asset, 0)).unwrap();
     let limit = postfiat_types::FEE_V1_BLOCK_PROOF_COMPUTE_UNITS_MAX;
@@ -150,7 +159,7 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         let units = tx_proof_units_v1(&m).unwrap();
         rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
     }
-    assert_eq!(labels.len(), 20);
+    assert_eq!(labels.len(), 21);
     fs::write(&trace, &rows).unwrap();
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
     let executable = "fee_schedule_v1_check";
@@ -192,5 +201,5 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         fs::write(&trace, mutated).unwrap();
         assert_eq!(check().status.code(), Some(1));
     }
-    println!("fee-schedule-v1 differential oracle passed (20 vectors)");
+    println!("fee-schedule-v1 differential oracle passed (21 vectors)");
 }

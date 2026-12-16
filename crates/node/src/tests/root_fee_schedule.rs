@@ -254,3 +254,60 @@ fn prepaid_replacement_uses_its_zero_quote_once() {
     );
     assert_eq!(refused.code, "fee_too_low");
 }
+
+#[test]
+fn everyday_payment_quote_matches_signed_bytes() {
+    let f = setup();
+    let dir = f.dir.path();
+    let source = f.root.address.to_string();
+    let destination = RootAddress::derive(f.domain.chain_hash, &[8; 64]).to_string();
+    // The intent crosses a byte quantum at this memo length.
+    for memo_bytes in [0, 142] {
+        let options = TransferFeeQuoteOptions {
+            data_dir: dir.into(),
+            from: source.clone(),
+            to: destination.clone(),
+            amount: 10_000,
+            sequence: None,
+            memo_type: None,
+            memo_format: None,
+            memo_data: (memo_bytes > 0).then(|| "ab".repeat(memo_bytes)),
+        };
+        let quote = transfer_fee_quote(options.clone()).unwrap();
+        let (family, unsigned) = if memo_bytes == 0 {
+            let tx = crate::storage_commit::quote_signed_transfer(
+                &f.genesis,
+                EVERYDAY,
+                source.clone(),
+                destination.clone(),
+                options.amount,
+                quote.minimum_fee,
+                quote.sequence,
+            )
+            .unwrap();
+            ("transfer", serde_json::to_vec(&tx.unsigned).unwrap())
+        } else {
+            let tx = crate::storage_commit::quote_signed_payment_v2(
+                &f.genesis,
+                EVERYDAY,
+                source.clone(),
+                destination.clone(),
+                options.amount,
+                quote.minimum_fee,
+                quote.sequence,
+                crate::storage_commit::payment_v2_quote_memos(&options).unwrap(),
+            )
+            .unwrap();
+            ("payment", serde_json::to_vec(&tx.unsigned).unwrap())
+        };
+        let signed = sign_everyday_transaction(&f.day, 1, family, &unsigned).unwrap();
+        assert_eq!(quote.transfer_weight_bytes, signed.len() as u64);
+        if memo_bytes > 0 {
+            submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+                data_dir: dir.into(),
+                signed_payment_v2_json: String::from_utf8(signed).unwrap(),
+            })
+            .expect("admit the signed payment at the quoted fee");
+        }
+    }
+}
