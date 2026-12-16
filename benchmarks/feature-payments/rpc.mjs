@@ -38,6 +38,7 @@ function session(socket) {
         close() { socket.close(); },
         send(frame, timeout) {
           return new Promise((ok, fail) => {
+            if (socket.readyState !== 1) return fail(Error("closed"));
             const finish = callback => value => {
               clearTimeout(deadline);
               waiting.delete(frame.id);
