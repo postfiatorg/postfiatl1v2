@@ -5762,7 +5762,9 @@ fn wc1_view_growth_and_isolated_timeout_queue() {
 
 #[test]
 fn wc1_signed_pull_survives_endpoint_change_and_rejects_tampering() {
-    let _guard = VALIDATOR_LOOP_TEST_LOCK.lock().unwrap();
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut net = LoopTestNet::create("authenticated-pull");
     let topology = read_topology_file(&net.topology_file).unwrap();
     let dir = &net.data_dirs[0];
@@ -5842,4 +5844,165 @@ fn wc1_signed_pull_survives_endpoint_change_and_rejects_tampering() {
     .unwrap();
     assert_eq!(result.batch, payload);
     net.stop(0);
+}
+
+/// One local regression sample, not a live G8 percentile run. Include
+/// receipt propagation, and subtract only the proposer's monotonic round.
+#[test]
+#[ignore = "disk latency benchmark, use POSTFIAT_VALIDATOR_FAST_FORWARD=1 CARGO_PROFILE_TEST_OPT_LEVEL=2"]
+fn forced_non_proposer_latency_long_heartbeat() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::create("non-proposer-latency");
+    let proposer = postfiat_ordering_fast::leader_for_view(&net.validator_ids, 1, 0).unwrap();
+    let leader = net.index_of(&proposer);
+    let receiver = (leader + 1) % VALIDATORS;
+    let recipient = new_account().address;
+    let transfer = sign_faucet_transfers(&net, std::slice::from_ref(&recipient), 1000)
+        .pop()
+        .unwrap();
+    let tx_id = postfiat_execution::transfer_tx_id(&transfer);
+    let make_config = loop_config(net.topology_file.clone(), 60_000, 120_000);
+    net.start_all(&|dir| {
+        let mut config = make_config(dir);
+        config.poll_ms = 250;
+        config
+    });
+    let ready = Instant::now();
+    while !(0..VALIDATORS).all(|i| net.events(i).iter().any(|e| e["event"] == "height")) {
+        assert!(ready.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let listener = net.rpc_listeners[receiver].take().unwrap();
+    let options = rpc_options(&net, receiver, 1);
+    let server = thread::spawn(move || rpc_serve_inner(options, Some(listener)));
+    let request = RpcRequest::empty("non-proposer", "mempool_submit_signed_transfer_finality")
+        .with_param(
+            "signed_transfer_json",
+            serde_json::to_string(&transfer).unwrap(),
+        )
+        .unwrap();
+    let started = Instant::now();
+    let response = send_rpc(net.rpc_base_port + receiver as u16, &request);
+    let elapsed = started.elapsed().as_millis() as u64;
+    assert!(response.ok, "{:?}", response.error);
+    let result = response.result.unwrap();
+    assert_eq!(result["tx_id"], tx_id);
+    assert_eq!(result["finality"]["confirmed"], true);
+    assert_eq!(result["finality"]["receipt"]["accepted"], true);
+    assert_eq!(result["finality"]["block"]["header"]["height"], 1);
+    server.join().unwrap().unwrap();
+    let all = (0..VALIDATORS).collect::<Vec<_>>();
+    assert!(net.wait_all_at_least(&all, 1, Duration::from_secs(60)));
+    net.stop_all();
+    net.assert_no_fork(&all);
+    let ledger = NodeStore::new(&net.data_dirs[receiver])
+        .read_ledger()
+        .unwrap();
+    assert_eq!(
+        ledger
+            .accounts
+            .iter()
+            .find(|a| a.address == recipient)
+            .unwrap()
+            .balance,
+        1000
+    );
+    let events = net.events(leader);
+    let block = events
+        .iter()
+        .find(|e| e["event"] == "block" && e["height"] == 1)
+        .unwrap();
+    let round = block["round_ms"].as_u64().unwrap();
+    let outside = elapsed
+        .checked_sub(round)
+        .expect("the matching round must fit inside L1");
+    println!("forced non-proposer validator-{receiver} -> {proposer}: L1={elapsed} round={round} outside={outside} ms");
+    let origin = net.events(receiver);
+    assert!(origin
+        .iter()
+        .any(|e| e["receipt_confirmed_ms"].is_number() && e["tx_id"] == tx_id));
+    assert!(events
+        .iter()
+        .any(|e| e["forward_admitted_ms"].is_number() && e["tx_id"] == tx_id));
+    assert!(origin
+        .iter()
+        .any(|e| e["admission_ms"].is_number() && e["tx_id"] == tx_id));
+    let sent = origin
+        .iter()
+        .find(|e| e["forward_sent_ms"].is_number() && e["to"] == proposer)
+        .unwrap();
+    assert!(events.iter().any(|e| e["forward_received_ms"].is_number()
+        && e["message_id"] == sent["message_id"]
+        && e["tx_ids"][0] == tx_id));
+    for field in ["round_start_ms", "proposal_built_ms", "certified_ms"] {
+        assert!(events
+            .iter()
+            .any(|e| e[field].is_number() && e["height"] == 1));
+    }
+    if fast_forward_enabled() {
+        assert!(outside <= 400, "{outside} ms outside the round");
+    } else {
+        assert!(outside < 15_000, "{outside} ms outside the round");
+    }
+}
+
+#[test]
+fn forwarded_transfer_admission_redb_opens() {
+    if !fast_forward_enabled() {
+        // Avoid racing other tests through process-wide environment changes.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("forwarded_transfer_admission_redb_opens")
+            .env("POSTFIAT_VALIDATOR_FAST_FORWARD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = fresh_temp_dir("forwarded-admission");
+    let data_dir = init_single_validator_redb_chain(&root);
+    commit_transfer_block(&data_dir, &root.join("blocks"), 1);
+    let tx = submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(data_dir.join("faucet_key.json")),
+        to: dummy_recipient(2),
+        amount: 100,
+    })
+    .unwrap();
+    let mut shared = postfiat_types::MempoolState::empty();
+    shared.pending.push(tx);
+    NodeStore::new(&data_dir)
+        .write_mempool(&postfiat_types::MempoolState::empty())
+        .unwrap();
+    let db = redb_directory(&data_dir);
+    let opens =
+        || postfiat_storage::transactional::transactional_open_counts_for(&db).database_opens;
+    let mut ack = ValidatorLoopAck::default();
+    let before = opens();
+    let started = Instant::now();
+    admit_shared_entries(&data_dir, &shared, &mut ack);
+    let elapsed = started.elapsed();
+    let n = opens() - before;
+    println!("forwarded admission opens={n} elapsed={elapsed:?}");
+    assert_eq!(ack.admitted, 1, "{:?}", ack.detail);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mempool_wake_observes_atomic_replacement_before_poll() {
+    let root = fresh_temp_dir("mempool-wake");
+    let mut wake = MempoolWake::open(&root).unwrap();
+    // Both events may precede wait, as when admission races the loop tick.
+    for target in ["unrelated.json", postfiat_storage::MEMPOOL_FILE] {
+        let tmp = root.join("stage");
+        std::fs::write(&tmp, b"{}").unwrap();
+        std::fs::rename(tmp, root.join(target)).unwrap();
+    }
+    let start = Instant::now();
+    wake.wait(Duration::from_secs(5)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    std::fs::remove_dir_all(root).unwrap();
 }

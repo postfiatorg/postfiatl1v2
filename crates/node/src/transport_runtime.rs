@@ -7503,6 +7503,12 @@ pub(super) fn transport_peer_certified_batch_round(
         prevalidated_unsigned_proposal.block_time_ms = proposal.block_time_ms;
         prevalidated_unsigned_proposal.late_votes = proposal.late_votes.clone();
     }
+    if options.require_local_proposer {
+        crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "proposal_built", serde_json::json!({
+            "height": proposal.block_height, "view": proposal.view,
+            "batch_id": proposal.batch_id, "proposal_built_ms": crate::validator_loop::unix_ms()
+        }));
+    }
     let proposal_ms = monotonic_elapsed_ms(proposal_start);
 
     let target_selection_start = Instant::now();
@@ -8043,6 +8049,12 @@ pub(super) fn transport_peer_certified_batch_round(
     let proposal_hash = certificate.proposal_hash.clone().ok_or_else(|| {
         "peer certified batch round certificate did not carry proposal hash".to_string()
     })?;
+    if options.require_local_proposer {
+        crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "certified", serde_json::json!({
+            "height": proposal.block_height, "view": proposal.view,
+            "batch_id": proposal.batch_id, "certified_ms": crate::validator_loop::unix_ms()
+        }));
+    }
     let certification = BatchCertificateRoundReport {
         schema: "postfiat.batch_certificate_round.v1".to_string(),
         chain_id: certificate.chain_id.clone(),

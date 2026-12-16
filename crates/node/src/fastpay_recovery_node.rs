@@ -12,11 +12,38 @@ pub(super) const FASTPAY_HELD_EFFECT_SCHEMA_V1: &str = "postfiat-fastpay-held-ef
 
 #[derive(Debug, Clone, Default)]
 pub struct FastPayRpcMetrics {
+    pub phases: FastPayPhases,
     pub redb_lease_wait_ms: Option<f64>,
     pub wal_fdatasync_ms: Option<f64>,
     pub ledger_cache_hit: Option<bool>,
     pub redb_opened: Option<bool>,
     pub order_lru_hit: Option<bool>,
+}
+
+/// Monotonic handler durations, including failed attempts. The sync time
+/// is part of lock_ms. Verification includes admission or certificate execution.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct FastPayPhases {
+    pub load_state_ms: f64,
+    pub verify_ms: f64,
+    pub sign_ms: f64,
+    pub lock_ms: f64,
+    pub lock_fsync_ms: f64,
+    pub journal_ms: f64,
+    pub total_ms: f64,
+}
+
+pub(super) struct PhaseTimer(std::time::Instant, fn(&mut FastPayPhases) -> &mut f64);
+impl PhaseTimer {
+    pub(super) fn start(field: fn(&mut FastPayPhases) -> &mut f64) -> Self {
+        Self(std::time::Instant::now(), field)
+    }
+}
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        update_fastpay_rpc_metrics(|metrics| *(self.1)(&mut metrics.phases) += ms);
+    }
 }
 
 thread_local! {
@@ -27,6 +54,7 @@ thread_local! {
 fn begin_fastpay_rpc_metrics() {
     FASTPAY_RPC_METRICS.with(|slot| {
         *slot.borrow_mut() = Some(FastPayRpcMetrics {
+            phases: FastPayPhases::default(),
             redb_lease_wait_ms: Some(0.0),
             wal_fdatasync_ms: None,
             ledger_cache_hit: Some(false),
@@ -1185,9 +1213,18 @@ fn decode_fastpay_wal_file(
     Ok((journal, chain_hash))
 }
 
-fn load_or_refresh_fastpay_wal_head(
-    data_dir: &std::path::Path,
-) -> io::Result<Option<FastPayWalHead>> {
+pub(super) fn fastpay_hot_path_enabled() -> bool {
+    std::env::var("POSTFIAT_FASTPAY_HOT_PATH").as_deref() == Ok("1")
+}
+
+fn load_or_refresh_fastpay_wal_head(data_dir: &Path) -> io::Result<Option<FastPayWalHead>> {
+    read_fastpay_wal_head(data_dir, Clone::clone)
+}
+
+fn read_fastpay_wal_head<T>(
+    data_dir: &Path,
+    select: impl FnOnce(&FastPayWalHead) -> T,
+) -> io::Result<Option<T>> {
     let wal_path = data_dir.join(FASTPAY_SPECULATIVE_WAL_FILE);
     if !wal_path.exists() {
         return Ok(None);
@@ -1200,7 +1237,7 @@ fn load_or_refresh_fastpay_wal_head(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(head) = tracker.get(&dir_key) {
             if head.identity == identity {
-                return Ok(Some(head.clone()));
+                return Ok(Some(select(head)));
             }
         }
     }
@@ -1214,27 +1251,37 @@ fn load_or_refresh_fastpay_wal_head(
     let mut tracker = fastpay_wal_tracker()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    tracker.insert(dir_key, head.clone());
-    Ok(Some(head))
+    let result = select(&head);
+    tracker.insert(dir_key, head);
+    Ok(Some(result))
 }
 
 fn fastpay_speculative_journal_hash(data_dir: &std::path::Path) -> io::Result<[u8; 32]> {
     let v1_path = data_dir.join(FASTPAY_SPECULATIVE_JOURNAL_FILE);
     let v2_path = data_dir.join(FASTPAY_SPECULATIVE_WAL_FILE);
+    // Cache validation only needs the digest, not a deep copy of every
+    // pending certificate and its signatures.
+    let chain_hash = || {
+        if fastpay_hot_path_enabled() {
+            read_fastpay_wal_head(data_dir, |head| head.chain_hash)
+        } else {
+            Ok(load_or_refresh_fastpay_wal_head(data_dir)?.map(|head| head.chain_hash))
+        }
+    };
     let shadow = fastpay_wal_shadow_verify_enabled();
 
     if !shadow && v1_path.exists() {
         let raw = read_fastpay_journal_text(&v1_path)?;
         let v1_hash = sha256_bytes(raw.as_bytes());
         if v2_path.exists() {
-            if let Some(head) = load_or_refresh_fastpay_wal_head(data_dir)? {
-                return Ok(rolling_wal_chain_hash(head.chain_hash, &v1_hash));
+            if let Some(head) = chain_hash()? {
+                return Ok(rolling_wal_chain_hash(head, &v1_hash));
             }
         }
         return Ok(v1_hash);
     }
-    if let Some(head) = load_or_refresh_fastpay_wal_head(data_dir)? {
-        return Ok(head.chain_hash);
+    if let Some(head) = chain_hash()? {
+        return Ok(head);
     }
     if v1_path.exists() {
         let raw = read_fastpay_journal_text(&v1_path)?;
@@ -2697,8 +2744,12 @@ pub fn owned_sign_v3_typed(
     validator_id: &str,
 ) -> io::Result<postfiat_types::OwnedTransferVote> {
     begin_fastpay_rpc_metrics();
+    let _total = PhaseTimer::start(|p| &mut p.total_ms);
+    let _load_state = PhaseTimer::start(|p| &mut p.load_state_ms);
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
+    drop(_load_state);
+    let _verify = PhaseTimer::start(|p| &mut p.verify_ms);
     ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
     let height = state.height;
     check_fastpay_signing_height(
@@ -2789,6 +2840,8 @@ pub fn owned_sign_v3_typed(
         ));
     }
     reserve_fastpay_vote_capacity(&store, &state.ledger, &signed.order.recovery.lock_id)?;
+    drop(_verify);
+    let _sign = PhaseTimer::start(|p| &mut p.sign_ms);
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
         &committee,
@@ -2797,6 +2850,8 @@ pub fn owned_sign_v3_typed(
         postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
         &serde_json::to_string(&signed.order).map_err(invalid_data)?,
     )?;
+    drop(_sign);
+    let _lock = PhaseTimer::start(|p| &mut p.lock_ms);
     reserve_owned_input_locks(
         &options.data_dir,
         &signed.order.inputs,
@@ -2804,6 +2859,7 @@ pub fn owned_sign_v3_typed(
         &signed.order.recovery.lock_id,
         "owned-sign-v3",
     )?;
+    drop(_lock);
     cache_fastpay_signed_order_v3(&options.data_dir, &signed);
     Ok(postfiat_types::OwnedTransferVote {
         validator_id: validator_id.to_string(),
@@ -3594,13 +3650,17 @@ pub(super) fn owned_apply_v3_with_result(
     certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
+    begin_fastpay_rpc_metrics();
+    let _total = PhaseTimer::start(|p| &mut p.total_ms);
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
         &certificate,
     )
     .map_err(|error| fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}")))?;
-    begin_fastpay_rpc_metrics();
+    let _load_state = PhaseTimer::start(|p| &mut p.load_state_ms);
     let store = NodeStore::new(&options.data_dir);
     let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
+    drop(_load_state);
+    let _verify = PhaseTimer::start(|p| &mut p.verify_ms);
     let height = state.height;
     check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
@@ -3617,7 +3677,10 @@ pub(super) fn owned_apply_v3_with_result(
         ));
     }
     let signer = fastpay_local_signer_eligible(&options.data_dir, &committee, validator_id)?;
-    if signer {
+    // Eligibility already matched the committee key to the active roster
+    // under the ordered-commit guard. The signer still checks the actual key
+    // and signature when constructing the acknowledgement.
+    if signer && !fastpay_hot_path_enabled() {
         local_fastpay_signer_public_key(&options.data_dir, &committee, validator_id)?;
     }
     let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
@@ -3635,8 +3698,11 @@ pub(super) fn owned_apply_v3_with_result(
                 "unanchored FastPay certificate is no longer eligible",
             ));
         }
+        drop(_verify);
+        let _sign = PhaseTimer::start(|p| &mut p.sign_ms);
         let response =
             fastpay_apply_outcome(&options, &committee, validator_id, signer, domain, existing)?;
+        drop(_sign);
         if let Some(cache_key) = state.cache_key {
             store_cached_fastpay_state(CachedFastPayState {
                 key: cache_key,
@@ -3694,8 +3760,13 @@ pub(super) fn owned_apply_v3_with_result(
             .cloned()
             .ok_or_else(|| fastpay_invalid_data("FastPay v3 transfer apply omitted its fence"))?;
         // Construct and verify the response before any durable writes.
+        drop(_verify);
+        let _sign = PhaseTimer::start(|p| &mut p.sign_ms);
         let response =
             fastpay_apply_outcome(&options, &committee, validator_id, signer, domain, &fence)?;
+        drop(_sign);
+        let _journal = PhaseTimer::start(|p| &mut p.journal_ms);
+
         let new_journal_hash = retain_fastpay_speculative_effect(
             &store,
             &next_ledger,

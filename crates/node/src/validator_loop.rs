@@ -34,6 +34,92 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::OnceLock;
 
+fn fast_forward_enabled() -> bool {
+    std::env::var("POSTFIAT_VALIDATOR_FAST_FORWARD").as_deref() == Ok("1")
+}
+
+/// rpc-serve may be a sibling process. Watch the directory because admission
+/// atomically replaces mempool.json. Events are hints only: the loop always
+/// reads the authenticated mempool and follows the ordinary proposal rules.
+/// A missed notification, queue overflow or unsupported platform still has
+/// the configured periodic tick.
+#[cfg(target_os = "linux")]
+struct MempoolWake(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl MempoolWake {
+    fn open(dir: &Path) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        // SAFETY: init returns a new owned descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the valid descriptor is transferred to exactly one File.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: path is NUL terminated and both arguments live through the call.
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_MOVED_TO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+
+    fn wait(&mut self, interval: Duration) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let start = Instant::now();
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while start.elapsed() < interval {
+            let ms = interval
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .clamp(1, i32::MAX as u128);
+            // SAFETY: poll points to one initialized, writable pollfd.
+            let ready = unsafe { libc::poll(&mut poll, 1, ms as i32) };
+            if ready < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if ready == 0 {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            let count = self.0.read(&mut buf)?;
+            let mut events = &buf[..count];
+            while events.len() >= size_of::<libc::inotify_event>() {
+                // SAFETY: the slice holds at least one full header, with
+                // no alignment assumption about the byte buffer.
+                let header = unsafe {
+                    events
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let names = &events[size_of::<libc::inotify_event>()..];
+                let Some((name, rest)) = names.split_at_checked(header.len as usize) else {
+                    return Err(io::Error::other("short inotify event"));
+                };
+                if header.mask & libc::IN_IGNORED != 0 {
+                    return Err(io::Error::other("mempool watch removed"));
+                }
+                if header.mask & libc::IN_Q_OVERFLOW != 0
+                    || name.split(|b| *b == 0).next()
+                        == Some(postfiat_storage::MEMPOOL_FILE.as_bytes())
+                {
+                    return Ok(());
+                }
+                events = rest;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Folder under the data directory that holds the loop's artifacts, its
 /// heartbeat file and its event log.
 pub(crate) const VALIDATOR_LOOP_DIR: &str = "validator-loop";
@@ -231,7 +317,7 @@ pub(crate) fn heartbeat_prepare_min_interval_ms(heartbeat_interval_ms: u64) -> u
     heartbeat_interval_ms.saturating_sub(tolerance)
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
@@ -284,7 +370,10 @@ impl HeartbeatVotePolicy {
     }
 }
 
+type LoopEventLog = Arc<Mutex<Option<std::fs::File>>>;
+
 struct ValidatorLoopInbox {
+    events: OnceLock<(LoopEventLog, String)>,
     /// Timeout votes received from peers, keyed by authenticated sender.
     timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
     /// Timeout certificates received from peers, keyed by authenticated sender.
@@ -302,6 +391,7 @@ struct ValidatorLoopInbox {
 impl ValidatorLoopInbox {
     fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
         Self {
+            events: OnceLock::new(),
             timeout_votes: Mutex::new(BTreeMap::new()),
             certificates: Mutex::new(BTreeMap::new()),
             received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
@@ -505,6 +595,16 @@ fn send_validator_loop_message(
     let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
     set_stream_timeout(&stream, timeout_ms)?;
     write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
+    if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
+        trace_hop(
+            data_dir,
+            local_node_id,
+            "forward_sent",
+            serde_json::json!({
+                "to": target, "message_id": envelope.frame.message_id, "forward_sent_ms": unix_ms()
+            }),
+        );
+    }
     let line =
         read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
             .map_err(TransportLineReadError::into_message)?;
@@ -604,6 +704,23 @@ pub(crate) fn handle_validator_loop_line(
                 "validator loop is not running on this validator; transactions not held".to_string()
             })?;
             let entries = body.entries.len() as u64;
+            // Only trace bounded public transaction ids from the authenticated frame.
+            let ids: Vec<_> = body
+                .entries
+                .pending
+                .iter()
+                .map(|entry| entry.tx_id.as_str())
+                .filter(|id| id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect();
+            trace_hop(
+                data_dir,
+                &local_status.node_id,
+                "forward_received",
+                serde_json::json!({
+                    "from": envelope.frame.from, "message_id": envelope.frame.message_id,
+                    "tx_ids": ids, "forward_received_ms": unix_ms()
+                }),
+            );
             let mut queues = inbox
                 .shared_entries
                 .lock()
@@ -899,7 +1016,16 @@ fn admit_one<T: serde::Serialize>(
 ) -> io::Result<()> {
     let json = serde_json::to_string(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    admit_with_stale_retry(data_dir, || admit(json.clone()))
+    admit_with_stale_retry(data_dir, || {
+        // Match local RPC admission. Each attempt reads the ledger, tip and
+        // governance. Drop the lease before any stale retry sleep or peer I/O.
+        let _lease = if fast_forward_enabled() {
+            NodeStore::new(data_dir).transactional_store_lease()?
+        } else {
+            None
+        };
+        admit(json.clone())
+    })
 }
 
 /// Admits each entry in order. Refusals are counted, not fatal: the sender
@@ -937,6 +1063,7 @@ fn admit_shared_entries(
             ack.already_known += 1;
             continue;
         }
+        let started = Instant::now();
         let result = admit_one(data_dir, &entry.transfer, |json| {
             postfiat_node::submit_signed_transfer_json_to_mempool(
                 postfiat_node::SignedTransferJsonSubmitOptions {
@@ -947,6 +1074,19 @@ fn admit_shared_entries(
             .map(|_| ())
         });
         if result.is_ok() {
+            if let Some(inbox) = inbox.as_ref() {
+                if let Some((events, node)) = inbox.events.get() {
+                    write_loop_event(
+                        events,
+                        node,
+                        "forward_admitted",
+                        serde_json::json!({
+                            "tx_id": postfiat_execution::transfer_tx_id(&entry.transfer),
+                            "forward_admitted_ms": unix_ms(), "elapsed_ms": monotonic_elapsed_ms(started),
+                        }),
+                    );
+                }
+            }
             existing_ids.insert(entry.tx_id.clone());
         }
         record(&entry.tx_id, result, ack);
@@ -1294,6 +1434,24 @@ fn validator_loop_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(VALIDATOR_LOOP_DIR)
 }
 
+/// Unix milliseconds allow joining separate RPC and validator processes.
+/// Use monotonic round_ms for durations. Never subtract unsynchronised hosts.
+pub(crate) fn trace_hop(data_dir: &Path, node: &str, event: &str, fields: serde_json::Value) {
+    if let Some(inbox) = lookup_inbox(data_dir) {
+        if let Some((events, _)) = inbox.events.get() {
+            write_loop_event(events, node, event, fields);
+        }
+    } else if matches!(event, "tx_admitted" | "receipt_confirmed") {
+        // rpc-serve commonly runs in a separate process from the loop.
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(validator_loop_dir(data_dir).join(VALIDATOR_LOOP_EVENTS_FILE))
+        {
+            write_loop_event(&Arc::new(Mutex::new(Some(file))), node, event, fields);
+        }
+    }
+}
+
 fn write_loop_event(
     events: &Arc<Mutex<Option<std::fs::File>>>,
     node_id: &str,
@@ -1312,7 +1470,7 @@ fn write_loop_event(
     let line = record.to_string();
     if let Ok(mut file) = events.lock() {
         if let Some(file) = file.as_mut() {
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
     if std::env::var_os("POSTFIAT_VALIDATOR_LOOP_QUIET").is_none() {
@@ -1716,6 +1874,9 @@ pub(crate) fn run_validator_loop(
         config.heartbeat_interval_ms,
         local_status.block_height,
     )?;
+    let _ = inbox
+        .events
+        .set((Arc::clone(&events), local_status.node_id.clone()));
     let heartbeat_height = Arc::new(AtomicU64::new(local_status.block_height.saturating_add(1)));
     let heartbeat_view = Arc::new(AtomicU64::new(0));
     write_heartbeat(
@@ -1808,12 +1969,38 @@ pub(crate) fn run_validator_loop(
             context: None,
         };
         let poll = Duration::from_millis(config.poll_ms);
+        #[cfg(target_os = "linux")]
+        let mut wake = if fast_forward_enabled() {
+            MempoolWake::open(&config.data_dir)
+                .map_err(|error| {
+                    runtime.event(
+                        "mempool_watch_failed",
+                        serde_json::json!({"error": error.to_string()}),
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
         let mut result = Ok(());
         while !shutdown.load(Ordering::Acquire) {
             if let Err(error) = loop_tick(&mut runtime, &mut state) {
                 runtime.event("tick_error", serde_json::json!({ "error": error }));
             }
             runtime.sync_heartbeat_position(state.height, state.view);
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = &mut wake {
+                match watch.wait(poll) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        runtime.event(
+                            "mempool_watch_failed",
+                            serde_json::json!({"error": error.to_string()}),
+                        );
+                        wake = None;
+                    }
+                }
+            }
             thread::sleep(poll);
         }
         drop(lifecycle);
@@ -1989,7 +2176,33 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         }
     }
     if !fresh.is_empty() {
-        runtime.workers.share_all(&fresh);
+        if fast_forward_enabled() {
+            let context = state
+                .context
+                .as_ref()
+                .ok_or("missing validator loop context")?;
+            let leader = postfiat_ordering_fast::leader_for_view(
+                &context.validator_ids,
+                state.height,
+                state.view,
+            )
+            .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
+            // One enqueue per peer on its normal bounded FIFO. The leader
+            // does not wait for serialization of all the other peers' chunks.
+            if leader != runtime.node_id {
+                runtime.workers.share(&leader, &fresh);
+            }
+            for peer in runtime
+                .workers
+                .senders
+                .keys()
+                .filter(|peer| **peer != leader)
+            {
+                runtime.workers.share(peer, &fresh);
+            }
+        } else {
+            runtime.workers.share_all(&fresh);
+        }
         runtime.event(
             "tx_shared",
             serde_json::json!({ "height": state.height, "entries": fresh.len() }),
@@ -2689,6 +2902,12 @@ fn propose(
         runtime.config.max_view_timeout_ms,
         view,
     );
+    runtime.event(
+        "round_start",
+        serde_json::json!({
+            "height": height, "view": view, "round_start_ms": unix_ms()
+        }),
+    );
     let started = Instant::now();
     let result = transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
         data_dir: runtime.config.data_dir.clone(),
@@ -3170,7 +3389,16 @@ pub(crate) fn rpc_submit_via_validator_loop(
                     });
                 mempool_submit_ms = monotonic_elapsed_ms(admit_start);
                 match admitted {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        trace_hop(
+                            &context.data_dir,
+                            &context.node_id,
+                            "tx_admitted",
+                            serde_json::json!({
+                                "tx_id": submit.tx_id, "admission_ms": unix_ms(), "elapsed_ms": mempool_submit_ms
+                            }),
+                        );
+                    }
                     // Already pending here (a retry, or a peer pushed it first).
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => {
@@ -3308,6 +3536,16 @@ pub(crate) fn rpc_submit_via_validator_loop(
                 ),
             ));
         }
+        trace_hop(
+            &context.data_dir,
+            &context.node_id,
+            "receipt_confirmed",
+            serde_json::json!({
+                "tx_id": submit.tx_id, "receipt_confirmed_ms": unix_ms(),
+                "height": finality.block.header.height, "view": finality.block.header.view,
+                "elapsed_ms": monotonic_elapsed_ms(total_start),
+            }),
+        );
         let result = RpcMempoolSubmitSignedTransferFinalityReport {
             schema: submit.schema.to_string(),
             tx_id: submit.tx_id.clone(),

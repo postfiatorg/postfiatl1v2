@@ -1562,6 +1562,7 @@ fn handle_framed_stream<S: Read + Write>(
                     "ok": response.status == STATUS_OK,
                     "handler_mode": "fastpay_rpc_v2_tls13",
                     "handler_ms": (handler_ms * 1000.0).round() / 1000.0,
+                    "fastpay_phases": fp_metrics.as_ref().map(|m| &m.phases),
                     "fastpay_redb_lease_wait_ms": fp_metrics.as_ref().and_then(|m| m.redb_lease_wait_ms),
                     "fastpay_wal_fdatasync_ms": fp_metrics.as_ref().and_then(|m| m.wal_fdatasync_ms),
                     "fastpay_ledger_cache_hit": fp_metrics.as_ref().and_then(|m| m.ledger_cache_hit),
