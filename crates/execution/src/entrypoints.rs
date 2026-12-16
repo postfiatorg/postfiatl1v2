@@ -1871,45 +1871,33 @@ fn execute_asset_transaction_with_checked_preimage(
         authority.protection_fees -= protected_charge;
     }
 
-    let spending_after_fee = source.root_authority.as_ref().map(|auth| auth.spending);
-    let mut bridge_hold_events = Vec::new();
-    let (applied, verified) = track_sp1_verification(|| {
-        apply_asset_operation(
-            genesis,
-            ledger,
-            &mut next_ledger,
-            transaction,
-            block_height,
-            bridge_rules,
-            orchard_balances,
-            &mut bridge_hold_events,
-        )
-    });
-    let reject = |ledger: &mut LedgerState, code: &'static str, message: String| {
-        let fee = if v1 && verified
-            && asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset)
-        {
-            // Commit only the authenticated fee and replay protection. A root
-            // recovery may need to initialize its counter on first use.
-            let payer = ledger.account_mut(&transaction.unsigned.source).expect("verified payer");
-            payer.balance = source_after_fee;
-            if control.is_some() {
-                commit_family_signer(payer, true, &transaction.public_key_hex, block_height, expected_sequence);
-            } else {
-                if let (Some(auth), Some(spending)) = (&mut payer.root_authority, spending_after_fee) {
-                    auth.spending = spending;
-                }
-                payer.sequence = expected_sequence;
-            }
-            transaction.unsigned.fee
+    let mut reserve_proof = None;
+    let reject = |code: &'static str, message: String| {
+        let code = if v1 && code == "sp1_proof_invalid" {
+            "invalid_proof"
+        } else if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::NavReserveSubmit(_)) {
+            // A minimum on the receipt tells the node to consume proof units.
+            return Receipt::rejected(tx_id.clone(), code, message);
         } else {
-            0
+            code
         };
         Receipt::rejected(tx_id.clone(), code, message).with_fee_policy_and_state_expansion(
-            fee, fee, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee,
+            0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee,
         )
     };
-    if let Err((code, message)) = applied.and_then(|()| {
+    let mut bridge_hold_events = Vec::new();
+    if let Err((code, message)) = apply_asset_operation(
+        genesis,
+        ledger,
+        &mut next_ledger,
+        transaction,
+        block_height,
+        bridge_rules,
+        orchard_balances,
+        &mut bridge_hold_events,
+        &mut reserve_proof,
+    )
+    .and_then(|()| {
         if postfiat_types::solana_exit::release_height(
             &genesis.chain_id,
             &transaction.unsigned.genesis_hash,
@@ -1933,12 +1921,7 @@ fn execute_asset_transaction_with_checked_preimage(
         }
         Ok(())
     }) {
-        let code = if v1 && code == "sp1_proof_invalid" {
-            "invalid_proof"
-        } else {
-            code
-        };
-        return reject(ledger, code, message);
+        return reject(code, message);
     }
     if control.is_some() {
         #[cfg(feature = "new-devnet-accounts")]
@@ -1955,15 +1938,22 @@ fn execute_asset_transaction_with_checked_preimage(
         auth.root_sequence = (expected_sequence != auth.epoch).then_some(expected_sequence);
     }
     if let Err(error) = next_ledger.validate_asset_state(&genesis.chain_id) {
-        return reject(ledger, "invalid_asset_state", error);
+        return reject("invalid_asset_state", error);
     }
     if compatibility.reject_legacy_domainless_withdrawal_packet_state {
         if let Some(error) = legacy_domainless_withdrawal_packet_state_error(&next_ledger) {
-            return reject(ledger, "invalid_asset_state", error);
+            return reject("invalid_asset_state", error);
         }
     }
     if let Err(error) = next_ledger.validate_nav_state(&genesis.chain_id) {
-        return reject(ledger, "invalid_nav_state", error);
+        return reject("invalid_nav_state", error);
+    }
+    // Only the trial ledger has used the unverified public values. Nothing
+    // becomes visible until the proof authenticates those exact bytes.
+    if let Some(proof) = reserve_proof {
+        if let Err((code, message)) = proof.verify() {
+            return reject(code, message);
+        }
     }
 
     *ledger = next_ledger;

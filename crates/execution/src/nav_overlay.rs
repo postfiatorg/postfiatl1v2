@@ -988,30 +988,8 @@ fn projection_hash(s: &Snapshot, proof: &[u8]) -> String {
         .expect("fixed fields"),
     )
 }
-pub(super) fn submit(
-    l: &LedgerState,
-    genesis: &Genesis,
-    nav: &NavTrackedAsset,
-    profile: &NavProofProfile,
-    op: &NavReserveSubmitOperation,
-    h: u64,
-    gate: u64,
-) -> Check<(NavReservePublicValuesV1, Snapshot)> {
-    if op.sp1_public_values.len() != postfiat_types::NAV_RESERVE_PUBLIC_VALUES_V1_BYTES {
-        return Err(proof_err(NavSp1VerifyError::PublicValuesDecode));
-    }
-    verify_bounded_sp1_groth16(
-        profile,
-        NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1,
-        &op.sp1_proof_bytes,
-        &op.sp1_public_values,
-    )
-    .map_err(proof_err)?;
-    let v = decode_nav_v2(&op.sp1_public_values).map_err(proof_err)?;
-    bind_submission(l, genesis, nav, profile, op, h, gate, v)
-}
 #[allow(clippy::too_many_arguments)]
-fn bind_submission(
+pub(super) fn bind_submission(
     l: &LedgerState,
     genesis: &Genesis,
     nav: &NavTrackedAsset,
