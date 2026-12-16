@@ -1,0 +1,27 @@
+# Payment timings
+
+Use Node 22 and two dedicated Option D test wallets. Install the existing proxy dependencies with `npm ci --prefix wallet-proxy`. Run the offline suite with `node --test benchmarks/feature-payments/run.test.mjs`.
+
+Each pair of root and everyday JSON backups must belong to the network being measured. Keep them outside the checkout. Fund wallet 1 first. Start with an empty wallet 2 and no other activity on these accounts. The default cycle sends 2,000 atoms to wallet 2, moves 20,000 atoms from wallet 1 into FastPay, sends 2,000 there and withdraws **all** of wallet 2's FastPay PFT to its ordinary balance. Wallet 1 keeps its FastPay change. Each account gets its everyday key appointed once when needed.
+
+```sh
+benchmarks/feature-payments/run --proxy "$PROXY_URL" \
+  --root-1 "$KEYS/wallet-1-root.json" --everyday-1 "$KEYS/wallet-1-everyday.json" \
+  --root-2 "$KEYS/wallet-2-root.json" --everyday-2 "$KEYS/wallet-2-everyday.json" \
+  --source simulated --release "$RELEASE" --commit "$REVISION" --machines "one machine" \
+  --max-fee-atoms 1800 --max-total-atoms 36800 --out "$RUN_DIR" --dry-run
+```
+
+- For a direct proxy use a `wss://` URL or loopback `ws://`. Supply the proxy's `WALLET_PROXY_API_TOKEN` through the environment and set `WALLET_PROXY_ORIGIN` if its allowed origin differs from the proxy origin.
+- For a signed-in Chromium session replace `--proxy "$PROXY_URL"` with `--cdp-port PORT`. Leave one existing Task Node page open. The page opens its same-origin wallet socket. Keys and signing stay in Node. Set `--source live`, the deployed release and revision and `--machines separate` for the public test network.
+- Dry runs quote and sign locally where inputs exist. A missing appointment or FastPay object is reported as a prerequisite. Later fee previews assume one transfer input and one withdrawal input per payment in the cycle. No vote, submission or measurement file is produced. Remove `--dry-run` to spend test funds.
+- `--count N` repeats a cycle or the selected `--step`. Choose `normal-payment`, `into-fastpay`, `fast-payment` or `out-of-fastpay` for just one step. With the default `all`, `--payments-per-cycle N` sends N ordinary and N fast payments per deposit and withdrawal. Adjust `--amount-atoms` and `--wrap-atoms` for fees and change. Keep each inventory within 16 objects.
+- Operations are serial with a 1,000 ms gap by default. Allow more time with `--gap-ms` for shared proxy limits. One FastPay operation requests votes concurrently. The fee cap applies to each signature, including setup. The total cap counts each movement plus fees, including the same funds moving again. Transfers, appointments and FastPay orders use network quotes. For deposits the network exposes only general fee policy. The benchmark checks the reserve and uses the larger of the wallet's 1,000 atoms and the policy floor.
+
+## Restart and results
+
+Use a fresh output directory for a new run. Resume with the same directory, wallets, network, limits and series. Keep all files together. The runner saves the transaction ID or FastPay lock before sending and saves the certificate digest before apply. A lost reply triggers lookup. An unresolved ID, missing quorum or balance mismatch stops progress without resubmitting. A vote interrupted before a certificate exists may require independent recovery. An explicit negative receipt stops the series.
+
+`measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
+
+The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Repeat the completed command to refresh missing observations. Recovery by later block inclusion carries no FastPay latency.

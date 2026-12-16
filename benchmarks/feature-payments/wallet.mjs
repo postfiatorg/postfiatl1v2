@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 import { appointmentId, transferId, depositId } from './ids.mjs';
-import { check } from './rpc.mjs';
+import { check, Failure } from './rpc.mjs';
 
 const WASM = new URL('../../wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url);
 wasm.initSync({ module: readFileSync(WASM) });
@@ -129,14 +129,33 @@ export async function committee(call, domain, validators) {
   return { c, members, quorum };
 }
 
+// The wallet budgets 16 KiB each for order and owner signature, plus
+// 128 bytes per input and 11,000 bytes for each full committee vote.
+const ORDER_BYTES = 16384;
+const OWNER_BYTES = 16384;
+const INPUT_BYTES = 128;
+const VOTE_BYTES = 11000;
+
+export async function quoteFast(ctx, unwrap, inputs, quorum) {
+  const operation = unwrap ? 'unwrap' : 'transfer';
+  const weight = ORDER_BYTES + OWNER_BYTES + INPUT_BYTES * inputs + VOTE_BYTES * quorum;
+  const q = await ctx.call('fastpay_fee_quote', {
+    operation, owner_pubkey_hex: ctx.wallets[unwrap ? 1 : 0].publicKey,
+    inputs_count: inputs, outputs_count: unwrap ? 1 : 2, memo_bytes: 0, estimated_weight_bytes: weight,
+  });
+  check(q.chain_id === ctx.domain.chain_id && q.operation === operation && q.inputs_count === inputs &&
+    q.outputs_count === (unwrap ? 0 : 2) && q.weight_bytes === weight, 'Mismatched FastPay quote');
+  const fee = natural(q.minimum_fee);
+  check(fee <= ctx.maxFee, 'Fee exceeds --max-fee-atoms');
+  return { fee, weight };
+}
+
 export async function fast(ctx, unwrap, a, owned, recipient) {
   const { call, wallets, domain, validators, budget, amount: payment } = ctx;
   const index = unwrap ? 1 : 0;
   const w = wallets[index];
   const { c, members, quorum } = await committee(call, domain, validators);
   const operation = unwrap ? 'unwrap' : 'transfer';
-  // Same conservative certificate budget as the wallet, including change,
-  // the owner's signature and one full vote per committee signer.
   const inputs = [];
   let total = 0;
   let fee;
@@ -145,12 +164,7 @@ export async function fast(ctx, unwrap, a, owned, recipient) {
     inputs.push({ id: o.id, version: natural(o.version) });
     total += o.value;
     if (unwrap && inputs.length < owned.objects.length) continue;
-    weight = 2 * 16384 + 128 * inputs.length + 11000 * quorum;
-    const q = await call('fastpay_fee_quote', { operation, owner_pubkey_hex: w.publicKey,
-      inputs_count: inputs.length, outputs_count: unwrap ? 1 : 2, memo_bytes: 0, estimated_weight_bytes: weight });
-    check(q.chain_id === domain.chain_id && q.operation === operation && q.inputs_count === inputs.length &&
-      q.outputs_count === (unwrap ? 0 : 2) && q.weight_bytes === weight, 'Mismatched FastPay quote');
-    fee = natural(q.minimum_fee);
+    ({ fee, weight } = await quoteFast(ctx, unwrap, inputs.length, quorum));
     if (total > fee + (unwrap ? 0 : payment)) break;
   }
   check(total > fee + (unwrap ? 0 : payment), 'Insufficient FastPay objects');
@@ -185,14 +199,15 @@ export async function certify(call, plan, save) {
   const votes = [];
   await new Promise((resolve, reject) => {
     let remaining = members.size;
+    let failure;
     for (const validator_id of members.keys()) {
       call(prefix + 'sign_v3', { validator_id, order_json }).then(vote => {
         if (votes.length < quorum && vote.validator_id === validator_id && vote.signature_hex) {
           votes.push({ validator_id, signature_hex: vote.signature_hex });
         }
         if (votes.length === quorum) resolve();
-      }).catch(() => {}).finally(() => {
-        if (votes.length + --remaining < quorum) reject(new Error('No vote quorum'));
+      }).catch(e => { failure ??= e; }).finally(() => {
+        if (votes.length + --remaining < quorum) reject(failure ?? new Failure('No vote quorum'));
       });
     }
   });
@@ -202,12 +217,25 @@ export async function certify(call, plan, save) {
   save(digest);
   const result = await call(prefix + 'apply_v3', { cert_json });
   const seen = new Set();
+  const domain = signed.order.domain;
+  let terminal, order;
   for (const ack of result.apply_acknowledgements ?? []) {
     const key = members.get(ack.validator_id);
-    if (key && ack.lock_id === id && ack.certificate_digest === digest &&
-      ack.committee_epoch === signed.order.recovery.committee_epoch &&
-      wasm.wallet_verify_fastpay_apply_ack(JSON.stringify(ack), key)) seen.add(ack.validator_id);
+    if (!key || seen.has(ack.validator_id) || ack.lock_id !== id || ack.certificate_digest !== digest ||
+        ack.committee_epoch !== signed.order.recovery.committee_epoch ||
+        ack.domain?.registry_id !== domain.registry_id ||
+        (terminal && (terminal !== ack.terminal_state_digest || order !== ack.order_digest))) continue;
+    try {
+      sameDomain(domain, ack.domain);
+      if (!wasm.wallet_verify_fastpay_apply_ack(JSON.stringify(ack), key)) continue;
+    } catch {
+      continue;
+    }
+    terminal = ack.terminal_state_digest;
+    order = ack.order_digest;
+    seen.add(ack.validator_id);
   }
   check(result.certificate_final && seen.size >= quorum, 'Missing signed FastPay acknowledgements');
-  return { accepted: true, acknowledgements: seen.size, certificate_id: result.certificate_id };
+  return { accepted: true, acknowledgements: seen.size, certificate_id: result.certificate_id,
+    terminal_digest: terminal };
 }

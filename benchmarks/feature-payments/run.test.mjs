@@ -176,7 +176,7 @@ test('wallet signs deposit, FastPay transfer and withdrawal with the quoted fees
   const group = { ...domain, registry_root: 'bb'.repeat(48), quorum: 5, committee_epoch: 1,
     valid_from_height: 1, new_orders_through_height: 100,
     validators: Array.from({ length: 6 }, (_, i) => ({ validator_id: 'validator-' + i })) };
-  const ctx = { wallets, domain, validators: 6, wrap: 20000, amount: 2000, budget: fee => fee,
+  const ctx = { wallets, domain, validators: 6, maxFee: 1800, wrap: 20000, amount: 2000, budget: fee => fee,
     async call(method, params) {
       if (method === 'owned_recovery_capabilities') return {
         domain: { ...domain, schema: 'postfiat-owned-certificate-domain-v3', registry_id: group.registry_root },

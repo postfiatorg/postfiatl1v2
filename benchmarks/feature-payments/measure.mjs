@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { account, appointment, certify, deposit, fast, inventory, natural, normal } from './wallet.mjs';
+import { account, appointment, certify, committee, deposit, fast, inventory, natural, normal, quoteFast } from './wallet.mjs';
 import { check, Failure } from './rpc.mjs';
 import { results } from './results.mjs';
 
@@ -13,18 +13,27 @@ function receipt(result, id) {
       .map(row => row.receipt)].filter(r => r?.tx_id === id && typeof r.accepted === 'boolean');
   if (!rows.length) return null;
   check(rows.every(r => r.accepted === rows[0].accepted), 'Conflicting receipts');
-  return { accepted: rows[0].accepted };
+  return { accepted: rows[0].accepted, receipt_fee_atoms: rows[0].fee_charged };
 }
 
 async function anchor(ctx, row) {
   if (!row.certificate_digest) return null;
+  // Only an anchored effect can recover a lost apply reply. The proxy also
+  // serves speculative certificates, which by themselves prove no inclusion.
+  ctx.roster ??= await committee(ctx.call, ctx.domain, ctx.validators);
+  const { c, members } = ctx.roster;
   const result = await ctx.call('owned_fence_status', { lock_id: row.id });
   const heights = new Map();
+  let terminal = row.terminal_digest;
   for (const { ok, validator_id, status: s } of result.answers ?? []) {
-    if (ok && s?.validator_id === validator_id && s.signature_hex && s.lock_id === row.id &&
+    if (ok && members.has(validator_id) && s?.validator_id === validator_id && s.signature_hex && s.lock_id === row.id &&
+        s.registry_root === c.domain.registry_id && s.committee_epoch === c.committee_epoch &&
+        s.fence_digest && (!terminal || terminal === s.fence_digest) &&
+        s.protocol_version === ctx.domain.protocol_version &&
         s.genesis_hash === ctx.domain.genesis_hash && s.chain_id === ctx.domain.chain_id &&
         s.decision?.confirmed?.certificate_digest === row.certificate_digest &&
         Number.isSafeInteger(s.anchored_at_or_before_height)) {
+      terminal = s.fence_digest;
       heights.set(validator_id, s.anchored_at_or_before_height);
     }
   }
@@ -91,7 +100,8 @@ async function settle(ctx, log, plan) {
       'Unresolved ' + p.step + '. Rerun with the same output directory for lookup only.');
   }
   if (!p.outcome) {
-    p.wait_ms = start != null && (!p.quorum || outcome.acknowledgements) ? elapsed(start) : null;
+    const timed = start != null && (!p.quorum || outcome.acknowledgements);
+    p.wait_ms = timed && outcome.accepted ? elapsed(start) : null;
     p.outcome = outcome;
     log.save();
   }
@@ -109,8 +119,7 @@ async function perform(ctx, step, plan, setup = false) {
     return;
   }
   const { log } = ctx;
-  const last = log.samples.at(-1);
-  if (last) await sleep(Math.max(0, ctx.gap - (Date.now() - Date.parse(last.measured_at))));
+  if (log.samples.length) await sleep(ctx.gap);
   log.state.pending = { step, setup, id: plan.id, amount_atoms: plan.amount, fee_atoms: plan.fee,
     measured_at: new Date().toISOString(), quorum: plan.quorum, expected: plan.expected };
   log.save();
@@ -141,7 +150,14 @@ async function execute(ctx, step) {
   const owned = await inventory(ctx.call, ctx.wallets[unwrap ? 1 : 0], ctx.domain);
   if (step === 'into-fastpay') return perform(ctx, step, await deposit(ctx, a, owned));
   if (ctx.dryRun && (!owned.total || !a.epoch || !b.epoch)) {
-    ctx.preview.push({ step, requires: 'appointed keys and spendable FastPay objects' });
+    const { quorum } = await committee(ctx.call, ctx.domain, ctx.validators);
+    const inputs = unwrap ? ctx.perCycle : 1;
+    const { fee } = await quoteFast(ctx, unwrap, inputs, quorum);
+    const amount = unwrap ? ctx.amount * inputs - fee : ctx.amount;
+    check(amount > 0, 'Withdrawal does not cover its fee');
+    ctx.budget(fee, amount);
+    ctx.preview.push({ step, amount_atoms: amount, fee_atoms: fee, inputs,
+      requires: 'appointed keys and spendable FastPay objects' });
     return;
   }
   const recipient = unwrap ? null : await inventory(ctx.call, ctx.wallets[1], ctx.domain);
@@ -149,7 +165,7 @@ async function execute(ctx, step) {
 }
 
 export async function measure(options, call, wallets, domain, validators) {
-  const { dir, count, perCycle, step, amount, wrap, gap, dryRun, maxFee, maxTotal, meta } = options;
+  const { dir, count, perCycle, step, amount, wrap, dryRun, maxFee, maxTotal, meta } = options;
   const series = step === 'all' ? [
     ...Array(perCycle).fill('normal-payment'), 'into-fastpay',
     ...Array(perCycle).fill('fast-payment'), 'out-of-fastpay',
