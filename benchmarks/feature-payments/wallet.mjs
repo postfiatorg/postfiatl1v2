@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 import { appointmentId, transferId, depositId } from './ids.mjs';
 import { check, Failure } from './rpc.mjs';
+import { fastSteps } from './timing.mjs';
 
 const WASM = new URL('../../wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url);
 wasm.initSync({ module: readFileSync(WASM) });
@@ -195,21 +196,25 @@ export async function fast(ctx, unwrap, a, owned, recipient, resume) {
       ...(unwrap ? { balance: a.balance + amount } : { recipientOwned: recipient.total + amount }) } };
 }
 
-export async function certify(call, plan, save) {
-  const { operation, signed, members, quorum, id } = plan;
-  const prefix = operation === 'unwrap' ? 'owned_unwrap_' : 'owned_';
-  const order_json = JSON.stringify(signed);
+export async function collectVotes(call, method, order_json, members, quorum) {
+  let first, deciding;
   async function voteFor(validator_id) {
-    const method = prefix + 'sign_v3';
     const params = { validator_id, order_json };
+    async function request() {
+      const timing = {};
+      first ??= timing;
+      const vote = await call(method, params, timing);
+      return { vote, timing };
+    }
     try {
-      return await call(method, params);
+      return await request();
     } catch (e) {
       // A route failure occurs before dispatch. Retry only that vote, with
       // identical signed bytes. Never retry a certificate application.
       if (e.code !== 'proxy_fastpay_vote_route_unavailable') throw e;
       await sleep(VOTE_ROUTE_RETRY_MS);
-      if (votes.length < quorum) return call(method, params);
+      if (votes.length < quorum) return request();
+      return {};
     }
   }
   // Only validator votes for this one payment are concurrent.
@@ -218,9 +223,10 @@ export async function certify(call, plan, save) {
     let remaining = members.size;
     let failure;
     for (const validator_id of members.keys()) {
-      voteFor(validator_id).then(vote => {
-        if (votes.length < quorum && vote.validator_id === validator_id && vote.signature_hex) {
+      voteFor(validator_id).then(({ vote, timing }) => {
+        if (votes.length < quorum && vote?.validator_id === validator_id && vote.signature_hex) {
           votes.push({ validator_id, signature_hex: vote.signature_hex });
+          if (votes.length === quorum) deciding = timing;
         }
         if (votes.length === quorum) resolve();
       }).catch(e => { failure ??= e; }).finally(() => {
@@ -228,11 +234,20 @@ export async function certify(call, plan, save) {
       });
     }
   });
+  return { votes, first, deciding };
+}
+
+export async function certify(call, plan, save) {
+  const { operation, signed, members, quorum, id } = plan;
+  const prefix = operation === 'unwrap' ? 'owned_unwrap_' : 'owned_';
+  const order_json = JSON.stringify(signed);
+  const { votes, first, deciding } = await collectVotes(call, prefix + 'sign_v3', order_json, members, quorum);
   const cert_json = JSON.stringify({ ...signed, votes });
   check(Buffer.byteLength(cert_json) <= plan.weight, 'Certificate exceeds quoted size');
   const digest = wasm['wallet_fastpay_' + operation + '_certificate_digest'](cert_json);
   save(digest);
-  const result = await call(prefix + 'apply_v3', { cert_json });
+  const apply = {};
+  const result = await call(prefix + 'apply_v3', { cert_json }, apply);
   const seen = new Set();
   const domain = signed.order.domain;
   let terminal, order;
@@ -254,5 +269,5 @@ export async function certify(call, plan, save) {
   }
   check(result.certificate_final && seen.size >= quorum, 'Missing signed FastPay acknowledgements');
   return { accepted: true, acknowledgements: seen.size, certificate_id: result.certificate_id,
-    terminal_digest: terminal };
+    terminal_digest: terminal, substeps_ms: fastSteps(first, deciding, apply) };
 }

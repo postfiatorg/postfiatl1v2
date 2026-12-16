@@ -11,7 +11,8 @@ import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
 import { measure } from './measure.mjs';
-import { fast, deposit } from './wallet.mjs';
+import { collectVotes, fast, deposit } from './wallet.mjs';
+import { fastSteps, normalSteps, recorder } from './timing.mjs';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 
 const { WebSocketServer } = createRequire(new URL('../../wallet-proxy/package.json', import.meta.url))('ws');
@@ -78,6 +79,7 @@ async function fixture(t, options = {}) {
       if (options.kill && receipts.size === 1) return child.kill('SIGKILL');
       if (options.drop) return socket.terminate();
       result = options.poll ? { receipt: { tx_id: 'wrong', accepted: true } } : { finality: { receipt } };
+      Object.assign(result, options.timings);
     } else if (method === 'receipts') {
       result = [receipts.get(params.tx_id)].filter(Boolean);
     } else assert.fail('Unexpected RPC: ' + method);
@@ -112,6 +114,7 @@ test('count, one appointment, matching receipt only and idempotent rerun', async
   }
   assert.equal(f.rows().filter(row => row.setup).length, 1);
   assert.equal(f.rows('measurements')[0].confirmed, 3);
+  assert.equal(f.rows('measurements')[0].substeps, undefined);
   assert.equal(f.log.filter(m => m === 'receipts').length, 3);
   assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 4);
   assert.equal((await f.start({ count: 4 })).code, 1);
@@ -247,4 +250,101 @@ test('restart after FastPay apply requires matching block evidence without anoth
   }
   assert.equal(reads, 2);
   assert.equal(JSON.parse(readFileSync(join(dir, 'samples.jsonl'))).anchor_height_bound, 10);
+});
+
+test('CLI traces all calls and splits normal confirmation without logging payloads', async t => {
+  const timings = { readiness_wait_ms: 0, mempool_submit_ms: 0.1, certified_round_ms: 0.1, total_ms: 0.2 };
+  const f = await fixture(t, { timings });
+  const extra = ['--trace', join(f.out, 'trace.jsonl')];
+  const result = await f.start({ extra });
+  assert.equal(result.code, 0, result.stderr);
+  const rows = f.rows('trace');
+  assert.deepEqual(rows.map(r => r.method), f.log);
+  for (const [i, row] of rows.entries()) {
+    assert(row.start_ms >= 0 && row.end_ms >= row.start_ms);
+    assert.deepEqual(row, { seq: i + 1, method: f.log[i], start_ms: row.start_ms,
+      end_ms: row.end_ms, ok: true, route_refused: false, ...(row.method.startsWith('mempool_') ? timings : {}) });
+  }
+  const [sample] = f.rows();
+  assert.deepEqual(sample.substeps_ms, { admission: 0.1, certification: 0.1,
+    route: Math.round((sample.wait_ms - 0.2) * 10) / 10 });
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.substeps.map(s => [s.step, s.samples, s.wait_ms.p50]),
+    Object.entries(sample.substeps_ms).map(([name, time]) => [name, 1, time]));
+  assert.equal((await f.start({ extra })).code, 1);
+  assert.equal((await f.start({ extra: ['--trace', join(f.out, 'state.json.tmp')] })).code, 1);
+  assert.deepEqual(f.rows('trace'), rows);
+});
+
+test('lost replies are traced and missing or inconsistent validator times are omitted', async t => {
+  const f = await fixture(t, { drop: true });
+  assert.equal((await f.start({ extra: ['--trace', join(f.out, 'trace.jsonl')] })).code, 1);
+  const submit = f.rows('trace').find(r => r.method.startsWith('mempool_'));
+  assert.equal(submit.ok, false);
+  assert(submit.end_ms >= submit.start_ms);
+  assert.equal(normalSteps(8, { mempool_submit_ms: 2 }), undefined);
+  assert.equal(normalSteps(8, { mempool_submit_ms: 2, certified_round_ms: 7 }), undefined);
+  assert.deepEqual(normalSteps(8, { mempool_submit_ms: 0, certified_round_ms: 7 }),
+    { admission: 0, certification: 7, route: 1 });
+});
+
+test('trace numbers signing slots across retries and keeps only allowed reply fields', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'payments-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'trace.jsonl');
+  const calls = recorder(file);
+  const sign = id => calls.start('owned_sign_v3', { validator_id: id, order_json: 'omit' });
+  const first = sign('first');
+  const second = sign('second');
+  calls.finish(second, { ok: false, error: { code: 'proxy_fastpay_vote_route_unavailable', message: 'omit' } });
+  const retry = sign('second');
+  calls.finish(first, { ok: true, proxy_route: { convergence_wait_ms: 30, convergence_attempts: 2,
+    converged_count: 5, endpoint: 'omit' }, result: { signature_hex: 'omit' } });
+  calls.finish(retry, { ok: true, result: { convergence_wait_ms: 'omit' } });
+  calls.finish(calls.start('owned_apply_v3', {}), { ok: true,
+    result: { apply_acknowledgements: [{ signature_hex: 'omit' }, {}] } });
+  calls.close();
+  const raw = readFileSync(file, 'utf8');
+  assert.doesNotMatch(raw, /omit|first|second|validator_id|signature|endpoint|order_json/);
+  const rows = raw.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(r => [r.seq, r.slot]), [[2, 2], [1, 1], [3, 2], [4, undefined]]);
+  assert.equal(rows[0].route_refused, true);
+  assert.deepEqual([rows[1].convergence_wait_ms, rows[1].convergence_attempts, rows[1].converged_count], [30, 2, 5]);
+  assert.equal(rows[3].acks, 2);
+});
+
+test('signing starts with the first request and ends at the fifth matching signed reply', async () => {
+  const members = new Map(Array.from({ length: 6 }, (_, i) => [i, null]));
+  const replies = [];
+  function call(method, { validator_id }, timing) {
+    timing.start_ms = 10 + validator_id;
+    return new Promise(resolve => {
+      replies[validator_id] = (end, vote) => {
+        Object.assign(timing, { end_ms: end, convergence_wait_ms: validator_id * 2 });
+        resolve({ validator_id, signature_hex: 'signature', ...vote });
+      };
+    });
+  }
+  for (const invalid of [{ validator_id: 0 }, { signature_hex: '' }]) {
+    const pending = collectVotes(call, 'owned_sign_v3', '{}', members, 5);
+    replies[1](20, invalid);
+    replies[5](30);
+    replies[4](40);
+    replies[0](50);
+    replies[2](60);
+    replies[3](80);
+    const { votes, first, deciding } = await pending;
+    assert.deepEqual(votes.map(v => v.validator_id), [5, 4, 0, 2, 3]);
+    const substeps_ms = fastSteps(first, deciding, { start_ms: 85, end_ms: 110 });
+    assert.deepEqual(substeps_ms, { collect_signatures: 70, agreement_check: 6, apply: 25 });
+    const row = { step: 'fast-payment', accepted: true, wait_ms: 101, substeps_ms };
+    const [report] = summary([row, { ...row, wait_ms: null }, { ...row, accepted: false },
+      { ...row, substeps_ms: { collect_signatures: 65, apply: 20 } }], {});
+    const [signing, apply] = report.substeps;
+    assert.deepEqual(signing.wait_ms, { p50: 65, p90: 70, max: 70 });
+    assert.equal(signing.samples, 2);
+    assert.equal(signing.substeps[0].samples, 1);
+    assert.equal(signing.substeps[0].wait_ms.max, 6);
+    assert.equal(apply.wait_ms.max, 25);
+  }
 });

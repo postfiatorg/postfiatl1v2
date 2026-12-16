@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { recorder } from './timing.mjs';
 
 // Use the wallet proxy's existing dependency for its required Origin header.
 const WebSocket = createRequire(new URL('../../wallet-proxy/package.json', import.meta.url))('ws');
@@ -107,19 +108,39 @@ async function direct(proxy) {
   }));
 }
 
-export async function connect({ proxy, port, dryRun = false }) {
+export async function connect({ proxy, port, trace, dryRun = false }) {
   check(Boolean(proxy) !== Boolean(port), 'Choose --proxy or --cdp-port');
   const socket = await (proxy ? direct(proxy) : browser(port)).catch(e => {
     throw e instanceof Failure ? e : new Failure('Cannot connect to wallet proxy or Chromium');
   });
+  let calls;
+  try {
+    calls = recorder(trace);
+  } catch {
+    await socket.close();
+    throw new Failure('Choose a new, writable --trace file outside the reserved run files');
+  }
   return {
-    close: socket.close,
-    async call(method, params = {}) {
+    async close() {
+      try { await socket.close(); } finally {
+        try { calls.close(); } catch { throw new Failure('Trace incomplete. Check the saved payment results.'); }
+      }
+    },
+    async call(method, params = {}, timing) {
       const write = /^(mempool_|owned_(unwrap_)?(sign|apply)_)/.test(method);
       check(!dryRun || !write, 'Submission disabled');
       const id = randomUUID();
-      const reply = await socket.send({ version: VERSION, id, method, params }, write ? SUBMIT_MS : READ_MS)
-        .catch(() => { throw new Failure(method + ' lost its reply'); });
+      const row = calls.start(method, params);
+      if (timing) timing.start_ms = row.start_ms;
+      let reply;
+      try {
+        reply = await socket.send({ version: VERSION, id, method, params }, write ? SUBMIT_MS : READ_MS);
+      } catch {
+        throw new Failure(method + ' lost its reply');
+      } finally {
+        calls.finish(row, reply);
+        if (timing) Object.assign(timing, row);
+      }
       const code = reply?.error?.code;
       check(reply?.id === id, 'Unexpected RPC response');
       if (reply.ok !== true) {

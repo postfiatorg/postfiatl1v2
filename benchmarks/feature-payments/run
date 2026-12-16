@@ -11,7 +11,7 @@ import { measure } from './measure.mjs';
 const usage = `Usage: benchmarks/feature-payments/run (--proxy URL | --cdp-port PORT)
   --root-1 FILE --everyday-1 FILE --root-2 FILE --everyday-2 FILE
   --source live|simulated --release NAME --commit REV --out DIR
-  --max-fee-atoms N --max-total-atoms N [--dry-run]
+  --max-fee-atoms N --max-total-atoms N [--dry-run] [--trace FILE]
   [--step all|normal-payment|into-fastpay|fast-payment|out-of-fastpay]
   [--count 1] [--payments-per-cycle 1] [--gap-ms 1000]
   [--amount-atoms 2000] [--wrap-atoms 20000] [--machines "one machine"|separate]
@@ -21,7 +21,7 @@ Resume with the same directory and settings. See README.md for funding and fee r
 function argumentsForRun() {
   const strings = ['proxy', 'cdp-port', 'root-1', 'root-2', 'everyday-1', 'everyday-2', 'out',
     'release', 'commit', 'source', 'machines', 'count', 'gap-ms', 'amount-atoms', 'wrap-atoms',
-    'max-fee-atoms', 'max-total-atoms', 'payments-per-cycle', 'step'];
+    'max-fee-atoms', 'max-total-atoms', 'payments-per-cycle', 'step', 'trace'];
   const { values: v } = parseArgs({ options: {
     ...Object.fromEntries(strings.map(k => [k, { type: 'string' }])),
     'dry-run': { type: 'boolean' }, help: { type: 'boolean' },
@@ -44,7 +44,7 @@ function argumentsForRun() {
   const files = [1, 2].map(n => [v['root-' + n], v['everyday-' + n]]);
   check(files.flat().every(Boolean) && v.out, 'Both wallet pairs and --out are required');
   return {
-    proxy, port: v['cdp-port'] && number('cdp-port'), files, count, perCycle, step, dir: v.out,
+    proxy, trace: v.trace, port: v['cdp-port'] && number('cdp-port'), files, count, perCycle, step, dir: v.out,
     dryRun: Boolean(v['dry-run']), amount: number('amount-atoms', 2000), wrap: number('wrap-atoms', 20000),
     gap: number('gap-ms', 1000, 0), maxFee: number('max-fee-atoms', undefined, 0),
     maxTotal: number('max-total-atoms'), meta: { source, release, commit, machines },

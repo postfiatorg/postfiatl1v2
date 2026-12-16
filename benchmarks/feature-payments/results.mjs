@@ -62,23 +62,51 @@ export function results(dir, identity, meta) {
   };
 }
 
+const parts = {
+  collect_signatures: 'Collecting the signatures',
+  agreement_check: "The proxy's agreement check",
+  apply: 'Applying',
+  admission: 'Taken in by the validator',
+  certification: 'The round until it is certified',
+  route: 'The route',
+};
+
+function percentiles(times) {
+  times.sort((a, b) => a - b);
+  const p = q => times[Math.ceil(times.length * q) - 1] ?? null;
+  return { p50: p(0.5), p90: p(0.9), max: p(1) };
+}
+
+function substeps(rows) {
+  function part(step) {
+    const times = rows.map(r => r.substeps_ms?.[step]).filter(Number.isFinite);
+    if (!times.length) return;
+    return { step, label: parts[step], samples: times.length, wait_ms: percentiles(times) };
+  }
+  const signing = part('collect_signatures');
+  const check = part('agreement_check');
+  if (signing && check) signing.substeps = [check];
+  const steps = [signing, part('apply'), part('admission'), part('certification'), part('route')].filter(Boolean);
+  return steps.length ? steps : undefined;
+}
+
 export function summary(samples, meta) {
   const output = [];
   for (const [step, label] of Object.entries(labels)) {
     const rows = samples.filter(r => r.step === step);
     if (!rows.length) continue;
     const good = rows.filter(r => r.accepted);
-    const times = good.map(r => r.wait_ms).filter(Number.isFinite).sort((a, b) => a - b);
-    const p = q => times[Math.ceil(times.length * q) - 1] ?? null;
+    const timed = good.filter(r => Number.isFinite(r.wait_ms));
     const fees = new Set(good.map(r => r.fee_atoms));
     const notes = [];
     if (fees.size > 1) notes.push('Fees varied');
-    if (times.length < good.length) notes.push('Recovered confirmations without timing are excluded');
+    if (timed.length < good.length) notes.push('Recovered confirmations without timing are excluded');
     if (good.some(r => r.quorum && !r.anchor_height_bound)) notes.push('Block inclusion remains unobserved for some payments');
     output.push({
       schema: 'feature-measurement-v1', feature: step === 'normal-payment' ? 'execution-and-state' : 'fastpay',
       step, label, ...meta, measured_at: rows[0].measured_at, tries: rows.length, confirmed: good.length,
-      refused: rows.length - good.length, wait_ms: { p50: p(0.5), p90: p(0.9), max: p(1) },
+      refused: rows.length - good.length, wait_ms: percentiles(timed.map(r => r.wait_ms)),
+      substeps: substeps(timed),
       fee_atoms: fees.size === 1 ? good[0].fee_atoms : null, note: notes.length ? notes.join('. ') + '.' : '',
     });
   }

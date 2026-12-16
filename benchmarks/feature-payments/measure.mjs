@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { account, appointment, certify, committee, deposit, fast, inventory, natural, normal, quoteFast } from './wallet.mjs';
 import { check, Failure } from './rpc.mjs';
 import { results } from './results.mjs';
+import { normalSteps } from './timing.mjs';
 
 const POLL_MS = 500;
 const POLLS = 20;
@@ -116,6 +117,7 @@ async function resumeVotes(ctx, pending) {
 
 async function settle(ctx, log, plan) {
   const p = log.state.pending;
+  const submission = {};
   let start;
   let outcome = p.outcome;
   let error;
@@ -127,11 +129,12 @@ async function settle(ctx, log, plan) {
       outcome = plan.quorum ? await certify(ctx.call, plan, digest => {
         p.certificate_digest = digest;
         log.save();
-      }) : receipt(await ctx.call(plan.method, plan.params), p.id);
+      }) : receipt(await ctx.call(plan.method, plan.params, submission), p.id);
     } catch (e) {
       error = e;
     }
   }
+  const direct = Boolean(outcome);
   if (!outcome) {
     try {
       outcome = await poll(() => lookup(ctx, p));
@@ -144,6 +147,8 @@ async function settle(ctx, log, plan) {
   if (!p.outcome) {
     const timed = !resumed && (!p.quorum || outcome.acknowledgements);
     p.wait_ms = timed && outcome.accepted ? elapsed(start) : null;
+    if (p.wait_ms == null) delete outcome.substeps_ms;
+    else if (p.step === 'normal-payment' && direct) outcome.substeps_ms = normalSteps(p.wait_ms, submission);
     p.outcome = outcome;
     log.save();
   }

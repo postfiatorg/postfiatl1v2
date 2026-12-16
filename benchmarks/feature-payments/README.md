@@ -25,3 +25,12 @@ Use a fresh output directory for a new run. Resume with the same directory, wall
 `measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
 
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
+
+## Call timings
+
+Add `--trace "$RUN_DIR/trace.jsonl"` to either route. Choose a new trace filename on restart. Each line records a call in completion order with its start sequence, method, start and end in milliseconds on the process clock, success and route refusal flags. Signing calls use a stable slot number per validator within the run. The trace keeps numeric proxy and validator timings, attempt counts and the number of apply acknowledgements. It omits RPC arguments, validator IDs, addresses, signatures and error text. A dry run can trace reads.
+
+Where timings are available, samples include `substeps_ms` and summaries include `substeps` with their own sample counts and nearest-rank times, even without a trace file.
+
+- FastPay sends and withdrawals measure the first signing request through the vote that reaches quorum (five of six here). The proxy agreement check on that reply is **inside** this interval. Parallel checks overlap. Applying runs from the apply request to its reply. The full time also includes local certificate work and acknowledgement checks.
+- For a normal payment, admission is `mempool_submit_ms` and the wait for certification is `certified_round_ms`. The route is the rest of the client wait, including any readiness and local overhead. It is not a measure of network travel alone. A later receipt lookup or missing validator timings leave this breakdown absent.
