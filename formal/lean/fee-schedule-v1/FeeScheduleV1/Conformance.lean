@@ -10,7 +10,7 @@ structure FeeVector where
   expectedProofUnits : Nat
   deriving DecidableEq, Repr
 
-/-- Canonical 16-vector suite matching `docs/specs/fee-schedule-v1.md` Section 4.3 (14 families + pruned FastPay). -/
+/-- Fee vectors for the calibrated families and certificate and signing boundaries. -/
 def canonicalVectors : List FeeVector :=
   [ { label := "transparent", metrics := benchPlain, expectedFee := 22, expectedProofUnits := 0 }
   , { label := "everyday", metrics := benchEveryday, expectedFee := 40, expectedProofUnits := 0 }
@@ -28,6 +28,7 @@ def canonicalVectors : List FeeVector :=
   , { label := "nft_mint", metrics := benchNftMint, expectedFee := 76, expectedProofUnits := 0 }
   , { label := "nft_offer", metrics := benchNftOffer, expectedFee := 42, expectedProofUnits := 0 }
   , { label := "governance_quorum", metrics := benchGovernance, expectedFee := 0, expectedProofUnits := 0 }
+  , { label := "fastswap_two_quorums", metrics := { benchFastSwap with payloadBytes := 183355 }, expectedFee := 1056, expectedProofUnits := 0 }
   ]
 
 def checkVector (v : FeeVector) : Bool :=
