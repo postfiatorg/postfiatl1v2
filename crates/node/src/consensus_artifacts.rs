@@ -6316,6 +6316,78 @@ pub(super) fn load_owned_validator_secret_key(
     })
 }
 
+/// All writers serialize on owned_locks.guard. A different writer, a
+/// snapshot restore, or a torn append invalidates the in-process index.
+/// Only take a clean, previously synced entry. On any error drop it and
+/// replay from disk on the next call. No new on-disk format.
+#[cfg(unix)]
+mod owned_lock_index {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[derive(PartialEq, Eq)]
+    struct Identity {
+        dev: u64,
+        inode: u64,
+        len: u64,
+        modified: std::time::SystemTime,
+        changed: (i64, i64),
+    }
+
+    fn identity(path: PathBuf) -> io::Result<Option<Identity>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(Identity {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }))
+    }
+
+    struct Entry {
+        dir: PathBuf,
+        snapshot: Option<Identity>,
+        wal: Identity,
+        state: LoadedOwnedInputLocks,
+    }
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn take(dir: &Path) -> Option<LoadedOwnedInputLocks> {
+        let mut cache = CACHE.lock().ok()?;
+        let pos = cache.iter().position(|entry| entry.dir == dir)?;
+        let entry = cache.swap_remove(pos);
+        drop(cache);
+        (identity(dir.join("owned_locks.wal")).ok()?? == entry.wal
+            && identity(dir.join("owned_locks.json")).ok()? == entry.snapshot)
+            .then_some(entry.state)
+    }
+
+    pub(super) fn remember(dir: &Path, state: LoadedOwnedInputLocks) {
+        let Ok(Some(wal)) = identity(dir.join("owned_locks.wal")) else {
+            return;
+        };
+        let Ok(snapshot) = identity(dir.join("owned_locks.json")) else {
+            return;
+        };
+        if let Ok(mut cache) = CACHE.lock() {
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push(Entry {
+                dir: dir.into(),
+                snapshot,
+                wal,
+                state,
+            });
+        }
+    }
+}
+
 pub(super) fn reserve_owned_input_locks(
     data_dir: &std::path::Path,
     inputs: &[postfiat_types::OwnedObjectRef],
@@ -6333,18 +6405,31 @@ pub(super) fn reserve_owned_input_locks(
         .open(&guard_path)?;
     guard.lock()?;
 
-    let loaded = load_owned_input_locks_with_format(data_dir)?;
+    #[cfg(unix)]
+    let index_dir = crate::fastpay_recovery_node::fastpay_hot_path_enabled()
+        .then(|| std::fs::canonicalize(data_dir))
+        .transpose()?;
+    #[cfg(unix)]
+    let cached = index_dir.as_deref().and_then(owned_lock_index::take);
+    #[cfg(not(unix))]
+    let cached: Option<LoadedOwnedInputLocks> = None;
+    let mut loaded = match cached {
+        Some(state) => state,
+        None => load_owned_input_locks_with_format(data_dir)?,
+    };
     if let Some(valid_len) = loaded.torn_tail_truncate_len {
         // Truncate any torn uncommitted partial line before appending the v2
         // upgrade marker or a new lock record so the next append does not fuse
         // with the torn fragment into one corrupt newline-terminated line.
         truncate_owned_lock_wal(data_dir, valid_len)?;
+        loaded.torn_tail_truncate_len = None;
     }
-    let locks_map = loaded.locks;
+    let locks_map = &mut loaded.locks;
     if !loaded.upgraded && !locks_map.is_empty() {
         // One-way upgrade of a v1 file on first open, before any signature:
         // from here on a release that reads only v1 refuses this file.
         append_owned_lock_wal(data_dir, &owned_lock_wal_v2_marker()?)?;
+        loaded.upgraded = true;
     }
 
     // A lock is on the object version, whatever committee or registry root it
@@ -6355,7 +6440,10 @@ pub(super) fn reserve_owned_input_locks(
     // on the same input version under the next epoch's new root.
     for input in inputs {
         let prefix = format!("{}:{}:", input.id, input.version);
-        for (key, existing) in &locks_map {
+        for (key, existing) in locks_map.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
             if !owned_lock_key_matches(key, &prefix) {
                 continue;
             }
@@ -6384,19 +6472,32 @@ pub(super) fn reserve_owned_input_locks(
         }
     }
     if entries.is_empty() {
-        return Ok(());
+        // An earlier process may have died after write_all but before sync.
+        // Seeing a complete record in the page cache is not proof of durability.
+        if !inputs.is_empty() {
+            let wal = std::fs::OpenOptions::new()
+                .write(true)
+                .open(data_dir.join("owned_locks.wal"))?;
+            sync_owned_lock_wal(data_dir, &wal)?;
+        }
+    } else {
+        let record = serde_json::json!({
+            "schema": OWNED_LOCK_WAL_SCHEMA_V2,
+            "operation": operation,
+            "registry_id": registry_id,
+            "order_hash": order_hash,
+            "entries": entries,
+        });
+        let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
+        encoded.push(b'\n');
+        append_owned_lock_wal(data_dir, &encoded)?;
+        loaded.upgraded = true;
+        locks_map.extend(entries);
     }
-
-    let record = serde_json::json!({
-        "schema": OWNED_LOCK_WAL_SCHEMA_V2,
-        "operation": operation,
-        "registry_id": registry_id,
-        "order_hash": order_hash,
-        "entries": entries,
-    });
-    let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
-    encoded.push(b'\n');
-    append_owned_lock_wal(data_dir, &encoded)?;
+    #[cfg(unix)]
+    if let Some(dir) = index_dir {
+        owned_lock_index::remember(&dir, loaded);
+    }
     Ok(())
 }
 
@@ -6423,11 +6524,11 @@ const OWNED_LOCK_WAL_SCHEMA_V2: &str = "postfiat-owned-lock-wal-v2";
 fn load_owned_input_locks(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
-    load_owned_input_locks_with_format(data_dir).map(|loaded| loaded.locks)
+    load_owned_input_locks_with_format(data_dir).map(|loaded| loaded.locks.into_iter().collect())
 }
 
 struct LoadedOwnedInputLocks {
-    locks: serde_json::Map<String, serde_json::Value>,
+    locks: BTreeMap<String, serde_json::Value>,
     upgraded: bool,
     /// Byte length of the committed prefix when `owned_locks.wal` ends with an
     /// uncommitted partial line (no trailing `\n`). `None` when the WAL is
@@ -6442,25 +6543,28 @@ fn load_owned_input_locks_with_format(
     data_dir: &std::path::Path,
 ) -> io::Result<LoadedOwnedInputLocks> {
     let lock_path = data_dir.join("owned_locks.json");
-    let mut locks = match std::fs::read_to_string(&lock_path) {
-        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("owned_locks.json parse failed: {error}"),
-                )
-            })?
-            .as_object()
-            .cloned()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "owned_locks.json is not an object",
-                )
-            })?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(error) => return Err(error),
-    };
+    let mut locks: BTreeMap<String, serde_json::Value> =
+        match std::fs::read_to_string(&lock_path) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("owned_locks.json parse failed: {error}"),
+                    )
+                })?
+                .as_object()
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "owned_locks.json is not an object",
+                    )
+                })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(error) => return Err(error),
+        }
+        .into_iter()
+        .collect();
 
     let wal_path = data_dir.join("owned_locks.wal");
     let wal = match std::fs::read(&wal_path) {
@@ -6568,20 +6672,28 @@ fn truncate_owned_lock_wal(data_dir: &std::path::Path, valid_len: u64) -> io::Re
 
 fn append_owned_lock_wal(data_dir: &std::path::Path, record: &[u8]) -> io::Result<()> {
     let wal_path = data_dir.join("owned_locks.wal");
-    let existed = wal_path.exists();
     let mut wal = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&wal_path)?;
     wal.write_all(record)?;
-    wal.sync_data()?;
-    if !existed {
-        // The first append must also make the directory entry durable. Every
-        // later reservation needs only one fdatasync, avoiding the old temp
-        // file fsync + rename + parent-directory fsync sequence.
-        std::fs::File::open(data_dir)?.sync_all()?;
+    #[cfg(test)]
+    if std::env::var("POSTFIAT_TEST_LOCK_CRASH").as_deref() == Ok("before") {
+        std::process::exit(86);
+    }
+    sync_owned_lock_wal(data_dir, &wal)?;
+    #[cfg(test)]
+    if std::env::var("POSTFIAT_TEST_LOCK_CRASH").as_deref() == Ok("after") {
+        std::process::exit(86);
     }
     Ok(())
+}
+
+fn sync_owned_lock_wal(data_dir: &Path, wal: &std::fs::File) -> io::Result<()> {
+    let _sync = crate::fastpay_recovery_node::PhaseTimer::start(|p| &mut p.lock_fsync_ms);
+    wal.sync_all()?;
+    // A previous first append may have failed before syncing the directory.
+    std::fs::File::open(data_dir)?.sync_all()
 }
 
 #[cfg(test)]

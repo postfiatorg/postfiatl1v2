@@ -12,6 +12,8 @@ struct RpcServeEventRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     handler_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fastpay_phases: Option<postfiat_node::FastPayPhases>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fastpay_redb_lease_wait_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fastpay_wal_fdatasync_ms: Option<f64>,
@@ -2141,6 +2143,7 @@ fn handle_rpc_serve_connection(
     });
     event.handler_ms = Some(monotonic_elapsed_ms(handler_started));
     if let Some(fp_metrics) = postfiat_node::take_fastpay_rpc_metrics() {
+        event.fastpay_phases = Some(fp_metrics.phases);
         event.fastpay_redb_lease_wait_ms = fp_metrics.redb_lease_wait_ms;
         event.fastpay_wal_fdatasync_ms = fp_metrics.wal_fdatasync_ms;
         event.fastpay_ledger_cache_hit = fp_metrics.ledger_cache_hit;
@@ -6070,6 +6073,7 @@ fn rpc_serve_event(
         ok: response.ok,
         handler_mode: None,
         handler_ms: None,
+        fastpay_phases: None,
         fastpay_redb_lease_wait_ms: None,
         fastpay_wal_fdatasync_ms: None,
         fastpay_ledger_cache_hit: None,

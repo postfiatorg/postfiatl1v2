@@ -3158,13 +3158,10 @@ pub(super) fn active_fastpay_fixture_with_value(
     (root, dirs, owner)
 }
 
-pub(super) fn active_fastpay_transfer(
-    dirs: &[PathBuf],
-    owner: &postfiat_crypto_provider::MlDsa65KeyPair,
-) -> postfiat_types::OwnedTransferCertificateV3 {
+fn active_fastpay_order(dirs: &[PathBuf], value: u64) -> postfiat_types::OwnedTransferOrderV3 {
     let ledger = NodeStore::new(&dirs[0]).read_ledger().unwrap();
     let committee = &ledger.fastpay_recovery_committees[0];
-    let mut order = postfiat_types::OwnedTransferOrderV3 {
+    postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
             owner_key_epoch: None,
@@ -3181,13 +3178,20 @@ pub(super) fn active_fastpay_transfer(
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
             owner_pubkey_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[81; 32]).public_key),
-            value: ACTIVE_INPUT - CERT_FEE,
+            value: value - CERT_FEE,
             asset: "PFT".into(),
         }],
         fee: CERT_FEE,
         nonce: 42,
         memos: Vec::new(),
-    };
+    }
+}
+
+pub(super) fn active_fastpay_transfer(
+    dirs: &[PathBuf],
+    owner: &postfiat_crypto_provider::MlDsa65KeyPair,
+) -> postfiat_types::OwnedTransferCertificateV3 {
+    let mut order = active_fastpay_order(dirs, ACTIVE_INPUT);
     order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
     let signed = postfiat_types::SignedOwnedTransferOrderV3 {
         owner_pubkey_hex: bytes_to_hex(&owner.public_key),
@@ -4519,4 +4523,159 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
     )
     .expect("attested cancellation");
     assert_eq!(fence.decision, postfiat_types::FastPayRecoveryDecisionV1::Cancelled);
+}
+
+/// Run on a local disk in an optimized test build. No anchoring between sends:
+/// every apply adds another speculative effect. Only validator 0 is timed.
+#[test]
+#[ignore = "disk benchmark, use POSTFIAT_FASTPAY_HOT_PATH=1 CARGO_PROFILE_TEST_OPT_LEVEL=2"]
+fn fastpay_v3_local_disk_latency() {
+    use std::time::Instant;
+    let (root, dirs, owner) =
+        active_fastpay_fixture_with_value(unique_test_dir("fastpay-latency"), 0, 100_000);
+    let signer = ml_dsa_65_keygen_from_seed(&[81; 32]);
+    let mut order = active_fastpay_order(&dirs, 100_000);
+    let mut history =
+        std::io::BufWriter::new(std::fs::File::create(dirs[0].join("owned_locks.wal")).unwrap());
+    for i in 0..8192 {
+        let hash = format!("{i:096x}");
+        let registry = &order.domain.registry_id;
+        let record = serde_json::json!({
+            "schema":"postfiat-owned-lock-wal-v2", "operation":"owned-sign-v3",
+            "registry_id":registry, "order_hash":hash,
+            "entries": {format!("{hash}:1:{registry}"):hash},
+        });
+        std::io::Write::write_fmt(&mut history, format_args!("{record}\n")).unwrap();
+    }
+    history.into_inner().unwrap().sync_all().unwrap();
+    let mut signs = Vec::new();
+    let mut applies = Vec::new();
+    for i in 0..50 {
+        let signing_key = if i == 0 { &owner } else { &signer };
+        order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+        let signed = postfiat_types::SignedOwnedTransferOrderV3 {
+            order: order.clone(),
+            owner_pubkey_hex: bytes_to_hex(&signing_key.public_key),
+            owner_signature_hex: bytes_to_hex(
+                &ml_dsa_65_sign_with_context(
+                    &signing_key.private_key,
+                    &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                )
+                .unwrap(),
+            ),
+        };
+        let json = serde_json::to_string(&signed).unwrap();
+        let mut votes = Vec::new();
+        for (index, dir) in dirs.iter().take(5).enumerate() {
+            let options = NodeOptions {
+                data_dir: dir.clone(),
+            };
+            let id = format!("validator-{index}");
+            let started = Instant::now();
+            let vote = owned_sign_v3(options, &json, &id).unwrap();
+            if index == 0 {
+                signs.push(started.elapsed().as_secs_f64() * 1000.);
+                let metrics = crate::take_fastpay_rpc_metrics().unwrap();
+                println!("sign {i} {metrics:?}");
+                assert!(metrics.phases.lock_fsync_ms > 0.);
+            }
+            votes.push(serde_json::from_str(&vote).unwrap());
+        }
+        let cert = postfiat_types::OwnedTransferCertificateV3 {
+            order: order.clone(),
+            votes,
+            owner_pubkey_hex: signed.owner_pubkey_hex,
+            owner_signature_hex: signed.owner_signature_hex,
+        };
+        let json = serde_json::to_string(&cert).unwrap();
+        for (index, dir) in dirs.iter().take(5).enumerate() {
+            let options = NodeOptions {
+                data_dir: dir.clone(),
+            };
+            let id = format!("validator-{index}");
+            let started = Instant::now();
+            owned_apply_v3(options, &json, &id).unwrap();
+            if index == 0 {
+                applies.push(started.elapsed().as_secs_f64() * 1000.);
+                let metrics = crate::take_fastpay_rpc_metrics().unwrap();
+                println!("apply {i} {metrics:?}");
+                assert!(metrics.phases.journal_ms > 0.);
+            }
+        }
+        let objects = postfiat_execution::owned_transfer_output_objects(
+            &cert.owner_pubkey_hex,
+            order.nonce,
+            &order.outputs,
+        );
+        order.inputs[0].id = objects[0].id.clone();
+        order.inputs[0].version = objects[0].version;
+        order.nonce += 1;
+        order.outputs[0].value -= CERT_FEE;
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    for (name, samples) in [("sign", &mut signs), ("apply", &mut applies)] {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{name} n=50 p50={:.3} p95={:.3} max={:.3} ms",
+            samples[24], samples[47], samples[49]
+        );
+    }
+    assert!(signs[24] <= 25.);
+}
+
+#[test]
+fn fastpay_v3_crash_during_vote_lock_refuses_equivocation() {
+    const CHILD_DIR: &str = "POSTFIAT_TEST_CRASH_LOCK_DIR";
+    let sign = |dir: PathBuf, nonce: u64| {
+        let mut order = active_fastpay_order(std::slice::from_ref(&dir), ACTIVE_INPUT);
+        order.nonce = nonce;
+        order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+        let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
+        let signed = postfiat_types::SignedOwnedTransferOrderV3 {
+            owner_pubkey_hex: bytes_to_hex(&owner.public_key),
+            owner_signature_hex: bytes_to_hex(
+                &ml_dsa_65_sign_with_context(
+                    &owner.private_key,
+                    &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                )
+                .unwrap(),
+            ),
+            order,
+        };
+        owned_sign_v3_typed(NodeOptions { data_dir: dir }, signed, "validator-0")
+    };
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        sign(dir.into(), 42).unwrap();
+        panic!("vote escaped crash barrier");
+    }
+
+    for point in ["before", "after"] {
+        let (root, dirs, _) = active_fastpay_fixture();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("fastpay_v3_crash_during_vote_lock_refuses_equivocation")
+            .env(CHILD_DIR, &dirs[0])
+            .env("POSTFIAT_TEST_LOCK_CRASH", point)
+            .env("POSTFIAT_FASTPAY_HOT_PATH", "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86), "missed {point}-sync barrier");
+        // A process crash can leave a whole, still dirty line. A retry must
+        // sync that line before returning, even though it need not append.
+        if point == "before" {
+            sign(dirs[0].clone(), 42).unwrap();
+            assert!(
+                crate::take_fastpay_rpc_metrics()
+                    .unwrap()
+                    .phases
+                    .lock_fsync_ms
+                    > 0.
+            );
+        }
+        let err = sign(dirs[0].clone(), 43).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(err.to_string().contains("equivocation refused"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
