@@ -206,6 +206,7 @@ pub(crate) static ZETA_TABLE_MONT: [i32; 256] = gen_zeta_table_mont();
 mod tests {
     use super::*;
 
+    #[cfg(feature = "riscv32-verify-arithmetic")]
     fn to_mont_reference<const L: usize>(values: &[T; L]) -> [T; L] {
         core::array::from_fn(|l| {
             T(core::array::from_fn(|n| partial_reduce64(i64::from(values[l].0[n]) << 32)))
