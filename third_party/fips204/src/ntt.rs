@@ -1,6 +1,6 @@
 // This file implements functionality from FIPS 204 section 7.5 `NTT` and `invNTT`
 
-use crate::helpers::{full_reduce32, mont_reduce, ZETA_TABLE_MONT};
+use crate::helpers::{full_reduce32, mont_reduce, partial_reduce32, ZETA_TABLE_MONT};
 use crate::types::{R, T};
 use crate::Q;
 
@@ -87,11 +87,15 @@ pub(crate) fn inv_ntt<const KL: usize>(w_hat: &[T; KL]) -> [R; KL] {
     //
     #[allow(clippy::cast_possible_truncation)]
     const F_MONT: i64 = 8_347_681_i128.wrapping_mul(1 << 32).rem_euclid(Q as i128) as i64;
+    // Upstream b8fe6709: the unreduced sum can double in each of the eight layers.
+    // Reducing every input into (-Q, Q) bounds even the last sum by 256 * (Q - 1).
+    const _: () = assert!(256 * (Q as i64 - 1) <= i32::MAX as i64);
     //
     // 1: for j from 0 to 255 do
     // 2: w_j ← w_hat[j]
     // 3: end for
-    let mut w_out: [R; KL] = core::array::from_fn(|x| R(core::array::from_fn(|n| w_hat[x].0[n])));
+    let mut w_out: [R; KL] =
+        core::array::from_fn(|x| R(core::array::from_fn(|n| partial_reduce32(w_hat[x].0[n]))));
 
     // for each element of w_hat
     for w_poly in &mut w_out {
@@ -160,4 +164,29 @@ pub(crate) fn inv_ntt<const KL: usize>(w_hat: &[T; KL]) -> [R; KL] {
     // 25: return w
     crate::cycle_tracking::write(b"cycle-tracker-report-end:mldsa.ntt.inverse\n");
     w_out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv_ntt_reduces_inputs_before_the_sum_overflows() {
+        // A constant transform maps back to a constant polynomial. The old sum
+        // reached 256 times the input before reduction, overflowing on either side.
+        const MAX_SAFE: i32 = i32::MAX / 256;
+        const MIN_SAFE: i32 = i32::MIN / 256;
+        for value in [
+            MAX_SAFE,
+            MAX_SAFE + 1,
+            MIN_SAFE,
+            MIN_SAFE - 1,
+            4 * (Q - 1),
+            -4 * (Q - 1),
+        ] {
+            let mut expected = [0; 256];
+            expected[0] = value.rem_euclid(Q);
+            assert_eq!(inv_ntt(&[T([value; 256])])[0].0, expected);
+        }
+    }
 }
