@@ -25,7 +25,7 @@ This directly resolves the fee-sizing gaps, 25-validator FastPay scaling prerequ
 
 ### 1.1 Empirical Benchmark Findings & Constant Calibrations
 
-We extended [`benchmarks/fee-sizing/`](../../benchmarks/fee-sizing/run) with all four previously unmeasured shapes (`13` fixtures, `40` timed samples each = `520` samples, 8 Rayon workers; raw JSONL at [`benchmarks/fee-sizing/provisional-shapes-20261215.jsonl`](../../benchmarks/fee-sizing/provisional-shapes-20261215.jsonl), full analysis at [`docs/status/fee-schedule-v1-provisional-measurements-20261215.md`](../status/fee-schedule-v1-provisional-measurements-20261215.md)):
+We extended [`benchmarks/fee-sizing/run`](https://github.com/postfiatorg/postfiatl1v2/blob/a30673768/benchmarks/fee-sizing/run) with all four previously unmeasured shapes (`13` fixtures, `40` timed samples each = `520` samples, 8 Rayon workers; raw JSONL at [`benchmarks/fee-sizing/provisional-shapes-20261215.jsonl`](https://github.com/postfiatorg/postfiatl1v2/blob/a30673768/benchmarks/fee-sizing/provisional-shapes-20261215.jsonl), full analysis at [`docs/status/fee-schedule-v1-provisional-measurements-20261215.md`](../status/fee-schedule-v1-provisional-measurements-20261215.md)):
 
 | Family / Fixture | Measured CPU p50 / p95 (ms) | Clock p50 / p95 (ms) | Payload (B) | State Delta (B) | Initial Provisional | **Calibrated & Merged (`fee-schedule-v1`)** |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -41,7 +41,7 @@ We extended [`benchmarks/fee-sizing/`](../../benchmarks/fee-sizing/run) with all
 ### 1.2 Protocol, Formal Verification & Runtime Summary
 
 - **Normative Specification:** [`docs/specs/fee-schedule-v1.md`](../specs/fee-schedule-v1.md) (`sha256: 03c16fd04a3d`) — full 9-run 3-model TIH score **`87.67 / 100` (GREEN)** (`gemini-4-neon = 91.00`, `claude-opus-5.5 = 88.33`, `claude-fable-5.2 = 83.67`), archived in SuperStructure.
-- **Lean 4.20.0 Formal Suite:** [`formal/lean/fee-schedule-v1/`](../../formal/lean/fee-schedule-v1/README.md) — standalone Mathlib-free suite, `warningAsError = true`, `allow = []` locked, **17 theorems** verified with standard axioms only (zero `sorry`), including strengthened `FeeScheduleV1.v1_proof_fee_covers_cpu_work` covering all native Orchard bundles with `orchardActionCount >= 1`.
+- **Lean 4.20.0 Formal Suite:** [`formal/lean/fee-schedule-v1/`](https://github.com/postfiatorg/postfiatl1v2/tree/a30673768/formal/lean/fee-schedule-v1) — standalone Mathlib-free suite, `warningAsError = true`, `allow = []` locked, **17 theorems** verified with standard axioms only (zero `sorry`), including strengthened `FeeScheduleV1.v1_proof_fee_covers_cpu_work` covering all native Orchard bundles with `orchardActionCount >= 1`.
 - **Rust↔Lean Differential Oracle:** `crates/execution/tests/lean_fee_schedule_v1_conformance.rs` passes `16 / 16` canonical vectors atom-for-atom; `scripts/check-lean-formal-proofs --check-sources --strict-sources` passes **`100 / 100`** modeled files across all `7` Lean suites.
 - **Height-Gated Consensus Enforcement:**
   - `Genesis.fee_schedule_v1_activation_height` (`None` in legacy/historical constructors preserving pre-activation replay byte-for-byte; `Some(1)` in `Genesis::for_new_chain`, pinned hash `c86c95cb...`, with Wave C hash `ec7ca468...` reproduced when unset).
@@ -71,7 +71,7 @@ We extended [`benchmarks/fee-sizing/`](../../benchmarks/fee-sizing/run) with all
 
 ## 4. Domagoj's Final Review Checklist Before `r12` Fresh-Genesis Launch
 
-Everything is staged in [`ops/testnet-1/r12-fee-v1-reset-runbook.md`](../../ops/testnet-1/r12-fee-v1-reset-runbook.md). Recommended final review sequence at 07:00 CET:
+Everything is staged in [`ops/testnet-1/r12-fee-v1-reset-runbook.md`](https://github.com/postfiatorg/postfiatl1v2/blob/a30673768/ops/testnet-1/r12-fee-v1-reset-runbook.md). Recommended final review sequence at 07:00 CET:
 
 1. **Review merged PR `#775` (`a30673768`) and `ops/testnet-1/r12-fee-v1-reset-runbook.md`:**
    - Confirm the fresh-genesis `r12` root-profile switches (`fee_schedule_v1_activation_height = 1`, `fastpay_compact_recovery_activation_height = 1`, `fastpay_pruning_v1_activation_height = 1`, `compact_vote_activation_height = 1`, `fastpay_recovery_v2_activation_height = 1`, `orchard_resource_limits_v1 = true`) — note that `Genesis::for_new_chain` leaves `fastpay_compact_recovery_activation_height` unset for generic non-root-profile fixtures, so the `r12` root-profile genesis builder MUST set `fastpay_compact_recovery_activation_height = Some(1)` explicitly as documented in the runbook.
