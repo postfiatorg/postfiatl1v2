@@ -7539,30 +7539,24 @@ mod mempool_batch_tests {
 
     #[test]
     fn prune_unexecutable_mempool_entries_purges_committed_idempotent_fastlane_primary() {
-        for (label, transactional) in [
-            ("fastlane-idempotent-legacy", false),
-            ("fastlane-idempotent-redb", true),
+        for (label, transactional, v1) in [
+            ("fastlane-idempotent-legacy", false, false),
+            ("fastlane-idempotent-redb", true, false),
+            ("fastlane-control-fee-v1", false, true),
         ] {
             let data_dir = fresh_mempool_test_dir(label);
+            let mut genesis = Genesis::for_new_chain("postfiat-mempool-fastlane-test", 4);
+            genesis.fee_schedule_v1_activation_height = v1.then_some(1);
             if transactional {
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
-                    node_id: "validator-0".to_string(),
-                    validator_count: 4,
-                    activation_height: 100,
-                    storage_activation_height: Some(1),
-                })
-                .expect("init transactional node");
-            } else {
-                init(InitOptions {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
-                    node_id: "validator-0".to_string(),
-                    validator_count: 4,
-                })
-                .expect("init legacy node");
+                genesis.consensus_v2_activation_height = Some(100);
+                genesis.ordered_history_v2_activation_height = Some(1);
             }
+            crate::lifecycle_queries::init_with_genesis(
+                data_dir.clone(),
+                "validator-0".into(),
+                genesis,
+            )
+            .expect("init FastLane node");
 
             let store = NodeStore::new(&data_dir);
             let genesis = store.read_genesis().expect("genesis");
@@ -7681,6 +7675,15 @@ mod mempool_batch_tests {
                     certificate: postfiat_types::FastLaneControlCertificateV1 { action, votes },
                 },
             };
+
+            if v1 {
+                let error = admit_fastlane_primary_to_mempool(&data_dir, tx)
+                    .expect_err("control certificates have no v1 fee family");
+                assert!(error.to_string().contains("unsupported_fee_family"));
+                assert!(store.read_mempool().unwrap().is_empty());
+                fs::remove_dir_all(&data_dir).unwrap();
+                continue;
+            }
 
             let entry =
                 admit_fastlane_primary_to_mempool(&data_dir, tx.clone()).expect("admit control tx");
