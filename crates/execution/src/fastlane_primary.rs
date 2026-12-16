@@ -105,6 +105,29 @@ pub fn execute_fastlane_primary_transaction(
     )
 }
 
+/// Quote both deposit forms from the complete signed primary transaction.
+pub fn deposit_floor_v1(transaction: &FastLanePrimaryTransactionV1) -> Option<u64> {
+    use postfiat_types::root_accounts::{deposit::DepositWitness, ROOT};
+
+    let (algorithm, signature) = match &transaction.operation {
+        FastLanePrimaryOperationV1::Deposit { signed } => (&signed.algorithm_id, &signed.signature),
+        FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
+            (&signed.algorithm_id, &signed.signature)
+        }
+        _ => return None,
+    };
+    let approval = algorithm == ROOT.algorithm_id()
+        && DepositWitness::decode(signature).is_ok_and(|witness| witness.everyday.is_some());
+    crate::signed_fee_v1(
+        serde_json::to_vec(transaction),
+        crate::TxFamily::FastPayDeposit,
+        algorithm,
+        approval,
+        crate::TRANSFER_ACCOUNT_CREATION_FEE,
+        false,
+    )
+}
+
 pub fn execute_fastlane_primary_transaction_with_compatibility(
     ledger: &mut LedgerState,
     transaction: &FastLanePrimaryTransactionV1,
@@ -199,12 +222,8 @@ pub fn execute_fastlane_primary_transaction_with_policy(
     let fees = crate::FastPayFeeSchedule::from_rules(compatibility);
     let deposit_minimum = if compatibility.fee_schedule_v1_active(finalized_height) {
         let deposit = match &expanded.operation {
-            FastLanePrimaryOperationV1::Deposit { signed } => {
-                Some((signed.deposit.fee_pft, &signed.algorithm_id))
-            }
-            FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
-                Some((signed.deposit.fee_pft, &signed.algorithm_id))
-            }
+            FastLanePrimaryOperationV1::Deposit { signed } => Some(signed.deposit.fee_pft),
+            FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some(signed.deposit.fee_pft),
             FastLanePrimaryOperationV1::Redeem { .. }
             | FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
             | FastLanePrimaryOperationV1::Control { .. }
@@ -220,9 +239,8 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             | FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
             | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => None,
         };
-        if let Some((paid, algorithm)) = deposit {
-            let Some(floor) = crate::deposit_floor_v1(serde_json::to_vec(transaction), algorithm)
-            else {
+        if let Some(paid) = deposit {
+            let Some(floor) = deposit_floor_v1(transaction) else {
                 return Receipt::rejected(tx_id, "fee_overflow", "invalid deposit fee metrics");
             };
             if paid < floor {
@@ -265,7 +283,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             }
             let expected_domain = signed.deposit.domain.clone();
             let rule = rule.clone();
-            match crate::fastswap_bridge::execute_fastlane_deposit_with_compatibility(
+            match crate::fastswap_bridge::apply_fastlane_deposit_after_fee_check(
                 ledger,
                 signed,
                 &expected_domain,
