@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import { check, connect, Failure } from './rpc.mjs';
+import { wallet, natural } from './wallet.mjs';
+import { labels } from './results.mjs';
+import { measure } from './measure.mjs';
+
+const usage = `Usage: benchmarks/feature-payments/run (--proxy URL | --cdp-port PORT)
+  --root-1 FILE --everyday-1 FILE --root-2 FILE --everyday-2 FILE
+  --source live|simulated --release NAME --commit REV --out DIR
+  --max-fee-atoms N --max-total-atoms N [--dry-run] [--trace FILE]
+  [--step all|normal-payment|into-fastpay|fast-payment|out-of-fastpay]
+  [--count 1] [--payments-per-cycle 1] [--gap-ms 1000]
+  [--amount-atoms 2000] [--wrap-atoms 20000] [--machines "one machine"|separate]
+Use an exclusive test pair. Withdrawal spends wallet 2's complete FastPay PFT inventory.
+Resume with the same directory and settings. See README.md for funding and fee rules.\n`;
+
+function argumentsForRun() {
+  const strings = ['proxy', 'cdp-port', 'root-1', 'root-2', 'everyday-1', 'everyday-2', 'out',
+    'release', 'commit', 'source', 'machines', 'count', 'gap-ms', 'amount-atoms', 'wrap-atoms',
+    'max-fee-atoms', 'max-total-atoms', 'payments-per-cycle', 'step', 'trace'];
+  const { values: v } = parseArgs({ options: {
+    ...Object.fromEntries(strings.map(k => [k, { type: 'string' }])),
+    'dry-run': { type: 'boolean' }, help: { type: 'boolean' },
+  } });
+  if (v.help) return null;
+  const number = (name, fallback, min = 1) => {
+    const raw = v[name] ?? fallback;
+    check(/^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) && Number(raw) >= min, 'Invalid --' + name);
+    return Number(raw);
+  };
+  const { source, release, commit, step = 'all', proxy } = v;
+  const machines = v.machines ?? (source === 'live' ? 'separate' : 'one machine');
+  check(['live', 'simulated'].includes(source) && (!v['cdp-port'] || source === 'live') &&
+    ['one machine', 'separate'].includes(machines) && /^[a-f0-9]{7,40}$/.test(commit) &&
+    release && /^[\w.-]+$/.test(release), 'Invalid measurement metadata');
+  const perCycle = number('payments-per-cycle', 1);
+  const count = number('count', 1);
+  check((step === 'all' || (Object.hasOwn(labels, step) && perCycle === 1)) &&
+    perCycle <= 16 && Number.isSafeInteger(count * (perCycle * 2 + 2)), 'Invalid series');
+  const files = [1, 2].map(n => [v['root-' + n], v['everyday-' + n]]);
+  check(files.flat().every(Boolean) && v.out, 'Both wallet pairs and --out are required');
+  return {
+    proxy, trace: v.trace, port: v['cdp-port'] && number('cdp-port'), files, count, perCycle, step, dir: v.out,
+    dryRun: Boolean(v['dry-run']), amount: number('amount-atoms', 2000), wrap: number('wrap-atoms', 20000),
+    gap: number('gap-ms', 1000, 0), maxFee: number('max-fee-atoms', undefined, 0),
+    maxTotal: number('max-total-atoms'), meta: { source, release, commit, machines },
+  };
+}
+
+async function main() {
+  const options = argumentsForRun();
+  if (!options) return process.stdout.write(usage);
+  const rpc = await connect(options);
+  // A loopback lock is released by the OS even on SIGKILL. A collision stops
+  // both runs from sharing the wallets, including across output directories.
+  const lock = createServer(socket => socket.destroy());
+  try {
+    const status = await rpc.call('status');
+    const { chain_id, genesis_hash, protocol_version } = status;
+    const domain = { chain_id, genesis_hash, protocol_version };
+    const validators = natural(status.validator_count);
+    check(validators > 0 && validators <= 25, 'Invalid validator count');
+    const wallets = options.files.map(files => wallet(...files, domain));
+    check(wallets[0].address !== wallets[1].address && wallets[0].publicKey !== wallets[1].publicKey,
+      'Use two distinct test wallets');
+    const pair = wallets.map(w => w.address).sort().join('');
+    const port = 20000 + createHash('sha256').update(pair).digest().readUInt16BE() % 40000;
+    lock.listen(port, '127.0.0.1');
+    await once(lock, 'listening').catch(() => { throw new Failure('Test pair busy or lock port in use'); });
+    Object.assign(options.meta, { network: chain_id, validators });
+    process.stdout.write(await measure(options, rpc.call, wallets, domain, validators));
+  } finally {
+    if (lock.listening) lock.close();
+    await rpc.close();
+  }
+}
+
+main().catch(error => {
+  console.error(error instanceof Failure ? error.message : 'Run failed. Check arguments, backups and connection. See --help.');
+  process.exitCode = 1;
+});
