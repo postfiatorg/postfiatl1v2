@@ -1029,6 +1029,65 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
 
     // Taker crosses the book: skips bad_offer_2 inline (canceling it!) and fills good_offer!
     let t_seq = ledger.account(&taker.address).unwrap().sequence + 1;
+    {
+        let v1 = compat.with_fee_schedule_v1_activation_height(Some(11));
+        let sign = |fee| {
+            sign_offer_tx(
+                &genesis,
+                &taker,
+                t_seq,
+                fee,
+                OFFER_CREATE_TRANSACTION_KIND,
+                OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                    owner: taker.address.clone(),
+                    taker_gets_asset_id: NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
+                    taker_gets_amount: 150,
+                    taker_pays_asset_id: gated_id.clone(),
+                    taker_pays_amount: 150,
+                    expiration_height: 0,
+                }),
+            )
+        };
+        let quote = |tx: &SignedOfferTransaction, rules| {
+            crate::offer_fee_estimate_with_compatibility(&genesis, &ledger, tx, 11, rules)
+        };
+        let sample = sign(50);
+        let base = (serde_json::to_vec(&sample).unwrap().len() as u64).div_ceil(512)
+            + crate::fee_schedule_v1::SigScheme::for_algorithm(&sample.algorithm_id, false).fee();
+        let floor = base + 10;
+        if genesis.root_account_hash.is_none() {
+            assert_eq!(floor, 32);
+        }
+        assert!(!quote(&sample, compat).will_create_residual_offer);
+        let open = v1.with_asset_gate_v1_activation_height(None);
+        assert_eq!(quote(&sample, open).minimum_fee, base);
+        for fee in [base, floor - 1, floor] {
+            let tx = sign(fee);
+            let estimate = quote(&tx, v1);
+            assert_eq!(estimate.estimated_cross_count, 1);
+            assert!(estimate.will_create_residual_offer);
+            assert_eq!(estimate.minimum_fee, floor);
+            let mut state = ledger.clone();
+            let receipt =
+                execute_offer_transaction_with_compatibility(&genesis, &mut state, &tx, 11, v1);
+            assert_eq!(receipt.minimum_fee, floor);
+            if fee < floor {
+                assert_eq!(receipt.code, "fee_too_low");
+                assert_eq!(receipt.fee_burned, 0);
+                assert!(receipt.offer_fills.is_empty());
+                assert_eq!(state, ledger);
+            } else {
+                assert_eq!(receipt.code, "partially_filled");
+                assert_eq!(receipt.fee_burned, floor);
+                assert_eq!(receipt.state_expansion_fee, 10);
+                assert_eq!(receipt.offer_fills.len(), estimate.estimated_cross_count);
+                let remaining = state.offer(receipt.offer_id.as_ref().unwrap()).unwrap();
+                assert_eq!(remaining.taker_gets_amount_remaining, 50);
+                assert_eq!(remaining.taker_pays_amount_remaining, 50);
+                assert_eq!(state.offer(&bad_offer_2).unwrap().state, "canceled");
+            }
+        }
+    }
     let taker_tx = sign_offer_tx(
         &genesis,
         &taker,

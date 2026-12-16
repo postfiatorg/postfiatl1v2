@@ -48,6 +48,29 @@
         assert_eq!(OFFER_OBJECT_RESERVE, offer.reserve_paid);
         assert_eq!(40, offer.taker_gets_amount_remaining);
 
+        #[cfg(feature = "new-devnet-accounts")]
+        if root_fixture_enabled() {
+            let actor = appointed_fixture::by_address(&owner).unwrap();
+            // The root and everyday sequences can have the same number.
+            let mut quote = create.clone();
+            quote.algorithm_id = postfiat_types::root_accounts::ROOT.algorithm_id().into();
+            quote.unsigned.signature_algorithm_id.clone_from(&quote.algorithm_id);
+            quote.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                epoch: 1,
+                everyday_approval: None,
+            });
+            quote.public_key_hex.clone_from(&actor.root_public);
+            let intent_id = quote.account_intent().unwrap().object_id(b"postfiat.offer.v2").unwrap();
+            assert_ne!(intent_id, created_offer_id);
+            let rules = AssetExecutionCompatibility::strict().with_fee_schedule_v1_activation_height(Some(2));
+            let expansion = |height| {
+                offer_fee_estimate_with_compatibility(&genesis, &ledger, &quote, height, rules)
+                    .state_expansion_fee
+            };
+            assert_eq!(expansion(1), 0);
+            assert_eq!(expansion(2), OFFER_STATE_EXPANSION_FEE);
+        }
+
         let replay = execute_offer_transaction(&genesis, &mut ledger.clone(), &create, 1);
         assert!(!replay.accepted);
         assert_eq!("bad_sequence", replay.code);
