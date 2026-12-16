@@ -469,6 +469,41 @@ impl FastSwapValidatorServiceV1 {
         })
     }
 
+    fn settlement_fee_active(&self, height: u64) -> bool {
+        self.fee_schedule_v1_activation_height
+            .is_some_and(|a| a > 0 && height >= a)
+    }
+
+    /// JSON encodes each signature byte as a decimal number. Bound both
+    /// rounds before the signers, signatures and recovery round are known.
+    fn settlement_quorum_bound(&self) -> Result<FastSwapCertificateV1, FastSwapAdmissionError> {
+        use postfiat_types::{FastSwapCertificateDigestV1, FastSwapEffectsDigestV1};
+
+        let domain = &self.committee.domain;
+        let longest_id = self
+            .committee
+            .validators
+            .iter()
+            .map(|v| &v.validator_id)
+            .max_by_key(|id| serde_json::to_string(id).expect("JSON string").len())
+            .ok_or(FastSwapAdmissionError::DomainMismatch)?;
+        let vote = FastSwapVoteV1 {
+            domain: domain.clone(),
+            swap_id: FastSwapIdV1([u8::MAX; 48]),
+            phase: FastSwapPhaseV1::Precommit,
+            round: u64::MAX,
+            decision: Some(FastSwapDecisionV1::Confirm),
+            justification_digest: Some(FastSwapCertificateDigestV1([u8::MAX; 48])),
+            effects_digest: FastSwapEffectsDigestV1([u8::MAX; 48]),
+            receipt_digest: None,
+            validator_id: longest_id.clone(),
+            signature: vec![u8::MAX; domain.signature_scheme()?.signature_len()],
+        };
+        Ok(FastSwapCertificateV1 {
+            votes: vec![vote; usize::from(domain.quorum)],
+        })
+    }
+
     /// Intent admission: ledger-aware (asset gate and permit revocations)
     /// once `asset_gate_v1` is active, the FastLane-state rules before.
     fn admit_intent(
@@ -476,12 +511,15 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-        postfiat_execution::fastswap::check_fastswap_fee(
-            signed,
-            None,
-            height,
-            self.fee_schedule_v1_activation_height,
-        )?;
+        if self.settlement_fee_active(height) {
+            let bound = self.settlement_quorum_bound()?;
+            postfiat_execution::fastswap::check_fastswap_fee(
+                signed,
+                Some((&bound, &bound)),
+                height,
+                self.fee_schedule_v1_activation_height,
+            )?;
+        }
         match &self.gate_ledger {
             Some(ledger) => {
                 validate_fastswap_admission_with_ledger(&self.state, ledger, signed, height)
@@ -877,6 +915,16 @@ impl FastSwapValidatorServiceV1 {
         self.ensure_active()?;
         let verified =
             verify_fastswap_certificate(&self.committee, precommit_qc).map_err(decision_error)?;
+        // The commit signs the lock digest, so extra votes in this certificate
+        // cannot be trimmed at settlement. The wallet aggregates exactly a quorum.
+        if self.settlement_fee_active(self.finalized_primary_height)
+            && verified.decision == Some(FastSwapDecisionV1::Confirm)
+            && verified.signer_count > usize::from(self.committee.domain.quorum)
+        {
+            return Err(invalid_input(
+                "FastSwap confirmation needs a quorum-sized lock",
+            ));
+        }
         self.store
             .persist_certificate_artifact(precommit_qc)
             .map_err(store_error)?;
@@ -2701,6 +2749,10 @@ mod tests {
     }
 
     pub(super) fn fixture() -> Fixture {
+        fixture_with_fee(1)
+    }
+
+    fn fixture_with_fee(fee: u64) -> Fixture {
         let root = std::env::temp_dir().join(format!(
             "postfiat-fastswap-service-{}-{}",
             std::process::id(),
@@ -2774,7 +2826,7 @@ mod tests {
                 &owner_0.public_key,
                 native,
                 FastAssetRuleHashV1::ZERO,
-                10,
+                fee + 9,
             ),
             object(3, &owner_1.public_key, asset_1, rule_1, 3),
             object(
@@ -2782,7 +2834,7 @@ mod tests {
                 &owner_1.public_key,
                 native,
                 FastAssetRuleHashV1::ZERO,
-                10,
+                fee + 9,
             ),
         ];
         let party_0 = FastSwapPartyV1 {
@@ -2799,7 +2851,7 @@ mod tests {
             fee_inputs: vec![objects[1].key],
             asset_change: 2,
             fee_change: 9,
-            fee_burn_pft: 1,
+            fee_burn_pft: fee,
         };
         let party_1 = FastSwapPartyV1 {
             owner_address: address_from_public_key(&owner_1.public_key),
@@ -2815,7 +2867,7 @@ mod tests {
             fee_inputs: vec![objects[3].key],
             asset_change: 2,
             fee_change: 9,
-            fee_burn_pft: 1,
+            fee_burn_pft: fee,
         };
         let envelope = FastSwapMarketEnvelopeHashV1([6; 48]);
         let mut policy = FastSwapPolicySnapshotV1 {
@@ -4825,6 +4877,71 @@ mod tests {
         drop(swap_first);
         drop(exit_first);
         fs::remove_dir_all(&fixture.root).expect("cleanup");
+    }
+
+    #[test]
+    fn fastswap_preview_prices_both_quorums_before_prepare() {
+        for fee in [500, 600] {
+            let f = fixture_with_fee(fee);
+            let mut validators = (0..f.committee.validators.len())
+                .map(|i| {
+                    let mut service = FastSwapValidatorServiceV1::from_parts(
+                        &f.root.join(format!("validator-{i}")),
+                        f.base.clone(),
+                        f.committee.clone(),
+                        format!("validator-{i}"),
+                        f.validator_keys[i].clone(),
+                        110,
+                    )
+                    .unwrap();
+                    service.preview(&f.signed).expect("legacy preview");
+                    service.fee_schedule_v1_activation_height = Some(1);
+                    service
+                })
+                .collect::<Vec<_>>();
+            if fee == 500 {
+                for service in &mut validators {
+                    assert!(service
+                        .preview(&f.signed)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("FeeConservation"));
+                    assert!(service
+                        .prepare(&f.signed)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("FeeConservation"));
+                    assert!(service.state.reservations.is_empty());
+                }
+            } else {
+                let mut votes = Vec::new();
+                for service in &mut validators {
+                    service.preview(&f.signed).unwrap();
+                    votes.push(service.prepare(&f.signed).unwrap());
+                }
+                let oversized = FastSwapCertificateV1 { votes };
+                assert!(validators[0].commit(&oversized).is_err());
+                let lock = aggregate_fastswap_votes(
+                    &f.committee,
+                    oversized.votes,
+                    FastSwapPhaseV1::Precommit,
+                )
+                .unwrap();
+                let mut last = validators.pop().unwrap();
+                let decision = aggregate_fastswap_votes(
+                    &f.committee,
+                    validators.iter_mut().map(|s| s.commit(&lock).unwrap()),
+                    FastSwapPhaseV1::Commit,
+                )
+                .unwrap();
+                for service in &mut validators {
+                    service.apply(&decision, &f.signed).unwrap();
+                }
+                last.catch_up_confirm(&lock, &decision, &f.signed).unwrap();
+            }
+            drop(validators);
+            fs::remove_dir_all(f.root).unwrap();
+        }
     }
 
     #[test]

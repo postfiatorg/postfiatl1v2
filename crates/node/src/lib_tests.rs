@@ -65,6 +65,8 @@ mod tests {
     mod private_primary_replay_gate_tests;
     mod recipient_format_activation;
     mod rejected_fee_require_memo;
+    #[cfg(feature = "new-devnet-accounts")]
+    mod root_fee_schedule;
     mod replicated_state_activation;
     mod rpc_read_summary_commit_tests;
     mod signer_committee_rotation_dry_run;

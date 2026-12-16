@@ -4618,6 +4618,11 @@ impl AssetTransactionOperation {
         }
     }
 
+    pub fn has_prepaid_edit(&self, source: &Account) -> bool {
+        self.can_use_prepaid_edit(source)
+            && source.root_authority.as_ref().is_some_and(|a| a.free_edit)
+    }
+
     /// A protective edit uses its ear-marked fees before the spendable balance.
     pub fn spendable_fee(&self, source: &Account, fee: u64) -> u64 {
         if self.can_use_prepaid_edit(source) {

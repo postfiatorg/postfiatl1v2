@@ -308,6 +308,102 @@ fn compact_parts(
 }
 
 #[test]
+fn root_fastpay_default_quote_covers_seventeen_votes_and_eight_outputs() {
+    use postfiat_node::{
+        fastpay_fee_quote, owned_apply_v3_typed, owned_sign_v3_typed, FastPayFeeQuoteOptions,
+    };
+    use postfiat_rpc_sdk::root_accounts::sign_everyday_transaction;
+
+    const N: usize = FASTPAY_COMPACT_COMMITTEE_CAP;
+    const BALANCE: u64 = 20_000;
+    let root = tempfile::tempdir().unwrap();
+    let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with_fees(
+        root.path(),
+        "fees",
+        N as u32,
+        &make_committee_members(N),
+        1,
+        Some(1),
+        Some(6),
+    );
+    let members = registered_members(&dir);
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let store = NodeStore::new(&dir);
+    let mut base = store.read_ledger().unwrap();
+    base.fastpay_recovery_committees = ledger_vec(vec![committee.clone()]);
+    base.owned_objects[0].value = BALANCE;
+    store.write_ledger(&base).unwrap();
+
+    let quote = fastpay_fee_quote(FastPayFeeQuoteOptions {
+        data_dir: dir.clone(),
+        operation: "transfer".into(),
+        owner_pubkey_hex: None,
+        inputs_count: inputs.len(),
+        outputs_count: MAX_OWNED_OUTPUTS_PER_TRANSFER,
+        memo_bytes: MAX_PAYMENT_MEMO_TOTAL_BYTES,
+        estimated_weight_bytes: None,
+    })
+    .unwrap();
+    assert_eq!((members.len(), quote.quorum_votes), (25, 17));
+    let fee = quote.effective_minimum_fee;
+    let mut outputs = vec![
+        OwnedOutputSpec {
+            owner_pubkey_hex: bytes_to_hex(&key.restore().unwrap().public_key),
+            value: 1,
+            asset: "PFT".into(),
+        };
+        MAX_OWNED_OUTPUTS_PER_TRANSFER
+    ];
+    outputs[0].value = BALANCE - fee - (outputs.len() as u64 - 1);
+    let mut order = OwnedTransferOrderV3 {
+        domain: committee.certificate_domain(),
+        recovery: FastPayOrderRecoveryV1 {
+            schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            owner_key_epoch: Some(2),
+            lock_id: String::new(),
+            valid_from_height: 4,
+            expires_at_height: 6,
+            recovery_closes_at_height: 9,
+        },
+        inputs,
+        outputs,
+        fee,
+        nonce: 29,
+        memos: max_memos(),
+    };
+    order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+    let signed: SignedOwnedTransferOrderV3 = serde_json::from_slice(
+        &sign_everyday_transaction(
+            &key,
+            2,
+            "fastpay-transfer",
+            &serde_json::to_vec(&order).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let options = || NodeOptions {
+        data_dir: dir.clone(),
+    };
+    let votes = members
+        .iter()
+        .rev()
+        .take(committee.quorum)
+        .map(|(id, _)| owned_sign_v3_typed(options(), signed.clone(), id).unwrap())
+        .collect();
+    let certificate = OwnedTransferCertificateV3 {
+        order,
+        owner_pubkey_hex: signed.owner_pubkey_hex,
+        owner_signature_hex: signed.owner_signature_hex,
+        votes,
+    };
+    assert_eq!(certificate.votes.len(), 17);
+    assert!(serde_json::to_vec(&certificate).unwrap().len() <= quote.weight_bytes);
+    owned_apply_v3_typed(options(), certificate, &members[0].0).unwrap();
+}
+
+#[test]
 fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order() {
     use postfiat_node::{owned_apply_v3_typed, owned_sign_v3_typed, FastPayApplyOutcomeV3};
     const N: usize = FASTPAY_COMPACT_COMMITTEE_CAP;

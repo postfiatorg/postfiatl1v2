@@ -805,6 +805,14 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
     postfiat_crypto_provider::MlDsa65KeyPair,
     Vec<(String, postfiat_crypto_provider::MlDsa65KeyPair)>,
 ) {
+    fastpay_fee_fixture(count, None, 100)
+}
+
+fn fastpay_fee_fixture(count: usize, activation: Option<u64>, balance: u64) -> (
+    std::path::PathBuf,
+    postfiat_crypto_provider::MlDsa65KeyPair,
+    Vec<(String, postfiat_crypto_provider::MlDsa65KeyPair)>,
+) {
     let data_dir = unique_test_dir("postfiat-fastpay-v3-atomic-apply");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
     let owner = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[80; 32]);
@@ -851,7 +859,9 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
     .expect("write validator keys");
     set_private_file_permissions(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
 
-    let genesis = postfiat_types::Genesis::new_with_validator_count("fastpay-v3-node-test", count as u32);
+    let mut genesis = postfiat_types::Genesis::new_with_validator_count("fastpay-v3-node-test", count as u32);
+    genesis.fee_schedule_v1_activation_height = activation;
+    genesis.fastpay_pruning_v1_activation_height = activation;
     let store = NodeStore::new(&data_dir);
     store.write_genesis(&genesis).expect("write genesis");
     store
@@ -904,7 +914,7 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
         id: "v3-node-input".to_string(),
         version: 7,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
-        value: 100,
+        value: balance,
         asset: "PFT".to_string(),
     });
     store.write_ledger(&ledger).expect("write ledger");
@@ -4680,4 +4690,100 @@ fn fastpay_v3_crash_during_vote_lock_refuses_equivocation() {
         assert!(err.to_string().contains("equivocation refused"));
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn fastpay_votes_price_the_settlement_quorum() {
+    check_fastpay_settlement_fee("transfer", 1, false);
+    check_fastpay_settlement_fee("unwrap", 0, false);
+    check_fastpay_settlement_fee("transfer", 8, false);
+}
+
+#[test]
+fn fastpay_default_quote_covers_multiple_recipients() {
+    check_fastpay_settlement_fee("transfer", 8, true);
+    check_fastpay_settlement_fee("unwrap", 0, true);
+}
+
+fn check_fastpay_settlement_fee(operation: &str, outputs: usize, default_quote: bool) {
+    const BALANCE: u64 = 100_000;
+    let (data_dir, owner, validators) = fastpay_fee_fixture(6, Some(1), BALANCE);
+    let options = || NodeOptions { data_dir: data_dir.clone() };
+    let quote = |estimated_weight_bytes| fastpay_fee_quote(FastPayFeeQuoteOptions {
+        data_dir: data_dir.clone(),
+        operation: operation.into(),
+        owner_pubkey_hex: None,
+        inputs_count: 1,
+        outputs_count: outputs,
+        memo_bytes: 0,
+        estimated_weight_bytes,
+    }).unwrap();
+    let estimate = quote(None);
+    assert_eq!((estimate.quote_height, estimate.quorum_votes), (106, 5));
+    let quorum = estimate.quorum_votes as usize;
+    let unwrap = operation == "unwrap";
+    let sign: fn(NodeOptions, &str, &str) -> io::Result<String> =
+        if unwrap { owned_unwrap_sign_v3 } else { owned_sign_v3 };
+    let apply: fn(NodeOptions, &str, &str) -> io::Result<String> =
+        if unwrap { owned_unwrap_apply_v3 } else { owned_apply_v3 };
+    let order = |fee: u64| {
+        let domain = owned_certificate_domain_v3(&data_dir).unwrap();
+        let recovery = postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
+            schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+            committee_epoch: 1,
+            lock_id: "00".repeat(48),
+            valid_from_height: 100,
+            expires_at_height: 110,
+            recovery_closes_at_height: 120,
+        };
+        let inputs = vec![postfiat_types::OwnedObjectRef { id: "v3-node-input".into(), version: 7 }];
+        let (order, message, context) = if unwrap {
+            let mut order = postfiat_types::OwnedUnwrapOrderV3 {
+                domain, recovery, inputs, to_address: "unwrap-recipient".into(),
+                amount: BALANCE - fee, fee, asset: "PFT".into(), nonce: 1, memos: vec![],
+            };
+            order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
+            (serde_json::to_value(&order).unwrap(), postfiat_execution::owned_unwrap_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_UNWRAP_CONTEXT_V3)
+        } else {
+            let mut order = postfiat_types::OwnedTransferOrderV3 {
+                domain, recovery, inputs, fee, nonce: 1, memos: vec![],
+                outputs: (0..outputs).map(|i| postfiat_types::OwnedOutputSpec {
+                    owner_pubkey_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[100 + i as u8; 32]).public_key),
+                    value: if i == 0 { BALANCE - fee - outputs as u64 + 1 } else { 1 },
+                    asset: "PFT".into(),
+                }).collect(),
+            };
+            order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+            (serde_json::to_value(&order).unwrap(), postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3)
+        };
+        serde_json::json!({
+            "order": order,
+            "owner_pubkey_hex": bytes_to_hex(&owner.public_key),
+            "owner_signature_hex": bytes_to_hex(&ml_dsa_65_sign_with_context(&owner.private_key, &message, context).unwrap()),
+        })
+    };
+    let mut sample = order(estimate.effective_minimum_fee);
+    sample["votes"] = validators.iter().take(quorum).map(|(id, _)| serde_json::json!({
+        "validator_id": id, "signature_hex": sample["owner_signature_hex"],
+    })).collect();
+    let exact = quote(Some(sample.to_string().len()));
+    let minimum = exact.effective_minimum_fee;
+    for fee in [100, minimum - 1] {
+        let error = sign(options(), &order(fee).to_string(), "validator-0").unwrap_err();
+        assert!(error.to_string().contains(&format!("minimum {minimum},")), "{error}");
+        assert!(crate::consensus_artifacts::load_owned_input_locks_for_test(&data_dir).unwrap().is_empty());
+    }
+    let mut certificate = order(if default_quote { estimate.effective_minimum_fee } else { minimum });
+    let signed = certificate.to_string();
+    certificate["votes"] = validators.iter().take(quorum).map(|(id, _)| {
+        serde_json::from_str::<serde_json::Value>(&sign(options(), &signed, id).unwrap()).unwrap()
+    }).collect();
+    let json = certificate.to_string();
+    assert_eq!(json.len(), sample.to_string().len());
+    assert!(json.len() <= estimate.weight_bytes);
+    apply(options(), &json, "validator-0").unwrap();
+    std::fs::remove_dir_all(data_dir).unwrap();
 }

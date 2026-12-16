@@ -13,6 +13,27 @@ const MAX_COMPLETED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
 
+const WAL_HEADER = 'postfiat-fastpay-wal-v1\n';
+const MAX_WAL_BYTES = 4 * MAX_OUTBOX_BYTES;
+
+function walLine(event) {
+  const body = JSON.stringify(event);
+  return sha256('postfiat.fastpay.wal.v1', body) + ' ' + body + '\n';
+}
+
+function decodeLine(line) {
+  const body = line.slice(65);
+  if (line[64] !== ' ' || line.slice(0, 64) !== sha256('postfiat.fastpay.wal.v1', body)) {
+    throw new Error('FastPay WAL checksum mismatch');
+  }
+  return JSON.parse(body);
+}
+
+function syncDirectory(parent) {
+  const fd = fs.openSync(parent, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
 function clone(value) {
   return structuredClone(value);
 }
@@ -117,19 +138,47 @@ class FastpayCertificateOutbox {
     this.records = new Map();
     this.completedRecords = new Map();
     this.applyBatches = new Map();
+    this.wal = options.wal === true;
+    this.compactBytes = options.compactBytes || 4 * 1024 * 1024;
+    this.appendedBytes = 0;
+    this.sizes = new Map();
+    this.liveBytes = 0;
     this.load();
+    for (const record of [...this.records.values(), ...this.completedRecords.values()]) {
+      this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
+    }
   }
 
   load() {
-    let document;
+    let document, lines;
+    const clock = this.now;
     try {
       const stat = fs.statSync(this.filePath);
-      if (!stat.isFile() || stat.size > MAX_OUTBOX_BYTES) {
+      if (!stat.isFile() || stat.size > MAX_WAL_BYTES) {
         throw new Error('outbox is not a bounded regular file');
       }
-      document = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      const data = fs.readFileSync(this.filePath);
+      if (data.subarray(0, WAL_HEADER.length).toString() === WAL_HEADER) {
+        const end = data.lastIndexOf(10) + 1;
+        lines = data.subarray(WAL_HEADER.length, end).toString().split('\n');
+        lines.pop();
+        document = decodeLine(lines.shift() || '');
+        if (end < data.length) {
+          const fd = fs.openSync(this.filePath, 'r+');
+          try {
+            fs.ftruncateSync(fd, end);
+            fs.fsyncSync(fd);
+          } finally { fs.closeSync(fd); }
+        }
+      } else {
+        if (stat.size > MAX_OUTBOX_BYTES) throw new Error('outbox exceeds its byte limit');
+        document = JSON.parse(data);
+      }
     } catch (error) {
-      if (error.code === 'ENOENT') return;
+      if (error.code === 'ENOENT') {
+        if (this.wal) this.persist();
+        return;
+      }
       throw new Error(`FastPay certificate outbox load failed: ${error.message}`);
     }
     const legacy = document?.schema === LEGACY_SCHEMA;
@@ -159,8 +208,25 @@ class FastpayCertificateOutbox {
       }
       this.completedRecords.set(record.certificate_id, record);
     }
+    if (lines) {
+      this.replaying = true;
+      for (const line of lines) {
+        const { op, id, value, at, evicted } = decodeLine(line);
+        this.now = () => at;
+        if (op === 'enqueue') this.enqueue(value);
+        else if (op === 'ack' && this.records.has(id)) this.markAppliedBatch(id, value);
+        else if (op === 'terminal' && this.records.has(id)) this.markTerminal(id, value);
+        else if (op === 'complete') {
+          if (!this.complete(id)) throw new Error('Invalid FastPay WAL completion');
+        } else if (op !== 'compact') throw new Error('Invalid FastPay WAL transition');
+        for (const key of evicted || []) this.completedRecords.delete(key);
+      }
+      this.now = clock;
+      this.replaying = false;
+    }
     const compacted = this.compact(false);
-    if (legacy || compacted) this.persist();
+    // Upgrade and rollback both finish before accepting new work.
+    if (legacy || compacted || lines || this.wal) this.persist();
   }
 
   normalizeRecord(value, completed) {
@@ -177,6 +243,7 @@ class FastpayCertificateOutbox {
       certificate_id: value.certificate_id,
       method: value.method,
       request: clone(value.request),
+      ...(value.verified_transfer ? { verified_transfer: true } : {}),
       operation_digest: digest,
       created_at_ms: Number.isSafeInteger(value.created_at_ms) && value.created_at_ms >= 0
         ? value.created_at_ms : 0,
@@ -246,6 +313,7 @@ class FastpayCertificateOutbox {
   }
 
   enqueue(record) {
+    if (this.failed) throw new Error('FastPay outbox requires restart');
     const existing = this.records.get(record.certificate_id)
       || this.completedRecords.get(record.certificate_id);
     if (existing) {
@@ -267,7 +335,7 @@ class FastpayCertificateOutbox {
     }, false);
     this.records.set(stored.certificate_id, stored);
     try {
-      this.persist();
+      this.persist({ op: 'enqueue', value: stored }, stored);
     } catch (error) {
       this.records.delete(stored.certificate_id);
       throw error;
@@ -326,7 +394,7 @@ class FastpayCertificateOutbox {
       .sort((left, right) => left.validator_id.localeCompare(right.validator_id));
     this.records.set(certificateId, record);
     try {
-      this.persist();
+      this.persist({ op: 'ack', id: certificateId, value: entries }, record);
     } catch (error) {
       this.records.set(certificateId, before);
       throw error;
@@ -350,7 +418,7 @@ class FastpayCertificateOutbox {
     record.terminal_result = clone(terminalResultValue);
     record.terminal_digest = digest;
     try {
-      this.persist();
+      this.persist({ op: 'terminal', id: certificateId, value: terminalResultValue }, record);
     } catch (error) {
       this.records.set(certificateId, before);
       throw error;
@@ -371,9 +439,10 @@ class FastpayCertificateOutbox {
     };
     this.records.delete(certificateId);
     this.completedRecords.set(certificateId, completed);
-    this.compact(false);
+    if (!this.replaying) this.compact(false);
     try {
-      this.persist();
+      this.persist({ op: 'complete', id: certificateId, at: completed.completed_at_ms,
+        evicted: [...completedBefore.keys()].filter(id => !this.completedRecords.has(id)) }, completed);
     } catch (error) {
       this.records = pendingBefore;
       this.completedRecords = completedBefore;
@@ -384,6 +453,7 @@ class FastpayCertificateOutbox {
 
   compact(persist = true) {
     const now = this.now();
+    const before = new Map(this.completedRecords);
     const ordered = [...this.completedRecords.values()].sort((left, right) => (
       left.completed_at_ms - right.completed_at_ms
         || left.certificate_id.localeCompare(right.certificate_id)
@@ -401,22 +471,97 @@ class FastpayCertificateOutbox {
       this.completedRecords.delete(record.certificate_id);
       changed = true;
     }
-    if (changed && persist) this.persist();
+    if (changed && persist) {
+      try {
+        this.persist({ op: 'compact', evicted: [...before.keys()].filter(id => !this.completedRecords.has(id)) });
+      } catch (error) {
+        this.completedRecords = before;
+        throw error;
+      }
+    }
     return changed;
   }
 
-  persist() {
-    const parent = path.dirname(this.filePath);
-    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-    const body = `${JSON.stringify({
+  trackSize(id, size) {
+    this.liveBytes += size - (this.sizes.get(id) || 0);
+    if (size) this.sizes.set(id, size);
+    else this.sizes.delete(id);
+  }
+
+  snapshot() {
+    const document = {
       schema: SCHEMA,
       records: [...this.records.values()],
       completed: [...this.completedRecords.values()],
-    })}\n`;
-    if (Buffer.byteLength(body, 'utf8') > MAX_OUTBOX_BYTES) {
+    };
+    return this.wal ? WAL_HEADER + walLine(document) : JSON.stringify(document) + '\n';
+  }
+
+  persist(event, record) {
+    if (this.replaying) return;
+    if (this.failed) throw new Error('FastPay outbox requires restart');
+    const parent = path.dirname(this.filePath);
+    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (this.wal && event) {
+      const size = record ? Buffer.byteLength(JSON.stringify(record)) + 1 : 0;
+      const evicted = event.evicted || [];
+      if (event.op === 'enqueue') {
+        // Reserve space for both the full fleet receipts and their quorum
+        // copy in the terminal record, even if no earlier delivery drains.
+        let pendingBytes = 128;
+        for (const item of this.records.values()) {
+          const actual = item === record ? size : this.sizes.get(item.certificate_id);
+          const reserve = item.verified_transfer ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
+          pendingBytes += Math.max(actual, reserve);
+        }
+        if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
+      }
+      let total = this.liveBytes + size + 128 - (this.sizes.get(record?.certificate_id) || 0);
+      for (const id of evicted) total -= this.sizes.get(id) || 0;
+      // A completed replay cache must never crowd out a pending receipt.
+      if (total > MAX_OUTBOX_BYTES) {
+        for (const id of this.completedRecords.keys()) {
+          if (id === record?.certificate_id) continue;
+          evicted.push(id);
+          total -= this.sizes.get(id) || 0;
+          if (total <= MAX_OUTBOX_BYTES) break;
+        }
+        if (total > MAX_OUTBOX_BYTES) throw new Error('FastPay certificate outbox exceeds its byte limit');
+      }
+      const line = walLine({ ...event, evicted });
+      // Never recreate a missing WAL without its snapshot.
+      const fd = fs.openSync(this.filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+      try {
+        const offset = fs.fstatSync(fd).size;
+        if (offset + Buffer.byteLength(line) > MAX_WAL_BYTES) throw new Error('FastPay WAL full');
+        try {
+          fs.writeFileSync(fd, line);
+          fs.fsyncSync(fd);
+        } catch (error) {
+          try {
+            fs.ftruncateSync(fd, offset);
+            fs.fsyncSync(fd);
+          } catch { this.failed = true; }
+          throw error;
+        }
+      } finally { fs.closeSync(fd); }
+      this.tail?.push(line);
+      this.appendedBytes += Buffer.byteLength(line);
+      for (const id of evicted) {
+        this.completedRecords.delete(id);
+        this.trackSize(id, 0);
+      }
+      if (record) this.trackSize(record.certificate_id, size);
+      if (this.appendedBytes >= this.compactBytes && !this.compaction) {
+        this.compactInBackground().catch(() => console.error('FastPay WAL compaction deferred'));
+      }
+      return;
+    }
+    const body = this.snapshot();
+    if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
     }
-    const temp = `${this.filePath}.tmp-${process.pid}-${this.now()}`;
+    const temp = this.filePath + '.tmp-' + crypto.randomUUID();
     let fd;
     try {
       fd = fs.openSync(temp, 'wx', 0o600);
@@ -430,11 +575,43 @@ class FastpayCertificateOutbox {
       fs.rmSync(temp, { force: true });
       throw error;
     }
-    const dirFd = fs.openSync(parent, 'r');
+    try { syncDirectory(parent); }
+    catch (error) { this.failed = true; throw error; }
+  }
+
+  compactInBackground() {
+    if (!this.wal) return Promise.resolve();
+    if (!this.compaction) {
+      this.compaction = new Promise(resolve => setImmediate(resolve))
+        .then(() => this.writeCheckpoint())
+        .finally(() => { this.compaction = null; });
+    }
+    return this.compaction;
+  }
+
+  async writeCheckpoint() {
+    const temp = this.filePath + '.tmp-' + crypto.randomUUID();
+    const file = await fs.promises.open(temp, 'wx', 0o600);
     try {
-      fs.fsyncSync(dirFd);
+      // Capture the snapshot and start recording concurrent appends in one turn.
+      this.tail = [];
+      await file.writeFile(this.snapshot());
+      for (;;) {
+        const batch = this.tail.splice(0);
+        if (batch.length) await file.writeFile(batch.join(''));
+        await file.sync();
+        if (!this.tail.length) break;
+      }
+      // No await between the final empty-tail check and publication.
+      if (this.failed) throw new Error('FastPay outbox requires restart');
+      fs.renameSync(temp, this.filePath);
+      try { syncDirectory(path.dirname(this.filePath)); }
+      catch (error) { this.failed = true; throw error; }
+      this.appendedBytes = 0;
     } finally {
-      fs.closeSync(dirFd);
+      this.tail = null;
+      await file.close();
+      await fs.promises.rm(temp, { force: true });
     }
   }
 }

@@ -50,10 +50,14 @@ Choose and record one domain before collecting registrations.
   vote/emergency/link bindings and registration proofs over the final descriptor.
   Check governance thresholds, supply, public faucet account, fee policy,
   bridge and circuit pins. Include this exact fragment in `genesis.json`
-  before registration and signing.
+  before registration and signing. Without ordered history v2 the services
+  refuse to open a fresh store. Without heartbeat blocks an idle chain
+  produces no empty block.
 
 ```json
 {
+  "ordered_history_v2_activation_height": 1,
+  "heartbeat_block_activation_height": 1,
   "fee_schedule_v1_activation_height": 1,
   "fastpay_compact_recovery_activation_height": 1,
   "fastpay_pruning_v1_activation_height": 1,
@@ -74,6 +78,7 @@ file checksums separately.
 jq -e --arg chain "$CHAIN" '
   .chain_id==$chain and .protocol_version==1 and .validator_count==25 and
   .replicated_state_v2_activation_height==0 and .consensus_v2_activation_height==1 and
+  .ordered_history_v2_activation_height==1 and .heartbeat_block_activation_height==1 and
   .root_account_hash!=null and .account_governance!=null and
   .fee_schedule_v1_activation_height==1 and .fastpay_compact_recovery_activation_height==1 and
   .fastpay_pruning_v1_activation_height==1 and .compact_vote_activation_height==1 and
@@ -95,6 +100,17 @@ sha256sum "$G" "$E/topology.json" "${FAUCET_PUBLIC:?}" > "$E/inputs.sha256"
   `POSTFIAT_VALIDATOR_SESSION_HELLO=v2` and
   `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session`. Reconcile every drop-in.
   Prestage the two replica and application configurations with writes disabled.
+- [ ] Before signing, require each staged transport unit to run
+  `transport-validator-node` to propose blocks. Reject the listener-only
+  `transport-validator-serve`. Require `--timeout-ms 90000 --heartbeat-ms 60000`,
+  `--view-timeout-ms 120000 --max-view-timeout-ms 300000` and
+  `--poll-ms 250 --round-timeout-ms 60000`.
+- [ ] Require each staged `validator-signer-serve` unit to pass the validator's
+  registered link key with `--link-key-file`. Before first start, initialize
+  the fresh guard once as the signer user. Run the unit's command with the
+  same key files, `--state-dir`, `--chain-id` and `--genesis-hash`, substituting
+  a private temporary `--socket` and adding `--initialize-state`. Stop it when
+  ready. Never put `--initialize-state` in the unit.
 
 ## 2. Require all nine gates before cutover
 
@@ -203,6 +219,9 @@ fits. At 2,000 discretionary units a private primary is excluded. At
   Preserve both replica stores separately. Hash, copy off host, verify the
   checksums there and retain immutable originals. A checkpoint alone cannot
   replace historical blocks. No wipe or in-place initialization.
+  Keep all six validator stores, their signer records and both replica stores
+  untouched until the release lead approves the new network because they are
+  the only way back to r11.
 
 Export on a stopped validator or consistent isolated copy using the verified
 r11 binary `OLD` and data path `DATA`. Copy the resulting `unsigned` directory
@@ -265,7 +284,8 @@ printf '%s  %s\n' "${SHA:?}" "$BIN" | sha256sum -c -
 
 - [ ] Compare all 25 initial roots before signing. As root run
   `systemctl daemon-reload`. With `U=postfiat-$V` start
-  `"$U-signer.service"` across the fleet, then `"$U.service"`, then
+  `"$U-signer.service"` across the fleet, then `"$U.service"`
+  (`transport-validator-node` with the §1 timers), then
   `"$U-rpc.service"` using `systemctl start`. Apply the
   [per-process checks](r10-rollout-runbook.md#3-one-host-at-a-time) on every
   host. Verify the deployment digest and verification flag, revision,
@@ -354,3 +374,18 @@ then signers. Fence all 25 before any old writer resumes.
   decision. Never silently discard finalized work, rewind signing marks,
   import replica state into a signer or resubmit across domains. A failed
   restore test keeps the host offline. Any retry starts with fresh evidence.
+
+### Optional Gate 3 transport trial
+
+On an approved isolated proxy and then one validator at a time, record
+`./fastpay-tcp-idle.sh check` per host **before** any change. Compare warm
+and idle sends with identical payloads and placement. Run
+`sudo ./fastpay-tcp-idle.sh apply` to set `net.ipv4.tcp_slow_start_after_idle = 0`
+in the current network namespace. The script reads back the setting and
+skips redundant writes. It changes no boot configuration. Monitor retransmits,
+queue growth and signing before proceeding. Restore the original value with
+`sudo ./fastpay-tcp-idle.sh restore "$saved"` and repeat the check after the
+trial or on any regression. Do not infer a transport win from a sysctl read.
+
+Follow [Payment latency v1](../../docs/specs/payment-latency-v1.md) for mixed
+v1/v2 routing, required mutual TLS, rollback and separate CERT and APPLY runs.

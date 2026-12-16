@@ -1639,7 +1639,10 @@ fn execute_asset_transaction_with_checked_preimage(
             "appointment requires an active scheme",
         );
     }
-    // Historical ordering and prepaid-edit behavior stay below the signature check.
+    let prepaid = transaction.unsigned.fee == 0
+        && ledger
+            .account(&transaction.unsigned.source)
+            .is_some_and(|source| transaction.unsigned.operation.has_prepaid_edit(source));
     let preflight = if v1 {
         if asset_fee_family_v1(&transaction.unsigned.operation).is_none() {
             return Receipt::rejected(
@@ -1657,6 +1660,7 @@ fn execute_asset_transaction_with_checked_preimage(
         let Some(minimum) = asset_fee_v1(transaction, reserve) else {
             return Receipt::rejected(tx_id, "fee_overflow", "invalid v1 asset metrics");
         };
+        let minimum = if prepaid { 0 } else { minimum };
         if transaction.unsigned.fee < minimum {
             return Receipt::rejected(
                 tx_id,
@@ -1673,13 +1677,28 @@ fn execute_asset_transaction_with_checked_preimage(
         }
         // A historical replay preimage cannot authorize a different proof.
         if asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset)
-            && signing_bytes != transaction.unsigned.signing_bytes()
+            && (signing_bytes != transaction.unsigned.signing_bytes()
+                || tx_id != asset_transaction_tx_id(transaction))
         {
             return Receipt::rejected(
                 tx_id,
                 "bad_signature",
                 "v1 requires the canonical proof preimage",
             );
+        }
+        if let AssetTransactionOperation::NavReserveSubmit(op) = &transaction.unsigned.operation {
+            if ledger.nav_proof_profile(&op.proof_profile).is_some_and(|profile| {
+                profile.verifier_kind == NAV_PROFILE_VERIFIER_SP1_NAV_RESERVE_V1
+            }) {
+                if let Some(asset) = ledger.asset_definition(&op.asset_id) {
+                    let Some(scale) = 10_u128.checked_pow(asset.precision.into()) else {
+                        return Receipt::rejected(tx_id, "bad_nav_asset_precision", "nav asset precision scale would overflow");
+                    };
+                    if let Err((code, message)) = check_reserve_nav_floor(op, scale) {
+                        return Receipt::rejected(tx_id, code, message);
+                    }
+                }
+            }
         }
         Some((minimum, reserve))
     } else {
@@ -1771,9 +1790,6 @@ fn execute_asset_transaction_with_checked_preimage(
             ),
         )
     });
-    let prepaid = transaction.unsigned.operation.can_use_prepaid_edit(source)
-        && transaction.unsigned.fee == 0
-        && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
     let spendable_charge = transaction
         .unsigned
         .operation
@@ -1856,6 +1872,20 @@ fn execute_asset_transaction_with_checked_preimage(
         authority.protection_fees -= protected_charge;
     }
 
+    let mut reserve_proof = None;
+    let reject = |code: &'static str, message: String| {
+        let code = if v1 && code == "sp1_proof_invalid" {
+            "invalid_proof"
+        } else if v1 && matches!(transaction.unsigned.operation, AssetTransactionOperation::NavReserveSubmit(_)) {
+            // A minimum on the receipt tells the node to consume proof units.
+            return Receipt::rejected(tx_id.clone(), code, message);
+        } else {
+            code
+        };
+        Receipt::rejected(tx_id.clone(), code, message).with_fee_policy_and_state_expansion(
+            0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee,
+        )
+    };
     let mut bridge_hold_events = Vec::new();
     if let Err((code, message)) = apply_asset_operation(
         genesis,
@@ -1866,6 +1896,7 @@ fn execute_asset_transaction_with_checked_preimage(
         bridge_rules,
         orchard_balances,
         &mut bridge_hold_events,
+        &mut reserve_proof,
     )
     .and_then(|()| {
         if postfiat_types::solana_exit::release_height(
@@ -1891,18 +1922,7 @@ fn execute_asset_transaction_with_checked_preimage(
         }
         Ok(())
     }) {
-        let code = if v1 && code == "sp1_proof_invalid" {
-            "invalid_proof"
-        } else {
-            code
-        };
-        return Receipt::rejected(tx_id, code, message).with_fee_policy_and_state_expansion(
-            0,
-            0,
-            minimum_fee,
-            ACCOUNT_RESERVE,
-            state_expansion_fee,
-        );
+        return reject(code, message);
     }
     if control.is_some() {
         #[cfg(feature = "new-devnet-accounts")]
@@ -1919,36 +1939,22 @@ fn execute_asset_transaction_with_checked_preimage(
         auth.root_sequence = (expected_sequence != auth.epoch).then_some(expected_sequence);
     }
     if let Err(error) = next_ledger.validate_asset_state(&genesis.chain_id) {
-        return Receipt::rejected(tx_id, "invalid_asset_state", error)
-            .with_fee_policy_and_state_expansion(
-                0,
-                0,
-                minimum_fee,
-                ACCOUNT_RESERVE,
-                state_expansion_fee,
-            );
+        return reject("invalid_asset_state", error);
     }
     if compatibility.reject_legacy_domainless_withdrawal_packet_state {
         if let Some(error) = legacy_domainless_withdrawal_packet_state_error(&next_ledger) {
-            return Receipt::rejected(tx_id, "invalid_asset_state", error)
-                .with_fee_policy_and_state_expansion(
-                    0,
-                    0,
-                    minimum_fee,
-                    ACCOUNT_RESERVE,
-                    state_expansion_fee,
-                );
+            return reject("invalid_asset_state", error);
         }
     }
     if let Err(error) = next_ledger.validate_nav_state(&genesis.chain_id) {
-        return Receipt::rejected(tx_id, "invalid_nav_state", error)
-            .with_fee_policy_and_state_expansion(
-                0,
-                0,
-                minimum_fee,
-                ACCOUNT_RESERVE,
-                state_expansion_fee,
-            );
+        return reject("invalid_nav_state", error);
+    }
+    // Only the trial ledger has used the unverified public values. Nothing
+    // becomes visible until the proof authenticates those exact bytes.
+    if let Some(proof) = reserve_proof {
+        if let Err((code, message)) = proof.verify() {
+            return reject(code, message);
+        }
     }
 
     *ledger = next_ledger;
