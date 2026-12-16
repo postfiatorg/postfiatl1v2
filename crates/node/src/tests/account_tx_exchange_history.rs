@@ -256,6 +256,7 @@ fn append_shielded_withdrawal_block(data_dir: &Path) -> ShieldedWithdrawalBlock 
         })
     };
     let egress = ShieldedAction::AssetOrchardPrivateEgressV1(AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
         association: None,
         version: 1,
         schema: "asset-orchard-private-egress-v1".to_string(),

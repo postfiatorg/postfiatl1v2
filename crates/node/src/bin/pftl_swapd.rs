@@ -3593,6 +3593,7 @@ mod tests {
         let old = "11".repeat(32);
         let new = "22".repeat(32);
         let primary = postfiat_types::AssetOrchardPrivatePrimaryIssueActionPayload {
+            relayer: None,
             version: 1,
             schema: String::new(),
             pool_id: String::new(),

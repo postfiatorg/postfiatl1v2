@@ -6,23 +6,51 @@ pub fn shield_mint(options: ShieldMintOptions) -> io::Result<ShieldedNote> {
     ))
 }
 
+fn fee_schedule_next(store: &NodeStore, genesis: &Genesis) -> io::Result<bool> {
+    Ok(fee_schedule_v1::active(
+        genesis,
+        &store.read_governance()?,
+        next_block_height_from_chain_tip(store, genesis)?,
+    ))
+}
+
+fn orchard_wire_floor(action: &ShieldedAction, count: usize, reserve: u64) -> io::Result<u64> {
+    use postfiat_execution::fee_schedule_v1::{minimum_fee_v1, TxFamily, TxMetrics};
+    let bytes = serde_json::to_vec(action).map_err(invalid_data)?.len();
+    let mut metrics = TxMetrics::new(TxFamily::OrchardNative, bytes as u64);
+    metrics.orchard_action_count = count as u64;
+    metrics.creation_reserve = reserve;
+    minimum_fee_v1(&metrics).ok_or_else(|| invalid_data("fee_overflow"))
+}
+
 pub fn verify_or_apply_orchard_action(
     options: OrchardActionOptions,
 ) -> io::Result<OrchardActionReport> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let action = read_orchard_action_file(&options.action_file)?;
+    let floor = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardV1(OrchardActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+        });
+        Some(check_native_builder_v1(&envelope, &store.read_ledger()?)?)
+    } else {
+        None
+    };
     let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let mut shielded = store.read_shielded()?;
     let (receipt, applied) = if options.apply {
-        let receipt = apply_verified_orchard_action_to_shielded_state(
+        let mut receipt = apply_verified_orchard_action_to_shielded_state(
             &genesis,
             &mut shielded,
             &action,
             &verified,
         )?;
+        if let Some(floor) = floor {
+            receipt.minimum_fee = floor;
+        }
         let applied = receipt.accepted;
         if applied {
             store.write_shielded(&shielded)?;
@@ -804,10 +832,11 @@ pub fn create_orchard_deposit_action(
             next_block_height_from_chain_tip(&store, &genesis)?,
         );
 
+    let v1 = fee_schedule_next(&store, &genesis)?;
     let mut fee = options.fee;
     let mut last_minimum_fee = 0;
     for _ in 0..3 {
-        let built = build_orchard_deposit_action_file(
+        let mut built = build_orchard_deposit_action_file(
             &genesis,
             &ledger,
             &options,
@@ -819,6 +848,18 @@ pub fn create_orchard_deposit_action(
             &disclosure_hash,
             bind_funding,
         )?;
+        if v1 {
+            let file = &built.file;
+            let envelope = ShieldedAction::OrchardDepositV1(OrchardDepositActionPayload {
+                action_json: serde_json::to_string(&file.action).map_err(invalid_data)?,
+                funding_transfer: file.funding_transfer.clone(),
+                amount: file.amount,
+                fee: file.fee,
+                policy_id: file.policy_id.clone(),
+                disclosure_hash: file.disclosure_hash.clone(),
+            });
+            built.report.minimum_fee = orchard_wire_floor(&envelope, built.report.action_count, 0)?;
+        }
         last_minimum_fee = built.report.minimum_fee;
         if fee < built.report.minimum_fee {
             if options.fee != 0 {
@@ -2464,6 +2505,7 @@ fn asset_orchard_private_egress_payload_from_action(
     disclosure_hash: String,
 ) -> AssetOrchardPrivateEgressActionPayload {
     AssetOrchardPrivateEgressActionPayload {
+        relayer: None,
         association: None,
         version: action.version,
         schema: action.schema.clone(),
@@ -2527,6 +2569,7 @@ fn asset_orchard_private_primary_issue_payload_from_action(
     action: &AssetOrchardPrivatePrimaryIssueAction,
 ) -> io::Result<AssetOrchardPrivatePrimaryIssueActionPayload> {
     Ok(AssetOrchardPrivatePrimaryIssueActionPayload {
+        relayer: None,
         version: action.version,
         schema: action.schema.clone(),
         pool_id: action.pool_id.clone(),
@@ -2757,7 +2800,20 @@ pub fn create_orchard_spend_action(
     .map_err(invalid_data)?;
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
-    let minimum_fee = orchard_minimum_fee_for_action(&action, &verified);
+    let minimum_fee = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardV1(OrchardActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+        });
+        let floor = orchard_wire_floor(&envelope, verified.action_count, 0)?;
+        if action.fee < floor {
+            return Err(invalid_data(format!(
+                "minimum Orchard spend fee is {floor}"
+            )));
+        }
+        floor
+    } else {
+        orchard_minimum_fee_for_action(&action, &verified)
+    };
     if !verified
         .nullifiers
         .iter()
@@ -2935,8 +2991,19 @@ pub fn create_orchard_withdraw_action(
     let verified =
         verify_serialized_orchard_action_with_built_key(&action, &domain).map_err(invalid_data)?;
     let state_expansion_fee = orchard_withdraw_state_expansion_fee(&ledger, &options.to);
-    let minimum_fee =
-        orchard_minimum_fee_for_action(&action, &verified).saturating_add(state_expansion_fee);
+    let minimum_fee = if fee_schedule_next(&store, &genesis)? {
+        let envelope = ShieldedAction::OrchardWithdrawV1(OrchardWithdrawActionPayload {
+            action_json: serde_json::to_string(&action).map_err(invalid_data)?,
+            to: options.to.clone(),
+            amount: options.amount,
+            fee: options.fee,
+            policy_id: policy_id.clone(),
+            disclosure_hash: disclosure_hash.clone(),
+        });
+        orchard_wire_floor(&envelope, verified.action_count, state_expansion_fee)?
+    } else {
+        orchard_minimum_fee_for_action(&action, &verified).saturating_add(state_expansion_fee)
+    };
     if options.fee < minimum_fee {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

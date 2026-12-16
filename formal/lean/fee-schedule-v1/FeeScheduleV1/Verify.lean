@@ -1,0 +1,19 @@
+import FeeScheduleV1.Conformance
+
+#print axioms FeeScheduleV1.ceilDiv_mono
+#print axioms FeeScheduleV1.ceilDiv_pos
+#print axioms FeeScheduleV1.effective_activation_one_way_earliest
+#print axioms FeeScheduleV1.legacy_replay_preserved_before_activation
+#print axioms FeeScheduleV1.v1_fee_deterministic
+#print axioms FeeScheduleV1.v1_fee_strictly_positive_all_paying_families
+#print axioms FeeScheduleV1.v1_proof_fee_covers_cpu_work
+#print axioms FeeScheduleV1.v1_fee_monotone_in_payload
+#print axioms FeeScheduleV1.v1_fee_burn_conservation
+#print axioms FeeScheduleV1.v1_invalid_proof_still_burns_fee
+#print axioms FeeScheduleV1.admitBlockTx_preserves_budgets
+#print axioms FeeScheduleV1.v1_block_proof_budget_sound
+#print axioms FeeScheduleV1.v1_bridge_reserve_slot_preserved
+#print axioms FeeScheduleV1.v1_preflight_rejects_before_verify
+#print axioms FeeScheduleV1.v1_params_concrete_floors
+#print axioms FeeScheduleV1.v1_calibrated_fixtures
+#print axioms FeeScheduleV1.canonical_vectors_exact

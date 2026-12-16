@@ -17,6 +17,7 @@ fn setup_two_asset_ingress_fixture(
     // receipts and amendments. New chain initialization now enables both gates.
     fn pre_cutover_orchard_genesis(chain_id: &str, validators: u32) -> Genesis {
         let mut genesis = Genesis::for_new_chain(chain_id, validators);
+        genesis.fee_schedule_v1_activation_height = None;
         genesis.orchard_ingress_binding_v1_activation_height = None;
         genesis.asset_orchard_sound_circuits_v1_activation_height = None;
         genesis.orchard_resource_limits_v1 = false;
@@ -1962,6 +1963,7 @@ fn setup_two_asset_ingress_fixture(
         .expect("pool domain");
         let asset_tag = AssetTag::derive(&live_asset).expect("asset tag");
         let private_egress_payload = AssetOrchardPrivateEgressActionPayload {
+            relayer: None,
             association: None,
             version: postfiat_privacy_orchard::ASSET_ORCHARD_ACTION_VERSION_V1,
             schema: postfiat_privacy_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1
@@ -1989,6 +1991,7 @@ fn setup_two_asset_ingress_fixture(
             spend_authorization_signature: "44".repeat(64),
         };
         let private_egress_receipt = apply_asset_orchard_private_egress_action_to_state(
+            &mut false,
             &genesis,
             &mut ledger,
             &mut shielded,

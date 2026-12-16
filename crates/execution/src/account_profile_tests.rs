@@ -36,6 +36,19 @@ pub(crate) fn fixture_profile(mut genesis: Genesis) -> Genesis {
 }
 
 #[cfg(feature = "new-devnet-accounts")]
+pub(crate) fn fixture_vote_key(
+    index: usize,
+) -> postfiat_crypto_provider::signature::SignatureKeyPair {
+    let mut seed = [0u8; 32];
+    seed[0] = 0xa0u8.wrapping_add(index as u8);
+    postfiat_crypto_provider::signature::keygen_from_seed(
+        postfiat_types::validator_profile::ACTIVE,
+        &seed,
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "new-devnet-accounts")]
 fn install_fixture_governance(genesis: &mut Genesis) {
     use postfiat_crypto_provider::signature;
     use postfiat_types::root_accounts::{GovernanceMember, GovernanceRoster};
@@ -89,11 +102,12 @@ fn install_fixture_governance(genesis: &mut Genesis) {
         .collect::<Vec<_>>();
     ids.sort();
     for (i, id) in ids.into_iter().enumerate() {
-        let mut active_seed = [0u8; 32];
-        active_seed[0] = 0xa0u8.wrapping_add(i as u8);
-        let active = signature::keygen_from_seed(ACTIVE, &active_seed).unwrap();
+        let active = fixture_vote_key(i);
         let mut emergency_seed = [0u8; 96];
         emergency_seed[0] = 0xb0u8.wrapping_add(i as u8);
+        // At index 16 the emergency seed would equal member 0's link seed.
+        // Keep existing small rosters byte-identical.
+        emergency_seed[1] = (i / 16) as u8;
         let emergency = signature::root_key_from_seeds(&emergency_seed);
         let mut link_seed = [0u8; 96];
         link_seed[0] = 0xc0u8.wrapping_add(i as u8);

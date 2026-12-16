@@ -878,6 +878,92 @@ fn verify_private_batch(
     Ok(Err(rejection))
 }
 
+pub(super) fn check_pending_relayer(
+    data_dir: &Path,
+    sender: &str,
+    sequence: u64,
+) -> io::Result<()> {
+    if !data_dir.join(ADMISSION_DIR).join(ADMISSION_LOG).exists() {
+        return Ok(());
+    }
+    let journal = PrivateActionAdmissionStore::open(data_dir)?;
+    for record in journal.records().filter(|r| pending(r.state)) {
+        let action = decode_private_action(&record.action_json)?;
+        if let Some((_, Some(fee))) = fee_schedule_v1::asset_metrics(&action) {
+            if fee.fee_payer == sender && fee.sequence == sequence {
+                return Err(refused("bad_sequence", "pending relayer sequence"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inspect public conflict keys before simulation and recheck under the
+/// journal lock when reserving. No verification or block-wide quota here.
+fn check_relayer_conflicts(
+    data_dir: &Path,
+    store: &PrivateActionAdmissionStore,
+    ledger: &LedgerState,
+    action: &ShieldedAction,
+) -> io::Result<()> {
+    fn keys(a: &ShieldedAction) -> io::Result<Vec<String>> {
+        match a {
+            ShieldedAction::ShieldedSwapV1(p) => {
+                let swap: AssetOrchardSwapAction =
+                    serde_json::from_str(&p.swap_json).map_err(invalid_data)?;
+                Ok(swap.nullifiers.iter().map(|n| n.as_hex().into()).collect())
+            }
+            ShieldedAction::AssetOrchardPrivateEgressV1(p) => Ok(vec![p.nullifier.clone()]),
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(p)
+            | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(p) => {
+                Ok(vec![p.nullifier.clone()])
+            }
+            _ => Ok(vec![]),
+        }
+    }
+    let Some((metrics, fee)) = fee_schedule_v1::asset_metrics(action) else {
+        return Ok(());
+    };
+    let fee = fee.ok_or_else(|| refused("missing_relayer_fee", "missing relayer"))?;
+    let floor = postfiat_execution::fee_schedule_v1::minimum_fee_v1(&metrics)
+        .ok_or_else(|| invalid_data("fee_overflow"))?;
+    postfiat_mempool_dag::check_fee_v1(fee.relayer_fee_pft, floor, metrics.payload_bytes as usize)
+        .map_err(invalid_data)?;
+    if crate::admission_snapshot::admission_snapshot(&NodeStore::new(data_dir))?
+        .has_sender_sequence(&fee.fee_payer, fee.sequence)
+    {
+        return Err(refused("bad_sequence", "pending transparent sequence"));
+    }
+    let nullifiers = keys(action)?;
+    let mut total = fee.relayer_fee_pft;
+    for record in store.records().filter(|r| pending(r.state)) {
+        let other = decode_private_action(&record.action_json)?;
+        if keys(&other)?.iter().any(|k| nullifiers.contains(k)) {
+            return Err(refused("duplicate_nullifier", "pending private spend"));
+        }
+        if let Some((_, Some(prior))) = fee_schedule_v1::asset_metrics(&other) {
+            if prior.fee_payer == fee.fee_payer {
+                if prior.sequence == fee.sequence {
+                    return Err(refused("bad_sequence", "pending relayer sequence"));
+                }
+                total = total
+                    .checked_add(prior.relayer_fee_pft)
+                    .ok_or_else(|| invalid_data("fee_overflow"))?;
+            }
+        }
+    }
+    if ledger
+        .account(&fee.fee_payer)
+        .is_none_or(|a| total > a.balance)
+    {
+        return Err(refused(
+            "insufficient_funds",
+            "pending relayer fees exceed balance",
+        ));
+    }
+    Ok(())
+}
+
 fn peer_bucket(addr: &str) -> String {
     let ip = addr
         .parse::<std::net::SocketAddr>()
@@ -976,6 +1062,12 @@ pub fn private_action_submit_from_peer(
         ShieldedAction::PqPaymentV1(p) => Some(pq_reservation(p, domain)?),
         _ => None,
     };
+    let v1 = fee_schedule_v1::active(
+        &state.genesis,
+        &state.governance,
+        state.tip_height.saturating_add(1),
+    );
+    let bucket = peer.map(peer_bucket);
     let action_kind = private_action_kind(&action).to_string();
     let batch =
         consensus_artifacts::build_atomic_shielded_action_batch(&state.genesis, vec![action])?;
@@ -1013,6 +1105,14 @@ pub fn private_action_submit_from_peer(
         {
             return Ok(existing);
         }
+        if v1 {
+            check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0])?;
+            fee_schedule_v1::ADMISSION
+                .lock()
+                .unwrap()
+                .check(&action_hash, bucket.as_deref())
+                .map_err(invalid_data)?;
+        }
     }
     if state.ordered_batches.contains(&batch.batch_id) {
         return Err(refused(
@@ -1029,6 +1129,26 @@ pub fn private_action_submit_from_peer(
         Err(code) => Ok(Err((code.to_owned(), code.to_owned()))),
         Ok(()) => verify_private_batch(&state, &batch),
     };
+    if v1 {
+        let proof_failure = match &verdict {
+            Ok(Err((code, _))) => matches!(
+                code.as_str(),
+                "invalid_split_proof"
+                    | "asset_orchard_swap_proof_verification_failed"
+                    | "asset_orchard_private_egress_proof_verification_failed"
+                    | "shielded_funding_association_invalid"
+                    | "pq_invalid_proof"
+            ),
+            Err(e) => e.to_string().contains("pq_invalid_proof"),
+            _ => false,
+        };
+        if proof_failure {
+            fee_schedule_v1::ADMISSION
+                .lock()
+                .unwrap()
+                .penalize(action_hash, bucket);
+        }
+    }
     if reservation.is_some()
         && (!pinned_pq_view(data_dir, &state)?
             || read_chain_tip_or_reconstruct_for_genesis_read_only(
@@ -1066,7 +1186,10 @@ pub fn private_action_submit_from_peer(
     {
         return Ok(existing);
     }
-    if reservation.is_some() {
+    if v1 {
+        check_relayer_conflicts(data_dir, &store, &state.ledger, &batch.actions[0])?;
+    }
+    if reservation.is_some() || v1 {
         let disk = NodeStore::new(data_dir);
         let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&disk, &state.genesis)?;
         if tip != state.tip {

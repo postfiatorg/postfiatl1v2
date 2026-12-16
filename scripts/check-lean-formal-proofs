@@ -37,7 +37,8 @@ Per package:
      protection over `formal/lean/` and `scripts/check-lean-formal-proofs`.
  12. Modeled-source drift manifest (`[sources]` in `lean-check.toml`): compares
      SHA-256 hashes of modeled Rust/Solidity/spec files against the working tree
-     (warn/report by default; fail with `--strict-sources`).
+     (warn/report by default; fail with `--strict-sources`). An optional
+     `spec_sha256` must match the pin for docs/specs/<package>.md.
 
 What this does NOT check: that a model matches the Rust or Solidity code.
 
@@ -304,7 +305,7 @@ def load_manifest(
         data = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as e:
         raise CheckFailure(f"{path}: invalid TOML: {e}")
-    unknown = sorted(set(data) - {"theorems", "definitions", "executables", "allow", "sources"})
+    unknown = sorted(set(data) - {"theorems", "definitions", "executables", "allow", "sources", "spec_sha256"})
     if unknown:
         raise CheckFailure(f"{path}: unknown manifest keys: {unknown}")
     theorems = _validate_fingerprint_table(path, "theorems", data.get("theorems"), allow_empty=False)
@@ -312,6 +313,10 @@ def load_manifest(
     executables = data.get("executables", [])
     allow = data.get("allow", [])
     sources = _validate_sources_table(path, data["sources"]) if "sources" in data else {}
+    if "spec_sha256" in data:
+        spec = f"docs/specs/{path.parent.name}.md"
+        if sources.get(spec) != data["spec_sha256"]:
+            raise CheckFailure(f"{path}: spec_sha256 must match the [sources] pin for {spec}")
     if not isinstance(executables, list) or not all(isinstance(t, str) for t in executables):
         raise CheckFailure(f"{path}: `executables` must be a list of strings")
     if not isinstance(allow, list):
@@ -1605,7 +1610,22 @@ def self_test() -> int:
             modeled_file.write_text("pub fn demo() -> u64 { 42 }\n")
             good_sha = file_sha256(modeled_file)
             bad_sha = "f" * 64
+            spec_path = f"docs/specs/{fp_base.name}.md"
+            (fake_repo / spec_path).parent.mkdir(parents=True)
+            shutil.copyfile(modeled_file, fake_repo / spec_path)
             src_cases = [
+                (
+                    "Gate 12: consistent spec pin passes",
+                    f'spec_sha256 = "{good_sha}"\n[sources]\n"{spec_path}" = "{good_sha}"\n',
+                    True,
+                    None,
+                ),
+                (
+                    "Gate 12: conflicting spec pin fails",
+                    f'spec_sha256 = "{bad_sha}"\n[sources]\n"{spec_path}" = "{good_sha}"\n',
+                    True,
+                    "spec_sha256 must match",
+                ),
                 (
                     "Gate 12: matching [sources] hash with --strict-sources passes",
                     f'[sources]\n"crates/demo.rs" = "{good_sha}"\n',
@@ -1643,7 +1663,7 @@ def self_test() -> int:
                 pkg = case_root / fp_base.name
                 shutil.copytree(fp_base, pkg, symlinks=True)
                 mpath = pkg / MANIFEST_NAME
-                mpath.write_text(mpath.read_text() + "\n" + sources_toml)
+                mpath.write_text(mpath.read_text().replace("[theorems]", sources_toml + "\n[theorems]", 1))
                 try:
                     with open(os.devnull, "w") as devnull:
                         old = sys.stdout

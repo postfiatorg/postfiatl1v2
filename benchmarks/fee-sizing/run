@@ -3,11 +3,38 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-8}"
-args=(empirical_fee -- --ignored --nocapture --test-threads=1)
+usage() { echo "usage: $0 [--provisional]" >&2; exit 2; }
+(( $# <= 1 )) || usage
+case "${1:-}" in
+    "")
+        filter=empirical_fee
+        rows=14
+        node=(--lib --bin postfiat-node)
+        extra=(--skip provisional_shapes)
+        ;;
+    --provisional)
+        filter=provisional_shapes
+        rows=13 # Plain, six FastPay, three native, one PQ and two private primary.
+        node=(--lib)
+        extra=()
+        export CARGO_NET_OFFLINE=true
+        ;;
+    *) usage ;;
+esac
+args=("$filter" -- --ignored --nocapture --test-threads=1 "${extra[@]}")
 {
     PFT_TEST_ROOT_ACCOUNTS=1 cargo test --release --locked -p postfiat-execution \
         --features new-devnet-accounts --lib "${args[@]}"
-    cargo test --release --locked -p postfiat-node --lib --bin postfiat-node "${args[@]}"
-} | awk '/^\{.*"family":/ { print; rows++; next }
-         { print > "/dev/stderr" }
-         END { if (rows != 14) exit 1 }'
+    cargo test --release --locked -p postfiat-node "${node[@]}" "${args[@]}"
+} | awk -v expected="$rows" -v mode="$filter" '
+    /^\{.*"family":/ {
+        if (mode == "provisional_shapes" && !/"cpu_sorted_ns":/) {
+            print "incomplete Linux schedstat sample set" > "/dev/stderr"
+            exit 1
+        }
+        print
+        rows++
+        next
+    }
+    { print > "/dev/stderr" }
+    END { if (rows != expected) exit 1 }'

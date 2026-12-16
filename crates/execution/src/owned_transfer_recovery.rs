@@ -442,6 +442,105 @@ where
     Ok(valid)
 }
 
+/// A full certificate is available at direct apply, ordered recovery and
+/// fence replay. The order alone cannot determine its serialized length.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FastPayFeeSchedule {
+    pub activation: Option<u64>,
+    pub pruning: Option<u64>,
+}
+
+impl FastPayFeeSchedule {
+    pub fn resolve(genesis: &Genesis, governance: &postfiat_types::GovernanceState) -> Self {
+        Self {
+            activation: postfiat_types::fee_schedule_v1_activation_height(genesis, governance),
+            pruning: postfiat_types::fastpay_pruning_v1_activation_height(genesis, governance),
+        }
+    }
+
+    fn from_rules(rules: AssetExecutionCompatibility) -> Self {
+        Self {
+            activation: rules.fee_schedule_v1_activation_height,
+            pruning: rules.fastpay_pruning_v1_activation_height,
+        }
+    }
+
+    fn active(self, height: u64) -> bool {
+        self.activation.is_some_and(|a| a > 0 && height >= a)
+    }
+
+    pub fn check_transfer(
+        self,
+        cert: &postfiat_types::OwnedTransferCertificateV3,
+        height: u64,
+    ) -> Result<u64, OwnedTransferError> {
+        if !self.active(height) {
+            return Ok(0);
+        }
+        self.check(
+            height,
+            cert.order.fee,
+            TxMetrics {
+                quorum_votes: cert.votes.len() as u64,
+                input_count: cert.order.inputs.len() as u64,
+                output_count: cert.order.outputs.len() as u64,
+                ..TxMetrics::new(
+                    TxFamily::FastPayCert,
+                    serde_json::to_vec(cert)
+                        .map_err(|_| OwnedTransferError::InvalidDomain)?
+                        .len() as u64,
+                )
+            },
+        )
+    }
+
+    pub fn check_unwrap(
+        self,
+        cert: &postfiat_types::OwnedUnwrapCertificateV3,
+        height: u64,
+    ) -> Result<u64, OwnedTransferError> {
+        if !self.active(height) {
+            return Ok(0);
+        }
+        self.check(
+            height,
+            cert.order.fee,
+            TxMetrics {
+                quorum_votes: cert.votes.len() as u64,
+                input_count: cert.order.inputs.len() as u64,
+                ..TxMetrics::new(
+                    TxFamily::FastPayUnwrap,
+                    serde_json::to_vec(cert)
+                        .map_err(|_| OwnedTransferError::InvalidDomain)?
+                        .len() as u64,
+                )
+            },
+        )
+    }
+
+    pub fn check_certificate(
+        self,
+        certificate: &postfiat_types::FastPayCertificateV1,
+        height: u64,
+    ) -> Result<u64, OwnedTransferError> {
+        match certificate {
+            postfiat_types::FastPayCertificateV1::Transfer(cert) => {
+                self.check_transfer(cert, height)
+            }
+            postfiat_types::FastPayCertificateV1::Unwrap(cert) => self.check_unwrap(cert, height),
+        }
+    }
+
+    fn check(self, height: u64, fee: u64, mut m: TxMetrics) -> Result<u64, OwnedTransferError> {
+        m.fastpay_pruning_active = self.pruning.is_some_and(|a| a > 0 && height >= a);
+        let required = minimum_fee_v1(&m).ok_or(OwnedTransferError::Overflow)?;
+        if fee < required {
+            return Err(OwnedTransferError::InsufficientFee { fee, required });
+        }
+        Ok(required)
+    }
+}
+
 fn validate_fastpay_transfer_v3_fee_v1(
     order: &postfiat_types::OwnedTransferOrderV3,
     signing_bytes_len: usize,

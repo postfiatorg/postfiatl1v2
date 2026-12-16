@@ -32,6 +32,7 @@
     ) -> AssetOrchardPrivateEgressActionPayload {
         let tag = AssetTag::derive(asset_id).expect("asset tag");
         AssetOrchardPrivateEgressActionPayload {
+            relayer: None,
             association: None,
             version: 1,
             schema: "postfiat.asset_orchard.private_egress.v1".to_string(),
@@ -79,6 +80,7 @@
         let mut shielded = store.read_shielded().expect("shielded");
         let (ledger_before, shielded_before) = (ledger.clone(), shielded.clone());
         let receipt = execute_asset_orchard_private_egress_action(
+            &mut false,
             &genesis,
             &mut ledger,
             &mut shielded,

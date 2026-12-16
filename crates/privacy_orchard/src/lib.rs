@@ -153,7 +153,7 @@ pub use verify::{
     verify_serialized_asset_orchard_private_primary_issue_action_with_cutover,
     verify_serialized_asset_orchard_swap_action_for_execution,
     verify_serialized_asset_orchard_swap_action_with_cutover, verify_serialized_orchard_action,
-    verify_serialized_orchard_action_with_built_key, verify_serialized_shielded_swap_action,
+    verify_serialized_orchard_action_v1, verify_serialized_orchard_action_with_built_key, verify_serialized_shielded_swap_action,
     AssetOrchardPricingClaimEvidence, AssetOrchardPricingClaimProvenance,
     AssetOrchardPricingPolicy, OrchardAuthorizingDomain, OrchardDecryptedOutput,
     OrchardFrontierSnapshot, OrchardMerkleWitness, OrchardSpendNote, OrchardVerificationContext,

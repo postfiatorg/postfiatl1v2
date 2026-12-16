@@ -1,3 +1,135 @@
+use fee_schedule_v1::{minimum_fee_v1, SigScheme, TxFamily, TxMetrics};
+
+/// The NAV overlay verifier is a branch of NavReserveSubmit in this protocol.
+/// None rejects unlisted proof and quorum-certificate carriers at preflight.
+pub fn asset_fee_family_v1(operation: &AssetTransactionOperation) -> Option<TxFamily> {
+    use AssetTransactionOperation::*;
+    Some(match operation {
+        VaultBridgeFastIngressLifecycle(_) | ExternalLaneReleaseV1(_) => return None,
+        PftlUniswapDestinationConsume(op) if op.external_event_proof.is_some() => return None,
+        PftlUniswapRefundSource(op) if op.external_event_proof.is_some() => return None,
+        PftlUniswapReturnImport(op) if op.external_event_proof.is_some() => return None,
+        NavReserveSubmit(_)
+        | SolanaBridgeProof(_)
+        | YoloTargetSubmitV1(_)
+        | ArcHeaderSync(_)
+        | VaultBridgeDepositPropose(_)
+        | VaultBridgeDepositFinalize(_) => TxFamily::Sp1Groth16Asset,
+        NavMintAtNav(_) => TxFamily::NavCoinMint,
+        RootPayment(_)
+        | RecoverOwnedObject(_)
+        | FundProtection(_)
+        | AppointEverydayKey(_)
+        | SetFastPayGuard(_)
+        | ReplaceEverydayKey(_)
+        | YoloTargetRegisterV1(_)
+        | AssetCreate(_)
+        | TrustSet(_)
+        | IssuedPayment(_)
+        | IssuedPaymentV2(_)
+        | AccountSet(_)
+        | AssetBurn(_)
+        | AssetClawback(_)
+        | NavAssetRegister(_)
+        | NavReserveChallenge(_)
+        | NavEpochFinalize(_)
+        | MarketOpsPolicyRegister(_)
+        | MarketOpsFinalize(_)
+        | FxFixRegisterV1(_)
+        | FxFixPauseV1(_)
+        | FxFixReservationCreateV1(_)
+        | FxFixReservationReleaseV1(_)
+        | NavRedeemAtNav(_)
+        | NavHalt(_)
+        | NavProfileRegister(_)
+        | NavRedeemSettle(_)
+        | NavReserveAttest(_)
+        | NavAttestorRegister(_)
+        | VaultBridgeDepositChallenge(_)
+        | VaultBridgeDepositAttest(_)
+        | VaultBridgeDepositClaim(_)
+        | VaultBridgeReceiptSubmit(_)
+        | VaultBridgeReceiptCount(_)
+        | VaultBridgeMintFromReceipts(_)
+        | VaultBridgeBurnToRedeem(_)
+        | VaultBridgeRedeemSettle(_)
+        | VaultBridgeBucketImpair(_)
+        | VaultBridgeNavSubscriptionAllocate(_)
+        | PftlUniswapRouteInit(_)
+        | PftlUniswapPrimarySubscribe(_)
+        | PftlUniswapRouteInitV2(_)
+        | PftlUniswapOrderReserve(_)
+        | PftlUniswapOrderRelease(_)
+        | PftlUniswapPrimarySubscribeV2(_)
+        | PftlUniswapRedemptionFund(_)
+        | PftlUniswapPrimaryRedeem(_)
+        | PftlUniswapRouteEpochAdvance(_)
+        | PftlUniswapRoutePause(_)
+        | PftlUniswapExportDebit(_)
+        | PftlUniswapDestinationConsume(_)
+        | PftlUniswapRefundSource(_)
+        | PftlUniswapReturnImport(_)
+        | PftlUniswapRouteBridgePolicyUpdate(_)
+        | ExternalLaneExportV1(_)
+        | BridgeHoldClaim(_)
+        | BridgeHoldReturn(_)
+        | ArcDepositCancel(_) => TxFamily::TransparentTransfer,
+    })
+}
+
+pub fn signed_fee_v1(
+    payload: serde_json::Result<Vec<u8>>,
+    family: TxFamily,
+    algorithm: &str,
+    approval: bool,
+    creation_reserve: u64,
+    creates_new_account: bool,
+) -> Option<u64> {
+    minimum_fee_v1(&TxMetrics {
+        sig_scheme: SigScheme::for_algorithm(algorithm, approval),
+        creation_reserve,
+        creates_new_account,
+        proof_count: u64::from(family == TxFamily::Sp1Groth16Asset),
+        ..TxMetrics::new(family, payload.ok()?.len().try_into().ok()?)
+    })
+}
+
+fn asset_fee_v1(tx: &SignedAssetTransaction, reserve: u64) -> Option<u64> {
+    let op = &tx.unsigned.operation;
+    let root_payment = match op {
+        AssetTransactionOperation::RootPayment(op) => Some(op),
+        _ => None,
+    };
+    let approval = root_payment.is_some_and(|op| op.everyday_approval.is_some())
+        || tx
+            .unsigned
+            .root_business
+            .as_ref()
+            .is_some_and(|a| a.everyday_approval.is_some());
+    signed_fee_v1(
+        serde_json::to_vec(tx),
+        asset_fee_family_v1(op)?,
+        &tx.algorithm_id,
+        approval,
+        reserve,
+        root_payment.is_some() && reserve > 0,
+    )
+}
+
+pub fn nft_fee_family_v1(op: &NftTransactionOperation) -> TxFamily {
+    match op {
+        NftTransactionOperation::NftMint(_) => TxFamily::NftMint,
+        NftTransactionOperation::NftOffer(op)
+            if matches!(op.action, postfiat_types::NftOfferAction::Accept { .. }) =>
+        {
+            TxFamily::NftOfferAccept
+        }
+        NftTransactionOperation::NftOffer(_)
+        | NftTransactionOperation::NftTransfer(_)
+        | NftTransactionOperation::NftBurn(_) => TxFamily::TransparentTransfer,
+    }
+}
+
 fn successor_verification_fee(algorithm: &str) -> u64 {
     if algorithm == postfiat_types::root_accounts::SUCCESSOR.algorithm_id() { postfiat_types::root_accounts::ROOT_VERIFY_FEE } else { 0 }
 }
@@ -186,6 +318,10 @@ pub fn asset_transaction_state_expansion_fee_with_compatibility(
 ) -> u64 {
     let compatibility = compatibility.without_bridge_bindings();
     let base = asset_transaction_state_expansion_fee(ledger, transaction);
+    let base = if compatibility.fee_schedule_v1_active(block_height)
+        && matches!(transaction.unsigned.operation, AssetTransactionOperation::TrustSet(_)) {
+        base.min(TRUSTLINE_STATE_EXPANSION_FEE)
+    } else { base };
     if !compatibility.asset_gate_v1_active(block_height) {
         return base;
     }
@@ -241,6 +377,13 @@ pub fn minimum_asset_transaction_fee_for_ledger_with_compatibility(
     compatibility: AssetExecutionRules<'_>,
 ) -> u64 {
     let compatibility = compatibility.without_bridge_bindings();
+    if compatibility.fee_schedule_v1_active(block_height) {
+        let reserve = asset_transaction_state_expansion_fee_with_compatibility(
+            ledger, transaction, block_height, compatibility,
+        );
+        // Preserve the u64 quote API. Execution checks the fallible result directly.
+        return asset_fee_v1(transaction, reserve).unwrap_or(u64::MAX);
+    }
     minimum_asset_transaction_fee(transaction).saturating_add(
         asset_transaction_state_expansion_fee_with_compatibility(
             ledger,
@@ -249,6 +392,18 @@ pub fn minimum_asset_transaction_fee_for_ledger_with_compatibility(
             compatibility,
         ),
     )
+}
+
+pub fn effective_atomic_leg_fee(
+    ledger: &LedgerState, tx: &SignedAtomicSwapTransaction, leg: &AtomicSwapLeg, active: bool,
+) -> u64 {
+    if !active {
+        return minimum_atomic_swap_leg_fee_for_ledger(ledger, tx, leg);
+    }
+    let witness = if leg.owner == tx.unsigned.leg_0.owner { &tx.authorization_0 } else { &tx.authorization_1 };
+    signed_fee_v1(serde_json::to_vec(tx), TxFamily::TransparentTransfer, &witness.algorithm_id,
+        witness.everyday_approval.is_some(), atomic_swap_leg_state_expansion_fee(ledger, leg), false)
+        .unwrap_or(u64::MAX)
 }
 
 pub fn atomic_swap_transaction_weight_bytes(transaction: &SignedAtomicSwapTransaction) -> usize {
@@ -467,7 +622,15 @@ pub fn offer_fee_estimate_with_compatibility(
     if let OfferTransactionOperation::OfferCreate(op) = &transaction.unsigned.operation {
         rules.grid = compatibility.offer_grid(op, block_height);
     }
-    offer_fee_estimate(ledger, transaction, block_height, rules)
+    let mut estimate = offer_fee_estimate(ledger, transaction, block_height, rules);
+    if compatibility.fee_schedule_v1_for_genesis(genesis, block_height) {
+        // Keep the planner’s cross-cost estimate. The v1 floor only prices creation.
+        estimate.minimum_fee = signed_fee_v1(serde_json::to_vec(transaction),
+            TxFamily::TransparentTransfer, &transaction.algorithm_id,
+            transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
+            estimate.state_expansion_fee, false).unwrap_or(u64::MAX);
+    }
+    estimate
 }
 
 fn offer_fee_estimate(

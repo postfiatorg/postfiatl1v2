@@ -299,7 +299,7 @@ pub(super) fn execute(
             &block.fastpay_pre_state_effects,
             replay::FastPayFenceRules::at(
                 genesis,
-                post.governance.fastpay_fee_v1_activation_height(),
+                &post.governance,
                 block.header.height,
             ),
         )?;

@@ -135,6 +135,19 @@ impl BatchAccountWork for BridgeActionBatch {
     }
 }
 
+/// Account work includes attempted signatures, irrespective of their results.
+pub(super) fn check_v1(
+    genesis: &Genesis,
+    effects: &[FastPayVersionFenceV1],
+    payload: u64,
+) -> io::Result<()> {
+    let anchored = anchored_work(effects)?;
+    check_total(genesis, anchored, payload)?;
+    crate::fee_schedule_v1::Budget::default()
+        .charge_signatures(anchored.saturating_add(payload))
+        .map_err(crate::invalid_data)
+}
+
 pub(super) fn check_total(genesis: &Genesis, effects: u64, payload: u64) -> io::Result<()> {
     if effects.saturating_add(payload) > limit(genesis) {
         return Err(io::Error::new(

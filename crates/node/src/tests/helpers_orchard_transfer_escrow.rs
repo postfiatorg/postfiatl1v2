@@ -3,8 +3,7 @@
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use postfiat_execution::{
-        minimum_asset_transaction_fee_for_ledger, minimum_escrow_transaction_fee_for_ledger,
-        minimum_nft_transaction_fee_for_ledger, minimum_offer_transaction_fee_for_ledger,
+        minimum_escrow_transaction_fee_for_ledger, minimum_nft_transaction_fee_for_ledger,
         ACCOUNT_RESERVE,
     };
     use postfiat_privacy_orchard::{
@@ -199,6 +198,7 @@
         let batch = build_shielded_action_batch(
             genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json,
             })],
         )
@@ -250,7 +250,16 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_asset_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee =
+                postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+                    ledger,
+                    &signed,
+                    1,
+                    asset_execution_compatibility_for_genesis_and_governance(
+                        genesis,
+                        &genesis.initial_governance(),
+                    ),
+                );
             if fee >= minimum_fee {
                 return signed;
             }
@@ -295,7 +304,20 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_escrow_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee = if fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1)
+            {
+                postfiat_execution::signed_fee_v1(
+                    serde_json::to_vec(&signed),
+                    postfiat_execution::fee_schedule_v1::TxFamily::TransparentTransfer,
+                    &signed.algorithm_id,
+                    false,
+                    escrow_transaction_state_expansion_fee(ledger, &signed),
+                    false,
+                )
+                .unwrap()
+            } else {
+                minimum_escrow_transaction_fee_for_ledger(ledger, &signed)
+            };
             if fee >= minimum_fee {
                 return signed;
             }
@@ -340,7 +362,20 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee = minimum_nft_transaction_fee_for_ledger(ledger, &signed);
+            let minimum_fee = if fee_schedule_v1::active(genesis, &genesis.initial_governance(), 1)
+            {
+                postfiat_execution::signed_fee_v1(
+                    serde_json::to_vec(&signed),
+                    postfiat_execution::nft_fee_family_v1(&signed.unsigned.operation),
+                    &signed.algorithm_id,
+                    false,
+                    nft_transaction_state_expansion_fee(ledger, &signed),
+                    false,
+                )
+                .unwrap()
+            } else {
+                minimum_nft_transaction_fee_for_ledger(ledger, &signed)
+            };
             if fee >= minimum_fee {
                 return signed;
             }
@@ -410,8 +445,17 @@
                 public_key_hex: public_key_hex.to_string(),
                 signature_hex: bytes_to_hex(&signature),
             };
-            let minimum_fee =
-                minimum_offer_transaction_fee_for_ledger(ledger, &signed, block_height);
+            let minimum_fee = postfiat_execution::offer_fee_estimate_with_compatibility(
+                genesis,
+                ledger,
+                &signed,
+                block_height,
+                asset_execution_compatibility_for_genesis_and_governance(
+                    genesis,
+                    &genesis.initial_governance(),
+                ),
+            )
+            .minimum_fee;
             if fee >= minimum_fee {
                 return signed;
             }
@@ -4259,6 +4303,7 @@
         let raw_batch = build_shielded_action_batch(
             &genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: serde_json::to_string(&action).expect("swap json"),
             })],
         )
@@ -4425,6 +4470,7 @@
         let oversized_batch = build_shielded_action_batch(
             &genesis,
             vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: "x".repeat((MAX_LOCAL_JSON_FILE_BYTES as usize) + 1),
             })],
         );
@@ -4504,6 +4550,7 @@
                     memo: String::new(),
                 }),
                 ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
+                    relayer: None,
                     swap_json: "not-a-proof".to_string(),
                 }),
             ],
@@ -5766,4 +5813,162 @@
         assert_eq!(row.accepted, Some(true));
 
         fs::remove_dir_all(data_dir).expect("cleanup payment v2 mempool data");
+    }
+
+    #[test]
+    fn fee_schedule_v1_native_orchard_cutover() {
+        let mut genesis = Genesis::new("fee-v1-orchard");
+        genesis.fee_schedule_v1_activation_height = Some(5);
+        let gov = genesis.initial_governance();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &gov);
+        let mut native = test_orchard_action_for_genesis(&genesis);
+        let wrap = |a: &OrchardShieldedAction| {
+            ShieldedAction::OrchardV1(OrchardActionPayload {
+                action_json: serde_json::to_string(a).unwrap(),
+            })
+        };
+        let batch = build_shielded_action_batch(&genesis, vec![wrap(&native)]).unwrap();
+        let run = |height| {
+            crate::execution_actions::execute_shielded_batch(
+                &genesis,
+                &mut LedgerState::empty(),
+                &mut ShieldedState::empty(),
+                &batch,
+                height,
+                rules,
+                false,
+                None,
+                &gov,
+                false,
+            )
+            .remove(0)
+        };
+        let legacy = run(4);
+        assert!(legacy.accepted && legacy.fee_burned == 0, "{legacy:?}");
+        assert_eq!(run(5).code, "rejectedFeeTooLow");
+        // Price the wire envelope up to the proof boundary. The original
+        // proof is for zero balance and cannot authorize a nonzero fee.
+        native.fee = 14_000;
+        native.value_balance = 14_000;
+        let bytes = serde_json::to_vec(&wrap(&native)).unwrap().len() as u64;
+        let actions = native.nullifiers.len() as u64;
+        let floor = (6_000 * actions).max(14_000) + 8 * actions + bytes.div_ceil(512);
+        for fee in [floor - 1, floor] {
+            native.fee = fee;
+            native.value_balance = fee as i64;
+            let result = crate::fee_schedule_v1::native_gate(
+                &wrap(&native),
+                &LedgerState::empty(),
+                &serde_json::to_string(&native).unwrap(),
+                bytes,
+            );
+            assert_eq!(result.is_ok(), fee == floor);
+        }
+    }
+
+    #[test]
+    fn fee_schedule_v1_paid_native_spend_end_to_end() {
+        let data_dir = unique_test_dir("fee-v1-native-spend");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-local".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let key = data_dir.join("wallet.json");
+        orchard_wallet_keygen(OrchardWalletKeygenOptions {
+            master_seed_hex: bytes_to_hex(&[12; 32]),
+            account_index: 0,
+            key_file: key.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let deposit_file = data_dir.join("deposit.json");
+        let deposit = create_orchard_deposit_action(OrchardDepositActionOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            recipient_address_raw_hex: None,
+            recipient_key_file: Some(key.clone()),
+            recipient_view_key_file: None,
+            memo_hex: None,
+            amount: 50_000,
+            fee: 15_000,
+            policy_id: None,
+            disclosure_hash: None,
+            deposit_file: deposit_file.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let batch_file = data_dir.join("deposit.batch");
+        create_orchard_deposit_action_batch(OrchardDepositActionBatchOptions {
+            data_dir: data_dir.clone(),
+            deposit_file,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        let receipt = apply_shielded_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap()
+        .remove(0);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(
+            receipt.minimum_fee,
+            deposit.minimum_fee + deposit.funding_transfer_fee
+        );
+        let scan = orchard_wallet_scan(OrchardWalletScanOptions {
+            data_dir: data_dir.clone(),
+            spending_key_hex: None,
+            key_file: Some(key.clone()),
+            view_key_file: None,
+        })
+        .unwrap();
+        let index = scan
+            .outputs
+            .iter()
+            .find(|o| o.value == 50_000)
+            .unwrap()
+            .output_index;
+        let action_file = data_dir.join("spend.json");
+        let spend = create_orchard_spend_action(OrchardSpendActionOptions {
+            data_dir: data_dir.clone(),
+            spending_key_hex: None,
+            key_file: Some(key.clone()),
+            input_output_index: index,
+            amount: None,
+            recipient_address_raw_hex: None,
+            recipient_key_file: Some(key),
+            recipient_view_key_file: None,
+            change_address_raw_hex: None,
+            change_key_file: None,
+            change_view_key_file: None,
+            memo_hex: None,
+            fee: 15_000,
+            action_file: action_file.clone(),
+            overwrite: false,
+        })
+        .unwrap();
+        let batch_file = data_dir.join("spend.batch");
+        let batch = create_orchard_action_batch(OrchardActionBatchOptions {
+            data_dir: data_dir.clone(),
+            action_file,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        let bytes = serde_json::to_vec(&batch.actions[0]).unwrap().len() as u64;
+        let receipt = apply_shielded_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap()
+        .remove(0);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(spend.minimum_fee, 14_016 + bytes.div_ceil(512));
+        assert_eq!(receipt.minimum_fee, spend.minimum_fee);
+        assert_eq!((receipt.fee_burned, receipt.fee_charged), (15_000, 15_000));
+        fs::remove_dir_all(data_dir).unwrap();
     }

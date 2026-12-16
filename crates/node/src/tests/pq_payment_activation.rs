@@ -195,6 +195,7 @@ fn candidate_height_and_limits_cover_every_batch_and_non_atomic_attempt() {
         vec![
             pay.clone(),
             ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+                relayer: None,
                 swap_json: "{}".into(),
             }),
         ],

@@ -2973,6 +2973,18 @@ pub(super) fn active_fastpay_fixture_with_accounts(
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
+    active_fastpay_fixture_with_value(root, extra_accounts, 100)
+}
+
+pub(super) fn active_fastpay_fixture_with_value(
+    root: PathBuf,
+    extra_accounts: usize,
+    input_value: u64,
+) -> (
+    PathBuf,
+    Vec<PathBuf>,
+    postfiat_crypto_provider::MlDsa65KeyPair,
+) {
     let data_dir = root.join("validator-0");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
@@ -3042,15 +3054,15 @@ pub(super) fn active_fastpay_fixture_with_accounts(
     ledger
         .accounts
         .iter_mut()
-        .find(|a| a.balance >= 100)
+        .find(|a| a.balance >= input_value)
         .unwrap()
-        .balance -= 100;
+        .balance -= input_value;
     ledger.owned_objects.push(postfiat_types::OwnedObject {
         owner_address: None,
         id: "active-fastpay-input".into(),
         version: 1,
         owner_pubkey_hex: bytes_to_hex(&owner.public_key),
-        value: 100,
+        value: input_value,
         asset: "PFT".into(),
     });
     store.write_ledger(&ledger).unwrap();

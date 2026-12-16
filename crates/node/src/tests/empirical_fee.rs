@@ -6,23 +6,30 @@ use postfiat_privacy_orchard::{
 };
 use postfiat_types::{AssetDefinition, TrustLine};
 
+#[path = "provisional_shapes.rs"]
+mod provisional_shapes;
+
 #[test]
 #[ignore = "opt-in fee sizing, builds an Orchard proof"]
 fn native_orchard() {
     let genesis = Genesis::new("fee-sizing");
     let action = test_orchard_action_for_genesis(&genesis);
-    let domain = orchard_authorizing_domain(&genesis, &action.pool_id).unwrap();
-    let verified = verify_serialized_orchard_action_with_built_key(&action, &domain).unwrap();
+    assert_eq!(action.nullifiers.len(), 2);
+    measure_native("orchard", &genesis, &action);
+}
+
+fn measure_native(family: &str, genesis: &Genesis, action: &OrchardShieldedAction) {
+    let domain = orchard_authorizing_domain(genesis, &action.pool_id).unwrap();
+    let verified = verify_serialized_orchard_action_with_built_key(action, &domain).unwrap();
     measure(
-        "orchard",
-        serde_json::to_vec(&action).unwrap().len(),
-        orchard_minimum_fee_for_action(&action, &verified),
+        family,
+        serde_json::to_vec(action).unwrap().len(),
+        orchard_minimum_fee_for_action(action, &verified),
         |_| ShieldedState::empty(),
         |state| {
-            let proof = verify_serialized_orchard_action_with_built_key(&action, &domain).unwrap();
-            let r =
-                apply_verified_orchard_action_to_shielded_state(&genesis, state, &action, &proof)
-                    .unwrap();
+            let proof = verify_serialized_orchard_action_with_built_key(action, &domain).unwrap();
+            let r = apply_verified_orchard_action_to_shielded_state(genesis, state, action, &proof)
+                .unwrap();
             assert!(r.accepted, "{r:?}");
         },
         |state| serde_json::to_vec(state).unwrap().len(),
@@ -158,6 +165,7 @@ fn asset_orchard() {
         |_| (ledger.clone(), shielded.clone()),
         |(ledger, pool)| {
             let r = apply_asset_orchard_private_egress_action_to_state(
+                &mut false,
                 &genesis, ledger, pool, &payload, false, false, 1, rules,
             )
             .unwrap();

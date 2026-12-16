@@ -357,7 +357,7 @@ pub fn direct_owner_work(hex_len: usize) -> u64 {
 
 /// Charge the worst case for business execution and a separate rejected-fee check.
 /// FastLane certificates keep their own committee validation and size bounds.
-fn account_verification_units(batch: &TransactionBatch) -> u64 {
+pub fn account_verification_units(batch: &TransactionBatch) -> u64 {
     use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
     use postfiat_types::{AssetTransactionOperation as Asset, FastLanePrimaryOperationV1 as Lane};
     let role_cost = |algorithm: &str, approval: Option<&str>| {
@@ -2372,4 +2372,80 @@ mod tests {
             .to_string()
             .contains("verification budget"));
     }
+}
+
+/// Local policy only. Keep a bounded negative cache and temporarily exclude
+/// repeat offenders. Only attribute failures to an authenticated principal.
+#[derive(Default)]
+pub struct ProofAdmission {
+    failures: std::collections::VecDeque<(std::time::Instant, String, Option<String>)>,
+}
+
+impl ProofAdmission {
+    pub fn check(
+        &mut self,
+        digest: &str,
+        principal: Option<&str>,
+    ) -> Result<(), AvailabilityError> {
+        while self
+            .failures
+            .front()
+            .is_some_and(|(time, _, _)| time.elapsed().as_secs() >= 300)
+        {
+            self.failures.pop_front();
+        }
+        if self.failures.iter().any(|(_, id, _)| id == digest) {
+            return Err(AvailabilityError::new("known invalid proof"));
+        }
+        if principal.is_some()
+            && self
+                .failures
+                .iter()
+                .filter(|(_, _, who)| who.as_deref() == principal)
+                .take(3)
+                .count()
+                == 3
+        {
+            return Err(AvailabilityError::new(
+                "proof submitter temporarily suspended",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn penalize(&mut self, digest: String, principal: Option<String>) {
+        if self.failures.len() == 4096 {
+            self.failures.pop_front();
+        }
+        self.failures
+            .push_back((std::time::Instant::now(), digest, principal));
+    }
+}
+
+/// Admission checks an individual envelope, never the cumulative pending load.
+pub fn check_fee_v1(declared: u64, floor: u64, bytes: usize) -> Result<(), AvailabilityError> {
+    if bytes > MAX_BATCH_PAYLOAD_BYTES {
+        return Err(AvailabilityError::new(
+            "transaction exceeds block payload limit",
+        ));
+    }
+    if declared < floor {
+        return Err(AvailabilityError::new("rejectedFeeTooLow"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fee_schedule_v1_admission_and_repeat_penalty() {
+    assert!(check_fee_v1(42057, 42058, 20999).is_err());
+    assert!(check_fee_v1(42058, 42058, 20999).is_ok());
+    assert!(check_fee_v1(u64::MAX, 1, MAX_BATCH_PAYLOAD_BYTES + 1).is_err());
+    let mut gate = ProofAdmission::default();
+    for id in ["a", "b", "c"] {
+        assert!(gate.check(id, Some("alice")).is_ok());
+        gate.penalize(id.into(), Some("alice".into()));
+        assert!(gate.check(id, None).is_err());
+    }
+    assert!(gate.check("d", Some("alice")).is_err());
+    assert!(gate.check("d", Some("bob")).is_ok());
 }

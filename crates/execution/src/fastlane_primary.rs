@@ -49,6 +49,7 @@ fn confirmed_receipt(
     tx_id: String,
     ledger: &LedgerState,
     certificate: Option<&postfiat_types::FastPayCertificateV1>,
+    minimum_fee: u64,
 ) -> Receipt {
     let receipt = Receipt::accepted(tx_id, "FastPay recovery confirmed certified payment")
         .with_code(FASTPAY_RECOVERY_CONFIRMED);
@@ -72,7 +73,7 @@ fn confirmed_receipt(
         }
         _ => return receipt,
     };
-    receipt.with_fee_policy(burn, burn, 0, 0)
+    receipt.with_fee_policy(burn, burn, minimum_fee, 0)
 }
 
 fn fastpay_recovery_context(
@@ -195,6 +196,26 @@ pub fn execute_fastlane_primary_transaction_with_policy(
     if let Err(error) = form {
         return Receipt::rejected(tx_id, "fastpay_recovery_filing_form_inactive", error);
     }
+    let fees = crate::FastPayFeeSchedule::from_rules(compatibility);
+    let deposit_minimum = if compatibility.fee_schedule_v1_active(finalized_height) {
+        let deposit = match &expanded.operation {
+            FastLanePrimaryOperationV1::Deposit { signed } =>
+                Some((signed.deposit.fee_pft, &signed.algorithm_id)),
+            FastLanePrimaryOperationV1::OwnedDeposit { signed } =>
+                Some((signed.deposit.fee_pft, &signed.algorithm_id)),
+            _ => None,
+        };
+        if let Some((paid, algorithm)) = deposit {
+            let Some(floor) = crate::deposit_floor_v1(serde_json::to_vec(transaction), algorithm) else {
+                return Receipt::rejected(tx_id, "fee_overflow", "invalid deposit fee metrics");
+            };
+            if paid < floor {
+                return Receipt::rejected(tx_id, "fee_too_low", format!("minimum deposit fee is {floor}"))
+                    .with_fee_policy(0, 0, floor, 0);
+            }
+            floor
+        } else { 1 }
+    } else { 1 };
     match &expanded.operation {
         FastLanePrimaryOperationV1::Deposit { signed } => {
             let Some(rule) = ledger.fast_lane_asset_rules.iter().find(|rule| {
@@ -231,7 +252,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 Ok(receipt) if receipt.accepted && receipt.code == FASTLANE_DEPOSIT_APPLIED => {
                     Receipt::accepted(tx_id, "FastLane deposit applied")
                         .with_code(FASTLANE_DEPOSIT_APPLIED)
-                        .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0)
+                        .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, deposit_minimum, 0)
                 }
                 Ok(_) => Receipt::rejected(
                     tx_id,
@@ -266,7 +287,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             match apply_owned_deposit_for_profile(ledger, signed, finalized_height, compatibility) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)
-                    .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0),
+                    .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, deposit_minimum, 0),
                 Err(error) => Receipt::rejected(
                     tx_id,
                     "owned_deposit_rejected",
@@ -378,6 +399,10 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
+            let minimum_fee = match fees.check_certificate(certificate, finalized_height) {
+                Ok(fee) => fee,
+                Err(error) => return Receipt::rejected(tx_id, "fee_too_low", format!("FastPay: {error:?}")),
+            };
             let (policy, committee) = match fastpay_recovery_context(
                 ledger,
                 certificate.domain(),
@@ -417,7 +442,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 ) {
                     Ok(()) => {
                         *ledger = prospective;
-                        confirmed_receipt(tx_id, ledger, Some(certificate))
+                        confirmed_receipt(tx_id, ledger, Some(certificate), minimum_fee)
                     }
                     Err(error) => Receipt::rejected(
                         tx_id,
@@ -534,6 +559,17 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                 profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
             let fence_count = prospective.fastpay_version_fences.len();
+            let mut minimum_fee = 0;
+            if compatibility.fee_schedule_v1_active(finalized_height) {
+                if let Ok(Some(cert)) = crate::fastpay_selected_reveal(
+                    &prospective, &request.signed_order, recovery_v2,
+                ) {
+                    minimum_fee = match fees.check_certificate(cert, finalized_height) {
+                        Ok(fee) => fee,
+                        Err(error) => return Receipt::rejected(tx_id, "fee_too_low", format!("FastPay: {error:?}")),
+                    };
+                }
+            }
             let decided = if recovery_v2 {
                 crate::execute_fastpay_decision_with_rules(
                     &mut prospective,
@@ -562,7 +598,7 @@ pub fn execute_fastlane_primary_transaction_with_policy(
                             } else {
                                 None
                             };
-                            confirmed_receipt(tx_id, ledger, certificate)
+                            confirmed_receipt(tx_id, ledger, certificate, minimum_fee)
                         }
                         postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
                             Receipt::accepted(tx_id, "FastPay abandoned lock cancelled and fenced")
@@ -723,6 +759,61 @@ mod tests {
     }
 
     #[test]
+    fn fee_schedule_v1_fastpay_canonical_certificate_and_pruning() {
+        let (mut ledger, mut cert, _) = fastpay_ordered_recovery_fixture("fee-cutover");
+        let schedule = crate::FastPayFeeSchedule {
+            activation: Some(100),
+            pruning: Some(101),
+        };
+        assert_eq!(schedule.check_transfer(&cert, 99), Ok(0));
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(100));
+        let before = ledger.clone();
+        let tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(cert.clone()),
+            },
+        };
+        let rejected =
+            execute_fastlane_primary_transaction_with_compatibility(&mut ledger, &tx, 100, rules);
+        assert_eq!(rejected.code, "fee_too_low");
+        assert_eq!(ledger, before);
+        cert.order.fee = 1_000;
+        let bytes = serde_json::to_vec(&cert).unwrap().len() as u64;
+        let base = 25 + bytes.div_ceil(512) + 16 * cert.votes.len() as u64 + 1;
+        assert_eq!(schedule.check_transfer(&cert, 100), Ok(base + 193));
+        assert_eq!(schedule.check_transfer(&cert, 101), Ok(base + 20));
+        let unwrap = postfiat_types::OwnedUnwrapCertificateV3 {
+            order: postfiat_types::OwnedUnwrapOrderV3 {
+                domain: cert.order.domain,
+                recovery: cert.order.recovery,
+                inputs: cert.order.inputs,
+                to_address: cert.order.outputs[0].owner_pubkey_hex.clone(),
+                amount: 100,
+                asset: "PFT".into(),
+                fee: 1_000,
+                nonce: 2,
+                memos: vec![],
+            },
+            owner_pubkey_hex: cert.owner_pubkey_hex,
+            owner_signature_hex: cert.owner_signature_hex,
+            votes: cert
+                .votes
+                .into_iter()
+                .map(|v| postfiat_types::OwnedUnwrapVote {
+                    validator_id: v.validator_id,
+                    signature_hex: v.signature_hex,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&unwrap).unwrap().len() as u64;
+        let base = 25 + bytes.div_ceil(512) + 16 * unwrap.votes.len() as u64 + 1;
+        assert_eq!(schedule.check_unwrap(&unwrap, 99), Ok(0));
+        assert_eq!(schedule.check_unwrap(&unwrap, 100), Ok(base + 162));
+        assert_eq!(schedule.check_unwrap(&unwrap, 101), Ok(base + 20));
+    }
+
+    #[test]
     fn canonical_primary_deposit_is_accepted_once_with_exact_code() {
         let owner = ml_dsa_65_keygen_from_seed(&[41; 32]);
         let validator = ml_dsa_65_keygen_from_seed(&[42; 32]);
@@ -797,7 +888,18 @@ mod tests {
         let transaction = FastLanePrimaryTransactionV1 {
             operation: FastLanePrimaryOperationV1::Deposit { signed },
         };
-        let receipt = execute_fastlane_primary_transaction(&mut ledger, &transaction, 10);
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(11));
+        let before = ledger.clone();
+        let rejected = execute_fastlane_primary_transaction_with_compatibility(
+            &mut ledger, &transaction, 11, rules,
+        );
+        assert_eq!(rejected.code, "fee_too_low");
+        assert!(rejected.minimum_fee >= 22);
+        assert_eq!(ledger, before);
+        let receipt = execute_fastlane_primary_transaction_with_compatibility(
+            &mut ledger, &transaction, 10, rules,
+        );
         assert!(receipt.accepted);
         assert_eq!(receipt.code, "fastlane_deposit_applied");
         assert_eq!(receipt.fee_charged, 2);
@@ -864,7 +966,18 @@ mod tests {
             operation: FastLanePrimaryOperationV1::OwnedDeposit { signed },
         };
 
-        let receipt = execute_fastlane_primary_transaction(&mut ledger, &transaction, 10);
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_fee_schedule_v1_activation_height(Some(11));
+        let before = ledger.clone();
+        let rejected = execute_fastlane_primary_transaction_with_compatibility(
+            &mut ledger, &transaction, 11, rules,
+        );
+        assert_eq!(rejected.code, "fee_too_low");
+        assert!(rejected.minimum_fee >= 22);
+        assert_eq!(ledger, before);
+        let receipt = execute_fastlane_primary_transaction_with_compatibility(
+            &mut ledger, &transaction, 10, rules,
+        );
         assert!(receipt.accepted);
         assert_eq!(receipt.code, "owned_deposit_applied");
         assert_eq!(receipt.fee_charged, 2);

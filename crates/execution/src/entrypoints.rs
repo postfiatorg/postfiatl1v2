@@ -575,7 +575,17 @@ fn execute_transfer_checked(
     }
 
     let state_expansion_fee = transfer_state_expansion_fee(ledger, transfer);
-    let minimum_fee = minimum_transfer_fee_for_ledger(ledger, transfer);
+    let minimum_fee = if destination_memo_rule.is_some_and(|(h, rules)| rules.fee_schedule_v1_for_genesis(genesis, h)) {
+        let Some(fee) = signed_fee_v1(serde_json::to_vec(transfer),
+            TxFamily::TransparentTransfer, &transfer.algorithm_id,
+            false,
+            state_expansion_fee, state_expansion_fee > 0) else {
+            return Receipt::rejected(tx_id, "fee_overflow", "invalid v1 fee metrics");
+        };
+        fee
+    } else {
+        minimum_transfer_fee_for_ledger(ledger, transfer)
+    };
     if transfer.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -884,7 +894,17 @@ fn execute_payment_v2_checked(
     }
 
     let state_expansion_fee = payment_v2_state_expansion_fee(ledger, payment);
-    let minimum_fee = minimum_payment_v2_fee_for_ledger(ledger, payment);
+    let minimum_fee = if destination_memo_rule.is_some_and(|(h, rules)| rules.fee_schedule_v1_for_genesis(genesis, h)) {
+        let Some(fee) = signed_fee_v1(serde_json::to_vec(payment),
+            TxFamily::TransparentTransfer, &payment.algorithm_id,
+            false,
+            state_expansion_fee, state_expansion_fee > 0) else {
+            return Receipt::rejected(tx_id, "fee_overflow", "invalid v1 fee metrics");
+        };
+        fee
+    } else {
+        minimum_payment_v2_fee_for_ledger(ledger, payment)
+    };
     if payment.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -1273,6 +1293,8 @@ fn execute_asset_transaction_with_checked_preimage(
     paired_orchard_credit: u64,
     orchard_delivery: Option<&str>,
 ) -> Receipt {
+    let compatibility = compatibility.with_fee_schedule_v1_genesis(genesis);
+    let v1 = compatibility.fee_schedule_v1_active(block_height);
     let bridge_rules = compatibility;
     let compatibility = compatibility.without_bridge_bindings();
     audit_ledger_fixture!(
@@ -1432,6 +1454,31 @@ fn execute_asset_transaction_with_checked_preimage(
         && matches!(&transaction.unsigned.operation, AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) if op.everyday_scheme.is_none()) {
         return Receipt::rejected(tx_id, "everyday_scheme_retired", "appointment requires an active scheme");
     }
+    // Historical ordering and prepaid-edit behavior stay below the signature check.
+    let preflight = if v1 {
+        if asset_fee_family_v1(&transaction.unsigned.operation).is_none() {
+            return Receipt::rejected(tx_id, "unsupported_fee_family", "unlisted v1 proof or certificate");
+        }
+        let reserve = asset_transaction_state_expansion_fee_with_compatibility(
+            ledger, transaction, block_height, compatibility,
+        );
+        let Some(minimum) = asset_fee_v1(transaction, reserve) else {
+            return Receipt::rejected(tx_id, "fee_overflow", "invalid v1 asset metrics");
+        };
+        if transaction.unsigned.fee < minimum {
+            return Receipt::rejected(tx_id, "fee_too_low",
+                format!("minimum asset transaction fee is {minimum}"))
+                .with_fee_policy_and_state_expansion(0, 0, minimum, ACCOUNT_RESERVE, reserve);
+        }
+        // A historical replay preimage cannot authorize a different proof.
+        if asset_fee_family_v1(&transaction.unsigned.operation) == Some(TxFamily::Sp1Groth16Asset)
+            && signing_bytes != transaction.unsigned.signing_bytes() {
+            return Receipt::rejected(tx_id, "bad_signature", "v1 requires the canonical proof preimage");
+        }
+        Some((minimum, reserve))
+    } else {
+        None
+    };
     let control = transaction.unsigned.root_epoch();
     if let Some(expected_epoch) = control {
         let auth = ledger.account(&transaction.unsigned.source).and_then(|a| a.root_authority.as_ref());
@@ -1479,18 +1526,10 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    let state_expansion_fee = asset_transaction_state_expansion_fee_with_compatibility(
-        ledger,
-        transaction,
-        block_height,
-        compatibility,
-    );
-    let minimum_fee = minimum_asset_transaction_fee_for_ledger_with_compatibility(
-        ledger,
-        transaction,
-        block_height,
-        compatibility,
-    );
+    let (minimum_fee, state_expansion_fee) = preflight.unwrap_or_else(|| (
+        minimum_asset_transaction_fee_for_ledger_with_compatibility(ledger, transaction, block_height, compatibility),
+        asset_transaction_state_expansion_fee_with_compatibility(ledger, transaction, block_height, compatibility),
+    ));
     let prepaid = transaction.unsigned.operation.can_use_prepaid_edit(source)
         && transaction.unsigned.fee == 0
         && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
@@ -1596,6 +1635,11 @@ fn execute_asset_transaction_with_checked_preimage(
         }
         Ok(())
     }) {
+        let code = if v1 && code == "sp1_proof_invalid" {
+            "invalid_proof"
+        } else {
+            code
+        };
         return Receipt::rejected(tx_id, code, message).with_fee_policy_and_state_expansion(
             0,
             0,
@@ -1788,16 +1832,10 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
 
-    let minimum_fee_0 = minimum_atomic_swap_leg_fee_for_ledger(
-        ledger,
-        transaction,
-        &transaction.unsigned.leg_0,
-    );
-    let minimum_fee_1 = minimum_atomic_swap_leg_fee_for_ledger(
-        ledger,
-        transaction,
-        &transaction.unsigned.leg_1,
-    );
+    let minimum_fee_0 = effective_atomic_leg_fee(ledger, transaction, &transaction.unsigned.leg_0,
+        compatibility.fee_schedule_v1_for_genesis(genesis, block_height));
+    let minimum_fee_1 = effective_atomic_leg_fee(ledger, transaction, &transaction.unsigned.leg_1,
+        compatibility.fee_schedule_v1_for_genesis(genesis, block_height));
     let state_expansion_fee_0 =
         atomic_swap_leg_state_expansion_fee(ledger, &transaction.unsigned.leg_0);
     let state_expansion_fee_1 =
@@ -1826,6 +1864,12 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
             state_expansion_fee,
         )
     };
+    if compatibility.fee_schedule_v1_for_genesis(genesis, block_height)
+        && (transaction.unsigned.leg_0.fee < minimum_fee_0
+            || transaction.unsigned.leg_1.fee < minimum_fee_1)
+    {
+        return reject("fee_too_low", format!("atomic swap leg minima are {minimum_fee_0} and {minimum_fee_1}"));
+    }
     let signing_bytes = transaction.unsigned.signing_bytes();
     let prepared_0 = match prepare_atomic_swap_owner(
         genesis, ledger,
@@ -2291,6 +2335,34 @@ fn execute_escrow_transaction_inner(
         );
     }
 
+    let v1 = compatibility.fee_schedule_v1_for_genesis(genesis, block_height);
+    let check_fee = || {
+        let state_expansion_fee = escrow_transaction_state_expansion_fee(ledger, transaction);
+        let minimum_fee = if v1 {
+            let Some(fee) = signed_fee_v1(serde_json::to_vec(transaction),
+                TxFamily::TransparentTransfer, &transaction.algorithm_id,
+                transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
+                state_expansion_fee, false) else {
+                return Err(Receipt::rejected(tx_id.clone(), "fee_overflow", "invalid v1 fee metrics"));
+            };
+            fee
+        } else {
+            minimum_escrow_transaction_fee_for_ledger(ledger, transaction)
+        };
+        if transaction.unsigned.fee < minimum_fee {
+            return Err(Receipt::rejected(
+                tx_id.clone(),
+                "fee_too_low",
+                format!("minimum escrow transaction fee is {minimum_fee}"),
+            ).with_fee_policy_and_state_expansion(0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee));
+        }
+        Ok((minimum_fee, state_expansion_fee))
+    };
+    let preflight = match v1.then(check_fee).transpose() {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
+
     let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
@@ -2345,22 +2417,10 @@ fn execute_escrow_transaction_inner(
         );
     }
 
-    let state_expansion_fee = escrow_transaction_state_expansion_fee(ledger, transaction);
-    let minimum_fee = minimum_escrow_transaction_fee_for_ledger(ledger, transaction);
-    if transaction.unsigned.fee < minimum_fee {
-        return Receipt::rejected(
-            tx_id,
-            "fee_too_low",
-            format!("minimum escrow transaction fee is {minimum_fee}"),
-        )
-        .with_fee_policy_and_state_expansion(
-            0,
-            0,
-            minimum_fee,
-            ACCOUNT_RESERVE,
-            state_expansion_fee,
-        );
-    }
+    let (minimum_fee, state_expansion_fee) = match preflight.map(Ok).unwrap_or_else(check_fee) {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
 
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
@@ -2542,6 +2602,34 @@ fn execute_nft_transaction_inner(
         );
     }
 
+    let v1 = compatibility.fee_schedule_v1_for_genesis(genesis, block_height);
+    let check_fee = || {
+        let state_expansion_fee = nft_transaction_state_expansion_fee(ledger, transaction);
+        let minimum_fee = if v1 {
+            let Some(fee) = signed_fee_v1(serde_json::to_vec(transaction),
+                nft_fee_family_v1(&transaction.unsigned.operation), &transaction.algorithm_id,
+                transaction.unsigned.root_business.as_ref().is_some_and(|a| a.everyday_approval.is_some()),
+                state_expansion_fee, false) else {
+                return Err(Receipt::rejected(tx_id.clone(), "fee_overflow", "invalid v1 fee metrics"));
+            };
+            fee
+        } else {
+            minimum_nft_transaction_fee_for_ledger(ledger, transaction)
+        };
+        if transaction.unsigned.fee < minimum_fee {
+            return Err(Receipt::rejected(
+                tx_id.clone(),
+                "fee_too_low",
+                format!("minimum nft transaction fee is {minimum_fee}"),
+            ).with_fee_policy_and_state_expansion(0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee));
+        }
+        Ok((minimum_fee, state_expansion_fee))
+    };
+    let preflight = match v1.then(check_fee).transpose() {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
+
     let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
@@ -2596,22 +2684,10 @@ fn execute_nft_transaction_inner(
         );
     }
 
-    let state_expansion_fee = nft_transaction_state_expansion_fee(ledger, transaction);
-    let minimum_fee = minimum_nft_transaction_fee_for_ledger(ledger, transaction);
-    if transaction.unsigned.fee < minimum_fee {
-        return Receipt::rejected(
-            tx_id,
-            "fee_too_low",
-            format!("minimum nft transaction fee is {minimum_fee}"),
-        )
-        .with_fee_policy_and_state_expansion(
-            0,
-            0,
-            minimum_fee,
-            ACCOUNT_RESERVE,
-            state_expansion_fee,
-        );
-    }
+    let (minimum_fee, state_expansion_fee) = match preflight.map(Ok).unwrap_or_else(check_fee) {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
 
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
@@ -2806,6 +2882,27 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
+    let v1 = compatibility.fee_schedule_v1_for_genesis(genesis, block_height);
+    let check_fee = || {
+        let OfferFeeEstimate {
+            state_expansion_fee,
+            minimum_fee,
+            ..
+        } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
+        if transaction.unsigned.fee < minimum_fee {
+            return Err(Receipt::rejected(
+                tx_id.clone(),
+                "fee_too_low",
+                format!("minimum offer transaction fee is {minimum_fee}"),
+            ).with_fee_policy_and_state_expansion(0, 0, minimum_fee, ACCOUNT_RESERVE, state_expansion_fee));
+        }
+        Ok((minimum_fee, state_expansion_fee))
+    };
+    let preflight = match v1.then(check_fee).transpose() {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
+
     let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
@@ -2863,25 +2960,10 @@ pub fn execute_offer_transaction_with_compatibility(
     if let Err((code, message)) = compatibility.validate_offer_grid(&transaction.unsigned.operation, block_height) {
         return Receipt::rejected(tx_id, code, message);
     }
-    let OfferFeeEstimate {
-        state_expansion_fee,
-        minimum_fee,
-        ..
-    } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
-    if transaction.unsigned.fee < minimum_fee {
-        return Receipt::rejected(
-            tx_id,
-            "fee_too_low",
-            format!("minimum offer transaction fee is {minimum_fee}"),
-        )
-        .with_fee_policy_and_state_expansion(
-            0,
-            0,
-            minimum_fee,
-            ACCOUNT_RESERVE,
-            state_expansion_fee,
-        );
-    }
+    let (minimum_fee, state_expansion_fee) = match preflight.map(Ok).unwrap_or_else(check_fee) {
+        Ok(quote) => quote,
+        Err(rejection) => return rejection,
+    };
 
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(

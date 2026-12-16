@@ -59,6 +59,7 @@ pub(crate) struct FastSwapValidatorServiceV1 {
     key: FastSwapSigningKeyV1,
     finalized_primary_height: u64,
     activation_height: u64,
+    fee_schedule_v1_activation_height: Option<u64>,
     committee_active: bool,
     canonical_tip: Option<ChainTipState>,
     /// The canonical ledger, kept only once `asset_gate_v1` is active at the
@@ -264,6 +265,7 @@ impl FastSwapValidatorServiceV1 {
             activation_height,
             committee_active,
             canonical_tip: None,
+            fee_schedule_v1_activation_height: None,
             gate_ledger: None,
             account_ledger: None,
         };
@@ -408,12 +410,19 @@ impl FastSwapValidatorServiceV1 {
             ));
         }
         self.finalized_primary_height = tip_after.height;
-        let asset_gate_v1_activation_height = match node_store.read_governance() {
-            Ok(governance) => governance.asset_gate_v1_activation_height(),
-            // A FastSwap-only test directory has no governance file: no gate.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+        // A standalone FastSwap directory may have neither file. Genesis
+        // activation still applies on chains with no governance file yet.
+        let governance = match node_store.read_governance() {
+            Ok(governance) => governance,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => postfiat_types::GovernanceState::new(0),
+            Err(e) => return Err(e),
         };
+        self.fee_schedule_v1_activation_height = match node_store.read_genesis() {
+            Ok(genesis) => postfiat_types::fee_schedule_v1_activation_height(&genesis, &governance),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => governance.fee_schedule_v1_activation_height(),
+            Err(e) => return Err(e),
+        };
+        let asset_gate_v1_activation_height = governance.asset_gate_v1_activation_height();
         self.gate_ledger = postfiat_execution::AssetExecutionCompatibility::strict()
             .with_asset_gate_v1_activation_height(asset_gate_v1_activation_height)
             .asset_gate_v1_active(tip_after.height)
@@ -450,6 +459,7 @@ impl FastSwapValidatorServiceV1 {
             activation_height: 0,
             committee_active: true,
             canonical_tip: None,
+            fee_schedule_v1_activation_height: None,
             gate_ledger: None,
             account_ledger: None,
         })
@@ -462,6 +472,9 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
+        postfiat_execution::fastswap::check_fastswap_fee(
+            signed, None, height, self.fee_schedule_v1_activation_height,
+        )?;
         match &self.gate_ledger {
             Some(ledger) => {
                 validate_fastswap_admission_with_ledger(&self.state, ledger, signed, height)
@@ -956,6 +969,17 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?
                 .ok_or_else(|| invalid_data("applied FastSwap is missing durable effects"))?
         } else {
+            if self.fee_schedule_v1_activation_height.is_some_and(|a| self.finalized_primary_height >= a) {
+                let lock = self.store.certificate_artifact(local_lock_digest).map_err(store_error)?
+                    .ok_or_else(|| invalid_data("missing FastSwap lock certificate"))?;
+                if lock.digest().map_err(codec_error)? != local_lock_digest {
+                    return Err(invalid_data("FastSwap lock certificate digest mismatch"));
+                }
+                postfiat_execution::fastswap::check_fastswap_fee(
+                    signed, Some((&lock, decision_qc)), self.finalized_primary_height,
+                    self.fee_schedule_v1_activation_height,
+                ).map_err(|e| invalid_input(&format!("FastSwap fee: {e:?}")))?;
+            }
             self.certified_effects(signed, self.finalized_primary_height)
                 .map_err(|error| {
                     invalid_input(&format!("FastSwap apply admission failed: {error:?}"))
@@ -1250,6 +1274,10 @@ impl FastSwapValidatorServiceV1 {
             return self.apply(decision_qc, signed);
         }
 
+        postfiat_execution::fastswap::check_fastswap_fee(
+            signed, Some((lock_qc, decision_qc)), self.finalized_primary_height,
+            self.fee_schedule_v1_activation_height,
+        ).map_err(|e| invalid_input(&format!("FastSwap fee: {e:?}")))?;
         let historical_height = signed.intent.expires_at_height;
         let preliminary = self.certified_effects(signed, historical_height);
         if preliminary.is_err() {

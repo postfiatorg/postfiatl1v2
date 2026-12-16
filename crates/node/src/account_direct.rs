@@ -73,7 +73,7 @@ fn single_phase_section(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
     effects: &[FastPayVersionFenceV1],
-    fee_activation: Option<u64>,
+    fee_activation: super::block_replay_wallet::FastPayFenceRules,
     height: u64,
     root_payer: bool,
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
@@ -83,8 +83,6 @@ fn single_phase_section(
     }
     let [_, root, daily] = phases(ledger, effects)?;
     let mut staged = ledger.clone();
-    let fee_activation =
-        super::block_replay_wallet::FastPayFenceRules::at(genesis, fee_activation, height);
     let mut receipts = settle(&mut staged, shielded, &root, fee_activation, height)?;
     if root_payer {
         receipts.extend(execute(&mut staged)?);
@@ -132,7 +130,7 @@ pub(super) fn bridge(
                 ledger,
                 shielded,
                 effects,
-                governance.fastpay_fee_v1_activation_height(),
+                super::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
                 height,
                 false,
                 |_| {
@@ -160,6 +158,12 @@ pub(super) fn governance(
     height: u64,
     archive: bool,
 ) -> io::Result<Vec<Receipt>> {
+    if crate::fee_schedule_v1::active(genesis, governance, height) {
+        crate::fee_schedule_v1::governance_gate(batch).map_err(crate::invalid_data)?;
+        crate::account_block_budget::check_v1(
+            genesis, effects, crate::fee_schedule_v1::governance_signature_work(batch),
+        )?;
+    }
     let root_payer = batch
         .root_approval
         .as_ref()
@@ -177,7 +181,7 @@ pub(super) fn governance(
                 ledger,
                 shielded,
                 effects,
-                governance.fastpay_fee_v1_activation_height(),
+                super::block_replay_wallet::FastPayFenceRules::at(genesis, governance, height),
                 height,
                 root_payer,
                 |state| {

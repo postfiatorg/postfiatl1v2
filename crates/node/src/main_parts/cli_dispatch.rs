@@ -82,7 +82,7 @@ use postfiat_node::{
     create_storage_activation_batch, create_storage_activation_template,
     create_storage_cancellation_batch, create_storage_cancellation_template, create_transfer_batch,
     create_validator_registry_update, create_vault_bridge_route_profile_governance,
-    create_verified_asset_orchard_swap_action_batch, detect_block_proposal_equivocation,
+    detect_block_proposal_equivocation,
     detect_block_vote_equivocation, escrow_fee_quote, escrow_info,
     export_deployment_publisher_public_key, export_history_archive_window,
     export_market_ops_replay_bundle, export_signed_snapshot,
