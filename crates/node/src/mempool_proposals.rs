@@ -4467,6 +4467,16 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut byte_limit_reached = false;
     let mut deferred_senders = HashSet::<String>::new();
 
+    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
+    let mut budget = fee_schedule_v1::Budget::default();
+    let after_proof = |budget: fee_schedule_v1::Budget, tx: &SignedAssetTransaction| {
+        use postfiat_execution::fee_schedule_v1::{TxFamily, TxMetrics};
+        if v1 && fee_schedule_v1::sp1(tx) {
+            budget.next(&TxMetrics::new(TxFamily::Sp1Groth16Asset, 0))
+        } else {
+            Ok(budget)
+        }
+    };
     let (mut controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
         .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
@@ -4512,6 +4522,11 @@ fn create_mempool_batch_with_max_bytes_inner(
             remaining_asset_transactions.push(entry);
             continue;
         }
+        let Ok(next) = after_proof(budget, &entry.transaction) else {
+            deferred_senders.insert(entry.transaction.unsigned.source.clone());
+            remaining_asset_transactions.push(entry);
+            continue;
+        };
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
             &genesis,
             &mut dry_run_ledger,
@@ -4527,6 +4542,7 @@ fn create_mempool_batch_with_max_bytes_inner(
                     entry.transaction.unsigned.sequence,
                 ));
             }
+            budget = next;
             included_ticket |= ticket;
             selected_tx_ids.insert(entry.tx_id);
             asset_transactions.push(entry.transaction);
@@ -4645,8 +4661,6 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
     }
     let mut pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
-    let v1 = asset_execution_compatibility.fee_schedule_v1_active(block_height);
-    let mut budget = fee_schedule_v1::Budget::default();
     if v1 {
         // Only SP1 transactions compete in this payload. All cost one SP1
         // slot. Preserve sender order for dependent sequences.
@@ -4670,18 +4684,11 @@ fn create_mempool_batch_with_max_bytes_inner(
     let export_bound = external_lane_export_block_bound();
     let mut exports = 0_usize;
     for entry in pending_asset_transactions {
-        let mut next = budget;
-        if v1 && fee_schedule_v1::sp1(&entry.transaction) {
-            use postfiat_execution::fee_schedule_v1::{TxFamily, TxMetrics};
-            match budget.next(&TxMetrics::new(TxFamily::Sp1Groth16Asset, 0)) {
-                Ok(b) => next = b,
-                Err(_) => {
-                    deferred_senders.insert(entry.transaction.unsigned.source.clone());
-                    remaining_asset_transactions.push(entry);
-                    continue;
-                }
-            }
-        }
+        let Ok(next) = after_proof(budget, &entry.transaction) else {
+            deferred_senders.insert(entry.transaction.unsigned.source.clone());
+            remaining_asset_transactions.push(entry);
+            continue;
+        };
         let is_export = entry.transaction.unsigned.transaction_kind
             == postfiat_types::EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1;
         if selected_count >= options.max_transactions

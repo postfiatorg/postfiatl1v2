@@ -58,6 +58,16 @@ def checkTraceLine (line : String) : Bool :=
 def checkTraceText (content : String) : Bool :=
   (content.splitOn "\n").all checkTraceLine
 
+/-- The first root-authorized SP1 proof and the ordinary proofs share one block. -/
+theorem shared_sp1_budget :
+    let cfg : ActivationConfig := ⟨some 1, none⟩
+    let empty : BlockBudgetState := ⟨0, 0, 0, 0, 0, 0⟩
+    let proof := (benchNavReserve, 0, minimumFee v1Params benchNavReserve)
+    let root := admitBlockSeq cfg v1Params 1 empty [proof]
+    let block := admitBlockSeq cfg v1Params 1 root (List.replicate 4 proof)
+    root.usedProofUnits = 1000 ∧ block.usedProofUnits = 4000 := by
+  decide
+
 theorem canonical_vectors_exact : checkAllCanonicalVectors = true := by
   decide
 

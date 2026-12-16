@@ -137,6 +137,9 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
             },
         ),
     ];
+    let proof = tx_proof_units_v1(&metrics(Sp1Groth16Asset, 0)).unwrap();
+    let limit = postfiat_types::FEE_V1_BLOCK_PROOF_COMPUTE_UNITS_MAX;
+    assert_eq!((proof, limit / proof), (1_000, 4));
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("rust.trace");
     let mut rows = String::new();
