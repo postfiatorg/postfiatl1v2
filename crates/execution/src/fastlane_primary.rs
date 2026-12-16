@@ -205,7 +205,20 @@ pub fn execute_fastlane_primary_transaction_with_policy(
             FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
                 Some((signed.deposit.fee_pft, &signed.algorithm_id))
             }
-            _ => None,
+            FastLanePrimaryOperationV1::Redeem { .. }
+            | FastLanePrimaryOperationV1::AnchorCheckpoint { .. }
+            | FastLanePrimaryOperationV1::Control { .. }
+            | FastLanePrimaryOperationV1::IssuerControl { .. } => {
+                return Receipt::rejected(
+                    tx_id,
+                    "unsupported_fee_family",
+                    "unlisted v1 proof or certificate",
+                );
+            }
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+            | FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+            | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => None,
         };
         if let Some((paid, algorithm)) = deposit {
             let Some(floor) = crate::deposit_floor_v1(serde_json::to_vec(transaction), algorithm)

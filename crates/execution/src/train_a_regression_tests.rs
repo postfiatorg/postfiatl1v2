@@ -2333,3 +2333,40 @@ fn nft_offer_signed_atomic_direct_and_brokered_delivery() {
     assert!(run(&mut ledger, &buyer, Accept { id: ask }).0.accepted);
     assert_eq!(ledger.nft(&id).unwrap().owner, buyer.address);
 }
+
+#[test]
+fn fee_schedule_v1_classifies_control_certificates_before_verifying_votes() {
+    let _pin = crate::tests::pin_historical_fixture();
+    let f = fastlane_permit_fixture(5);
+    assert_eq!(f.cert.votes.len(), 3);
+    let run = |start, certificate| {
+        let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::Control { certificate },
+        };
+        let mut ledger = f.ledger.clone();
+        let rules = f.compat.with_fee_schedule_v1_activation_height(Some(start));
+        let receipt =
+            crate::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(
+                &mut ledger,
+                &tx,
+                5,
+                rules,
+            );
+        (receipt, ledger)
+    };
+    let (before, previous) = run(6, f.cert.clone());
+    assert!(before.accepted);
+    assert!(previous
+        .revoked_fast_lane_holder_permits
+        .contains_key(&bytes_to_hex(&f.permit.permit_id.0)));
+
+    let mut changed_vote = f.cert.clone();
+    changed_vote.votes[0].signature[0] ^= 1;
+    for certificate in [f.cert, changed_vote] {
+        let (receipt, ledger) = run(5, certificate);
+        assert_eq!(receipt.code, "unsupported_fee_family");
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.fee_burned, 0);
+        assert_eq!(ledger, f.ledger);
+    }
+}
