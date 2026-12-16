@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,7 @@ import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
+import { connect } from './rpc.mjs';
 import { measure } from './measure.mjs';
 import { collectVotes, fast, deposit } from './wallet.mjs';
 import { fastSteps, normalSteps, recorder } from './timing.mjs';
@@ -83,7 +85,9 @@ async function fixture(t, options = {}) {
     } else if (method === 'receipts') {
       result = [receipts.get(params.tx_id)].filter(Boolean);
     } else assert.fail('Unexpected RPC: ' + method);
-    socket.send(JSON.stringify({ id, ok: true, result }));
+    const respond = () => socket.send(JSON.stringify({ id, ok: true, result }));
+    if (result?.total_ms) setTimeout(respond, Math.ceil(result.total_ms));
+    else respond();
   }));
   return {
     log, out,
@@ -347,4 +351,59 @@ test('signing starts with the first request and ends at the fifth matching signe
     assert.equal(signing.substeps[0].wait_ms.max, 6);
     assert.equal(apply.wait_ms.max, 25);
   }
+});
+
+test('page route traces a late first signer without waiting for it to start apply', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'payments-'));
+  const trace = join(dir, 'trace.jsonl');
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/json/list');
+    res.end(JSON.stringify([{ type: 'page', url: 'https://tasknode.postfiat.org/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:' + server.address().port + '/devtools/page/test' }]));
+  });
+  const control = new WebSocketServer({ server });
+  t.after(() => {
+    control.close();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let late;
+  control.on('connection', socket => socket.on('message', data => {
+    const { id, method, params } = JSON.parse(data);
+    const answer = result => socket.send(JSON.stringify({ id, result: { result } }));
+    if (method === 'Runtime.evaluate') return answer({ objectId: 'session' });
+    assert.equal(method, 'Runtime.callFunctionOn');
+    const frame = params.arguments[0]?.value;
+    if (!frame) return answer({});
+    const reply = (result, proxy_route) => answer({ value: { id: frame.id, ok: true, result, proxy_route } });
+    if (frame.method === 'owned_sign_v3') {
+      const { validator_id } = frame.params;
+      const sign = () => reply({ validator_id, signature_hex: 'omit' }, { convergence_wait_ms: validator_id });
+      if (validator_id === 1) late = sign;
+      else sign();
+    } else {
+      assert.equal(frame.method, 'owned_apply_v3');
+      reply({ apply_acknowledgements: Array(5).fill({}) });
+      late();
+    }
+  }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const rpc = await connect({ port: server.address().port, trace });
+  try {
+    const members = new Map(Array.from({ length: 6 }, (_, i) => [i + 1, null]));
+    const { first, deciding } = await collectVotes(rpc.call, 'owned_sign_v3', '{}', members, 5);
+    assert.equal(first.end_ms, undefined);
+    const apply = {};
+    await rpc.call('owned_apply_v3', {}, apply);
+    assert.equal(deciding.slot, 6);
+    assert.equal(fastSteps(first, deciding, apply).agreement_check, 6);
+  } finally {
+    await rpc.close();
+  }
+  const lines = readFileSync(trace, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(lines.map(r => r.seq), [2, 3, 4, 5, 6, 7, 1]);
+  assert.equal(lines[5].acks, 5);
+  assert.equal(lines[6].slot, 1);
+  assert.equal(lines[6].ok, true);
 });

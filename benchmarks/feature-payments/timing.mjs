@@ -9,7 +9,7 @@ const valid = value => Number.isFinite(value) && value >= 0;
 export function recorder(file) {
   let fd;
   if (file !== undefined) {
-    if (/^(state\.json|samples\.jsonl|measurements\.jsonl)(\.tmp)?$/.test(basename(file))) {
+    if (/^(state\.json|samples\.jsonl|measurements\.jsonl)(\.tmp)?$/i.test(basename(file))) {
       throw Error('Reserved run file');
     }
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
