@@ -559,11 +559,17 @@ class FastpayCertificateOutbox {
     }
     let body = this.snapshot();
     let keptBeforeEviction = null;
-    // A new pending record is admitted only while pending records use at most half the file, so each keeps room to
-    // take its acknowledgements and terminal result. Work already admitted may always evict finished records.
-    if (!this.wal && event?.op === 'enqueue'
-        && Buffer.byteLength(JSON.stringify([...this.records.values()])) > MAX_OUTBOX_BYTES / 2) {
-      throw new Error('FastPay outbox pending byte budget exhausted');
+    // A new pending record is admitted under the reservation the WAL form uses: each verified transfer keeps room
+    // for the whole fleet's receipts and their quorum copy in its terminal record. Work already admitted may always
+    // evict finished records.
+    if (!this.wal && event?.op === 'enqueue') {
+      let pendingBytes = 128;
+      for (const item of this.records.values()) {
+        const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
+        const reserve = item.verified_transfer ? 4 * Buffer.byteLength(item.request.params.cert_json) + 4096 : 0;
+        pendingBytes += Math.max(actual, reserve);
+      }
+      if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
     }
     if (!this.wal && Buffer.byteLength(body) > MAX_OUTBOX_BYTES) {
       // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
