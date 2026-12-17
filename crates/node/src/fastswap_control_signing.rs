@@ -891,13 +891,13 @@ mod tests {
         let input = fx.root.join("primary.json");
         let output = fx.root.join("signed.json");
         let path = fx.root.join("sponsor.json");
-        let mut tx = postfiat_types::FastLanePrimaryTransactionV1 {
+        let filing = |chain: &Fixture| postfiat_types::FastLanePrimaryTransactionV1 {
             operation: postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
                 submission_fee: None,
-                certificate: drained_checkpoint_certificate(&fx),
+                certificate: drained_checkpoint_certificate(chain),
             },
         };
-        write_json_file(&input, &tx).unwrap();
+        write_json_file(&input, &filing(&fx)).unwrap();
         let key = create_dev_key_file().unwrap();
         write_key_file(&path, &key).unwrap();
         let check = |reason: &str| {
@@ -927,18 +927,8 @@ mod tests {
         store.write_ledger(&ledger).unwrap();
         check("sequence exhausted");
 
-        let postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } =
-            &mut tx.operation
-        else {
-            unreachable!()
-        };
-        certificate.votes[0]
-            .checkpoint
-            .committee
-            .chain
-            .chain_id
-            .push_str("-other");
-        write_json_file(&input, &tx).unwrap();
+        let other = fixture_with_genesis("other-chain", Genesis::for_new_chain("other", 6));
+        write_json_file(&input, &filing(&other)).unwrap();
         check("different chain");
     }
 
