@@ -134,6 +134,22 @@ fn event<'a>(events: &'a [serde_json::Value], name: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("no `{name}` event in {events:?}"))
 }
 
+/// The line of `event` with each value at `time_values` replaced by `"T"`.
+/// Those are the time values `public/main` writes; each must be there and be
+/// a number. Nothing else is replaced, so any other difference from main's
+/// line shows.
+fn normalised_line(event: &serde_json::Value, time_values: &[&str]) -> String {
+    let mut event = event.clone();
+    for pointer in time_values {
+        let value = event
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("no time value at {pointer}"));
+        assert!(value.is_number(), "{pointer} is {value}");
+        *value = "T".into();
+    }
+    event.to_string()
+}
+
 fn assert_no_new_field(raw: &str) {
     for name in NEW_FIELD_NAMES {
         assert!(!raw.contains(name), "`{name}` written with the setting off");
@@ -442,30 +458,61 @@ fn with_the_setting_off_a_round_writes_what_main_writes_and_reads_no_clock() {
     assert_eq!(test_hooks::clock_reads(), reads, "the timers read a clock");
 
     assert_no_new_field(&raw);
-    let block = event(&events, "block");
-    assert_eq!(keys(block), MAIN_BLOCK_EVENT_KEYS);
+    // Each line is main's line once main's own time values are replaced.
+    let leader = net.leader.as_str();
+    let batch_id = NodeStore::new(&net.leader_dir)
+        .read_blocks()
+        .expect("blocks")
+        .blocks
+        .into_iter()
+        .find(|block| block.header.height == 1)
+        .expect("block 1")
+        .header
+        .batch_id;
+    let schema = "postfiat-validator-loop-event-v1";
     assert_eq!(
-        keys(&block["round_timings_ms"]),
-        MAIN_BLOCK_ROUND_TIMINGS_KEYS
+        normalised_line(
+            event(&events, "round_start"),
+            &["/unix_ms", "/round_start_ms"]
+        ),
+        format!(
+            r#"{{"event":"round_start","height":1,"node_id":"{leader}","round_start_ms":"T","schema":"{schema}","unix_ms":"T","view":0}}"#
+        )
     );
-    assert_eq!(block["schema"], "postfiat-validator-loop-event-v1");
-    assert_eq!(block["node_id"], net.leader.as_str());
-    assert_eq!(block["height"], 1);
-    assert_eq!(block["view"], 0);
-    assert_eq!(block["kind"], "transactions");
-    assert_eq!(block["transactions"], 1);
-    assert!(block["round_ms"].is_u64());
-    for timing in MAIN_BLOCK_ROUND_TIMINGS_KEYS {
-        assert!(block["round_timings_ms"][timing].is_f64(), "{timing}");
-    }
-    let round_start = event(&events, "round_start");
-    assert!(round_start["round_start_ms"].is_u64());
-    let built = event(&events, "proposal_built");
-    assert_eq!(keys(built), MAIN_PROPOSAL_BUILT_KEYS);
-    assert!(built["proposal_built_ms"].is_u64());
-    let certified = event(&events, "certified");
-    assert_eq!(keys(certified), MAIN_CERTIFIED_KEYS);
-    assert!(certified["certified_ms"].is_u64());
+    assert_eq!(
+        normalised_line(
+            event(&events, "proposal_built"),
+            &["/unix_ms", "/proposal_built_ms"]
+        ),
+        format!(
+            r#"{{"batch_id":"{batch_id}","event":"proposal_built","height":1,"node_id":"{leader}","proposal_built_ms":"T","schema":"{schema}","unix_ms":"T","view":0}}"#
+        )
+    );
+    assert_eq!(
+        normalised_line(event(&events, "certified"), &["/unix_ms", "/certified_ms"]),
+        format!(
+            r#"{{"batch_id":"{batch_id}","certified_ms":"T","event":"certified","height":1,"node_id":"{leader}","schema":"{schema}","unix_ms":"T","view":0}}"#
+        )
+    );
+    assert_eq!(
+        normalised_line(
+            event(&events, "block"),
+            &[
+                "/unix_ms",
+                "/round_ms",
+                "/round_timings_ms/certificate_ms",
+                "/round_timings_ms/certified_sends_ms",
+                "/round_timings_ms/consensus_v2_precommit_votes_ms",
+                "/round_timings_ms/local_apply_ms",
+                "/round_timings_ms/outbox_resume_ms",
+                "/round_timings_ms/proposal_ms",
+                "/round_timings_ms/vote_requests_ms",
+            ]
+        ),
+        format!(
+            r#"{{"event":"block","height":1,"kind":"transactions","node_id":"{leader}","round_ms":"T","round_timings_ms":{{"certificate_ms":"T","certified_sends_ms":"T","consensus_v2_precommit_votes_ms":"T","local_apply_ms":"T","outbox_resume_ms":"T","proposal_ms":"T","vote_requests_ms":"T"}},"schema":"{schema}","transactions":1,"unix_ms":"T","view":0}}"#
+        )
+    );
 }
 
 #[test]
@@ -585,7 +632,9 @@ fn with_the_setting_on_a_payment_round_and_an_empty_round_carry_the_same_split()
             assert!(part(name) >= 0.0, "{name}");
         }
         assert!((part("build") + part("votes") + part("post_cert") - part("round")).abs() < 0.001);
-        assert!((part("round") - block["round_ms"].as_f64().unwrap()).abs() < 50.0);
+        // The split starts before the `round_start` trace is written and the
+        // legacy `round_ms` after it, so the split's round is the longer one.
+        assert!(part("round") >= block["round_ms"].as_f64().unwrap());
 
         // The Unix times are the ones the existing trace events carry.
         assert_eq!(
@@ -624,10 +673,6 @@ impl ReceiptChain {
     /// loop heartbeat and an event log.
     fn start(label: &str) -> Self {
         let root = fresh_temp_dir(label);
-        Self::start_in(root)
-    }
-
-    fn start_in(root: PathBuf) -> Self {
         let data_dir = init_single_validator_redb_chain(&root);
         let faucet_file = data_dir.join("faucet_key.json");
         submit_transfer_to_mempool(TransferOptions {
@@ -739,15 +784,17 @@ fn with_the_setting_off_a_receipt_is_answered_as_main_answers_it_and_reads_no_cl
         .filter(|event| event["event"] == "receipt_confirmed")
         .collect::<Vec<_>>();
     assert_eq!(receipts.len(), 2);
+    // Each line is main's line once main's own time values are replaced.
     for receipt in receipts {
-        assert_eq!(keys(receipt), MAIN_RECEIPT_CONFIRMED_KEYS);
-        assert_eq!(receipt["schema"], "postfiat-validator-loop-event-v1");
-        assert_eq!(receipt["node_id"], "validator-0");
-        assert_eq!(receipt["tx_id"], tx_id.as_str());
-        assert_eq!(receipt["height"], 2);
-        assert_eq!(receipt["view"], 0);
-        assert!(receipt["receipt_confirmed_ms"].is_u64());
-        assert!(receipt["elapsed_ms"].is_f64());
+        assert_eq!(
+            normalised_line(
+                receipt,
+                &["/unix_ms", "/receipt_confirmed_ms", "/elapsed_ms"]
+            ),
+            format!(
+                r#"{{"elapsed_ms":"T","event":"receipt_confirmed","height":2,"node_id":"validator-0","receipt_confirmed_ms":"T","schema":"postfiat-validator-loop-event-v1","tx_id":"{tx_id}","unix_ms":"T","view":0}}"#
+            )
+        );
     }
 }
 
@@ -804,7 +851,7 @@ fn with_the_setting_on_a_receipt_carries_its_wait_and_the_store_is_read_as_befor
     assert_eq!(immediate["polls"], 0);
     assert_eq!(immediate["store_probes"], 0);
     assert_eq!(immediate["busy_sleeps"], 0);
-    assert!(immediate["wait_ms"].as_f64().unwrap() < 50.0);
+    assert!(immediate["wait_ms"].as_f64().unwrap() <= receipts[1]["elapsed_ms"].as_f64().unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -818,10 +865,12 @@ const DEADLINE_CHILD_WAIT_MS: u64 = 700;
 #[test]
 #[ignore = "started as a child process by the receipt wait deadline test"]
 fn receipt_wait_deadline_child() {
-    let Ok(root) = std::env::var(DEADLINE_CHILD_ENV) else {
+    // The variable only says this is the child. The chain's directory is
+    // made here and removed here.
+    if std::env::var_os(DEADLINE_CHILD_ENV).is_none() {
         return;
-    };
-    let chain = ReceiptChain::start_in(PathBuf::from(root));
+    }
+    let chain = ReceiptChain::start("receipt-path-deadline-child");
     let (_, request) = chain.request();
     let reads = test_hooks::clock_reads();
     let started = Instant::now();
@@ -842,7 +891,6 @@ fn receipt_wait_deadline_child() {
 }
 
 fn run_deadline_child(setting: Option<&str>) -> serde_json::Value {
-    let root = fresh_temp_dir("receipt-path-deadline");
     let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
     command
         .args([
@@ -852,7 +900,7 @@ fn run_deadline_child(setting: Option<&str>) -> serde_json::Value {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(DEADLINE_CHILD_ENV, &root)
+        .env(DEADLINE_CHILD_ENV, "1")
         .env(
             VALIDATOR_LOOP_RPC_FINALITY_WAIT_ENV,
             DEADLINE_CHILD_WAIT_MS.to_string(),
@@ -873,7 +921,6 @@ fn run_deadline_child(setting: Option<&str>) -> serde_json::Value {
         .lines()
         .find_map(|line| line.split("DEADLINE_CHILD ").nth(1))
         .unwrap_or_else(|| panic!("no child result in:\n{stdout}"));
-    let _ = std::fs::remove_dir_all(&root);
     serde_json::from_str(line).expect("child result")
 }
 

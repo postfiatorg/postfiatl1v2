@@ -2902,15 +2902,17 @@ fn propose(
         runtime.config.max_view_timeout_ms,
         view,
     );
-    let round_start_unix_ms = unix_ms();
+    // With the timers on, the round starts at one moment: both clocks are
+    // read here and the trace below carries this Unix time.
+    let receipt_path_on = receipt_path_timers::enabled();
+    let receipt_path_round_start = receipt_path_on.then(receipt_path_timers::Boundary::now);
     runtime.event(
         "round_start",
         serde_json::json!({
-            "height": height, "view": view, "round_start_ms": round_start_unix_ms
+            "height": height, "view": view, "round_start_ms": receipt_path_round_start.map_or_else(unix_ms, |start| start.unix_ms())
         }),
     );
     let started = Instant::now();
-    let receipt_path_on = receipt_path_timers::enabled();
     let result = transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
         data_dir: runtime.config.data_dir.clone(),
         topology_file: runtime.config.topology_file.clone(),
@@ -2992,17 +2994,16 @@ fn propose(
                 "round_ms": round_ms,
                 "round_timings_ms": timings,
             });
-            if let (Some(round), Some(block_logged)) =
-                (report.timings.receipt_path.as_ref(), block_logged)
-            {
+            if let (Some(round), Some(round_start), Some(block_logged)) = (
+                report.timings.receipt_path.as_ref(),
+                receipt_path_round_start,
+                block_logged,
+            ) {
                 receipt_path_timers::extend_block_event(
                     &mut block_event,
                     round,
                     receipt_path_timers::LoopRoundMarks {
-                        round_start: receipt_path_timers::Boundary::from_existing(
-                            started,
-                            round_start_unix_ms,
-                        ),
+                        round_start,
                         block_logged,
                         post_round_tip_read_ms,
                         post_round_mempool_prune_ms,

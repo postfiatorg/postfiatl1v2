@@ -75,7 +75,13 @@ impl Boundary {
         }
     }
 
-    /// A milestone the caller already read both clocks for.
+    /// The Unix time of the milestone.
+    pub(crate) fn unix_ms(self) -> u64 {
+        self.unix_ms
+    }
+
+    /// A milestone at a given instant and Unix time.
+    #[cfg(test)]
     pub(crate) fn from_existing(at: Instant, unix_ms: u64) -> Self {
         Self { at, unix_ms }
     }
