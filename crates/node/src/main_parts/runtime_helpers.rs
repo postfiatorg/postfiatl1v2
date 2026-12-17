@@ -867,6 +867,8 @@ fn print_usage() {
   postfiat-node fastswap-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
   postfiat-node consensus-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
   postfiat-node fastswap-control-vote-sign [--data-dir PATH] --control-file PATH --validator NODE_ID (--validator-key-file PATH | --signer-socket PATH) --vote-file PATH
+  postfiat-node fastlane-submission-fee-sign [--data-dir PATH] --fastlane-primary-file PATH --sponsor-key-file PATH --output-file PATH
+    Sign a Redeem, AnchorCheckpoint, Control or IssuerControl for the next block. On root-profile chains fund the sponsor's 32-byte fee address. The output must be a new file.
   postfiat-node fastswap-control-assemble [--data-dir PATH] --control-file PATH --vote-files CSV --certificate-file PATH
   postfiat-node validator-registry-root [--data-dir PATH] [--registry-file PATH] --validators CSV
   postfiat-node validator-registry-update [--data-dir PATH] --validators CSV [--support CSV] --activation-height N --previous-registry-root HASH --new-registry-root HASH [--previous-validators CSV] [--new-validators CSV] --operation admit|remove|suspend|reactivate|rotate_key --subject-node-id NODE_ID [--previous-record-file PATH] [--new-record-file PATH] --update-file PATH
