@@ -43,6 +43,7 @@ exclude_docs: |
   !status/empirical-fee-sizing-and-soak-20261215.md
   !status/live-network-performance-20261215.md
   !status/feature-payments-20261216.md
+  !status/feature-payments-20261217.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -323,6 +324,7 @@ nav:
       - Empirical Fee Sizing and Soak: status/empirical-fee-sizing-and-soak-20261215.md
       - Live Network Performance: status/live-network-performance-20261215.md
       - Payment Confirmation Times: status/feature-payments-20261216.md
+      - Payment Times on 17 December: status/feature-payments-20261217.md
 
 plugins:
   - search
