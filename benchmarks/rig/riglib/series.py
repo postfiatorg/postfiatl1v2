@@ -1,0 +1,204 @@
+"""The payment series of the performance plan, run through benchmarks/feature-payments/run.
+
+One result folder holds, for each series, the benchmark's own files
+(measurements.jsonl, samples.jsonl, state.json, trace.jsonl) and a
+timeline.jsonl joined from the validators' event logs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from .network import RigError
+
+RUNNER = "benchmarks/feature-payments/run"
+MAX_FEE_ATOMS = 5000
+AMOUNT_ATOMS = 2000
+CYCLE_PAYMENTS = 10
+LANES = 5
+ATTEMPTS = 3
+
+
+def cycles(count):
+    """Payments per cycle and cycle count for `count` payments of each kind.
+    A cycle is one deposit, its payments and one withdrawal, and keeps each
+    FastPay inventory within the benchmark's 16 objects."""
+    per_cycle = min(CYCLE_PAYMENTS, count)
+    return per_cycle, math.ceil(count / per_cycle)
+
+
+def runner_arguments(proxy_url, pair, meta, out, extra, attempt=1):
+    (root_1, everyday_1), (root_2, everyday_2) = pair
+    trace = "trace.jsonl" if attempt == 1 else f"trace-{attempt}.jsonl"  # a restart needs a new file
+    return ["--proxy", proxy_url, "--root-1", root_1, "--everyday-1", everyday_1,
+            "--root-2", root_2, "--everyday-2", everyday_2,
+            "--source", "simulated", "--release", meta["release"], "--commit", meta["commit"],
+            "--machines", meta["machines"], "--max-fee-atoms", str(MAX_FEE_ATOMS),
+            "--amount-atoms", str(AMOUNT_ATOMS), "--out", str(out),
+            "--trace", str(Path(out) / trace), *extra]
+
+
+def payments_arguments(count, gap_ms, cert=False):
+    """`count` normal payments and `count` FastPay payments, one at a time."""
+    per_cycle, cycle_count = cycles(count)
+    wrap = per_cycle * (AMOUNT_ATOMS + MAX_FEE_ATOMS) + 10_000
+    total = cycle_count * (2 * (wrap + per_cycle * AMOUNT_ATOMS) + (2 * per_cycle + 4) * MAX_FEE_ATOMS)
+    return ["--step", "all", "--payments-per-cycle", str(per_cycle), "--count", str(cycle_count),
+            "--wrap-atoms", str(wrap), "--max-total-atoms", str(total), "--gap-ms", str(gap_ms),
+            *(["--cert"] if cert else [])]
+
+
+def lane_arguments(count, gap_ms):
+    total = count * (AMOUNT_ATOMS + MAX_FEE_ATOMS) + 4 * MAX_FEE_ATOMS
+    return ["--step", "normal-payment", "--count", str(count), "--max-total-atoms", str(total),
+            "--gap-ms", str(gap_ms)]
+
+
+def lane_counts(count):
+    """Split `count` payments over five lanes that run together."""
+    return [count // LANES + (1 if lane < count % LANES else 0) for lane in range(LANES)]
+
+
+def read_lines(path):
+    path = Path(path)
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def write_lines(path, rows):
+    Path(path).write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
+
+
+def nearest_rank(values, percent):
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(percent / 100 * len(ordered)) - 1)] if ordered else None
+
+
+def wait_summary(values):
+    if not values:
+        return None
+    return {"p50": nearest_rank(values, 50), "p90": nearest_rank(values, 90),
+            "p95": nearest_rank(values, 95), "max": max(values)}
+
+
+def measurement(meta, step, label, tries, confirmed, waits, note):
+    """One summary line in the benchmark's own `feature-measurement-v1` shape."""
+    return {"schema": "feature-measurement-v1", "feature": "execution-and-state", "step": step,
+            "label": label, "source": "simulated", "network": meta["network"],
+            "release": meta["release"], "commit": meta["commit"], "validators": meta["validators"],
+            "machines": meta["machines"],
+            "measured_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "tries": tries, "confirmed": confirmed, "refused": tries - confirmed,
+            "wait_ms": wait_summary(waits), "note": note}
+
+
+def run_resumable(runner, pair, meta, out, extra):
+    """Run the benchmark, and after a failure run it again in the same folder, which
+    is how it resumes. Returns (exit code, attempts).
+
+    `runner.execute(arguments, out)` runs it and leaves its files in `out`;
+    `runner.path(out)` is that folder as the benchmark process sees it.
+    """
+    for attempt in range(1, ATTEMPTS + 1):
+        code = runner.execute(runner_arguments(runner.proxy_url, pair, meta, runner.path(out), extra,
+                                               attempt), out)
+        if code == 0:
+            break
+    return code, attempt
+
+
+def run_payments(runner, pair, meta, out, count, gap_ms, cert=False):
+    return run_resumable(runner, pair, meta, out, payments_arguments(count, gap_ms, cert))
+
+
+def run_lanes(runner, pairs, meta, out, count, gap_ms):
+    """Five benchmark processes at once, each with its own wallet pair, so five
+    payments are in flight together. Writes the lanes and one combined folder."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    counts = lane_counts(count)
+    if len(pairs) < LANES:
+        raise RigError("five-at-once needs five wallet pairs")
+
+    def lane(index):
+        if counts[index] == 0:
+            return 0, 0
+        return run_resumable(runner, pairs[index], meta, out / f"lane-{index + 1}",
+                             lane_arguments(counts[index], gap_ms))
+
+    with ThreadPoolExecutor(max_workers=LANES) as pool:
+        codes, attempts = zip(*pool.map(lane, range(LANES)))
+    samples, measurements = [], []
+    for index in range(LANES):
+        folder = out / f"lane-{index + 1}"
+        samples += [{**row, "lane": index + 1} for row in read_lines(folder / "samples.jsonl")]
+        measurements += [{**row, "lane": index + 1} for row in read_lines(folder / "measurements.jsonl")]
+    timed = [row for row in samples if not row.get("setup") and row.get("step") == "normal-payment"]
+    waits = [row["wait_ms"] for row in timed if row.get("accepted") and row.get("wait_ms") is not None]
+    line = measurement(meta, "normal-payment", "five-at-once", sum(counts), len(waits), waits,
+                       "Five lanes at once through the proxy, one wallet pair per lane. "
+                       "lane_attempts counts the runs of each lane; above 1 it was resumed.")
+    line["lane_attempts"] = list(attempts)
+    measurements.append(line)
+    write_lines(out / "samples.jsonl", samples)
+    write_lines(out / "measurements.jsonl", measurements)
+    return max(codes), max(attempts)
+
+
+def run_empty_rounds(height, collect, meta, out, count, heartbeat_ms, sleep=time.sleep):
+    """Leave the network idle until `count` more blocks exist, then read the empty
+    rounds from the validators' logs. `height()` is the chain height; `collect()`
+    returns the folder of collected logs."""
+    from . import timeline
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    since_ms = int(time.time() * 1000)
+    first = height()
+    deadline = time.monotonic() + count * heartbeat_ms / 1000 * 2 + 300
+    while height() < first + count:
+        if time.monotonic() > deadline:
+            break
+        sleep(2)
+    sleep(2)  # let the last proposer write its block line
+    rows = timeline.empty_rounds(collect(), since_ms)[:count]
+    waits = [row["wait_ms"] for row in rows if row["wait_ms"] is not None]
+    samples = [{"step": "empty-round", "setup": False, "id": None, "height": row["height"],
+                "proposer": row["proposer"], "wait_ms": row["wait_ms"], "accepted": True,
+                "substeps_ms": row["interval_ms"]} for row in rows]
+    line = measurement(meta, "empty-round", "empty-round", count, len(waits), waits,
+                       f"Idle chain, one empty block each {heartbeat_ms} ms. wait_ms is the "
+                       "proposer's round time.")
+    line["substeps"] = {
+        key: wait_summary([row["interval_ms"][key] for row in rows if row["interval_ms"][key] is not None])
+        for key in ("build", "votes", "post_cert")}
+    write_lines(out / "samples.jsonl", samples)
+    write_lines(out / "measurements.jsonl", [line])
+    write_lines(out / "timeline.jsonl", rows)
+    return 0 if len(rows) == count else 1
+
+
+def write_timeline(collected, folder, validators, phase):
+    """timeline.jsonl beside a series' samples.jsonl."""
+    from . import timeline
+    folder = Path(folder)
+    rows = timeline.payment_timeline(collected, read_lines(folder / "samples.jsonl"), validators, phase)
+    write_lines(folder / "timeline.jsonl", rows)
+    return len(rows)
+
+
+def summary_lines(result):
+    """Every measurement line under a result folder, shortened for the console."""
+    lines = []
+    for path in sorted(Path(result).glob("*/measurements.jsonl")):
+        for row in read_lines(path):
+            wait = row.get("wait_ms") or {}
+            lane = f" lane {row['lane']}" if "lane" in row else ""
+            lines.append(f"{path.parent.name}{lane}: {row['step']} tries {row['tries']} confirmed "
+                         f"{row['confirmed']} refused {row['refused']} p50 {wait.get('p50')} ms "
+                         f"p95 {wait.get('p95')} ms max {wait.get('max')} ms")
+    return lines

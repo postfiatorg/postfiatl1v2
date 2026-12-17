@@ -1,0 +1,19 @@
+[package]
+name = "perf-rig-genesis-tool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Disposable test-network genesis and council approvals for the benchmark rig"
+
+[workspace]
+
+[dependencies]
+postfiat-crypto-provider = { path = "../../../crates/crypto_provider", features = ["new-devnet-accounts"] }
+postfiat-types = { path = "../../../crates/types", features = ["new-devnet-accounts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The same pinned sources as the main workspace.
+[patch.crates-io]
+imbl-sized-chunks = { path = "../../../third_party/imbl-sized-chunks" }
+fips205 = { path = "../../../third_party/fips205" }

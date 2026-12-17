@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Benchmark rig: a fresh test network, the payment series, the results, and the clean-up.
+
+  benchmarks/rig/rig local up --validators 6 [--dir DIR]
+  benchmarks/rig/rig local run --dir DIR [--count 50]
+  benchmarks/rig/rig local down --dir DIR
+  benchmarks/rig/rig cloud plan | up | run | down | sweep
+
+See benchmarks/rig/README.md.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from riglib import cli  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(cli.main())
