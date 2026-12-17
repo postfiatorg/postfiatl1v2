@@ -1185,6 +1185,9 @@ struct TransportPeerCertifiedBatchRoundTimingsReport {
     local_apply_breakdown: Option<ApplyBatchTimingReport>,
     vote_request_targets: Vec<TransportPeerTargetTimingReport>,
     certified_send_targets: Vec<TransportPeerTargetTimingReport>,
+    /// Present only when `POSTFIAT_VALIDATOR_SEND_TIMERS` is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_path: Option<receipt_path_timers::ReceiptPathRoundTimers>,
 }
 
 fn monotonic_elapsed_ms(start: Instant) -> f64 {

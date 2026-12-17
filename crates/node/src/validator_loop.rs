@@ -2909,6 +2909,10 @@ fn propose(
         }),
     );
     let started = Instant::now();
+    let mut receipt_path_marks = receipt_path_timers::LoopRoundMarks {
+        round_start_unix_ms: unix_ms(),
+        ..Default::default()
+    };
     let result = transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
         data_dir: runtime.config.data_dir.clone(),
         topology_file: runtime.config.topology_file.clone(),
@@ -2937,13 +2941,16 @@ fn propose(
         required_parent: None,
     });
     let round_ms = started.elapsed().as_millis() as u64;
+    let tip_read_start = Instant::now();
     let tip_after = read_tip_height_authoritative(&runtime.config.data_dir)?;
+    receipt_path_marks.post_round_tip_read_ms = monotonic_elapsed_ms(tip_read_start);
     let finalized = tip_after >= height;
     if finalized {
         note_tip_height_observed(&runtime.config.data_dir, tip_after);
-        if let Err(error) =
-            postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
-        {
+        let prune_start = Instant::now();
+        let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir);
+        receipt_path_marks.post_round_mempool_prune_ms = monotonic_elapsed_ms(prune_start);
+        if let Err(error) = pruned {
             runtime.event(
                 "post_commit_mempool_prune_failed",
                 serde_json::json!({
@@ -2965,6 +2972,10 @@ fn propose(
             "certified_sends_ms": report.timings.certified_sends_ms,
         })
     });
+    let receipt_path_round = result
+        .as_ref()
+        .ok()
+        .and_then(|report| report.timings.receipt_path.clone());
     match result {
         Ok(_) if finalized => {
             state.consecutive_failures = 0;
@@ -2972,17 +2983,21 @@ fn propose(
             if transaction_count == Some(0) {
                 runtime.report.heartbeat_blocks_proposed += 1;
             }
-            runtime.event(
-                "block",
-                serde_json::json!({
-                    "height": height,
-                    "view": view,
-                    "kind": kind,
-                    "transactions": transaction_count,
-                    "round_ms": round_ms,
-                    "round_timings_ms": timings,
-                }),
+            let mut block_event = serde_json::json!({
+                "height": height,
+                "view": view,
+                "kind": kind,
+                "transactions": transaction_count,
+                "round_ms": round_ms,
+                "round_timings_ms": timings,
+            });
+            receipt_path_timers::extend_block_event(
+                &mut block_event,
+                receipt_path_round.as_ref(),
+                receipt_path_marks,
+                unix_ms(),
             );
+            runtime.event("block", block_event);
         }
         other => {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -3418,6 +3433,8 @@ pub(crate) fn rpc_submit_via_validator_loop(
             }
         }
         let wait_start = Instant::now();
+        let mut receipt_wait = receipt_path_timers::ReceiptWaitTimers::default();
+        let already_final = immediate_finality.is_some();
         let wait_ms = validator_loop_rpc_finality_wait_ms();
         let deadline = Duration::from_millis(wait_ms);
         let fallback_probe_interval =
@@ -3430,6 +3447,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             finality
         } else {
             loop {
+                receipt_wait.poll();
                 let timeout_err = || {
                     (
                         "rpc_finality_timeout".to_string(),
@@ -3454,10 +3472,12 @@ pub(crate) fn rpc_submit_via_validator_loop(
                         }
                         continue;
                     }
+                    let probe_start = Instant::now();
                     let probe = postfiat_storage::transactional::with_writer_lease_deadline(
                         probe_lease_deadline,
                         || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
                     );
+                    receipt_wait.store_probe(probe_start);
                     last_probe = Some(Instant::now());
                     match probe {
                         FinalityProbe::Confirmed(finality) => break *finality,
@@ -3472,6 +3492,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
                             }
                         }
                         FinalityProbe::TransientError => {
+                            let sleep_start = Instant::now();
                             if !sleep_until_deadline(
                                 wait_start,
                                 deadline,
@@ -3479,6 +3500,11 @@ pub(crate) fn rpc_submit_via_validator_loop(
                             ) {
                                 return Err(timeout_err());
                             }
+                            receipt_wait.busy_sleep(
+                                sleep_start,
+                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
+                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
+                            );
                         }
                     }
                 } else {
@@ -3496,10 +3522,12 @@ pub(crate) fn rpc_submit_via_validator_loop(
                         }
                         continue;
                     }
+                    let probe_start = Instant::now();
                     let probe = postfiat_storage::transactional::with_writer_lease_deadline(
                         probe_lease_deadline,
                         || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
                     );
+                    receipt_wait.store_probe(probe_start);
                     last_probe = Some(Instant::now());
                     match probe {
                         FinalityProbe::Confirmed(finality) => break *finality,
@@ -3519,9 +3547,15 @@ pub(crate) fn rpc_submit_via_validator_loop(
                             } else {
                                 VALIDATOR_LOOP_RPC_FINALITY_POLL_MS
                             };
+                            let sleep_start = Instant::now();
                             if !sleep_until_deadline(wait_start, deadline, backoff_ms) {
                                 return Err(timeout_err());
                             }
+                            receipt_wait.busy_sleep(
+                                sleep_start,
+                                backoff_ms,
+                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
+                            );
                         }
                     }
                 }
@@ -3536,15 +3570,22 @@ pub(crate) fn rpc_submit_via_validator_loop(
                 ),
             ));
         }
+        let mut receipt_event = serde_json::json!({
+            "tx_id": submit.tx_id, "receipt_confirmed_ms": unix_ms(),
+            "height": finality.block.header.height, "view": finality.block.header.view,
+            "elapsed_ms": monotonic_elapsed_ms(total_start),
+        });
+        receipt_wait.extend_receipt_event(
+            receipt_path_timers::enabled(),
+            &mut receipt_event,
+            monotonic_elapsed_ms(wait_start),
+            already_final,
+        );
         trace_hop(
             &context.data_dir,
             &context.node_id,
             "receipt_confirmed",
-            serde_json::json!({
-                "tx_id": submit.tx_id, "receipt_confirmed_ms": unix_ms(),
-                "height": finality.block.header.height, "view": finality.block.header.view,
-                "elapsed_ms": monotonic_elapsed_ms(total_start),
-            }),
+            receipt_event,
         );
         let result = RpcMempoolSubmitSignedTransferFinalityReport {
             schema: submit.schema.to_string(),
