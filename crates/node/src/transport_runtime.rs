@@ -6449,7 +6449,7 @@ fn collect_consensus_v2_precommit_votes(
     prepared_targets: &[String],
     late_prepares: Option<LatePrepareOutcomes>,
     local_status: &StatusReport,
-    receipt_path_marks: &mut receipt_path_timers::RoundMarks,
+    mut receipt_path_marks: Option<&mut receipt_path_timers::RoundMarks>,
 ) -> Result<Vec<postfiat_types::ConsensusV2Vote>, String> {
     type PrecommitReply = (String, Result<TransportBlockVoteRequestReport, String>);
     type PrecommitRequest = Box<dyn FnOnce() -> PrecommitReply + Send>;
@@ -6634,8 +6634,8 @@ fn collect_consensus_v2_precommit_votes(
                         result: Result<TransportBlockVoteRequestReport, String>,
                         counted: &mut BTreeSet<String>,
                         votes: &mut Vec<postfiat_types::ConsensusV2Vote>| {
-            if let Ok(report) = &result {
-                receipt_path_marks.precommit_voter(&target, &report.timings);
+            if let (Some(marks), Ok(report)) = (receipt_path_marks.as_deref_mut(), &result) {
+                marks.precommit_voter(&target, &report.timings);
             }
             let vote = result.and_then(|report| {
                 report
@@ -6740,8 +6740,8 @@ fn collect_consensus_v2_precommit_votes(
     let mut votes = Vec::with_capacity(outcomes.len() + 1);
     votes.push(local_vote);
     for (target, result) in outcomes {
-        if let Ok(report) = &result {
-            receipt_path_marks.precommit_voter(&target, &report.timings);
+        if let (Some(marks), Ok(report)) = (receipt_path_marks.as_deref_mut(), &result) {
+            marks.precommit_voter(&target, &report.timings);
         }
         let vote = result?
             .response
@@ -7511,13 +7511,15 @@ pub(super) fn transport_peer_certified_batch_round(
         prevalidated_unsigned_proposal.block_time_ms = proposal.block_time_ms;
         prevalidated_unsigned_proposal.late_votes = proposal.late_votes.clone();
     }
+    let proposal_built_unix_ms = receipt_path_marks
+        .as_mut()
+        .map(receipt_path_timers::RoundMarks::proposal_built);
     if options.require_local_proposer {
         crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "proposal_built", serde_json::json!({
             "height": proposal.block_height, "view": proposal.view,
-            "batch_id": proposal.batch_id, "proposal_built_ms": crate::validator_loop::unix_ms()
+            "batch_id": proposal.batch_id, "proposal_built_ms": proposal_built_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
         }));
     }
-    receipt_path_marks.proposal_built();
     let proposal_ms = monotonic_elapsed_ms(proposal_start);
 
     let target_selection_start = Instant::now();
@@ -8000,7 +8002,7 @@ pub(super) fn transport_peer_certified_batch_round(
             &prepared_targets,
             late_prepare_outcomes,
             &local_status,
-            &mut receipt_path_marks,
+            receipt_path_marks.as_mut(),
         )?;
         consensus_v2_precommit_votes_ms = monotonic_elapsed_ms(stage_start);
         let stage_start = Instant::now();
@@ -8059,13 +8061,15 @@ pub(super) fn transport_peer_certified_batch_round(
     let proposal_hash = certificate.proposal_hash.clone().ok_or_else(|| {
         "peer certified batch round certificate did not carry proposal hash".to_string()
     })?;
+    let certified_unix_ms = receipt_path_marks
+        .as_mut()
+        .map(|marks| marks.certified(round_start));
     if options.require_local_proposer {
         crate::validator_loop::trace_hop(&options.data_dir, &local_status.node_id, "certified", serde_json::json!({
             "height": proposal.block_height, "view": proposal.view,
-            "batch_id": proposal.batch_id, "certified_ms": crate::validator_loop::unix_ms()
+            "batch_id": proposal.batch_id, "certified_ms": certified_unix_ms.unwrap_or_else(crate::validator_loop::unix_ms)
         }));
     }
-    receipt_path_marks.certified(round_start);
     let certification = BatchCertificateRoundReport {
         schema: "postfiat.batch_certificate_round.v1".to_string(),
         chain_id: certificate.chain_id.clone(),
@@ -8129,7 +8133,9 @@ pub(super) fn transport_peer_certified_batch_round(
         // outbox directory fsync) BEFORE local_apply begins. A per-peer
         // bookkeeping failure (the outbox bound, say) must not stop local
         // apply: that peer misses one push and pulls the block instead.
-        let durable_delivery_jobs_start = Instant::now();
+        let durable_delivery_jobs_start = receipt_path_marks
+            .as_ref()
+            .map(|_| receipt_path_timers::now());
         for (target, result) in enqueue_durable_certified_send_jobs_batch(
             &options.data_dir,
             &topology,
@@ -8159,11 +8165,15 @@ pub(super) fn transport_peer_certified_batch_round(
                 }
             }
         }
-        receipt_path_marks.durable_delivery_jobs_written(
-            durable_delivery_jobs_start,
-            durable_job_files.len(),
-            enqueue_failures.len(),
-        );
+        if let (Some(marks), Some(start)) =
+            (receipt_path_marks.as_mut(), durable_delivery_jobs_start)
+        {
+            marks.durable_delivery_jobs_written(
+                start,
+                durable_job_files.len(),
+                enqueue_failures.len(),
+            );
+        }
         Some(block_hash)
     } else {
         None
@@ -8640,7 +8650,8 @@ pub(super) fn transport_peer_certified_batch_round(
         certified_send_targets: certified_send_timings,
         receipt_path: None,
     };
-    timings.receipt_path = receipt_path_marks.finish(&timings);
+    let receipt_path = receipt_path_marks.map(|marks| marks.finish(&timings));
+    timings.receipt_path = receipt_path;
 
     Ok(TransportPeerCertifiedBatchRoundReport {
         schema: "postfiat-transport-peer-certified-batch-round-v1".to_string(),

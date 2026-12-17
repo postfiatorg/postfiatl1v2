@@ -1,27 +1,84 @@
 //! Timers for the path from a block's certificate to the client's receipt.
 //!
 //! Measurement only. Nothing here changes a write, a sleep, a timeout or a
-//! message. With `POSTFIAT_VALIDATOR_SEND_TIMERS` unset the validator emits
-//! exactly the events and report fields it emitted before; with it set to `1`
-//! the round report, the `block` event and the `receipt_confirmed` event gain
-//! the fields below. `rpc-serve` and the validator loop are commonly separate
-//! processes and each reads the setting for itself.
+//! message. The setting `POSTFIAT_VALIDATOR_SEND_TIMERS` is read from the
+//! environment once per process and then held. It is on only when its trimmed
+//! value is exactly `1`.
+//!
+//! With the setting off no timer value exists: every call site holds `None`
+//! and reads no clock, and the validator emits exactly the events and report
+//! fields it emitted before. With it on, the round report, the `block` event
+//! and the `receipt_confirmed` event gain the fields below. `rpc-serve` and
+//! the validator loop are commonly separate processes and each reads the
+//! setting for itself.
+//!
+//! Every interval is the difference of two monotonic instants taken in this
+//! process and cannot be negative. Unix times are carried beside them only so
+//! that events of different machines can be matched.
 
 use super::*;
 
-/// One setting for every timer on the payment path, off unless set to `1`.
+/// One setting for every timer on the payment path.
 pub(crate) const RECEIPT_PATH_TIMERS_ENV: &str = "POSTFIAT_VALIDATOR_SEND_TIMERS";
 
 pub(crate) fn setting_is_on(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// The setting of this process: read from the environment on first use, never
+/// again.
 pub(crate) fn enabled() -> bool {
-    setting_is_on(std::env::var(RECEIPT_PATH_TIMERS_ENV).ok().as_deref())
+    #[cfg(test)]
+    if let Some(on) = test_hooks::setting_override() {
+        return on;
+    }
+    static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| setting_is_on(std::env::var(RECEIPT_PATH_TIMERS_ENV).ok().as_deref()))
+}
+
+/// Every clock read the timers add is made here or in `unix_ms_now`, so a
+/// test can count them.
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    test_hooks::count_clock_read();
+    Instant::now()
 }
 
 fn unix_ms_now() -> u64 {
+    #[cfg(test)]
+    test_hooks::count_clock_read();
     crate::validator_loop::unix_ms()
+}
+
+fn ms_between(from: Instant, to: Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * 1000.0
+}
+
+/// Milliseconds from `start` to now.
+pub(crate) fn ms_since(start: Instant) -> f64 {
+    ms_between(start, now())
+}
+
+/// One milestone of a round: the monotonic instant intervals are taken from,
+/// and the Unix time of the same moment for matching across machines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Boundary {
+    at: Instant,
+    unix_ms: u64,
+}
+
+impl Boundary {
+    pub(crate) fn now() -> Self {
+        Self {
+            at: now(),
+            unix_ms: unix_ms_now(),
+        }
+    }
+
+    /// A milestone the caller already read both clocks for.
+    pub(crate) fn from_existing(at: Instant, unix_ms: u64) -> Self {
+        Self { at, unix_ms }
+    }
 }
 
 /// What one voter reported about its own handling of one vote request. These
@@ -109,13 +166,20 @@ pub(crate) struct RoundPhases {
     pub(crate) verification_ms: f64,
 }
 
-/// The receipt-path timers of one round, present in the round report only when
+/// The receipt-path timers of one round. A round report holds one only when
 /// the setting is on.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct ReceiptPathRoundTimers {
-    proposal_built_unix_ms: u64,
-    certified_unix_ms: u64,
-    round_start_to_certified_ms: f64,
+    #[serde(skip)]
+    built: Option<Boundary>,
+    #[serde(skip)]
+    certified: Option<Boundary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal_built_unix_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certified_unix_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round_start_to_certified_ms: Option<f64>,
     durable_delivery_jobs_ms: f64,
     durable_delivery_jobs: u64,
     durable_delivery_jobs_failed: u64,
@@ -124,14 +188,14 @@ pub(crate) struct ReceiptPathRoundTimers {
     precommit_voters: Vec<VoterRoundTimers>,
 }
 
-/// Collects the marks of one round as it runs. Every method only reads a
-/// clock or copies numbers the round already holds.
-#[derive(Debug)]
+/// Collects the marks of one round as it runs. A round holds one only when
+/// the setting is on; every method reads a clock or copies numbers the round
+/// already holds.
+#[derive(Debug, Default)]
 pub(crate) struct RoundMarks {
-    enabled: bool,
-    proposal_built_unix_ms: u64,
-    certified_unix_ms: u64,
-    round_start_to_certified_ms: f64,
+    built: Option<Boundary>,
+    certified: Option<Boundary>,
+    round_start_to_certified_ms: Option<f64>,
     durable_delivery_jobs_ms: f64,
     durable_delivery_jobs: u64,
     durable_delivery_jobs_failed: u64,
@@ -139,34 +203,25 @@ pub(crate) struct RoundMarks {
 }
 
 impl RoundMarks {
-    pub(crate) fn start() -> Self {
-        Self::with_setting(enabled())
+    /// `None` when the setting is off.
+    pub(crate) fn start() -> Option<Self> {
+        enabled().then(Self::default)
     }
 
-    pub(crate) fn with_setting(enabled: bool) -> Self {
-        Self {
-            enabled,
-            proposal_built_unix_ms: 0,
-            certified_unix_ms: 0,
-            round_start_to_certified_ms: 0.0,
-            durable_delivery_jobs_ms: 0.0,
-            durable_delivery_jobs: 0,
-            durable_delivery_jobs_failed: 0,
-            precommit_voters: Vec::new(),
-        }
+    /// The proposal is built. Returns the Unix time of the mark, which the
+    /// caller's own trace of the same moment reuses.
+    pub(crate) fn proposal_built(&mut self) -> u64 {
+        let boundary = Boundary::now();
+        self.built = Some(boundary);
+        boundary.unix_ms
     }
 
-    pub(crate) fn proposal_built(&mut self) {
-        if self.enabled {
-            self.proposal_built_unix_ms = unix_ms_now();
-        }
-    }
-
-    pub(crate) fn certified(&mut self, round_start: Instant) {
-        if self.enabled {
-            self.certified_unix_ms = unix_ms_now();
-            self.round_start_to_certified_ms = monotonic_elapsed_ms(round_start);
-        }
+    /// The block's certificate exists. Returns the Unix time of the mark.
+    pub(crate) fn certified(&mut self, round_start: Instant) -> u64 {
+        let boundary = Boundary::now();
+        self.certified = Some(boundary);
+        self.round_start_to_certified_ms = Some(ms_between(round_start, boundary.at));
+        boundary.unix_ms
     }
 
     /// The per-peer durable delivery jobs were written: how long the batch
@@ -177,11 +232,9 @@ impl RoundMarks {
         queued: usize,
         failed: usize,
     ) {
-        if self.enabled {
-            self.durable_delivery_jobs_ms = monotonic_elapsed_ms(write_start);
-            self.durable_delivery_jobs = queued as u64;
-            self.durable_delivery_jobs_failed = failed as u64;
-        }
+        self.durable_delivery_jobs_ms = ms_since(write_start);
+        self.durable_delivery_jobs = queued as u64;
+        self.durable_delivery_jobs_failed = failed as u64;
     }
 
     pub(crate) fn precommit_voter(
@@ -189,50 +242,48 @@ impl RoundMarks {
         voter: &str,
         request: &TransportBlockVoteRequestTimingReport,
     ) {
-        if self.enabled {
-            self.precommit_voters
-                .push(VoterRoundTimers::from_request(voter, request));
-        }
+        self.precommit_voters
+            .push(VoterRoundTimers::from_request(voter, request));
     }
 
     pub(crate) fn finish_with(
         self,
-        prepare_voters: impl FnOnce() -> Vec<VoterRoundTimers>,
-        phases: impl FnOnce() -> RoundPhases,
-    ) -> Option<ReceiptPathRoundTimers> {
-        self.enabled.then(|| ReceiptPathRoundTimers {
-            proposal_built_unix_ms: self.proposal_built_unix_ms,
-            certified_unix_ms: self.certified_unix_ms,
+        prepare_voters: Vec<VoterRoundTimers>,
+        phases: RoundPhases,
+    ) -> ReceiptPathRoundTimers {
+        ReceiptPathRoundTimers {
+            built: self.built,
+            certified: self.certified,
+            proposal_built_unix_ms: self.built.map(|boundary| boundary.unix_ms),
+            certified_unix_ms: self.certified.map(|boundary| boundary.unix_ms),
             round_start_to_certified_ms: self.round_start_to_certified_ms,
             durable_delivery_jobs_ms: self.durable_delivery_jobs_ms,
             durable_delivery_jobs: self.durable_delivery_jobs,
             durable_delivery_jobs_failed: self.durable_delivery_jobs_failed,
-            phases: phases(),
-            prepare_voters: prepare_voters(),
+            phases,
+            prepare_voters,
             precommit_voters: self.precommit_voters,
-        })
+        }
     }
 
-    /// Reads the first-round voters and the untimed-in-the-event phases out of
-    /// the finished round timings.
+    /// Reads the first-round voters and the phases the event does not carry
+    /// out of the finished round timings.
     pub(crate) fn finish(
         self,
         timings: &TransportPeerCertifiedBatchRoundTimingsReport,
-    ) -> Option<ReceiptPathRoundTimers> {
+    ) -> ReceiptPathRoundTimers {
         self.finish_with(
-            || {
-                timings
-                    .vote_request_targets
-                    .iter()
-                    .filter_map(|target| {
-                        target
-                            .vote_request_breakdown
-                            .as_ref()
-                            .map(|request| VoterRoundTimers::from_request(&target.target, request))
-                    })
-                    .collect()
-            },
-            || RoundPhases {
+            timings
+                .vote_request_targets
+                .iter()
+                .filter_map(|target| {
+                    target
+                        .vote_request_breakdown
+                        .as_ref()
+                        .map(|request| VoterRoundTimers::from_request(&target.target, request))
+                })
+                .collect(),
+            RoundPhases {
                 total_ms: timings.total_ms,
                 setup_ms: timings.setup_ms,
                 target_selection_ms: timings.target_selection_ms,
@@ -250,26 +301,23 @@ impl RoundMarks {
     }
 }
 
-/// What the validator loop measured around one round, outside the round.
-#[derive(Debug, Clone, Copy, Default)]
+/// What the validator loop holds around one round, outside the round.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct LoopRoundMarks {
-    pub(crate) round_start_unix_ms: u64,
-    pub(crate) post_round_tip_read_ms: f64,
-    pub(crate) post_round_mempool_prune_ms: f64,
+    pub(crate) round_start: Boundary,
+    pub(crate) block_logged: Boundary,
+    pub(crate) post_round_tip_read_ms: Option<f64>,
+    pub(crate) post_round_mempool_prune_ms: Option<f64>,
 }
 
-/// Adds the receipt-path fields to a `block` event. The event is left exactly
-/// as it was when the round carried no receipt-path timers (the setting is
-/// off). An empty round and a payment round get the same fields.
+/// Adds the receipt-path fields to a `block` event. It is called only for a
+/// round that carried receipt-path timers, so only when the setting is on. An
+/// empty round and a payment round get the same fields.
 pub(crate) fn extend_block_event(
     event: &mut serde_json::Value,
-    round: Option<&ReceiptPathRoundTimers>,
+    round: &ReceiptPathRoundTimers,
     marks: LoopRoundMarks,
-    block_logged_unix_ms: u64,
 ) {
-    let Some(round) = round else {
-        return;
-    };
     let Some(event) = event.as_object_mut() else {
         return;
     };
@@ -309,29 +357,34 @@ pub(crate) fn extend_block_event(
             serde_json::to_value(&round.precommit_voters).unwrap_or_default(),
         );
     }
-    let between = |from: u64, to: u64| to as i64 - from as i64;
+    let interval = |from: Option<Boundary>, to: Option<Boundary>| {
+        from.zip(to).map(|(from, to)| ms_between(from.at, to.at))
+    };
+    let (start, logged) = (Some(marks.round_start), Some(marks.block_logged));
     event.insert(
         "phase_split".into(),
         serde_json::json!({
             "unix_ms": {
-                "round_start": marks.round_start_unix_ms,
-                "built": round.proposal_built_unix_ms,
-                "certified": round.certified_unix_ms,
-                "block_logged": block_logged_unix_ms,
+                "round_start": marks.round_start.unix_ms,
+                "built": round.built.map(|boundary| boundary.unix_ms),
+                "certified": round.certified.map(|boundary| boundary.unix_ms),
+                "block_logged": marks.block_logged.unix_ms,
             },
             "interval_ms": {
-                "build": between(marks.round_start_unix_ms, round.proposal_built_unix_ms),
-                "votes": between(round.proposal_built_unix_ms, round.certified_unix_ms),
-                "post_cert": between(round.certified_unix_ms, block_logged_unix_ms),
-                "round": between(marks.round_start_unix_ms, block_logged_unix_ms),
+                "build": interval(start, round.built),
+                "votes": interval(round.built, round.certified),
+                "post_cert": interval(round.certified, logged),
+                "round": interval(start, logged),
             },
         }),
     );
 }
 
-/// Counters of the thread that answers one waiting client.
+/// Counters of the thread that answers one waiting client. The thread holds
+/// one only when the setting is on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ReceiptWaitTimers {
+    already_final: bool,
     polls: u64,
     store_probes: u64,
     store_probe_ms: f64,
@@ -341,47 +394,47 @@ pub(crate) struct ReceiptWaitTimers {
 }
 
 impl ReceiptWaitTimers {
+    /// `None` when the setting is off. `already_final` says the receipt was
+    /// found before any wait.
+    pub(crate) fn start(already_final: impl FnOnce() -> bool) -> Option<Self> {
+        enabled().then(|| Self {
+            already_final: already_final(),
+            ..Self::default()
+        })
+    }
+
     /// One pass of the wait loop.
     pub(crate) fn poll(&mut self) {
         self.polls += 1;
     }
 
     /// One read of the store for the receipt, which includes its wait for the
-    /// database file.
-    pub(crate) fn store_probe(&mut self, probe_start: Instant) {
-        let elapsed = monotonic_elapsed_ms(probe_start);
+    /// database file. `probe_end` is the instant the wait loop itself took
+    /// after the read.
+    pub(crate) fn store_probe(&mut self, probe_start: Instant, probe_end: Instant) {
+        let elapsed = ms_between(probe_start, probe_end);
         self.store_probes += 1;
         self.store_probe_ms += elapsed;
         self.store_probe_max_ms = self.store_probe_max_ms.max(elapsed);
     }
 
-    /// One sleep taken after the store answered busy. Only the long busy
-    /// backoff counts; `busy_backoff_ms` is that backoff.
-    pub(crate) fn busy_sleep(&mut self, sleep_start: Instant, slept_ms: u64, busy_backoff_ms: u64) {
-        if slept_ms == busy_backoff_ms {
-            self.busy_sleeps += 1;
-            self.busy_sleep_ms += monotonic_elapsed_ms(sleep_start);
-        }
+    /// One sleep of the long busy backoff, taken after the store answered
+    /// busy.
+    pub(crate) fn busy_sleep(&mut self, sleep_start: Instant) {
+        self.busy_sleeps += 1;
+        self.busy_sleep_ms += ms_since(sleep_start);
     }
 
-    /// Adds `receipt_wait` to a `receipt_confirmed` event when the setting is
-    /// on. The event already carries the transaction id.
-    pub(crate) fn extend_receipt_event(
-        &self,
-        enabled: bool,
-        event: &mut serde_json::Value,
-        wait_ms: f64,
-        already_final: bool,
-    ) {
-        if !enabled {
-            return;
-        }
+    /// Adds `receipt_wait` to a `receipt_confirmed` event, which already
+    /// carries the transaction id. `wait_ms` ended when the receipt was
+    /// confirmed.
+    pub(crate) fn extend_receipt_event(&self, event: &mut serde_json::Value, wait_ms: f64) {
         if let Some(event) = event.as_object_mut() {
             event.insert(
                 "receipt_wait".into(),
                 serde_json::json!({
                     "wait_ms": wait_ms,
-                    "already_final": already_final,
+                    "already_final": self.already_final,
                     "polls": self.polls,
                     "store_probes": self.store_probes,
                     "store_probe_ms": self.store_probe_ms,
@@ -391,6 +444,45 @@ impl ReceiptWaitTimers {
                 }),
             );
         }
+    }
+}
+
+/// Test control of the setting and a count of the clock reads the timers
+/// make, both per thread: a test drives the production code on its own thread
+/// and no other test sees its setting.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SETTING: Cell<Option<bool>> = const { Cell::new(None) };
+        static CLOCK_READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn setting_override() -> Option<bool> {
+        SETTING.with(Cell::get)
+    }
+
+    pub(super) fn count_clock_read() {
+        CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    /// Clock reads the timers made on this thread so far.
+    pub(crate) fn clock_reads() -> u64 {
+        CLOCK_READS.with(Cell::get)
+    }
+
+    /// Holds the setting on this thread until dropped.
+    pub(crate) struct SettingGuard(Option<bool>);
+
+    impl Drop for SettingGuard {
+        fn drop(&mut self) {
+            SETTING.with(|setting| setting.set(self.0));
+        }
+    }
+
+    pub(crate) fn with_setting(on: bool) -> SettingGuard {
+        SettingGuard(SETTING.with(|setting| setting.replace(Some(on))))
     }
 }
 
