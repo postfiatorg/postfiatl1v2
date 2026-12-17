@@ -69,7 +69,7 @@ fn median(values: &[f64]) -> f64 {
     sorted[sorted.len() / 2]
 }
 
-/// The gate every worker waits at: closed, then opened to sign or to leave.
+/// A gate workers wait at: closed until it is decided.
 #[derive(Default)]
 struct StartGate {
     decision: Mutex<Option<bool>>,
@@ -106,29 +106,40 @@ impl StartGate {
 /// `threads` signatures started together, one per thread: wall time from the
 /// common start to the last signature, and processor time over the same span.
 ///
-/// The clock starts only after every worker has said it is waiting at the
-/// gate. Whatever fails (a thread that does not start, a reading of the
-/// processor clock, a signature), the gate is decided and every started
-/// worker is joined before the function returns.
+/// The clocks start only after every worker has said it is waiting at the
+/// start gate, and stop when every worker has said its signature is made.
+/// Each worker then waits at a second gate, so no thread ends inside the
+/// measured span. Whatever fails (a thread that does not start, a reading of
+/// the processor clock, a signature), both gates are decided and every
+/// started worker is joined before the function returns.
 fn signed_at_once(sign_once: &SignOnce, message: &Arc<Vec<u8>>, threads: usize) -> Bench<[f64; 2]> {
-    let gate = Arc::new(StartGate::default());
+    let start_gate = Arc::new(StartGate::default());
+    let leave_gate = Arc::new(StartGate::default());
     let (ready, all_ready) = mpsc::channel::<()>();
+    let (signed, all_signed) = mpsc::channel::<Bench<()>>();
     let mut handles = Vec::with_capacity(threads);
     let mut failure = None;
     for _ in 0..threads {
-        let (sign_once, message, gate, ready) = (
+        let (sign_once, message, start_gate, leave_gate, ready, signed) = (
             sign_once.clone(),
             message.clone(),
-            gate.clone(),
+            start_gate.clone(),
+            leave_gate.clone(),
             ready.clone(),
+            signed.clone(),
         );
         match std::thread::Builder::new().spawn(move || {
             let _ = ready.send(());
-            if gate.wait() {
+            let outcome = if start_gate.wait() {
                 sign_once(&message).map(|_| ())
             } else {
                 Ok(())
-            }
+            };
+            // Sent and dropped before the wait, so the receiver never waits
+            // for a worker that is itself waiting.
+            let _ = signed.send(outcome);
+            drop(signed);
+            leave_gate.wait();
         }) {
             Ok(handle) => handles.push(handle),
             Err(error) => {
@@ -138,7 +149,8 @@ fn signed_at_once(sign_once: &SignOnce, message: &Arc<Vec<u8>>, threads: usize) 
         }
     }
     drop(ready);
-    // Every started worker sends once before it waits at the gate.
+    drop(signed);
+    // Every started worker sends once before it waits at the start gate.
     for _ in 0..handles.len() {
         if all_ready.recv().is_err() && failure.is_none() {
             failure = Some("a signing thread ended before it was ready".to_string());
@@ -151,19 +163,30 @@ fn signed_at_once(sign_once: &SignOnce, message: &Arc<Vec<u8>>, threads: usize) 
             Err(error) => failure = Some(error),
         }
     }
-    gate.decide(failure.is_none());
-    for handle in handles {
-        let outcome = handle
-            .join()
-            .unwrap_or_else(|_| Err("a signing thread panicked".to_string()));
+    start_gate.decide(failure.is_none());
+    // Every worker reports once; one that panicked drops its sender instead.
+    for _ in 0..handles.len() {
+        let outcome = all_signed
+            .recv()
+            .unwrap_or_else(|_| Err("a signing thread ended without a signature".to_string()));
         if let (Err(error), None) = (outcome, failure.as_ref()) {
             failure = Some(error);
         }
     }
-    let wall_and_cpu = clocks.map(|(cpu_before, start)| (elapsed_ms(start), cpu_before));
-    match (failure, wall_and_cpu) {
+    // All signatures are made and every worker is still alive: stop the clocks.
+    let measured = clocks.map(|(cpu_before, start)| {
+        let wall_ms = elapsed_ms(start);
+        process_cpu_ms().map(|cpu_after| [wall_ms, cpu_after - cpu_before])
+    });
+    leave_gate.decide(true);
+    for handle in handles {
+        if handle.join().is_err() && failure.is_none() {
+            failure = Some("a signing thread panicked".to_string());
+        }
+    }
+    match (failure, measured) {
         (Some(error), _) => Err(error),
-        (None, Some((wall_ms, cpu_before))) => Ok([wall_ms, process_cpu_ms()? - cpu_before]),
+        (None, Some(measured)) => measured,
         (None, None) => Err("the clocks were not started".to_string()),
     }
 }
@@ -263,13 +286,22 @@ fn vote_signer() -> Bench<SignOnce> {
 }
 
 /// The optional `--cores N` label.
-fn cores_label(mut args: impl Iterator<Item = String>) -> Bench<Option<u64>> {
+fn cores_label(mut args: impl Iterator<Item = std::ffi::OsString>) -> Bench<Option<u64>> {
     let mut label = None;
     while let Some(arg) = args.next() {
         if arg != "--cores" {
-            return Err(format!("unknown argument `{arg}`; usage: [--cores N]"));
+            return Err(format!(
+                "unknown argument `{}`; usage: [--cores N]",
+                arg.to_string_lossy()
+            ));
         }
         let value = args.next().ok_or("--cores needs a number")?;
+        let value = value.into_string().map_err(|value| {
+            format!(
+                "--cores must be a positive number, got `{}`",
+                value.to_string_lossy()
+            )
+        })?;
         label = Some(
             value
                 .parse::<u64>()
@@ -282,7 +314,7 @@ fn cores_label(mut args: impl Iterator<Item = String>) -> Bench<Option<u64>> {
 }
 
 fn run() -> Bench<serde_json::Value> {
-    let cores_label = cores_label(std::env::args().skip(1))?;
+    let cores_label = cores_label(std::env::args_os().skip(1))?;
     let logical_cores = std::thread::available_parallelism()
         .map_err(|error| format!("core count unavailable: {error}"))?
         .get();
