@@ -7,18 +7,23 @@
 //! `KeyFileSigner::sign` makes it for a validator profile key: the crypto
 //! provider's hedged ML-DSA-87 signing.
 //!
-//! Both keys are generated in memory and dropped at exit. The program opens no
-//! file, no socket and no node store. Run it in release mode:
+//! Both keys are generated in memory and dropped at exit. The program writes
+//! no file, opens no socket and no node store. Run it in release mode:
 //!
 //! ```text
 //! cargo run --release -p postfiat-node --features new-devnet-accounts \
-//!     --example link_signature_bench
+//!     --example link_signature_bench -- [--cores N]
 //! ```
+//!
+//! `--cores N` is a label only: it is copied to the output as `cores_label`
+//! for a run that the caller pinned or sized from outside. The count the
+//! program itself saw is always reported as `logical_cores`.
 use fips205::slh_dsa_sha2_256s as link_scheme;
 use fips205::traits::{SerDes, Signer, Verifier};
 use postfiat_crypto_provider::signature::{keygen, sign, verify};
 use postfiat_types::validator_profile::{ACTIVE, EMERGENCY, LINK_ENVELOPE_CONTEXT};
-use std::sync::{Arc, Barrier};
+use std::io::Write;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -64,31 +69,103 @@ fn median(values: &[f64]) -> f64 {
     sorted[sorted.len() / 2]
 }
 
+/// The gate every worker waits at: closed, then opened to sign or to leave.
+#[derive(Default)]
+struct StartGate {
+    decision: Mutex<Option<bool>>,
+    decided: Condvar,
+}
+
+impl StartGate {
+    /// Blocks until the gate is decided. True means sign.
+    fn wait(&self) -> bool {
+        let mut decision = self
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(sign) = *decision {
+                return sign;
+            }
+            decision = self
+                .decided
+                .wait(decision)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn decide(&self, sign: bool) {
+        *self
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sign);
+        self.decided.notify_all();
+    }
+}
+
 /// `threads` signatures started together, one per thread: wall time from the
 /// common start to the last signature, and processor time over the same span.
+///
+/// The clock starts only after every worker has said it is waiting at the
+/// gate. Whatever fails (a thread that does not start, a reading of the
+/// processor clock, a signature), the gate is decided and every started
+/// worker is joined before the function returns.
 fn signed_at_once(sign_once: &SignOnce, message: &Arc<Vec<u8>>, threads: usize) -> Bench<[f64; 2]> {
-    let ready = Arc::new(Barrier::new(threads + 1));
-    let handles = (0..threads)
-        .map(|_| {
-            let (sign_once, message, ready) = (sign_once.clone(), message.clone(), ready.clone());
-            std::thread::Builder::new()
-                .spawn(move || {
-                    ready.wait();
-                    sign_once(&message)
-                })
-                .map_err(|error| format!("thread not started: {error}"))
-        })
-        .collect::<Bench<Vec<_>>>()?;
-    let cpu_before = process_cpu_ms()?;
-    let start = Instant::now();
-    ready.wait();
-    for handle in handles {
-        handle
-            .join()
-            .map_err(|_| "a signing thread panicked".to_string())??;
+    let gate = Arc::new(StartGate::default());
+    let (ready, all_ready) = mpsc::channel::<()>();
+    let mut handles = Vec::with_capacity(threads);
+    let mut failure = None;
+    for _ in 0..threads {
+        let (sign_once, message, gate, ready) = (
+            sign_once.clone(),
+            message.clone(),
+            gate.clone(),
+            ready.clone(),
+        );
+        match std::thread::Builder::new().spawn(move || {
+            let _ = ready.send(());
+            if gate.wait() {
+                sign_once(&message).map(|_| ())
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(handle) => handles.push(handle),
+            Err(error) => {
+                failure = Some(format!("thread not started: {error}"));
+                break;
+            }
+        }
     }
-    let wall_ms = elapsed_ms(start);
-    Ok([wall_ms, process_cpu_ms()? - cpu_before])
+    drop(ready);
+    // Every started worker sends once before it waits at the gate.
+    for _ in 0..handles.len() {
+        if all_ready.recv().is_err() && failure.is_none() {
+            failure = Some("a signing thread ended before it was ready".to_string());
+        }
+    }
+    let mut clocks = None;
+    if failure.is_none() {
+        match process_cpu_ms() {
+            Ok(cpu_before) => clocks = Some((cpu_before, Instant::now())),
+            Err(error) => failure = Some(error),
+        }
+    }
+    gate.decide(failure.is_none());
+    for handle in handles {
+        let outcome = handle
+            .join()
+            .unwrap_or_else(|_| Err("a signing thread panicked".to_string()));
+        if let (Err(error), None) = (outcome, failure.as_ref()) {
+            failure = Some(error);
+        }
+    }
+    let wall_and_cpu = clocks.map(|(cpu_before, start)| (elapsed_ms(start), cpu_before));
+    match (failure, wall_and_cpu) {
+        (Some(error), _) => Err(error),
+        (None, Some((wall_ms, cpu_before))) => Ok([wall_ms, process_cpu_ms()? - cpu_before]),
+        (None, None) => Err("the clocks were not started".to_string()),
+    }
 }
 
 fn measure(algorithm_id: &str, sign_once: SignOnce) -> Bench<serde_json::Value> {
@@ -185,13 +262,34 @@ fn vote_signer() -> Bench<SignOnce> {
     }))
 }
 
+/// The optional `--cores N` label.
+fn cores_label(mut args: impl Iterator<Item = String>) -> Bench<Option<u64>> {
+    let mut label = None;
+    while let Some(arg) = args.next() {
+        if arg != "--cores" {
+            return Err(format!("unknown argument `{arg}`; usage: [--cores N]"));
+        }
+        let value = args.next().ok_or("--cores needs a number")?;
+        label = Some(
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|cores| *cores > 0)
+                .ok_or_else(|| format!("--cores must be a positive number, got `{value}`"))?,
+        );
+    }
+    Ok(label)
+}
+
 fn run() -> Bench<serde_json::Value> {
+    let cores_label = cores_label(std::env::args().skip(1))?;
     let logical_cores = std::thread::available_parallelism()
         .map_err(|error| format!("core count unavailable: {error}"))?
         .get();
     Ok(serde_json::json!({
         "schema": "postfiat-link-signature-bench-v1",
         "logical_cores": logical_cores,
+        "cores_label": cores_label,
         "optimized_build": !cfg!(debug_assertions),
         "message_bytes": MESSAGE_BYTES,
         "single_runs": SINGLE_RUNS,
@@ -202,11 +300,12 @@ fn run() -> Bench<serde_json::Value> {
 }
 
 fn main() {
-    match run() {
-        Ok(report) => println!("{report}"),
-        Err(error) => {
-            eprintln!("link_signature_bench: {error}");
-            std::process::exit(1);
-        }
+    let written = run().and_then(|report| {
+        writeln!(std::io::stdout().lock(), "{report}")
+            .map_err(|error| format!("the result was not written: {error}"))
+    });
+    if let Err(error) = written {
+        let _ = writeln!(std::io::stderr().lock(), "link_signature_bench: {error}");
+        std::process::exit(1);
     }
 }
