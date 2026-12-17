@@ -138,9 +138,18 @@ fn with_the_setting_on_the_marks_read_the_clock() {
     let reads = test_hooks::clock_reads();
     let mut marks = RoundMarks::start().expect("the setting is on");
     let round_start = Instant::now();
-    let built = marks.proposal_built();
-    let certified = marks.certified(round_start);
-    assert!(certified >= built);
+    let built_unix_ms = marks.proposal_built();
+    let certified_unix_ms = marks.certified(round_start);
+    // Order is asserted on the monotonic instants; a corrected wall clock
+    // may put the Unix times in either order.
+    let (built, certified) = (
+        marks.built.expect("built"),
+        marks.certified.expect("certified"),
+    );
+    assert!(certified.at >= built.at);
+    assert!(built.at >= round_start);
+    assert_eq!(built.unix_ms, built_unix_ms);
+    assert_eq!(certified.unix_ms, certified_unix_ms);
     assert!(marks.round_start_to_certified_ms.expect("certified") >= 0.0);
     assert_eq!(test_hooks::clock_reads(), reads + 4);
     assert!(

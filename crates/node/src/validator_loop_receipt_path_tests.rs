@@ -134,20 +134,40 @@ fn event<'a>(events: &'a [serde_json::Value], name: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("no `{name}` event in {events:?}"))
 }
 
-/// The line of `event` with each value at `time_values` replaced by `"T"`.
-/// Those are the time values `public/main` writes; each must be there and be
-/// a number. Nothing else is replaced, so any other difference from main's
-/// line shows.
-fn normalised_line(event: &serde_json::Value, time_values: &[&str]) -> String {
-    let mut event = event.clone();
-    for pointer in time_values {
-        let value = event
-            .pointer_mut(pointer)
-            .unwrap_or_else(|| panic!("no time value at {pointer}"));
-        assert!(value.is_number(), "{pointer} is {value}");
-        *value = "T".into();
+/// The raw lines the event log holds for `name`, as written.
+fn raw_event_lines<'a>(raw: &'a str, name: &str) -> Vec<&'a str> {
+    let marker = format!(r#""event":"{name}""#);
+    raw.lines().filter(|line| line.contains(&marker)).collect()
+}
+
+fn raw_event_line<'a>(raw: &'a str, name: &str) -> &'a str {
+    let lines = raw_event_lines(raw, name);
+    assert_eq!(lines.len(), 1, "`{name}` lines in {raw}");
+    lines[0]
+}
+
+/// The raw line with the number after each of `time_keys` replaced in place
+/// by `T`. Those are the time values `public/main` writes; each key must be
+/// there once and be followed by a number. No other byte is touched and the
+/// line is never parsed, so whitespace, key order, escaping and every other
+/// value are compared with main's line as written.
+fn with_times_replaced(line: &str, time_keys: &[&str]) -> String {
+    let mut line = line.to_string();
+    for key in time_keys {
+        let quoted = format!(r#""{key}":"#);
+        assert_eq!(line.matches(&quoted).count(), 1, "`{key}` in {line}");
+        let start = line.find(&quoted).expect("key") + quoted.len();
+        let digits = line[start..]
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit() || b".eE+-".contains(byte))
+            .count();
+        assert!(
+            line[start..start + digits].parse::<f64>().is_ok(),
+            "`{key}` is not followed by a number in {line}"
+        );
+        line.replace_range(start..start + digits, "T");
     }
-    event.to_string()
+    line
 }
 
 fn assert_no_new_field(raw: &str) {
@@ -454,7 +474,7 @@ fn with_the_setting_off_a_round_writes_what_main_writes_and_reads_no_clock() {
     let net = RoundNet::start("receipt-path-round-off");
     net.admit_payment();
     let reads = test_hooks::clock_reads();
-    let (raw, events) = net.propose(false);
+    let (raw, _) = net.propose(false);
     assert_eq!(test_hooks::clock_reads(), reads, "the timers read a clock");
 
     assert_no_new_field(&raw);
@@ -471,46 +491,49 @@ fn with_the_setting_off_a_round_writes_what_main_writes_and_reads_no_clock() {
         .batch_id;
     let schema = "postfiat-validator-loop-event-v1";
     assert_eq!(
-        normalised_line(
-            event(&events, "round_start"),
-            &["/unix_ms", "/round_start_ms"]
+        with_times_replaced(
+            raw_event_line(&raw, "round_start"),
+            &["unix_ms", "round_start_ms"]
         ),
         format!(
-            r#"{{"event":"round_start","height":1,"node_id":"{leader}","round_start_ms":"T","schema":"{schema}","unix_ms":"T","view":0}}"#
+            r#"{{"event":"round_start","height":1,"node_id":"{leader}","round_start_ms":T,"schema":"{schema}","unix_ms":T,"view":0}}"#
         )
     );
     assert_eq!(
-        normalised_line(
-            event(&events, "proposal_built"),
-            &["/unix_ms", "/proposal_built_ms"]
+        with_times_replaced(
+            raw_event_line(&raw, "proposal_built"),
+            &["unix_ms", "proposal_built_ms"]
         ),
         format!(
-            r#"{{"batch_id":"{batch_id}","event":"proposal_built","height":1,"node_id":"{leader}","proposal_built_ms":"T","schema":"{schema}","unix_ms":"T","view":0}}"#
+            r#"{{"batch_id":"{batch_id}","event":"proposal_built","height":1,"node_id":"{leader}","proposal_built_ms":T,"schema":"{schema}","unix_ms":T,"view":0}}"#
         )
     );
     assert_eq!(
-        normalised_line(event(&events, "certified"), &["/unix_ms", "/certified_ms"]),
+        with_times_replaced(
+            raw_event_line(&raw, "certified"),
+            &["unix_ms", "certified_ms"]
+        ),
         format!(
-            r#"{{"batch_id":"{batch_id}","certified_ms":"T","event":"certified","height":1,"node_id":"{leader}","schema":"{schema}","unix_ms":"T","view":0}}"#
+            r#"{{"batch_id":"{batch_id}","certified_ms":T,"event":"certified","height":1,"node_id":"{leader}","schema":"{schema}","unix_ms":T,"view":0}}"#
         )
     );
     assert_eq!(
-        normalised_line(
-            event(&events, "block"),
+        with_times_replaced(
+            raw_event_line(&raw, "block"),
             &[
-                "/unix_ms",
-                "/round_ms",
-                "/round_timings_ms/certificate_ms",
-                "/round_timings_ms/certified_sends_ms",
-                "/round_timings_ms/consensus_v2_precommit_votes_ms",
-                "/round_timings_ms/local_apply_ms",
-                "/round_timings_ms/outbox_resume_ms",
-                "/round_timings_ms/proposal_ms",
-                "/round_timings_ms/vote_requests_ms",
+                "unix_ms",
+                "round_ms",
+                "certificate_ms",
+                "certified_sends_ms",
+                "consensus_v2_precommit_votes_ms",
+                "local_apply_ms",
+                "outbox_resume_ms",
+                "proposal_ms",
+                "vote_requests_ms"
             ]
         ),
         format!(
-            r#"{{"event":"block","height":1,"kind":"transactions","node_id":"{leader}","round_ms":"T","round_timings_ms":{{"certificate_ms":"T","certified_sends_ms":"T","consensus_v2_precommit_votes_ms":"T","local_apply_ms":"T","outbox_resume_ms":"T","proposal_ms":"T","vote_requests_ms":"T"}},"schema":"{schema}","transactions":1,"unix_ms":"T","view":0}}"#
+            r#"{{"event":"block","height":1,"kind":"transactions","node_id":"{leader}","round_ms":T,"round_timings_ms":{{"certificate_ms":T,"certified_sends_ms":T,"consensus_v2_precommit_votes_ms":T,"local_apply_ms":T,"outbox_resume_ms":T,"proposal_ms":T,"vote_requests_ms":T}},"schema":"{schema}","transactions":1,"unix_ms":T,"view":0}}"#
         )
     );
 }
@@ -777,22 +800,16 @@ fn with_the_setting_off_a_receipt_is_answered_as_main_answers_it_and_reads_no_cl
     assert!(again.ok, "{:?}", again.error);
     assert_eq!(test_hooks::clock_reads(), reads, "the timers read a clock");
 
-    let (raw, events) = read_events(&chain.data_dir);
+    let (raw, _) = read_events(&chain.data_dir);
     assert_no_new_field(&raw);
-    let receipts = events
-        .iter()
-        .filter(|event| event["event"] == "receipt_confirmed")
-        .collect::<Vec<_>>();
+    let receipts = raw_event_lines(&raw, "receipt_confirmed");
     assert_eq!(receipts.len(), 2);
     // Each line is main's line once main's own time values are replaced.
     for receipt in receipts {
         assert_eq!(
-            normalised_line(
-                receipt,
-                &["/unix_ms", "/receipt_confirmed_ms", "/elapsed_ms"]
-            ),
+            with_times_replaced(receipt, &["unix_ms", "receipt_confirmed_ms", "elapsed_ms"]),
             format!(
-                r#"{{"elapsed_ms":"T","event":"receipt_confirmed","height":2,"node_id":"validator-0","receipt_confirmed_ms":"T","schema":"postfiat-validator-loop-event-v1","tx_id":"{tx_id}","unix_ms":"T","view":0}}"#
+                r#"{{"elapsed_ms":T,"event":"receipt_confirmed","height":2,"node_id":"validator-0","receipt_confirmed_ms":T,"schema":"postfiat-validator-loop-event-v1","tx_id":"{tx_id}","unix_ms":T,"view":0}}"#
             )
         );
     }
@@ -840,8 +857,10 @@ fn with_the_setting_on_a_receipt_carries_its_wait_and_the_store_is_read_as_befor
         waited["store_probe_max_ms"].as_f64().unwrap()
             <= waited["store_probe_ms"].as_f64().unwrap()
     );
+    // No lower bound on the wait: the committer's delay starts when it sees
+    // the payment admitted, which can be before the wait itself starts.
     let wait_ms = waited["wait_ms"].as_f64().unwrap();
-    assert!(wait_ms >= 400.0, "wait {wait_ms}");
+    assert!(wait_ms > 0.0, "wait {wait_ms}");
     // The wait ended at confirmation, before the event was built.
     assert!(wait_ms <= receipts[0]["elapsed_ms"].as_f64().unwrap());
 
