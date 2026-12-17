@@ -576,23 +576,75 @@ class ExitCapacityGateTests(unittest.TestCase):
 
     def test_unreadable_freeze_answer_exits_4(self):
         healthy = ExitCapacityTests.fake_eth(None)
+        usdc = ec.DEFAULT_CONFIG["usdc_token"].lower()
+        calls = {
+            "isBlacklisted(vault)": lambda to, data: data.startswith("0xfe575a87"),
+            "USDC paused()": lambda to, data: (data.startswith("0x5c975abb")
+                                               and to.lower() == usdc),
+        }
 
-        def answering(answer):
+        def answering(call, answer):
             def fake(rpc, to, data, timeout=20.0):
-                if data.startswith("0xfe575a87"):
+                if calls[call](to, data):
                     if isinstance(answer, Exception):
                         raise answer
                     return answer
                 return healthy(rpc, to, data, timeout)
             return fake
 
-        for answer in ("0x", "0x" + "0" * 62, "0x" + "0" * 63 + "2",
-                       ValueError("eth_call error: execution reverted")):
-            with self.subTest(answer=answer):
-                code, out, err = self.healthy_exit(answering(answer))
-                self.assertEqual(code, 4, out + err)
-                self.assertIn("read failed", err)
-                self.assertNotIn("buyer exit VERIFIED", out)
+        answers = ("0x", "0x" + "0" * 62, "0x" + "0" * 63 + "2",
+                   "0x" + "0" * 128,          # two words
+                   "0x" + "0" * 63 + " ",     # int() would strip the space
+                   "0x" + "0" * 61 + "_01",   # int() would accept the "_"
+                   ValueError("eth_call error: execution reverted"))
+        for call in calls:
+            for answer in answers:
+                with self.subTest(call=call, answer=answer):
+                    code, out, err = self.healthy_exit(answering(call, answer))
+                    self.assertEqual(code, 4, out + err)
+                    self.assertIn("read failed", err)
+                    self.assertNotIn("buyer exit VERIFIED", out)
+
+    def test_is_blacklisted_asks_usdc_about_the_vault(self):
+        healthy = ExitCapacityTests.fake_eth(None)
+        seen = []
+
+        def recording(rpc, to, data, timeout=20.0):
+            seen.append((to.lower(), data))
+            return healthy(rpc, to, data, timeout)
+
+        code, out, _ = self.healthy_exit(recording)
+        self.assertEqual(code, 0, out)
+        usdc = ec.DEFAULT_CONFIG["usdc_token"].lower()
+        vault = ec.DEFAULT_CONFIG["pfusdc_vault"].lower()
+        self.assertEqual(
+            [call for call in seen if call[1].startswith("0xfe575a87")],
+            [(usdc, "0xfe575a87" + "0" * 24 + vault[2:])])
+
+    def test_frozen_vault_counts_zero_exit_backing(self):
+        for freeze in ({"blacklisted": 1}, {"usdc_paused": 1}):
+            with self.subTest(freeze=freeze):
+                code, out, _ = self.healthy_exit(
+                    ExitCapacityTests.fake_eth(None, **freeze))
+                self.assertEqual(code, 2, out)
+                verdict = json.loads(out[:out.rindex("\nVERDICT")])
+                capacity = verdict["measured_capacity"]
+                self.assertEqual(capacity["usdc_exit_backing_usdc"], 0)
+                self.assertEqual(capacity["usdc_exit_backing_counted_pct"], 0)
+                self.assertEqual(capacity["vault_usdc_on_chain_usdc"], 76.06714)
+                self.assertIn("NOT counted", capacity["vault_usdc_on_chain_label"])
+                self.assertEqual(verdict["gates"]["vault_usdc_coverage"]
+                                 ["measured"]["vault_usdc"], 76.06714)
+
+    def test_unfrozen_vault_counts_full_exit_backing(self):
+        code, out, _ = self.healthy_exit(ExitCapacityTests.fake_eth(None))
+        self.assertEqual(code, 0, out)
+        capacity = json.loads(out[:out.rindex("\nVERDICT")])["measured_capacity"]
+        self.assertEqual(capacity["usdc_exit_backing_usdc"], 76.06714)
+        self.assertEqual(capacity["usdc_exit_backing_counted_pct"], 100)
+        self.assertEqual(capacity["vault_usdc_on_chain_usdc"], 76.06714)
+        self.assertEqual(capacity["vault_usdc_on_chain_label"],
+                         "on chain and counted as exit backing")
 
     def test_unfrozen_vault_passes_issuer_freeze_gate(self):
         code, out, _ = self.healthy_exit(ExitCapacityTests.fake_eth(None))

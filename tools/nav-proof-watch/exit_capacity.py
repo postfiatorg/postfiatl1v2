@@ -12,6 +12,9 @@ It performs exactly two kinds of network I/O, both reads:
    USDC balance, its `totalObligations()` and `paused()`, and for the USDC
    token's `isBlacklisted(vault)` and `paused()` (an issuer freeze).
 
+While the USDC issuer has frozen the vault, its USDC counts 0% as exit
+backing; the on-chain balance is still reported, labelled as not counted.
+
 It never signs, submits, pauses, proposes or deploys anything.
 
 The pfUSDC-to-USDC exit lane's liveness (`live_value_enabled`,
@@ -30,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -119,11 +123,12 @@ def read_uint(result: str) -> int:
 
 
 def read_bool(result: str) -> bool:
-    # A boolean return is one 32-byte word holding 0 or 1. Anything else (the
-    # empty "0x" of a contract without the function, a short or long answer,
-    # another value) is unreadable: raise, so the run exits 4 instead of
-    # passing a gate on a guessed answer.
-    if len(result) != 66:
+    # A boolean return is one 32-byte word holding 0 or 1: "0x" and exactly 64
+    # hex digits. Anything else (the empty "0x" of a contract without the
+    # function, a short or long answer, whitespace or "_" that int() would
+    # accept, another value) is unreadable: raise, so the run exits 4 instead
+    # of passing a gate on a guessed answer.
+    if not re.fullmatch(r"0x[0-9a-fA-F]{64}", result):
         raise ValueError(f"expected one 32-byte boolean word, got {result!r}")
     value = int(result, 16)
     if value not in (0, 1):
@@ -282,12 +287,26 @@ def check(routes_url: str, eth_rpc: str, config: dict[str, Any],
     }
 
     verified = all(g["pass"] for g in gates.values())
+    # Counted exit backing. The WS10 proposal counts a reserve at 0% when an
+    # issuer freeze is confirmed for the vault address
+    # (docs/policies/ws10-issuer-freeze-and-reserve-concentration-policy.md,
+    # pending sign-off). This applies that row when USDC's isBlacklisted(vault)
+    # is true and, as this tool's own extension, when USDC's token-wide
+    # paused() is true. The balance stays reported, labelled as not counted.
+    freeze_clear = gates["usdc_issuer_freeze"]["pass"]
     capacity = {
         "redemption_at_nav_pfusdc_total": sum(
             r["redemption_capacity_pfusdc"] for r in sellable),
-        "usdc_exit_backing_usdc": ethereum["vault_usdc"],
+        "usdc_exit_backing_usdc": ethereum["vault_usdc"] if freeze_clear else 0.0,
+        "usdc_exit_backing_counted_pct": 100 if freeze_clear else 0,
+        "vault_usdc_on_chain_usdc": ethereum["vault_usdc"],
+        "vault_usdc_on_chain_label": (
+            "on chain and counted as exit backing" if freeze_clear else
+            "on chain but NOT counted as exit backing: the USDC issuer has "
+            "frozen it (gate usdc_issuer_freeze)"),
         "note": (
-            "measured facts only: route settlement reserves and vault USDC. "
+            "measured facts only: route settlement reserves and vault USDC, "
+            "the latter counted at 0% while the USDC issuer has frozen it. "
             "Any stated capacity above these comes from the product owner's "
             "settlement terms; this tool reports what the chain actually pays."
         ),
