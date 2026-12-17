@@ -67,6 +67,7 @@ async function checkForm(dir, wal) {
   taker.enqueue(record('taker'));
   lost.close();
   assert.ok(fs.existsSync(file + '.lock'), 'closing a lost lock must not remove the new holder');
+  assert.throws(open, HELD, 'the new holder keeps the file after the lost writer closes');
   taker.close();
   assert.ok(!fs.existsSync(file + '.lock'));
   assert.deepEqual(open().pending().map(r => r.certificate_id).sort(), ['child', 'first', 'taker']);
