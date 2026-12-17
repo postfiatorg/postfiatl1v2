@@ -375,6 +375,8 @@ type LoopEventLog = Arc<Mutex<Option<std::fs::File>>>;
 
 struct ValidatorLoopInbox {
     events: OnceLock<(LoopEventLog, String)>,
+    /// Send-path settings resolved when the loop started; never re-read.
+    send_path: OnceLock<send_path::SendPathSettings>,
     /// Timeout votes received from peers, keyed by authenticated sender.
     timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
     /// Timeout certificates received from peers, keyed by authenticated sender.
@@ -393,6 +395,7 @@ impl ValidatorLoopInbox {
     fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
         Self {
             events: OnceLock::new(),
+            send_path: OnceLock::new(),
             timeout_votes: Mutex::new(BTreeMap::new()),
             certificates: Mutex::new(BTreeMap::new()),
             received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
@@ -660,26 +663,6 @@ pub(crate) fn handle_validator_loop_line(
     local_status: &StatusReport,
     line: &str,
 ) -> Result<(), String> {
-    handle_validator_loop_line_with(
-        stream,
-        data_dir,
-        topology,
-        local_status,
-        line,
-        &send_path::unsigned_tx_share_setting,
-    )
-}
-
-/// `unsigned_setting` is read only for a transaction share that carries no
-/// signature (the test-only switch of `send_path`).
-fn handle_validator_loop_line_with(
-    stream: &mut impl std::io::Write,
-    data_dir: &Path,
-    topology: &NetworkTopology,
-    local_status: &StatusReport,
-    line: &str,
-    unsigned_setting: &dyn Fn() -> Option<String>,
-) -> Result<(), String> {
     let envelope: ValidatorLoopEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("validator loop envelope parse failed: {error}"))?;
     let topic = topic_for_schema(&envelope.schema).ok_or_else(|| {
@@ -718,7 +701,7 @@ fn handle_validator_loop_line_with(
         &envelope.schema,
         envelope.auth.is_some(),
         &topology.chain_id,
-        unsigned_setting,
+        || lookup_inbox(data_dir).and_then(|inbox| inbox.send_path.get().copied()),
     ) {
         validate_transport_envelope_auth(
             envelope.auth.as_ref(),
@@ -1358,26 +1341,6 @@ impl PeerWorkers {
         peers: &[String],
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
-    ) -> Self {
-        let settings = send_path::SendPathSettings::from_env(&topology.chain_id);
-        Self::start_with(
-            data_dir,
-            topology,
-            local_node_id,
-            peers,
-            timeout_ms,
-            events,
-            settings,
-        )
-    }
-
-    fn start_with(
-        data_dir: &Path,
-        topology: &NetworkTopology,
-        local_node_id: &str,
-        peers: &[String],
-        timeout_ms: u64,
-        events: Arc<Mutex<Option<std::fs::File>>>,
         settings: send_path::SendPathSettings,
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1966,11 +1929,14 @@ pub(crate) fn run_validator_loop(
         local_status.block_height.saturating_add(1),
         "validator loop",
     )?;
+    // Resolved once, here: nothing on the message path reads the environment.
+    let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,
         local_status.block_height,
     )?;
+    let _ = inbox.send_path.set(send_path_settings);
     let _ = inbox
         .events
         .set((Arc::clone(&events), local_status.node_id.clone()));
@@ -2021,6 +1987,7 @@ pub(crate) fn run_validator_loop(
             &peers,
             config.round_timeout_ms,
             Arc::clone(&events),
+            send_path_settings,
         );
         let mut runtime = LoopRuntime {
             config: &config,
@@ -2258,7 +2225,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
                     .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
             if leader != runtime.node_id {
                 let carryover = filter_mempool(&mempool, |tx_id| !fresh_ids.contains(tx_id));
-                if !carryover.is_empty() {
+                if !carryover.is_empty() && !runtime.workers.tx_share_off {
                     runtime.workers.share(&leader, &carryover);
                     runtime.event(
                         "leader_tx_refreshed",
@@ -2272,7 +2239,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
             }
         }
     }
-    if !fresh.is_empty() {
+    if !fresh.is_empty() && !runtime.workers.tx_share_off {
         if fast_forward_enabled() {
             let context = state
                 .context

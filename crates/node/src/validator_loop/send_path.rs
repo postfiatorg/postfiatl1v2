@@ -10,6 +10,8 @@
 //! The two `POSTFIAT_TEST_` switches change what a validator sends and
 //! accepts, so they are honoured only on a chain whose id is a test name
 //! (`test_chain_id`). On any other chain they log one line and stay off.
+//! A setting is on only when its trimmed value is exactly `1`. All three are
+//! read once, when the validator loop starts (`SendPathSettings::from_env`).
 //! With every setting unset this module changes nothing on the wire.
 
 use super::*;
@@ -23,9 +25,6 @@ pub(super) const SEND_TIMINGS_EVENT: &str = "forward_send_timings";
 /// A chain id must start with one of these, and have a name after it, for a
 /// test switch to be honoured.
 const TEST_CHAIN_ID_PREFIXES: [&str; 2] = ["perf-rig-", "local-"];
-
-static NO_TX_SHARE_LOGGED: AtomicBool = AtomicBool::new(false);
-static UNSIGNED_TX_SHARE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// The one rule for whether a chain may honour the test switches. Public
 /// networks are named `postfiat-...` and never match.
@@ -43,8 +42,13 @@ pub(super) enum TestSwitch {
     On,
 }
 
+/// A setting is requested only when its trimmed value is exactly `1`.
+fn requested(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 pub(super) fn decide_test_switch(value: Option<&str>, chain_id: &str) -> TestSwitch {
-    if value != Some("1") {
+    if !requested(value) {
         TestSwitch::Off
     } else if test_chain_id(chain_id) {
         TestSwitch::On
@@ -53,27 +57,25 @@ pub(super) fn decide_test_switch(value: Option<&str>, chain_id: &str) -> TestSwi
     }
 }
 
-/// Applies the rule and logs the outcome once per process and switch.
-fn honour_test_switch(
-    name: &str,
-    value: Option<&str>,
-    chain_id: &str,
-    logged: &AtomicBool,
-) -> bool {
-    let decision = decide_test_switch(value, chain_id);
-    if decision != TestSwitch::Off && !logged.swap(true, Ordering::AcqRel) {
-        if decision == TestSwitch::On {
-            eprintln!("validator-loop test switch {name}=1 is ON for test chain `{chain_id}`");
-        } else {
-            eprintln!(
-                "validator-loop test switch {name}=1 REFUSED: chain `{chain_id}` is not a test \
-                 chain (its id must start with `perf-rig-` or `local-`); running as if unset"
-            );
-        }
-    }
-    decision == TestSwitch::On
+/// One line per requested test switch. A failed write is ignored.
+fn report_test_switch(out: &mut dyn std::io::Write, name: &str, decision: TestSwitch, chain: &str) {
+    let _ = match decision {
+        TestSwitch::Off => Ok(()),
+        TestSwitch::On => writeln!(
+            out,
+            "validator-loop test switch {name}=1 is ON for test chain `{chain}`"
+        ),
+        TestSwitch::Refused => writeln!(
+            out,
+            "validator-loop test switch {name}=1 REFUSED: chain `{chain}` is not a test chain \
+             (its id must start with `perf-rig-` or `local-`); running as if unset"
+        ),
+    };
 }
 
+/// The three settings, resolved once when the validator loop starts and
+/// never changed afterwards. Nothing on the message path reads the
+/// environment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct SendPathSettings {
     pub(super) timers: bool,
@@ -82,6 +84,9 @@ pub(super) struct SendPathSettings {
 }
 
 impl SendPathSettings {
+    /// Reads the environment and reports each requested test switch on
+    /// standard error. Call once, at start-up, with the chain id of the
+    /// local topology.
     pub(super) fn from_env(chain_id: &str) -> Self {
         let read = |name: &str| std::env::var(name).ok();
         Self::from_values(
@@ -89,6 +94,7 @@ impl SendPathSettings {
             read(TEST_NO_TX_SHARE_ENV).as_deref(),
             read(TEST_UNSIGNED_TX_SHARE_ENV).as_deref(),
             chain_id,
+            &mut std::io::stderr(),
         )
     }
 
@@ -97,47 +103,35 @@ impl SendPathSettings {
         no_tx_share: Option<&str>,
         unsigned_tx_share: Option<&str>,
         chain_id: &str,
+        report: &mut dyn std::io::Write,
     ) -> Self {
+        let mut switch = |name: &str, value: Option<&str>| {
+            let decision = decide_test_switch(value, chain_id);
+            report_test_switch(report, name, decision, chain_id);
+            decision == TestSwitch::On
+        };
         Self {
-            timers: timers == Some("1"),
-            no_tx_share: honour_test_switch(
-                TEST_NO_TX_SHARE_ENV,
-                no_tx_share,
-                chain_id,
-                &NO_TX_SHARE_LOGGED,
-            ),
-            unsigned_tx_share: honour_test_switch(
-                TEST_UNSIGNED_TX_SHARE_ENV,
-                unsigned_tx_share,
-                chain_id,
-                &UNSIGNED_TX_SHARE_LOGGED,
-            ),
+            timers: requested(timers),
+            no_tx_share: switch(TEST_NO_TX_SHARE_ENV, no_tx_share),
+            unsigned_tx_share: switch(TEST_UNSIGNED_TX_SHARE_ENV, unsigned_tx_share),
         }
     }
 }
 
 /// Receiver side of the unsigned-copy switch. Only a transaction share that
-/// carries no signature consults the setting; a signed envelope, and every
-/// other schema, is always checked in full.
+/// carries no signature looks up the settings resolved at start-up; a signed
+/// envelope, and every other schema, is always checked in full. The chain id
+/// of the receiving topology is checked again here.
 pub(super) fn unsigned_tx_share_accepted(
     schema: &str,
     has_auth: bool,
     chain_id: &str,
-    setting: &dyn Fn() -> Option<String>,
+    settings: impl FnOnce() -> Option<SendPathSettings>,
 ) -> bool {
-    if has_auth || schema != VALIDATOR_LOOP_TX_SHARE_SCHEMA {
-        return false;
-    }
-    honour_test_switch(
-        TEST_UNSIGNED_TX_SHARE_ENV,
-        setting().as_deref(),
-        chain_id,
-        &UNSIGNED_TX_SHARE_LOGGED,
-    )
-}
-
-pub(super) fn unsigned_tx_share_setting() -> Option<String> {
-    std::env::var(TEST_UNSIGNED_TX_SHARE_ENV).ok()
+    !has_auth
+        && schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
+        && test_chain_id(chain_id)
+        && settings().is_some_and(|settings| settings.unsigned_tx_share)
 }
 
 thread_local! {
