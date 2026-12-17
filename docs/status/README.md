@@ -20,6 +20,7 @@
 | [Live Network Performance](live-network-performance-20261215.md) | Agreement across six validators, empty round timings and block intervals on 15 December 2026 |
 | [Normal Payment Forwarding](normal-payment-forwarding-20261217.md) | Proposer selection and forwarding times on six rented validators, 17 December 2026 |
 | [Payment Confirmation Times](feature-payments-20261216.md) | Normal and FastPay payments on the public test network and on one server, 16 December 2026 |
+| [Payment Times on 17 December](feature-payments-20261217.md) | Live payment times against the targets and FastPay on six rented validators, 17 December 2026 |
 | [Dated handoffs](../handoffs/index.md) | Index reviewed 2026-11-30; this directory also retains the [26 November](handoff-2026-11-26.md), [25 November](handoff-2026-11-25.md), [24 November](handoff-2026-11-24.md) and [23 November](handoff-2026-11-23.md) operating records. Use the current pages above for the latest fleet read. |
 
 ## Everything else
