@@ -559,15 +559,15 @@ class FastpayCertificateOutbox {
     }
     let body = this.snapshot();
     let keptBeforeEviction = null;
-    // A new pending record is admitted under the WAL form's reservation, applied to every record here: each keeps
-    // room for the whole fleet's receipts and their quorum copy in its terminal record. Work already admitted may
+    // A new pending record is admitted only if every pending record keeps, on top of its present size, room for the
+    // whole fleet's receipts and their quorum copy in its terminal record. Work already admitted may
     // always evict finished records.
     if (!this.wal && event?.op === 'enqueue') {
       let pendingBytes = 128;
       for (const item of this.records.values()) {
         const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
         const certBytes = Buffer.byteLength(String(item.request?.params?.cert_json ?? ''));
-        pendingBytes += Math.max(actual, 4 * certBytes + 4096) + 4096;
+        pendingBytes += actual + 4 * certBytes + 8192;
       }
       if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
     }
