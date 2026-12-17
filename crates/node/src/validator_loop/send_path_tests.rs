@@ -137,13 +137,23 @@ fn serve_one_envelope(
         ..ValidatorLoopAck::default()
     };
     let reply = serde_json::to_string(&ack).map_err(|error| error.to_string())?;
-    stream.set_nonblocking(false).map_err(text)?;
-    stream
-        .set_write_timeout(Some(remaining().max(Duration::from_millis(1))))
-        .map_err(text)?;
-    stream
-        .write_all(format!("{reply}\n").as_bytes())
-        .map_err(text)?;
+    // The socket stays non-blocking: every write attempt is made only while
+    // the absolute deadline of the exchange has not passed.
+    let reply = format!("{reply}\n").into_bytes();
+    let mut written = 0;
+    while written < reply.len() {
+        if remaining().is_zero() {
+            return Err("the answer was not written by the deadline".to_string());
+        }
+        match stream.write(&reply[written..]) {
+            Ok(0) => return Err("the sender closed before the answer".to_string()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(text(error)),
+        }
+    }
     Ok(line)
 }
 
