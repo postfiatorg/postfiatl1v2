@@ -158,6 +158,16 @@ function testFinishedRecordsNeverFillTheFile() {
   const ids = reopened.completed().map(r => r.certificate_id);
   assert.ok(ids.includes('big-7') && !ids.includes('big-0'), 'the newest finished record stays and the oldest goes');
   assert.deepStrictEqual(reopened.pending(), []);
+
+  // Pending records are admitted only while each keeps room for its receipts: 600 KiB apiece on top of its size.
+  const busy = new FastpayCertificateOutbox(path.join(dir, 'busy.json'));
+  let admitted = 0;
+  assert.throws(() => {
+    for (; admitted < 64; admitted += 1) {
+      busy.enqueue({ certificate_id: 'p-' + admitted, method: 'owned_apply', request: { method: 'owned_apply', params: { cert_json: '{"n":' + admitted + '}' } }, created_at_ms: admitted + 1 });
+    }
+  }, /pending byte budget exhausted/);
+  assert.ok(admitted >= 20 && admitted <= 28, 'about 27 small pending records fit the reservation, got ' + admitted);
 }
 testFinishedRecordsNeverFillTheFile();
 
