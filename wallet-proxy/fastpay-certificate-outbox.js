@@ -559,10 +559,11 @@ class FastpayCertificateOutbox {
     }
     let body = this.snapshot();
     let keptBeforeEviction = null;
-    // Pending records need room to take their terminal result, so eviction only helps while they use at most half
-    // the file. Beyond that the write is refused, as it was before.
-    const pendingFits = () => Buffer.byteLength(JSON.stringify([...this.records.values()])) <= MAX_OUTBOX_BYTES / 2;
-    if (!this.wal && Buffer.byteLength(body) > MAX_OUTBOX_BYTES && pendingFits()) {
+    // A new pending record is admitted only while pending records use at most half the file, so each keeps room to
+    // take its acknowledgements and terminal result. Work already admitted may always evict finished records.
+    const admissionRefused = () => event?.op === 'enqueue'
+      && Buffer.byteLength(JSON.stringify([...this.records.values()])) > MAX_OUTBOX_BYTES / 2;
+    if (!this.wal && Buffer.byteLength(body) > MAX_OUTBOX_BYTES && !admissionRefused()) {
       // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
       // limit is reached long before the record cap; drop the oldest finished ones, never a pending one.
       const kept = new Map(this.completedRecords);
@@ -592,10 +593,10 @@ class FastpayCertificateOutbox {
       fd = undefined;
       fs.renameSync(temp, this.filePath);
     } catch (error) {
+      // The file still holds the evicted records, so memory must too, whatever the cleanup below does.
+      if (keptBeforeEviction) this.completedRecords = keptBeforeEviction;
       if (fd !== undefined) fs.closeSync(fd);
       fs.rmSync(temp, { force: true });
-      // The file still holds the evicted records, so memory must too.
-      if (keptBeforeEviction) this.completedRecords = keptBeforeEviction;
       throw error;
     }
     try { syncDirectory(parent); }
