@@ -68,9 +68,21 @@ def cost(machine_count, price, seconds):
     return machine_count * price * seconds // 3600
 
 
+def fallback_layout(count, plan):
+    """The layout the rig rents if the provider refuses the full one, or None."""
+    return machine_layout(FALLBACK_VALIDATORS, plan) if count > FALLBACK_VALIDATORS else None
+
+
 def reservation(machine_count, price):
-    """What a run may cost at worst: every machine until the watchdog, plus the clean-up allowance."""
-    return math.ceil(machine_count * price * (WATCHDOG_SECONDS + CLEANUP_SECONDS) / 3600)
+    """What one attempt may cost at worst, counted as settlement bills it: every machine
+    for each started hour until the watchdog plus the clean-up allowance (five hours)."""
+    return machine_count * price * billed_hours(0, WATCHDOG_SECONDS + CLEANUP_SECONDS)
+
+
+def run_reservation(count, plan, price):
+    """The full attempt and, where one is possible, the fallback attempt after it."""
+    fallback = fallback_layout(count, plan)
+    return reservation(len(machine_layout(count, plan)) + (len(fallback) if fallback else 0), price)
 
 
 def natural(value):
@@ -91,13 +103,18 @@ def validate(data):
                 or not natural(run.get("reserved")) or not natural(run.get("started_unix"))
                 or not isinstance(run.get("settled"), bool)):
             raise bad("run entry")
+    known_runs = {run["run_id"] for run in runs}
     for machine in machines:
         if (not isinstance(machine, dict) or not isinstance(machine.get("run_id"), str)
                 or not isinstance(machine.get("label"), str) or not natural(machine.get("price"))
-                or not natural(machine.get("intent_unix"))
+                or machine["price"] == 0 or not natural(machine.get("intent_unix"))
                 or not (machine.get("id") is None or isinstance(machine["id"], str))
                 or not (machine.get("gone_unix") is None or natural(machine["gone_unix"]))):
             raise bad("machine entry")
+        if machine["gone_unix"] is not None and machine["gone_unix"] < machine["intent_unix"]:
+            raise bad("a machine ends before it starts")
+        if machine["run_id"] not in known_runs:
+            raise bad("a machine of an unknown run")
     ids = [machine["id"] for machine in machines if machine["id"] is not None]
     labels = [machine["label"] for machine in machines]
     run_ids = [run["run_id"] for run in runs]
@@ -114,8 +131,14 @@ class Ledger:
 
     @classmethod
     def create(cls, home):
+        """Write the empty ledger. Refused when any earlier run or ledger file is there:
+        a new ledger must never hide what was already spent."""
         book = cls(home)
         Path(home).mkdir(parents=True, exist_ok=True, mode=0o700)
+        earlier = [Path(home) / name for name in ("runs", "results")]
+        if any(folder.exists() and any(folder.iterdir()) for folder in earlier) \
+                or book.path.with_suffix(".tmp").exists():
+            raise RigError("earlier run records exist; the ledger must be repaired by hand, not replaced")
         try:
             with open(book.path, "x") as handle:
                 handle.write(json.dumps({"schema": SCHEMA, "runs": [], "machines": []}, indent=2) + "\n")
@@ -196,20 +219,36 @@ class Ledger:
     def gone(self, run_id, now=None):
         """Only after the account was verified clean: this run's machines so far are gone."""
         data = self.load()
-        for machine in data["machines"]:
-            if machine["run_id"] == run_id and machine["gone_unix"] is None:
-                machine["gone_unix"] = int(time.time() if now is None else now)
-        self.save(data)
-
-    def settle_all(self, now=None):
-        """Only after the account was verified clean: every open machine is gone and
-        every run costs what it cost."""
-        data = self.load()
         now = int(time.time() if now is None else now)
         for machine in data["machines"]:
-            if machine["gone_unix"] is None:
-                machine["gone_unix"] = now
+            if machine["run_id"] == run_id and machine["gone_unix"] is None:
+                machine["gone_unix"] = max(now, machine["intent_unix"])
+        self.save(data)
+
+    def settle_all(self, unresolved=(), now=None):
+        """Only after the account was verified clean: every open machine is gone and every
+        run costs what it cost. A machine whose id is `unresolved` stays open, and so
+        does its run."""
+        data = self.load()
+        now = int(time.time() if now is None else now)
+        open_runs = set()
+        for machine in data["machines"]:
+            if machine["id"] in unresolved:
+                open_runs.add(machine["run_id"])
+            elif machine["gone_unix"] is None:
+                machine["gone_unix"] = max(now, machine["intent_unix"])
         for run in data["runs"]:
-            run["settled"] = True
+            run["settled"] = run["run_id"] not in open_runs
         self.save(data)
         return self.committed(data, now)
+
+    def run_cost(self, run_id, now=None):
+        now = int(time.time() if now is None else now)
+        return sum(self.machine_cost(m, now) for m in self.load()["machines"] if m["run_id"] == run_id)
+
+    def reserved(self, run_id):
+        return sum(run["reserved"] for run in self.load()["runs"] if run["run_id"] == run_id)
+
+    def unconfirmed(self):
+        """Machines asked for whose creation was never confirmed and that are not closed."""
+        return [m for m in self.load()["machines"] if m["id"] is None and m["gone_unix"] is None]

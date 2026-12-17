@@ -42,7 +42,17 @@ class Refused(RigError):
 
 
 class Uncertain(RigError):
-    """A reply was malformed or incomplete. Nothing may be concluded from it."""
+    """A reply was malformed, incomplete or never came. Nothing may be concluded from it."""
+
+
+class Untagged(Uncertain):
+    """A machine was created, but its reply does not show the rig's tags. It is not
+    provably the rig's, so the rig never deletes it; its id is kept until it is gone."""
+
+    def __init__(self, instance_id):
+        super().__init__(f"machine {sanitise(instance_id)} was created without the rig's tags; "
+                         "the rig will not delete it: remove it by hand")
+        self.instance_id = instance_id
 
 
 def run_tag(run_id):
@@ -141,8 +151,12 @@ class Vultr:
         if missing_ok and status == 404:
             return None
         if not isinstance(status, int) or status >= 300 or status < 200:
-            detail = reply.get("error", "") if isinstance(reply, dict) else ""
-            raise Refused(status, sanitise(detail, self._key))
+            detail = sanitise(reply.get("error", "") if isinstance(reply, dict) else "", self._key)
+            # Only a plain client error is a definite "no". A server error, a timeout
+            # status or a rate limit leaves it unknown whether the request took effect.
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 425, 429):
+                raise Refused(status, detail)
+            raise Uncertain(f"the provider answered {sanitise(status)}; the outcome is unknown: {detail}")
         if reply is not None and not isinstance(reply, dict):
             raise Uncertain("a reply from the provider is not an object")
         return reply or {}
@@ -176,14 +190,17 @@ class Vultr:
         raise Uncertain(f"the {field} listing does not end")
 
     def inventory(self):
-        """Every machine of the account, unfiltered, each record checked."""
-        return [checked_instance(record) for record in self._pages("/instances", "instances")]
+        """Every machine of the account, unfiltered, each record checked. A machine
+        listed twice makes the listing Uncertain."""
+        records = [checked_instance(record) for record in self._pages("/instances", "instances")]
+        if len({record["id"] for record in records}) != len(records):
+            raise Uncertain("the machine listing names a machine twice")
+        return records
 
     def rig_instances(self):
-        """Candidates for deletion: the listing filtered by the rig tag at the provider,
-        then by the exact tag rule here. Proof that none is left needs `inventory`."""
-        listed = self._pages("/instances", "instances", {"tag": TAG})
-        return [instance for instance in map(checked_instance, listed) if owner_run(instance)]
+        """The rig's machines: the full inventory, matched here by the exact tag rule.
+        The provider's own tag filter is not relied on."""
+        return [instance for instance in self.inventory() if owner_run(instance)]
 
     def instance(self, instance_id):
         """One machine by id, or None when the provider no longer has it."""
@@ -205,9 +222,7 @@ class Vultr:
         if not isinstance(made, dict) or not isinstance(made.get("id"), str) or not made["id"]:
             raise Uncertain("the create reply names no machine; check the account by hand")
         if owner_run(made) != run_id:
-            # It exists but is not provably ours, so the rig will never delete it.
-            raise Uncertain(f"machine {sanitise(made['id'])} was created without the rig's tags; "
-                            "the rig will not delete it: remove it by hand")
+            raise Untagged(made["id"])
         return made
 
     def delete_instance(self, instance_id, run_id=None):
@@ -260,3 +275,22 @@ class Vultr:
             raise RigError("the access key under the recorded id has changed; not removed")
         self._call("DELETE", path)
         return True
+
+
+class Guard:
+    """Proof, asked for again before every connection, that an address still belongs to
+    the machine the run recorded: same id, exactly this run's tags, same address."""
+
+    def __init__(self, client, run):
+        self._client, self._run = client, run
+
+    def __call__(self, address):
+        machines = [m for m in self._run.get("machines") or [] if m.get("address") == address]
+        if len(machines) != 1 or not isinstance(machines[0].get("id"), str):
+            raise RigError("that address is not one machine of this run; nothing was contacted")
+        current = self._client.instance(machines[0]["id"])
+        if (current is None or owner_run(current) != self._run["run_id"]
+                or current.get("main_ip") != address):
+            raise RigError(f"{sanitise(machines[0].get('name'))} no longer matches the provider's record; "
+                           "nothing was contacted. Run cloud sweep")
+        return address

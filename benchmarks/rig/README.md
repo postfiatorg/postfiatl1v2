@@ -46,7 +46,9 @@ and an RPC service for each validator, plus the wallet proxy. All listen on
 under `--dir` (default: a new folder under `/tmp`), apart from one small
 file that keeps two networks off the same ports
 (`~/.local/state/perf-rig/local-ports.json`). It then funds seven pairs of
-fresh test wallets from the genesis account.
+fresh test wallets from the genesis account. Each validator admits 16
+submissions a minute from one address, so the funding is spread over the
+validators and kept to eight a minute each.
 
 `run` runs, through `benchmarks/feature-payments/run`:
 
@@ -54,7 +56,7 @@ fresh test wallets from the genesis account.
 | --- | --- |
 | `payments` | `--count` normal payments and `--count` FastPay payments, one at a time |
 | `five-at-once` | `--count` normal payments over five lanes that run together, one wallet pair each |
-| `empty-rounds` | `--count` empty blocks on the idle chain, with the same phase split as a payment round |
+| `empty-rounds` | `--count` empty blocks on the idle chain, with the same phase split as a payment round. Only distinct rounds with a logged round time count; fewer than `--count` is a failure |
 
 `--count` must be at least 1. The benchmark sends the same number of
 payments in every deposit-and-withdrawal cycle, so the rig uses the largest
@@ -67,7 +69,10 @@ in the same folder, up to three times; that is how the benchmark resumes.
 fails makes `run` exit non-zero.
 
 `down` stops the recorded process group and deletes `<dir>/private`. It
-never looks a process up by name. It refuses a state file that is not for
+never looks a process up by name. Each process is signalled through a
+pidfd opened for it, after checking it is the same process and still in the
+group; a process for which no pidfd can be opened is skipped and reported,
+and `down` then exits non-zero. It refuses a state file that is not for
 that folder, names a chain without the `local-` prefix, or holds a process
 record without a start time. The folder and its results stay.
 
@@ -86,14 +91,16 @@ next empty one, 60 s later. So after each FastPay step finishes, the rig has
 a third wallet send one normal payment, which makes a block at once. The
 nudge starts after the measured clock of that step has stopped; its own
 round can still be running when the next step starts. `meta.json` records
-`block_nudge` with the number sent. The empty-rounds series still takes one
+`block_nudge` with the nudges attempted and those that succeeded. If the
+first nudge fails the series is not started. The empty-rounds series still takes one
 heartbeat per round.
 
 ### Private material
 
 Validator, council, faucet and wallet keys and the proxy token are written
 under `<dir>/private` only. `down` deletes that folder whether or not the
-stop succeeded, and a failed `up` deletes it too. A result folder holds no
+stop succeeded, and a failed `up` deletes it too. If it cannot be deleted
+the command says so and exits non-zero. A result folder holds no
 private key.
 
 ## Rented machines
@@ -132,40 +139,63 @@ one folder per run.
 
 **One operator, one command.** Every cloud command takes one exclusive lock
 for its whole run and refuses to start while another holds it. The watchdog
-is the one exception: after waiting a minute for the lock it sweeps anyway.
+is the one exception. It first writes a mark that retires its run; `cloud
+up` checks that mark and the run's deadline immediately before every
+request for a machine and stops if either says stop. If the watchdog cannot
+get the lock within a minute it deletes machines only: it settles nothing,
+removes no credential and marks nothing clean, and it comes back until it
+can finish under the lock.
 
 **Which machines are the rig's.** A machine is the rig's only if its `tags`
 are a list of exactly two strings, `perf-rig` and one `perf-rig-run-<id>`.
 A label, a similar tag, a third tag or a tag of another type does not
 count. The create reply must carry both tags, or the run stops; such a
 machine is not provably the rig's, so the rig will not delete it and says
-so. Immediately before each delete the rig fetches that machine again by id
-and re-checks its tags. The rig has no request that stops, restarts or
-changes a machine. `cloud run` checks each recorded machine with the
-provider (id, run tag, address) before it opens any connection.
+so. Its id is kept on record: its cost stays open in the ledger, the
+watchdog stays and every sweep exits non-zero, loudly, until a lookup by
+that id shows it gone. Immediately before each delete the rig fetches that
+machine again by id and re-checks its tags. The rig has no request that
+stops, restarts or changes a machine. Machines to delete are found in the
+full account listing by the tag rule above; the provider's own tag filter
+is not relied on. Immediately before every SSH command, file copy and
+forwarded port, and before the clients' tunnel to the proxy host is set up,
+the rig asks the provider again that the address still belongs to the
+recorded machine: same id, exactly this run's tags, same address.
 
-**The watchdog.** `cloud up` creates a systemd user timer,
-`perf-rig-watchdog-<run>`, and checks that it is active before it reserves
-money or asks for a machine. If the timer cannot be created, nothing is
-rented. Four hours later the timer runs a sweep that keeps trying, with
-growing pauses, until the account is verified clean. It works with a
-missing or damaged ledger and survives any error. It gets the provider key
-from a file readable only by the owner, which is deleted once the run is
-verified clean. A normal sweep stops a run's timer only after verifying the
-account clean.
+**The watchdog.** `cloud up` checks that user lingering is on, creates a
+systemd user timer, `perf-rig-watchdog-<run>`, for an absolute UTC moment
+four hours ahead, and checks that it is active before it reserves money or
+asks for a machine. If any of that fails, nothing is rented. When it fires
+it runs a sweep that keeps trying, with growing pauses, and survives any
+error. It deletes machines even with a missing or damaged ledger or run
+record, but it does not call that finished: it stops only after a sweep
+that ended with exit code 0, so with a damaged ledger it keeps running
+until an operator repairs the ledger and runs `cloud sweep`. It gets the
+provider key from a file readable only by the owner. It finishes its own
+run only and leaves another run's files and timer alone. A normal sweep
+stops a run's timer, and then removes its key file, only after verifying
+the account clean.
 
 **What "clean" means.** A sweep deletes the rig's machines and then reads
 the full, unfiltered list of the account. It reports clean only when that
 list is complete (every page, no repeated page, the count the provider
 states), every record is well formed, and none is a rig machine. Anything
-else is a non-zero exit, and the watchdog stays.
+else, a machine listed twice included, is a non-zero exit, and the
+watchdog stays. Only a plain client-error answer to a create request counts
+as a refusal. After a timeout, a server error, a rate limit or a malformed
+reply the outcome is unknown: the request stays in the ledger, the fallback
+is not tried, and the sweep does not finish until three further listings,
+a minute apart, were all clean.
 
-**Money.** `cloud ledger-init` writes the empty ledger once. `cloud up`
-refuses when the ledger is missing or fails its checks. Money is counted in
-whole millionths of a dollar. Before the first machine is asked for, the
-run's worst case is reserved: every machine for four hours plus thirty
-minutes of clean-up. A run is refused when the total committed plus that
-reservation would pass 150 dollars. `--cap` can lower the figure and cannot
+**Money.** `cloud ledger-init` writes the empty ledger once, and refuses
+when run records or results already exist. `cloud up` refuses when the
+ledger is missing or fails its checks. Money is counted in whole millionths
+of a dollar. Before the first machine is asked for, the run's worst case is
+reserved as it would be billed: five started hours (four to the watchdog
+plus the clean-up) for every machine of the full layout and, where a
+fallback is possible, of the 13-validator layout too. A run is refused when
+the total committed plus that reservation would pass 150 dollars; the money
+is checked again before a fallback starts. `--cap` can lower the figure and cannot
 raise it. Each machine is written to the ledger before the request for it
 is sent, billed from that moment by started hour, and closed only after a
 sweep has verified the account clean.
@@ -199,6 +229,10 @@ each machine before it goes on.
 **Private material.** Keys for each build are staged in the run's state
 folder, never in the result folder, and deleted when that build ends. A
 verified sweep deletes the run's SSH keys, key file and staging folder.
+Deletion is checked: what could not be deleted is named, the command exits
+non-zero, the run stays open and the next sweep tries again. A failure to
+remove the access key at the provider does not hold back the local
+deletion.
 The proxy host and the clients receive a fixed list of files: the proxy's
 own modules and installed packages, the wallet's two WASM files and the
 payment benchmark.
@@ -209,6 +243,8 @@ No machine has been rented and no SSH step has run against a real host.
 The provider is a fake in the tests. The first rental should check these
 assumptions, starting with `--validators 6`:
 
+- user lingering is on for the operator (`loginctl show-user`), and a
+  transient `--on-calendar` timer fires at the stated UTC moment;
 - machine, image and plan listings carry `meta.total` and
   `meta.links.next`; without them every listing is treated as uncertain;
 - listing machines accepts a `tag` filter and 500 to a page;

@@ -34,7 +34,7 @@ def start_group():
     of its own session.
     """
     holder = subprocess.Popen(
-        [sys.executable, "-c", HOLDER], process_group=0,
+        [sys.executable, "-c", HOLDER], process_group=0, env=network.safe_env(),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     return {"pgid": holder.pid, "holder_pid": holder.pid, "holder_start": start_time(holder.pid)}
@@ -66,39 +66,58 @@ def alive(record):
     return start_time(record["pid"]) == record["start"]
 
 
-def send(record, signum):
-    """Signal exactly the recorded process. A pidfd pins the process, so a PID
-    reused between the check and the signal cannot be hit."""
+def process_group(pid):
+    """The process group of a PID as /proc reports it, or None when it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return int(stat.rsplit(")", 1)[1].split()[2])
+
+
+def send(record, signum, group=None):
+    """Signal exactly the recorded process, through a pidfd.
+
+    The pidfd is opened first and pins the process; its start tick (and, when
+    `group` is given, its process group) is checked after that, so a PID reused
+    in between cannot be hit. There is no signalling by number: if a pidfd
+    cannot be had, nothing is sent and the caller is told.
+
+    Returns "sent", "gone", or "skipped".
+    """
     checked(record)
     try:
         handle = os.pidfd_open(record["pid"])
+    except ProcessLookupError:
+        return "gone"
     except (AttributeError, OSError):
-        handle = None
+        return "skipped"
     try:
         if start_time(record["pid"]) != record["start"]:
-            return False
-        if handle is not None:
-            signal.pidfd_send_signal(handle, signum)
-        else:
-            os.kill(record["pid"], signum)
-        return True
+            return "gone"
+        if group is not None and process_group(record["pid"]) != group:
+            return "gone"
+        signal.pidfd_send_signal(handle, signum)
+        return "sent"
     except ProcessLookupError:
-        return False
+        return "gone"
     finally:
-        if handle is not None:
-            os.close(handle)
+        os.close(handle)
 
 
 def stop_one(record, seconds=20):
-    """Stop one recorded service, checking it is still the process the rig started."""
-    if not send(record, signal.SIGTERM):
-        return
+    """Stop one recorded service, checking it is still the process the rig started.
+    Returns False when it could not be signalled and may still run."""
+    outcome = send(record, signal.SIGTERM)
+    if outcome != "sent":
+        return outcome == "gone"
     deadline = time.monotonic() + seconds
     while alive(record) and time.monotonic() < deadline:
         reap(record["pid"])
         time.sleep(0.1)
-    if send(record, signal.SIGKILL):
+    if send(record, signal.SIGKILL) == "sent":
         reap(record["pid"])
+    return True
 
 
 def reap(pid):
@@ -130,40 +149,51 @@ def checked_group(group):
     return group
 
 
-def stop_group(group, seconds=30):
-    """Stop the recorded group, and only it. Returns how many processes were signalled.
+def stop_group(group, seconds=30, report=print):
+    """Stop the recorded group, and only it. Returns (processes signalled, PIDs skipped).
 
-    The group is signalled only while its recorded holder is alive, is the
-    process the rig started, and still leads that group.
+    The group is touched only while its recorded holder is alive, is the process
+    the rig started, and still leads that group. Each member is signalled through
+    its own pidfd, after checking it is the same process and still in the group.
+    A member whose pidfd cannot be opened is skipped and reported.
     """
     pgid = checked_group(group)["pgid"]
     holder = {"pid": group["holder_pid"], "start": group["holder_start"]}
     if not alive(holder):
         if group_members(pgid):
             raise RigError("the recorded group leader is gone; refusing to signal its group id")
-        return 0
-    if os.getpgid(group["holder_pid"]) != pgid:
+        return 0, []
+    if process_group(group["holder_pid"]) != pgid:
         raise RigError("the recorded holder no longer leads the recorded group")
-    members = group_members(pgid)
-    # Stop the others first: while the holder lives, the group id cannot pass to a stranger.
-    for sig, wait in ((signal.SIGTERM, seconds), (signal.SIGKILL, 10)):
-        for pid in group_members(pgid):
-            if pid != group["holder_pid"]:
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
+    signalled, skipped = set(), set()
+
+    def others():
+        return [pid for pid in group_members(pgid) if pid != group["holder_pid"]]
+
+    # The holder goes last: while it lives, the group id cannot pass to a stranger.
+    for signum, wait in ((signal.SIGTERM, seconds), (signal.SIGKILL, 10)):
+        for pid in others():
+            start = start_time(pid)
+            if start is None:
+                continue
+            outcome = send({"pid": pid, "start": start}, signum, group=pgid)
+            if outcome == "sent":
+                signalled.add(pid)
+            elif outcome == "skipped":
+                skipped.add(pid)
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            for pid in members:
+        while others() and time.monotonic() < deadline:
+            for pid in signalled:
                 reap(pid)
-            if group_members(pgid) == [group["holder_pid"]]:
-                break
             time.sleep(0.2)
-        if group_members(pgid) == [group["holder_pid"]]:
+        if not others():
             break
+    left = sorted(set(others()) | (skipped & set(group_members(pgid))))
+    if left:
+        report(f"rig: could not stop processes {left} of group {pgid}; they may still run")
+        return len(signalled), left
     stop_one(holder, seconds=5)
-    return len(members)
+    return len(signalled) + 1, []
 
 
 def reserve_ports(count, group, registry=PORT_REGISTRY, probe=network.loopback_port_free):

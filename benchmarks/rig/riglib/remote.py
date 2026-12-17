@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import machine as machine_facts
-from . import network, series, timeline, wallets
+from . import network, series, timeline, vultr, wallets
 from .network import REPO, RigError, Layout, safe_env
 
 REMOTE = "/opt/perf-rig"
@@ -62,8 +62,11 @@ class Ssh:
     file; after that a changed key is refused.
     """
 
-    def __init__(self, folder, key_name="id_ed25519"):
-        self.key = Path(folder) / key_name
+    def __init__(self, folder, guard):
+        """`guard(address)` is called immediately before every connection. It must
+        raise unless that address is still the recorded machine of this run."""
+        self.guard = guard
+        self.key = Path(folder) / "id_ed25519"
         self.options = [
             "-F", "/dev/null", "-i", str(self.key), "-o", "IdentitiesOnly=yes",
             "-o", f"UserKnownHostsFile={Path(folder) / 'known_hosts'}",
@@ -74,6 +77,7 @@ class Ssh:
     def run(self, address, script, timeout=900, check=True):
         """Run a script, given on standard input, on one machine. With `check`, a
         non-zero exit is an error; without it the caller reads `returncode`."""
+        self.guard(address)
         result = subprocess.run(
             ["ssh", *self.options, f"root@{ip_literal(address)}", "bash -seuo pipefail"],
             input=script, capture_output=True, text=True, timeout=timeout, env=safe_env())
@@ -83,6 +87,7 @@ class Ssh:
         return result
 
     def put(self, address, local, remote_path):
+        self.guard(address)
         code = subprocess.run(
             ["scp", "-q", *self.options, str(local), f"root@{ip_literal(address)}:{q(str(remote_path))}"],
             timeout=1800, env=safe_env(), stdin=subprocess.DEVNULL).returncode
@@ -91,6 +96,7 @@ class Ssh:
 
     def get(self, address, remote_path, local):
         Path(local).parent.mkdir(parents=True, exist_ok=True)
+        self.guard(address)
         code = subprocess.run(
             ["scp", "-q", "-r", *self.options, f"root@{ip_literal(address)}:{q(str(remote_path))}", str(local)],
             timeout=1800, env=safe_env(), stdin=subprocess.DEVNULL).returncode
@@ -99,6 +105,7 @@ class Ssh:
 
     def forward(self, address, local_port, target_host, target_port):
         """A local port that reaches `target_host:target_port` from that machine."""
+        self.guard(address)
         return subprocess.Popen(
             ["ssh", *self.options, "-N", "-o", "ExitOnForwardFailure=yes",
              "-L", f"127.0.0.1:{int(local_port)}:{ip_literal(target_host)}:{int(target_port)}",
@@ -184,11 +191,11 @@ def firewall_script(machine, run):
     return "\n".join(lines) + "\n"
 
 
-def prepare_machines(home, run):
+def prepare_machines(home, run, client):
     """After `cloud up`: reach every machine, close it, check it is still reachable,
     and install what the proxy host and the clients run. No service starts before this."""
     folder = home.run_dir(run["run_id"])
-    ssh = Ssh(folder)
+    ssh = Ssh(folder, vultr.Guard(client, run))
     machines = run["machines"]
 
     def reach(m):
@@ -253,10 +260,10 @@ def round_trips(ssh, run):
 class Deployment:
     """One build installed on the run's machines as a fresh chain with its own name."""
 
-    def __init__(self, args, home, run, build, index):
+    def __init__(self, args, home, run, build, index, client):
         folder = home.run_dir(run["run_id"])
         self.args, self.run = args, run
-        self.ssh = Ssh(folder)
+        self.ssh = Ssh(folder, vultr.Guard(client, run))
         self.tools = network.Tools(Path(build) / "postfiat-node", Path(build) / "postfiat-root-account",
                                    args.genesis_tool)
         self.digest = machine_facts.sha256(self.tools.node)
@@ -355,6 +362,8 @@ class Deployment:
                   "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
                   "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:{PROXY_PORT}", f"root@{ip_literal(address)}"]
         for client in self.clients.values():
+            # The tunnel is a connection from the client to the proxy host: check both ends now.
+            self.ssh.guard(address)
             self.ssh.run(client["address"], STOP_UNITS + f"rm -rf {REMOTE}/wallets {REMOTE}/client-logs\n"
                          f"mkdir -p -m 700 {REMOTE}/wallets {REMOTE}/client-logs\n"
                          + unit("tunnel", tunnel, log_dir=f"{REMOTE}/client-logs") + "\n")
@@ -426,7 +435,13 @@ class Deployment:
             except subprocess.TimeoutExpired:
                 self.forwarder.kill()
             self.forwarder = None
-        shutil.rmtree(self.stage, ignore_errors=True)
+        if self.stage.exists():
+            try:
+                shutil.rmtree(self.stage)
+            except OSError:
+                pass
+        if self.stage.exists():
+            raise RigError(f"staged keys could not be deleted: {self.stage}. Delete that folder by hand")
 
 
 class RemoteRunner:
@@ -483,7 +498,7 @@ def check_schedule(builds, args, run, now=None):
     return need
 
 
-def run_builds(args, home, run):
+def run_builds(args, home, run, client):
     """`cloud run --builds A,B,A`: each build in turn on the same machines, the series for each."""
     series.check_count(args.count)
     builds = [build for build in args.builds.split(",") if build]
@@ -495,7 +510,7 @@ def run_builds(args, home, run):
     (root / "round-trips.json").write_text(json.dumps(run.get("round_trips_ms", {}), indent=2) + "\n")
     failed = False
     for index, build in enumerate(builds):
-        deployment = Deployment(args, home, run, build, index)
+        deployment = Deployment(args, home, run, build, index, client)
         label = f"{deployment.execution}-{Path(build).resolve().name}"
         result = root / label
         result.mkdir()
@@ -515,7 +530,7 @@ def run_builds(args, home, run):
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert},
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
             "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
-            "block_nudge": {"used": True, "payments": 0, "note": series.NUDGE_NOTE},
+            "block_nudge": {"used": True, "attempted": 0, "succeeded": 0, "note": series.NUDGE_NOTE},
         }
 
         def save():
@@ -535,7 +550,8 @@ def run_builds(args, home, run):
                 facts["outcome"][name], facts["attempts"][name], nudges = series.run_payments(
                     runner, deployment.remote_pair(pair), deployment.remote_pair(nudge), meta,
                     result / name, args.count, args.gap_ms, args.cert, poll=3.0)
-                facts["block_nudge"]["payments"] += nudges
+                for kind in ("attempted", "succeeded"):
+                    facts["block_nudge"][kind] += nudges[kind]
                 save()
             say(f"{label}: five-at-once from the near client")
             facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(

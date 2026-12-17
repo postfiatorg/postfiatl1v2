@@ -72,7 +72,15 @@ def build_commit():
 
 
 def remove_private(root):
-    shutil.rmtree(Path(root) / "private", ignore_errors=True)
+    """Delete every private key and the proxy token, and prove they are gone."""
+    private = Path(root) / "private"
+    if private.exists():
+        try:
+            shutil.rmtree(private)
+        except OSError:
+            pass
+    if private.exists():
+        raise RigError(f"private keys could not be deleted: {private}. Delete that folder by hand")
 
 
 def up(args):
@@ -207,7 +215,8 @@ def up(args):
         log(f"wallet proxy at {state['proxy_url']}")
 
         folder = root / "private" / "wallets"
-        faucet = wallets.Faucet(tools, chain, chain["faucet_root"], first_rpc, folder / "faucet-work")
+        faucet = wallets.Faucet(tools, chain, chain["faucet_root"], list(fleet.values()),
+                                folder / "faucet-work")
         faucet.appoint()
         pairs = wallets.create_pairs(PAIRS, lambda name: wallets.create_pair(tools, chain, folder, name))
         for lane, pair in enumerate(pairs):
@@ -232,12 +241,12 @@ def down(args):
     state = read_state(args.dir)
     root = Path(state["root"])
     try:
-        stopped = procs.stop_group(state["group"])
+        stopped, skipped = procs.stop_group(state["group"])
         for record in state["services"]:
             procs.stop_one(record)  # only reaches a process that left the group
         left = [record["name"] for record in state["services"] if procs.alive(record)]
-        if left:
-            raise RigError(f"still running: {', '.join(left)}")
+        if left or skipped:
+            raise RigError(f"still running: {', '.join(left) or 'processes ' + str(skipped)}")
     finally:
         remove_private(root)  # keys and token go whether or not the stop succeeded
     state["stopped"] = True
@@ -320,7 +329,7 @@ def run(args):
     log(f"payments: {args.count} normal and {args.count} FastPay, one at a time, with block nudges")
     facts["outcome"]["payments"], facts["attempts"]["payments"], nudges = series.run_payments(
         runner, pairs[0], pairs[-1], meta, result / "payments", args.count, args.gap_ms, args.cert)
-    facts["block_nudge"] = {"used": True, "payments": nudges, "note": series.NUDGE_NOTE}
+    facts["block_nudge"] = {"used": True, **nudges, "note": series.NUDGE_NOTE}
     save()
     log(f"five-at-once: {args.count} normal payments over five lanes")
     facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(

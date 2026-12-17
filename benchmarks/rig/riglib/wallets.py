@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 
 from .network import RigError, loopback_port_free, rpc_call, run_tool, wait_for
 
 LOCK_PORTS = range(20000, 23000)
+# The node admits 16 submissions a minute from one address per validator. The faucet
+# keeps to half of that, so the series that follows is not refused.
+SUBMITS_PER_WINDOW = 8
+SUBMIT_WINDOW_SECONDS = 65
 
 ADDRESS_NAMESPACE = "postfiat.address.v1"
 EVERYDAY_SCHEME = "ML-DSA-87"
@@ -65,8 +70,16 @@ def create_pairs(count, make, usable=usable_lock_port, attempts=400):
 class Faucet:
     """The genesis account. It appoints an everyday key once, then pays out."""
 
-    def __init__(self, tools, chain, root_backup, rpc, work):
-        self.tools, self.chain, self.rpc = tools, chain, rpc
+    def __init__(self, tools, chain, root_backup, rpc, work, clock=time.monotonic, sleep=time.sleep):
+        """`rpc` is one (host, port) or a list of them. Submissions are spread over the
+        list and paced, because each validator admits only 16 submissions a minute
+        from one address and the series that follows shares that allowance."""
+        self.tools, self.chain = tools, chain
+        self.rpcs = [tuple(rpc)] if isinstance(rpc[0], str) else [tuple(entry) for entry in rpc]
+        self.rpc = self.rpcs[0]
+        self.sent = {entry: [] for entry in self.rpcs}
+        self.clock, self.sleep = clock, sleep
+        self.applied = lambda: True  # whether the chosen validator shows the last transaction
         self.root = Path(root_backup)
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
@@ -75,6 +88,19 @@ class Faucet:
 
     def call(self, method, params=None, timeout=240):
         return rpc_call(*self.rpc, method, params, timeout=timeout)
+
+    def next_endpoint(self):
+        """Choose the validator for the next submission: the one used least in the last
+        window. If every one is at the rig's own limit, wait for the window to move."""
+        while True:
+            now = self.clock()
+            for stamps in self.sent.values():
+                stamps[:] = [stamp for stamp in stamps if now - stamp < SUBMIT_WINDOW_SECONDS]
+            self.rpc = min(self.rpcs, key=lambda entry: len(self.sent[entry]))
+            if len(self.sent[self.rpc]) < SUBMITS_PER_WINDOW:
+                self.sent[self.rpc].append(now)
+                return self.rpc
+            self.sleep(1)
 
     def quote(self, method, params):
         """A fee quote. Just after a block the validator may still hold the transaction
@@ -93,6 +119,7 @@ class Faucet:
 
     def appoint(self):
         tools, work = self.tools, self.work
+        self.next_endpoint()
         run_tool([tools.root_account, "everyday", self.everyday, work / "faucet-everyday.public"])
         consent = work / "faucet-consent.json"
         run_tool([tools.root_account, "consent", *domain_args(self.chain), self.address, "0",
@@ -107,8 +134,20 @@ class Faucet:
                   {"signed_asset_transaction_json": signed.read_text()})
         wait_for(lambda: self.account(self.address).get("root_authority", {}).get("epoch") == 1,
                  300, "the faucet's everyday key", poll=1)
+        self.applied = lambda: self.account(self.address).get("root_authority", {}).get("epoch") == 1
+
+    def caught_up(self):
+        """Wait until the chosen validator shows the effect of the faucet's last transaction."""
+        def seen():
+            try:
+                return self.applied()
+            except RigError:
+                return False
+        wait_for(seen, 300, "the validator to apply the faucet's last transaction", poll=0.5)
 
     def pay(self, to, amount):
+        self.next_endpoint()
+        self.caught_up()
         quote = self.quote("transfer_fee_quote", {"from": self.address, "to": to, "amount": amount})
         unsigned = self.work / f"pay-{quote['sequence']}.unsigned.json"
         signed = self.work / f"pay-{quote['sequence']}.signed.json"
@@ -128,3 +167,4 @@ class Faucet:
             except RigError:
                 return False
         wait_for(arrived, 300, f"funds at {to[:10]}", poll=1)
+        self.applied = lambda: self.account(to).get("balance", 0) >= amount

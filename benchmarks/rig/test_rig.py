@@ -132,13 +132,17 @@ class FakeProvider:
 
 
 class FakeSystemd:
-    def __init__(self, works=True):
-        self.works, self.timers, self.stopped = works, {}, []
+    def __init__(self, works=True, linger=True):
+        self.works, self.linger, self.timers, self.stopped = works, linger, {}, []
 
-    def start_timer(self, unit, seconds, env_file, log, command):
+    def lingering(self):
+        return self.linger
+
+    def start_timer(self, unit, deadline_unix, env_file, log, command):
         if not self.works:
             raise RigError("the watchdog timer could not be created")
-        self.timers[unit] = {"seconds": seconds, "env": Path(env_file).read_text(), "command": command}
+        self.timers[unit] = {"deadline": deadline_unix, "env": Path(env_file).read_text(),
+                             "command": command}
 
     def timer_active(self, unit):
         return unit in self.timers
@@ -176,15 +180,23 @@ class CloudCase(unittest.TestCase):
         return cloud.sweep(self.args(), self.home, self.client(provider), self.systemd,
                            sleep=lambda _: None, **more)
 
-    def up(self, provider, prepare=lambda home, run: None, **values):
+    def up(self, provider, prepare=lambda home, run, client: None, **values):
         with mock.patch.object(cloud, "make_keys", lambda folder: PUBLIC_KEY):
             return cloud.up(self.args(**values), self.home, self.client(provider), self.systemd,
                             sleep=lambda _: None, prepare=prepare, key=KEY)
 
     def record_run(self, run_id=RUN, **more):
-        run = {"run_id": run_id, "clean": False, **more}
+        run = {"run_id": run_id, "clean": False, "watchdog_deadline_unix": int(time.time()) + 3600, **more}
         self.home.write_run(run)
         return run
+
+    def booked(self, run_id=RUN, now=None):
+        """A ledger with one open run in it."""
+        book = ledger.Ledger(self.home.path)
+        if not book.path.exists():
+            book = self.ledger()
+        book.reserve(run_id, 1_000_000, ledger.HARD_CAP, now=now)
+        return book
 
 
 class Ownership(CloudCase):
@@ -254,8 +266,8 @@ class Ownership(CloudCase):
         client = self.client(provider)
         record = client.create_ssh_key(f"perf-rig-run-{RUN}", PUBLIC_KEY)
         self.assertEqual(record["fingerprint"], vultr.fingerprint(PUBLIC_KEY))
-        self.record_run(ssh_key=record)
         self.ledger()
+        self.record_run(ssh_key=record)
         self.assertEqual(self.sweep(provider), 0)
         self.assertNotIn(record["id"], provider.keys)
         self.assertIn("mine", provider.keys)  # same name, never recorded by the rig
@@ -274,7 +286,7 @@ class Ownership(CloudCase):
             self.record_run(machines=[{**machines[0], **change}])
             try:
                 cloud.run_series(self.args(), self.home, self.client(provider),
-                                 runner=lambda args, home, run: called.append(change) or 0)
+                                 runner=lambda args, home, run, client: called.append(change) or 0)
             except RigError:
                 pass
         self.assertEqual(called, [{}])
@@ -337,7 +349,7 @@ class Listing(CloudCase):
         with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             client = vultr.Vultr(KEY, api=f"http://127.0.0.1:{server.server_port}/v2")
-            with self.assertRaises(vultr.Refused):
+            with self.assertRaises(RigError):
                 client.instance("abc")
             server.shutdown()
         self.assertEqual([path for path, _ in hits], ["/v2/instances/abc"])
@@ -359,18 +371,34 @@ class Sweep(CloudCase):
         self.ledger()
         self.record_run()
         self.systemd.timers[cloud.unit_name(RUN)] = {}
-        provider = FakeProvider([ours("a")], broken_listing_after=0)
+        provider = FakeProvider([ours("a")], broken_listing_after=1)
         self.assertEqual(self.sweep(provider), 2)
         self.assertEqual(provider.deleted(), ["id-a"])  # the delete went out; the proof did not come back
         self.assertEqual(self.systemd.stopped, [])
         self.assertFalse(self.home.read_run(RUN)["clean"])
         self.assertIn("SWEEP NOT VERIFIED", self.text.getvalue())
 
-    def test_the_final_check_reads_the_unfiltered_account(self):
+    def test_discovery_and_the_final_check_both_read_the_unfiltered_account(self):
         provider = FakeProvider([ours("a")])
+        seen = []
+
+        def spy(method, url, body, key):
+            seen.append(url)
+            return provider(method, url, body, key)
         self.ledger()
-        self.sweep(provider)
-        self.assertGreaterEqual(provider.unfiltered, 1)
+        cloud.sweep(self.args(), self.home, vultr.Vultr(KEY, spy), self.systemd, sleep=lambda _: None)
+        listings = [url for url in seen if url.split("?")[0].endswith("/instances")]
+        self.assertGreaterEqual(len(listings), 2)
+        self.assertFalse([url for url in listings if "tag=" in url])  # the provider's filter is never relied on
+
+    def test_a_machine_listed_twice_is_uncertain(self):
+        twice = [ours("a"), theirs("live", []), ours("a")]
+        reply = {"instances": twice, "meta": {"total": 3, "links": {"next": "", "prev": ""}}}
+        client = vultr.Vultr(KEY, lambda *call: (200, reply))
+        with self.assertRaises(vultr.Uncertain):
+            client.inventory()
+        self.ledger()
+        self.assertEqual(cloud.sweep(self.args(), self.home, client, self.systemd, sleep=lambda _: None), 2)
 
     def test_clean_sweep_removes_the_runs_private_files_and_stops_its_timer(self):
         self.ledger()
@@ -385,6 +413,37 @@ class Sweep(CloudCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["keep.log", "run.json"])
         self.assertEqual(self.systemd.stopped, [cloud.unit_name(RUN)])
         self.assertTrue(self.home.read_run(RUN)["clean"])
+
+    def test_a_failed_provider_key_removal_still_removes_local_keys_and_is_retried(self):
+        self.ledger()
+        record = {"id": "key-9", "fingerprint": vultr.fingerprint(PUBLIC_KEY)}
+        self.record_run(ssh_key=record)
+        folder = self.home.run_dir(RUN)
+        (folder / "id_ed25519").write_text("secret")
+        provider = FakeProvider()
+        provider.keys["key-9"] = {"id": "key-9", "name": "x", "ssh_key": STRANGER_KEY}  # changed under the id
+        self.assertEqual(self.sweep(provider), 1)
+        self.assertFalse((folder / "id_ed25519").exists())      # local key gone all the same
+        run = self.home.read_run(RUN)
+        self.assertFalse(run["clean"])
+        self.assertEqual(run["cleanup_pending"], ["provider access key"])
+        provider.keys["key-9"]["ssh_key"] = PUBLIC_KEY           # the next sweep tries again
+        self.assertEqual(self.sweep(provider), 0)
+        self.assertTrue(self.home.read_run(RUN)["clean"])
+        self.assertNotIn("key-9", provider.keys)
+
+    def test_private_files_that_cannot_be_deleted_are_reported(self):
+        self.ledger()
+        self.record_run()
+        stage = self.home.run_dir(RUN) / "private"
+        stage.mkdir()
+        with mock.patch.object(cloud.shutil, "rmtree", side_effect=OSError("busy")):
+            self.assertEqual(self.sweep(FakeProvider()), 1)
+        run = self.home.read_run(RUN)
+        self.assertEqual((run["clean"], run["cleanup_pending"]), (False, ["local private files"]))
+        self.assertIn("could not delete", self.text.getvalue())
+        self.assertEqual(self.sweep(FakeProvider()), 0)
+        self.assertFalse(stage.exists())
 
     def test_command_line_exit_code(self):
         provider = FakeProvider([ours("a")], stuck={"id-a"})
@@ -418,7 +477,8 @@ class Ledger(CloudCase):
 
     def test_up_refuses_a_damaged_ledger(self):
         book = self.ledger()
-        good = {"schema": ledger.SCHEMA, "runs": [], "machines": []}
+        good = {"schema": ledger.SCHEMA, "machines": [],
+                "runs": [{"run_id": RUN, "reserved": 1, "started_unix": 1, "settled": True}]}
         machine = {"run_id": RUN, "label": "l", "plan": "p", "price": 5, "intent_unix": 1,
                    "id": "a", "gone_unix": None}
         for damage in ("{not json", json.dumps({**good, "schema": "v1"}), json.dumps({"schema": ledger.SCHEMA}),
@@ -428,7 +488,7 @@ class Ledger(CloudCase):
                        json.dumps({**good, "machines": [machine, {**machine, "label": "m"}]}),
                        json.dumps({**good, "machines": [machine, {**machine, "id": "b"}]}),
                        json.dumps({**good, "runs": [{"run_id": RUN, "reserved": 1e999, "started_unix": 1,
-                                                     "settled": False}]}).replace("Infinity", "1e999")):
+                                                     "settled": True}]}).replace("Infinity", "1e999")):
             book.path.write_text(damage)
             provider = FakeProvider()
             with self.assertRaises(RigError):
@@ -442,7 +502,11 @@ class Ledger(CloudCase):
             cloud.ledger_init(self.args(), self.home)
 
     def test_money_is_whole_millionths(self):
-        self.assertEqual(ledger.reservation(28, 55_000), 6_930_000)
+        self.assertEqual(ledger.reservation(28, 55_000), 7_700_000)        # five started hours
+        self.assertEqual(ledger.run_reservation(25, "p", 55_000), 12_100_000)  # plus a fallback attempt
+        self.assertEqual(ledger.run_reservation(13, "p", 55_000), 4_400_000)   # no fallback below it
+        self.assertEqual(ledger.reservation(28, 55_000),
+                         28 * 55_000 * ledger.billed_hours(0, ledger.WATCHDOG_SECONDS + ledger.CLEANUP_SECONDS))
         self.assertEqual(ledger.cost(28, 55_000, 7200), 3_080_000)
         self.assertEqual(ledger.effective_cap(None), 150_000_000)
         self.assertEqual(ledger.effective_cap(20), 20_000_000)
@@ -475,14 +539,14 @@ class Ledger(CloudCase):
                             timers=dict(self.systemd.timers))
         provider = FakeProvider(before=before)
         self.assertEqual(self.up(provider), 0)
-        self.assertEqual(seen["runs"][0]["reserved"], 6_930_000)
+        self.assertEqual(seen["runs"][0]["reserved"], 12_100_000)
         self.assertFalse(seen["runs"][0]["settled"])
         self.assertEqual(len(seen["machines"]), 1)           # the intent of the machine being asked for
         self.assertIsNone(seen["machines"][0]["id"])
         self.assertEqual(len(seen["timers"]), 1)             # the watchdog was already waiting
         self.assertIn(f"VULTR_API_KEY={KEY}", next(iter(seen["timers"].values()))["env"])
         self.assertEqual(len(book.load()["machines"]), 28)
-        self.assertEqual(book.committed(), 6_930_000)        # an open run counts at its reservation
+        self.assertEqual(book.committed(), 12_100_000)       # an open run counts at its reservation
 
     def test_refuses_a_run_that_would_pass_the_cap(self):
         book = self.ledger()
@@ -512,10 +576,10 @@ class Ledger(CloudCase):
         self.assertIsNone(entry["id"])
         self.assertIsNotNone(entry["gone_unix"])              # closed only after the verified sweep
         self.assertEqual(book.committed(), 55_000)            # billed as one started hour
+        self.assertIn("3 further listings 60 s apart were clean", self.text.getvalue())
 
     def test_an_entry_closes_only_after_the_account_is_verified_clean(self):
-        book = self.ledger()
-        book.reserve(RUN, 1_000_000, ledger.HARD_CAP, now=0)
+        book = self.booked(now=0)
         book.intent(RUN, "l", "p", 55_000, now=0)
         book.created("l", "id-a")
         provider = FakeProvider([ours("a")], stuck={"id-a"})
@@ -529,9 +593,27 @@ class Ledger(CloudCase):
 
     def test_started_hours_are_billed(self):
         book = self.ledger()
+        book.reserve(RUN, 0, ledger.HARD_CAP, now=0)
         book.intent(RUN, "a", "p", 55_000, now=0)
         self.assertEqual(book.committed(now=60), 55_000)
         self.assertEqual(book.committed(now=2 * 3600 + 1), 165_000)
+
+    def test_validation_rejects_zero_prices_reversed_times_and_unknown_runs(self):
+        run = {"run_id": RUN, "reserved": 1, "started_unix": 1, "settled": False}
+        machine = {"run_id": RUN, "label": "l", "plan": "p", "price": 5, "intent_unix": 10,
+                   "id": "a", "gone_unix": 20}
+        good = {"schema": ledger.SCHEMA, "runs": [run], "machines": [machine]}
+        ledger.validate(good)
+        for change in ({"price": 0}, {"gone_unix": 9}, {"run_id": OTHER_RUN}):
+            with self.assertRaises(RigError, msg=change):
+                ledger.validate({**good, "machines": [{**machine, **change}]})
+
+    def test_ledger_init_refuses_when_earlier_state_exists(self):
+        self.record_run()                                    # a run record without a ledger
+        with self.assertRaises(RigError) as refusal:
+            cloud.ledger_init(self.args(), self.home)
+        self.assertIn("repaired by hand", str(refusal.exception))
+        self.assertFalse(ledger.Ledger(self.home.path).path.exists())
 
 
 class Up(CloudCase):
@@ -545,7 +627,7 @@ class Up(CloudCase):
             self.assertEqual(made["tags"], ["perf-rig", f"perf-rig-run-{run['run_id']}"])
         self.assertEqual(run["validators"], 25)
         self.assertEqual(run["watchdog_deadline_unix"], run["started_unix"] + 4 * 3600)
-        self.assertEqual(self.systemd.timers[run["watchdog_unit"]]["seconds"], 4 * 3600)
+        self.assertEqual(self.systemd.timers[run["watchdog_unit"]]["deadline"], run["watchdog_deadline_unix"])
         self.assertEqual(run["ssh_key"]["fingerprint"], vultr.fingerprint(PUBLIC_KEY))
         self.assertNotIn(KEY, json.dumps(run))
         self.assertNotIn(KEY, " ".join(self.systemd.timers[run["watchdog_unit"]]["command"]))
@@ -611,7 +693,7 @@ class Up(CloudCase):
         self.ledger()
         provider = FakeProvider()
 
-        def broken(home, run):
+        def broken(home, run, client):
             raise RigError("ssh failed")
         with self.assertRaises(RigError):
             self.up(provider, prepare=broken)
@@ -625,7 +707,7 @@ class Up(CloudCase):
         self.ledger()
         provider = FakeProvider(stuck={"new-3"})
 
-        def broken(home, run):
+        def broken(home, run, client):
             raise RigError("ssh failed")
         with mock.patch.object(cloud, "VERIFY_SECONDS", 0), self.assertRaises(RigError):
             self.up(provider, prepare=broken)
@@ -633,14 +715,124 @@ class Up(CloudCase):
         self.assertEqual(len(self.systemd.timers), 1)
         self.assertIn("NOT VERIFIED", self.text.getvalue())
 
-    def test_an_untagged_create_reply_stops_the_run_and_sweeps(self):
-        self.ledger()
+    def test_a_machine_created_without_tags_is_kept_on_record_until_it_is_gone(self):
+        book = self.ledger()
         provider = FakeProvider(untagged_create=True)
-        with self.assertRaises(vultr.Uncertain):
+        with self.assertRaises(vultr.Untagged):
             self.up(provider)
         self.assertEqual(provider.count("POST", "/instances"), 1)
         self.assertEqual(provider.deleted(), [])              # not provably ours: never deleted
-        self.assertIn("remove it by hand", self.text.getvalue())
+        run = self.home.current()
+        self.assertEqual(run["unresolved"], ["new-1"])        # its id is kept
+        self.assertFalse(run["clean"])
+        self.assertEqual(self.systemd.stopped, [])            # the watchdog stays
+        self.assertTrue((self.home.run_dir(run["run_id"]) / "watchdog.env").exists())
+        entry, = book.load()["machines"]
+        self.assertEqual((entry["id"], entry["gone_unix"]), ("new-1", None))   # its cost stays open
+        self.assertFalse(book.load()["runs"][0]["settled"])
+        self.assertIn("STILL EXIST AND ARE BILLED: new-1", self.text.getvalue())
+        self.assertEqual(self.sweep(provider), 2)             # loud and non-zero for as long as it exists
+        self.assertEqual(provider.deleted(), [])
+        del provider.instances["new-1"]                       # the operator removes it by hand
+        self.assertEqual(self.sweep(provider), 0)             # its absence is verified by id
+        self.assertTrue(self.home.read_run(run["run_id"])["clean"])
+        self.assertIsNotNone(book.load()["machines"][0]["gone_unix"])
+        self.assertEqual(len(self.systemd.stopped), 1)
+
+    def test_refuses_without_lingering(self):
+        self.ledger()
+        self.systemd.linger = False
+        provider = FakeProvider()
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider)
+        self.assertIn("lingering", str(refusal.exception))
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        self.assertEqual(self.systemd.timers, {})
+
+    def test_the_timer_is_set_for_an_absolute_utc_moment(self):
+        calls = []
+        systemd = cloud.Systemd()
+        systemd._run = lambda *command: calls.append(command) or subprocess.CompletedProcess(command, 0, "", "")
+        systemd.start_timer("perf-rig-watchdog-x", 1797550000, "/e", "/l", ["true"])
+        command, = calls
+        moment = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(1797550000))
+        self.assertIn(f"--on-calendar={moment}", command)
+        self.assertFalse([part for part in command if part.startswith("--on-active")])
+
+    def test_only_a_definite_refusal_triggers_the_fallback(self):
+        for status in (500, 503, 429, 408):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            self.home, self.systemd = cloud.Home(Path(folder.name) / "state"), FakeSystemd()
+            book = self.ledger()
+            provider = FakeProvider()
+            pauses = []
+
+            def flaky(method, url, body, key, status=status, provider=provider):
+                if method == "POST" and url.endswith("/instances") and provider.created == 3:
+                    provider.created += 1
+                    return status, {"error": "try later"}
+                return provider(method, url, body, key)
+            with mock.patch.object(cloud, "make_keys", lambda f: PUBLIC_KEY):
+                with self.assertRaises(vultr.Uncertain):
+                    cloud.up(self.args(), self.home, vultr.Vultr(KEY, flaky), self.systemd,
+                             sleep=pauses.append, prepare=lambda *a: None, key=KEY)
+            self.assertNotIn("FALLING BACK", self.text.getvalue(), status)
+            self.assertEqual(provider.instances, {})
+            unconfirmed = [m for m in book.load()["machines"] if m["id"] is None]
+            self.assertEqual(len(unconfirmed), 1)             # the intent was kept, not withdrawn
+            self.assertEqual(pauses.count(60), 3)             # settled over three spaced listings
+            self.assertTrue(book.load()["runs"][0]["settled"])
+
+    def test_an_unknown_create_is_not_settled_while_a_late_machine_appears(self):
+        book = self.booked()
+        book.intent(RUN, "l", "p", 55_000)
+        self.record_run(unknown_create=True)
+        self.systemd.timers[cloud.unit_name(RUN)] = {}
+        provider = FakeProvider()
+        pauses = []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            if pauses.count(60) == 2:
+                provider.instances["id-late"] = ours("late")   # the create took effect after all
+                provider.stuck.add("id-late")
+        with mock.patch.object(cloud, "VERIFY_SECONDS", 0):
+            code = cloud.sweep(self.args(), self.home, self.client(provider), self.systemd, sleep=sleep)
+        self.assertEqual(code, 2)
+        self.assertFalse(book.load()["runs"][0]["settled"])    # the reservation is not released
+        self.assertEqual(self.systemd.stopped, [])             # and the watchdog is not retired
+        self.assertFalse(self.home.read_run(RUN)["clean"])
+
+    def test_the_fallback_is_checked_against_the_money_again(self):
+        book = self.ledger()
+        provider = FakeProvider(limit=20)
+        with mock.patch.object(ledger.Ledger, "run_cost", return_value=10**9), self.assertRaises(RigError) as no:
+            self.up(provider)
+        self.assertIn("fallback would pass", str(no.exception))
+        self.assertEqual(provider.created, 20)                 # no machine of a fallback attempt
+        self.assertNotIn("FALLING BACK", self.text.getvalue())
+        self.assertEqual(provider.instances, {})
+        self.assertTrue(book.load()["runs"][0]["settled"])
+
+    def test_no_machine_is_asked_for_once_the_run_is_retired_or_past_its_deadline(self):
+        self.ledger()
+        provider = FakeProvider()
+
+        def retire_midway(method, path):
+            if method == "POST" and path == "/instances" and provider.created == 4:
+                run_id, = self.home.run_ids()
+                cloud.retire(self.home, run_id)                # the watchdog fired meanwhile
+        provider.before = retire_midway
+        with self.assertRaises(RigError) as stop:
+            self.up(provider)
+        self.assertIn("retired", str(stop.exception))
+        self.assertEqual(provider.created, 5)                  # the request in flight, and none after it
+        self.assertEqual(provider.instances, {})
+        run = {"run_id": RUN, "watchdog_deadline_unix": 1000}
+        with self.assertRaises(RigError):
+            cloud.may_create(self.home, run, now=1000)
+        cloud.may_create(self.home, run, now=999)
 
 
 class Watchdog(CloudCase):
@@ -662,6 +854,8 @@ class Watchdog(CloudCase):
         self.assertEqual(self.systemd.stopped, [])  # a watchdog stops no timer
 
     def test_survives_every_kind_of_failure(self):
+        self.ledger()
+        self.record_run()
         provider = FakeProvider([ours("a")])
         faults = [RuntimeError("boom"), RigError("no key"), OSError("disk"), ValueError("bad")]
 
@@ -669,27 +863,72 @@ class Watchdog(CloudCase):
             if faults:
                 raise faults.pop(0)
             return self.client(provider)
-        self.home.path.mkdir(parents=True)
-        (self.home.path / "ledger.json").write_text("{damaged")
-        (self.home.path / "runs" / RUN).mkdir(parents=True)
-        (self.home.path / "runs" / RUN / "run.json").write_text("not json")
         code = cloud.watchdog_sweep(self.home, RUN, factory, self.systemd, lambda _: None)
         self.assertEqual(code, 0)
         self.assertEqual(provider.deleted(), ["id-a"])
         self.assertEqual(faults, [])
 
-    def test_does_not_stop_for_a_held_lock(self):
-        self.ledger()
+    def test_deletes_with_a_damaged_ledger_and_record_but_does_not_call_that_finished(self):
         provider = FakeProvider([ours("a")])
-        with self.home.lock():
+        self.home.path.mkdir(parents=True)
+        (self.home.path / "ledger.json").write_text("{damaged")
+        (self.home.path / "runs" / RUN).mkdir(parents=True)
+        (self.home.path / "runs" / RUN / "run.json").write_text("not json")
+        code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd,
+                                    lambda _: None, attempts=3)
+        self.assertEqual(provider.deleted(), ["id-a"])        # the machines go whatever the files say
+        self.assertEqual(code, 2)                             # exit code 1 from the sweep is not success
+        self.assertIn("sweep ended with code 1; not finished", self.text.getvalue())
+
+    def test_without_the_lock_it_only_deletes(self):
+        book = self.booked()
+        book.intent(RUN, "l", "p", 55_000)
+        book.created("l", "id-a")
+        self.record_run()
+        folder = self.home.run_dir(RUN)
+        (folder / "watchdog.env").write_text("VULTR_API_KEY=x")
+        (folder / "id_ed25519").write_text("secret")
+        self.systemd.timers[cloud.unit_name(RUN)] = {}
+        provider = FakeProvider([ours("a")])
+        with self.home.lock():                                # a cloud up that has stalled
             code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd,
-                                        lambda _: None)
-        self.assertEqual(code, 0)
+                                        lambda _: None, attempts=2)
+            self.assertTrue((folder / cloud.RETIRED).exists())  # so that cloud up asks for nothing more
+        self.assertEqual(code, 2)                             # it comes back until it can finish
         self.assertEqual(provider.deleted(), ["id-a"])
-        self.assertIn("sweeping regardless", self.text.getvalue())
+        self.assertIn("deleting machines only", self.text.getvalue())
+        self.assertIsNone(book.load()["machines"][0]["gone_unix"])   # nothing settled
+        self.assertFalse(book.load()["runs"][0]["settled"])
+        self.assertTrue((folder / "watchdog.env").exists())          # no credential removed
+        self.assertTrue((folder / "id_ed25519").exists())
+        self.assertFalse(self.home.read_run(RUN)["clean"])
+        self.assertEqual(self.systemd.stopped, [])
+        # With the lock free again it finishes: settles, removes the credentials, marks the run clean.
+        code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd, lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(book.load()["machines"][0]["gone_unix"])
+        self.assertFalse((folder / "watchdog.env").exists())
+        self.assertTrue(self.home.read_run(RUN)["clean"])
+
+    def test_a_watchdog_leaves_another_runs_files_alone(self):
+        self.ledger()
+        self.record_run()
+        self.record_run(OTHER_RUN)
+        other = self.home.run_dir(OTHER_RUN)
+        (other / "watchdog.env").write_text("VULTR_API_KEY=x")
+        (self.home.run_dir(RUN) / "watchdog.env").write_text("VULTR_API_KEY=x")
+        self.systemd.timers[cloud.unit_name(OTHER_RUN)] = {}
+        code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(FakeProvider()), self.systemd,
+                                    lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertFalse((self.home.run_dir(RUN) / "watchdog.env").exists())
+        self.assertTrue((other / "watchdog.env").exists())    # its timer is still pending and needs it
+        self.assertFalse(self.home.read_run(OTHER_RUN)["clean"])
+        self.assertEqual(self.systemd.stopped, [])
 
     def test_never_reports_clean_on_an_unfinished_listing(self):
-        provider = FakeProvider([ours("a")], broken_listing_after=0)
+        self.ledger()
+        provider = FakeProvider([ours("a")], broken_listing_after=1)
         code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd,
                                     lambda _: None, attempts=4)
         self.assertEqual(code, 2)
@@ -751,9 +990,9 @@ class RealWatchdog(unittest.TestCase):
                   "from riglib import cloud, ledger\n"
                   f"home = cloud.Home({str(state)!r})\n"
                   "ledger.Ledger.create(home.path)\n"
-                  f"run = {{'run_id': {run_id!r}, 'clean': False}}\n"
+                  f"run = {{'run_id': {run_id!r}, 'clean': False, 'watchdog_deadline_unix': int(time.time()) + 4}}\n"
                   "home.write_run(run)\n"
-                  f"cloud.start_watchdog(home, run, cloud.Systemd(), {KEY!r}, seconds=3, "
+                  f"cloud.start_watchdog(home, run, cloud.Systemd(), {KEY!r}, "
                   f"command=[sys.executable, '-c', {sweeper!r}])\n"
                   "print('armed', flush=True)\ntime.sleep(600)\n")
         child = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, text=True,
@@ -847,6 +1086,74 @@ class Remote(unittest.TestCase):
         self.assertTrue(all(line.endswith("port 22 >/dev/null") for line in
                             remote.firewall_script(client, run).splitlines() if "allow proto" in line))
 
+    def test_ownership_is_checked_again_before_every_connection(self):
+        run = self.run_record()
+        run["machines"][0]["id"], address = "id-a", run["machines"][0]["address"]
+        provider = FakeProvider([ours("a", main_ip=address)])
+        client = vultr.Vultr(KEY, provider)
+        ssh = remote.Ssh("/s", vultr.Guard(client, run))
+        started = []
+
+        def fake_run(command, **kwargs):
+            started.append(command[0])
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def fake_popen(command, **kwargs):
+            started.append("forward")
+            return mock.Mock()
+        with mock.patch.object(subprocess, "run", fake_run), mock.patch.object(subprocess, "Popen", fake_popen):
+            calls = (lambda: ssh.run(address, "true\n"), lambda: ssh.put(address, "/a", "/b"),
+                     lambda: ssh.get(address, "/a", "/tmp/perf-rig-none/b"),
+                     lambda: ssh.forward(address, 1234, address, 26650))
+            for call in calls:
+                call()
+            self.assertEqual(started, ["ssh", "scp", "scp", "forward"])
+            self.assertEqual(provider.count("GET", "/instances/id-a"), 4)   # asked afresh each time
+            # The machine changes hands, changes address or disappears: nothing more is started.
+            for change in (lambda: provider.instances["id-a"].update(tags=["production"]),
+                           lambda: provider.instances["id-a"].update(tags=ours("a")["tags"], main_ip="198.51.100.99"),
+                           lambda: provider.instances.clear()):
+                change()
+                for call in calls:
+                    with self.assertRaises(RigError):
+                        call()
+            self.assertEqual(len(started), 4)
+            with self.assertRaises(RigError):
+                ssh.run("198.51.100.250", "true\n")                  # not a machine of this run at all
+            self.assertEqual(len(started), 4)
+
+    def test_the_tunnel_set_up_checks_the_proxy_host_as_well_as_the_client(self):
+        checked, ran = [], []
+        deployment = remote.Deployment.__new__(remote.Deployment)
+        deployment.proxy = {"address": "198.51.100.20"}
+        deployment.clients = {"client-near": {"address": "198.51.100.21"}}
+        deployment.validators, deployment.extra_proxy_env, deployment.token = [], {}, "t"
+
+        class Ssh:
+            def guard(self, address):
+                checked.append(address)
+
+            def run(self, address, script, **kwargs):
+                checked.append(address)
+                ran.append((address, "perf-rig-tunnel" in script))
+        deployment.ssh = Ssh()
+        with mock.patch.object(network, "proxy_env", lambda *a, **k: {}):
+            deployment.start_proxy()
+        tunnel = ran.index(("198.51.100.21", True))
+        self.assertEqual(checked[-2:], ["198.51.100.20", "198.51.100.21"])   # proxy, then client, then start
+        self.assertEqual(ran[tunnel], ("198.51.100.21", True))
+
+    def test_staged_keys_that_cannot_be_deleted_fail_the_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            deployment = remote.Deployment.__new__(remote.Deployment)
+            deployment.forwarder, deployment.stage = None, Path(folder) / "stage"
+            deployment.stage.mkdir()
+            with mock.patch.object(remote.shutil, "rmtree", side_effect=OSError("busy")):
+                with self.assertRaises(RigError):
+                    deployment.stop()
+            deployment.stop()
+            self.assertFalse(deployment.stage.exists())
+
     def test_only_ip_literals_reach_a_command_line(self):
         for bad in ("example.org", "198.51.100.1 -oProxyCommand=x", "", None, "127.0.0.1", "::1", "$(id)"):
             with self.assertRaises(RigError):
@@ -857,7 +1164,7 @@ class Remote(unittest.TestCase):
             remote.firewall_script(run["machines"][1], run)
 
     def test_ssh_uses_no_outside_configuration(self):
-        options = remote.Ssh("/state/run").options
+        options = remote.Ssh("/state/run", lambda address: address).options
         joined = " ".join(options)
         self.assertEqual(options[:2], ["-F", "/dev/null"])
         for needed in ("IdentitiesOnly=yes", "UserKnownHostsFile=/state/run/known_hosts",
@@ -866,7 +1173,7 @@ class Remote(unittest.TestCase):
             self.assertIn(needed, joined)
 
     def test_a_failed_copy_or_command_is_an_error(self):
-        ssh = remote.Ssh("/nonexistent")
+        ssh = remote.Ssh("/nonexistent", lambda address: address)
         failed = subprocess.CompletedProcess([], 255, "", "boom")
         with mock.patch.object(subprocess, "run", return_value=failed):
             for call in (lambda: ssh.run("198.51.100.1", "true\n"),
@@ -883,10 +1190,18 @@ class Remote(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
         with mock.patch.dict(os.environ, {"VULTR_API_KEY": KEY, "SSH_AUTH_SOCK": "/x", "PATH": "/bin"}):
             with mock.patch.object(subprocess, "run", fake_run):
-                remote.Ssh("/s").run("198.51.100.1", "true\n")
-                remote.Ssh("/s").put("198.51.100.1", "/a", "/b")
+                remote.Ssh("/s", lambda address: address).run("198.51.100.1", "true\n")
+                remote.Ssh("/s", lambda address: address).put("198.51.100.1", "/a", "/b")
                 network.run_tool(["/bin/true", "x"])
             env = network.safe_env({"EXTRA": "1"})
+            # The local group holder is a child too, and every service inherits from the rig, not from it.
+            group = procs.start_group()
+            try:
+                holder_env = Path(f"/proc/{group['holder_pid']}/environ").read_bytes().split(b"\0")
+            finally:
+                procs.stop_group(group)
+            self.assertFalse([entry for entry in holder_env if entry.startswith(b"VULTR_API_KEY")])
+            self.assertFalse([entry for entry in holder_env if entry.startswith(b"SSH_AUTH_SOCK")])
         for seen in (*captured, env):
             self.assertIsNotNone(seen)
             self.assertNotIn("VULTR_API_KEY", seen)
@@ -927,8 +1242,8 @@ class Remote(unittest.TestCase):
             args = argparse.Namespace(genesis_tool=str(build / "tool"), validator_env=None, proxy_env=None,
                                       heartbeat_ms=None)
             run = self.run_record()
-            first = remote.Deployment(args, home, run, build, 0)
-            again = remote.Deployment(args, home, run, build, 0)
+            first = remote.Deployment(args, home, run, build, 0, None)
+            again = remote.Deployment(args, home, run, build, 0, None)
         self.assertNotEqual(first.chain_id, again.chain_id)
         self.assertTrue(first.chain_id.startswith(f"perf-rig-{RUN}-1-"))
         self.assertEqual(first.stage.parent, home.run_dir(RUN) / "private")
@@ -1063,13 +1378,56 @@ class LocalNetwork(unittest.TestCase):
             with self.assertRaises(RigError):
                 procs.stop_group(wrong)           # not the holder the rig started
             self.assertTrue(procs.alive(member))
-            self.assertEqual(procs.stop_group(group), 2)
+            self.assertEqual(procs.stop_group(group), (2, []))
             self.assertFalse(procs.alive(member))
             self.assertEqual(procs.group_members(group["pgid"]), [])
-            self.assertEqual(procs.stop_group(group), 0)  # already gone: nothing is signalled
+            self.assertEqual(procs.stop_group(group), (0, []))  # already gone: nothing is signalled
         finally:
             procs.stop_one(member)
             procs.stop_one({"pid": group["holder_pid"], "start": group["holder_start"]})
+
+    def test_members_are_signalled_through_a_pidfd_and_never_by_number(self):
+        group = procs.start_group()
+        member = procs.spawn(group, "sleeper", ["sleep", "300"], {}, tempfile.mkdtemp(prefix="perf-rig-test-"))
+        reports = []
+        try:
+            with mock.patch.object(os, "kill", side_effect=AssertionError("numeric signal")), \
+                    mock.patch.object(os, "killpg", side_effect=AssertionError("numeric signal")):
+                # No pidfd to be had: nothing is signalled, and the caller is told who was skipped.
+                with mock.patch.object(os, "pidfd_open", side_effect=OSError("no pidfd")):
+                    self.assertEqual(procs.send(member, signal.SIGTERM), "skipped")
+                    count, skipped = procs.stop_group(group, seconds=0.3, report=reports.append)
+                self.assertEqual((count, skipped), (0, [member["pid"]]))
+                self.assertTrue(procs.alive(member))
+                self.assertIn("could not stop", reports[0])
+                # A process that left the group, or is not the recorded one, is not signalled.
+                self.assertEqual(procs.send(member, signal.SIGTERM, group=group["pgid"] + 1), "gone")
+                self.assertEqual(procs.send({**member, "start": member["start"] + 1}, signal.SIGTERM), "gone")
+                self.assertTrue(procs.alive(member))
+                opened = []
+                real_open = os.pidfd_open
+
+                def spy(pid, *flags):
+                    opened.append(pid)
+                    return real_open(pid, *flags)
+                with mock.patch.object(os, "pidfd_open", spy):
+                    self.assertEqual(procs.stop_group(group), (2, []))
+            self.assertIn(member["pid"], opened)
+            self.assertFalse(procs.alive(member))
+        finally:
+            procs.stop_one(member)
+            procs.stop_one({"pid": group["holder_pid"], "start": group["holder_start"]})
+
+    def test_down_reports_private_keys_it_could_not_delete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "private").mkdir()
+            with mock.patch.object(local.shutil, "rmtree", side_effect=OSError("busy")):
+                with self.assertRaises(RigError) as failure:
+                    local.remove_private(folder)
+            self.assertIn("could not be deleted", str(failure.exception))
+            local.remove_private(folder)
+            self.assertFalse((Path(folder) / "private").exists())
+            local.remove_private(folder)   # nothing there: fine
 
     def test_down_deletes_private_keys_even_when_the_stop_fails(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1105,8 +1463,9 @@ class Series(unittest.TestCase):
     class Runner:
         proxy_url = "ws://127.0.0.1:1"
 
-        def __init__(self, codes, rows=()):
+        def __init__(self, codes, rows=(), nudge_codes=()):
             self.codes, self.rows, self.calls = list(codes), list(rows), []
+            self.nudge_codes, self.in_nudge, self.overlap = list(nudge_codes), False, False
 
         def path(self, out):
             return f"/remote/{Path(out).name}"
@@ -1119,8 +1478,11 @@ class Series(unittest.TestCase):
             self.calls.append((step, arguments[arguments.index("--out") + 1],
                                Path(arguments[arguments.index("--trace") + 1]).name))
             if step == "normal-payment":
-                return 0
-            time.sleep(0.2)
+                self.in_nudge = True
+                time.sleep(0.02)
+                self.in_nudge = False
+                return self.nudge_codes.pop(0) if self.nudge_codes else 0
+            time.sleep(0.3)
             return self.codes.pop(0)
 
     meta = {"release": "r", "commit": "abcdef123", "machines": "one machine", "network": "n", "validators": 6}
@@ -1144,14 +1506,55 @@ class Series(unittest.TestCase):
             self.assertEqual((code, attempts), (1, 3))
 
     def test_a_block_nudge_follows_each_fastpay_step(self):
-        runner = self.Runner([0], rows=[0, 0, 1, 1, 2, 3, 3])
+        runner = self.Runner([0], rows=[0, 0, 1, 1, 3, 3, 3], nudge_codes=[0, 0, 1, 0])
         code, _, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
                                               Path("/local/payments"), 5, 1000, poll=0.01)
         sent = [call for call in runner.calls if call[0] == "normal-payment"]
         self.assertEqual(code, 0)
-        self.assertEqual(nudges, len(sent))
-        self.assertEqual(len(sent), 4)  # one to prime the wallet, then one per new FastPay row
+        # One to prime the wallet, then one for every newly seen row, also when two rows appear at once.
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(nudges, {"attempted": 4, "succeeded": 3})   # a failed nudge is not counted as sent
         self.assertEqual(sent[0][1], "/remote/nudge-001")
+        self.assertFalse(runner.in_nudge)                            # the watcher had stopped before the return
+
+    def test_a_failed_first_nudge_or_a_broken_watcher_fails_the_series(self):
+        runner = self.Runner([0], nudge_codes=[1])
+        code, attempts, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
+                                                     Path("/local/payments"), 5, 1000, poll=0.01)
+        self.assertEqual((code, attempts, nudges), (1, 0, {"attempted": 1, "succeeded": 0}))
+        self.assertFalse([call for call in runner.calls if call[0] == "all"])   # the series never started
+        broken = self.Runner([0])
+        broken.fastpay_rows = mock.Mock(side_effect=OSError("cannot read the samples"))
+        with self.assertRaises(RigError) as failure:
+            series.run_payments(broken, self.pair, self.nudge, self.meta, Path("/local/p"), 5, 0, poll=0.01)
+        self.assertIn("watcher failed", str(failure.exception))
+
+    def empty_rounds(self, rows, count=3):
+        clock, heights = [0.0], iter(range(100, 10_000))
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(timeline, "empty_rounds", lambda collected, since: rows):
+            code = series.run_empty_rounds(
+                lambda: next(heights), lambda: folder, self.meta, Path(folder) / "empty", count, 1000,
+                sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds), clock=lambda: clock[0])
+            line, = series.read_lines(Path(folder) / "empty" / "measurements.jsonl")
+            samples = series.read_lines(Path(folder) / "empty" / "samples.jsonl")
+        return code, line, samples
+
+    def round(self, height, wait):
+        return {"height": height, "proposer": "validator-0", "wait_ms": wait,
+                "interval_ms": {"build": 1, "votes": 2, "post_cert": 3}}
+
+    def test_only_valid_distinct_empty_rounds_are_samples(self):
+        code, line, samples = self.empty_rounds([self.round(1, 300), self.round(2, 310), self.round(3, 320)])
+        self.assertEqual((code, line["confirmed"], len(samples)), (0, 3, 3))
+        # No round time, a zero or a non-number is not a sample; a height seen twice counts once.
+        bad = [self.round(1, 300), self.round(2, None), self.round(3, 0), self.round(4, "fast"),
+               self.round(5, float("nan")), self.round(1, 305), self.round(6, 310)]
+        code, line, samples = self.empty_rounds(bad)
+        self.assertEqual(code, 1)                                   # two valid rounds are not three
+        self.assertEqual((line["tries"], line["confirmed"], line["refused"]), (3, 2, 1))
+        self.assertEqual([row["height"] for row in samples], [1, 6])
+        self.assertEqual(line["wait_ms"]["max"], 310)
         self.assertEqual(series.fastpay_rows(
             '{"step":"normal-payment"}\n{"step":"into-fastpay"}\n{"step":"fast-payment"}\n'
             '{"step":"appoint-1"}\n{"step":"out-of-fastpay"}\n'), 3)
@@ -1171,6 +1574,26 @@ class WalletPairs(unittest.TestCase):
         expected = 20000 + (digest[0] * 256 + digest[1]) % 40000
         self.assertEqual(wallets.lock_port("pfbb", "pfaa"), expected)
         self.assertEqual(wallets.lock_port("pfaa", "pfbb"), expected)
+
+    def test_the_faucet_stays_under_each_validators_submission_limit(self):
+        now, naps = [0.0], []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += seconds
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "root.json"
+            root.write_text(json.dumps({"address": "PFAA"}))
+            rpcs = [("127.0.0.1", 1), ("127.0.0.1", 2)]
+            faucet = wallets.Faucet(None, {}, root, rpcs, Path(folder) / "work", clock=lambda: now[0], sleep=sleep)
+            used = [faucet.next_endpoint() for _ in range(2 * wallets.SUBMITS_PER_WINDOW)]
+            self.assertEqual({used.count(entry) for entry in rpcs}, {wallets.SUBMITS_PER_WINDOW})  # spread evenly
+            self.assertEqual(naps, [])
+            faucet.next_endpoint()                             # both at the limit: it waits for the window
+            self.assertGreaterEqual(sum(naps), wallets.SUBMIT_WINDOW_SECONDS)
+            self.assertLess(wallets.SUBMITS_PER_WINDOW, 16)
+            single = wallets.Faucet(None, {}, root, ("127.0.0.1", 9), Path(folder) / "w2")
+            self.assertEqual(single.rpcs, [("127.0.0.1", 9)])
 
     def test_pairs_get_distinct_ports_below_the_system_range(self):
         made = []

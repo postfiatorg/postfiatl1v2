@@ -137,35 +137,50 @@ def fastpay_rows(samples_text):
 
 def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False, poll=1.0):
     """`count` normal and `count` FastPay payments, with a block nudge after each FastPay step.
-    Returns (exit code, attempts, nudges sent)."""
+    Returns (exit code, attempts, {"attempted": n, "succeeded": m}) for the nudges.
+
+    A nudge counts as succeeded only when its benchmark process exits zero. One is
+    sent for every newly seen FastPay row. An error in the watcher stops the
+    series' result from being trusted: it is raised here once the series ends.
+    """
     out = Path(out)
     nudges = out.parent / f"{out.name}-nudges"
-    sent, done = [0], threading.Event()
+    tally = {"attempted": 0, "succeeded": 0}
+    done, fault = threading.Event(), []
 
     def nudge():
-        sent[0] += 1
-        folder = nudges / f"nudge-{sent[0]:03d}"
-        runner.execute(runner_arguments(runner.proxy_url, nudge_pair, meta, runner.path(folder),
-                                        lane_arguments(1, 0)), folder, fetch=False)
+        tally["attempted"] += 1
+        folder = nudges / f"nudge-{tally['attempted']:03d}"
+        code = runner.execute(runner_arguments(runner.proxy_url, nudge_pair, meta, runner.path(folder),
+                                               lane_arguments(1, 0)), folder, fetch=False)
+        if code == 0:
+            tally["succeeded"] += 1
+        return code == 0
 
     def watch():
         seen = 0
-        while not done.is_set():
-            rows = runner.fastpay_rows(out)
-            if rows > seen:
-                seen = rows
-                nudge()
-            done.wait(poll)
+        try:
+            while not done.is_set():
+                rows = runner.fastpay_rows(out)
+                while seen < rows and not done.is_set():
+                    seen += 1
+                    nudge()
+                done.wait(poll)
+        except BaseException as error:  # noqa: BLE001 - handed to the caller below
+            fault.append(error)
 
-    nudge()  # appoints the third wallet's key and proves the nudge works before the series
+    if not nudge():  # appoints the third wallet's key and proves the nudge works before the series
+        return 1, 0, tally
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
         code, attempts = run_resumable(runner, pair, meta, out, payments_arguments(count, gap_ms, cert))
     finally:
         done.set()
-        watcher.join(timeout=300)
-    return code, attempts, sent[0]
+        watcher.join()  # nothing goes on while a nudge is still in flight
+    if fault:
+        raise RigError(f"the block-nudge watcher failed: {fault[0]}") from fault[0]
+    return code, attempts, tally
 
 
 def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2):
@@ -215,29 +230,46 @@ def run_lanes(runner, pairs, meta, out, count, gap_ms):
     return (1 if any(code != 0 for code in codes) else 0), max(attempts)
 
 
-def run_empty_rounds(height, collect, meta, out, count, heartbeat_ms, sleep=time.sleep):
-    """Leave the network idle until `count` more blocks exist, then read the empty
-    rounds from the validators' logs. `height()` is the chain height; `collect()`
-    returns the folder of collected logs."""
+def valid_round(row):
+    """An empty round counts as a sample only with a usable round time."""
+    value = row.get("wait_ms")
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def run_empty_rounds(height, collect, meta, out, count, heartbeat_ms, sleep=time.sleep, clock=time.time):
+    """Leave the network idle until the logs hold `count` distinct empty rounds with a
+    valid round time, or the time allowed runs out. `height()` is the chain height;
+    `collect()` returns the folder of collected logs. Succeeds only with all `count`."""
     from . import timeline
+    check_count(count)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    since_ms = int(time.time() * 1000)
+    since_ms = int(clock() * 1000)
     first = height()
-    deadline = time.monotonic() + count * heartbeat_ms / 1000 * 2 + 300
-    while height() < first + count:
-        if time.monotonic() > deadline:
-            break
+    deadline = clock() + count * heartbeat_ms / 1000 * 2 + 300
+
+    def rounds():
+        distinct = {}
+        for row in timeline.empty_rounds(collect(), since_ms):
+            if valid_round(row):
+                distinct.setdefault(row["height"], row)
+        return [distinct[key] for key in sorted(distinct)][:count]
+
+    rows = []
+    while clock() < deadline:
+        if height() >= first + count:
+            sleep(2)  # let the last proposer write its block line
+            rows = rounds()
+            if len(rows) >= count:
+                break
         sleep(2)
-    sleep(2)  # let the last proposer write its block line
-    rows = timeline.empty_rounds(collect(), since_ms)[:count]
-    waits = [row["wait_ms"] for row in rows if row["wait_ms"] is not None]
+    waits = [row["wait_ms"] for row in rows]
     samples = [{"step": "empty-round", "setup": False, "id": None, "height": row["height"],
                 "proposer": row["proposer"], "wait_ms": row["wait_ms"], "accepted": True,
                 "substeps_ms": row["interval_ms"]} for row in rows]
     line = measurement(meta, "empty-round", "empty-round", count, len(waits), waits,
                        f"Idle chain, one empty block each {heartbeat_ms} ms. wait_ms is the "
-                       "proposer's round time.")
+                       "proposer's round time. Only rounds with a valid round time are counted.")
     line["substeps"] = {
         key: wait_summary([row["interval_ms"][key] for row in rows if row["interval_ms"][key] is not None])
         for key in ("build", "votes", "post_cert")}
