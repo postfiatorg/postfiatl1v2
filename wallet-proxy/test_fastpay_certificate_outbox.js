@@ -141,6 +141,36 @@ async function testGroupedWrites() {
   assert.deepStrictEqual(stored.apply_acknowledgements.map(a => a.validator_id), ['a', 'b', 'c', 'd', 'e']);
 }
 
+// Finished records larger than the file limit together: the oldest are dropped and new work is still accepted.
+function testFinishedRecordsNeverFillTheFile() {
+  const full = path.join(dir, 'full.json');
+  const box = new FastpayCertificateOutbox(full);
+  const big = id => ({ method: 'owned_apply', params: { cert_json: JSON.stringify({ id, pad: 'x'.repeat(3 * 1024 * 1024) }) } });
+  for (let i = 0; i < 8; i += 1) {
+    const id = 'big-' + i;
+    box.enqueue({ certificate_id: id, method: 'owned_apply', request: big(id), created_at_ms: i + 1 });
+    box.markTerminal(id, { schema: 'postfiat-fastpay-certificate-finality-v1', method: 'owned_apply', certificate_id: id,
+      certificate_final: true, apply_acknowledgements: [] });
+    assert.strictEqual(box.complete(id), true);
+  }
+  assert.ok(fs.statSync(full).size <= 16 * 1024 * 1024);
+  const reopened = new FastpayCertificateOutbox(full);
+  const ids = reopened.completed().map(r => r.certificate_id);
+  assert.ok(ids.includes('big-7') && !ids.includes('big-0'), 'the newest finished record stays and the oldest goes');
+  assert.deepStrictEqual(reopened.pending(), []);
+
+  // Pending records are admitted only while each keeps room for its receipts: 600 KiB apiece on top of its size.
+  const busy = new FastpayCertificateOutbox(path.join(dir, 'busy.json'));
+  let admitted = 0;
+  assert.throws(() => {
+    for (; admitted < 64; admitted += 1) {
+      busy.enqueue({ certificate_id: 'p-' + admitted, method: 'owned_apply', request: { method: 'owned_apply', params: { cert_json: '{"n":' + admitted + '}' } }, created_at_ms: admitted + 1 });
+    }
+  }, /pending byte budget exhausted/);
+  assert.ok(admitted >= 20 && admitted <= 28, 'about 27 small pending records fit the reservation, got ' + admitted);
+}
+testFinishedRecordsNeverFillTheFile();
+
 testGroupedWrites().then(() => {
   console.log('PASS FastPay certificate outbox is bounded, durable, conflict-safe, and replayable');
 }).catch(error => {
