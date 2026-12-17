@@ -183,3 +183,13 @@ Still open from before:
 ## On the map
 
 Checked on the map at 13:07 UTC. #794, #795, #796, #797, #798 and #799 show there tied to their parts; #795 to #799 are also tied to their tasks, and #794 has none (small work). The three tasks show with their parts. The map also places #795 and #796 under `wallet-proxy`, and #797 under `validator-service` and `fastswap`.
+
+## End of session (15:38 UTC)
+
+- The 25-validator numbers are merged: [#801](https://github.com/postfiatorg/postfiatl1v2/pull/801) (`6fb040059`). Both status pages now hold them, with the stage table for the normal payment on 25 validators.
+- The last series on 25 validators finished: with both switches on, 50 of 50, median 14.11 s, against 14.80 s with both off. So on 25 the two switches change almost nothing.
+- One more series ran on the 25 validators with the durable-certificate mode on the proxy: the certificate was stored after a median of 0.52 s and the payment was applied after 1.22 s. Its result files are not in the repository yet.
+- The rented machines were deleted at 14:18 UTC. None is left.
+- The proofs of the three tasks are sent.
+- From the stand-up: about 1 s is the target for a fast payment across continents, about 3 s for a normal payment on 25 validators. Mine next: prototype fixes for the normal payment on 25, starting with the test that limits how many copies a validator signs at once. The cause is not proven yet; what is measured is where the time goes.
+- Still for your word: #795, #796 and #797. #797 first, since FastLane filings under the new fees need it. #802 changed the outbox file that #795 changes; I bring #795 up to date with main.
