@@ -13,6 +13,10 @@ const MAX_PENDING_CERTIFICATES = 1024;
 const MAX_COMPLETED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
+// Room one pending record may still need in the JSON form: a receipt of up to 12 KiB from each of at most 25
+// validators, held once as acknowledgements and once more in the terminal result, plus 64 KiB for validator ids,
+// the terminal result's own fields and its digest.
+const PENDING_RECEIPT_RESERVE_BYTES = 2 * 25 * 12 * 1024 + 64 * 1024;
 
 const WAL_HEADER = 'postfiat-fastpay-wal-v1\n';
 const MAX_WAL_BYTES = 4 * MAX_OUTBOX_BYTES;
@@ -701,13 +705,43 @@ class FastpayCertificateOutbox {
       }
       return;
     }
-    const body = this.snapshot();
+    let body = this.snapshot();
+    let keptBeforeEviction = null;
+    // A new pending record is admitted only if every pending record keeps, on top of its present size, room for the
+    // whole fleet's receipts and their copy in its terminal record. Work already admitted may
+    // always evict finished records.
+    if (!this.wal && event?.op === 'enqueue') {
+      let pendingBytes = 128;
+      for (const item of this.records.values()) {
+        const actual = Buffer.byteLength(JSON.stringify(item)) + 1;
+        pendingBytes += actual + PENDING_RECEIPT_RESERVE_BYTES;
+      }
+      if (pendingBytes > MAX_OUTBOX_BYTES) throw new Error('FastPay outbox pending byte budget exhausted');
+    }
+    if (!this.wal && Buffer.byteLength(body) > MAX_OUTBOX_BYTES) {
+      // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
+      // limit is reached long before the record cap; drop the oldest finished ones, never a pending one.
+      const kept = new Map(this.completedRecords);
+      const oldest = [...kept.values()].sort((left, right) => left.completed_at_ms - right.completed_at_ms
+        || left.certificate_id.localeCompare(right.certificate_id));
+      let excess = Buffer.byteLength(body) - MAX_OUTBOX_BYTES;
+      for (const stale of oldest) {
+        if (excess <= 0) break;
+        if (stale.certificate_id === record?.certificate_id) continue;
+        this.completedRecords.delete(stale.certificate_id);
+        excess -= Buffer.byteLength(JSON.stringify(stale)) + 1;
+      }
+      body = this.snapshot();
+      if (Buffer.byteLength(body) > MAX_OUTBOX_BYTES) this.completedRecords = kept;
+      else keptBeforeEviction = kept;
+    }
     if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
     }
-    const temp = this.filePath + '.tmp-' + crypto.randomUUID();
+    let temp;
     let fd;
     try {
+      temp = this.filePath + '.tmp-' + crypto.randomUUID();
       fd = fs.openSync(temp, 'wx', 0o600);
       fs.writeFileSync(fd, body, 'utf8');
       fs.fsyncSync(fd);
@@ -715,8 +749,10 @@ class FastpayCertificateOutbox {
       fd = undefined;
       fs.renameSync(temp, this.filePath);
     } catch (error) {
+      // The file still holds the evicted records, so memory must too, whatever the cleanup below does.
+      if (keptBeforeEviction) this.completedRecords = keptBeforeEviction;
       if (fd !== undefined) fs.closeSync(fd);
-      fs.rmSync(temp, { force: true });
+      if (temp) fs.rmSync(temp, { force: true });
       throw error;
     }
     try { syncDirectory(parent); }

@@ -35,6 +35,10 @@ Where timings are available, samples include `substeps_ms` and summaries include
 - FastPay sends and withdrawals measure the first signing request through the vote that reaches quorum (five of six here). The proxy agreement check on that reply is **inside** this interval. Parallel checks overlap. Applying runs from the apply request to its reply. The full time also includes local certificate work and acknowledgement checks.
 - For a normal payment, admission is `mempool_submit_ms` and the wait for certification is `certified_round_ms`. The route is the rest of the client wait, including any readiness and local overhead. It is not a measure of network travel alone. A later receipt lookup or missing validator timings leave this breakdown absent.
 
+## Normal payment forwarding on 17 December 2026
+
+For [six validators](results/2026-12-17/spread-normal/) and [25 validators](results/2026-12-17/spread-25-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). Both sets have 50 payments each with the switches `off` and `both-on`. Only the six-validator test includes refresh alone and forced forwarding. Its last six measurement rows time parts of the same 44 forwarded payments.
+
 ## Durable FastPay clock
 
 Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
@@ -53,3 +57,13 @@ a separate 200-sample series, p99. Keep the trace for every APPLY over
 durable quorum and grouped ack times when available. Ack time is contained
 in quorum time. A deferred terminal write is timed in the proxy log by
 certificate ID. It can occur after the client has received its result.
+
+## Payment times on 17 December 2026
+
+The [report](../../docs/status/feature-payments-20261217.md) uses nearest ranks. Each folder contains `measurements.jsonl` and `samples.jsonl`. Each live folder also has a `trace.jsonl` with its own call sequence and clock.
+
+- [Live trial](results/2026-12-17/live-trial/) is separate from the 85 timed operations.
+- [Live FastPay](results/2026-12-17/live-fastpay/) has both clocks for the same 50 sends. The trace starts with the first deposit counted in the deposit series.
+- [Live normal payments](results/2026-12-17/live-normal/) has 25 accepted receipts.
+- [Live deposits and withdrawals](results/2026-12-17/live-series/) has five of each. Its trace covers the remaining four deposits and all five withdrawals.
+- FastPay on [six rented validators](results/2026-12-17/spread-fastpay/) and [25 rented validators](results/2026-12-17/spread-25-fastpay/) has ten cycles per network of one deposit, five payments and one withdrawal. Only APPLY was timed for transfers. The network labels are `spread-six-20261217` and `spread-25-20261217`.
