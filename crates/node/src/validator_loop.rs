@@ -197,6 +197,7 @@ const SHARE_QUEUE_DEPTH: usize = 64;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
 pub(crate) mod batch_pull;
+pub(crate) mod send_path;
 const PULL_SCHEMA: &str = "postfiat-validator-loop-pull-v1";
 pub(crate) fn priority_lane(schema: &str) -> Option<usize> {
     match schema {
@@ -374,6 +375,8 @@ type LoopEventLog = Arc<Mutex<Option<std::fs::File>>>;
 
 struct ValidatorLoopInbox {
     events: OnceLock<(LoopEventLog, String)>,
+    /// Send-path settings resolved when the loop started; never re-read.
+    send_path: OnceLock<send_path::SendPathSettings>,
     /// Timeout votes received from peers, keyed by authenticated sender.
     timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
     /// Timeout certificates received from peers, keyed by authenticated sender.
@@ -392,6 +395,7 @@ impl ValidatorLoopInbox {
     fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
         Self {
             events: OnceLock::new(),
+            send_path: OnceLock::new(),
             timeout_votes: Mutex::new(BTreeMap::new()),
             certificates: Mutex::new(BTreeMap::new()),
             received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
@@ -546,6 +550,7 @@ fn send_validator_loop_message(
     body_json: &str,
     timeout_ms: u64,
     stopping: &std::sync::atomic::AtomicBool,
+    options: &mut send_path::SendOptions,
 ) -> Result<ValidatorLoopAck, String> {
     let topic = topic_for_schema(schema)
         .ok_or_else(|| format!("validator loop schema `{schema}` has no topic"))?;
@@ -561,12 +566,19 @@ fn send_validator_loop_message(
         body_json.as_bytes(),
     )
     .map_err(|error| format!("validator loop frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)?;
+    options.note_message_id(&frame.message_id);
+    let auth = if options.skip_signature {
+        None
+    } else {
+        Some(options.timed_sign(|| {
+            sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)
+        })?)
+    };
     let envelope = ValidatorLoopEnvelope {
         schema: schema.to_string(),
         topology_id: topology.topology_id.clone(),
         frame,
-        auth: Some(auth),
+        auth,
         body_json: body_json.to_string(),
     };
     let envelope_json = serde_json::to_string(&envelope)
@@ -592,9 +604,13 @@ fn send_validator_loop_message(
             }
         }
     }
-    let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
+    let stream = options.timed(send_path::SendStep::Connect, || {
+        connect_transport_stream(&address, timeout_ms, "validator loop dial")
+    })?;
     set_stream_timeout(&stream, timeout_ms)?;
-    write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
+    options.timed(send_path::SendStep::Write, || {
+        write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)
+    })?;
     if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
         trace_hop(
             data_dir,
@@ -605,9 +621,11 @@ fn send_validator_loop_message(
             }),
         );
     }
-    let line =
-        read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
-            .map_err(TransportLineReadError::into_message)?;
+    let line = options
+        .timed(send_path::SendStep::Answer, || {
+            read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
+        })
+        .map_err(TransportLineReadError::into_message)?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
         if error.get("schema").and_then(serde_json::Value::as_str)
@@ -679,7 +697,19 @@ pub(crate) fn handle_validator_loop_line(
     ) {
         return Err("validator loop envelope payload does not match its frame".to_string());
     }
-    validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    if !send_path::unsigned_tx_share_accepted(
+        &envelope.schema,
+        envelope.auth.is_some(),
+        &topology.chain_id,
+        || lookup_inbox(data_dir).and_then(|inbox| inbox.send_path.get().copied()),
+    ) {
+        validate_transport_envelope_auth(
+            envelope.auth.as_ref(),
+            data_dir,
+            topology,
+            &envelope.frame,
+        )?;
+    }
     let mut ack = ValidatorLoopAck {
         schema: VALIDATOR_LOOP_ACK_SCHEMA.to_string(),
         from: local_status.node_id.clone(),
@@ -1299,6 +1329,8 @@ struct PeerWorkers {
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     priority: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
+    /// Test-only switch of `send_path`: transactions are not copied to peers.
+    tx_share_off: bool,
 }
 
 impl PeerWorkers {
@@ -1309,6 +1341,7 @@ impl PeerWorkers {
         peers: &[String],
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
+        settings: send_path::SendPathSettings,
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
@@ -1333,25 +1366,48 @@ impl PeerWorkers {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        let (schema, body, label) = match job {
+                        let (schema, body, label, tx_ids) = match job {
                             PeerJob::Share(entries) => {
                                 let count = entries.len();
+                                let tx_ids = settings.timers.then(|| mempool_tx_ids(&entries));
                                 match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
                                     Ok(body) => (
                                         VALIDATOR_LOOP_TX_SHARE_SCHEMA,
                                         body,
                                         format!("tx_share entries={count}"),
+                                        tx_ids,
                                     ),
                                     Err(_) => continue,
                                 }
                             }
-                            PeerJob::Timeout(body) => {
-                                (VALIDATOR_LOOP_TIMEOUT_SCHEMA, body, "timeout".to_string())
-                            }
+                            PeerJob::Timeout(body) => (
+                                VALIDATOR_LOOP_TIMEOUT_SCHEMA,
+                                body,
+                                "timeout".to_string(),
+                                None,
+                            ),
                         };
+                        let mut options =
+                            send_path::SendOptions::for_message(settings, schema, tx_ids);
                         let result = send_validator_loop_message(
-                            &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
+                            &data_dir,
+                            &topology,
+                            &local,
+                            &target,
+                            schema,
+                            &body,
+                            timeout_ms,
+                            &stopping,
+                            &mut options,
                         );
+                        if let Some(fields) = options.event_fields(&target, result.is_ok()) {
+                            write_loop_event(
+                                &events,
+                                &local,
+                                send_path::SEND_TIMINGS_EVENT,
+                                fields,
+                            );
+                        }
                         if let Err(error) = result {
                             failures = failures.saturating_add(1);
                             retry_at = Instant::now() + reconnect_delay(failures);
@@ -1374,6 +1430,7 @@ impl PeerWorkers {
             senders,
             priority,
             handles,
+            tx_share_off: settings.no_tx_share,
         }
     }
 
@@ -1390,6 +1447,9 @@ impl PeerWorkers {
     }
 
     fn share(&self, peer: &str, entries: &postfiat_types::MempoolState) {
+        if self.tx_share_off {
+            return;
+        }
         for chunk in chunk_mempool(entries) {
             self.send(peer, PeerJob::Share(chunk));
         }
@@ -1869,11 +1929,15 @@ pub(crate) fn run_validator_loop(
         local_status.block_height.saturating_add(1),
         "validator loop",
     )?;
+    // Resolved once, here: nothing on the message path reads the environment.
+    let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
+    send_path_settings.announce();
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,
         local_status.block_height,
     )?;
+    let _ = inbox.send_path.set(send_path_settings);
     let _ = inbox
         .events
         .set((Arc::clone(&events), local_status.node_id.clone()));
@@ -1924,6 +1988,7 @@ pub(crate) fn run_validator_loop(
             &peers,
             config.round_timeout_ms,
             Arc::clone(&events),
+            send_path_settings,
         );
         let mut runtime = LoopRuntime {
             config: &config,
@@ -2161,7 +2226,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
                     .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
             if leader != runtime.node_id {
                 let carryover = filter_mempool(&mempool, |tx_id| !fresh_ids.contains(tx_id));
-                if !carryover.is_empty() {
+                if !carryover.is_empty() && !runtime.workers.tx_share_off {
                     runtime.workers.share(&leader, &carryover);
                     runtime.event(
                         "leader_tx_refreshed",
@@ -2175,7 +2240,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
             }
         }
     }
-    if !fresh.is_empty() {
+    if !fresh.is_empty() && !runtime.workers.tx_share_off {
         if fast_forward_enabled() {
             let context = state
                 .context
