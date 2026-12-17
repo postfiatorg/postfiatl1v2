@@ -13,8 +13,9 @@ const MAX_COMPLETED_CERTIFICATES = 1024;
 const COMPLETED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
 // Room one pending record may still need in the JSON form: a receipt of up to 12 KiB from each of at most 25
-// validators, held once as acknowledgements and once more in the terminal result.
-const PENDING_RECEIPT_RESERVE_BYTES = 2 * 25 * 12 * 1024;
+// validators, held once as acknowledgements and once more in the terminal result, plus 64 KiB for validator ids,
+// the terminal result's own fields and its digest.
+const PENDING_RECEIPT_RESERVE_BYTES = 2 * 25 * 12 * 1024 + 64 * 1024;
 
 const WAL_HEADER = 'postfiat-fastpay-wal-v1\n';
 const MAX_WAL_BYTES = 4 * MAX_OUTBOX_BYTES;
