@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import platform
 from pathlib import Path
 
 
@@ -38,13 +37,17 @@ def disk_type(path):
 
 
 def cpu_model():
-    for line in Path("/proc/cpuinfo").read_text().splitlines():
-        if line.startswith("model name"):
-            return line.split(":", 1)[1].strip()
-    return platform.processor() or "unknown"
+    """The processor's name as /proc/cpuinfo gives it, or "unknown"."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+            if line.startswith("model name") and ":" in line:
+                return line.split(":", 1)[1].strip() or "unknown"
+    except OSError:
+        pass
+    return "unknown"
 
 
 def facts(path):
     return {"cores": os.cpu_count(), "cpu": cpu_model(), "memory_bytes": memory_bytes(),
-            "disk": disk_type(path), "kernel": platform.release(),
+            "disk": disk_type(path), "kernel": os.uname().release,
             "load_average": [round(value, 2) for value in os.getloadavg()]}

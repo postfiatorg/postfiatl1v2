@@ -55,6 +55,7 @@ def add_series_arguments(parser):
 
 def argument_parser():
     parser = argparse.ArgumentParser(prog="rig", description=__doc__)
+    parser.add_argument("--version", action="version", version=cloud.VERSION)
     kinds = parser.add_subparsers(dest="kind", required=True)
 
     local_parser = kinds.add_parser("local", help="a network on this machine, loopback only")
@@ -108,6 +109,12 @@ def argument_parser():
     sweep.add_argument("--watchdog", action="store_true", help=argparse.SUPPRESS)
     sweep.add_argument("--run", type=run_id, help=argparse.SUPPRESS)
     sweep.set_defaults(handler=cloud.sweep)
+    resolve = actions.add_parser(
+        "resolve", help="say what became of a create request whose outcome the rig never learned")
+    resolve.add_argument("--run", type=run_id, required=True)
+    resolve.add_argument("--instance", help="the id of the machine the request produced")
+    resolve.add_argument("--none", action="store_true", help="the request produced no machine")
+    resolve.set_defaults(handler=cloud.resolve)
     return parser
 
 

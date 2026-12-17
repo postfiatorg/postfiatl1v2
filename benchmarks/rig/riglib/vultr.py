@@ -29,6 +29,7 @@ TAG = "perf-rig"
 RUN_TAG_PREFIX = "perf-rig-run-"
 RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
 KEY_SHAPE = re.compile(r"[A-Za-z0-9]{16,128}")
+REGION_PRICE_FIELD = "location_cost"  # unconfirmed name; see the README's list of assumptions
 PAGE_SIZE = 500
 MAX_PAGES = 200
 
@@ -244,15 +245,46 @@ class Vultr:
                 return system["id"]
         raise RigError(f"the provider does not list the system image {name!r}")
 
-    def plan_price(self, plan):
-        """Hourly price of a plan in millionths of a dollar, from the provider's list only."""
+    @staticmethod
+    def _micro(hourly, plan):
+        if type(hourly) not in (int, float) or not math.isfinite(hourly) or hourly <= 0:
+            raise Uncertain(f"the provider lists no usable hourly price for {plan}")
+        return math.ceil(hourly * 1_000_000 - 1e-6)
+
+    def plan_rates(self, plan, regions):
+        """Hourly price of a plan in each region, in millionths of a dollar, from the
+        provider's list only. Returns ({region: price}, how the prices were read).
+
+        Where the plan entry carries a price per region (a `location_cost` object
+        mapping region to hourly cost), each region gets its own; a region missing
+        from it is refused. Otherwise the entry's one `hourly_cost` is used for
+        every region, and that assumption is returned to be put on record.
+        """
         for entry in self._pages("/plans", "plans"):
             if isinstance(entry, dict) and entry.get("id") == plan:
-                hourly = entry.get("hourly_cost")
-                if type(hourly) not in (int, float) or not math.isfinite(hourly) or hourly <= 0:
-                    raise Uncertain(f"the provider lists no usable hourly price for {plan}")
-                return math.ceil(hourly * 1_000_000 - 1e-6)
+                by_region = entry.get(REGION_PRICE_FIELD)
+                if isinstance(by_region, dict) and by_region:
+                    missing = [region for region in regions if region not in by_region]
+                    if missing:
+                        raise Uncertain(f"the provider gives no price for {plan} in {', '.join(missing)}")
+                    return ({region: self._micro(by_region[region], plan) for region in regions},
+                            "a price for each region")
+                price = self._micro(entry.get("hourly_cost"), plan)
+                return (dict.fromkeys(regions, price),
+                        "ASSUMED one price for every region: the plan list gave no price per region")
         raise RigError(f"the provider does not list plan {plan}")
+
+    def account_identity(self):
+        """A fingerprint of the provider account the key belongs to."""
+        account = self._call("GET", "/account").get("account")
+        if (not isinstance(account, dict) or not isinstance(account.get("email"), str)
+                or not account["email"] or not isinstance(account.get("name"), str)):
+            raise Uncertain("the account reply is malformed")
+        return hashlib.sha256(f"{account['name']}\n{account['email']}".encode()).hexdigest()
+
+    def key_hash(self, salt):
+        """A salted fingerprint of the key in use, to tell a changed key without storing it."""
+        return hashlib.sha256(f"{salt}:{self._key}".encode()).hexdigest()
 
     def create_ssh_key(self, name, public_key):
         made = self._call("POST", "/ssh-keys", {"name": name, "ssh_key": public_key}).get("ssh_key")

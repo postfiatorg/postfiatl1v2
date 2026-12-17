@@ -71,8 +71,9 @@ fails makes `run` exit non-zero.
 `down` stops the recorded process group and deletes `<dir>/private`. It
 never looks a process up by name. Each process is signalled through a
 pidfd opened for it, after checking it is the same process and still in the
-group; a process for which no pidfd can be opened is skipped and reported,
-and `down` then exits non-zero. It refuses a state file that is not for
+group; a process for which no pidfd can be opened is skipped and reported.
+`down` checks that every process is gone and exits non-zero when one is
+not. It refuses a state file that is not for
 that folder, names a chain without the `local-` prefix, or holds a process
 record without a start time. The folder and its results stay.
 
@@ -92,7 +93,9 @@ a third wallet send one normal payment, which makes a block at once. The
 nudge starts after the measured clock of that step has stopped; its own
 round can still be running when the next step starts. `meta.json` records
 `block_nudge` with the nudges attempted and those that succeeded. If the
-first nudge fails the series is not started. The empty-rounds series still takes one
+first nudge fails the series is not started. A samples file that is not
+there yet counts as no rows; one that cannot be read, or a client that
+cannot be reached, fails the series. The empty-rounds series still takes one
 heartbeat per round.
 
 ### Private material
@@ -113,6 +116,7 @@ benchmarks/rig/rig cloud up --operator-ip 203.0.113.5
 benchmarks/rig/rig cloud run --builds /builds/old,/builds/new,/builds/old
 benchmarks/rig/rig cloud down                 # delete and check the account
 benchmarks/rig/rig cloud sweep                # the same clean-up, at any time
+benchmarks/rig/rig cloud resolve --run ID --none        # or --instance MACHINE_ID
 ```
 
 The layout is 25 validators over New Jersey, Seattle, London, Frankfurt,
@@ -146,14 +150,23 @@ get the lock within a minute it deletes machines only: it settles nothing,
 removes no credential and marks nothing clean, and it comes back until it
 can finish under the lock.
 
+**Which account.** `cloud up` records a fingerprint of the provider account
+and a salted fingerprint of the key. Every sweep first checks that the key
+in use maps to the same account and is the same key. If not, it deletes
+nothing, settles nothing, keeps the watchdog and exits non-zero.
+
 **Which machines are the rig's.** A machine is the rig's only if its `tags`
 are a list of exactly two strings, `perf-rig` and one `perf-rig-run-<id>`.
 A label, a similar tag, a third tag or a tag of another type does not
 count. The create reply must carry both tags, or the run stops; such a
 machine is not provably the rig's, so the rig will not delete it and says
-so. Its id is kept on record: its cost stays open in the ledger, the
-watchdog stays and every sweep exits non-zero, loudly, until a lookup by
-that id shows it gone. Immediately before each delete the rig fetches that
+so. A run is finished only when every machine id on record for it, in its
+own file and in the ledger, is confirmed gone: missing from the full
+listing and answered not-found when looked up by id. A machine that was
+created without the tags, lost one or gained a third is never deleted by
+the rig; its cost stays open in the ledger, the watchdog stays and every
+sweep exits non-zero, loudly, until it is gone. The same is required of a
+refused attempt's machines before a fallback starts. Immediately before each delete the rig fetches that
 machine again by id and re-checks its tags. The rig has no request that
 stops, restarts or changes a machine. Machines to delete are found in the
 full account listing by the tag rule above; the provider's own tag filter
@@ -162,13 +175,15 @@ forwarded port, and before the clients' tunnel to the proxy host is set up,
 the rig asks the provider again that the address still belongs to the
 recorded machine: same id, exactly this run's tags, same address.
 
-**The watchdog.** `cloud up` checks that user lingering is on, creates a
-systemd user timer, `perf-rig-watchdog-<run>`, for an absolute UTC moment
+**The watchdog.** `cloud up` checks that user lingering is on, copies the
+rig's own code into the run's state folder and checks that the copy starts,
+so a later change of the checkout cannot break it, and creates a systemd
+user timer running that copy, `perf-rig-watchdog-<run>`, for an absolute UTC moment
 four hours ahead, and checks that it is active before it reserves money or
 asks for a machine. If any of that fails, nothing is rented. When it fires
 it runs a sweep that keeps trying, with growing pauses, and survives any
 error. It deletes machines even with a missing or damaged ledger or run
-record, but it does not call that finished: it stops only after a sweep
+record, or when the state folder cannot be written or locked, but it does not call that finished: it stops only after a sweep
 that ended with exit code 0, so with a damaged ledger it keeps running
 until an operator repairs the ledger and runs `cloud sweep`. It gets the
 provider key from a file readable only by the owner. It finishes its own
@@ -183,19 +198,31 @@ states), every record is well formed, and none is a rig machine. Anything
 else, a machine listed twice included, is a non-zero exit, and the
 watchdog stays. Only a plain client-error answer to a create request counts
 as a refusal. After a timeout, a server error, a rate limit or a malformed
-reply the outcome is unknown: the request stays in the ledger, the fallback
-is not tried, and the sweep does not finish until three further listings,
-a minute apart, were all clean.
+reply the outcome is unknown: the request stays in the ledger and the
+fallback is not tried. No amount of time closes it. The run stays open, the
+watchdog stays and every sweep exits non-zero until the operator has looked
+at the provider and run `cloud resolve --run <id>` with either `--instance
+<machine id>` (the request produced that machine; it stays on the books
+until gone) or `--none`. The sweep prints the request's label to help the
+search; a label never authorises a deletion. The run's file is rewritten in
+one write and rename before each request, with the intent, and after it,
+with the outcome and the machine's id.
 
 **Money.** `cloud ledger-init` writes the empty ledger once, and refuses
 when run records or results already exist. `cloud up` refuses when the
-ledger is missing or fails its checks. Money is counted in whole millionths
-of a dollar. Before the first machine is asked for, the run's worst case is
-reserved as it would be billed: five started hours (four to the watchdog
-plus the clean-up) for every machine of the full layout and, where a
-fallback is possible, of the 13-validator layout too. A run is refused when
-the total committed plus that reservation would pass 150 dollars; the money
-is checked again before a fallback starts. `--cap` can lower the figure and cannot
+ledger is missing, fails its checks, does not account for a machine that a
+run file names, or holds a settled run without any machine. Money is
+counted in whole millionths of a dollar. Prices come from the provider's
+plan list: a price per region where the list gives one, otherwise one price
+for all regions, which the run file records as an assumption. Before the
+first machine is asked for, the run's worst case is reserved: six started
+hours at each machine's own rate, for the full layout and, where a fallback
+is possible, for the 13-validator layout too. The hard cap is 150 dollars.
+A run starts only while the total committed plus that reservation stays
+within 140, so that a deletion that runs late still ends under the cap; the
+money is checked again before a fallback starts. A start that fails before
+any machine was asked for withdraws its reservation and always removes its
+keys. `--cap` can lower the figure and cannot
 raise it. Each machine is written to the ledger before the request for it
 is sent, billed from that moment by started hour, and closed only after a
 sweep has verified the account clean.
@@ -253,7 +280,12 @@ assumptions, starting with `--validators 6`:
 - fetching a deleted machine or key by id answers 404;
 - a machine is ready when its `status` is `active` and `main_ip` is set;
 - a deleted machine leaves the listing within ten minutes;
-- the plan list gives `hourly_cost`; without it `cloud up` refuses;
+- the account call returns `account.name` and `account.email`;
+- the plan list gives `hourly_cost`; without it `cloud up` refuses. A price
+  per region is read from a `location_cost` object if the plan entry has
+  one. That field name is a guess: if the provider prices regions
+  differently under another name, the rig will use one price for all and
+  say so in the run file;
 - the key reply returns the stored `ssh_key` text;
 - the image is listed as `Ubuntu 24.04 LTS x64`, lets `root` in with the
   registered key, and has `ufw`, `curl` and `systemd-run`;

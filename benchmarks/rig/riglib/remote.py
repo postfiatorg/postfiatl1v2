@@ -456,16 +456,21 @@ class RemoteRunner:
         return f"{REMOTE}/results/{self.deployment.chain_id}/{self.client['name']}/{out.parent.name}-{out.name}"
 
     def fastpay_rows(self, out):
+        """FastPay rows recorded so far on the client. No file yet is zero rows. A failed
+        connection or an answer that is not a count is an error."""
         steps = "|".join(series.NUDGE_STEPS)
         pattern = f'"step":"({steps})"'
+        samples = q(self.path(out) + "/samples.jsonl")
         result = self.deployment.ssh.run(
             self.client["address"],
-            f"grep -cE {q(pattern)} {q(self.path(out) + '/samples.jsonl')} 2>/dev/null || true\n",
-            timeout=60, check=False)
-        try:
-            return int(result.stdout.strip() or 0) if result.returncode == 0 else 0
-        except ValueError:
+            f"if test -e {samples}; then grep -cE {q(pattern)} {samples} || test $? -eq 1; "
+            "else echo absent; fi\n", timeout=60)  # a failed command raises here
+        answer = result.stdout.strip()
+        if answer == "absent":
             return 0
+        if not answer.isdigit():
+            raise RigError("the client did not answer with a sample count")
+        return int(answer)
 
     def execute(self, arguments, out, fetch=True):
         remote_out = self.path(out)

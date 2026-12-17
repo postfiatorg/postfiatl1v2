@@ -27,8 +27,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 
-from riglib import (cli, cloud, ledger, local, network, procs, remote, series, timeline,  # noqa: E402
-                    vultr, wallets)
+from riglib import (cli, cloud, ledger, local, machine, network, procs, remote, series,  # noqa: E402
+                    timeline, vultr, wallets)
 from riglib.network import RigError  # noqa: E402
 
 KEY = "TESTKEY0123456789abcdef"
@@ -61,6 +61,8 @@ class FakeProvider:
         self.broken_listing_after = options.get("broken_listing_after")  # unfiltered listings allowed
         self.before = options.get("before")          # hook(method, path) ahead of every request
         self.prices = {"vc2-4c-8gb": 0.055, "vc2-2c-4gb": 0.027}
+        self.region_prices = options.get("region_prices")  # {region: hourly} for every plan, if given
+        self.account = {"name": "Test Account", "email": "ops@example.org"}
         self.keys = {"mine": {"id": "mine", "name": f"perf-rig-run-{RUN}", "ssh_key": STRANGER_KEY}}
         self.requests, self.created, self.unfiltered = [], 0, 0
 
@@ -97,10 +99,14 @@ class FakeProvider:
             if identity not in self.stuck:
                 self.instances.pop(identity, None)
             return 204, None
+        if method == "GET" and path == "/account":
+            return 200, {"account": self.account}
         if method == "GET" and path == "/os":
             return self.page([{"id": 2284, "name": cloud.SYSTEM_IMAGE}], "os", query)
         if method == "GET" and path == "/plans":
-            return self.page([{"id": k, "hourly_cost": v} for k, v in self.prices.items()], "plans", query)
+            extra = {"location_cost": self.region_prices} if self.region_prices else {}
+            return self.page([{"id": k, "hourly_cost": v, **extra} for k, v in self.prices.items()],
+                             "plans", query)
         if method == "POST" and path == "/ssh-keys":
             made = {"id": f"key-{len(self.keys)}", "name": body["name"], "ssh_key": body["ssh_key"]}
             self.keys[made["id"]] = made
@@ -502,19 +508,21 @@ class Ledger(CloudCase):
             cloud.ledger_init(self.args(), self.home)
 
     def test_money_is_whole_millionths(self):
-        self.assertEqual(ledger.reservation(28, 55_000), 7_700_000)        # five started hours
-        self.assertEqual(ledger.run_reservation(25, "p", 55_000), 12_100_000)  # plus a fallback attempt
-        self.assertEqual(ledger.run_reservation(13, "p", 55_000), 4_400_000)   # no fallback below it
-        self.assertEqual(ledger.reservation(28, 55_000),
-                         28 * 55_000 * ledger.billed_hours(0, ledger.WATCHDOG_SECONDS + ledger.CLEANUP_SECONDS))
+        machines = [{"price": 55_000}] * 28
+        self.assertEqual(ledger.reservation(machines), 28 * 55_000 * 6)    # six started hours each
+        self.assertGreater(ledger.RESERVED_HOURS,
+                           ledger.billed_hours(0, ledger.WATCHDOG_SECONDS + ledger.CLEANUP_SECONDS))
         self.assertEqual(ledger.cost(28, 55_000, 7200), 3_080_000)
-        self.assertEqual(ledger.effective_cap(None), 150_000_000)
+        self.assertEqual(ledger.HARD_CAP, 150_000_000)
+        self.assertEqual(ledger.effective_cap(None), 140_000_000)          # ten dollars under the hard cap
         self.assertEqual(ledger.effective_cap(20), 20_000_000)
-        self.assertEqual(ledger.effective_cap(1000), 150_000_000)
+        self.assertEqual(ledger.effective_cap(1000), 140_000_000)
         for bad in (0, -1, float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(RigError):
                 ledger.effective_cap(bad)
-        self.assertEqual(self.client(FakeProvider()).plan_price("vc2-4c-8gb"), 55_000)
+        rates, basis = self.client(FakeProvider()).plan_rates("vc2-4c-8gb", ["fra", "sgp"])
+        self.assertEqual(rates, {"fra": 55_000, "sgp": 55_000})
+        self.assertIn("ASSUMED one price", basis)
 
     def test_the_price_comes_from_the_provider_or_the_run_is_refused(self):
         self.ledger()
@@ -539,14 +547,14 @@ class Ledger(CloudCase):
                             timers=dict(self.systemd.timers))
         provider = FakeProvider(before=before)
         self.assertEqual(self.up(provider), 0)
-        self.assertEqual(seen["runs"][0]["reserved"], 12_100_000)
+        self.assertEqual(seen["runs"][0]["reserved"], 14_520_000)
         self.assertFalse(seen["runs"][0]["settled"])
         self.assertEqual(len(seen["machines"]), 1)           # the intent of the machine being asked for
         self.assertIsNone(seen["machines"][0]["id"])
         self.assertEqual(len(seen["timers"]), 1)             # the watchdog was already waiting
         self.assertIn(f"VULTR_API_KEY={KEY}", next(iter(seen["timers"].values()))["env"])
         self.assertEqual(len(book.load()["machines"]), 28)
-        self.assertEqual(book.committed(), 12_100_000)       # an open run counts at its reservation
+        self.assertEqual(book.committed(), 14_520_000)       # an open run counts at its reservation
 
     def test_refuses_a_run_that_would_pass_the_cap(self):
         book = self.ledger()
@@ -576,7 +584,6 @@ class Ledger(CloudCase):
         self.assertIsNone(entry["id"])
         self.assertIsNotNone(entry["gone_unix"])              # closed only after the verified sweep
         self.assertEqual(book.committed(), 55_000)            # billed as one started hour
-        self.assertIn("3 further listings 60 s apart were clean", self.text.getvalue())
 
     def test_an_entry_closes_only_after_the_account_is_verified_clean(self):
         book = self.booked(now=0)
@@ -723,14 +730,14 @@ class Up(CloudCase):
         self.assertEqual(provider.count("POST", "/instances"), 1)
         self.assertEqual(provider.deleted(), [])              # not provably ours: never deleted
         run = self.home.current()
-        self.assertEqual(run["unresolved"], ["new-1"])        # its id is kept
+        self.assertEqual([(e["state"], e["id"]) for e in run["creates"]], [("untagged", "new-1")])  # its id is kept
         self.assertFalse(run["clean"])
         self.assertEqual(self.systemd.stopped, [])            # the watchdog stays
         self.assertTrue((self.home.run_dir(run["run_id"]) / "watchdog.env").exists())
         entry, = book.load()["machines"]
         self.assertEqual((entry["id"], entry["gone_unix"]), ("new-1", None))   # its cost stays open
         self.assertFalse(book.load()["runs"][0]["settled"])
-        self.assertIn("STILL EXIST AND ARE BILLED: new-1", self.text.getvalue())
+        self.assertIn("ARE BILLED: new-1", self.text.getvalue())
         self.assertEqual(self.sweep(provider), 2)             # loud and non-zero for as long as it exists
         self.assertEqual(provider.deleted(), [])
         del provider.instances["new-1"]                       # the operator removes it by hand
@@ -766,43 +773,74 @@ class Up(CloudCase):
             self.home, self.systemd = cloud.Home(Path(folder.name) / "state"), FakeSystemd()
             book = self.ledger()
             provider = FakeProvider()
-            pauses = []
 
             def flaky(method, url, body, key, status=status, provider=provider):
                 if method == "POST" and url.endswith("/instances") and provider.created == 3:
                     provider.created += 1
                     return status, {"error": "try later"}
                 return provider(method, url, body, key)
+            client = vultr.Vultr(KEY, flaky)
             with mock.patch.object(cloud, "make_keys", lambda f: PUBLIC_KEY):
                 with self.assertRaises(vultr.Uncertain):
-                    cloud.up(self.args(), self.home, vultr.Vultr(KEY, flaky), self.systemd,
-                             sleep=pauses.append, prepare=lambda *a: None, key=KEY)
+                    cloud.up(self.args(), self.home, client, self.systemd,
+                             sleep=lambda _: None, prepare=lambda *a: None, key=KEY)
             self.assertNotIn("FALLING BACK", self.text.getvalue(), status)
-            self.assertEqual(provider.instances, {})
-            unconfirmed = [m for m in book.load()["machines"] if m["id"] is None]
-            self.assertEqual(len(unconfirmed), 1)             # the intent was kept, not withdrawn
-            self.assertEqual(pauses.count(60), 3)             # settled over three spaced listings
-            self.assertTrue(book.load()["runs"][0]["settled"])
+            self.assertEqual(provider.instances, {})              # what was tagged is deleted
+            run = self.home.current()
+            states = [entry["state"] for entry in run["creates"]]
+            self.assertEqual(states, ["created"] * 3 + ["unknown"])
+            self.assertEqual(len(book.unconfirmed()), 1)          # the intent was kept, not withdrawn
+            self.assertFalse(book.load()["runs"][0]["settled"])   # the reservation is not released
+            self.assertEqual(self.systemd.stopped, [])            # the watchdog is not retired
+            self.assertIn("UNKNOWN OUTCOME", self.text.getvalue())
+            # Time alone never closes it: any number of clean sweeps later it is still open.
+            for _ in range(5):
+                self.assertEqual(cloud.sweep(self.args(), self.home, client, self.systemd, sleep=lambda _: None), 2)
+            self.assertFalse(self.home.current()["clean"])
 
-    def test_an_unknown_create_is_not_settled_while_a_late_machine_appears(self):
+    def test_the_operator_closes_an_unknown_create_with_resolve(self):
         book = self.booked()
-        book.intent(RUN, "l", "p", 55_000)
-        self.record_run(unknown_create=True)
+        self.record_run(creates=[{"label": "l-1", "state": "unknown", "id": None, "price": 55_000},
+                                 {"label": "l-2", "state": "intent", "id": None, "price": 55_000}])
+        book.intent(RUN, "l-1", "p", 55_000)
+        book.intent(RUN, "l-2", "p", 55_000)
         self.systemd.timers[cloud.unit_name(RUN)] = {}
-        provider = FakeProvider()
-        pauses = []
+        provider = FakeProvider([theirs("perf-rig-label-only", [], )])
+        provider.instances["id-perf-rig-label-only"]["label"] = "l-1"   # same label, no tags
+        self.assertEqual(self.sweep(provider), 2)
+        for bad in ({"instance": None, "none": False}, {"instance": "abcdefgh", "none": True},
+                    {"instance": "x y", "none": False}):
+            with self.assertRaises(RigError):
+                cloud.resolve(self.args(run=RUN, **bad), self.home)
+        # First request: the operator found the machine it produced. It is not deleted on that say-so.
+        cloud.resolve(self.args(run=RUN, instance="id-perf-rig-label-only", none=False), self.home)
+        self.assertEqual(self.sweep(provider), 2)                 # the other request is still unknown
+        cloud.resolve(self.args(run=RUN, instance=None, none=True), self.home)
+        self.assertEqual(self.sweep(provider), 2)                 # and the named machine still exists
+        self.assertEqual(provider.deleted(), [])                  # a label never authorises a deletion
+        self.assertEqual(self.systemd.stopped, [])
+        del provider.instances["id-perf-rig-label-only"]          # removed by hand at the provider
+        self.assertEqual(self.sweep(provider), 0)
+        self.assertTrue(self.home.read_run(RUN)["clean"])
+        self.assertTrue(book.load()["runs"][0]["settled"])
+        with self.assertRaises(RigError):
+            cloud.resolve(self.args(run=RUN, instance=None, none=True), self.home)
 
-        def sleep(seconds):
-            pauses.append(seconds)
-            if pauses.count(60) == 2:
-                provider.instances["id-late"] = ours("late")   # the create took effect after all
-                provider.stuck.add("id-late")
-        with mock.patch.object(cloud, "VERIFY_SECONDS", 0):
-            code = cloud.sweep(self.args(), self.home, self.client(provider), self.systemd, sleep=sleep)
-        self.assertEqual(code, 2)
-        self.assertFalse(book.load()["runs"][0]["settled"])    # the reservation is not released
-        self.assertEqual(self.systemd.stopped, [])             # and the watchdog is not retired
-        self.assertFalse(self.home.read_run(RUN)["clean"])
+    def test_the_run_file_holds_the_intent_before_and_the_id_after_each_create(self):
+        self.ledger()
+        seen = []
+
+        def before(method, path):
+            if method == "POST" and path == "/instances":
+                run_id, = self.home.run_ids()
+                seen.append([(e["state"], e["id"]) for e in self.home.read_run(run_id)["creates"]])
+        provider = FakeProvider(before=before)
+        self.up(provider, validators=6)
+        self.assertEqual(seen[0], [("intent", None)])                               # before the first request
+        self.assertEqual(seen[1], [("created", "new-1"), ("intent", None)])         # its id, then the next intent
+        final = self.home.current()["creates"]
+        self.assertEqual([e["state"] for e in final], ["created"] * 9)
+        self.assertEqual(len(list(self.home.run_dir(self.home.current()["run_id"]).glob("run.json.tmp"))), 0)
 
     def test_the_fallback_is_checked_against_the_money_again(self):
         book = self.ledger()
@@ -835,7 +873,210 @@ class Up(CloudCase):
         cloud.may_create(self.home, run, now=999)
 
 
+class Binding(CloudCase):
+    """A rental is tied to its provider account, its machines by id, its money and its own code."""
+
+    def rented(self, provider, **values):
+        self.ledger()
+        self.assertEqual(self.up(provider, **values), 0)
+        return self.home.current()
+
+    def test_a_sweep_with_another_accounts_key_settles_nothing(self):
+        provider = FakeProvider()
+        run = self.rented(provider, validators=6)
+        self.assertEqual(set(run["account"]), {"identity", "salt", "key_hash"})
+        self.assertNotIn(KEY, json.dumps(run))
+        book = ledger.Ledger(self.home.path)
+        provider.account = {"name": "Someone Else", "email": "other@example.org"}
+        self.assertEqual(self.sweep(provider), 2)
+        self.assertIn("WRONG PROVIDER ACCOUNT", self.text.getvalue())
+        self.assertEqual(provider.deleted(), [])
+        self.assertFalse(book.load()["runs"][0]["settled"])
+        self.assertEqual(self.systemd.stopped, [])
+        self.assertFalse(self.home.current()["clean"])
+        # The same account under a different key is refused as well.
+        provider.account = {"name": "Test Account", "email": "ops@example.org"}
+        other_key = vultr.Vultr("OTHERKEY0123456789abcd", lambda m, u, b, k: provider(m, u, b, KEY))
+        self.assertEqual(cloud.sweep(self.args(), self.home, other_key, self.systemd, sleep=lambda _: None), 2)
+        self.assertEqual(provider.deleted(), [])
+        self.assertEqual(self.sweep(provider), 0)                 # the run's own key and account
+
+    def test_a_machine_that_lost_or_gained_a_tag_keeps_the_run_open(self):
+        provider = FakeProvider()
+        run = self.rented(provider, validators=6)
+        book = ledger.Ledger(self.home.path)
+        provider.instances["new-2"]["tags"] = ["perf-rig"]                              # lost its run tag
+        provider.instances["new-5"]["tags"] += ["keep-me"]                              # gained a third tag
+        self.assertEqual(self.sweep(provider), 2)
+        self.assertEqual(sorted(provider.instances), ["new-2", "new-5"])                # never deleted
+        self.assertNotIn("new-2", provider.deleted())
+        self.assertIn("new-2, new-5", self.text.getvalue())
+        self.assertEqual(self.systemd.stopped, [])                                      # the watchdog stays
+        self.assertFalse(self.home.current()["clean"])
+        open_ids = sorted(m["id"] for m in book.load()["machines"] if m["gone_unix"] is None)
+        self.assertEqual(open_ids, ["new-2", "new-5"])                                  # still on the books
+        self.assertFalse(book.load()["runs"][0]["settled"])
+        provider.instances.clear()                                                      # removed by hand
+        self.assertEqual(self.sweep(provider), 0)
+        self.assertTrue(self.home.read_run(run["run_id"])["clean"])
+
+    def test_absence_needs_both_the_listing_and_the_lookup_by_id(self):
+        provider = FakeProvider([theirs("a", [])])
+        client = self.client(provider)
+        self.assertEqual(cloud.still_present(client, {"id-a", "id-gone"}), {"id-a"})
+        hidden = FakeProvider()
+        hidden.instances["id-b"] = theirs("b", [])
+        real_page = hidden.page
+        hidden.page = lambda items, field, query: real_page([] if field == "instances" else items, field, query)
+        self.assertEqual(cloud.still_present(self.client(hidden), {"id-b"}), {"id-b"})  # the lookup still finds it
+        broken = FakeProvider(broken_listing_after=0)
+        self.assertEqual(cloud.still_present(self.client(broken), {"x", "y"}), {"x", "y"})
+
+    def test_the_fallback_needs_every_refused_machine_confirmed_gone(self):
+        self.ledger()
+        provider = FakeProvider(limit=20)
+
+        def detag(method, path):
+            if method == "POST" and path == "/instances" and provider.created == 19 and "new-4" in provider.instances:
+                provider.instances["new-4"]["tags"] = ["perf-rig"]
+        provider.before = detag
+        with self.assertRaises(RigError) as stop:
+            self.up(provider)
+        self.assertIn("not confirmed for every machine", str(stop.exception))
+        self.assertNotIn("FALLING BACK", self.text.getvalue())
+        self.assertEqual(provider.created, 20)
+        self.assertIn("new-4", provider.instances)
+
+    def test_the_watchdog_runs_a_copy_of_the_rig_kept_with_the_run(self):
+        run = self.rented(FakeProvider(), validators=6)
+        folder = self.home.run_dir(run["run_id"])
+        command = self.systemd.timers[run["watchdog_unit"]]["command"]
+        self.assertEqual(command[1], str(folder / "watchdog-code" / "rig"))
+        self.assertTrue((folder / "watchdog-code" / "riglib" / "cloud.py").exists())
+        self.assertEqual((folder / "watchdog-code").stat().st_mode & 0o777, 0o700)
+        check = subprocess.run([sys.executable, command[1], "--version"], capture_output=True, text=True,
+                               env=network.safe_env())
+        self.assertEqual((check.returncode, check.stdout.strip()), (0, cloud.VERSION))
+
+    def test_nothing_is_rented_when_the_copy_does_not_start(self):
+        self.ledger()
+        provider = FakeProvider()
+        with mock.patch.object(cloud, "VERSION", "another version"), self.assertRaises(RigError) as refusal:
+            self.up(provider)
+        self.assertIn("does not start", str(refusal.exception))
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        self.assertEqual(self.systemd.timers, {})
+
+    def test_each_machine_is_reserved_and_recorded_at_its_own_regions_rate(self):
+        prices = {"ewr": 0.05, "sea": 0.05, "lhr": 0.06, "fra": 0.06, "sgp": 0.07, "nrt": 0.08}
+        provider = FakeProvider(region_prices=prices)
+        run = self.rented(provider, validators=6)
+        book = ledger.Ledger(self.home.path).load()
+        self.assertEqual(run["rates_microusd_per_hour"]["nrt"], 80_000)
+        self.assertEqual(run["price_basis"], "a price for each region")
+        by_label = {m["label"].split("6v-")[1]: m["price"] for m in book["machines"]}
+        self.assertEqual((by_label["validator-5"], by_label["validator-0"], by_label["client-far"]),
+                         (80_000, 50_000, 70_000))
+        # validators: one per region; proxy and near client in fra; far client in sgp
+        hourly = sum(round(v * 1e6) for v in prices.values()) + 2 * 60_000 + 70_000
+        self.assertEqual(book["runs"][0]["reserved"], hourly * 6)
+        with self.assertRaises(vultr.Uncertain):
+            self.client(FakeProvider(region_prices={"fra": 0.06})).plan_rates("vc2-4c-8gb", ["fra", "sgp"])
+
+    def test_one_price_for_all_regions_is_recorded_as_an_assumption(self):
+        run = self.rented(FakeProvider(), validators=6)
+        self.assertIn("ASSUMED one price for every region", run["price_basis"])
+        self.assertEqual(set(run["rates_microusd_per_hour"].values()), {55_000})
+
+    def test_a_run_starts_only_within_140_dollars_and_reserves_six_hours(self):
+        book = self.ledger()
+        book.reserve(OTHER_RUN, 126_000_000, ledger.HARD_CAP)     # 126 + 14.52 is over 140, under 150
+        self.home.write_run({"run_id": OTHER_RUN, "clean": True})
+        provider = FakeProvider()
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider)
+        self.assertIn("refusing to start", str(refusal.exception))
+        self.assertIn("140.00", str(refusal.exception))
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        self.assertEqual(provider.count("POST", "/ssh-keys"), 0)
+        self.assertEqual((28 + 16) * 55_000 * 6, 14_520_000)
+
+    def test_the_ledger_must_account_for_what_the_run_files_name(self):
+        book = self.booked(OTHER_RUN)
+        self.home.write_run({"run_id": OTHER_RUN, "clean": True,
+                             "creates": [{"label": "l", "state": "created", "id": "lost-1"}]})
+        provider = FakeProvider()
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider)
+        self.assertIn("does not account for (lost-1)", str(refusal.exception))
+        self.assertEqual(provider.requests, [])
+        book.intent(OTHER_RUN, "l", "p", 55_000)
+        book.created("l", "lost-1")
+        book.settle_all()
+        self.assertEqual(self.up(provider, validators=6), 0)      # accounted for: a run may start
+
+    def test_a_settled_run_without_machines_stops_a_new_run(self):
+        book = self.booked(OTHER_RUN)
+        book.settle_all()
+        provider = FakeProvider()
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider)
+        self.assertIn("without any machine", str(refusal.exception))
+        self.assertEqual(provider.requests, [])
+
+    def test_a_failure_before_any_create_always_removes_the_credentials(self):
+        book = self.ledger()
+        provider = FakeProvider()
+        real = provider.__call__
+        folder_seen = []
+
+        def failing(method, url, body, key):
+            if method == "POST" and url.endswith("/ssh-keys"):
+                return 500, {"error": "down"}
+            if method == "GET" and url.split("?")[0].endswith("/instances") and folder_seen:
+                return 200, {"instances": "unavailable"}          # every later listing fails too
+            return real(method, url, body, key)
+
+        def keys(folder):
+            folder_seen.append(folder)
+            (folder / "id_ed25519").write_text("secret")
+            (folder / "tunnel_ed25519").write_text("secret")
+            return PUBLIC_KEY
+        self.systemd.stop = mock.Mock(side_effect=RigError("systemd did not answer"))
+        with mock.patch.object(cloud, "make_keys", keys), self.assertRaises(RigError):
+            cloud.up(self.args(), self.home, vultr.Vultr(KEY, failing), self.systemd,
+                     sleep=lambda _: None, prepare=lambda *a: None, key=KEY)
+        folder, = folder_seen
+        self.assertFalse((folder / "id_ed25519").exists())
+        self.assertFalse((folder / "tunnel_ed25519").exists())
+        self.assertFalse((folder / "watchdog.env").exists())      # the key file too
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        self.assertEqual(book.load()["runs"], [])                 # nothing was rented: nothing stays reserved
+        self.assertIn("BEFORE ANY MACHINE WAS ASKED FOR", self.text.getvalue())
+        run_id, = self.home.run_ids()
+        self.assertEqual(self.home.read_run(run_id)["cleanup_pending"], ["watchdog timer"])  # kept, to retry
+
+
 class Watchdog(CloudCase):
+    def test_deletes_even_when_the_state_folder_cannot_be_written(self):
+        self.ledger()
+        self.record_run()
+        provider = FakeProvider([ours("a")])
+        with mock.patch.object(cloud, "retire", side_effect=OSError("No space left on device")), \
+                mock.patch.object(cloud.Home, "lock", side_effect=OSError("Read-only file system")):
+            code = cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd,
+                                        lambda _: None, attempts=2)
+        self.assertEqual(provider.deleted(), ["id-a"])       # the machines go all the same
+        self.assertEqual(code, 2)                             # and it does not call that finished
+        self.assertFalse(self.home.read_run(RUN)["clean"])
+        self.assertIn("could not be marked retired", self.text.getvalue())
+        self.assertIn("lock could not be taken", self.text.getvalue())
+        # Retirement is attempted on its own, also when the lock is what fails.
+        with mock.patch.object(cloud.Home, "lock", side_effect=OSError("Read-only file system")):
+            cloud.watchdog_sweep(self.home, RUN, lambda: self.client(provider), self.systemd,
+                                 lambda _: None, attempts=1)
+        self.assertTrue((self.home.run_dir(RUN) / cloud.RETIRED).exists())
+
     def test_keeps_trying_until_verified_clean(self):
         self.ledger()
         self.record_run()
@@ -1418,6 +1659,78 @@ class LocalNetwork(unittest.TestCase):
             procs.stop_one(member)
             procs.stop_one({"pid": group["holder_pid"], "start": group["holder_start"]})
 
+    def test_a_failed_start_deletes_the_keys_whatever_the_stop_does(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "net"
+            stops = []
+
+            def generate(target, *rest):
+                (Path(target) / "private" / "keys").mkdir(parents=True)
+                (Path(target) / "private" / "keys" / "validator-0-active.json").write_text("secret")
+                raise RigError("genesis failed")
+
+            def stop(group, **kwargs):
+                stops.append(group)
+                raise RigError("the group would not stop")
+            args = argparse.Namespace(validators=6, dir=str(root), node_bin="n", root_account_bin="r",
+                                      genesis_tool="g", node="node", validator_env=None, proxy_env=None,
+                                      heartbeat_ms=None)
+            real_stop = procs.stop_group
+            with mock.patch.object(network, "Tools", lambda *a: mock.Mock(node="n", root_account="r")), \
+                    mock.patch.object(network, "generate_network", generate), \
+                    mock.patch.object(procs, "reserve_ports", lambda count, group: network.spread_ports(
+                        count, lambda port: True)), \
+                    mock.patch.object(procs, "stop_group", stop), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RigError):
+                    local.up(args)
+            self.assertEqual(len(stops), 1)
+            self.assertFalse((root / "private").exists())          # deleted although the stop raised
+            real_stop(stops[0])
+
+    def test_down_fails_when_a_process_cannot_be_confirmed_gone(self):
+        self.assertEqual(machine.cpu_model.__module__, "riglib.machine")
+        group = procs.start_group()
+        member = procs.spawn(group, "sleeper", ["sleep", "300"], {}, tempfile.mkdtemp(prefix="perf-rig-test-"))
+        try:
+            with mock.patch.object(procs, "send", return_value="skipped"):
+                self.assertFalse(procs.stop_one(member))               # not signalled: not gone
+                count, skipped = procs.stop_group(group, seconds=0.2, report=lambda text: None)
+                self.assertTrue(skipped)
+            with tempfile.TemporaryDirectory() as folder:
+                state = {"kind": "local", "root": str(Path(folder).resolve()),
+                         "chain": {"chain_id": "local-rig-6-x"}, "group": group,
+                         "services": [{"name": "sleeper", **{k: member[k] for k in ("pid", "start")}}]}
+                (Path(folder) / local.STATE_FILE).write_text(json.dumps(state))
+                (Path(folder) / "private").mkdir()
+                with mock.patch.object(procs, "stop_group", return_value=(0, [])), \
+                        mock.patch.object(procs, "stop_one", return_value=False):
+                    with self.assertRaises(RigError) as failure:
+                        local.down(argparse.Namespace(dir=folder))
+                self.assertIn("still running: sleeper", str(failure.exception))
+                self.assertFalse((Path(folder) / "private").exists())
+            # The holder is checked too: if it cannot be confirmed gone, the stop says so.
+            real_one = procs.stop_one
+            with mock.patch.object(procs, "stop_one", lambda record, seconds=20: False):
+                count, skipped = procs.stop_group(group, report=lambda text: None)
+            self.assertEqual(skipped, [group["holder_pid"]])
+            self.assertTrue(real_one({"pid": group["holder_pid"], "start": group["holder_start"]}))
+        finally:
+            procs.stop_one(member)
+            procs.stop_one({"pid": group["holder_pid"], "start": group["holder_start"]})
+
+    def test_the_processor_name_is_read_from_proc_or_unknown(self):
+        import platform
+        with mock.patch.object(platform, "processor", side_effect=AssertionError("not to be called")):
+            self.assertTrue(machine.cpu_model())
+            with mock.patch.object(Path, "read_text", side_effect=OSError("no proc")):
+                self.assertEqual(machine.cpu_model(), "unknown")
+            with mock.patch.object(Path, "read_text", return_value="flags : x\nmodel name\t:   \n"):
+                self.assertEqual(machine.cpu_model(), "unknown")
+            with mock.patch.object(Path, "read_text", return_value="model name\t: Test CPU 9\n"):
+                self.assertEqual(machine.cpu_model(), "Test CPU 9")
+        self.assertFalse(hasattr(machine, "platform"))
+
     def test_down_reports_private_keys_it_could_not_delete(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "private").mkdir()
@@ -1441,7 +1754,52 @@ class LocalNetwork(unittest.TestCase):
             self.assertFalse((Path(folder) / "private").exists())
 
 
+
+
 class Series(unittest.TestCase):
+    def test_rows_written_at_the_very_end_still_get_their_nudge(self):
+        runner = self.Runner([0])
+        late = {"rows": 0}
+        runner.fastpay_rows = lambda out: late["rows"]
+        real = runner.execute
+
+        def execute(arguments, out, fetch=True):
+            code = real(arguments, out, fetch)
+            if arguments[arguments.index("--step") + 1] == "all":
+                late["rows"] = 2                              # written as the series process exits
+            return code
+        runner.execute = execute
+        _, _, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
+                                           Path("/local/payments"), 5, 1000, poll=30)
+        self.assertEqual(nudges, {"attempted": 3, "succeeded": 3})   # the first one, then one per late row
+
+    def test_a_missing_sample_file_is_zero_rows_and_an_unreadable_one_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner = local.LocalRunner.__new__(local.LocalRunner)
+            self.assertEqual(runner.fastpay_rows(folder), 0)                 # not there yet
+            (Path(folder) / "samples.jsonl").write_text('{"step":"fast-payment"}\n')
+            self.assertEqual(runner.fastpay_rows(folder), 1)
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaises(RigError):
+                    runner.fastpay_rows(folder)
+        answers = []
+
+        class Ssh:
+            def run(self, address, script, timeout=60, check=True):
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return subprocess.CompletedProcess([], 0, answer, "")
+        remote_runner = remote.RemoteRunner.__new__(remote.RemoteRunner)
+        remote_runner.deployment = mock.Mock(ssh=Ssh(), chain_id="perf-rig-x")
+        remote_runner.client = {"address": "198.51.100.21", "name": "client-near"}
+        answers[:] = ["absent\n", "3\n", "0\n"]
+        self.assertEqual([remote_runner.fastpay_rows("/r/payments") for _ in range(3)], [0, 3, 0])
+        for bad in ("", "grep: error\n", RigError("a step on a rented machine failed (255)")):
+            answers[:] = [bad]
+            with self.assertRaises(RigError):
+                remote_runner.fastpay_rows("/r/payments")
+
     def test_cycles_give_exactly_the_count(self):
         for count, expected in ((50, (10, 5)), (5, (5, 1)), (25, (5, 5)), (7, (7, 1)), (13, (1, 13)),
                                 (1, (1, 1)), (24, (8, 3))):

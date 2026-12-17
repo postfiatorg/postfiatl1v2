@@ -16,6 +16,10 @@ from .network import RigError, check_validator_count
 
 MICRO = 1_000_000
 HARD_CAP = 150 * MICRO
+# A run starts only while committed plus reserved stays within this, so that a deletion
+# that runs late still ends under the hard cap.
+START_LIMIT = 140 * MICRO
+RESERVED_HOURS = 6  # four to the watchdog, the clean-up, and a margin: each started hour is billed
 WATCHDOG_SECONDS = 4 * 3600
 CLEANUP_SECONDS = 30 * 60
 EXPECTED_RUN_HOURS = 2
@@ -51,12 +55,13 @@ def machine_layout(count, plan):
 
 
 def effective_cap(requested=None):
-    """The cap in millionths of a dollar. `--cap` may lower it. It can never raise it."""
+    """The most that committed plus reserved may reach for a run to start, in millionths
+    of a dollar: 140 dollars, ten below the hard cap. `--cap` may lower it, never raise it."""
     if requested is None:
-        return HARD_CAP
+        return START_LIMIT
     if type(requested) not in (int, float) or not math.isfinite(requested) or requested <= 0:
         raise RigError("--cap must be a positive, finite number of dollars")
-    return min(HARD_CAP, math.floor(requested * MICRO))
+    return min(START_LIMIT, math.floor(requested * MICRO))
 
 
 def billed_hours(start, end):
@@ -73,16 +78,10 @@ def fallback_layout(count, plan):
     return machine_layout(FALLBACK_VALIDATORS, plan) if count > FALLBACK_VALIDATORS else None
 
 
-def reservation(machine_count, price):
-    """What one attempt may cost at worst, counted as settlement bills it: every machine
-    for each started hour until the watchdog plus the clean-up allowance (five hours)."""
-    return machine_count * price * billed_hours(0, WATCHDOG_SECONDS + CLEANUP_SECONDS)
-
-
-def run_reservation(count, plan, price):
-    """The full attempt and, where one is possible, the fallback attempt after it."""
-    fallback = fallback_layout(count, plan)
-    return reservation(len(machine_layout(count, plan)) + (len(fallback) if fallback else 0), price)
+def reservation(machines):
+    """What one attempt may cost at worst: each machine at its own hourly rate for six
+    started hours, counted as settlement bills them."""
+    return sum(machine["price"] for machine in machines) * RESERVED_HOURS
 
 
 def natural(value):
@@ -225,22 +224,32 @@ class Ledger:
                 machine["gone_unix"] = max(now, machine["intent_unix"])
         self.save(data)
 
-    def settle_all(self, unresolved=(), now=None):
-        """Only after the account was verified clean: every open machine is gone and every
-        run costs what it cost. A machine whose id is `unresolved` stays open, and so
-        does its run."""
+    def settle_all(self, keep_ids=(), keep_runs=(), now=None):
+        """Only after the account was verified clean. A machine is closed unless its id is
+        in `keep_ids` (the provider still has it) or it belongs to a run in `keep_runs`
+        and was never confirmed. A run with anything left open stays unsettled."""
         data = self.load()
         now = int(time.time() if now is None else now)
-        open_runs = set()
+        open_runs = set(keep_runs)
         for machine in data["machines"]:
-            if machine["id"] in unresolved:
+            if machine["gone_unix"] is not None:
+                continue
+            if machine["id"] in keep_ids or (machine["id"] is None and machine["run_id"] in keep_runs):
                 open_runs.add(machine["run_id"])
-            elif machine["gone_unix"] is None:
+            else:
                 machine["gone_unix"] = max(now, machine["intent_unix"])
         for run in data["runs"]:
             run["settled"] = run["run_id"] not in open_runs
         self.save(data)
         return self.committed(data, now)
+
+    def cancel(self, run_id):
+        """Withdraw the reservation of a run that never asked for a machine."""
+        data = self.load()
+        if any(machine["run_id"] == run_id for machine in data["machines"]):
+            raise RigError("that run asked for machines; its reservation stays")
+        data["runs"] = [run for run in data["runs"] if run["run_id"] != run_id]
+        self.save(data)
 
     def run_cost(self, run_id, now=None):
         now = int(time.time() if now is None else now)

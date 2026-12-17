@@ -98,6 +98,7 @@ def up(args):
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
     chain_id = f"local-rig-{count}-{run_id}"
     group = procs.start_group()
+    state, logs = {"group": group}, root / "logs"
     try:
         ports = procs.reserve_ports(count, group)
         log(f"folder {root}; chain {chain_id}; ports from {ports['base']}")
@@ -111,34 +112,28 @@ def up(args):
         log(f"genesis {chain['genesis_hash'][:16]}…; {count} stores made")
         token_file = root / "private" / "proxy-token"
         token_file.write_text(secrets.token_hex(24))  # the proxy asks for it before a payment
-    except BaseException:
-        procs.stop_group(group)  # nothing but the idle holder is in it yet
-        remove_private(root)
-        raise
-    timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
-    state = {
-        "kind": "local", "note": LOCAL_NOTE, "run_id": run_id, "root": str(root), "chain": chain,
-        "ports": ports, "build_commit": build_commit(), "started_unix": int(time.time()),
-        "tools": {"node": str(tools.node), "root_account": str(tools.root_account)},
-        "settings": {"timers_ms": {**network.TIMERS, **timers},
-                     "validator_env": {**network.VALIDATOR_ENV, **extra_validator_env},
-                     "rpc_env": network.RPC_ENV,
-                     "proxy_env": {**network.PROXY_ENV, **extra_proxy_env}},
-        "group": group, "services": [],
-    }
-    write_state(root, state)
-    logs = root / "logs"
-
-    def start(name, command, env, cwd=None):
-        state["services"].append(procs.spawn(state["group"], name, command, env, logs, cwd))
+        timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
+        state.update({
+            "kind": "local", "note": LOCAL_NOTE, "run_id": run_id, "root": str(root), "chain": chain,
+            "ports": ports, "build_commit": build_commit(), "started_unix": int(time.time()),
+            "tools": {"node": str(tools.node), "root_account": str(tools.root_account)},
+            "settings": {"timers_ms": {**network.TIMERS, **timers},
+                         "validator_env": {**network.VALIDATOR_ENV, **extra_validator_env},
+                         "rpc_env": network.RPC_ENV,
+                         "proxy_env": {**network.PROXY_ENV, **extra_proxy_env}},
+            "services": [],
+        })
         write_state(root, state)
-        return state["services"][-1]
 
-    def running(record, what):
-        if not procs.alive(record):
-            raise RigError(f"{what} stopped; see {logs / (record['name'] + '.stderr.log')}")
+        def start(name, command, env, cwd=None):
+            state["services"].append(procs.spawn(state["group"], name, command, env, logs, cwd))
+            write_state(root, state)
+            return state["services"][-1]
 
-    try:
+        def running(record, what):
+            if not procs.alive(record):
+                raise RigError(f"{what} stopped; see {logs / (record['name'] + '.stderr.log')}")
+
         uid = os.getuid()
         for validator in validators:
             layout.signer_dir(validator).mkdir(parents=True)
@@ -148,7 +143,8 @@ def up(args):
                                 network.signer_command(layout, validator, chain, uid, True), {}, logs)
             network.wait_for(lambda: (layout.signer_dir(validator) / "guard" / "state.json").exists()
                              and layout.socket(validator).exists(), 60, f"{validator} signer store")
-            procs.stop_one(first)
+            if not procs.stop_one(first):
+                raise RigError(f"the first-use signer of {validator} could not be stopped")
             layout.socket(validator).unlink(missing_ok=True)
         for validator in validators:
             start(f"{validator}-signer", network.signer_command(layout, validator, chain, uid), {})
@@ -227,11 +223,19 @@ def up(args):
         state["ready"] = True
         write_state(root, state)
     except BaseException:
+        # One handler for the whole start. The keys go whatever the stop does.
         log(f"start failed; stopping what was started. Logs stay in {logs}")
-        procs.stop_group(state["group"])
-        remove_private(root)
-        state["stopped"] = True
-        write_state(root, state)
+        try:
+            _, skipped = procs.stop_group(group)
+            if skipped:
+                log(f"processes {skipped} could not be stopped and may still run")
+        finally:
+            try:
+                remove_private(root)
+            finally:
+                if "root" in state:
+                    state["stopped"] = True
+                    write_state(root, state)
         raise
     log(f"network ready. Next: rig local run --dir {root}")
     return 0
@@ -242,9 +246,8 @@ def down(args):
     root = Path(state["root"])
     try:
         stopped, skipped = procs.stop_group(state["group"])
-        for record in state["services"]:
-            procs.stop_one(record)  # only reaches a process that left the group
-        left = [record["name"] for record in state["services"] if procs.alive(record)]
+        # A service that left the group is stopped by its own record. Every result is checked.
+        left = [record["name"] for record in state["services"] if not procs.stop_one(record)]
         if left or skipped:
             raise RigError(f"still running: {', '.join(left) or 'processes ' + str(skipped)}")
     finally:
@@ -270,10 +273,15 @@ class LocalRunner:
         return str(out)
 
     def fastpay_rows(self, out):
+        """FastPay rows recorded so far. No file yet is zero rows; a file that cannot
+        be read is an error."""
         try:
-            return series.fastpay_rows((Path(out) / "samples.jsonl").read_text())
-        except OSError:
+            text = (Path(out) / "samples.jsonl").read_text()
+        except FileNotFoundError:
             return 0
+        except OSError as error:
+            raise RigError(f"the samples file could not be read: {error}") from None
+        return series.fastpay_rows(text)
 
     def execute(self, arguments, out, fetch=True):
         out = Path(out)

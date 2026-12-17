@@ -157,14 +157,18 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
             tally["succeeded"] += 1
         return code == 0
 
+    seen = [0]
+
+    def catch_up(stop_early=lambda: False):
+        rows = runner.fastpay_rows(out)  # a read or transport failure is raised, not hidden
+        while seen[0] < rows and not stop_early():
+            seen[0] += 1
+            nudge()
+
     def watch():
-        seen = 0
         try:
             while not done.is_set():
-                rows = runner.fastpay_rows(out)
-                while seen < rows and not done.is_set():
-                    seen += 1
-                    nudge()
+                catch_up(done.is_set)
                 done.wait(poll)
         except BaseException as error:  # noqa: BLE001 - handed to the caller below
             fault.append(error)
@@ -180,6 +184,7 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
         watcher.join()  # nothing goes on while a nudge is still in flight
     if fault:
         raise RigError(f"the block-nudge watcher failed: {fault[0]}") from fault[0]
+    catch_up()  # rows written after the watcher's last look still get their nudge
     return code, attempts, tally
 
 

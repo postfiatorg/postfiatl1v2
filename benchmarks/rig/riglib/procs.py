@@ -107,7 +107,7 @@ def send(record, signum, group=None):
 
 def stop_one(record, seconds=20):
     """Stop one recorded service, checking it is still the process the rig started.
-    Returns False when it could not be signalled and may still run."""
+    Returns True only when the process is confirmed gone."""
     outcome = send(record, signal.SIGTERM)
     if outcome != "sent":
         return outcome == "gone"
@@ -116,8 +116,11 @@ def stop_one(record, seconds=20):
         reap(record["pid"])
         time.sleep(0.1)
     if send(record, signal.SIGKILL) == "sent":
-        reap(record["pid"])
-    return True
+        deadline = time.monotonic() + 5
+        while alive(record) and time.monotonic() < deadline:
+            reap(record["pid"])
+            time.sleep(0.05)
+    return not alive(record)  # confirmed gone, or not
 
 
 def reap(pid):
@@ -192,7 +195,9 @@ def stop_group(group, seconds=30, report=print):
     if left:
         report(f"rig: could not stop processes {left} of group {pgid}; they may still run")
         return len(signalled), left
-    stop_one(holder, seconds=5)
+    if not stop_one(holder, seconds=5) or alive(holder):
+        report(f"rig: could not stop the group holder {holder['pid']}; it may still run")
+        return len(signalled), [holder["pid"]]
     return len(signalled) + 1, []
 
 

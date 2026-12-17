@@ -19,6 +19,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -32,9 +33,9 @@ from .network import HERE, RigError, safe_env
 
 SYSTEM_IMAGE = "Ubuntu 24.04 LTS x64"
 VERIFY_SECONDS = 600
-SETTLE_LISTINGS = 3
-SETTLE_SPACING_SECONDS = 60
 RETIRED = "retired"
+VERSION = "perf-rig 1"
+ID_SHAPE = re.compile(r"[A-Za-z0-9-]{8,64}")
 LOCK_WAIT_SECONDS = 60
 BACKOFF_SECONDS = (30, 60, 120, 300, 600, 900)
 UNIT_PREFIX = "perf-rig-watchdog-"
@@ -44,12 +45,15 @@ PLAN_DOCUMENT_PRICES = {"vc2-4c-8gb": 55_000, "vc2-2c-4gb": 27_000}
 
 
 def say(message):
-    print(time.strftime("%H:%M:%S"), message, flush=True)
+    try:
+        print(time.strftime("%H:%M:%S"), message, flush=True)
+    except OSError:
+        pass  # a full disk under the log must not stop a sweep
 
 
 def loud(message):
     bar = "!" * 78
-    print(f"\n{bar}\n{message}\n{bar}\n", flush=True)
+    say(f"\n{bar}\n{message}\n{bar}\n")
 
 
 class Home:
@@ -173,9 +177,11 @@ def describe(machines, price, spent, cap, source, reserve):
         lines.append(f"  {money.REGIONS[region]:<11} ({region}): {', '.join(names)}")
     lines.append(f"about {money.dollars(money.cost(count, price, money.EXPECTED_RUN_HOURS * 3600))} dollars for "
                  f"{money.EXPECTED_RUN_HOURS} hours; {money.dollars(reserve)} reserved for the worst case "
-                 "(five billed hours: four to the watchdog, the clean-up, and a fallback attempt if one is possible)")
+                 f"({money.RESERVED_HOURS} billed hours for every machine, and for a fallback attempt "
+                 "if one is possible)")
     lines.append(f"price {price / 10_000:.2f} cents an hour ({source}); committed so far "
-                 f"{money.dollars(spent)} dollars; cap {money.dollars(cap)} dollars")
+                 f"{money.dollars(spent)} dollars; a run starts only while committed plus reserved stays "
+                 f"within {money.dollars(cap)} dollars (hard cap {money.dollars(money.HARD_CAP)})")
     return "\n".join(lines)
 
 
@@ -190,7 +196,9 @@ def plan(args, home=None):
     price = PLAN_DOCUMENT_PRICES.get(args.plan)
     if price is None:
         raise RigError(f"no estimate for plan {args.plan}; cloud up reads the provider's price")
-    reserve = money.run_reservation(args.validators, args.plan, price)
+    rates = dict.fromkeys(money.REGIONS, price)
+    reserve = money.reservation(priced(machines, rates)) + money.reservation(
+        priced(money.fallback_layout(args.validators, args.plan), rates) or [])
     print(describe(machines, price, spent, cap, "estimate from the plan document, not the provider", reserve))
     if spent + reserve > cap:
         raise RigError("at that estimate the run would pass the cap; cloud up would refuse it")
@@ -268,41 +276,60 @@ def open_runs(home, log=say):
     return runs, damaged
 
 
-def needs_settling(home, runs):
-    """True when a create request may have taken effect without the rig knowing: a run
-    recorded an unknown outcome, or the ledger holds a machine asked for and never confirmed."""
-    if any(run.get("unknown_create") for run in runs):
-        return True
-    try:
-        return bool(money.Ledger(home.path).unconfirmed())
-    except RigError:
-        return True  # the ledger cannot say, so assume it
-
-
-def settle(client, sleep=time.sleep, log=say):
-    """After an unknown create outcome one clean listing proves little: the machine may
-    appear late. Require several clean listings, spaced apart, and delete what appears."""
-    for check in range(1, SETTLE_LISTINGS + 1):
-        sleep(SETTLE_SPACING_SECONDS)
-        if not clear_and_verify(client, 0, sleep, log) or client.rig_instances():
-            log(f"sweep: settling listing {check} of {SETTLE_LISTINGS} was not clean")
+def same_account(client, runs, log=say):
+    """Whether the key in use belongs to the provider account each open run was rented on.
+    A run rented before any machine was asked for has no account on record and passes."""
+    for run in runs:
+        account = run.get("account")
+        if not isinstance(account, dict):
+            continue
+        try:
+            matches = (client.account_identity() == account.get("identity")
+                       and client.key_hash(account.get("salt", "")) == account.get("key_hash"))
+        except RigError as error:
+            log(f"sweep: the provider account could not be checked: {error}")
             return False
-    log(f"sweep: {SETTLE_LISTINGS} further listings {SETTLE_SPACING_SECONDS} s apart were clean")
+        if not matches:
+            return False
     return True
 
 
-def still_present(client, runs, log=say):
-    """Ids of machines created without the rig's tags that the provider still has.
-    They are never deleted here; they are only ever looked up by id."""
-    present = []
-    for run in runs:
-        for instance_id in run.get("unresolved") or []:
-            try:
-                if client.instance(instance_id) is not None:
-                    present.append(instance_id)
-            except RigError as error:
-                log(f"sweep: machine {vultr.sanitise(instance_id)} could not be looked up: {error}")
-                present.append(instance_id)
+def ambiguous(run):
+    """Create requests of a run whose outcome the rig never learned."""
+    return [entry for entry in run.get("creates") or [] if entry.get("state") in ("intent", "unknown")]
+
+
+def run_machine_ids(home, runs, log=say):
+    """Every machine id on record for each open run: from its own file and from the
+    ledger. Returns ({run id: ids}, whether the ledger could be read)."""
+    ids = {run["run_id"]: {entry["id"] for entry in run.get("creates") or []
+                           if isinstance(entry.get("id"), str)} for run in runs}
+    try:
+        for machine in money.Ledger(home.path).load()["machines"]:
+            if machine["id"] is not None and machine["gone_unix"] is None and machine["run_id"] in ids:
+                ids[machine["run_id"]].add(machine["id"])
+        return ids, True
+    except RigError as error:
+        log(f"sweep: the ledger cannot name the machines: {error}")
+        return ids, False
+
+
+def still_present(client, ids, log=say):
+    """The ids the provider still has. An id counts as gone only when it is missing from
+    the full listing and a lookup by that id answers not-found. Nothing is deleted here."""
+    try:
+        listed = {record["id"] for record in client.inventory()}
+    except RigError as error:
+        log(f"sweep: the account listing failed: {error}")
+        return set(ids)
+    present = set()
+    for instance_id in sorted(ids):
+        try:
+            if instance_id in listed or client.instance(instance_id) is not None:
+                present.add(instance_id)
+        except RigError as error:
+            log(f"sweep: machine {vultr.sanitise(instance_id)} could not be looked up: {error}")
+            present.add(instance_id)
     return present
 
 
@@ -325,8 +352,9 @@ def remove_private(folder, keep_env=False):
 
 
 def finish_run(home, run, client, systemd, stop_timer, log=say):
-    """After the account was verified clean, under the lock: remove one run's access key
-    at the provider and its private files here, and retire its watchdog timer.
+    """After the account was verified clean and every machine of the run confirmed gone,
+    under the lock: remove the run's access key at the provider and its private files
+    here, and retire its watchdog timer.
 
     Every step is tried whatever the others did. The run is marked clean only when
     all of them succeeded; otherwise what is left is recorded and tried again by
@@ -341,7 +369,11 @@ def finish_run(home, run, client, systemd, stop_timer, log=say):
             pending.append("provider access key")
             log(f"sweep: access key of run {run_id} not removed at the provider: {error}")
     if stop_timer:
-        systemd.stop(unit_name(run_id))  # before its key file goes
+        try:
+            systemd.stop(unit_name(run_id))  # before its key file goes
+        except (RigError, OSError, subprocess.SubprocessError) as error:
+            pending.append("watchdog timer")
+            log(f"sweep: the watchdog timer of run {run_id} could not be stopped: {vultr.sanitise(error)}")
     left = remove_private(home.run_dir(run_id))
     if left:
         pending.append("local private files")
@@ -357,35 +389,46 @@ def finish_run(home, run, client, systemd, stop_timer, log=say):
 def sweep_once(home, client, systemd, only_run=None, wait_seconds=None, sleep=time.sleep):
     """One full sweep, to be called with the lock held.
 
-    0: the account is verified clean and everything that belonged to the runs is removed.
+    0: the account is verified clean, every machine on record is confirmed gone by id,
+       and everything that belonged to the runs is removed.
     1: the machines are gone, but some clean-up is left; it is recorded and tried again.
-    2: not verified clean, or a machine created without tags still exists. The watchdog stays.
+    2: not verified. The watchdog stays, and nothing of that run is settled.
 
-    `only_run` is the watchdog's own run: it finishes that run alone and stops no timer,
-    so another run's pending timer keeps the files it needs.
+    `only_run` is the watchdog's own run: it finishes that run alone and stops no timer.
     """
+    runs, damaged = open_runs(home)
+    if not same_account(client, runs):
+        loud("WRONG PROVIDER ACCOUNT: the key in use is not the one this run was rented with. "
+             "Nothing was deleted or settled. Use the run's own key and run: rig cloud sweep")
+        return 2
     if not clear_and_verify(client, wait_seconds, sleep):
         return 2
-    runs, damaged = open_runs(home)
-    if needs_settling(home, runs) and not settle(client, sleep):
-        return 2
-    unresolved = still_present(client, runs)
-    if unresolved:
-        loud(f"MACHINES WITHOUT THE RIG'S TAGS STILL EXIST AND ARE BILLED: {', '.join(unresolved)}. "
-             "The rig will not delete them. Remove them by hand, then run: rig cloud sweep")
-    code = 2 if unresolved else (1 if damaged else 0)
+    ids, ledger_read = run_machine_ids(home, runs)
+    present = still_present(client, set().union(*ids.values()) if ids else set())
+    blocked = set()
+    for run in runs:
+        here = sorted(ids[run["run_id"]] & present)
+        if here:
+            blocked.add(run["run_id"])
+            loud(f"MACHINES OF RUN {run['run_id']} STILL EXIST WITHOUT THE RIG'S EXACT TAGS AND ARE BILLED: "
+                 f"{', '.join(here)}. The rig will not delete them. Remove them by hand, then run: rig cloud sweep")
+        unknown = ambiguous(run)
+        if unknown:
+            blocked.add(run["run_id"])
+            labels = ", ".join(vultr.sanitise(entry.get("label")) for entry in unknown)
+            loud(f"RUN {run['run_id']} HAS {len(unknown)} CREATE REQUEST(S) WITH AN UNKNOWN OUTCOME ({labels}). "
+                 "Look for such a machine at the provider, then run: rig cloud resolve --run "
+                 f"{run['run_id']} --instance ID   or   --none")
+    code = 2 if blocked else (1 if damaged or not ledger_read else 0)
     try:
-        total = money.Ledger(home.path).settle_all(unresolved)
+        total = money.Ledger(home.path).settle_all(keep_ids=present, keep_runs=blocked)
         say(f"sweep: ledger total {money.dollars(total)} dollars")
     except RigError as error:
         code = max(code, 1)
-        say(f"sweep: the machines are gone, but the ledger was not updated: {error}")
+        say(f"sweep: the ledger was not updated: {error}")
     for run in runs:
-        if only_run is not None and run["run_id"] != only_run:
-            continue
-        if set(run.get("unresolved") or []) & set(unresolved):
-            continue  # its watchdog and its key file stay until those machines are gone
-        run["unresolved"], run["unknown_create"] = [], False
+        if run["run_id"] in blocked or (only_run is not None and run["run_id"] != only_run):
+            continue  # its watchdog and its key file stay
         if not finish_run(home, run, client, systemd, stop_timer=only_run is None):
             code = max(code, 1)
     return code
@@ -405,6 +448,33 @@ def down(args, home=None, client=None, systemd=None, sleep=time.sleep):
     return sweep(args, home, client, systemd, sleep)
 
 
+def resolve(args, home=None):
+    """The operator's answer to a create request whose outcome the rig never learned,
+    given after looking at the provider. Nothing closes such a request by itself."""
+    home = home or Home()
+    if (args.instance is None) == (not args.none):
+        raise RigError("give exactly one of --instance ID and --none")
+    with home.lock():
+        run = home.read_run(args.run)
+        unknown = ambiguous(run)
+        if not unknown:
+            raise RigError(f"run {args.run} has no create request with an unknown outcome")
+        entry = unknown[0]
+        if args.none:
+            entry["state"] = "resolved-none"
+        else:
+            if not isinstance(args.instance, str) or not ID_SHAPE.fullmatch(args.instance):
+                raise RigError("--instance is not a machine id")
+            entry.update(state="resolved-id", id=args.instance)
+            # The machine stays on the books. It is deleted only if it carries the rig's exact
+            # tags; either way the run stays open until a lookup by this id shows it gone.
+            money.Ledger(home.path).created(entry["label"], args.instance)
+        home.write_run(run)
+    say(f"run {args.run}: request {vultr.sanitise(entry.get('label'))} recorded as {entry['state']}; "
+        f"{len(unknown) - 1} still unknown. Next: rig cloud sweep")
+    return 0
+
+
 def retire(home, run_id):
     """A durable mark that this run must ask for no more machines."""
     folder = home.run_dir(run_id)
@@ -421,31 +491,44 @@ def may_create(home, run, now=None):
         raise RigError("this run's deadline has passed; no more machines are asked for")
 
 
+def watchdog_attempt(home, run_id, client_factory, systemd, sleep):
+    """One try. Deleting machines never depends on the state folder being writable."""
+    try:
+        retire(home, run_id)  # so a `cloud up` still running asks for nothing more
+    except BaseException as error:  # noqa: BLE001 - a full disk must not stop the deletion
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        say(f"watchdog: the run could not be marked retired: {vultr.sanitise(error)}")
+    entered = False
+    try:
+        with home.lock(wait_seconds=LOCK_WAIT_SECONDS, sleep=sleep) as held:
+            entered = True
+            if held:
+                return sweep_once(home, client_factory(), systemd, only_run=run_id, sleep=sleep)
+            say("watchdog: another command holds the lock; deleting machines only")
+    except OSError as error:
+        if entered:
+            raise
+        say(f"watchdog: the lock could not be taken ({vultr.sanitise(error)}); deleting machines only")
+    # Without the lock: delete, and settle nothing, remove no credential, mark nothing clean.
+    clear_and_verify(client_factory(), sleep=sleep)
+    return 2
+
+
 def watchdog_sweep(home, run_id, client_factory, systemd, sleep=time.sleep, attempts=None):
     """What the timer runs. It never gives up: every failure is logged and tried again,
-    with a missing ledger, a damaged record or a provider that will not answer.
-
-    It first retires its run, so a `cloud up` still running asks for nothing more.
-    With the lock it does a full sweep. Without the lock, because another command
-    holds it, it only deletes machines: it settles nothing, removes no credential
-    and marks nothing clean, and it comes back until it can finish under the lock.
-    """
+    with a missing ledger, a damaged record, a full disk or a provider that will not answer.
+    It ends only after a full sweep under the lock that returned 0."""
     say(f"watchdog of run {run_id}: sweeping every perf-rig machine")
     attempt = 0
     while attempts is None or attempt < attempts:
         attempt += 1
         try:
-            retire(home, run_id)
-            with home.lock(wait_seconds=LOCK_WAIT_SECONDS, sleep=sleep) as held:
-                if held:
-                    code = sweep_once(home, client_factory(), systemd, only_run=run_id, sleep=sleep)
-                    if code == 0:
-                        say(f"watchdog: account verified clean on attempt {attempt}")
-                        return 0
-                    say(f"watchdog: sweep ended with code {code}; not finished")
-                else:
-                    say("watchdog: another command holds the lock; deleting machines only")
-                    clear_and_verify(client_factory(), sleep=sleep)
+            code = watchdog_attempt(home, run_id, client_factory, systemd, sleep)
+            if code == 0:
+                say(f"watchdog: account verified clean on attempt {attempt}")
+                return 0
+            say(f"watchdog: sweep ended with code {code}; not finished")
         except BaseException as error:  # noqa: BLE001 - the watchdog must outlive any fault
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -467,20 +550,37 @@ def make_keys(folder):
     return (folder / "id_ed25519.pub").read_text().strip()
 
 
+def copy_watchdog_code(folder):
+    """Put the rig's own code beside the run's record and prove the copy starts, so that
+    a later change of this checkout cannot break the watchdog. Returns the copied entry script."""
+    target = folder / "watchdog-code"
+    target.mkdir(mode=0o700)
+    (target / "riglib").mkdir(mode=0o700)
+    shutil.copy2(HERE / "rig", target / "rig")
+    for source in sorted((HERE / "riglib").glob("*.py")):
+        shutil.copy2(source, target / "riglib" / source.name)
+    check = subprocess.run([sys.executable, str(target / "rig"), "--version"], capture_output=True,
+                           text=True, timeout=60, env=safe_env())
+    if check.returncode != 0 or VERSION not in check.stdout:
+        raise RigError("the copy of the rig made for the watchdog does not start; refusing to rent anything")
+    return target / "rig"
+
+
 def start_watchdog(home, run, systemd, key, command=None):
     """Create the timer for the run's recorded deadline and prove it is waiting. The key
-    reaches the unit through a private file, never a command line."""
+    reaches the unit through a private file, never a command line. The timer runs a
+    copy of the rig kept in the run's own folder."""
     if not systemd.lingering():
         raise RigError("user lingering is off, so the watchdog would die with the session; "
                        "enable it with `loginctl enable-linger` first")
     folder = home.run_dir(run["run_id"])
+    entry = copy_watchdog_code(folder)
     env_file = folder / "watchdog.env"
     handle = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(handle, "w") as out:
         out.write(f"{vultr.KEY_VARIABLE}={key}\n")
     unit = unit_name(run["run_id"])
-    command = command or [sys.executable, str(HERE / "rig"), "cloud", "sweep", "--watchdog",
-                          "--run", run["run_id"]]
+    command = command or [sys.executable, str(entry), "cloud", "sweep", "--watchdog", "--run", run["run_id"]]
     try:
         systemd.start_timer(unit, run["watchdog_deadline_unix"], env_file, folder / "watchdog.log", command)
         if not systemd.timer_active(unit):
@@ -491,60 +591,119 @@ def start_watchdog(home, run, systemd, key, command=None):
     return unit
 
 
-def create_machines(home, client, book, run, machines, price, os_id):
+def create_machines(home, client, book, run, machines, os_id):
+    """Ask for each machine. The run's file is rewritten (one write, one rename) before
+    each request with the intent and after it with the outcome and the machine's id."""
     validators = sum(1 for machine in machines if machine["role"] == "validator")
     for machine in machines:
         # The layout size is in the name, so a fallback attempt never repeats a label.
         label = f"perf-rig-{run['run_id']}-{validators}v-{machine['name']}"
         may_create(home, run)                                      # retired or past the deadline: stop
-        book.intent(run["run_id"], label, machine["plan"], price)  # before the request
+        entry = {"label": label, "region": machine["region"], "price": machine["price"],
+                 "state": "intent", "id": None}
+        run.setdefault("creates", []).append(entry)
+        home.write_run(run)                                        # before the request
+        book.intent(run["run_id"], label, machine["plan"], machine["price"])
         try:
             made = client.create_instance(region=machine["region"], plan=machine["plan"], os_id=os_id,
                                           label=label, run_id=run["run_id"], ssh_key_id=run["ssh_key"]["id"])
         except vultr.Refused:
-            book.withdraw(label)  # a definite no: that machine does not exist
+            entry["state"] = "refused"                             # a definite no: it does not exist
+            home.write_run(run)
+            book.withdraw(label)
             raise
         except vultr.Untagged as error:
-            # It exists and is not provably ours. Keep its id and its cost until it is gone.
-            book.created(label, error.instance_id)
-            run.setdefault("unresolved", []).append(error.instance_id)
+            # It exists and is not provably ours. Its id and its cost stay until it is gone.
+            entry.update(state="untagged", id=error.instance_id)
             home.write_run(run)
+            book.created(label, error.instance_id)
             raise
         except BaseException:
-            # Unknown outcome: the intent stays in the ledger, and the sweep must settle.
-            run["unknown_create"] = True
+            entry["state"] = "unknown"                             # only the operator can close this
             home.write_run(run)
+            say(f"the outcome of the request for {label} is unknown")
             raise
+        entry.update(state="created", id=made["id"])
+        home.write_run(run)                                        # after it, with the id
         book.created(label, made["id"])
         machine["id"] = made["id"]
     return machines
 
 
-def rent(args, home, client, book, run, price, os_id, cap, sleep=time.sleep):
-    """Rent the full layout. Only if the provider definitely refuses it, clear up,
-    check the money again and rent 13 validators."""
-    full = money.machine_layout(args.validators, args.plan)
+def rent(args, home, client, book, run, layouts, os_id, limit, sleep=time.sleep):
+    """Rent the full layout. Only if the provider definitely refuses it: clear up, confirm
+    every machine of the refused attempt gone by id, check the money again, rent 13 validators."""
+    full, fallback = layouts
     try:
-        return create_machines(home, client, book, run, full, price, os_id)
+        return create_machines(home, client, book, run, full, os_id)
     except vultr.Refused as error:
         say(f"the provider refused a machine at {args.validators} validators: {error}")
-    fallback = money.fallback_layout(args.validators, args.plan)
-    if not clear_and_verify(client, sleep=sleep):
-        raise RigError("the provider refused the layout and the clean-up is not verified")
-    book.gone(run["run_id"])  # verified: the refused attempt's machines no longer exist
+    made = {entry["id"] for entry in run.get("creates") or [] if isinstance(entry.get("id"), str)}
+    if not clear_and_verify(client, sleep=sleep) or still_present(client, made):
+        raise RigError("the provider refused the layout and the clean-up is not confirmed for every machine")
+    book.gone(run["run_id"])  # each one confirmed gone by id
     if fallback is None:
         raise RigError("the provider refused the layout; nothing is left running")
-    # The cap again, with what the refused attempt really cost.
-    if book.committed() > cap or money.reservation(len(fallback), price) + \
+    # The money again, with what the refused attempt really cost.
+    if book.committed() > limit or money.reservation(fallback) + \
             book.run_cost(run["run_id"]) > book.reserved(run["run_id"]):
-        raise RigError("the fallback would pass the reservation or the cap; not started")
+        raise RigError("the fallback would pass the reservation or the limit; not started")
     loud(f"FALLING BACK TO {money.FALLBACK_VALIDATORS} VALIDATORS: the provider refused "
          f"{len(full)} machines. Results are not comparable with a {args.validators}-validator run. "
          "Ask the provider for a higher limit.")
     try:
-        return create_machines(home, client, book, run, fallback, price, os_id)
+        return create_machines(home, client, book, run, fallback, os_id)
     except vultr.Refused as error:
         raise RigError(f"the provider refused the 13-validator layout too: {error}") from None
+
+
+def reconcile(home, book):
+    """Before any money is reserved: the ledger must account for every machine the run
+    files name, and must not hold a settled run that never had a machine."""
+    data = book.load()
+    known = {machine["id"] for machine in data["machines"] if machine["id"] is not None}
+    with_machines = {machine["run_id"] for machine in data["machines"]}
+    for entry in data["runs"]:
+        if entry["settled"] and entry["run_id"] not in with_machines:
+            raise RigError(f"the ledger holds settled run {entry['run_id']} without any machine; "
+                           "repair the ledger by hand before any rental")
+    for run_id in home.run_ids():
+        run = home.read_run(run_id)
+        named = {entry.get("id") for entry in (run.get("creates") or []) + (run.get("machines") or [])}
+        missing = sorted(identity for identity in named if isinstance(identity, str) and identity not in known)
+        if missing:
+            raise RigError(f"run {run_id} names machines the ledger does not account for "
+                           f"({', '.join(missing)}); repair the ledger by hand before any rental")
+
+
+def priced(machines, rates):
+    for machine in machines or []:
+        machine["price"] = rates[machine["region"]]
+    return machines
+
+
+def abandon(home, run, client, book, systemd):
+    """A start that failed before any machine was asked for: nothing can be billed, so
+    the reservation is withdrawn and the credentials go, whatever else fails."""
+    folder = home.run_dir(run["run_id"])
+    try:
+        for step, action in (("watchdog timer", lambda: systemd.stop(unit_name(run["run_id"]))),
+                             ("provider access key", lambda: run.get("ssh_key") and client.delete_ssh_key(run["ssh_key"])),
+                             ("reservation", lambda: book.cancel(run["run_id"]))):
+            try:
+                action()
+            except BaseException as error:  # noqa: BLE001 - each step is independent
+                if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                    raise
+                say(f"start failed: {step} not cleaned up: {vultr.sanitise(error)}")
+                run.setdefault("cleanup_pending", []).append(step)
+    finally:
+        left = remove_private(folder)  # always, even when a step above raised
+        if left:
+            run.setdefault("cleanup_pending", []).append("local private files")
+            loud(f"COULD NOT DELETE {', '.join(left)}. Delete them by hand")
+        run["clean"] = not run.get("cleanup_pending")
+        home.write_run(run)
 
 
 def operator_address(text):
@@ -564,11 +723,11 @@ def up(args, home=None, client=None, systemd=None, sleep=time.sleep, prepare=Non
 
 
 def _up(args, home, client, systemd, sleep, prepare, key):
-    cap = money.effective_cap(args.cap)
+    limit = money.effective_cap(args.cap)
     operator = operator_address(args.operator_ip)
-    machines = money.machine_layout(args.validators, args.plan)
     book = money.Ledger(home.path)
     book.load()  # missing or damaged: no rental
+    reconcile(home, book)
     key = key or vultr.key_from_environment()
     client = client or vultr.Vultr(key)
     if client.rig_instances():
@@ -576,16 +735,22 @@ def _up(args, home, client, systemd, sleep, prepare, key):
     if systemd.pending() or [r for r in home.run_ids() if not home.read_run(r).get("clean")]:
         raise RigError("an earlier run is not verified clean or its watchdog is pending; "
                        "run cloud sweep first")
-    price = client.plan_price(args.plan)  # from the provider only
+    full = money.machine_layout(args.validators, args.plan)
+    fallback = money.fallback_layout(args.validators, args.plan)
+    rates, basis = client.plan_rates(args.plan, sorted(money.REGIONS))  # from the provider only
+    layouts = (priced(full, rates), priced(fallback, rates))
     os_id = client.os_id(SYSTEM_IMAGE)
-    reserve = money.run_reservation(args.validators, args.plan, price)
-    print(describe(machines, price, book.committed(), cap, "from the provider", reserve))
+    reserve = money.reservation(full) + money.reservation(fallback or [])
+    print(describe(full, max(rates.values()), book.committed(), limit, f"from the provider; {basis}", reserve))
+    salt = secrets.token_hex(16)
+    account = {"identity": client.account_identity(), "salt": salt, "key_hash": client.key_hash(salt)}
 
     started = int(time.time())
     run = {"run_id": time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2),
            "started_unix": started, "watchdog_deadline_unix": started + money.WATCHDOG_SECONDS,
            "plan": args.plan, "requested_validators": args.validators, "operator_ip": operator,
-           "price_microusd_per_hour": price, "clean": False}
+           "rates_microusd_per_hour": rates, "price_basis": basis, "account": account,
+           "creates": [], "clean": False}
     folder = home.run_dir(run["run_id"])
     folder.mkdir(parents=True, mode=0o700)
     home.write_run(run)
@@ -596,10 +761,10 @@ def _up(args, home, client, systemd, sleep, prepare, key):
         home.write_run(run)
         say(f"run {run['run_id']}; watchdog timer {run['watchdog_unit']} fires at "
             f"{time.strftime('%H:%M:%S', time.localtime(run['watchdog_deadline_unix']))}")
-        book.reserve(run["run_id"], reserve, cap)
+        book.reserve(run["run_id"], reserve, limit)
         run["ssh_key"] = client.create_ssh_key(f"perf-rig-run-{run['run_id']}", public_key)
         home.write_run(run)
-        run["machines"] = rent(args, home, client, book, run, price, os_id, cap, sleep)
+        run["machines"] = rent(args, home, client, book, run, layouts, os_id, limit, sleep)
         run["validators"] = sum(1 for machine in run["machines"] if machine["role"] == "validator")
         home.write_run(run)
         say(f"{len(run['machines'])} machines requested; waiting for addresses")
@@ -611,6 +776,11 @@ def _up(args, home, client, systemd, sleep, prepare, key):
         prepare(home, run, client)
         home.write_run(run)
     except BaseException as error:
+        if not run.get("creates"):
+            # No machine was ever asked for. Credentials go whatever a listing or a timer says.
+            loud(f"START FAILED BEFORE ANY MACHINE WAS ASKED FOR ({vultr.sanitise(error)}).")
+            abandon(home, run, client, book, systemd)
+            raise
         loud(f"START FAILED ({vultr.sanitise(error)}). Sweeping now; the watchdog stays until the "
              "account is verified clean.")
         code = sweep_once(home, client, systemd, sleep=sleep)
