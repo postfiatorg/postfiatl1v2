@@ -37,7 +37,7 @@ Where timings are available, samples include `substeps_ms` and summaries include
 
 ## Normal payment forwarding on 17 December 2026
 
-In [spread-normal](results/2026-12-17/spread-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). The last six measurement rows time parts of the same 44 forwarded payments. The network label `spread-six-20261217` identifies the test on rented machines.
+For [six validators](results/2026-12-17/spread-normal/) and [25 validators](results/2026-12-17/spread-25-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). Both sets have 50 payments each with the switches `off` and `both-on`. Only the six-validator test includes refresh alone and forced forwarding. Its last six measurement rows time parts of the same 44 forwarded payments.
 
 ## Durable FastPay clock
 
@@ -66,4 +66,4 @@ The [report](../../docs/status/feature-payments-20261217.md) uses nearest ranks.
 - [Live FastPay](results/2026-12-17/live-fastpay/) has both clocks for the same 50 sends. The trace starts with the first deposit counted in the deposit series.
 - [Live normal payments](results/2026-12-17/live-normal/) has 25 accepted receipts.
 - [Live deposits and withdrawals](results/2026-12-17/live-series/) has five of each. Its trace covers the remaining four deposits and all five withdrawals.
-- [FastPay on rented machines](results/2026-12-17/spread-fastpay/) has ten cycles of one deposit, five payments and one withdrawal. The network label `spread-six-20261217` identifies this test. Only APPLY was timed for transfers.
+- FastPay on [six rented validators](results/2026-12-17/spread-fastpay/) and [25 rented validators](results/2026-12-17/spread-25-fastpay/) has ten cycles per network of one deposit, five payments and one withdrawal. Only APPLY was timed for transfers. The network labels are `spread-six-20261217` and `spread-25-20261217`.

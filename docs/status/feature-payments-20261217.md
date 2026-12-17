@@ -38,14 +38,25 @@ The [payment latency specification](../specs/payment-latency-v1.md) places the b
 
 These are separate medians. The later balance check showed the payment a median 2.91 seconds after the first request. I kept the [call trace](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/feature-payments/results/2026-12-17/live-fastpay/trace.jsonl) for all 50 sends, including the 41 that took over a second to apply.
 
-## Six rented validators across three continents
+## 25 rented validators across three continents
 
-I also measured 50 FastPay sends on rented machines running main (`8df902e9c`) with production timers. The client and proxy shared one server in Europe. All 50 confirmed. APPLY took a median **1,073.1 ms**, with 90% within 1,253.5 ms, 95% within 1,358.0 ms and a longest wait of 1,771.4 ms.
+I measured the same ten cycles on six and 25 rented validators running main (`8df902e9c`) with production timers. Each cycle had one deposit, five payments and one withdrawal, one at a time. All 70 operations confirmed on each network. The client and proxy shared a server in Europe and skipped the separate certificate storage call.
 
-Collecting signatures took a median 419.9 ms and the apply call took 605.4 ms. This direct route skipped the separate certificate storage call. I kept it separate from the browser series. All ten deposits and ten withdrawals confirmed, with medians of 6,037.2 ms and 881.3 ms respectively.
+The median FastPay payment took **1.07 seconds on six validators** and **1.20 seconds on 25**. Times below are in milliseconds. The payment clock ends when the wallet verifies signed confirmations from five of six or 17 of 25 validators.
+
+| Step | Validators | Tries | Median | 90 of 100 | 95 of 100 | Longest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Into FastPay | 6 | 10 | 6,037.2 | 6,505.5 | 7,057.7 | 7,057.7 |
+| Into FastPay | 25 | 10 | 14,270.0 | 15,720.4 | 16,993.3 | 16,993.3 |
+| FastPay until applied | 6 | 50 | 1,073.1 | 1,253.5 | 1,358.0 | 1,771.4 |
+| FastPay until applied | 25 | 50 | 1,199.4 | 1,598.9 | 1,689.9 | 1,811.3 |
+| Out of FastPay | 6 | 10 | 881.3 | 917.7 | 969.6 | 969.6 |
+| Out of FastPay | 25 | 10 | 1,129.3 | 1,220.2 | 2,259.1 | 2,259.1 |
+
+Collecting signatures took a median 419.9 ms on six validators and 407.3 ms on 25. The apply call took 605.4 ms and 713.8 ms respectively. These are separate medians. Deposits, withdrawals and the wait to spend again are outside the payment clock.
 
 ## What remains unmeasured
 
-I did not run a browser beside the servers or measure how much time each hop through the gateway, relay and proxy added. Results for 25 validators will follow separately.
+I did not run a browser beside the servers or measure how much time each hop through the gateway, relay and proxy added.
 
 [Live and rented results](https://github.com/postfiatorg/postfiatl1v2/tree/main/benchmarks/feature-payments/results/2026-12-17) · [Guide to the files](https://github.com/postfiatorg/postfiatl1v2/blob/main/benchmarks/feature-payments/README.md#payment-times-on-17-december-2026)
