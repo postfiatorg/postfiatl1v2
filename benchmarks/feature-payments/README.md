@@ -35,6 +35,10 @@ Where timings are available, samples include `substeps_ms` and summaries include
 - FastPay sends and withdrawals measure the first signing request through the vote that reaches quorum (five of six here). The proxy agreement check on that reply is **inside** this interval. Parallel checks overlap. Applying runs from the apply request to its reply. The full time also includes local certificate work and acknowledgement checks.
 - For a normal payment, admission is `mempool_submit_ms` and the wait for certification is `certified_round_ms`. The route is the rest of the client wait, including any readiness and local overhead. It is not a measure of network travel alone. A later receipt lookup or missing validator timings leave this breakdown absent.
 
+## Normal payment forwarding on 17 December 2026
+
+In [spread-normal](results/2026-12-17/spread-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). The last six measurement rows time parts of the same 44 forwarded payments. The network label `spread-six-20261217` identifies the test on rented machines.
+
 ## Durable FastPay clock
 
 Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
