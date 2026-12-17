@@ -9,12 +9,15 @@ const VALIDATOR_IDS = ['v0', 'v1', 'v2', 'v3'];
 
 async function main() {
   let now = 0;
-  const heights = new Map(VALIDATOR_IDS.map(id => [id, 10]));
+  const statusHeights = new Map(VALIDATOR_IDS.map(id => [id, 10]));
+  const finalityHeights = new Map();
   const servers = new Map(), fleet = [];
   for (const validatorId of VALIDATOR_IDS) {
     const server = net.createServer(socket => socket.once('data', data => {
       const req = JSON.parse(data);
-      const result = req.method === 'status' ? { block_height: heights.get(validatorId) } : { validatorId };
+      const result = req.method === 'status'
+        ? { block_height: statusHeights.get(validatorId) }
+        : { validatorId, finality: { block: { header: { height: finalityHeights.get(validatorId) } } } };
       socket.end(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
     }));
     server.listen(0, '127.0.0.1');
@@ -26,6 +29,7 @@ async function main() {
     PROPOSER_REFRESH_ENABLED: true, upstreamClockMs: () => now, RPC_READ_REPLICAS: '', TCP_TIMEOUT_MS: 1000 };
   const proxy = create(runtime);
   const choice = async () => (await proxy.resolveRpcTarget(SUBMIT)).endpoint.validatorId;
+  const submit = async (id) => (await proxy.rpcForwardLine({ id, method: SUBMIT }, 1000, 'default', null)).endpoint.validatorId;
   const roundRobins = async () => {
     const seen = new Set();
     for (let i = 0; i < fleet.length; i += 1) seen.add(await choice());
@@ -34,18 +38,30 @@ async function main() {
   try {
     const refresh = proxy.startProposerRefresh();
     await refresh.initial;
-    // All four at 10: next height 11 -> 11 % 4 = 3.
+    // A quorum (3 of 4) at 10: next height 11 -> 11 % 4 = 3.
     assert.equal(await choice(), 'v3');
 
-    // v1 reports 1000, so that 1001 % 4 would land on itself. A quorum (3 of 4) is still at 10.
-    heights.set('v1', 1000);
+    // v3's finality answer names block 11, one above the quorum: the choice moves at once to 12 % 4 = 0.
+    finalityHeights.set('v3', 11);
+    assert.equal(await submit('submit-11'), 'v3');
+    assert.equal(await choice(), 'v0');
+    console.log('PASS a finality answer one block above the quorum moves the proposer choice at once');
+
+    // v0's finality answer names block 13, two above the quorum: ignored, the choice stays.
+    finalityHeights.set('v0', 13);
+    assert.equal(await submit('submit-13'), 'v0');
+    assert.equal(await choice(), 'v0');
+    console.log('PASS a single answer two blocks above the quorum does not move the proposer choice');
+
+    // v1 reports 1000, so that 1001 % 4 would land on itself: ignored, the choice stays.
+    statusHeights.set('v1', 1000);
     now += 5000;
     await refresh.tick();
-    assert.equal(await choice(), 'v3');
+    assert.equal(await choice(), 'v0');
     console.log('PASS one validator reporting a far higher height does not move the proposer choice');
 
     // A quorum moves to 13: next height 14 -> 14 % 4 = 2.
-    for (const id of ['v0', 'v2', 'v3']) heights.set(id, 13);
+    for (const id of ['v0', 'v2', 'v3']) statusHeights.set(id, 13);
     now += 5000;
     await refresh.tick();
     assert.equal(await choice(), 'v2');
@@ -68,9 +84,7 @@ async function main() {
     const preferred = servers.get('v2');
     preferred.close();
     await once(preferred, 'close');
-    const { line, endpoint } = await proxy.rpcForwardLine({ id: 'submit', method: SUBMIT }, 1000, 'default', null);
-    assert.equal(endpoint.validatorId, 'v3');
-    assert.equal(JSON.parse(line).result.validatorId, 'v3');
+    assert.equal(await submit('submit-failover'), 'v3');
     console.log('PASS a submit fails over to the next validator when the preferred one is unreachable');
   } finally {
     proxy.stopUpstreamRpc();

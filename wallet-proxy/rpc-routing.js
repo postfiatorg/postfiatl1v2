@@ -1485,6 +1485,7 @@ wss } = runtime;
     const PROPOSER_TIP_TTL_MS = Number.isFinite(runtime.PROPOSER_TIP_TTL_MS) && runtime.PROPOSER_TIP_TTL_MS > 0
         ? runtime.PROPOSER_TIP_TTL_MS
         : 15_000;
+    const PROPOSER_TIP_MAX_LEAD_BLOCKS = 1n;
     const tipClockMs = typeof runtime.upstreamClockMs === 'function'
         ? runtime.upstreamClockMs
         : () => Number(process.hrtime.bigint() / 1_000_000n);
@@ -1616,9 +1617,12 @@ wss } = runtime;
         }
     }
 
-    // The highest height that a BFT quorum of the fleet has reached, from fresh
-    // reports only; one validator's report alone cannot raise it. Null when
-    // fewer than a quorum have reported within the TTL.
+    // The tip height used for the proposer choice, from fresh reports only: the
+    // highest height a BFT quorum of the fleet has reached, or a single report up
+    // to PROPOSER_TIP_MAX_LEAD_BLOCKS above it, so a finality reply that names
+    // the new block moves the choice at once. Reports further ahead are ignored
+    // until a quorum reaches them. Null when fewer than a quorum have reported
+    // within the TTL.
     function quorumObservedTipHeight(fleet, now) {
         pruneStaleValidatorTips(now);
         const heights = [];
@@ -1629,7 +1633,8 @@ wss } = runtime;
         const quorum = bftQuorumThreshold(fleet.length);
         if (heights.length < quorum) return null;
         heights.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-        return heights[quorum - 1];
+        const leadLimit = heights[quorum - 1] + PROPOSER_TIP_MAX_LEAD_BLOCKS;
+        return heights.find((height) => height <= leadLimit);
     }
 
     function observeTipHeightFromResponseLine(request, line, host, port) {

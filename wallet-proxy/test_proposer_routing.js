@@ -1210,13 +1210,7 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     );
     assert.strictEqual(fin101.endpoint.validatorId, 'validator-1');
 
-    // 4. validator-1's finality response at height 101 alone does not advance the choice;
-    //    once a quorum reports 101 the next proposer is (102 % 4) = validator-2.
-    assert.strictEqual(
-      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
-      'validator-1',
-    );
-    await reportFrom(['validator-0', 'validator-3'], 'st-101', 'status', { block_height: 101 });
+    // 4. Finality response at height 101 immediately advances next proposer to (102 % 4) = validator-2!
     const nextAfterFin = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
     assert.strictEqual(nextAfterFin.endpoint.validatorId, 'validator-2');
 
@@ -1558,8 +1552,7 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
           assert.strictEqual(fin1.result.served_by, 'validator-2');
           assert.strictEqual(fin1.proxy_route, undefined);
 
-          // fin1 returned height 101 from validator-2 alone; until a quorum reports 101
-          // the choice stays at nextHeight=101 -> validator-2.
+          // fin1 returned height 101 -> nextHeight=102 -> 102 % 3 = 0 -> validator-0
           const fin2 = await callWs(port, {
             version: 'postfiat-local-rpc-v1',
             id: 'ws-fin-2',
@@ -1568,7 +1561,7 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
             proxy_auth_token: TOKEN,
           });
           assert.strictEqual(fin2.ok, true);
-          assert.strictEqual(fin2.result.served_by, 'validator-2');
+          assert.strictEqual(fin2.result.served_by, 'validator-0');
           assert.strictEqual(fin2.proxy_route, undefined);
 
           closeUpstreamRpcConnections();
@@ -1588,7 +1581,7 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
     );
     assert.strictEqual(totalStatusCalls, 3, 'proxy must never issue extra status probes for finality submits');
     assert.strictEqual(v2.requests.filter((r) => r.id === 'ws-fin-1').length, 1);
-    assert.strictEqual(v2.requests.filter((r) => r.id === 'ws-fin-2').length, 1);
+    assert.strictEqual(v0.requests.filter((r) => r.id === 'ws-fin-2').length, 1);
     for (const req of [...v0.requests, ...v1.requests, ...v2.requests]) {
       if (req.method === 'mempool_submit_signed_transfer_finality') {
         assert.deepStrictEqual(Object.keys(req.params), ['signed_transfer_json']);
