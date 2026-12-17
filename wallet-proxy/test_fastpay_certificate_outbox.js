@@ -21,6 +21,7 @@ outbox.enqueue({
 const signedAck = { schema: 'postfiat-fastpay-apply-ack-v1', validator_id: 'validator-0' };
 outbox.markApplied('cert-1', 'validator-0', signedAck);
 outbox.markApplied('cert-1', 'validator-0', signedAck);
+outbox.close();
 
 const recovered = new FastpayCertificateOutbox(file);
 assert.strictEqual(recovered.pending().length, 1);
@@ -47,6 +48,7 @@ assert.throws(
   /terminal result conflicts with its durable record/,
 );
 assert.strictEqual(recovered.complete('cert-1'), true);
+recovered.close();
 const restarted = new FastpayCertificateOutbox(file);
 assert.throws(() => restarted.enqueue(conflictingOperation), /conflicts with its durable record/);
 assert.deepStrictEqual(restarted.pending(), []);
@@ -57,6 +59,7 @@ assert.deepStrictEqual(restarted.terminal({
   request,
 }), terminalResult, 'a lost response must replay after proxy restart');
 assert.throws(() => restarted.terminal(conflictingOperation), /conflicts with its durable record/);
+restarted.close();
 
 const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
 assert.strictEqual(stored.schema, SCHEMA);
@@ -137,6 +140,7 @@ async function testGroupedWrites() {
   assert.equal(writes, 1);
   await Promise.all(submit());
   assert.equal(writes, 2);
+  outbox.close();
   const stored = new FastpayCertificateOutbox(file).pendingRecord('grouped');
   assert.deepStrictEqual(stored.apply_acknowledgements.map(a => a.validator_id), ['a', 'b', 'c', 'd', 'e']);
 }

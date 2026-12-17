@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const LEGACY_SCHEMA = 'postfiat-fastpay-certificate-outbox-v1';
@@ -15,6 +16,66 @@ const MAX_OUTBOX_BYTES = 16 * 1024 * 1024;
 
 const WAL_HEADER = 'postfiat-fastpay-wal-v1\n';
 const MAX_WAL_BYTES = 4 * MAX_OUTBOX_BYTES;
+
+const LOCK_SUFFIX = '.lock';
+const LOCK_SCHEMA = 'postfiat-fastpay-certificate-outbox-lock-v1';
+const LOCK_HEARTBEAT_MS = 10_000;
+const LOCK_STALE_MS = 60_000;
+// Lock paths held by an open outbox in this process.
+const heldLocks = new Set();
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A holder is dead when its heartbeat stopped for LOCK_STALE_MS, or at once
+// when it ran on this host and its process id no longer exists (or is our
+// own id, which a restarted container reuses). A holder on another host is
+// judged by its heartbeat alone.
+function staleLockStat(lockPath) {
+  let stat;
+  let owner = null;
+  try {
+    stat = fs.statSync(lockPath);
+    owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (!stat) throw error;
+  }
+  if (heldLocks.has(lockPath)) return null;
+  if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) return stat;
+  if (owner?.schema === LOCK_SCHEMA && owner.host === os.hostname()
+      && Number.isSafeInteger(owner.pid)
+      && (owner.pid === process.pid || !processAlive(owner.pid))) {
+    return stat;
+  }
+  return null;
+}
+
+// Move a stale lock aside, then check that the file moved is the one judged
+// stale; a lock created in between by another starter is put back.
+function removeStaleLock(lockPath, stale) {
+  const aside = `${lockPath}.stale-${crypto.randomUUID()}`;
+  try {
+    fs.renameSync(lockPath, aside);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  try {
+    if (fs.statSync(aside).ino !== stale.ino) {
+      fs.linkSync(aside, lockPath);
+      throw new Error('FastPay certificate outbox lock changed while it was being taken over');
+    }
+  } finally {
+    fs.rmSync(aside, { force: true });
+  }
+}
 
 function walLine(event) {
   const body = JSON.stringify(event);
@@ -143,9 +204,82 @@ class FastpayCertificateOutbox {
     this.appendedBytes = 0;
     this.sizes = new Map();
     this.liveBytes = 0;
-    this.load();
+    this.acquireLock();
+    try {
+      this.load();
+    } catch (error) {
+      this.close();
+      throw error;
+    }
     for (const record of [...this.records.values(), ...this.completedRecords.values()]) {
       this.trackSize(record.certificate_id, Buffer.byteLength(JSON.stringify(record)) + 1);
+    }
+  }
+
+  // One process writes an outbox file: a second writer would rewrite the
+  // file from its own memory and drop records the first already reported
+  // as durable.
+  acquireLock() {
+    const lockPath = this.filePath + LOCK_SUFFIX;
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+    const owner = { schema: LOCK_SCHEMA, pid: process.pid, host: os.hostname() };
+    let fd;
+    for (let attempt = 0; fd === undefined; attempt += 1) {
+      try {
+        fd = fs.openSync(lockPath, 'wx', 0o600);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        const stale = attempt === 0 ? staleLockStat(lockPath) : null;
+        if (!stale) {
+          throw new Error(`FastPay certificate outbox ${this.filePath} is held by another writer `
+            + `(${lockPath}); a lock whose holder stopped is taken over after ${LOCK_STALE_MS} ms`);
+        }
+        removeStaleLock(lockPath, stale);
+      }
+    }
+    try {
+      fs.writeFileSync(fd, JSON.stringify(owner) + '\n');
+      fs.fsyncSync(fd);
+      this.lock = { path: lockPath, ino: fs.fstatSync(fd).ino };
+    } catch (error) {
+      fs.rmSync(lockPath, { force: true });
+      throw error;
+    } finally { fs.closeSync(fd); }
+    heldLocks.add(lockPath);
+    this.lockHeartbeat = setInterval(() => this.refreshLock(), LOCK_HEARTBEAT_MS);
+    this.lockHeartbeat.unref();
+  }
+
+  assertLockHeld() {
+    let stat = null;
+    try { stat = fs.statSync(this.lock.path); } catch { /* reported below */ }
+    if (stat?.ino !== this.lock.ino) {
+      this.failed = true;
+      throw new Error(`FastPay certificate outbox lost its writer lock ${this.lock.path}`);
+    }
+  }
+
+  refreshLock() {
+    try {
+      this.assertLockHeld();
+      const now = new Date();
+      fs.utimesSync(this.lock.path, now, now);
+    } catch (error) {
+      this.failed = true;
+      console.error(`FastPay certificate outbox stopped writing: ${error.message}`);
+    }
+  }
+
+  // Release the lock so the next process may write. Writes fail afterwards.
+  close() {
+    if (!this.lock || this.closed) return;
+    this.closed = true;
+    clearInterval(this.lockHeartbeat);
+    heldLocks.delete(this.lock.path);
+    try {
+      if (fs.statSync(this.lock.path).ino === this.lock.ino) fs.rmSync(this.lock.path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
     }
   }
 
@@ -500,6 +634,8 @@ class FastpayCertificateOutbox {
   persist(event, record) {
     if (this.replaying) return;
     if (this.failed) throw new Error('FastPay outbox requires restart');
+    if (this.closed) throw new Error('FastPay certificate outbox is closed');
+    this.assertLockHeld();
     const parent = path.dirname(this.filePath);
     fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
     if (this.wal && event) {
@@ -604,6 +740,8 @@ class FastpayCertificateOutbox {
       }
       // No await between the final empty-tail check and publication.
       if (this.failed) throw new Error('FastPay outbox requires restart');
+      if (this.closed) throw new Error('FastPay certificate outbox is closed');
+      this.assertLockHeld();
       fs.renameSync(temp, this.filePath);
       try { syncDirectory(path.dirname(this.filePath)); }
       catch (error) { this.failed = true; throw error; }
@@ -619,6 +757,7 @@ class FastpayCertificateOutbox {
 module.exports = {
   COMPLETED_RETENTION_MS,
   FastpayCertificateOutbox,
+  LOCK_STALE_MS,
   MAX_COMPLETED_CERTIFICATES,
   MAX_OUTBOX_BYTES,
   MAX_PENDING_CERTIFICATES,

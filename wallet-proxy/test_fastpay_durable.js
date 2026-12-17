@@ -57,7 +57,9 @@ async function main() {
   });
   const snapshot = () => {
     fs.copyFileSync(file, join(dir, 'copy'));
-    return new FastpayCertificateOutbox(join(dir, 'copy'), { wal: true });
+    const copy = new FastpayCertificateOutbox(join(dir, 'copy'), { wal: true });
+    copy.close();
+    return copy;
   };
   try {
     const votes = cert.votes;
