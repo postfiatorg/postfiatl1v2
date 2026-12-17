@@ -134,10 +134,18 @@ fn event<'a>(events: &'a [serde_json::Value], name: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("no `{name}` event in {events:?}"))
 }
 
-/// The raw lines the event log holds for `name`, as written.
+/// The raw lines the event log holds for `name`, as written. Every line of
+/// the log must end in exactly one LF, which is all that is taken off: a CR
+/// before it stays in the bytes that are compared.
 fn raw_event_lines<'a>(raw: &'a str, name: &str) -> Vec<&'a str> {
     let marker = format!(r#""event":"{name}""#);
-    raw.lines().filter(|line| line.contains(&marker)).collect()
+    raw.split_inclusive('\n')
+        .map(|line| {
+            line.strip_suffix('\n')
+                .unwrap_or_else(|| panic!("event line without a trailing LF: {line:?}"))
+        })
+        .filter(|line| line.contains(&marker))
+        .collect()
 }
 
 fn raw_event_line<'a>(raw: &'a str, name: &str) -> &'a str {
