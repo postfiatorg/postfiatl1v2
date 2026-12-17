@@ -5,10 +5,26 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import cloud, ledger, local, remote
+from . import cloud, ledger, local, vultr
 from .network import HERE, REPO, RigError
 
 RELEASE = REPO / "target" / "release"
+
+
+def positive(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a whole number of at least 1")
+    return value
+
+
+def run_id(text):
+    if not vultr.RUN_ID.fullmatch(text):
+        raise argparse.ArgumentTypeError("not a run id")
+    return text
 
 
 def add_tool_arguments(parser):
@@ -25,12 +41,12 @@ def add_network_arguments(parser):
                         help="extra setting for every validator, for example a test-only switch")
     parser.add_argument("--proxy-env", action="append", metavar="KEY=VALUE",
                         help="extra setting for the wallet proxy")
-    parser.add_argument("--heartbeat-ms", type=int,
-                        help="idle time before an empty block; the production value is 60000")
+    parser.add_argument("--heartbeat-ms", type=positive,
+                        help="idle time before an empty block; the production value, 60000, is the default")
 
 
 def add_series_arguments(parser):
-    parser.add_argument("--count", type=int, default=50,
+    parser.add_argument("--count", type=positive, default=50,
                         help="payments of each kind, empty rounds, and payments over the five lanes")
     parser.add_argument("--gap-ms", type=int, default=1000, help="pause between payments")
     parser.add_argument("--cert", action="store_true",
@@ -61,39 +77,48 @@ def argument_parser():
     cloud_parser = kinds.add_parser("cloud", help="rented machines on Vultr")
     actions = cloud_parser.add_subparsers(dest="action", required=True)
 
-    def cloud_action(name, handler, text):
-        action = actions.add_parser(name, help=text)
-        action.add_argument("--ledger", default=str(ledger.DEFAULT_LEDGER),
-                            help="spending record; run state is kept beside it")
-        action.set_defaults(handler=handler)
-        return action
-
     def add_layout_arguments(action):
         action.add_argument("--validators", type=int, default=25)
         action.add_argument("--plan", default=ledger.DEFAULT_PLAN)
         action.add_argument("--cap", type=float,
                             help="a lower spending cap in dollars; it cannot raise the 150 dollar cap")
 
-    add_layout_arguments(cloud_action("plan", cloud.plan, "dry run: what would be rented and its cost"))
-    add_layout_arguments(cloud_action("up", cloud.up, "rent the machines and prepare them"))
-    run = cloud_action("run", lambda args: remote.run_builds(args, cloud.read_current(args)),
-                       "install each build in turn and run the series")
+    plan = actions.add_parser("plan", help="dry run: what would be rented and an estimate of its cost")
+    add_layout_arguments(plan)
+    plan.set_defaults(handler=cloud.plan)
+    init = actions.add_parser("ledger-init", help="write the empty spending ledger, once")
+    init.set_defaults(handler=cloud.ledger_init)
+    up = actions.add_parser("up", help="rent the machines and prepare them")
+    add_layout_arguments(up)
+    up.add_argument("--operator-ip", required=True,
+                    help="the public IPv4 address of this machine; SSH is admitted from it only")
+    up.set_defaults(handler=cloud.up)
+    run = actions.add_parser("run", help="install each build in turn and run the series")
     run.add_argument("--builds", required=True,
                      help="comma-separated folders, each holding postfiat-node and postfiat-root-account")
-    run.add_argument("--out", help="result folder; default beside the ledger")
+    run.add_argument("--out", help="result folder; default under the rig's state folder")
     run.add_argument("--genesis-tool", default=str(
         HERE / "genesis-tool" / "target" / "release" / "perf-rig-genesis-tool"))
     add_series_arguments(run)
     add_network_arguments(run)
-    cloud_action("down", cloud.down, "delete the run's machines and check the account is clean")
-    cloud_action("sweep", cloud.sweep, "delete every perf-rig machine; fails while one remains")
-    watchdog = cloud_action("watchdog", cloud.watchdog, argparse.SUPPRESS)
-    watchdog.add_argument("--deadline-unix", type=int, required=True)
+    run.set_defaults(handler=cloud.run_series)
+    down = actions.add_parser("down", help="delete the run's machines and check the account is clean")
+    down.set_defaults(handler=cloud.down)
+    sweep = actions.add_parser("sweep", help="delete every perf-rig machine; fails unless verified clean")
+    sweep.add_argument("--watchdog", action="store_true", help=argparse.SUPPRESS)
+    sweep.add_argument("--run", type=run_id, help=argparse.SUPPRESS)
+    sweep.set_defaults(handler=cloud.sweep)
     return parser
 
 
 def main(argv=None):
+    if sys.version_info < (3, 11) or not sys.platform.startswith("linux"):
+        print("rig: needs Python 3.11 or later on Linux", file=sys.stderr)
+        return 1
     args = argument_parser().parse_args(argv)
+    if getattr(args, "watchdog", False) and not getattr(args, "run", None):
+        print("rig: --watchdog needs --run", file=sys.stderr)
+        return 1
     try:
         return args.handler(args)
     except RigError as error:

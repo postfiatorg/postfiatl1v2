@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,12 +24,20 @@ LANES = 5
 ATTEMPTS = 3
 
 
+def check_count(count):
+    if type(count) is not int or count < 1:
+        raise RigError("--count must be a whole number of at least 1")
+    return count
+
+
 def cycles(count):
-    """Payments per cycle and cycle count for `count` payments of each kind.
-    A cycle is one deposit, its payments and one withdrawal, and keeps each
-    FastPay inventory within the benchmark's 16 objects."""
-    per_cycle = min(CYCLE_PAYMENTS, count)
-    return per_cycle, math.ceil(count / per_cycle)
+    """Payments per cycle and cycle count that give exactly `count` payments of each kind.
+    A cycle is one deposit, its payments and one withdrawal, and keeps each FastPay
+    inventory within the benchmark's 16 objects. The benchmark sends the same number
+    in every cycle, so the cycle size is the largest divisor of `count` up to ten."""
+    check_count(count)
+    per_cycle = max(size for size in range(1, CYCLE_PAYMENTS + 1) if count % size == 0)
+    return per_cycle, count // per_cycle
 
 
 def runner_arguments(proxy_url, pair, meta, out, extra, attempt=1):
@@ -109,11 +118,66 @@ def run_resumable(runner, pair, meta, out, extra):
                                                attempt), out)
         if code == 0:
             break
-    return code, attempt
+    # Any other exit, a signal's negative code included, is a failure.
+    return (0 if code == 0 else 1), attempt
 
 
-def run_payments(runner, pair, meta, out, count, gap_ms, cert=False):
-    return run_resumable(runner, pair, meta, out, payments_arguments(count, gap_ms, cert))
+NUDGE_STEPS = ("into-fastpay", "fast-payment", "out-of-fastpay")
+NUDGE_NOTE = ("Block nudge: after each FastPay step finished, a third wallet sent one normal payment "
+              "so that a block was made and the FastPay change became spendable without waiting for "
+              "the 60 s empty block. The nudge is sent after the measured clock of that step has "
+              "stopped. Its own round can still be in progress when the next step starts.")
+
+
+def fastpay_rows(samples_text):
+    """How many FastPay steps a samples.jsonl records so far."""
+    return sum(1 for line in samples_text.splitlines()
+               if any(f'"step":"{step}"' in line for step in NUDGE_STEPS))
+
+
+def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False, poll=1.0):
+    """`count` normal and `count` FastPay payments, with a block nudge after each FastPay step.
+    Returns (exit code, attempts, nudges sent)."""
+    out = Path(out)
+    nudges = out.parent / f"{out.name}-nudges"
+    sent, done = [0], threading.Event()
+
+    def nudge():
+        sent[0] += 1
+        folder = nudges / f"nudge-{sent[0]:03d}"
+        runner.execute(runner_arguments(runner.proxy_url, nudge_pair, meta, runner.path(folder),
+                                        lane_arguments(1, 0)), folder, fetch=False)
+
+    def watch():
+        seen = 0
+        while not done.is_set():
+            rows = runner.fastpay_rows(out)
+            if rows > seen:
+                seen = rows
+                nudge()
+            done.wait(poll)
+
+    nudge()  # appoints the third wallet's key and proves the nudge works before the series
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        code, attempts = run_resumable(runner, pair, meta, out, payments_arguments(count, gap_ms, cert))
+    finally:
+        done.set()
+        watcher.join(timeout=300)
+    return code, attempts, sent[0]
+
+
+def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2):
+    """A deliberately generous guess at how long one build's series take on rented
+    machines, for the check against the watchdog."""
+    per_cycle, cycle_count = cycles(count)
+    gap = gap_ms / 1000
+    normal, nudge, fast, setup = 20, 30, 5, 600
+    payments = count * (normal + gap) + count * (fast + nudge + gap) + cycle_count * 2 * (normal + nudge)
+    lanes = max(lane_counts(count)) * (2 * normal + gap) + 120
+    empty = count * heartbeat_ms / 1000 + 60
+    return int(setup + clients * (payments + 60) + lanes + empty)
 
 
 def run_lanes(runner, pairs, meta, out, count, gap_ms):
@@ -131,6 +195,7 @@ def run_lanes(runner, pairs, meta, out, count, gap_ms):
         return run_resumable(runner, pairs[index], meta, out / f"lane-{index + 1}",
                              lane_arguments(counts[index], gap_ms))
 
+    check_count(count)
     with ThreadPoolExecutor(max_workers=LANES) as pool:
         codes, attempts = zip(*pool.map(lane, range(LANES)))
     samples, measurements = [], []
@@ -147,7 +212,7 @@ def run_lanes(runner, pairs, meta, out, count, gap_ms):
     measurements.append(line)
     write_lines(out / "samples.jsonl", samples)
     write_lines(out / "measurements.jsonl", measurements)
-    return max(codes), max(attempts)
+    return (1 if any(code != 0 for code in codes) else 0), max(attempts)
 
 
 def run_empty_rounds(height, collect, meta, out, count, heartbeat_ms, sleep=time.sleep):

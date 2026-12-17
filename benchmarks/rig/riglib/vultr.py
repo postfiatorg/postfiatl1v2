@@ -1,14 +1,22 @@
-"""The few Vultr calls the rig makes, and the one rule that guards them.
+"""The few Vultr calls the rig makes, and the rules that guard them.
 
-Every machine the rig creates carries the tag `perf-rig`. The only request
-that removes a machine is `delete_instance`, and it refuses a machine whose
-own record lacks that tag. Nothing here stops, reboots or changes a machine.
+A machine is the rig's only if its `tags` are a list of exactly two strings:
+`perf-rig` and one well-formed run tag. Every reply is checked against a
+strict shape; anything else is `Uncertain`, which callers treat as failure.
+The one request that removes a machine first fetches that machine again by id
+and checks its tags. Nothing here stops, reboots or changes a machine.
+
+Only this module reads the provider key.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import math
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,8 +27,10 @@ API = "https://api.vultr.com/v2"
 KEY_VARIABLE = "VULTR_API_KEY"
 TAG = "perf-rig"
 RUN_TAG_PREFIX = "perf-rig-run-"
-SSH_KEY_PREFIX = "perf-rig-run-"
+RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+KEY_SHAPE = re.compile(r"[A-Za-z0-9]{16,128}")
 PAGE_SIZE = 500
+MAX_PAGES = 200
 
 
 class Refused(RigError):
@@ -31,102 +41,222 @@ class Refused(RigError):
         self.status = status
 
 
+class Uncertain(RigError):
+    """A reply was malformed or incomplete. Nothing may be concluded from it."""
+
+
+def run_tag(run_id):
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise RigError("malformed run id")
+    return RUN_TAG_PREFIX + run_id
+
+
+def owner_run(instance):
+    """The run id if this record is a rig machine, else None.
+
+    Ours means: `tags` is a list of exactly two strings, `perf-rig` and one
+    `perf-rig-run-<id>`. A label, a tag that merely looks similar, a third
+    tag or a tag of another type all mean it is not ours.
+    """
+    tags = instance.get("tags") if isinstance(instance, dict) else None
+    if not isinstance(tags, list) or len(tags) != 2 or not all(isinstance(tag, str) for tag in tags):
+        return None
+    if TAG not in tags:
+        return None
+    other = tags[1] if tags[0] == TAG else tags[0]
+    if not other.startswith(RUN_TAG_PREFIX) or not RUN_ID.fullmatch(other[len(RUN_TAG_PREFIX):]):
+        return None
+    return other[len(RUN_TAG_PREFIX):]
+
+
+def checked_instance(record):
+    """A machine record with the fields every decision relies on, or Uncertain."""
+    if (not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]
+            or not isinstance(record.get("tags"), list)
+            or not all(isinstance(tag, str) for tag in record["tags"])):
+        raise Uncertain("a machine record from the provider is malformed")
+    return record
+
+
+def fingerprint(public_key):
+    """SHA-256 fingerprint of an OpenSSH public key line, as `ssh-keygen -l` prints it."""
+    parts = public_key.split() if isinstance(public_key, str) else []
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (IndexError, ValueError):
+        raise Uncertain("an access key from the provider is malformed") from None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def sanitise(text, key=""):
+    """Provider text made safe to print: no key, no control characters, short."""
+    text = str(text)
+    if key:
+        text = text.replace(key, "[key]")
+    return "".join(char if 32 <= ord(char) < 127 else "?" for char in text)[:200]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # the key must not follow a redirect
+        return None
+
+
 def http_transport(method, url, body, key):
-    """One HTTPS request. Returns (status, parsed JSON or None)."""
+    """One request. Returns (status, parsed JSON or None). Redirects are not followed."""
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=60) as reply:
-            text = reply.read().decode()
-            return reply.status, json.loads(text) if text.strip() else None
+        with opener.open(request, timeout=60) as reply:
+            status, text = reply.status, reply.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
-        text = error.read().decode(errors="replace")
-        try:
-            return error.code, json.loads(text)
-        except ValueError:
-            return error.code, {"error": text[:300]}
+        status, text = error.code, error.read().decode(errors="replace")
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        raise Uncertain(f"the provider could not be reached: {sanitise(error, key)}") from None
+    if not text.strip():
+        return status, None
+    try:
+        return status, json.loads(text)
+    except ValueError:
+        return status, {"error": text}
 
 
 def key_from_environment():
     key = os.environ.get(KEY_VARIABLE, "").strip()
     if not key:
         raise RigError(f"set {KEY_VARIABLE} in the environment for this command")
+    if not KEY_SHAPE.fullmatch(key):
+        raise RigError(f"{KEY_VARIABLE} does not look like a provider key")
     return key
 
 
-def tagged(instance):
-    return TAG in (instance.get("tags") or [])
-
-
 class Vultr:
-    def __init__(self, key, transport=http_transport):
-        self._key = key
-        self._transport = transport
+    def __init__(self, key, transport=http_transport, api=API):
+        self._key, self._transport, self._api = key, transport, api
 
-    def _call(self, method, path, body=None, query=None):
-        url = API + path + ("?" + urllib.parse.urlencode(query) if query else "")
+    def _call(self, method, path, body=None, query=None, missing_ok=False):
+        url = self._api + path + ("?" + urllib.parse.urlencode(query) if query else "")
         status, reply = self._transport(method, url, body, self._key)
-        if status >= 400:
-            raise Refused(status, str((reply or {}).get("error", reply))[:300])
+        if missing_ok and status == 404:
+            return None
+        if not isinstance(status, int) or status >= 300 or status < 200:
+            detail = reply.get("error", "") if isinstance(reply, dict) else ""
+            raise Refused(status, sanitise(detail, self._key))
+        if reply is not None and not isinstance(reply, dict):
+            raise Uncertain("a reply from the provider is not an object")
         return reply or {}
 
     def _pages(self, path, field, query=None):
+        """Every item of a paged listing. A missing field, a repeated cursor or a count
+        that does not match the stated total makes the whole listing Uncertain."""
         query = {"per_page": PAGE_SIZE, **(query or {})}
-        while True:
+        items, seen, total = [], set(), None
+        for _ in range(MAX_PAGES):
             reply = self._call("GET", path, query=query)
-            yield from reply.get(field, [])
-            cursor = ((reply.get("meta") or {}).get("links") or {}).get("next")
+            page, meta = reply.get(field), reply.get("meta")
+            links = meta.get("links") if isinstance(meta, dict) else None
+            if (not isinstance(page, list) or not isinstance(links, dict)
+                    or type(meta.get("total")) is not int or not isinstance(links.get("next"), str)):
+                raise Uncertain(f"the {field} listing is malformed")
+            if total is None:
+                total = meta["total"]
+            elif total != meta["total"]:
+                raise Uncertain(f"the {field} listing changed while it was read")
+            items += page
+            cursor = links["next"]
             if not cursor:
-                return
+                if len(items) != total:
+                    raise Uncertain(f"the {field} listing is incomplete: {len(items)} of {total}")
+                return items
+            if cursor in seen:
+                raise Uncertain(f"the {field} listing repeats a page")
+            seen.add(cursor)
             query = {**query, "cursor": cursor}
+        raise Uncertain(f"the {field} listing does not end")
+
+    def inventory(self):
+        """Every machine of the account, unfiltered, each record checked."""
+        return [checked_instance(record) for record in self._pages("/instances", "instances")]
 
     def rig_instances(self):
-        """Machines carrying the rig tag. The request asks for that tag only, and
-        any machine in the answer without it is dropped unseen."""
-        return [instance for instance in self._pages("/instances", "instances", {"tag": TAG})
-                if tagged(instance)]
+        """Candidates for deletion: the listing filtered by the rig tag at the provider,
+        then by the exact tag rule here. Proof that none is left needs `inventory`."""
+        listed = self._pages("/instances", "instances", {"tag": TAG})
+        return [instance for instance in map(checked_instance, listed) if owner_run(instance)]
+
+    def instance(self, instance_id):
+        """One machine by id, or None when the provider no longer has it."""
+        reply = self._call("GET", f"/instances/{urllib.parse.quote(instance_id, safe='')}",
+                           missing_ok=True)
+        if reply is None:
+            return None
+        record = checked_instance(reply.get("instance"))
+        if record["id"] != instance_id:
+            raise Uncertain("the provider answered with a different machine")
+        return record
 
     def create_instance(self, *, region, plan, os_id, label, run_id, ssh_key_id):
+        tags = [TAG, run_tag(run_id)]
         body = {"region": region, "plan": plan, "os_id": os_id, "label": label, "hostname": label,
-                "tags": [TAG, RUN_TAG_PREFIX + run_id], "sshkey_id": [ssh_key_id],
-                "backups": "disabled", "enable_ipv6": False, "activation_email": False}
-        return self._call("POST", "/instances", body)["instance"]
+                "tags": tags, "sshkey_id": [ssh_key_id], "backups": "disabled",
+                "enable_ipv6": False, "activation_email": False}
+        made = self._call("POST", "/instances", body).get("instance")
+        if not isinstance(made, dict) or not isinstance(made.get("id"), str) or not made["id"]:
+            raise Uncertain("the create reply names no machine; check the account by hand")
+        if owner_run(made) != run_id:
+            # It exists but is not provably ours, so the rig will never delete it.
+            raise Uncertain(f"machine {sanitise(made['id'])} was created without the rig's tags; "
+                            "the rig will not delete it: remove it by hand")
+        return made
 
-    def delete_instance(self, instance):
-        """The only request that removes a machine. An untagged machine is refused here,
-        before any request leaves."""
-        if not tagged(instance):
-            raise RigError("refusing to delete a machine without the perf-rig tag")
-        self._call("DELETE", f"/instances/{urllib.parse.quote(instance['id'], safe='')}")
+    def delete_instance(self, instance_id, run_id=None):
+        """The only request that removes a machine. The machine is fetched again
+        first; it is deleted only if its tags are the rig's (and the given run's).
+        Returns False when it was already gone."""
+        current = self.instance(instance_id)
+        if current is None:
+            return False
+        owner = owner_run(current)
+        if owner is None or (run_id is not None and owner != run_id):
+            raise RigError(f"machine {sanitise(instance_id)} no longer carries the rig's tags; not deleted")
+        self._call("DELETE", f"/instances/{urllib.parse.quote(instance_id, safe='')}")
+        return True
 
     def os_id(self, name):
         for system in self._pages("/os", "os"):
-            if system.get("name") == name:
+            if isinstance(system, dict) and system.get("name") == name and type(system.get("id")) is int:
                 return system["id"]
         raise RigError(f"the provider does not list the system image {name!r}")
 
-    def plan_prices(self):
-        """Hourly price in dollars per plan id, where the provider states one."""
-        prices = {}
-        for plan in self._pages("/plans", "plans"):
-            hourly = plan.get("hourly_cost")
-            if hourly is None and plan.get("monthly_cost") is not None:
-                hourly = plan["monthly_cost"] / 672  # the provider's hourly rate is monthly over 672
-            if hourly is not None:
-                prices[plan["id"]] = float(hourly)
-        return prices
+    def plan_price(self, plan):
+        """Hourly price of a plan in millionths of a dollar, from the provider's list only."""
+        for entry in self._pages("/plans", "plans"):
+            if isinstance(entry, dict) and entry.get("id") == plan:
+                hourly = entry.get("hourly_cost")
+                if type(hourly) not in (int, float) or not math.isfinite(hourly) or hourly <= 0:
+                    raise Uncertain(f"the provider lists no usable hourly price for {plan}")
+                return math.ceil(hourly * 1_000_000 - 1e-6)
+        raise RigError(f"the provider does not list plan {plan}")
 
     def create_ssh_key(self, name, public_key):
-        if not name.startswith(SSH_KEY_PREFIX):
-            raise RigError("the rig only registers keys named perf-rig-run-…")
-        return self._call("POST", "/ssh-keys", {"name": name, "ssh_key": public_key})["ssh_key"]["id"]
+        made = self._call("POST", "/ssh-keys", {"name": name, "ssh_key": public_key}).get("ssh_key")
+        if not isinstance(made, dict) or not isinstance(made.get("id"), str) or not made["id"]:
+            raise Uncertain("the access key reply is malformed")
+        if fingerprint(made.get("ssh_key")) != fingerprint(public_key):
+            raise Uncertain("the provider stored a different access key")
+        return {"id": made["id"], "fingerprint": fingerprint(public_key)}
 
-    def rig_ssh_keys(self):
-        return [key for key in self._pages("/ssh-keys", "ssh_keys")
-                if str(key.get("name", "")).startswith(SSH_KEY_PREFIX)]
-
-    def delete_ssh_key(self, key):
-        if not str(key.get("name", "")).startswith(SSH_KEY_PREFIX):
-            raise RigError("refusing to remove a key the rig did not register")
-        self._call("DELETE", f"/ssh-keys/{urllib.parse.quote(key['id'], safe='')}")
+    def delete_ssh_key(self, record):
+        """Remove a key the rig registered: by its recorded id, and only while the
+        key stored under that id still has the recorded fingerprint."""
+        path = f"/ssh-keys/{urllib.parse.quote(record['id'], safe='')}"
+        reply = self._call("GET", path, missing_ok=True)
+        if reply is None:
+            return False
+        current = reply.get("ssh_key")
+        if (not isinstance(current, dict) or current.get("id") != record["id"]
+                or fingerprint(current.get("ssh_key")) != record["fingerprint"]):
+            raise RigError("the access key under the recorded id has changed; not removed")
+        self._call("DELETE", path)
+        return True

@@ -1,17 +1,20 @@
 """What the rig does on its rented machines, over SSH.
 
 The commands, flags and timers come from `network.py`, the same ones the
-local network runs. Every machine reached here was created by the rig and
-carries its tag. Nothing in this file calls the provider.
+local network runs. `cloud run` has checked every machine against the
+provider's record before anything here connects. Nothing in this file calls
+the provider, and no child process started here receives the provider key.
 
-This path was written against the provider's documentation and tested only
-with a mocked provider. The first real rental is its first real run.
+This path has been tested with a mocked provider and local stand-ins only.
+The first real rental is its first real run.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -22,7 +25,7 @@ from pathlib import Path
 
 from . import machine as machine_facts
 from . import network, series, timeline, wallets
-from .network import REPO, RigError, Layout
+from .network import REPO, RigError, Layout, safe_env
 
 REMOTE = "/opt/perf-rig"
 P2P_BASE = 26000
@@ -31,48 +34,75 @@ PROXY_PORT = 8080
 # The client's forwarded port has the proxy's number, so the Origin the proxy allows is one value.
 TUNNEL_PORT = PROXY_PORT
 NODE_SETUP = "https://deb.nodesource.com/setup_22.x"
-BUNDLE = ("wallet-proxy", "wallet-extension/wasm", "benchmarks/feature-payments")
-BUNDLE_SKIP = ("benchmarks/feature-payments/results",)
-WALLET_PAIRS = 7  # one for each client's serial series and five lanes on the near client
+WALLET_PAIRS = 9  # two serial series, five lanes, and a block-nudge pair for each client
 PARALLEL = 14
+CLEANUP_MARGIN_SECONDS = 900
+q = shlex.quote
 
 
 def say(message):
     print(time.strftime("%H:%M:%S"), message, flush=True)
 
 
-class Ssh:
-    """SSH with the run's own key and its own known-hosts file."""
+def ip_literal(text):
+    """An IPv4 address as text, or a refusal. Nothing else ever reaches an ssh command line."""
+    try:
+        address = ipaddress.ip_address(text)
+    except (ValueError, TypeError):
+        raise RigError("a machine address is not an IP address") from None
+    if address.version != 4 or address.is_loopback or address.is_unspecified:
+        raise RigError("a machine address is not a usable IPv4 address")
+    return str(address)
 
-    def __init__(self, folder):
-        self.key = Path(folder) / "id_ed25519"
-        self.options = ["-i", str(self.key), "-o", f"UserKnownHostsFile={Path(folder) / 'known_hosts'}",
-                        "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
-                        "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"]
+
+class Ssh:
+    """SSH with the run's own key and nothing from the operator's configuration.
+
+    The first contact with a machine records its host key in the run's own
+    file; after that a changed key is refused.
+    """
+
+    def __init__(self, folder, key_name="id_ed25519"):
+        self.key = Path(folder) / key_name
+        self.options = [
+            "-F", "/dev/null", "-i", str(self.key), "-o", "IdentitiesOnly=yes",
+            "-o", f"UserKnownHostsFile={Path(folder) / 'known_hosts'}",
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"]
 
     def run(self, address, script, timeout=900, check=True):
-        result = subprocess.run(["ssh", *self.options, f"root@{address}", "bash -seuo pipefail"],
-                                input=script, capture_output=True, text=True, timeout=timeout)
+        """Run a script, given on standard input, on one machine. With `check`, a
+        non-zero exit is an error; without it the caller reads `returncode`."""
+        result = subprocess.run(
+            ["ssh", *self.options, f"root@{ip_literal(address)}", "bash -seuo pipefail"],
+            input=script, capture_output=True, text=True, timeout=timeout, env=safe_env())
         if check and result.returncode != 0:
-            tail = (result.stderr.strip().splitlines() or ["no error text"])[-1][:400]
+            tail = (result.stderr.strip().splitlines() or ["no error text"])[-1][:300]
             raise RigError(f"a step on a rented machine failed ({result.returncode}): {tail}")
         return result
 
     def put(self, address, local, remote_path):
-        subprocess.run(["scp", "-q", *self.options, str(local), f"root@{address}:{remote_path}"],
-                       check=True, timeout=1800)
+        code = subprocess.run(
+            ["scp", "-q", *self.options, str(local), f"root@{ip_literal(address)}:{q(str(remote_path))}"],
+            timeout=1800, env=safe_env(), stdin=subprocess.DEVNULL).returncode
+        if code != 0:
+            raise RigError(f"copying a file to a rented machine failed ({code})")
 
     def get(self, address, remote_path, local):
         Path(local).parent.mkdir(parents=True, exist_ok=True)
-        return subprocess.run(["scp", "-q", "-r", *self.options, f"root@{address}:{remote_path}", str(local)],
-                              timeout=1800).returncode
+        code = subprocess.run(
+            ["scp", "-q", "-r", *self.options, f"root@{ip_literal(address)}:{q(str(remote_path))}", str(local)],
+            timeout=1800, env=safe_env(), stdin=subprocess.DEVNULL).returncode
+        if code != 0:
+            raise RigError(f"copying results from a rented machine failed ({code})")
 
     def forward(self, address, local_port, target_host, target_port):
         """A local port that reaches `target_host:target_port` from that machine."""
         return subprocess.Popen(
             ["ssh", *self.options, "-N", "-o", "ExitOnForwardFailure=yes",
-             "-L", f"127.0.0.1:{local_port}:{target_host}:{target_port}", f"root@{address}"],
-            stdin=subprocess.DEVNULL)
+             "-L", f"127.0.0.1:{int(local_port)}:{ip_literal(target_host)}:{int(target_port)}",
+             f"root@{ip_literal(address)}"], stdin=subprocess.DEVNULL, env=safe_env())
 
 
 def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs"):
@@ -84,7 +114,7 @@ def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs"):
     parts += [f"--setenv={key}={value}" for key, value in (env or {}).items()]
     if cwd:
         parts.append(f"--working-directory={cwd}")
-    return " ".join(shlex.quote(str(part)) for part in [*parts, "--", *command])
+    return shlex.join(str(part) for part in [*parts, "--", *command])
 
 
 STOP_UNITS = "systemctl stop 'perf-rig-*.service' 2>/dev/null || true\n" \
@@ -92,8 +122,8 @@ STOP_UNITS = "systemctl stop 'perf-rig-*.service' 2>/dev/null || true\n" \
 
 
 def wait_file(path, seconds=600):
-    return (f"for i in $(seq {seconds}); do test -e {shlex.quote(str(path))} && break; sleep 1; done\n"
-            f"test -e {shlex.quote(str(path))}\n")
+    return (f"for i in $(seq {int(seconds)}); do test -e {q(str(path))} && break; sleep 1; done\n"
+            f"test -e {q(str(path))}\n")
 
 
 def by_role(run, role):
@@ -105,55 +135,97 @@ def each(machines, action):
         return list(pool.map(action, machines))
 
 
-def source_bundle(folder):
-    """The proxy and the payment benchmark, packed from this checkout."""
-    path = Path(folder) / "source.tar.gz"
-    if not (REPO / "wallet-proxy" / "node_modules").is_dir():
+def bundle_files():
+    """Exactly the files the proxy host and the clients run: the proxy's own top-level
+    modules and its installed packages, the wallet's two WASM files, and the payment
+    benchmark. No tests, no results, nothing else of the repository."""
+    proxy = REPO / "wallet-proxy"
+    if not (proxy / "node_modules").is_dir():
         raise RigError("run `npm ci --prefix wallet-proxy` first; the proxy host needs its packages")
+    files = [path for path in sorted(proxy.glob("*.js"))
+             if "test" not in path.name]
+    files += [proxy / "package.json", proxy / "node_modules"]
+    wasm = REPO / "wallet-extension" / "wasm"
+    files += [wasm / "postfiat_wallet_wasm.js", wasm / "postfiat_wallet_wasm_bg.wasm"]
+    bench = REPO / "benchmarks" / "feature-payments"
+    files += [bench / "run", bench / "package.json"]
+    files += [path for path in sorted(bench.glob("*.mjs")) if not path.name.endswith(".test.mjs")]
+    return files
+
+
+def source_bundle(folder):
+    path = Path(folder) / "private" / "bundle.tar.gz"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tarfile.open(path, "w:gz") as bundle:
-        for name in BUNDLE:
-            bundle.add(REPO / name, arcname=name,
-                       filter=lambda item: None if item.name.startswith(BUNDLE_SKIP) else item)
+        for item in bundle_files():
+            bundle.add(item, arcname=str(item.relative_to(REPO)))
     return path
 
 
-def prepare_machines(args, run):
-    """After `cloud up`: reach every machine, close it to outsiders, install what it runs."""
-    folder = Path(args.ledger).expanduser().parent / "runs" / run["run_id"]
+def firewall_script(machine, run):
+    """Rules for one machine: SSH from the operator and the run's machines; a validator's
+    peer port from the validators; its RPC port from the proxy host and itself. Nothing else."""
+    validators = by_role(run, "validator")
+    lines = ["ufw --force reset >/dev/null", "ufw default deny incoming >/dev/null",
+             "ufw default allow outgoing >/dev/null"]
+
+    def allow(source, port):
+        lines.append(f"ufw allow proto tcp from {q(ip_literal(source))} to any port {int(port)} >/dev/null")
+    allow(run["operator_ip"], 22)
+    for other in run["machines"]:
+        allow(other["address"], 22)
+    if machine["role"] == "validator":
+        index = validators.index(machine)
+        for peer in validators:
+            allow(peer["address"], P2P_BASE + 2 * index)
+        allow(by_role(run, "proxy")[0]["address"], RPC_BASE + index)
+        allow(machine["address"], RPC_BASE + index)
+    lines += ["ufw --force enable >/dev/null", f"mkdir -p -m 700 {REMOTE}/builds {REMOTE}/results"]
+    return "\n".join(lines) + "\n"
+
+
+def prepare_machines(home, run):
+    """After `cloud up`: reach every machine, close it, check it is still reachable,
+    and install what the proxy host and the clients run. No service starts before this."""
+    folder = home.run_dir(run["run_id"])
     ssh = Ssh(folder)
     machines = run["machines"]
-    addresses = [m["address"] for m in machines]
 
     def reach(m):
         for _ in range(60):
             if ssh.run(m["address"], "true\n", timeout=30, check=False).returncode == 0:
                 return
             time.sleep(10)
-        raise RigError(f"{m['name']} did not answer over SSH; run cloud sweep")
+        raise RigError(f"{m['name']} did not answer over SSH")
     each(machines, reach)
-    # Only the run's own machines may reach a validator or RPC port. SSH stays key-only.
-    firewall = "ufw --force reset >/dev/null\nufw default deny incoming >/dev/null\n" \
-               "ufw default allow outgoing >/dev/null\nufw allow 22/tcp >/dev/null\n" \
-               + "".join(f"ufw allow from {address} >/dev/null\n" for address in addresses) \
-               + f"ufw --force enable >/dev/null\nmkdir -p -m 700 {REMOTE}/builds {REMOTE}/results\n"
-    each(machines, lambda m: ssh.run(m["address"], firewall))
+
+    def close(m):
+        ssh.run(m["address"], firewall_script(m, run))
+        ssh.run(m["address"], "ufw status | grep -q '^Status: active'\n")  # a fresh connection
+    each(machines, close)
     bundle = source_bundle(folder)
     # A new machine may still hold the package lock for its first-boot updates.
-    node = (f"export DEBIAN_FRONTEND=noninteractive\n"
-            f"for attempt in $(seq 12); do\n"
-            f"  if curl -fsSL {NODE_SETUP} | bash - >/dev/null 2>&1 && apt-get install -y nodejs >/dev/null 2>&1\n"
-            f"  then break; fi\n  sleep 20\ndone\n"
+    node = ("export DEBIAN_FRONTEND=noninteractive\n"
+            "for attempt in $(seq 12); do\n"
+            f"  if curl -fsSL {q(NODE_SETUP)} | bash - >/dev/null 2>&1 && apt-get install -y nodejs >/dev/null 2>&1\n"
+            "  then break; fi\n  sleep 20\ndone\n"
             f"node --version | grep -q '^v22\\.'\nmkdir -p {REMOTE}/src\n"
-            f"tar -xzf {REMOTE}/source.tar.gz -C {REMOTE}/src\n")
+            f"tar -xzf {REMOTE}/bundle.tar.gz -C {REMOTE}/src\n")
+    tunnel_public = (folder / "tunnel_ed25519.pub").read_text().strip()
+    # The tunnel key can open the proxy's loopback port and nothing else: no shell, no other forward.
+    restricted = (f'restrict,port-forwarding,permitopen="127.0.0.1:{PROXY_PORT}",command="/bin/false" '
+                  f"{tunnel_public}")
 
     def install(m):
-        ssh.put(m["address"], bundle, f"{REMOTE}/source.tar.gz")
+        ssh.put(m["address"], bundle, f"{REMOTE}/bundle.tar.gz")
         ssh.run(m["address"], node, timeout=1200)
         if m["role"] == "client":
-            # The client reaches the proxy through a forwarded port, with the run's key.
-            ssh.put(m["address"], ssh.key, "/root/.ssh/perf-rig")
-            ssh.run(m["address"], "chmod 600 /root/.ssh/perf-rig\n")
+            ssh.put(m["address"], folder / "tunnel_ed25519", "/root/.ssh/perf-rig-tunnel")
+            ssh.run(m["address"], "chmod 600 /root/.ssh/perf-rig-tunnel\n")
+        if m["role"] == "proxy":
+            ssh.run(m["address"], f"printf '%s\\n' {q(restricted)} >> /root/.ssh/authorized_keys\n")
     each([m for m in machines if m["role"] != "validator"], install)
+    bundle.unlink()
     run["round_trips_ms"] = round_trips(ssh, run)
     say(f"{len(machines)} machines reachable, closed to outsiders and installed")
 
@@ -165,23 +237,26 @@ def round_trips(ssh, run):
         first.setdefault(m["region"], m)
     table = {}
     for region, source in first.items():
-        script = "".join(f"echo {other} $(ping -c 5 -q {target['address']} | tail -1)\n"
+        script = "".join(f"echo {q(other)} $(ping -c 5 -q {q(ip_literal(target['address']))} | tail -1 || true)\n"
                          for other, target in first.items() if other != region)
         row = {}
-        for line in ssh.run(source["address"], script, check=False).stdout.splitlines():
+        for line in ssh.run(source["address"], script).stdout.splitlines():
             other, _, rest = line.partition(" ")
-            if "=" in rest:  # rtt min/avg/max/mdev = a/b/c/d ms
+            try:  # rtt min/avg/max/mdev = a/b/c/d ms
                 row[other] = float(rest.split("=")[1].split("/")[1])
+            except (IndexError, ValueError):
+                row[other] = None
         table[region] = row
     return table
 
 
 class Deployment:
-    """One build installed on the run's machines as a fresh chain."""
+    """One build installed on the run's machines as a fresh chain with its own name."""
 
-    def __init__(self, args, run, build, index, result):
-        self.args, self.run, self.result = args, run, Path(result)
-        self.ssh = Ssh(Path(args.ledger).expanduser().parent / "runs" / run["run_id"])
+    def __init__(self, args, home, run, build, index):
+        folder = home.run_dir(run["run_id"])
+        self.args, self.run = args, run
+        self.ssh = Ssh(folder)
         self.tools = network.Tools(Path(build) / "postfiat-node", Path(build) / "postfiat-root-account",
                                    args.genesis_tool)
         self.digest = machine_facts.sha256(self.tools.node)
@@ -191,9 +266,12 @@ class Deployment:
         self.names = [m["name"] for m in self.validators]
         self.proxy = by_role(run, "proxy")[0]
         self.clients = {m["name"]: m for m in by_role(run, "client")}
-        self.chain_id = f"perf-rig-{run['run_id']}-{index + 1}"
-        self.stage = self.result / "network"
-        self.token = os.urandom(24).hex()
+        # Unique within the rental: a second build never meets the first one's chain or folders.
+        self.execution = f"{index + 1}-{secrets.token_hex(2)}"
+        self.chain_id = f"perf-rig-{run['run_id']}-{self.execution}"
+        # Keys are staged beside the run's record, never in the result folder.
+        self.stage = folder / "private" / f"stage-{self.execution}"
+        self.token = secrets.token_hex(24)
         self.extra_validator_env = network.parse_env(args.validator_env)
         self.extra_proxy_env = network.parse_env(args.proxy_env)
         self.timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
@@ -214,7 +292,8 @@ class Deployment:
         self.ssh.put(leader["address"], self.chain["fastpay_batch"], f"{REMOTE}/net/fastpay-batch.json")
         round_command = network.governance_round_command(
             self.layout, proposer, f"{REMOTE}/net/fastpay-batch.json", f"{REMOTE}/net/fastpay-round", 1)
-        env = " ".join(f"{k}={shlex.quote(v)}" for k, v in {**network.VALIDATOR_ENV, **network.ROUND_ENV}.items())
+        env = shlex.join(f"{key}={value}" for key, value in
+                         {**network.VALIDATOR_ENV, **network.ROUND_ENV}.items())
         self.ssh.run(leader["address"], f"env {env} {shlex.join(round_command)} >/dev/null\n")
         self.start_validator(leader)
         each(self.validators, self.start_rpc)
@@ -225,15 +304,17 @@ class Deployment:
         name, address, layout = m["name"], m["address"], self.layout
         folder = f"{REMOTE}/builds/{self.digest}"
         self.ssh.run(address, STOP_UNITS + f"rm -rf {REMOTE}/net\n"
-                     f"mkdir -p -m 700 {REMOTE}/net/keys {REMOTE}/net/logs/{name} {layout.signer_dir(name)} {folder}\n")
-        if self.ssh.run(address, f"test -x {self.remote_node}\n", check=False).returncode != 0:
+                     f"mkdir -p -m 700 {REMOTE}/net/private/keys {q(f'{REMOTE}/net/logs/{name}')} "
+                     f"{q(str(layout.signer_dir(name)))} {q(folder)}\n")
+        if self.ssh.run(address, f"test -x {q(self.remote_node)}\n", check=False).returncode != 0:
             self.ssh.put(address, self.tools.node, self.remote_node)
-            self.ssh.run(address, f"chmod 700 {self.remote_node}\n")
+            self.ssh.run(address, f"chmod 700 {q(self.remote_node)}\n")
+        private = self.stage / "private" / "keys"
         for local, remote_path in ((self.stage / "genesis.json", layout.genesis),
                                    (self.stage / "topology.json", layout.topology),
                                    (self.stage / "faucet-public.json", layout.faucet_public),
-                                   (self.stage / "keys" / f"{name}-active.json", layout.keys(name, "active")),
-                                   (self.stage / "keys" / f"{name}-link.json", layout.keys(name, "link"))):
+                                   (private / f"{name}-active.json", layout.keys(name, "active")),
+                                   (private / f"{name}-link.json", layout.keys(name, "link"))):
             self.ssh.put(address, local, remote_path)
         first_use = shlex.join(network.signer_command(layout, name, self.chain, 0, True))
         init = shlex.join([self.remote_node, "init", "--genesis-file", str(layout.genesis), "--node-id", name,
@@ -243,7 +324,7 @@ class Deployment:
         self.ssh.run(address, f"{init} >/dev/null\n"
                      # First use of the fresh signer store, once, outside the routine unit.
                      f"{first_use} >/dev/null 2>&1 &\nfirst=$!\n" + wait_file(guard, 60)
-                     + f"kill $first\nwait $first 2>/dev/null || true\nrm -f {layout.socket(name)}\n"
+                     + f"kill $first\nwait $first 2>/dev/null || true\nrm -f {q(str(layout.socket(name)))}\n"
                      + unit(f"{name}-signer", network.signer_command(layout, name, self.chain, 0)) + "\n"
                      + wait_file(layout.socket(name), 60))
 
@@ -269,9 +350,10 @@ class Deployment:
         self.ssh.run(address, STOP_UNITS + f"rm -rf {REMOTE}/proxy\nmkdir -p -m 700 {REMOTE}/proxy/logs\n"
                      + unit("proxy", ["/usr/bin/node", "server.js"], env,
                             cwd=f"{REMOTE}/src/wallet-proxy", log_dir=f"{REMOTE}/proxy/logs") + "\n")
-        tunnel = ["/usr/bin/ssh", "-N", "-i", "/root/.ssh/perf-rig", "-o", "StrictHostKeyChecking=accept-new",
+        tunnel = ["/usr/bin/ssh", "-F", "/dev/null", "-N", "-i", "/root/.ssh/perf-rig-tunnel",
+                  "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
                   "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
-                  "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:{PROXY_PORT}", f"root@{address}"]
+                  "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:{PROXY_PORT}", f"root@{ip_literal(address)}"]
         for client in self.clients.values():
             self.ssh.run(client["address"], STOP_UNITS + f"rm -rf {REMOTE}/wallets {REMOTE}/client-logs\n"
                          f"mkdir -p -m 700 {REMOTE}/wallets {REMOTE}/client-logs\n"
@@ -288,7 +370,7 @@ class Deployment:
         return self.local_rpc
 
     def fund(self):
-        folder = self.stage / "wallets"
+        folder = self.stage / "private" / "wallets"
 
         def active():
             try:
@@ -320,26 +402,31 @@ class Deployment:
     def height(self):
         return network.rpc_call(*self.rpc(), "status")["block_height"]
 
-    def collect(self):
+    def collect(self, result):
         """Every validator's logs, into the result folder in the local layout."""
-        raw = self.result / "validator-logs-raw"
-        flat = self.result / "validator-logs-flat"
+        raw, flat = result / "validator-logs-raw", result / "validator-logs-flat"
         for folder in (raw, flat):
             shutil.rmtree(folder, ignore_errors=True)
             folder.mkdir(parents=True)
         # Each machine's log folder already has the local layout for its one validator.
         each(self.validators, lambda m: self.ssh.get(m["address"], f"{REMOTE}/net/logs", raw / m["name"]))
         for m in self.validators:
-            if (raw / m["name"]).is_dir():
-                shutil.copytree(raw / m["name"], flat, dirs_exist_ok=True)
+            shutil.copytree(raw / m["name"], flat, dirs_exist_ok=True)
         shutil.rmtree(raw)
-        return timeline.collect_logs(flat, self.names, self.result / "validator-logs")
+        collected = timeline.collect_logs(flat, self.names, result / "validator-logs")
+        shutil.rmtree(flat)
+        return collected
 
     def stop(self):
+        """End of this build: close the forward and delete every staged key."""
         if self.forwarder is not None:
             self.forwarder.terminate()
-            self.forwarder.wait(timeout=20)
+            try:
+                self.forwarder.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.forwarder.kill()
             self.forwarder = None
+        shutil.rmtree(self.stage, ignore_errors=True)
 
 
 class RemoteRunner:
@@ -350,39 +437,68 @@ class RemoteRunner:
         self.proxy_url = f"ws://127.0.0.1:{TUNNEL_PORT}"
 
     def path(self, out):
-        return f"{REMOTE}/results/{self.deployment.chain_id}/{self.client['name']}/{Path(out).name}"
+        out = Path(out)
+        return f"{REMOTE}/results/{self.deployment.chain_id}/{self.client['name']}/{out.parent.name}-{out.name}"
 
-    def execute(self, arguments, out):
-        remote_out = self.path(out)
-        command = shlex.join(["node", series.RUNNER, *arguments])
+    def fastpay_rows(self, out):
+        steps = "|".join(series.NUDGE_STEPS)
+        pattern = f'"step":"({steps})"'
         result = self.deployment.ssh.run(
             self.client["address"],
-            f"mkdir -p {shlex.quote(str(Path(remote_out).parent))}\ncd {REMOTE}/src\n"
-            f"WALLET_PROXY_API_TOKEN={self.deployment.token} {command}\n", timeout=4 * 3600, check=False)
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(out, ignore_errors=True)  # a resumed run is fetched whole again
-        self.deployment.ssh.get(self.client["address"], remote_out, out)
-        with open(Path(out).parent / f"{Path(out).name}.console.log", "a") as console:
-            console.write(result.stdout + result.stderr)
+            f"grep -cE {q(pattern)} {q(self.path(out) + '/samples.jsonl')} 2>/dev/null || true\n",
+            timeout=60, check=False)
+        try:
+            return int(result.stdout.strip() or 0) if result.returncode == 0 else 0
+        except ValueError:
+            return 0
+
+    def execute(self, arguments, out, fetch=True):
+        remote_out = self.path(out)
+        command = shlex.join(["node", series.RUNNER, *arguments])
+        # The script travels on standard input, so the token is on no command line.
+        result = self.deployment.ssh.run(
+            self.client["address"],
+            f"mkdir -p {q(str(Path(remote_out).parent))}\ncd {REMOTE}/src\n"
+            f"WALLET_PROXY_API_TOKEN={q(self.deployment.token)} {command}\n", timeout=4 * 3600, check=False)
+        if fetch:
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(out, ignore_errors=True)  # a resumed run is fetched whole again
+            self.deployment.ssh.get(self.client["address"], remote_out, out)
+            with open(Path(out).parent / f"{Path(out).name}.console.log", "a") as console:
+                console.write(result.stdout + result.stderr)
         return result.returncode
 
 
-def run_builds(args, run):
+def check_schedule(builds, args, run, now=None):
+    """Refuse a schedule that cannot finish before the watchdog deletes the machines."""
+    heartbeat_ms = args.heartbeat_ms or network.TIMERS["heartbeat-ms"]
+    each_build = series.estimate_seconds(args.count, args.gap_ms, heartbeat_ms)
+    need = each_build * len(builds)
+    left = run["watchdog_deadline_unix"] - (time.time() if now is None else now) - CLEANUP_MARGIN_SECONDS
+    say(f"estimate: {len(builds)} builds x {each_build / 60:.0f} minutes = {need / 60:.0f} minutes; "
+        f"{max(0, left) / 60:.0f} minutes are left before the watchdog, after a 15-minute margin")
+    if need > left:
+        raise RigError("that schedule does not fit before the watchdog deletes the machines. Use fewer "
+                       "builds, a smaller --count or a shorter --heartbeat-ms, or start a new run")
+    return need
+
+
+def run_builds(args, home, run):
     """`cloud run --builds A,B,A`: each build in turn on the same machines, the series for each."""
+    series.check_count(args.count)
     builds = [build for build in args.builds.split(",") if build]
-    left = run["watchdog_deadline_unix"] - time.time()
-    say(f"{len(builds)} builds; the watchdog deletes the machines in {max(0, left) / 60:.0f} minutes")
-    if left <= 0:
-        raise RigError("the watchdog deadline has passed; run cloud sweep and start a new run")
-    root = Path(args.out or Path(args.ledger).expanduser().parent / "results" / run["run_id"]).resolve()
+    if not builds:
+        raise RigError("--builds names no folder")
+    check_schedule(builds, args, run)
+    root = Path(args.out or home.path / "results" / run["run_id"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     (root / "round-trips.json").write_text(json.dumps(run.get("round_trips_ms", {}), indent=2) + "\n")
-    worst = 0
+    failed = False
     for index, build in enumerate(builds):
-        label = f"{index + 1:02d}-{Path(build).resolve().name}"
-        result = root / time.strftime(f"{label}-%H%M%S")
+        deployment = Deployment(args, home, run, build, index)
+        label = f"{deployment.execution}-{Path(build).resolve().name}"
+        result = root / label
         result.mkdir()
-        deployment = Deployment(args, run, build, index, result)
         heartbeat_ms = {**network.TIMERS, **deployment.timers}["heartbeat-ms"]
         facts = {
             "schema": "perf-rig-result-v1", "kind": "cloud", "build": str(build), "phase": label,
@@ -399,6 +515,7 @@ def run_builds(args, run):
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert},
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
             "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
+            "block_nudge": {"used": True, "payments": 0, "note": series.NUDGE_NOTE},
         }
 
         def save():
@@ -407,14 +524,18 @@ def run_builds(args, run):
         try:
             deployment.start()
             facts["genesis_hash"] = deployment.chain["genesis_hash"]
+            for name in ("genesis.json", "topology.json"):  # public files only
+                shutil.copyfile(deployment.stage / name, result / name)
             meta = {"release": label, "commit": facts["rig_commit"][:9], "machines": "separate",
                     "network": deployment.chain_id, "validators": len(deployment.validators)}
             near = RemoteRunner(deployment, deployment.clients["client-near"])
             far = RemoteRunner(deployment, deployment.clients["client-far"])
-            for name, runner, pair in (("payments-near", near, 0), ("payments-far", far, 1)):
+            for name, runner, pair, nudge in (("payments-near", near, 0, 7), ("payments-far", far, 1, 8)):
                 say(f"{label}: {name}, {args.count} normal and {args.count} FastPay payments")
-                facts["outcome"][name], facts["attempts"][name] = series.run_payments(
-                    runner, deployment.remote_pair(pair), meta, result / name, args.count, args.gap_ms, args.cert)
+                facts["outcome"][name], facts["attempts"][name], nudges = series.run_payments(
+                    runner, deployment.remote_pair(pair), deployment.remote_pair(nudge), meta,
+                    result / name, args.count, args.gap_ms, args.cert, poll=3.0)
+                facts["block_nudge"]["payments"] += nudges
                 save()
             say(f"{label}: five-at-once from the near client")
             facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
@@ -423,25 +544,29 @@ def run_builds(args, run):
             save()
             say(f"{label}: {args.count} empty rounds, one each {heartbeat_ms} ms")
             facts["outcome"]["empty-rounds"] = series.run_empty_rounds(
-                deployment.height, deployment.collect, meta, result / "empty-rounds", args.count, heartbeat_ms)
-            collected = deployment.collect()
+                deployment.height, lambda: deployment.collect(result), meta, result / "empty-rounds",
+                args.count, heartbeat_ms)
+            collected = deployment.collect(result)
             for name in ("payments-near", "payments-far", "five-at-once"):
                 facts.setdefault("timeline_rows", {})[name] = series.write_timeline(
                     collected, result / name, deployment.names, label)
+        except BaseException:
+            facts["outcome"]["build"] = 1
+            raise
         finally:
             deployment.stop()
             facts["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             save()
         for line in series.summary_lines(result):
             print(label, line)
-        worst = max([worst, *facts["outcome"].values()])
+        failed = failed or any(code != 0 for code in facts["outcome"].values())
     say(f"results in {root}. The machines are still rented: finish with rig cloud down")
-    return 1 if worst else 0
+    return 1 if failed else 0
 
 
 def build_commit():
     try:
         return subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
-                              text=True, check=True).stdout.strip()
+                              text=True, check=True, env=safe_env()).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"

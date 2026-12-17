@@ -2,6 +2,9 @@
 
 A local network shares one processor and has no distance between validators.
 It proves the tooling. It does not give payment times.
+
+Every private key and the proxy token live under `<dir>/private`. `down`
+deletes that folder, and so does a failed `up`. Results hold none of it.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -21,6 +25,7 @@ STATE_FILE = "rig-state.json"
 LOCAL_NOTE = ("Local network: every validator shares one machine and one processor, with no "
               "network distance. It proves the tooling is correct. It does not give payment times.")
 LANES = 5
+PAIRS = LANES + 2  # the serial series, five lanes, and the block nudge
 WALLET_ATOMS = 1_000_000_000
 
 
@@ -29,10 +34,26 @@ def log(message):
 
 
 def read_state(folder):
-    path = Path(folder) / STATE_FILE
+    """The recorded network of `folder`, checked: it must be a local network recorded
+    for this very folder, on a chain with a local test name."""
+    folder = Path(folder).resolve()
+    path = folder / STATE_FILE
     if not path.exists():
         raise RigError(f"no rig network recorded in {folder}")
-    return json.loads(path.read_text())
+    try:
+        state = json.loads(path.read_text())
+    except ValueError:
+        raise RigError("the recorded network state cannot be read") from None
+    if (not isinstance(state, dict) or state.get("kind") != "local"
+            or not isinstance(state.get("root"), str) or Path(state["root"]).resolve() != folder):
+        raise RigError("that folder does not hold a local rig network recorded for it")
+    chain_id = (state.get("chain") or {}).get("chain_id", "")
+    if not isinstance(chain_id, str) or not chain_id.startswith("local-"):
+        raise RigError("the recorded chain is not a local test chain")
+    procs.checked_group(state.get("group"))
+    for record in state.get("services") or []:
+        procs.checked(record)
+    return state
 
 
 def write_state(folder, state):
@@ -45,15 +66,21 @@ def write_state(folder, state):
 def build_commit():
     try:
         return subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
-                              text=True, check=True).stdout.strip()
+                              text=True, check=True, env=network.safe_env()).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
+
+
+def remove_private(root):
+    shutil.rmtree(Path(root) / "private", ignore_errors=True)
 
 
 def up(args):
     os.umask(0o077)  # the signer refuses a state folder others could replace
     count = args.validators
     network.check_validator_count(count)
+    extra_validator_env = network.parse_env(args.validator_env)
+    extra_proxy_env = network.parse_env(args.proxy_env)
     tools = network.Tools(args.node_bin, args.root_account_bin, args.genesis_tool)
     if args.dir:
         root = Path(args.dir).resolve()
@@ -74,10 +101,11 @@ def up(args):
         if len(roots) != 1:
             raise RigError("the validators did not start from one state root")
         log(f"genesis {chain['genesis_hash'][:16]}…; {count} stores made")
-        extra_validator_env = network.parse_env(args.validator_env)
-        extra_proxy_env = network.parse_env(args.proxy_env)
+        token_file = root / "private" / "proxy-token"
+        token_file.write_text(secrets.token_hex(24))  # the proxy asks for it before a payment
     except BaseException:
         procs.stop_group(group)  # nothing but the idle holder is in it yet
+        remove_private(root)
         raise
     timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
     state = {
@@ -88,8 +116,6 @@ def up(args):
                      "validator_env": {**network.VALIDATOR_ENV, **extra_validator_env},
                      "rpc_env": network.RPC_ENV,
                      "proxy_env": {**network.PROXY_ENV, **extra_proxy_env}},
-        # The loopback proxy asks for a token before it forwards a payment.
-        "proxy_token": secrets.token_hex(24),
         "group": group, "services": [],
     }
     write_state(root, state)
@@ -116,8 +142,8 @@ def up(args):
                              and layout.socket(validator).exists(), 60, f"{validator} signer store")
             procs.stop_one(first)
             layout.socket(validator).unlink(missing_ok=True)
-        signers = {v: start(f"{v}-signer", network.signer_command(layout, v, chain, uid), {})
-                   for v in validators}
+        for validator in validators:
+            start(f"{validator}-signer", network.signer_command(layout, validator, chain, uid), {})
         for validator in validators:
             network.wait_for(lambda: layout.socket(validator).exists(), 60, f"{validator} signer")
         log("signers up")
@@ -169,9 +195,10 @@ def up(args):
         proxy = start("wallet-proxy", [args.node, "server.js"],
                       {**network.proxy_env(ports["proxy"], fleet, proxy_dir / "fastpay-outbox.json",
                                            extra_proxy_env),
-                       "WALLET_PROXY_API_TOKEN": state["proxy_token"],
+                       "WALLET_PROXY_API_TOKEN": token_file.read_text(),
                        "HOME": str(proxy_dir), "POSTFIAT_NODE_BIN": str(tools.node)},
                       cwd=REPO / "wallet-proxy")
+
         def proxy_ready():
             running(proxy, "wallet proxy")
             return not network.loopback_port_free(ports["proxy"])
@@ -179,11 +206,10 @@ def up(args):
         state["proxy_url"] = f"ws://127.0.0.1:{ports['proxy']}"
         log(f"wallet proxy at {state['proxy_url']}")
 
-        folder = root / "wallets"
+        folder = root / "private" / "wallets"
         faucet = wallets.Faucet(tools, chain, chain["faucet_root"], first_rpc, folder / "faucet-work")
         faucet.appoint()
-        pairs = wallets.create_pairs(
-            LANES + 1, lambda name: wallets.create_pair(tools, chain, folder, name))
+        pairs = wallets.create_pairs(PAIRS, lambda name: wallets.create_pair(tools, chain, folder, name))
         for lane, pair in enumerate(pairs):
             for wallet in pair:
                 faucet.pay(wallet["address"], WALLET_ATOMS)
@@ -194,6 +220,7 @@ def up(args):
     except BaseException:
         log(f"start failed; stopping what was started. Logs stay in {logs}")
         procs.stop_group(state["group"])
+        remove_private(root)
         state["stopped"] = True
         write_state(root, state)
         raise
@@ -203,17 +230,20 @@ def up(args):
 
 def down(args):
     state = read_state(args.dir)
-    if state.get("kind") != "local":
-        raise RigError("that folder does not hold a local rig network")
-    stopped = procs.stop_group(state["group"])
-    for record in state["services"]:
-        procs.stop_one(record)  # only reaches a process that left the group
-    left = [record["name"] for record in state["services"] if procs.alive(record)]
-    if left:
-        raise RigError(f"still running: {', '.join(left)}")
+    root = Path(state["root"])
+    try:
+        stopped = procs.stop_group(state["group"])
+        for record in state["services"]:
+            procs.stop_one(record)  # only reaches a process that left the group
+        left = [record["name"] for record in state["services"] if procs.alive(record)]
+        if left:
+            raise RigError(f"still running: {', '.join(left)}")
+    finally:
+        remove_private(root)  # keys and token go whether or not the stop succeeded
     state["stopped"] = True
-    write_state(args.dir, state)
-    log(f"stopped {stopped} processes of group {state['group']['pgid']}; results stay in {args.dir}")
+    write_state(root, state)
+    log(f"stopped {stopped} processes of group {state['group']['pgid']}; private keys deleted; "
+        f"results stay in {root}")
     return 0
 
 
@@ -223,26 +253,33 @@ class LocalRunner:
     def __init__(self, state, node, result):
         self.proxy_url = state["proxy_url"]
         self.node = node
-        self.token = state["proxy_token"]
+        self.token = (Path(state["root"]) / "private" / "proxy-token").read_text()
         self.console = Path(result) / "console"
         self.console.mkdir(parents=True, exist_ok=True)
 
     def path(self, out):
         return str(out)
 
-    def execute(self, arguments, out):
+    def fastpay_rows(self, out):
+        try:
+            return series.fastpay_rows((Path(out) / "samples.jsonl").read_text())
+        except OSError:
+            return 0
+
+    def execute(self, arguments, out, fetch=True):
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
-        name = "-".join(out.parts[-2:]) if out.name.startswith("lane-") else out.name
+        name = "-".join(out.parts[-2:]) if out.name.startswith(("lane-", "nudge-")) else out.name
         with open(self.console / f"{name}.log", "ab") as console:
             return subprocess.run([self.node, series.RUNNER, *arguments], cwd=REPO, stdout=console,
-                                  stderr=console, env={**os.environ, "WALLET_PROXY_API_TOKEN": self.token},
-                                  ).returncode
+                                  stderr=console, stdin=subprocess.DEVNULL,
+                                  env=network.safe_env({"WALLET_PROXY_API_TOKEN": self.token})).returncode
 
 
 def run(args):
+    series.check_count(args.count)
     state = read_state(args.dir)
-    if state.get("kind") != "local" or not state.get("ready") or state.get("stopped"):
+    if not state.get("ready") or state.get("stopped"):
         raise RigError("that folder does not hold a running local rig network")
 
     def stopped_services():
@@ -280,13 +317,14 @@ def run(args):
         return timeline.collect_logs(root / "logs", validators, result / "validator-logs")
 
     log(f"results in {result}")
-    log(f"payments: {args.count} normal and {args.count} FastPay, one at a time")
-    facts["outcome"]["payments"], facts["attempts"]["payments"] = series.run_payments(
-        runner, pairs[0], meta, result / "payments", args.count, args.gap_ms, args.cert)
+    log(f"payments: {args.count} normal and {args.count} FastPay, one at a time, with block nudges")
+    facts["outcome"]["payments"], facts["attempts"]["payments"], nudges = series.run_payments(
+        runner, pairs[0], pairs[-1], meta, result / "payments", args.count, args.gap_ms, args.cert)
+    facts["block_nudge"] = {"used": True, "payments": nudges, "note": series.NUDGE_NOTE}
     save()
     log(f"five-at-once: {args.count} normal payments over five lanes")
     facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
-        runner, pairs[1:], meta, result / "five-at-once", args.count, args.gap_ms)
+        runner, pairs[1:1 + LANES], meta, result / "five-at-once", args.count, args.gap_ms)
     save()
     log(f"empty-rounds: {args.count} empty blocks, one each {heartbeat_ms} ms")
     facts["outcome"]["empty-rounds"] = series.run_empty_rounds(

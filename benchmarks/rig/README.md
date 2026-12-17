@@ -8,7 +8,8 @@ The network has the genesis settings, service flags and timers of the live
 test network's r12 release
 ([runbook](../../ops/testnet-1/r12-fee-v1-reset-runbook.md)). Its chain name
 starts with `local-` or `perf-rig-`, and its keys are made for the run and
-thrown away. The rig is Python 3 with the standard library only.
+deleted with it. The rig is Python 3.11 or later with the standard library
+only, on Linux.
 
 ## Build once
 
@@ -44,7 +45,7 @@ and an RPC service for each validator, plus the wallet proxy. All listen on
 127.0.0.1, on a free block of ports between 23000 and 32000. All state is
 under `--dir` (default: a new folder under `/tmp`), apart from one small
 file that keeps two networks off the same ports
-(`~/.local/state/perf-rig/local-ports.json`). It then funds six pairs of
+(`~/.local/state/perf-rig/local-ports.json`). It then funds seven pairs of
 fresh test wallets from the genesis account.
 
 `run` runs, through `benchmarks/feature-payments/run`:
@@ -55,31 +56,53 @@ fresh test wallets from the genesis account.
 | `five-at-once` | `--count` normal payments over five lanes that run together, one wallet pair each |
 | `empty-rounds` | `--count` empty blocks on the idle chain, with the same phase split as a payment round |
 
-If a benchmark process fails, the rig runs it again in the same folder, up
-to three times; that is how the benchmark resumes. `meta.json` counts the
-attempts of each series, and a series that still fails makes `run` exit
-non-zero.
+`--count` must be at least 1. The benchmark sends the same number of
+payments in every deposit-and-withdrawal cycle, so the rig uses the largest
+cycle size up to ten that divides `--count` exactly: 50 is five cycles of
+ten, 25 is five of five, 13 is thirteen of one.
 
-`down` stops the recorded process group and nothing else. It never looks a
-process up by name. The folder and its results stay.
+If a benchmark process exits with anything but zero, the rig runs it again
+in the same folder, up to three times; that is how the benchmark resumes.
+`meta.json` counts the attempts of each series, and a series that still
+fails makes `run` exit non-zero.
 
-Useful options on `up`: `--validator-env KEY=VALUE` and `--proxy-env
-KEY=VALUE` (repeatable) pass a test-only switch to every validator or to the
-proxy; `--heartbeat-ms` changes the idle time before an empty block.
+`down` stops the recorded process group and deletes `<dir>/private`. It
+never looks a process up by name. It refuses a state file that is not for
+that folder, names a chain without the `local-` prefix, or holds a process
+record without a start time. The folder and its results stay.
 
-**How long a series takes.** The production heartbeat is 60 s. A FastPay
-payment spends the change of the one before it, and the benchmark waits for
-that change to be in a block first. On an idle chain that block is the next
-empty one, so each FastPay payment after the first, and each empty round,
-takes about one heartbeat. Fifty of each at 60 s is close to two hours.
-`--heartbeat-ms 5000` shortens the wait and is recorded in `meta.json`.
+Options on `up`: `--validator-env KEY=VALUE` and `--proxy-env KEY=VALUE`
+(repeatable) pass a test-only switch to every validator or to the proxy.
+They cannot set what the rig sets itself: listen addresses, upstream
+addresses, output and readiness paths, the chain name, tokens, or loader
+and interpreter settings. `--heartbeat-ms` changes the idle time before an
+empty block; the default is the production 60 s.
+
+### The block nudge
+
+A FastPay payment spends the change of the one before it, and the benchmark
+waits for that change to be in a block. On an idle chain that block is the
+next empty one, 60 s later. So after each FastPay step finishes, the rig has
+a third wallet send one normal payment, which makes a block at once. The
+nudge starts after the measured clock of that step has stopped; its own
+round can still be running when the next step starts. `meta.json` records
+`block_nudge` with the number sent. The empty-rounds series still takes one
+heartbeat per round.
+
+### Private material
+
+Validator, council, faucet and wallet keys and the proxy token are written
+under `<dir>/private` only. `down` deletes that folder whether or not the
+stop succeeded, and a failed `up` deletes it too. A result folder holds no
+private key.
 
 ## Rented machines
 
 ```sh
 benchmarks/rig/rig cloud plan                 # dry run, no key needed
+benchmarks/rig/rig cloud ledger-init          # once
 export VULTR_API_KEY=…                        # read from the environment only
-benchmarks/rig/rig cloud up                   # rent, start the watchdog, prepare
+benchmarks/rig/rig cloud up --operator-ip 203.0.113.5
 benchmarks/rig/rig cloud run --builds /builds/old,/builds/new,/builds/old
 benchmarks/rig/rig cloud down                 # delete and check the account
 benchmarks/rig/rig cloud sweep                # the same clean-up, at any time
@@ -88,65 +111,130 @@ benchmarks/rig/rig cloud sweep                # the same clean-up, at any time
 The layout is 25 validators over New Jersey, Seattle, London, Frankfurt,
 Singapore and Tokyo (four or five each), a proxy host and a client in
 Frankfurt, and a distant client in Singapore: 28 machines of plan
-`vc2-4c-8gb`, about 3 dollars for two hours. `--plan vc2-2c-4gb` and
-`--validators 6` or `13` change it.
+`vc2-4c-8gb`. `--plan vc2-2c-4gb` and `--validators 6` or `13` change it.
+`cloud plan` prints an estimate from the plan document's price (about 3
+dollars for two hours). `cloud up` uses the provider's own price list and
+refuses to start without it.
 
 A build is a folder holding `postfiat-node` and `postfiat-root-account`.
 `cloud run` installs each build in turn on the same machines as a fresh
-chain, and for each one runs the payments series from the near and the far
-client, five-at-once, and the empty rounds. Each client reaches the proxy
-through an SSH forwarded port.
+chain with its own name, and for each one runs the payments series from the
+near and the far client, five-at-once, and the empty rounds. It first
+estimates the whole schedule, prints the estimate, and refuses a schedule
+that does not fit before the watchdog fires. At the production heartbeat,
+fifty of everything is about three hours for one build, so three builds
+need a smaller `--count`, a shorter `--heartbeat-ms`, or separate rentals.
 
-### Safety rules
+All rig state is in `~/.local/state/perf-rig`: the lock, the ledger, and
+one folder per run.
 
-- Every machine gets the tags `perf-rig` and `perf-rig-run-<id>`.
-- The rig asks the provider only for machines tagged `perf-rig`, and drops
-  any machine in the answer without that tag. The single request that
-  deletes a machine refuses an untagged one before it is sent. The rig has
-  no request that stops, restarts or changes a machine.
-- `cloud up` starts a detached watchdog before the first machine exists. It
-  runs `cloud sweep` four hours later, whatever happened to the run.
-- `cloud sweep` deletes every `perf-rig` machine, lists the account again
-  and exits non-zero while one remains. It then removes the run's access
-  key from the provider and from this machine.
-- A ledger (`--ledger`, default `~/.local/state/perf-rig/ledger.json`)
-  keeps the running total from hourly prices and machine-hours. `cloud up`
-  refuses a run whose worst case, all machines alive for the full four
-  hours, would take the total past 150 dollars. `--cap` can lower that
-  figure. It cannot raise it.
-- If the provider refuses the full layout, the rig deletes what it got,
-  rents 13 validators and says so in a banner.
-- SSH uses a key made for the run. Each machine's firewall admits only the
-  run's own machines, and SSH.
-- `cloud up` refuses to start while `perf-rig` machines exist or an earlier
-  watchdog is still waiting; run `cloud sweep` first. A sweep that finds the
-  account clean retires earlier watchdogs.
+### Safety rules, as the code enforces them
+
+**One operator, one command.** Every cloud command takes one exclusive lock
+for its whole run and refuses to start while another holds it. The watchdog
+is the one exception: after waiting a minute for the lock it sweeps anyway.
+
+**Which machines are the rig's.** A machine is the rig's only if its `tags`
+are a list of exactly two strings, `perf-rig` and one `perf-rig-run-<id>`.
+A label, a similar tag, a third tag or a tag of another type does not
+count. The create reply must carry both tags, or the run stops; such a
+machine is not provably the rig's, so the rig will not delete it and says
+so. Immediately before each delete the rig fetches that machine again by id
+and re-checks its tags. The rig has no request that stops, restarts or
+changes a machine. `cloud run` checks each recorded machine with the
+provider (id, run tag, address) before it opens any connection.
+
+**The watchdog.** `cloud up` creates a systemd user timer,
+`perf-rig-watchdog-<run>`, and checks that it is active before it reserves
+money or asks for a machine. If the timer cannot be created, nothing is
+rented. Four hours later the timer runs a sweep that keeps trying, with
+growing pauses, until the account is verified clean. It works with a
+missing or damaged ledger and survives any error. It gets the provider key
+from a file readable only by the owner, which is deleted once the run is
+verified clean. A normal sweep stops a run's timer only after verifying the
+account clean.
+
+**What "clean" means.** A sweep deletes the rig's machines and then reads
+the full, unfiltered list of the account. It reports clean only when that
+list is complete (every page, no repeated page, the count the provider
+states), every record is well formed, and none is a rig machine. Anything
+else is a non-zero exit, and the watchdog stays.
+
+**Money.** `cloud ledger-init` writes the empty ledger once. `cloud up`
+refuses when the ledger is missing or fails its checks. Money is counted in
+whole millionths of a dollar. Before the first machine is asked for, the
+run's worst case is reserved: every machine for four hours plus thirty
+minutes of clean-up. A run is refused when the total committed plus that
+reservation would pass 150 dollars. `--cap` can lower the figure and cannot
+raise it. Each machine is written to the ledger before the request for it
+is sent, billed from that moment by started hour, and closed only after a
+sweep has verified the account clean.
+
+**Failure.** If anything fails in `cloud up` after the watchdog exists, the
+rig sweeps at once. If the provider refuses the layout, the rig deletes
+what it got, verifies that, rents 13 validators and says so in a banner.
+A failed `cloud run` leaves the machines for another attempt; the watchdog
+and `cloud down` still apply.
+
+**The key.** Only the provider client and the watchdog unit get
+`VULTR_API_KEY`. Every other child process (ssh, scp, node, the benchmark,
+the validators, local ones too) gets a short allow-listed environment
+without it. Provider error text is stripped of the key and of control
+characters before it is printed. A redirect is not followed.
+
+**SSH.** Each run has its own key pair and its own known-hosts file: a
+machine's host key is recorded at first contact and a changed key is
+refused afterwards. The operator's SSH configuration and agent are not
+used. Only checked IPv4 literals reach a command line. The clients get a
+second key that can do one thing: open the forwarded port to the proxy's
+loopback port. Access keys are removed at the provider by recorded id, and
+only while the key under that id still has the recorded fingerprint.
+
+**Firewall.** Before any service starts, each machine admits SSH from
+`--operator-ip` and from the run's machines only; a validator admits its
+peer port from the validators, and its RPC port from the proxy host and
+itself. Nothing else comes in. The rig then opens a fresh connection to
+each machine before it goes on.
+
+**Private material.** Keys for each build are staged in the run's state
+folder, never in the result folder, and deleted when that build ends. A
+verified sweep deletes the run's SSH keys, key file and staging folder.
+The proxy host and the clients receive a fixed list of files: the proxy's
+own modules and installed packages, the wallet's two WASM files and the
+payment benchmark.
 
 ### Not yet run for real
 
-The provider calls and the SSH steps were written from the provider's
-documentation and tested with a mocked provider only. The first rental
-should check these assumptions, starting with `--validators 6`:
+No machine has been rented and no SSH step has run against a real host.
+The provider is a fake in the tests. The first rental should check these
+assumptions, starting with `--validators 6`:
 
-- listing machines accepts a `tag` filter, 500 to a page, and a `next` cursor;
-- creating a machine accepts `tags`, `sshkey_id`, `os_id` and `hostname`, and
-  answers with the new machine's `id`; a refusal is an HTTP error status;
+- machine, image and plan listings carry `meta.total` and
+  `meta.links.next`; without them every listing is treated as uncertain;
+- listing machines accepts a `tag` filter and 500 to a page;
+- creating a machine accepts `tags`, `sshkey_id`, `os_id` and `hostname`,
+  and its reply carries `id` and `tags`; a refusal is an HTTP error status;
+- fetching a deleted machine or key by id answers 404;
 - a machine is ready when its `status` is `active` and `main_ip` is set;
 - a deleted machine leaves the listing within ten minutes;
+- the plan list gives `hourly_cost`; without it `cloud up` refuses;
+- the key reply returns the stored `ssh_key` text;
 - the image is listed as `Ubuntu 24.04 LTS x64`, lets `root` in with the
   registered key, and has `ufw`, `curl` and `systemd-run`;
-- the plan list gives an hourly price (else monthly over 672), close to
-  5.5 and 2.7 cents;
 - the plan is on sale in all six regions. A region without it is refused
   like a full account, and the rig would then try 13 validators;
 - a `postfiat-node` built on Ubuntu 24.04 runs on that image;
+- the restricted tunnel key (`restrict,port-forwarding,permitopen`) is
+  accepted by the image's SSH server;
 - machine clocks agree well enough to compare log times across machines.
 
 ## Result folder
 
 ```
-meta.json                 machine facts, build commit, validator count, settings in force, outcome, attempts
+meta.json                 machine facts, build commit, validator count, settings in force, outcome,
+                          attempts, block_nudge
 payments/                 measurements.jsonl  samples.jsonl  timeline.jsonl  state.json  trace.jsonl
+payments-nudges/          one small folder per block nudge
 five-at-once/             the same three files for all lanes, and lane-1 … lane-5
 empty-rounds/             measurements.jsonl  samples.jsonl  timeline.jsonl
 validator-logs/<id>/      transport-validator-events.ndjson  rpc-events.ndjson  loop-events.ndjson
@@ -159,9 +247,14 @@ line per payment, matched to its sample by transaction `id`, in the shape of
 the 17 December folders: the clock time of each step (admitted, shared,
 round start, proposal built, certified, block logged, receipt), the
 intervals between them, and one entry per validator the payment was copied
-to. Times on different machines are comparable only as far as their clocks
-agree. A cloud result also has `round-trips.json`, the ping times between
-regions, and one folder per build.
+to. Admission, receipt and the copies are joined by transaction id; the
+round by the height and view in the payment's receipt. The share step
+carries no id in the logs. It is filled only when exactly one share for the
+payment's own height lies between its admission and receipt; otherwise it
+is empty and named in the row's `unknown` list. Times on different machines
+are comparable only as far as their clocks agree. A cloud result also has
+`round-trips.json`, the ping times between regions, and one folder per
+build.
 
 ## Tests
 
@@ -169,4 +262,7 @@ regions, and one folder per build.
 python3 -m unittest discover -s benchmarks/rig
 ```
 
-They need no provider, no network and no key.
+They need no provider, no rented machine and no key. One test starts a real
+systemd user timer against a fake provider on loopback, kills the process
+that armed it, and checks that the sweep still runs; it is skipped where no
+systemd user manager is available.

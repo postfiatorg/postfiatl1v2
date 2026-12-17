@@ -118,8 +118,15 @@ def payment_row(index, sample, validators, phase):
     round_row = index.round_row(height, view) if receipt else index.round_row(-1, -1)
     proposer = round_row["proposer"]
     first_round = round_row["unix_ms"]["round_start"]
-    shared = next((event["unix_ms"] for event in index.shared.get(receiver, [])
-                   if admitted_ms is not None and event["unix_ms"] >= admitted_ms), None)
+    # The share event names a height, not a transaction. It is this payment's only when
+    # exactly one single-entry share at the receiver, for the payment's own block height,
+    # lies between admission and receipt. Otherwise the step is reported unknown.
+    receipt_ms = receipt and receipt["receipt_confirmed_ms"]
+    candidates = [event["unix_ms"] for event in index.shared.get(receiver, [])
+                  if admitted_ms is not None and receipt_ms is not None
+                  and event.get("height") == height and event.get("entries") == 1
+                  and admitted_ms <= event["unix_ms"] <= receipt_ms]
+    shared = candidates[0] if len(candidates) == 1 else None
     hops = {}
     for validator in validators:
         got = next((event for event in index.received.get(tx_id, [])
@@ -132,8 +139,9 @@ def payment_row(index, sample, validators, phase):
                            "admission_ms": taken and taken["elapsed_ms"]}
     target = proposer if proposer and proposer != receiver else None
     hop = hops.get(target, {})
-    receipt_ms = receipt and receipt["receipt_confirmed_ms"]
     logged = round_row["unix_ms"]["block_logged"]
+    unknown = [name for name, value in (("admitted", admitted_ms), ("receipt", receipt_ms),
+                                        ("shared", shared), ("round", first_round)) if value is None]
     return {
         "id": tx_id, "phase": phase, "height": height, "view": view, "receiver": receiver,
         "proposer": proposer, "target": target, "verified_forced": None,
@@ -147,7 +155,7 @@ def payment_row(index, sample, validators, phase):
                         **{key: round_row["interval_ms"][key] for key in ("build", "votes", "post_cert")},
                         "receipt_lag_approx": gap(receipt_ms, logged),
                         "round": round_row["interval_ms"]["round"]},
-        "hops": hops, "round_timings_ms": round_row["round_timings_ms"],
+        "hops": hops, "round_timings_ms": round_row["round_timings_ms"], "unknown": unknown,
     }
 
 

@@ -57,6 +57,30 @@ class RigError(Exception):
     """A step failed. The message is safe to show."""
 
 
+# What a child process may inherit. The provider key is never among them.
+ENV_ALLOWED = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR",
+               "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+# Settings the rig owns. `--validator-env` and `--proxy-env` may not set them.
+RESERVED_ENV = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE", "POSTFIAT_TRANSPORT_BLOCK_VOTE_READY_FILE",
+    "POSTFIAT_DATA_DIR", "POSTFIAT_NODE_BIN", "POSTFIAT_CHAIN_ID", "POSTFIAT_GENESIS_HASH",
+    "LISTEN_HOST", "LISTEN_PORT", "RPC_HOST", "RPC_PORT", "RPC_FLEET", "RPC_READ_REPLICAS",
+    "ALLOWED_ORIGINS", "FASTPAY_CERTIFICATE_OUTBOX_PATH", "WALLET_STATIC_DIR", "TRUST_PROXY",
+    "TRUST_PROXY_IPS", "NAVSWAP_RUN_STORE_PATH", "NAVSWAP_IDEMPOTENCY_STORE_PATH",
+))
+RESERVED_ENV_PREFIXES = ("LD_", "PYTHON", "NODE_", "SSH_", "VULTR_", "WALLET_PROXY_", "POSTFIAT_DEPLOYMENT_",
+                         "PERF_RIG_")
+
+
+def safe_env(extra=None):
+    """The environment for a child process: a short allow-list plus what the rig sets."""
+    env = {name: os.environ[name] for name in ENV_ALLOWED if name in os.environ}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.update(extra or {})
+    return env
+
+
 def validator_ids(count):
     return [f"validator-{index}" for index in range(count)]
 
@@ -75,7 +99,10 @@ def genesis_template(chain_id, count):
     check_chain_id(chain_id)
     check_validator_count(count)
     profile = json.loads(PROFILE_FILE.read_text())
-    return {"chain_id": chain_id, "validator_count": count, **profile}
+    if not isinstance(profile, dict) or {"chain_id", "validator_count", "validator_profile",
+                                         "account_governance"} & set(profile):
+        raise RigError("the profile file may hold activation settings only")
+    return {**profile, "chain_id": chain_id, "validator_count": count}
 
 
 def parse_env(pairs):
@@ -85,6 +112,10 @@ def parse_env(pairs):
         key, sep, value = pair.partition("=")
         if not sep or not key.replace("_", "").isalnum() or not key[0].isalpha():
             raise RigError(f"expected KEY=VALUE, not {pair!r}")
+        if key in RESERVED_ENV or key.startswith(RESERVED_ENV_PREFIXES):
+            raise RigError(f"{key} is set by the rig and cannot be overridden")
+        if any(ord(char) < 32 for char in value):
+            raise RigError(f"the value of {key} holds a control character")
         env[key] = value
     return env
 
@@ -100,7 +131,7 @@ class Layout:
         self.faucet_public = self.root / "faucet-public.json"
 
     def keys(self, validator, role):
-        return self.root / "keys" / f"{validator}-{role}.json"
+        return self.root / "private" / "keys" / f"{validator}-{role}.json"
 
     def data(self, validator):
         return self.root / "data" / validator
@@ -156,8 +187,8 @@ def validator_command(layout, validator, bind_host, timers=None):
 def validator_env(layout, validator, extra=None):
     return {
         **VALIDATOR_ENV,
-        "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE": str(layout.ready(validator, "transport-validator")),
         **(extra or {}),
+        "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE": str(layout.ready(validator, "transport-validator")),
     }
 
 
@@ -198,8 +229,9 @@ def governance_round_command(layout, validator, batch_file, artifact_dir, height
 def proxy_env(listen_port, fleet, outbox, extra=None):
     """`fleet` maps validator id to (host, rpc port), in validator order."""
     first_host, first_port = next(iter(fleet.values()))
-    return {
+    return {  # the rig's own settings come last, so nothing given on the command line replaces them
         **PROXY_ENV,
+        **(extra or {}),
         "LISTEN_HOST": "127.0.0.1",
         "LISTEN_PORT": str(listen_port),
         "RPC_HOST": first_host,
@@ -207,7 +239,6 @@ def proxy_env(listen_port, fleet, outbox, extra=None):
         "RPC_FLEET": ",".join(f"{name}={host}:{port}" for name, (host, port) in fleet.items()),
         "FASTPAY_CERTIFICATE_OUTBOX_PATH": str(outbox),
         "ALLOWED_ORIGINS": f"http://127.0.0.1:{listen_port}",
-        **(extra or {}),
     }
 
 
@@ -215,7 +246,7 @@ def run_tool(command, env=None, timeout=900, cwd=None):
     """Run a short helper to the end and return its standard output."""
     result = subprocess.run(
         [str(part) for part in command], capture_output=True, text=True, timeout=timeout,
-        env={**os.environ, **(env or {})}, cwd=cwd,
+        env=safe_env(env), cwd=cwd,
     )
     if result.returncode != 0:
         lines = [line for line in result.stderr.strip().splitlines() if line.startswith("error")]
@@ -289,22 +320,27 @@ class Tools:
 
 
 def generate_network(root, tools, chain_id, hosts, p2p_base, rpc_base):
-    """Write genesis, keys, topology, the faucet backup and the signed FastPay batch under `root`.
+    """Write genesis, topology and the signed FastPay batch under `root`, and every
+    private key under `root/private`, which the caller deletes when the network goes.
 
-    Returns the chain facts every later step needs. Private files stay in `root`.
+    Returns the chain facts every later step needs.
     """
     root = Path(root)
     count = len(hosts)
+    private = root / "private"
+    private.mkdir(mode=0o700)
     template = root / "genesis-template.json"
     template.write_text(json.dumps(genesis_template(chain_id, count), indent=2) + "\n")
-    run_tool([tools.genesis_tool, "register", template, root / "keys"])
+    run_tool([tools.genesis_tool, "register", template, private / "keys"])
     layout = Layout(root, tools.node)
-    (root / "keys" / "genesis.json").rename(layout.genesis)
+    (private / "keys" / "genesis.json").rename(layout.genesis)
     run_tool([tools.node, "topology", "--genesis-file", layout.genesis, "--hosts", ",".join(hosts),
               "--base-port", str(p2p_base), "--rpc-base-port", str(rpc_base),
               "--output", layout.topology])
     topology = json.loads(layout.topology.read_text())
     chain = {key: topology[key] for key in ("chain_id", "genesis_hash", "protocol_version")}
+    if chain["chain_id"] != chain_id or json.loads(layout.genesis.read_text())["chain_id"] != chain_id:
+        raise RigError("the generated network does not carry the requested chain name")
     # The peer list comes out in name order; hosts and ports follow the validator's number.
     expected = {name: (hosts[index], p2p_base + 2 * index, rpc_base + index)
                 for index, name in enumerate(validator_ids(count))}
@@ -315,7 +351,7 @@ def generate_network(root, tools, chain_id, hosts, p2p_base, rpc_base):
 
     # A draft store gives the faucet account and builds the governance batch.
     draft = root / "draft"
-    faucet_root = root / "wallets" / "faucet-root.json"
+    faucet_root = private / "wallets" / "faucet-root.json"
     faucet_root.parent.mkdir()
     run_tool([tools.node, "init", "--genesis-file", layout.genesis, "--data-dir", draft,
               "--node-id", "validator-0", "--faucet-key-output", faucet_root])
@@ -333,7 +369,7 @@ def generate_network(root, tools, chain_id, hosts, p2p_base, rpc_base):
               "--payload-file", gov / "payload.json", "--amendment-file", gov / "amendment.json",
               "--batch-file", gov / "unsigned.json"])
     run_tool([tools.genesis_tool, "approve", layout.genesis, chain["genesis_hash"],
-              root / "keys" / "council-0-governance.json", gov / "unsigned.json", "1", str(height),
+              private / "keys" / "council-0-governance.json", gov / "unsigned.json", "1", str(height),
               gov / "signed.json"])
     return {**chain, "validators": count,
             "fastpay_proposer": proposer, "fastpay_batch": str(gov / "signed.json"),
