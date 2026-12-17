@@ -557,7 +557,23 @@ class FastpayCertificateOutbox {
       }
       return;
     }
-    const body = this.snapshot();
+    let body = this.snapshot();
+    if (!this.wal && Buffer.byteLength(body) > MAX_OUTBOX_BYTES) {
+      // Finished records are only a replay cache. A six-validator certificate record is about 184 KB, so the byte
+      // limit is reached long before the record cap; drop the oldest finished ones, never a pending one.
+      const kept = new Map(this.completedRecords);
+      const oldest = [...kept.values()].sort((left, right) => left.completed_at_ms - right.completed_at_ms
+        || left.certificate_id.localeCompare(right.certificate_id));
+      let excess = Buffer.byteLength(body) - MAX_OUTBOX_BYTES;
+      for (const stale of oldest) {
+        if (excess <= 0) break;
+        if (stale.certificate_id === record?.certificate_id) continue;
+        this.completedRecords.delete(stale.certificate_id);
+        excess -= Buffer.byteLength(JSON.stringify(stale)) + 1;
+      }
+      body = this.snapshot();
+      if (Buffer.byteLength(body) > MAX_OUTBOX_BYTES) this.completedRecords = kept;
+    }
     if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
     }

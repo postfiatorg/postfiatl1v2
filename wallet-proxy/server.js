@@ -2222,6 +2222,8 @@ wss.on('connection', (ws, req) => {
                 const response = await broadcastFastpayMutation(parsed);
                 safeWsSend(ws, JSON.stringify(response));
             } catch (e) {
+                // The client gets a fixed message; the operator needs the reason.
+                console.error(`FastPay broadcast unavailable method=${parsed.method} reason=${String(e?.message).slice(0, 300)}`);
                 safeWsSend(ws, JSON.stringify(responseEnvelope(
                     parsed.id,
                     false,
