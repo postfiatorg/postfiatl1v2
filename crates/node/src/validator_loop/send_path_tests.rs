@@ -929,8 +929,21 @@ fn failed_send_still_writes_the_timer_event() {
     let mut fixture = Fixture::new("failed", TEST_CHAIN);
     let mempool = fixture.one_transaction();
     let tx_ids = mempool_tx_ids(&mempool);
-    // Nothing listens on the peer's port: the connection is refused.
+    // The peer's port is held by a socket that is bound and never listens,
+    // until the workers have stopped: every connection to it is refused and
+    // no other test can be given the port in the meantime.
     fixture.listener = None;
+    let held =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
+    held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .expect("bind without listening");
+    let port = held
+        .local_addr()
+        .expect("address")
+        .as_socket()
+        .expect("inet address")
+        .port();
+    fixture.topology.peers[1] = peer_info(PEER, port);
     let (path, events) = fixture.events_file("failed");
     let workers = fixture.workers(settings(Some("1"), None, None, TEST_CHAIN), events);
     workers.share_all(&mempool);
@@ -949,6 +962,7 @@ fn failed_send_still_writes_the_timer_event() {
     assert_eq!(timings["write_ms"], 0.0);
     assert_eq!(timings["answer_ms"], 0.0);
     assert_eq!(wait_for_event(&path, "peer_send_failed").len(), 1);
+    drop(held);
 }
 
 #[test]
