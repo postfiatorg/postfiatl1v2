@@ -1931,6 +1931,7 @@ pub(crate) fn run_validator_loop(
     )?;
     // Resolved once, here: nothing on the message path reads the environment.
     let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
+    send_path_settings.announce();
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,

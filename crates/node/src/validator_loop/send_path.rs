@@ -118,19 +118,54 @@ impl SendPathSettings {
     }
 }
 
+/// True once a validator loop in this process has started with the
+/// unsigned-copy switch on. While it is false a receiver refuses an unsigned
+/// copy without looking anything up.
+static UNSIGNED_TX_SHARE_EVER_ON: AtomicBool = AtomicBool::new(false);
+
+impl SendPathSettings {
+    /// Called once at start-up, after `from_env`.
+    pub(super) fn announce(self) {
+        if self.unsigned_tx_share {
+            UNSIGNED_TX_SHARE_EVER_ON.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Receiver side of the unsigned-copy switch. Only a transaction share that
-/// carries no signature looks up the settings resolved at start-up; a signed
-/// envelope, and every other schema, is always checked in full. The chain id
-/// of the receiving topology is checked again here.
+/// carries no signature can be accepted unsigned; a signed envelope, and
+/// every other schema, is always checked in full. `settings` looks up what
+/// the local validator loop resolved at start-up.
 pub(super) fn unsigned_tx_share_accepted(
     schema: &str,
     has_auth: bool,
     chain_id: &str,
     settings: impl FnOnce() -> Option<SendPathSettings>,
 ) -> bool {
+    unsigned_tx_share_decision(
+        schema,
+        has_auth,
+        chain_id,
+        || UNSIGNED_TX_SHARE_EVER_ON.load(Ordering::Acquire),
+        settings,
+    )
+}
+
+/// The order is part of the contract: the chain id is checked before
+/// anything else is read, so a chain that is not a test chain refuses with
+/// string comparisons alone; then the process-wide flag, read without a
+/// lock; and only then the settings lookup.
+pub(super) fn unsigned_tx_share_decision(
+    schema: &str,
+    has_auth: bool,
+    chain_id: &str,
+    ever_on: impl FnOnce() -> bool,
+    settings: impl FnOnce() -> Option<SendPathSettings>,
+) -> bool {
     !has_auth
         && schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA
         && test_chain_id(chain_id)
+        && ever_on()
         && settings().is_some_and(|settings| settings.unsigned_tx_share)
 }
 
