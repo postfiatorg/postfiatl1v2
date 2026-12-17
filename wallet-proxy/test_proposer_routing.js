@@ -1163,17 +1163,25 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     }
     assert.strictEqual(new Set(afterHist).size, 4, 'historical blocks(from_height) must not pin submits');
 
-    // 3. Observe tip height h=100 via status -> next proposer for height 101 is (101 % 4) = validator-1.
-    nextResponseById.set('st-100', {
-      version: 'postfiat-local-rpc-v1',
-      id: 'st-100',
-      ok: true,
-      result: { block_height: 100 },
-      error: null,
-      events: [],
-    });
-    const stTarget = await routing.resolveRpcTarget('status');
-    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'st-100', method: 'status', params: {} }, 1000, 'default', stTarget.endpoint);
+    // Sends one tip-height read to each named fleet validator; 3 of 4 is a quorum.
+    async function reportFrom(validatorIds, id, method, result, params = {}) {
+      nextResponseById.set(id, { version: 'postfiat-local-rpc-v1', id, ok: true, result, error: null, events: [] });
+      for (const validatorId of validatorIds) {
+        const endpoint = fleet.find((entry) => entry.validatorId === validatorId);
+        const res = await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id, method, params }, 1000, 'default', endpoint);
+        assert.strictEqual(res.endpoint.validatorId, validatorId);
+      }
+    }
+
+    // 3. One validator's status at h=100 does not set a preference; a quorum does ->
+    //    next proposer for height 101 is (101 % 4) = validator-1.
+    await reportFrom(['validator-0'], 'st-100', 'status', { block_height: 100 });
+    const belowQuorum = [];
+    for (let i = 0; i < 4; i += 1) {
+      belowQuorum.push((await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId);
+    }
+    assert.strictEqual(new Set(belowQuorum).size, 4, 'one validator report must not pin submits');
+    await reportFrom(['validator-2', 'validator-3'], 'st-100', 'status', { block_height: 100 });
 
     for (const submitMethod of [
       'mempool_submit_signed_transfer_finality',
@@ -1202,7 +1210,13 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     );
     assert.strictEqual(fin101.endpoint.validatorId, 'validator-1');
 
-    // 4. Finality response at height 101 immediately advances next proposer to (102 % 4) = validator-2!
+    // 4. validator-1's finality response at height 101 alone does not advance the choice;
+    //    once a quorum reports 101 the next proposer is (102 % 4) = validator-2.
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-1',
+    );
+    await reportFrom(['validator-0', 'validator-3'], 'st-101', 'status', { block_height: 101 });
     const nextAfterFin = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
     assert.strictEqual(nextAfterFin.endpoint.validatorId, 'validator-2');
 
@@ -1270,6 +1284,7 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
     assert.strictEqual(new Set(statusTargets).size, 4, 'non-submit reads must keep round-robin');
 
     // 9. Advance via tip blocks (without from_height) -> height 102 -> next proposer is (103 % 4) = validator-3.
+    //    A replica's tip blocks never count; validators' do.
     nextResponseById.set('tip-blocks', {
       version: 'postfiat-local-rpc-v1',
       id: 'tip-blocks',
@@ -1279,7 +1294,20 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
       events: [],
     });
     const blkTarget = await routing.resolveRpcTarget('blocks');
+    assert.strictEqual(blkTarget.endpoint.validatorId, 'replica-0');
     await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'tip-blocks', method: 'blocks', params: { limit: 2 } }, 1000, 'default', blkTarget.endpoint);
+    assert.strictEqual(
+      (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
+      'validator-2',
+      'replica tip blocks must not move the proposer choice',
+    );
+    await reportFrom(
+      ['validator-0', 'validator-1', 'validator-3'],
+      'tip-blocks',
+      'blocks',
+      [{ header: { height: 101 } }, { header: { height: 102 } }],
+      { limit: 2 },
+    );
     assert.strictEqual(
       (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
       'validator-3',
@@ -1342,17 +1370,14 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
       assert.strictEqual(new Set(targetsAfterReplica).size, 4, `replica ${id} must not re-arm expired proposer preference`);
     }
 
-    // 12. Observe tip strictly advancing via account (height 103 > 102) -> next proposer (104 % 4) = validator-0.
-    nextResponseById.set('acc-103', {
-      version: 'postfiat-local-rpc-v1',
-      id: 'acc-103',
-      ok: true,
-      result: { address: 'pf1', balance: 100, block_height: 103 },
-      error: null,
-      events: [],
-    });
-    const accTarget = await routing.resolveRpcTarget('account');
-    await routing.rpcForwardLine({ version: 'postfiat-local-rpc-v1', id: 'acc-103', method: 'account', params: { address: 'pf1' } }, 1000, 'default', accTarget.endpoint);
+    // 12. A quorum observes the tip via account (height 103) -> next proposer (104 % 4) = validator-0.
+    await reportFrom(
+      ['validator-0', 'validator-1', 'validator-2'],
+      'acc-103',
+      'account',
+      { address: 'pf1', balance: 100, block_height: 103 },
+      { address: 'pf1' },
+    );
     assert.strictEqual(
       (await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality')).endpoint.validatorId,
       'validator-0',
@@ -1428,13 +1453,15 @@ async function testProposerAwareSubmitRoutingFailoverAndStaleFallback() {
       error: null,
       events: [],
     });
-    const st = await unicodeRouting.resolveRpcTarget('status');
-    await unicodeRouting.rpcForwardLine(
-      { version: 'postfiat-local-rpc-v1', id: 'unicode-st', method: 'status', params: {} },
-      1000,
-      'default',
-      st.endpoint,
-    );
+    // Two validators: the quorum is both.
+    for (const endpoint of unicodeFleet) {
+      await unicodeRouting.rpcForwardLine(
+        { version: 'postfiat-local-rpc-v1', id: 'unicode-st', method: 'status', params: {} },
+        1000,
+        'default',
+        endpoint,
+      );
+    }
     // nextHeight = 2 -> 2 % 2 = 0 -> UTF-8 smallest is U+E000 (0xEE < 0xF0), whereas UTF-16 would pick U+10000.
     const nextProposer = await unicodeRouting.resolveRpcTarget('mempool_submit_signed_transfer_finality');
     assert.strictEqual(nextProposer.endpoint.validatorId, '\uE000', 'leader ordering must use UTF-8 byte order');
@@ -1507,14 +1534,17 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
       server.listen(0, '127.0.0.1', async () => {
         const port = server.address().port;
         try {
-          const st = await callWs(port, {
-            version: 'postfiat-local-rpc-v1',
-            id: 'ws-status',
-            method: 'status',
-            params: {},
-          });
-          assert.strictEqual(st.ok, true);
-          assert.strictEqual(st.result.block_height, 100);
+          // Status reads rotate across the fleet; with three validators the quorum is all three.
+          for (let i = 0; i < 3; i += 1) {
+            const st = await callWs(port, {
+              version: 'postfiat-local-rpc-v1',
+              id: 'ws-status-' + i,
+              method: 'status',
+              params: {},
+            });
+            assert.strictEqual(st.ok, true);
+            assert.strictEqual(st.result.block_height, 100);
+          }
 
           // h=100 -> nextHeight=101 -> 101 % 3 = 2 -> validator-2
           const fin1 = await callWs(port, {
@@ -1528,7 +1558,8 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
           assert.strictEqual(fin1.result.served_by, 'validator-2');
           assert.strictEqual(fin1.proxy_route, undefined);
 
-          // fin1 returned height 101 -> nextHeight=102 -> 102 % 3 = 0 -> validator-0
+          // fin1 returned height 101 from validator-2 alone; until a quorum reports 101
+          // the choice stays at nextHeight=101 -> validator-2.
           const fin2 = await callWs(port, {
             version: 'postfiat-local-rpc-v1',
             id: 'ws-fin-2',
@@ -1537,7 +1568,7 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
             proxy_auth_token: TOKEN,
           });
           assert.strictEqual(fin2.ok, true);
-          assert.strictEqual(fin2.result.served_by, 'validator-0');
+          assert.strictEqual(fin2.result.served_by, 'validator-2');
           assert.strictEqual(fin2.proxy_route, undefined);
 
           closeUpstreamRpcConnections();
@@ -1555,9 +1586,9 @@ async function testWebSocketProposerAwareFinalityRoutingEndToEnd() {
       (sum, v) => sum + v.requests.filter((r) => r.method === 'status').length,
       0,
     );
-    assert.strictEqual(totalStatusCalls, 1, 'proxy must never issue extra status probes for finality submits');
+    assert.strictEqual(totalStatusCalls, 3, 'proxy must never issue extra status probes for finality submits');
     assert.strictEqual(v2.requests.filter((r) => r.id === 'ws-fin-1').length, 1);
-    assert.strictEqual(v0.requests.filter((r) => r.id === 'ws-fin-2').length, 1);
+    assert.strictEqual(v2.requests.filter((r) => r.id === 'ws-fin-2').length, 1);
     for (const req of [...v0.requests, ...v1.requests, ...v2.requests]) {
       if (req.method === 'mempool_submit_signed_transfer_finality') {
         assert.deepStrictEqual(Object.keys(req.params), ['signed_transfer_json']);
