@@ -197,6 +197,7 @@ const SHARE_QUEUE_DEPTH: usize = 64;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
 pub(crate) mod batch_pull;
+pub(crate) mod send_path;
 const PULL_SCHEMA: &str = "postfiat-validator-loop-pull-v1";
 pub(crate) fn priority_lane(schema: &str) -> Option<usize> {
     match schema {
@@ -546,6 +547,7 @@ fn send_validator_loop_message(
     body_json: &str,
     timeout_ms: u64,
     stopping: &std::sync::atomic::AtomicBool,
+    options: &mut send_path::SendOptions,
 ) -> Result<ValidatorLoopAck, String> {
     let topic = topic_for_schema(schema)
         .ok_or_else(|| format!("validator loop schema `{schema}` has no topic"))?;
@@ -561,12 +563,19 @@ fn send_validator_loop_message(
         body_json.as_bytes(),
     )
     .map_err(|error| format!("validator loop frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)?;
+    options.note_message_id(&frame.message_id);
+    let auth = if options.skip_signature {
+        None
+    } else {
+        Some(options.timed_sign(|| {
+            sign_transport_envelope_auth(data_dir, topology, local_node_id, &frame)
+        })?)
+    };
     let envelope = ValidatorLoopEnvelope {
         schema: schema.to_string(),
         topology_id: topology.topology_id.clone(),
         frame,
-        auth: Some(auth),
+        auth,
         body_json: body_json.to_string(),
     };
     let envelope_json = serde_json::to_string(&envelope)
@@ -592,9 +601,13 @@ fn send_validator_loop_message(
             }
         }
     }
-    let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
+    let stream = options.timed(send_path::SendStep::Connect, || {
+        connect_transport_stream(&address, timeout_ms, "validator loop dial")
+    })?;
     set_stream_timeout(&stream, timeout_ms)?;
-    write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
+    options.timed(send_path::SendStep::Write, || {
+        write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)
+    })?;
     if schema == VALIDATOR_LOOP_TX_SHARE_SCHEMA {
         trace_hop(
             data_dir,
@@ -605,9 +618,11 @@ fn send_validator_loop_message(
             }),
         );
     }
-    let line =
-        read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
-            .map_err(TransportLineReadError::into_message)?;
+    let line = options
+        .timed(send_path::SendStep::Answer, || {
+            read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
+        })
+        .map_err(TransportLineReadError::into_message)?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
         if error.get("schema").and_then(serde_json::Value::as_str)
@@ -645,6 +660,26 @@ pub(crate) fn handle_validator_loop_line(
     local_status: &StatusReport,
     line: &str,
 ) -> Result<(), String> {
+    handle_validator_loop_line_with(
+        stream,
+        data_dir,
+        topology,
+        local_status,
+        line,
+        &send_path::unsigned_tx_share_setting,
+    )
+}
+
+/// `unsigned_setting` is read only for a transaction share that carries no
+/// signature (the test-only switch of `send_path`).
+fn handle_validator_loop_line_with(
+    stream: &mut impl std::io::Write,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    line: &str,
+    unsigned_setting: &dyn Fn() -> Option<String>,
+) -> Result<(), String> {
     let envelope: ValidatorLoopEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("validator loop envelope parse failed: {error}"))?;
     let topic = topic_for_schema(&envelope.schema).ok_or_else(|| {
@@ -679,7 +714,19 @@ pub(crate) fn handle_validator_loop_line(
     ) {
         return Err("validator loop envelope payload does not match its frame".to_string());
     }
-    validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    if !send_path::unsigned_tx_share_accepted(
+        &envelope.schema,
+        envelope.auth.is_some(),
+        &topology.chain_id,
+        unsigned_setting,
+    ) {
+        validate_transport_envelope_auth(
+            envelope.auth.as_ref(),
+            data_dir,
+            topology,
+            &envelope.frame,
+        )?;
+    }
     let mut ack = ValidatorLoopAck {
         schema: VALIDATOR_LOOP_ACK_SCHEMA.to_string(),
         from: local_status.node_id.clone(),
@@ -1299,6 +1346,8 @@ struct PeerWorkers {
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     priority: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
+    /// Test-only switch of `send_path`: transactions are not copied to peers.
+    tx_share_off: bool,
 }
 
 impl PeerWorkers {
@@ -1309,6 +1358,27 @@ impl PeerWorkers {
         peers: &[String],
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
+    ) -> Self {
+        let settings = send_path::SendPathSettings::from_env(&topology.chain_id);
+        Self::start_with(
+            data_dir,
+            topology,
+            local_node_id,
+            peers,
+            timeout_ms,
+            events,
+            settings,
+        )
+    }
+
+    fn start_with(
+        data_dir: &Path,
+        topology: &NetworkTopology,
+        local_node_id: &str,
+        peers: &[String],
+        timeout_ms: u64,
+        events: Arc<Mutex<Option<std::fs::File>>>,
+        settings: send_path::SendPathSettings,
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
@@ -1333,25 +1403,48 @@ impl PeerWorkers {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        let (schema, body, label) = match job {
+                        let (schema, body, label, tx_ids) = match job {
                             PeerJob::Share(entries) => {
                                 let count = entries.len();
+                                let tx_ids = settings.timers.then(|| mempool_tx_ids(&entries));
                                 match serde_json::to_string(&ValidatorLoopTxShareBody { entries }) {
                                     Ok(body) => (
                                         VALIDATOR_LOOP_TX_SHARE_SCHEMA,
                                         body,
                                         format!("tx_share entries={count}"),
+                                        tx_ids,
                                     ),
                                     Err(_) => continue,
                                 }
                             }
-                            PeerJob::Timeout(body) => {
-                                (VALIDATOR_LOOP_TIMEOUT_SCHEMA, body, "timeout".to_string())
-                            }
+                            PeerJob::Timeout(body) => (
+                                VALIDATOR_LOOP_TIMEOUT_SCHEMA,
+                                body,
+                                "timeout".to_string(),
+                                None,
+                            ),
                         };
+                        let mut options =
+                            send_path::SendOptions::for_message(settings, schema, tx_ids);
                         let result = send_validator_loop_message(
-                            &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
+                            &data_dir,
+                            &topology,
+                            &local,
+                            &target,
+                            schema,
+                            &body,
+                            timeout_ms,
+                            &stopping,
+                            &mut options,
                         );
+                        if let Some(fields) = options.event_fields(&target, result.is_ok()) {
+                            write_loop_event(
+                                &events,
+                                &local,
+                                send_path::SEND_TIMINGS_EVENT,
+                                fields,
+                            );
+                        }
                         if let Err(error) = result {
                             failures = failures.saturating_add(1);
                             retry_at = Instant::now() + reconnect_delay(failures);
@@ -1374,6 +1467,7 @@ impl PeerWorkers {
             senders,
             priority,
             handles,
+            tx_share_off: settings.no_tx_share,
         }
     }
 
@@ -1390,6 +1484,9 @@ impl PeerWorkers {
     }
 
     fn share(&self, peer: &str, entries: &postfiat_types::MempoolState) {
+        if self.tx_share_off {
+            return;
+        }
         for chunk in chunk_mempool(entries) {
             self.send(peer, PeerJob::Share(chunk));
         }

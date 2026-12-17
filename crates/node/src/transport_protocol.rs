@@ -566,18 +566,25 @@ pub(super) fn sign_transport_envelope_auth(
             frame.from
         ));
     }
+    // The lookup is timed only for a validator-loop send with timers on.
+    #[cfg(feature = "new-devnet-accounts")]
+    let lookup_started = super::validator_loop::send_path::key_lookup_started();
+    #[cfg(feature = "new-devnet-accounts")]
+    let link_key = profile_link_key(
+        data_dir,
+        topology,
+        signer,
+        if frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
+            LinkLookup::OutboundHistoryRead
+        } else {
+            LinkLookup::Current
+        },
+    );
+    #[cfg(feature = "new-devnet-accounts")]
+    super::validator_loop::send_path::key_lookup_finished(lookup_started);
     #[cfg(feature = "new-devnet-accounts")]
     if let requirement @ (ProfileLinkKey::Registered(_) | ProfileLinkKey::LocalHistoryReader) =
-        profile_link_key(
-            data_dir,
-            topology,
-            signer,
-            if frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
-                LinkLookup::OutboundHistoryRead
-            } else {
-                LinkLookup::Current
-            },
-        )?
+        link_key?
     {
         let accepts = |key: &str| match &requirement {
             ProfileLinkKey::Registered(expected) => expected == key,
