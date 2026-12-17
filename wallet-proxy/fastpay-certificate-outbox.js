@@ -591,9 +591,10 @@ class FastpayCertificateOutbox {
     if (Buffer.byteLength(body) > (this.wal ? MAX_WAL_BYTES : MAX_OUTBOX_BYTES)) {
       throw new Error('FastPay certificate outbox exceeds its byte limit');
     }
-    const temp = this.filePath + '.tmp-' + crypto.randomUUID();
+    let temp;
     let fd;
     try {
+      temp = this.filePath + '.tmp-' + crypto.randomUUID();
       fd = fs.openSync(temp, 'wx', 0o600);
       fs.writeFileSync(fd, body, 'utf8');
       fs.fsyncSync(fd);
@@ -604,7 +605,7 @@ class FastpayCertificateOutbox {
       // The file still holds the evicted records, so memory must too, whatever the cleanup below does.
       if (keptBeforeEviction) this.completedRecords = keptBeforeEviction;
       if (fd !== undefined) fs.closeSync(fd);
-      fs.rmSync(temp, { force: true });
+      if (temp) fs.rmSync(temp, { force: true });
       throw error;
     }
     try { syncDirectory(parent); }
