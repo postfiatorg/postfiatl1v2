@@ -12,19 +12,22 @@
 
 ## How it was measured
 
-25 validators rented on Vultr in six regions (New Jersey, Seattle, London, Frankfurt, Singapore, Tokyo) on a WireGuard overlay, as the live network uses. One host per region holds four or five validators, each held to two cores and 4 GB, the size of the live validators. A proxy and a client sit in Frankfurt; a second client is in Tokyo, 246 ms from the proxy. Production timers. Both builds ran on the same machines, one after the other, 10 payments per series. Figures are medians.
+25 validators rented on Vultr in six regions (New Jersey, Seattle, London, Frankfurt, Singapore, Tokyo) on a WireGuard overlay, as the live network uses. One host per region holds four or five validators, each held to two cores and 4 GB, the size of the live validators. A proxy and a client sit in Frankfurt; a second client is in Tokyo, 246 ms from the proxy. Production timers. The three settings ran on the same machines, one after the other, 10 payments per series. Figures are medians.
 
 Limits: validators in one region share a host and a disk and have no network distance between them. One run of each build. The provider account allowed only nine more machines, so 25 separate machines could not be rented; a higher limit would remove the packed layout's limits. Round trips between regions ran from 12 ms to 247 ms.
 
 ## Results
 
-| Series | main `42300fb44` | [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) with `POSTFIAT_VALIDATOR_TX_SHARE=session` |
-|---|---|---|
-| Normal payment, client beside the proxy | 15.9 s (slowest 22.7 s) | 5.5 s (slowest 6.9 s) |
-| Normal payment, client 246 ms away | 4 of 10 confirmed, 20.0 s | 10 of 10, 6.0 s |
-| Five normal payments at once | 0 of 10 confirmed | 10 of 10, 14.9 s |
-| FastPay, client beside the proxy | 1.36 s | 1.36 s |
-| FastPay, client 246 ms away | 0 of 10 confirmed | 10 of 10, 2.24 s |
+| Series | main `42300fb44` | main with the link signature skipped on copies (test switch) | [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) with `POSTFIAT_VALIDATOR_TX_SHARE=session` |
+|---|---|---|---|
+| Normal payment, client beside the proxy | 15.9 s (slowest 22.7 s) | 5.9 s | 5.5 s (slowest 6.9 s) |
+| Normal payment, client 246 ms away | 4 of 10 confirmed, 20.0 s | 5.9 s | 10 of 10, 6.0 s |
+| Five normal payments at once | 0 of 10 confirmed | 17.3 s | 10 of 10, 14.9 s |
+| Empty round | 2.7 s (from block events; the series itself did not complete) | 2.5 s | 2.4 s |
+| FastPay, client beside the proxy | 1.36 s | 1.38 s | 1.36 s |
+| FastPay, client 246 ms away | 0 of 10 confirmed | 2.37 s | 10 of 10, 2.24 s |
+
+The middle column is main with `POSTFIAT_TEST_VALIDATOR_UNSIGNED_TX_SHARE=1`, the test-network switch of #804. It changes nothing but the signature on payment copies, and it gives the same result as #810. That is the direct test of the cause.
 
 Six rented validators on main, one per region, five samples, for scale: normal payment 3.9 s, five at once 14.8 s, empty round 1.2 s, FastPay 1.6 s.
 
@@ -80,4 +83,4 @@ Receipt, from `receipt_wait` in `rpc-serve`: with #810 every one of 96 receipts 
 
 ## Spend
 
-Rentals under the plan to the end of this report: about 12 US dollars, against a cap of 150.
+Rentals under the plan to the end of this report: 13.31 US dollars, against a cap of 150. Every rental was swept and the account verified clean afterwards.

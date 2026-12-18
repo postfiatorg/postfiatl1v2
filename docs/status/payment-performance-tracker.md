@@ -92,4 +92,4 @@ The series did not start: the node refuses to listen on a public address ("bind 
 
 ## Spend
 
-Rentals under this plan so far: about 12 US dollars. The rig stops at 150 US dollars in total.
+Rentals under this plan so far: 13.31 US dollars. The rig stops at 150 US dollars in total.
