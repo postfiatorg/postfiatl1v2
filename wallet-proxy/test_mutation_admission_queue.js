@@ -279,7 +279,8 @@ async function main() {
             const run = spawnSync(process.execPath, ['-e', script], {
                 cwd: __dirname, encoding: 'utf8', timeout: 20_000,
                 env: { ...process.env, WALLET_PROXY_MUTATION_CONCURRENCY: '8', WALLET_PROXY_MUTATION_QUEUE_LIMIT: '4',
-                    WALLET_PROXY_MUTATION_RATE_LIMIT: '100' },
+                    WALLET_PROXY_MUTATION_RATE_LIMIT: '100',
+                    FASTPAY_CERTIFICATE_OUTBOX_PATH: path.join(privateActionsStore, 'child-outbox.json') },
             });
             assert.strictEqual(run.stdout.trim(), 'proxy_mutation_concurrency_limited',
                 `with 8 slots and a queue of 4, alpha's third wait: ${run.stdout.trim() || run.stderr.split('\n')[0]}`);
