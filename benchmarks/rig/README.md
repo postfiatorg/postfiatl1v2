@@ -66,7 +66,9 @@ ten, 25 is five of five, 13 is thirteen of one.
 If a benchmark process exits with anything but zero, the rig runs it again
 in the same folder, up to three times; that is how the benchmark resumes.
 `meta.json` counts the attempts of each series, and a series that still
-fails makes `run` exit non-zero.
+fails makes `run` exit non-zero. So does a series that confirmed fewer
+payments than `--count`, whatever its exit code: the shortfall is printed
+and recorded under `short`.
 
 `down` stops the recorded process group and deletes `<dir>/private`. It
 never looks a process up by name. Each process is signalled through a
@@ -79,6 +81,15 @@ record without a start time. The folder and its results stay.
 
 Options on `up`: `--validator-env KEY=VALUE` and `--proxy-env KEY=VALUE`
 (repeatable) pass a test-only switch to every validator or to the proxy.
+`POSTFIAT_VALIDATOR_SEND_TIMERS` is given to each validator's RPC service
+as well, which is a separate process and times the wait for the receipt.
+With `POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE=1` the validators do not copy
+payments to each other, so the rig sends each funding payment to the
+validator that proposes the next block, by the node's own
+`block-proposer` rule, checked again just before sending. In that mode
+five-at-once is not run, and `meta.json` says why under `skipped`: payments
+sent together reach one proposer, which keeps all but the first until its
+next turn.
 They cannot set what the rig sets itself: listen addresses, upstream
 addresses, output and readiness paths, the chain name, tokens, or loader
 and interpreter settings. `--heartbeat-ms` changes the idle time before an
@@ -88,8 +99,14 @@ empty block; the default is the production 60 s.
 
 A FastPay payment spends the change of the one before it, and the benchmark
 waits for that change to be in a block. On an idle chain that block is the
-next empty one, 60 s later. So after each FastPay step finishes, the rig has
-a third wallet send one normal payment, which makes a block at once. The
+next empty one, 60 s later. So after each FastPay step finishes, the rig
+waits `--nudge-delay-ms` (default 8000) and has a third wallet send one
+normal payment, which makes a block. The wait is there because of a fault
+seen on a local 25-validator network with signed copies: a block made
+within a few seconds of a FastPay step, when only the quorum of 17 had yet
+taken the step in, left that step out of every later block, and the
+benchmark stopped with "FastPay applied but not yet observed in a block".
+With no nudge, or with the wait, the step was in the next block. The
 nudge starts after the measured clock of that step has stopped; its own
 round can still be running when the next step starts. `meta.json` records
 `block_nudge` with the nudges attempted and those that succeeded. If the
@@ -213,8 +230,7 @@ when run records or results already exist. `cloud up` refuses when the
 ledger is missing, fails its checks, does not account for a machine that a
 run file names, or holds a settled run without any machine. Money is
 counted in whole millionths of a dollar. Prices come from the provider's
-plan list: a price per region where the list gives one, otherwise one price
-for all regions, which the run file records as an assumption. Before the
+plan list: the plan's price, or the region's own where the list gives one. Before the
 first machine is asked for, the run's worst case is reserved: six started
 hours at each machine's own rate, for the full layout and, where a fallback
 is possible, for the 13-validator layout too. The hard cap is 150 dollars.
@@ -264,36 +280,46 @@ The proxy host and the clients receive a fixed list of files: the proxy's
 own modules and installed packages, the wallet's two WASM files and the
 payment benchmark.
 
+### Verified by read-only calls on 18 December
+
+These shapes were read from the real provider, with no write, and the code
+and the test provider follow them:
+
+- the account call returns `account.name` and `account.email`;
+- the machine listing returns `instances` and `meta.total` with
+  `meta.links.next`, an opaque cursor that is empty on the last page and is
+  sent back as `cursor`. A machine has `id`, `label`, `main_ip`, `status`
+  and `tags`, a list of strings. It also has a legacy single `tag`, which
+  the rig never reads;
+- fetching an unknown machine id answers 404;
+- a plan has one `hourly_cost`, the `locations` it is sold in, and a
+  `location_cost` object with an `hourly_cost` only for regions whose price
+  differs. `vc2-4c-8gb` is 5.5 cents and `vc2-2c-4gb` 2.7 cents an hour,
+  both sold in all six regions. `cloud up` refuses a plan not sold in a
+  region it needs;
+- the image list names `Ubuntu 24.04 LTS x64`;
+- an access key has `id`, `name` and `ssh_key`.
+
 ### Not yet run for real
 
 No machine has been rented and no SSH step has run against a real host.
-The provider is a fake in the tests. The first rental should check these
-assumptions, starting with `--validators 6`:
+The first rental should check what only a write can show, starting with
+`--validators 6`:
 
-- user lingering is on for the operator (`loginctl show-user`), and a
-  transient `--on-calendar` timer fires at the stated UTC moment;
-- machine, image and plan listings carry `meta.total` and
-  `meta.links.next`; without them every listing is treated as uncertain;
-- listing machines accepts a `tag` filter and 500 to a page;
 - creating a machine accepts `tags`, `sshkey_id`, `os_id` and `hostname`,
   and its reply carries `id` and `tags`; a refusal is an HTTP error status;
-- fetching a deleted machine or key by id answers 404;
 - a machine is ready when its `status` is `active` and `main_ip` is set;
-- a deleted machine leaves the listing within ten minutes;
-- the account call returns `account.name` and `account.email`;
-- the plan list gives `hourly_cost`; without it `cloud up` refuses. A price
-  per region is read from a `location_cost` object if the plan entry has
-  one. That field name is a guess: if the provider prices regions
-  differently under another name, the rig will use one price for all and
-  say so in the run file;
-- the key reply returns the stored `ssh_key` text;
-- the image is listed as `Ubuntu 24.04 LTS x64`, lets `root` in with the
-  registered key, and has `ufw`, `curl` and `systemd-run`;
-- the plan is on sale in all six regions. A region without it is refused
-  like a full account, and the rig would then try 13 validators;
-- a `postfiat-node` built on Ubuntu 24.04 runs on that image;
+- a deleted machine answers 404 by id and leaves the listing within ten
+  minutes;
+- the reply to registering a key returns the stored `ssh_key` text;
+- the image lets `root` in with the registered key and has `ufw`, `curl`
+  and `systemd-run`;
 - the restricted tunnel key (`restrict,port-forwarding,permitopen`) is
   accepted by the image's SSH server;
+- a `postfiat-node` built on Ubuntu 24.04 runs on that image;
+- user lingering is on for the operator (`loginctl show-user`), and a
+  transient `--on-calendar` timer fires at the stated UTC moment (it did in
+  the test on this machine);
 - machine clocks agree well enough to compare log times across machines.
 
 ## Result folder
@@ -306,6 +332,7 @@ payments-nudges/          one small folder per block nudge
 five-at-once/             the same three files for all lanes, and lane-1 … lane-5
 empty-rounds/             measurements.jsonl  samples.jsonl  timeline.jsonl
 validator-logs/<id>/      transport-validator-events.ndjson  rpc-events.ndjson  loop-events.ndjson
+                          validator-loop-events.jsonl (the validator loop's own event file)
 console/                  what each benchmark process printed
 ```
 

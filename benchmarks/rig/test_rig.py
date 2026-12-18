@@ -38,13 +38,22 @@ PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZha2VrZXlmYWtla2V5ZmFrZWtleW
 STRANGER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHN0cmFuZ2Vyc3RyYW5nZXJzdHJhbmdlcnN0cmFuZ2Vy other"
 
 
+def shaped(record):
+    """The other fields a real machine record carries, the legacy single `tag` included.
+    The rig reads `tags` only."""
+    return {"hostname": record["label"], "power_status": "running", "server_status": "ok",
+            "region": "fra", "plan": "vc2-4c-8gb", "os_id": 2284, "date_created": "2026-12-18T00:00:00+00:00",
+            "tag": "perf-rig", **record}
+
+
 def ours(name, run=RUN, **more):
-    return {"id": f"id-{name}", "label": name, "tags": ["perf-rig", f"perf-rig-run-{run}"],
-            "status": "active", "main_ip": "198.51.100.7", **more}
+    return shaped({"id": f"id-{name}", "label": name, "tags": ["perf-rig", f"perf-rig-run-{run}"],
+                   "status": "active", "main_ip": "198.51.100.7", **more})
 
 
 def theirs(name, tags):
-    return {"id": f"id-{name}", "label": name, "tags": tags, "status": "active", "main_ip": "203.0.113.9"}
+    return shaped({"id": f"id-{name}", "label": name, "tags": tags, "status": "active",
+                   "main_ip": "203.0.113.9"})
 
 
 class FakeProvider:
@@ -61,7 +70,8 @@ class FakeProvider:
         self.broken_listing_after = options.get("broken_listing_after")  # unfiltered listings allowed
         self.before = options.get("before")          # hook(method, path) ahead of every request
         self.prices = {"vc2-4c-8gb": 0.055, "vc2-2c-4gb": 0.027}
-        self.region_prices = options.get("region_prices")  # {region: hourly} for every plan, if given
+        self.region_prices = options.get("region_prices")  # {region: hourly} where a price differs
+        self.locations = options.get("locations", ["ewr", "sea", "lhr", "fra", "sgp", "nrt", "sao"])
         self.account = {"name": "Test Account", "email": "ops@example.org"}
         self.keys = {"mine": {"id": "mine", "name": f"perf-rig-run-{RUN}", "ssh_key": STRANGER_KEY}}
         self.requests, self.created, self.unfiltered = [], 0, 0
@@ -102,11 +112,15 @@ class FakeProvider:
         if method == "GET" and path == "/account":
             return 200, {"account": self.account}
         if method == "GET" and path == "/os":
-            return self.page([{"id": 2284, "name": cloud.SYSTEM_IMAGE}], "os", query)
+            return 200, {"os": [{"id": 1743, "name": "Ubuntu 22.04 x64"}, {"id": 2284, "name": cloud.SYSTEM_IMAGE}]}
         if method == "GET" and path == "/plans":
-            extra = {"location_cost": self.region_prices} if self.region_prices else {}
-            return self.page([{"id": k, "hourly_cost": v, **extra} for k, v in self.prices.items()],
-                             "plans", query)
+            # As the provider answers: one price, the regions it is sold in, and an entry
+            # under location_cost only for a region whose price differs.
+            differing = {region: {"hourly_cost": price, "monthly_cost": price * 672}
+                         for region, price in (self.region_prices or {}).items()}
+            return self.page([{"id": k, "hourly_cost": v, "monthly_cost": v and v * 672,
+                               "locations": self.locations, "location_cost": differing}
+                              for k, v in self.prices.items()], "plans", query)
         if method == "POST" and path == "/ssh-keys":
             made = {"id": f"key-{len(self.keys)}", "name": body["name"], "ssh_key": body["ssh_key"]}
             self.keys[made["id"]] = made
@@ -522,7 +536,7 @@ class Ledger(CloudCase):
                 ledger.effective_cap(bad)
         rates, basis = self.client(FakeProvider()).plan_rates("vc2-4c-8gb", ["fra", "sgp"])
         self.assertEqual(rates, {"fra": 55_000, "sgp": 55_000})
-        self.assertIn("ASSUMED one price", basis)
+        self.assertIn("plan list", basis)
 
     def test_the_price_comes_from_the_provider_or_the_run_is_refused(self):
         self.ledger()
@@ -968,25 +982,46 @@ class Binding(CloudCase):
         self.assertEqual(self.systemd.timers, {})
 
     def test_each_machine_is_reserved_and_recorded_at_its_own_regions_rate(self):
-        prices = {"ewr": 0.05, "sea": 0.05, "lhr": 0.06, "fra": 0.06, "sgp": 0.07, "nrt": 0.08}
-        provider = FakeProvider(region_prices=prices)
+        provider = FakeProvider(region_prices={"sgp": 0.07, "nrt": 0.08, "sao": 0.09})  # only where it differs
         run = self.rented(provider, validators=6)
         book = ledger.Ledger(self.home.path).load()
-        self.assertEqual(run["rates_microusd_per_hour"]["nrt"], 80_000)
-        self.assertEqual(run["price_basis"], "a price for each region")
+        self.assertEqual(run["rates_microusd_per_hour"],
+                         {"ewr": 55_000, "fra": 55_000, "lhr": 55_000, "nrt": 80_000, "sea": 55_000, "sgp": 70_000})
         by_label = {m["label"].split("6v-")[1]: m["price"] for m in book["machines"]}
         self.assertEqual((by_label["validator-5"], by_label["validator-0"], by_label["client-far"]),
-                         (80_000, 50_000, 70_000))
+                         (80_000, 55_000, 70_000))
         # validators: one per region; proxy and near client in fra; far client in sgp
-        hourly = sum(round(v * 1e6) for v in prices.values()) + 2 * 60_000 + 70_000
+        hourly = 4 * 55_000 + 70_000 + 80_000 + 2 * 55_000 + 70_000
         self.assertEqual(book["runs"][0]["reserved"], hourly * 6)
-        with self.assertRaises(vultr.Uncertain):
-            self.client(FakeProvider(region_prices={"fra": 0.06})).plan_rates("vc2-4c-8gb", ["fra", "sgp"])
+        self.assertNotIn("ASSUMED", run["price_basis"])
 
-    def test_one_price_for_all_regions_is_recorded_as_an_assumption(self):
-        run = self.rented(FakeProvider(), validators=6)
-        self.assertIn("ASSUMED one price for every region", run["price_basis"])
-        self.assertEqual(set(run["rates_microusd_per_hour"].values()), {55_000})
+    def test_a_plan_not_sold_in_a_region_or_a_malformed_price_is_refused(self):
+        self.ledger()
+        provider = FakeProvider(locations=["ewr", "sea", "lhr", "fra", "sgp"])       # not in Tokyo
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider, validators=6)
+        self.assertIn("not sold in nrt", str(refusal.exception))
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        for bad in ({"fra": 0.06}, {"fra": {"hourly_cost": None}}, {"fra": {"hourly_cost": "0.06"}}):
+            entry = {"id": "p", "hourly_cost": 0.055, "locations": ["fra"], "location_cost": bad}
+            client = vultr.Vultr(KEY, lambda *call, entry=entry: (200, {"plans": [entry]}))
+            with self.assertRaises(RigError, msg=bad):
+                client.plan_rates("p", ["fra"])
+
+    def test_the_image_list_is_read_without_paging_data(self):
+        self.assertEqual(self.client(FakeProvider()).os_id(cloud.SYSTEM_IMAGE), 2284)
+        # The machine listing stays strict: without paging data nothing is concluded from it.
+        with self.assertRaises(vultr.Uncertain):
+            vultr.Vultr(KEY, lambda *call: (200, {"instances": []})).inventory()
+
+    def test_the_legacy_tag_field_never_makes_a_machine_ours(self):
+        record = theirs("x", [])
+        self.assertEqual(record["tag"], "perf-rig")
+        self.assertIsNone(vultr.owner_run(record))
+        provider = FakeProvider([record])
+        self.ledger()
+        self.sweep(provider)
+        self.assertEqual(provider.deleted(), [])
 
     def test_a_run_starts_only_within_140_dollars_and_reserves_six_hours(self):
         book = self.ledger()
@@ -1387,7 +1422,7 @@ class Remote(unittest.TestCase):
     def test_staged_keys_that_cannot_be_deleted_fail_the_build(self):
         with tempfile.TemporaryDirectory() as folder:
             deployment = remote.Deployment.__new__(remote.Deployment)
-            deployment.forwarder, deployment.stage = None, Path(folder) / "stage"
+            deployment.forwards, deployment.stage = {}, Path(folder) / "stage"
             deployment.stage.mkdir()
             with mock.patch.object(remote.shutil, "rmtree", side_effect=OSError("busy")):
                 with self.assertRaises(RigError):
@@ -1462,13 +1497,13 @@ class Remote(unittest.TestCase):
         self.assertEqual(tops, {"wallet-proxy", "wallet-extension", "benchmarks"})
 
     def test_a_schedule_that_cannot_finish_is_refused_with_its_estimate(self):
-        args = argparse.Namespace(count=50, gap_ms=1000, heartbeat_ms=None)
+        args = argparse.Namespace(count=50, gap_ms=1000, heartbeat_ms=None, nudge_delay_ms=8000)
         run = {"watchdog_deadline_unix": 4 * 3600}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             with self.assertRaises(RigError):
                 remote.check_schedule(["a", "b", "a"], args, run, now=600)
-            small = argparse.Namespace(count=10, gap_ms=1000, heartbeat_ms=5000)
+            small = argparse.Namespace(count=10, gap_ms=1000, heartbeat_ms=5000, nudge_delay_ms=8000)
             self.assertGreater(remote.check_schedule(["a", "b", "a"], small, run, now=600), 0)
         self.assertIn("estimate: 3 builds x", out.getvalue())
 
@@ -1561,6 +1596,18 @@ class LocalNetwork(unittest.TestCase):
         signer = network.signer_command(layout, "validator-3", {"chain_id": "local-x", "genesis_hash": "ab"}, 7)
         self.assertNotIn("--initialize-state", signer)
         self.assertIn("/x/private/keys/validator-3-link.json", signer)
+
+    def test_the_timer_setting_reaches_the_rpc_service_too(self):
+        self.assertEqual(network.rpc_env(), network.RPC_ENV)
+        self.assertEqual(network.rpc_env({"OTHER": "1"}), network.RPC_ENV)
+        extra = network.parse_env(["POSTFIAT_VALIDATOR_SEND_TIMERS=1", "POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE=1"])
+        env = network.rpc_env(extra)
+        self.assertEqual(env["POSTFIAT_VALIDATOR_SEND_TIMERS"], "1")
+        self.assertNotIn("POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE", env)   # only the timer setting is shared
+        self.assertEqual(env["POSTFIAT_FASTPAY_HOT_PATH"], "1")
+        self.assertEqual(network.RPC_ENV, {"POSTFIAT_FASTPAY_HOT_PATH": "1"})  # the shared default is untouched
+        self.assertTrue(network.no_tx_share(extra))
+        self.assertFalse(network.no_tx_share({"POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE": "0"}))
 
     def test_reserved_settings_cannot_be_overridden(self):
         self.assertEqual(network.parse_env(["A_B=1", "C=x=y"]), {"A_B": "1", "C": "x=y"})
@@ -1875,6 +1922,28 @@ class Series(unittest.TestCase):
         self.assertEqual(sent[0][1], "/remote/nudge-001")
         self.assertFalse(runner.in_nudge)                            # the watcher had stopped before the return
 
+    def test_the_nudge_waits_before_it_makes_a_block(self):
+        runner = self.Runner([0], rows=[0, 1, 1])
+        stamps = {}
+        real = runner.execute
+
+        def execute(arguments, out, fetch=True):
+            stamps.setdefault(Path(out).name, time.monotonic())
+            return real(arguments, out, fetch)
+        runner.execute = execute
+        seen_rows = runner.fastpay_rows
+
+        def rows(out):
+            count = seen_rows(out)
+            if count and "row" not in stamps:
+                stamps["row"] = time.monotonic()
+            return count
+        runner.fastpay_rows = rows
+        series.run_payments(runner, self.pair, self.nudge, self.meta, Path("/local/payments"), 5, 1000,
+                            poll=0.01, nudge_delay=0.15)
+        self.assertGreaterEqual(stamps["nudge-002"] - stamps["row"], 0.15)
+        self.assertEqual(cli.argument_parser().parse_args(["local", "run", "--dir", "/x"]).nudge_delay_ms, 8000)
+
     def test_a_failed_first_nudge_or_a_broken_watcher_fails_the_series(self):
         runner = self.Runner([0], nudge_codes=[1])
         code, attempts, nudges = series.run_payments(runner, self.pair, self.nudge, self.meta,
@@ -1917,6 +1986,18 @@ class Series(unittest.TestCase):
             '{"step":"normal-payment"}\n{"step":"into-fastpay"}\n{"step":"fast-payment"}\n'
             '{"step":"appoint-1"}\n{"step":"out-of-fastpay"}\n'), 3)
 
+    def test_a_series_that_confirms_too_few_is_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            series.write_lines(Path(folder) / "measurements.jsonl", [
+                {"step": "normal-payment", "confirmed": 10}, {"step": "into-fastpay", "confirmed": 1},
+                {"step": "fast-payment", "confirmed": 1}, {"step": "normal-payment", "confirmed": 2, "lane": 1}])
+            wanted = {"normal-payment": 10, "fast-payment": 10, "into-fastpay": 1, "out-of-fastpay": 1}
+            self.assertEqual(series.shortfalls(folder, wanted),
+                             ["fast-payment: confirmed 1 of 10", "out-of-fastpay: confirmed 0 of 1"])
+            self.assertEqual(series.shortfalls(folder, {"normal-payment": 10}), [])
+            self.assertEqual(series.shortfalls(Path(folder) / "missing", {"normal-payment": 1}),
+                             ["normal-payment: confirmed 0 of 1"])
+
     def test_nearest_rank_and_estimate(self):
         values = list(range(1, 51))
         self.assertEqual(series.nearest_rank(values, 50), 25)
@@ -1952,6 +2033,39 @@ class WalletPairs(unittest.TestCase):
             self.assertLess(wallets.SUBMITS_PER_WINDOW, 16)
             single = wallets.Faucet(None, {}, root, ("127.0.0.1", 9), Path(folder) / "w2")
             self.assertEqual(single.rpcs, [("127.0.0.1", 9)])
+
+    def test_without_copies_every_submission_goes_to_the_next_proposer(self):
+        height, submitted, asked = [10], [], []
+        rpcs = [("127.0.0.1", 1), ("127.0.0.1", 2), ("127.0.0.1", 3)]
+
+        def rpc_call(host, port, method, params=None, timeout=30):
+            if method == "status":
+                return {"block_height": height[0]}
+            if method == "transfer_fee_quote":
+                height[0] += 1                                  # a block is made between quote and submit
+                return {"minimum_fee": 40, "sequence": 1}
+            if method.startswith("mempool_submit"):
+                submitted.append(((host, port), height[0]))
+                return {}
+            return {"balance": 10**9, "sequence": 0}
+
+        def proposer(block):
+            asked.append(block)
+            return rpcs[block % 3]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wallets, "rpc_call", rpc_call), \
+                mock.patch.object(wallets, "run_tool", lambda *a, **k: ""):
+            root = Path(folder) / "root.json"
+            root.write_text(json.dumps({"address": "PFAA"}))
+            faucet = wallets.Faucet(mock.Mock(), {"chain_id": "local-x", "genesis_hash": "ab", "protocol_version": 1},
+                                    root, rpcs, Path(folder) / "work", proposer=proposer)
+            (Path(folder) / "work" / "pay-1.signed.json").write_text("{}")
+            for _ in range(3):
+                faucet.pay("pfbb", 5)
+        # Each one went to the proposer of the block after the tip as it stood at submission.
+        self.assertEqual(submitted, [(rpcs[(tip + 1) % 3], tip) for _, tip in submitted])
+        self.assertEqual([tip for _, tip in submitted], [11, 12, 13])
+        self.assertGreaterEqual(len(asked), 6)                  # chosen, and checked again before sending
+        self.assertTrue(all(len(stamps) <= wallets.SUBMITS_PER_WINDOW for stamps in faucet.sent.values()))
 
     def test_pairs_get_distinct_ports_below_the_system_range(self):
         made = []
@@ -2016,6 +2130,15 @@ class Timeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             collected = self.collected(folder)
             self.assertTrue((collected / "validator-0" / "rpc-events.ndjson").exists())
+            # The validator loop's own event file is collected from the data folder.
+            loop = Path(folder) / "data" / "validator-1" / "validator-loop"
+            loop.mkdir(parents=True)
+            (loop / "events.jsonl").write_text('{"event":"receipt_wait"}\n')
+            again = timeline.collect_logs(Path(folder) / "logs", ["validator-0", "validator-1"],
+                                          Path(folder) / "out", data=Path(folder) / "data")
+            self.assertEqual((again / "validator-1" / timeline.LOOP_EVENTS).read_text(),
+                             '{"event":"receipt_wait"}\n')
+            self.assertFalse((again / "validator-0" / timeline.LOOP_EVENTS).exists())
             rows = timeline.payment_timeline(collected, [{"id": "aa", "wait_ms": 901.5}, {"id": "zz"}],
                                              ["validator-0", "validator-1"], "baseline")
         self.assertEqual(len(rows), 1)

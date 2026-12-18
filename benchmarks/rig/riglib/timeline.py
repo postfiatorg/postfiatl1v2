@@ -28,8 +28,13 @@ def loop_lines(path):
             if line.startswith(LOOP_PREFIX + "{")]
 
 
-def collect_logs(logs, validators, destination):
-    """Copy every validator's event logs into the result folder, one folder each."""
+LOOP_EVENTS = "validator-loop-events.jsonl"
+
+
+def collect_logs(logs, validators, destination, data=None):
+    """Copy every validator's event logs into the result folder, one folder each: the
+    transport and RPC event logs, the loop lines of both services' error streams, and
+    from `data` the validator loop's own `validator-loop/events.jsonl`."""
     logs, destination = Path(logs), Path(destination)
     for validator in validators:
         folder = destination / validator
@@ -38,6 +43,10 @@ def collect_logs(logs, validators, destination):
             source = logs / validator / name
             if source.exists():
                 shutil.copyfile(source, folder / name)
+        if data is not None:
+            source = Path(data) / validator / "validator-loop" / "events.jsonl"
+            if source.exists():
+                shutil.copyfile(source, folder / LOOP_EVENTS)
         lines = loop_lines(logs / f"{validator}.stderr.log") + loop_lines(logs / f"{validator}-rpc.stderr.log")
         (folder / LOOP_FILE).write_text("".join(line + "\n" for line in lines))
     return destination

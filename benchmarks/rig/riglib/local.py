@@ -119,7 +119,7 @@ def up(args):
             "tools": {"node": str(tools.node), "root_account": str(tools.root_account)},
             "settings": {"timers_ms": {**network.TIMERS, **timers},
                          "validator_env": {**network.VALIDATOR_ENV, **extra_validator_env},
-                         "rpc_env": network.RPC_ENV,
+                         "rpc_env": network.rpc_env(extra_validator_env),
                          "proxy_env": {**network.PROXY_ENV, **extra_proxy_env}},
             "services": [],
         })
@@ -176,7 +176,7 @@ def up(args):
         wait_ready({proposer: nodes[proposer]}, "transport-validator", 600)
         rpcs = {v: start(f"{v}-rpc",
                          network.rpc_command(layout, v, "127.0.0.1", ports["rpc"][index]),
-                         network.RPC_ENV)
+                         network.rpc_env(extra_validator_env))
                 for index, v in enumerate(validators)}
         wait_ready(rpcs, "rpc", 600)
         first_rpc = ("127.0.0.1", ports["rpc"][0])
@@ -211,8 +211,13 @@ def up(args):
         log(f"wallet proxy at {state['proxy_url']}")
 
         folder = root / "private" / "wallets"
+        proposer = None
+        if network.no_tx_share(extra_validator_env):
+            # No copies between validators: every funding payment goes to the next proposer.
+            proposer = lambda height: fleet[network.next_proposer(tools.node, root / "draft", height)]  # noqa: E731
+            state["funding_route"] = "each submission to the validator proposing the next block"
         faucet = wallets.Faucet(tools, chain, chain["faucet_root"], list(fleet.values()),
-                                folder / "faucet-work")
+                                folder / "faucet-work", proposer=proposer)
         faucet.appoint()
         pairs = wallets.create_pairs(PAIRS, lambda name: wallets.create_pair(tools, chain, folder, name))
         for lane, pair in enumerate(pairs):
@@ -317,7 +322,8 @@ def run(args):
         "validators": chain["validators"], "build_commit": state["build_commit"],
         "node_binary_sha256": machine.sha256(state["tools"]["node"]),
         "machine": machine.facts(root), "settings": state["settings"],
-        "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert},
+        "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
+                   "nudge_delay_ms": args.nudge_delay_ms},
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
         "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
     }
@@ -331,17 +337,35 @@ def run(args):
     first_rpc = ("127.0.0.1", state["ports"]["rpc"][0])
 
     def collect():
-        return timeline.collect_logs(root / "logs", validators, result / "validator-logs")
+        return timeline.collect_logs(root / "logs", validators, result / "validator-logs",
+                                     data=root / "data")
+
+    def check_short(name, expected):
+        """A series that confirmed fewer than asked for has failed, whatever its exit code."""
+        short = series.shortfalls(result / name, expected)
+        if short:
+            facts["outcome"][name] = 1
+            facts.setdefault("short", {})[name] = short
+            log(f"SHORT SERIES {name}: {'; '.join(short)}")
 
     log(f"results in {result}")
     log(f"payments: {args.count} normal and {args.count} FastPay, one at a time, with block nudges")
     facts["outcome"]["payments"], facts["attempts"]["payments"], nudges = series.run_payments(
-        runner, pairs[0], pairs[-1], meta, result / "payments", args.count, args.gap_ms, args.cert)
+        runner, pairs[0], pairs[-1], meta, result / "payments", args.count, args.gap_ms, args.cert,
+        nudge_delay=args.nudge_delay_ms / 1000)
     facts["block_nudge"] = {"used": True, **nudges, "note": series.NUDGE_NOTE}
+    per_cycle, cycle_count = series.cycles(args.count)
+    check_short("payments", {"normal-payment": args.count, "fast-payment": args.count,
+                             "into-fastpay": cycle_count, "out-of-fastpay": cycle_count})
     save()
-    log(f"five-at-once: {args.count} normal payments over five lanes")
-    facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
-        runner, pairs[1:1 + LANES], meta, result / "five-at-once", args.count, args.gap_ms)
+    if network.no_tx_share(state["settings"]["validator_env"]):
+        facts.setdefault("skipped", {})["five-at-once"] = network.LANES_SKIPPED
+        log(f"five-at-once: {network.LANES_SKIPPED}")
+    else:
+        log(f"five-at-once: {args.count} normal payments over five lanes")
+        facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
+            runner, pairs[1:1 + LANES], meta, result / "five-at-once", args.count, args.gap_ms)
+        check_short("five-at-once", {"normal-payment": args.count})
     save()
     log(f"empty-rounds: {args.count} empty blocks, one each {heartbeat_ms} ms")
     facts["outcome"]["empty-rounds"] = series.run_empty_rounds(
@@ -349,6 +373,8 @@ def run(args):
         result / "empty-rounds", args.count, heartbeat_ms)
     collected = collect()
     for name in ("payments", "five-at-once"):
+        if not (result / name).is_dir():
+            continue
         facts.setdefault("timeline_rows", {})[name] = series.write_timeline(
             collected, result / name, validators, "baseline")
     facts["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

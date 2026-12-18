@@ -123,10 +123,11 @@ def run_resumable(runner, pair, meta, out, extra):
 
 
 NUDGE_STEPS = ("into-fastpay", "fast-payment", "out-of-fastpay")
-NUDGE_NOTE = ("Block nudge: after each FastPay step finished, a third wallet sent one normal payment "
-              "so that a block was made and the FastPay change became spendable without waiting for "
-              "the 60 s empty block. The nudge is sent after the measured clock of that step has "
-              "stopped. Its own round can still be in progress when the next step starts.")
+NUDGE_NOTE = ("Block nudge: after each FastPay step finished, and after the recorded nudge delay, a "
+              "third wallet sent one normal payment so that a block was made and the FastPay change "
+              "became spendable without waiting for the 60 s empty block. The nudge is sent after "
+              "the measured clock of that step has stopped. Its own round can still be in progress "
+              "when the next step starts.")
 
 
 def fastpay_rows(samples_text):
@@ -135,7 +136,8 @@ def fastpay_rows(samples_text):
                if any(f'"step":"{step}"' in line for step in NUDGE_STEPS))
 
 
-def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False, poll=1.0):
+def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False, poll=1.0,
+                 nudge_delay=0.0):
     """`count` normal and `count` FastPay payments, with a block nudge after each FastPay step.
     Returns (exit code, attempts, {"attempted": n, "succeeded": m}) for the nudges.
 
@@ -163,6 +165,7 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
         rows = runner.fastpay_rows(out)  # a read or transport failure is raised, not hidden
         while seen[0] < rows and not stop_early():
             seen[0] += 1
+            done.wait(nudge_delay)  # let every validator take the FastPay step in before the block
             nudge()
 
     def watch():
@@ -188,12 +191,12 @@ def run_payments(runner, pair, nudge_pair, meta, out, count, gap_ms, cert=False,
     return code, attempts, tally
 
 
-def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2):
+def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2, nudge_delay_ms=8000):
     """A deliberately generous guess at how long one build's series take on rented
     machines, for the check against the watchdog."""
     per_cycle, cycle_count = cycles(count)
     gap = gap_ms / 1000
-    normal, nudge, fast, setup = 20, 30, 5, 600
+    normal, nudge, fast, setup = 20, 30 + nudge_delay_ms / 1000, 5, 600
     payments = count * (normal + gap) + count * (fast + nudge + gap) + cycle_count * 2 * (normal + nudge)
     lanes = max(lane_counts(count)) * (2 * normal + gap) + 120
     empty = count * heartbeat_ms / 1000 + 60
@@ -282,6 +285,17 @@ def run_empty_rounds(height, collect, meta, out, count, heartbeat_ms, sleep=time
     write_lines(out / "measurements.jsonl", [line])
     write_lines(out / "timeline.jsonl", rows)
     return 0 if len(rows) == count else 1
+
+
+def shortfalls(folder, expected):
+    """Steps of a series that confirmed fewer than asked for. `expected` maps a step to
+    the number wanted. The combined line is used where a folder has one per lane."""
+    confirmed = {}
+    for row in read_lines(Path(folder) / "measurements.jsonl"):
+        if "lane" not in row:
+            confirmed[row["step"]] = row.get("confirmed", 0)
+    return [f"{step}: confirmed {confirmed.get(step, 0)} of {wanted}"
+            for step, wanted in expected.items() if confirmed.get(step, 0) != wanted]
 
 
 def write_timeline(collected, folder, validators, phase):

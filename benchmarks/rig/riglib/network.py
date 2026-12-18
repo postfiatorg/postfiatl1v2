@@ -40,6 +40,9 @@ VALIDATOR_ENV = {
     "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY": "session",
 }
 RPC_ENV = {"POSTFIAT_FASTPAY_HOT_PATH": "1"}
+# Settings given for the validators that their RPC service must share.
+SEND_TIMERS = "POSTFIAT_VALIDATOR_SEND_TIMERS"
+NO_TX_SHARE = "POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE"
 PROXY_ENV = {
     "FASTPAY_ROUTE_WARMUP_ENABLED": "true",
     "ENABLE_UPSTREAM_KEEPALIVE": "true",
@@ -190,6 +193,31 @@ def validator_env(layout, validator, extra=None):
         **(extra or {}),
         "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE": str(layout.ready(validator, "transport-validator")),
     }
+
+
+def rpc_env(extra_validator_env=None):
+    """The RPC service's settings. It is a separate process from the validator and reads
+    the timer setting for itself: without it the wait for the receipt is never timed."""
+    env = dict(RPC_ENV)
+    if SEND_TIMERS in (extra_validator_env or {}):
+        env[SEND_TIMERS] = extra_validator_env[SEND_TIMERS]
+    return env
+
+
+def no_tx_share(extra_validator_env=None):
+    return (extra_validator_env or {}).get(NO_TX_SHARE, "").strip() == "1"
+
+
+LANES_SKIPPED = ("not run: with copies between validators switched off, payments sent together reach "
+                 "one proposer, which takes the first into its block and keeps the others until its "
+                 "next turn, so they cannot be confirmed in the time a client waits")
+
+
+def next_proposer(node_bin, store, height):
+    """The validator that proposes block `height` at view 0, by the node's own rule."""
+    report = json.loads(run_tool([node_bin, "block-proposer", "--data-dir", store,
+                                  "--height", str(height), "--view", "0"]))
+    return report["proposer"]
 
 
 def rpc_command(layout, validator, bind_host, port):

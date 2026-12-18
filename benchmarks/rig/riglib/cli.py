@@ -9,6 +9,10 @@ from . import cloud, ledger, local, vultr
 from .network import HERE, REPO, RigError
 
 RELEASE = REPO / "target" / "release"
+# A block made within a few seconds of a FastPay step, before every validator has taken
+# the step in, left the step out of every later block on a 25-validator network with
+# signed copies. Eight seconds was enough there; see the README.
+DEFAULT_NUDGE_DELAY_MS = 8000
 
 
 def positive(text):
@@ -49,6 +53,8 @@ def add_series_arguments(parser):
     parser.add_argument("--count", type=positive, default=50,
                         help="payments of each kind, empty rounds, and payments over the five lanes")
     parser.add_argument("--gap-ms", type=int, default=1000, help="pause between payments")
+    parser.add_argument("--nudge-delay-ms", type=int, default=DEFAULT_NUDGE_DELAY_MS,
+                        help="pause between a FastPay step and the block nudge that follows it")
     parser.add_argument("--cert", action="store_true",
                         help="time the durable FastPay clock; the proxy needs FASTPAY_CERTIFY_ENABLED=true")
 

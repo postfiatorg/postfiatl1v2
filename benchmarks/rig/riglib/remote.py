@@ -282,7 +282,7 @@ class Deployment:
         self.extra_validator_env = network.parse_env(args.validator_env)
         self.extra_proxy_env = network.parse_env(args.proxy_env)
         self.timers = {"heartbeat-ms": args.heartbeat_ms} if args.heartbeat_ms else {}
-        self.forwarder = None
+        self.forwards, self.forward_ports = {}, set()
 
     def start(self):
         os.umask(0o077)
@@ -346,7 +346,8 @@ class Deployment:
         name = m["name"]
         port = RPC_BASE + self.names.index(name)
         self.ssh.run(m["address"], unit(
-            f"{name}-rpc", network.rpc_command(self.layout, name, m["address"], port), network.RPC_ENV) + "\n"
+            f"{name}-rpc", network.rpc_command(self.layout, name, m["address"], port),
+            network.rpc_env(self.extra_validator_env)) + "\n"
             + wait_file(self.layout.ready(name, "rpc")))
 
     def start_proxy(self):
@@ -368,15 +369,17 @@ class Deployment:
                          f"mkdir -p -m 700 {REMOTE}/wallets {REMOTE}/client-logs\n"
                          + unit("tunnel", tunnel, log_dir=f"{REMOTE}/client-logs") + "\n")
 
-    def rpc(self):
-        """A local port forwarded to the first validator's RPC port."""
-        if self.forwarder is None:
-            port = network.spread_ports(4, network.loopback_port_free)["proxy"]
-            first = self.validators[0]
-            self.forwarder = self.ssh.forward(first["address"], port, first["address"], RPC_BASE)
+    def rpc(self, index=0):
+        """A local port forwarded to one validator's RPC port; the first one by default."""
+        if index not in self.forwards:
+            port = network.spread_ports(4, lambda candidate: network.loopback_port_free(candidate)
+                                        and candidate not in self.forward_ports)["proxy"]
+            self.forward_ports.add(port)
+            target = self.validators[index]
+            process = self.ssh.forward(target["address"], port, target["address"], RPC_BASE + index)
             network.wait_for(lambda: not network.loopback_port_free(port), 60, "the RPC forward")
-            self.local_rpc = ("127.0.0.1", port)
-        return self.local_rpc
+            self.forwards[index] = (process, ("127.0.0.1", port))
+        return self.forwards[index][1]
 
     def fund(self):
         folder = self.stage / "private" / "wallets"
@@ -387,8 +390,13 @@ class Deployment:
             except RigError:
                 return None
         network.wait_for(active, 900, "an active FastPay committee", poll=2)
+        proposer = None
+        if network.no_tx_share(self.extra_validator_env):
+            # No copies between validators: every funding payment goes to the next proposer.
+            proposer = lambda height: self.rpc(self.names.index(  # noqa: E731
+                network.next_proposer(self.tools.node, self.stage / "draft", height)))
         faucet = wallets.Faucet(self.tools, self.chain, self.chain["faucet_root"], self.rpc(),
-                                folder / "faucet-work")
+                                folder / "faucet-work", proposer=proposer)
         faucet.appoint()
         # The lock port is taken on the client; there only its range matters.
         self.pairs = wallets.create_pairs(
@@ -418,23 +426,32 @@ class Deployment:
             shutil.rmtree(folder, ignore_errors=True)
             folder.mkdir(parents=True)
         # Each machine's log folder already has the local layout for its one validator.
-        each(self.validators, lambda m: self.ssh.get(m["address"], f"{REMOTE}/net/logs", raw / m["name"]))
+        data = result / "validator-data-raw"
+        shutil.rmtree(data, ignore_errors=True)
+
+        def fetch(m):
+            self.ssh.get(m["address"], f"{REMOTE}/net/logs", raw / m["name"])
+            # The validator loop's own event file lives beside its store.
+            self.ssh.get(m["address"], f"{REMOTE}/net/data/{m['name']}/validator-loop/events.jsonl",
+                         data / m["name"] / "validator-loop" / "events.jsonl")
+        each(self.validators, fetch)
         for m in self.validators:
             shutil.copytree(raw / m["name"], flat, dirs_exist_ok=True)
         shutil.rmtree(raw)
-        collected = timeline.collect_logs(flat, self.names, result / "validator-logs")
+        collected = timeline.collect_logs(flat, self.names, result / "validator-logs", data=data)
         shutil.rmtree(flat)
+        shutil.rmtree(data)
         return collected
 
     def stop(self):
         """End of this build: close the forward and delete every staged key."""
-        if self.forwarder is not None:
-            self.forwarder.terminate()
+        for process, _ in self.forwards.values():
+            process.terminate()
             try:
-                self.forwarder.wait(timeout=20)
+                process.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                self.forwarder.kill()
-            self.forwarder = None
+                process.kill()
+        self.forwards = {}
         if self.stage.exists():
             try:
                 shutil.rmtree(self.stage)
@@ -492,7 +509,8 @@ class RemoteRunner:
 def check_schedule(builds, args, run, now=None):
     """Refuse a schedule that cannot finish before the watchdog deletes the machines."""
     heartbeat_ms = args.heartbeat_ms or network.TIMERS["heartbeat-ms"]
-    each_build = series.estimate_seconds(args.count, args.gap_ms, heartbeat_ms)
+    each_build = series.estimate_seconds(args.count, args.gap_ms, heartbeat_ms,
+                                         nudge_delay_ms=args.nudge_delay_ms)
     need = each_build * len(builds)
     left = run["watchdog_deadline_unix"] - (time.time() if now is None else now) - CLEANUP_MARGIN_SECONDS
     say(f"estimate: {len(builds)} builds x {each_build / 60:.0f} minutes = {need / 60:.0f} minutes; "
@@ -528,11 +546,12 @@ def run_builds(args, home, run, client):
             "node_binary_sha256": deployment.digest, "rig_commit": build_commit(),
             "settings": {"timers_ms": {**network.TIMERS, **deployment.timers},
                          "validator_env": {**network.VALIDATOR_ENV, **deployment.extra_validator_env},
-                         "rpc_env": network.RPC_ENV,
+                         "rpc_env": network.rpc_env(deployment.extra_validator_env),
                          "proxy_env": {**network.PROXY_ENV, **deployment.extra_proxy_env}},
             "client_route": "each client reaches the proxy through an SSH forwarded port",
             "round_trips_ms": run.get("round_trips_ms", {}),
-            "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert},
+            "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
+                       "nudge_delay_ms": args.nudge_delay_ms},
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
             "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
             "block_nudge": {"used": True, "attempted": 0, "succeeded": 0, "note": series.NUDGE_NOTE},
@@ -540,6 +559,15 @@ def run_builds(args, home, run, client):
 
         def save():
             (result / "meta.json").write_text(json.dumps(facts, indent=2) + "\n")
+
+        def check_short(name, expected):
+            """A series that confirmed fewer than asked for has failed, whatever its exit code."""
+            short = series.shortfalls(result / name, expected)
+            if short:
+                facts["outcome"][name] = 1
+                facts.setdefault("short", {})[name] = short
+                say(f"SHORT SERIES {name}: {'; '.join(short)}")
+        cycle_count = series.cycles(args.count)[1]
         save()
         try:
             deployment.start()
@@ -554,14 +582,22 @@ def run_builds(args, home, run, client):
                 say(f"{label}: {name}, {args.count} normal and {args.count} FastPay payments")
                 facts["outcome"][name], facts["attempts"][name], nudges = series.run_payments(
                     runner, deployment.remote_pair(pair), deployment.remote_pair(nudge), meta,
-                    result / name, args.count, args.gap_ms, args.cert, poll=3.0)
+                    result / name, args.count, args.gap_ms, args.cert, poll=3.0,
+                    nudge_delay=args.nudge_delay_ms / 1000)
                 for kind in ("attempted", "succeeded"):
                     facts["block_nudge"][kind] += nudges[kind]
+                check_short(name, {"normal-payment": args.count, "fast-payment": args.count,
+                                   "into-fastpay": cycle_count, "out-of-fastpay": cycle_count})
                 save()
-            say(f"{label}: five-at-once from the near client")
-            facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
-                near, [deployment.remote_pair(lane) for lane in range(2, 7)], meta, result / "five-at-once",
-                args.count, args.gap_ms)
+            if network.no_tx_share(deployment.extra_validator_env):
+                facts.setdefault("skipped", {})["five-at-once"] = network.LANES_SKIPPED
+                say(f"{label}: five-at-once {network.LANES_SKIPPED}")
+            else:
+                say(f"{label}: five-at-once from the near client")
+                facts["outcome"]["five-at-once"], facts["attempts"]["five-at-once"] = series.run_lanes(
+                    near, [deployment.remote_pair(lane) for lane in range(2, 7)], meta,
+                    result / "five-at-once", args.count, args.gap_ms)
+                check_short("five-at-once", {"normal-payment": args.count})
             save()
             say(f"{label}: {args.count} empty rounds, one each {heartbeat_ms} ms")
             facts["outcome"]["empty-rounds"] = series.run_empty_rounds(
@@ -569,6 +605,8 @@ def run_builds(args, home, run, client):
                 args.count, heartbeat_ms)
             collected = deployment.collect(result)
             for name in ("payments-near", "payments-far", "five-at-once"):
+                if not (result / name).is_dir():
+                    continue
                 facts.setdefault("timeline_rows", {})[name] = series.write_timeline(
                     collected, result / name, deployment.names, label)
         except BaseException:

@@ -29,7 +29,6 @@ TAG = "perf-rig"
 RUN_TAG_PREFIX = "perf-rig-run-"
 RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
 KEY_SHAPE = re.compile(r"[A-Za-z0-9]{16,128}")
-REGION_PRICE_FIELD = "location_cost"  # unconfirmed name; see the README's list of assumptions
 PAGE_SIZE = 500
 MAX_PAGES = 200
 
@@ -162,14 +161,20 @@ class Vultr:
             raise Uncertain("a reply from the provider is not an object")
         return reply or {}
 
-    def _pages(self, path, field, query=None):
+    def _pages(self, path, field, query=None, strict=True):
         """Every item of a paged listing. A missing field, a repeated cursor or a count
-        that does not match the stated total makes the whole listing Uncertain."""
+        that does not match the stated total makes the whole listing Uncertain.
+
+        `strict=False` is for the image and plan lists only, which decide no deletion:
+        a reply without paging data is taken as the one complete page.
+        """
         query = {"per_page": PAGE_SIZE, **(query or {})}
         items, seen, total = [], set(), None
         for _ in range(MAX_PAGES):
             reply = self._call("GET", path, query=query)
             page, meta = reply.get(field), reply.get("meta")
+            if not strict and meta is None and isinstance(page, list):
+                return items + page
             links = meta.get("links") if isinstance(meta, dict) else None
             if (not isinstance(page, list) or not isinstance(links, dict)
                     or type(meta.get("total")) is not int or not isinstance(links.get("next"), str)):
@@ -240,7 +245,7 @@ class Vultr:
         return True
 
     def os_id(self, name):
-        for system in self._pages("/os", "os"):
+        for system in self._pages("/os", "os", strict=False):
             if isinstance(system, dict) and system.get("name") == name and type(system.get("id")) is int:
                 return system["id"]
         raise RigError(f"the provider does not list the system image {name!r}")
@@ -255,23 +260,25 @@ class Vultr:
         """Hourly price of a plan in each region, in millionths of a dollar, from the
         provider's list only. Returns ({region: price}, how the prices were read).
 
-        Where the plan entry carries a price per region (a `location_cost` object
-        mapping region to hourly cost), each region gets its own; a region missing
-        from it is refused. Otherwise the entry's one `hourly_cost` is used for
-        every region, and that assumption is returned to be put on record.
+        A plan entry has one `hourly_cost`, the `locations` it is sold in, and a
+        `location_cost` object holding only the regions whose price differs, each
+        with its own `hourly_cost`. A region the plan is not sold in is refused.
         """
-        for entry in self._pages("/plans", "plans"):
+        for entry in self._pages("/plans", "plans", strict=False):
             if isinstance(entry, dict) and entry.get("id") == plan:
-                by_region = entry.get(REGION_PRICE_FIELD)
-                if isinstance(by_region, dict) and by_region:
-                    missing = [region for region in regions if region not in by_region]
-                    if missing:
-                        raise Uncertain(f"the provider gives no price for {plan} in {', '.join(missing)}")
-                    return ({region: self._micro(by_region[region], plan) for region in regions},
-                            "a price for each region")
-                price = self._micro(entry.get("hourly_cost"), plan)
-                return (dict.fromkeys(regions, price),
-                        "ASSUMED one price for every region: the plan list gave no price per region")
+                sold, differing = entry.get("locations"), entry.get("location_cost") or {}
+                if not isinstance(sold, list) or not isinstance(differing, dict):
+                    raise Uncertain(f"the plan entry for {plan} is malformed")
+                missing = [region for region in regions if region not in sold]
+                if missing:
+                    raise RigError(f"plan {plan} is not sold in {', '.join(missing)}")
+                rates = {}
+                for region in regions:
+                    own = differing.get(region)
+                    if own is not None and not isinstance(own, dict):
+                        raise Uncertain(f"the price of {plan} in {region} is malformed")
+                    rates[region] = self._micro((own or entry).get("hourly_cost"), plan)
+                return rates, "the provider's plan list, with a region's own price where it differs"
         raise RigError(f"the provider does not list plan {plan}")
 
     def account_identity(self):

@@ -70,7 +70,8 @@ def create_pairs(count, make, usable=usable_lock_port, attempts=400):
 class Faucet:
     """The genesis account. It appoints an everyday key once, then pays out."""
 
-    def __init__(self, tools, chain, root_backup, rpc, work, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, tools, chain, root_backup, rpc, work, clock=time.monotonic, sleep=time.sleep,
+                 proposer=None):
         """`rpc` is one (host, port) or a list of them. Submissions are spread over the
         list and paced, because each validator admits only 16 submissions a minute
         from one address and the series that follows shares that allowance."""
@@ -79,6 +80,10 @@ class Faucet:
         self.rpc = self.rpcs[0]
         self.sent = {entry: [] for entry in self.rpcs}
         self.clock, self.sleep = clock, sleep
+        # With copies between validators switched off, a payment given to a validator that
+        # is not the next proposer waits for that validator's own turn. `proposer(height)`
+        # then names the endpoint of the validator that proposes block `height`.
+        self.proposer = proposer
         self.applied = lambda: True  # whether the chosen validator shows the last transaction
         self.root = Path(root_backup)
         self.work = Path(work)
@@ -96,11 +101,26 @@ class Faucet:
             now = self.clock()
             for stamps in self.sent.values():
                 stamps[:] = [stamp for stamp in stamps if now - stamp < SUBMIT_WINDOW_SECONDS]
-            self.rpc = min(self.rpcs, key=lambda entry: len(self.sent[entry]))
+            if self.proposer is not None:
+                self.rpc = self.next_proposer_endpoint()
+            else:
+                self.rpc = min(self.rpcs, key=lambda entry: len(self.sent[entry]))
             if len(self.sent[self.rpc]) < SUBMITS_PER_WINDOW:
                 self.sent[self.rpc].append(now)
                 return self.rpc
-            self.sleep(1)
+            self.sleep(1)  # at the limit: wait; with a proposer rule the next block moves the turn on
+
+    def next_proposer_endpoint(self):
+        """The endpoint of the validator that proposes the block after the current tip."""
+        height = max(rpc_call(*entry, "status")["block_height"] for entry in self.rpcs[:1])
+        return tuple(self.proposer(height + 1))
+
+    def aim(self):
+        """Immediately before a submission: if the turn has moved on since the endpoint
+        was chosen, move with it, still within the limit."""
+        if self.proposer is not None and self.next_proposer_endpoint() != self.rpc:
+            self.sent[self.rpc].pop()
+            self.next_endpoint()
 
     def quote(self, method, params):
         """A fee quote. Just after a block the validator may still hold the transaction
@@ -130,6 +150,7 @@ class Faucet:
         signed = work / "faucet-appoint.json"
         run_tool([tools.root_account, "appoint", *domain_args(self.chain), self.root, consent,
                   str(quote["minimum_fee"]), signed])
+        self.aim()
         self.call("mempool_submit_signed_asset_transaction_finality",
                   {"signed_asset_transaction_json": signed.read_text()})
         wait_for(lambda: self.account(self.address).get("root_authority", {}).get("epoch") == 1,
@@ -158,6 +179,7 @@ class Faucet:
             "signature_algorithm_id": EVERYDAY_SCHEME, "from": self.address, "to": to,
             "amount": amount, "fee": quote["minimum_fee"], "sequence": quote["sequence"]}))
         run_tool([self.tools.root_account, "sign", "transfer", self.everyday, "1", unsigned, signed])
+        self.aim()
         self.call("mempool_submit_signed_transfer_finality",
                   {"signed_transfer_json": signed.read_text()})
 
