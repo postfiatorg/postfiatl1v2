@@ -455,7 +455,8 @@ mod session {
         entries
     }
 
-    /// The timing events of one sender, as (peer, path, ok, sign_ms).
+    /// The timing events of one sender, as (peer, path, ok, the sum of
+    /// `sign_ms` and `key_lookup_ms`).
     fn sends(path: &Path) -> Vec<(String, String, bool, f64)> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -481,8 +482,14 @@ mod session {
     /// read the acknowledgement and written its event, so a test waits for
     /// the events it is about to read.
     fn sends_when(path: &Path, count: usize) -> Vec<(String, String, bool, f64)> {
-        wait_until(WAIT, || sends(path).len() >= count);
-        sends(path)
+        let arrived = wait_until(WAIT, || sends(path).len() >= count);
+        let sent = sends(path);
+        assert!(
+            arrived,
+            "the sender wrote {} timing events in {WAIT:?}, fewer than the {count} expected: {sent:?}",
+            sent.len()
+        );
+        sent
     }
 
     fn worker_events(path: &Path, name: &str) -> Vec<serde_json::Value> {
@@ -1266,6 +1273,33 @@ mod session {
             );
         }
         assert_eq!(exchange(&mut stream, "anything"), None);
+        // A new hello signed with the old key, which is all the sender
+        // holds, is refused: no session opens under the replaced key.
+        let mut opened = TcpStream::connect(net.address(1)).expect("connect");
+        let hello = {
+            let mut line = String::new();
+            let _ = crate::transport_session::initiate(
+                &net.data_dirs[0],
+                &net.topology,
+                "validator-0",
+                "validator-1",
+                crate::transport_session::HelloMode::V2,
+                |hello| {
+                    line = hello.to_string();
+                    Err("captured".to_string())
+                },
+            );
+            line
+        };
+        assert!(
+            hello.contains("postfiat-validator-session-mldsa-v2"),
+            "{hello}"
+        );
+        assert_eq!(
+            exchange(&mut opened, &hello),
+            None,
+            "a hello signed with the replaced key was answered"
+        );
         thread::sleep(Duration::from_millis(500));
         assert_eq!(received(), 1);
         assert!(!pending_ids(&receiver).contains(&after.0));

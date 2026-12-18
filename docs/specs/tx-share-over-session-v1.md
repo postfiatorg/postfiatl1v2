@@ -31,7 +31,9 @@ is on the wire or in what a validator accepts:
 - With `POSTFIAT_VALIDATOR_SEND_TIMERS=1`, which is itself off by default,
   the `forward_send_timings` event has five more fields: `path`, `attempt`,
   `queue_wait_ms`, `gate_wait_ms` and `total_ms`.
-- Each sending queue entry carries the time it was queued, in memory.
+- A queued transaction copy carries the time it was queued, in memory. A
+  queued timeout message does not; its time is taken when its sending
+  thread takes it from the queue.
 - The session pool counts sessions for copies apart from the others. With no
   such session the count is zero and the pool keeps 128 sessions as before.
 - The code that exchanges one request on a session now says why it failed.
@@ -148,8 +150,10 @@ Tests of steps 4, 6, 7, 8 and 9, each against a running validator:
 - `a_removed_validators_open_session_can_no_longer_deliver_a_copy`: a copy
   is taken, the validator is removed, the next copy on the same session is
   refused, the session closes, and a new hello is refused.
-- `a_session_opened_under_a_replaced_key_can_no_longer_deliver_a_copy`: the
-  same with a replaced vote key.
+- `a_session_opened_under_a_replaced_key_can_no_longer_deliver_a_copy`: a
+  copy is taken, the validator's vote key is replaced, the next copy on the
+  same session is refused, the session closes, and a new hello signed with
+  the old key is refused.
 - `an_out_of_order_session_frame_is_refused`.
 - `a_v1_session_or_a_validator_without_the_setting_takes_no_copy`.
 - `a_peer_outside_the_validator_set_cannot_inject_a_copy`: a hello signed
