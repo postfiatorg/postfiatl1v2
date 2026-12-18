@@ -83,7 +83,7 @@ This is the evidence the gate needs on whether FastPay applied can reach 1 s on 
 
 ### 3. Three things seen in the local runs that need someone who knows the code
 
-- **FastPay stalls under the baseline signing load.** One of ten sends completed in the baseline local run and ten of ten with the signature skipped. Not yet read.
+- **A FastPay step that never reaches a block.** On 25 validators, when a block follows a FastPay send within seconds, the step is applied by every validator and then left out of every later block, so its change cannot be spent. Seen twice on a local network; the mechanism is not found. The observation is on the [tracker](../status/payment-performance-tracker.md#a-fastpay-step-that-never-reaches-a-block). This is the first of the three to look at.
 - **A fee quote refused while an earlier payment from the same account was pending.** `rpc_transfer_fee_quote_failed`, with the text "mempool dry-run blocked by stale pending … expected sequence 2, got 1", seen once with five payments in flight.
 - **A validator admits 16 submissions a minute from one address.** Funding seven wallet pairs through one validator passed it and failed a series with `rpc_mempool_submit_rate_limited`. The rig now spreads funding. Whether 16 is the intended production value for a busy sender is a question for the fee and mempool specification.
 

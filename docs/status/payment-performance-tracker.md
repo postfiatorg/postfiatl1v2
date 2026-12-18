@@ -1,6 +1,6 @@
 # Payment performance tracker
 
-This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 01:00 UTC.
+This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 02:45 UTC.
 
 ## Targets
 
@@ -20,16 +20,17 @@ No rented run has been made under this plan yet, so the "latest measured" column
 |---|---|---|---|---|---|
 | 1 | Timers on the path that sends a payment copy to each peer; two test-network switches (copies off, signature skipped) | Step 1a | Merged | [#804](https://github.com/postfiatorg/postfiatl1v2/pull/804) | Claude |
 | 2 | Timers from a block's certificate to the client's receipt; voter-side timings; phase split for empty rounds; link signature bench | Step 1a | Merged | [#806](https://github.com/postfiatorg/postfiatl1v2/pull/806) | Claude |
-| 3 | Benchmark rig: local networks of 6 and 25, rented networks on Vultr | Step 1a | Branch `perf/rig`, 125 tests pass, four review rounds, never run against the provider. Three known faults, listed below | not opened | Claude |
-| 4 | Local cause test, 25 validators on one machine | Step 1a | Done: two of three runs. Results below | | Claude |
-| 5 | First rented run, six machines | Step 1b | Not started | | Claude |
+| 3 | Benchmark rig: local networks of 6 and 25, rented networks on Vultr | Step 1a | Branch `perf/rig`, 131 tests pass, four review rounds. First rental made on 18 December; see below | not opened | Claude |
+| 4 | Local cause test, 25 validators on one machine | Step 1a | Done: all three settings. Results below | | Claude |
+| 5 | First rented run, six machines | Step 1b | Machines rented and tagged correctly; the series did not start. Being repaired, see below | | Claude |
 | 6 | Baseline, noise, empty rounds, cause test, size, two cores, several at once, FastPay as merged | Step 1b | Not started | | Claude |
 | 7 | Gate report | Step 1 | Not started | | Claude |
 | 8 | Independent repeat of the cause test on other machines | Step 1b | Open for pick-up | | open |
 | 9 | Review and merge of #795 (one writer for the proxy's certificate file) | B1 | Open | [#795](https://github.com/postfiatorg/postfiatl1v2/pull/795) | open |
 | 10 | Measure the proxy append log, verify-once, and binary transport with votes-only apply, one at a time | B1 | Open for pick-up | | open |
-| 11 | A1, A2, A3 (normal payments) | Track A | Waits for the gate | | Claude |
+| 11 | A1, A2, A3 (normal payments) | Track A | A1 is being built on a branch with its safety note and failure tests. Nothing merges before the gate | | Claude |
 | 12 | B2, wallet uploads once | Track B | Waits for the gate | | open |
+| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Observed twice on a local network; cause not found. See below | | open |
 
 ## Results so far
 
@@ -66,14 +67,27 @@ Per-copy send, from `forward_send_timings` (5,458 sends in the baseline, 10,006 
 
 What this shows: on the sharing path the link signature is nearly all of the send time, and removing it makes five payments at once about three times faster on this machine. What it does not show: the gain for one payment at a time was 15% here, and a payment round without the signature is still about 1.5 s longer than an empty round. That remainder is not explained.
 
-Not obtained: the third run (`POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE=1`) failed at start-up, and the receipt-path fields were not recorded. Both are rig faults, below.
+With copies off (`POSTFIAT_TEST_VALIDATOR_NO_TX_SHARE=1`, 5 of each, a later run): normal payment 2.57 s, FastPay 0.24 s. That equals the signature-skipped figure, so on this machine the 1.5 s that remains above an empty round does not come from the copies at all.
+
+### A FastPay step that never reaches a block
+
+Seen in the baseline local run on 25 validators, and reproduced once. A FastPay send was answered ok by all 25 validators (`owned_apply_v3`), and every validator's FastPay journal held the step. A block was made about 1.4 s and another about 6 s later, then an empty block every 60 s. For 18 minutes every validator answered `owned_fence_status` with `decision: null` and no `anchored_at_or_before_height`, so the benchmark could not spend the change and stopped with "FastPay applied but not yet observed in a block".
+
+It did not happen when the next block came a minute later (the same step was anchored at the next empty block), on six validators, or with the link signature skipped. The validators logged 128 `validator_signer_timeout: request deadline passed` lines in the run that showed it. The mechanism in the node has not been found. The rig now waits 8 s after a FastPay step before it makes a block, which avoided it in a run of three; the fault itself is still there.
+
+### First rental, 18 December
+
+`rig cloud up --validators 6` rented nine machines (six validators, a proxy and two clients) in New Jersey, Seattle, London, Frankfurt, Singapore and Tokyo, tagged them, closed them to outsiders and armed the watchdog. The machines that were already on the account were not touched. Round trips between regions ran from 12 ms (London to Frankfurt) to 244 ms (New Jersey to Singapore).
+
+The series did not start: the node refuses to listen on a public address ("bind to loopback behind an authenticated TLS edge or to a private overlay address"), and the rig had given the validators their public addresses. The rig is being changed to put the run's machines on a WireGuard overlay, as the live network is.
 
 ## Known faults in the rig branch
 
-1. With copies off, the funding payments sent to validators that are not proposing never reach a block, so the network never becomes ready. Funding must go to the proposer, or happen before the switch takes effect.
-2. `POSTFIAT_VALIDATOR_SEND_TIMERS` reaches the validator process and not the `rpc-serve` process, so `receipt_wait` is never written.
-3. In the baseline local run the FastPay series completed 1 of 10 sends. Cause not yet read. With the signature skipped all 10 completed.
+1. Rented validators are given public addresses, which the node refuses. Being repaired with an overlay.
+2. A failed step on a rented machine is reported without its cause.
+
+Repaired on 18 December: funding with copies off, the timer setting not reaching `rpc-serve`, and a series that confirmed fewer payments than asked passing silently.
 
 ## Spend
 
-Rentals under this plan so far: none. The rig stops at 150 US dollars in total.
+Rentals under this plan so far: one, nine machines, under 1 US dollar an hour while up. The rig stops at 150 US dollars in total.
