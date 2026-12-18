@@ -45,6 +45,8 @@ exclude_docs: |
   !status/normal-payment-forwarding-20261217.md
   !status/feature-payments-20261216.md
   !status/feature-payments-20261217.md
+  !status/payment-performance-plan-20261217.md
+  !status/payment-performance-tracker.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -327,6 +329,8 @@ nav:
       - Normal Payment Forwarding: status/normal-payment-forwarding-20261217.md
       - Payment Confirmation Times: status/feature-payments-20261216.md
       - Payment Times on 17 December: status/feature-payments-20261217.md
+      - Payment Performance Plan: status/payment-performance-plan-20261217.md
+      - Payment Performance Tracker: status/payment-performance-tracker.md
 
 plugins:
   - search
