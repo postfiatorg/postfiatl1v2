@@ -112,7 +112,7 @@ closes. This holds for every request on a session, of every kind.
 
 **The signed path has the same three properties.** A signed copy is checked
 in `handle_validator_loop_line` by `validate_transport_envelope_auth`
-(`transport_protocol.rs:721`), which calls `profile_link_key`
+(`transport_protocol.rs:723`), which calls `profile_link_key`
 (`transport_protocol.rs:84`): the same store reads, the same validator
 set for the next block, once, at request time, with no lease and no
 recovery, and before the same queue and the same later admission. So on
@@ -138,7 +138,7 @@ marked **new**. Line numbers are those of this branch.
 | 8 | `transport_runtime.rs:2402` `transport_request_store_and_status`, checks at `:2470` and `:2550` | **The registration check on every request.** Calls `Session::check_peer` twice: before the request is handled, and again after any interrupted block commit has been recovered. |
 | 9 | `transport_session.rs:278` `Session::check_peer` → `:45` `Version::identity` → `profile_session_key` (step 4) | Looks the peer up again at the current next block. If it is no longer a member, or its scheme or key differs from the pinned one, the request is refused (`peer link changed since session establishment`) and the session closes. |
 | 10 | `transport_runtime.rs:3151` → `validator_loop.rs:990` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
-| 11 | `validator_loop.rs:1033` → `send_path.rs:306` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:345`). |
+| 11 | `validator_loop.rs:1033` → `send_path.rs:327` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:366`). |
 | 12 | `validator_loop.rs:1105` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
 | 13 | `validator_loop.rs:1628` `run_shared_entry_admission` → `:1410` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
 | 14 | `mempool_proposals.rs:142` `submit_signed_transfer_json_to_mempool` → `:281` `admit_signed_transfer_to_mempool` | The admission checks of section 4, with the owner's signature. Unchanged. |
@@ -258,7 +258,9 @@ most 131,072 bytes, on both paths.
 **One deadline per copy.** A copy has one deadline: the loop's round timeout
 (15 s by default) from the moment its sending thread takes it from the
 queue. If the thread is pausing after an earlier failed copy to the same
-peer, that pause comes out of this copy's time. Every session exchange, every pause between tries, the wait at the
+peer, that pause comes out of this copy's time, the copy does not wait for
+it past its deadline, and a copy whose deadline has come is given up before
+it is serialised. Every session exchange, every pause between tries, the wait at the
 fallback gate, the signature, the dial and the read of the signed fallback
 get what is left of it. One session exchange never gets more than 5 s. When
 the deadline has passed the copy is dropped, as a failed copy is dropped
@@ -315,11 +317,13 @@ copies, and nothing else moves the state toward signing.
 signed copy. All such signatures on one validator pass one gate, one at a
 time (`FallbackTurn`). A copy does not wait at the gate past its deadline.
 The deadline is checked when the turn is granted, again when the signing
-code is entered, and once more after the key lookup, on the line before the
-signature is made. The guarantee is: **no signature starts after the copy's
-deadline; a signature that has started finishes.** A signature cannot be
-interrupted. This note gives no bound on how long after the deadline a
-started signature finishes.
+code is entered, and once more after the key lookup, as the last operation
+before the signing call. The guarantee is exactly this: **signing is refused
+when the final check before the signing call observes an expired
+deadline.** The check and the call are two operations. This note makes no
+claim about the moment the signature work begins after a check that passed;
+with a signer process, that process decides it. A signing call that was
+made is not interrupted, and no bound is given on when it ends.
 So if every peer were in the Signed state at once, the validator makes one
 slow signature at a time. With 24 such peers and the default 15 s deadline
 the last copies are dropped at the gate, unsigned and unsent. This is the
@@ -412,8 +416,10 @@ this path. Each is compared with today.
   be put in the Signed state. The honest sender then signs one copy at a
   time for that peer. Today it signs for every peer, every time.
 - **Hold a sender's thread.** A peer can accept a copy and never answer. The
-  sender gives up after 5 s a try and at the copy's deadline at the latest.
-  Only copies to that peer wait.
+  sender gives up each try after 5 s, and makes no further try, pause or
+  signature once the copy's deadline has been seen to pass. Only copies to
+  that peer wait. A copy that waited in that peer's queue past its own
+  deadline is given up when its turn comes, without being sent.
 - **Hold one more open connection.** Yes, one.
 
 An attacker on the network who is not a validator can delay or cut

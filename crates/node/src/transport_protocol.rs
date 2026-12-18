@@ -622,8 +622,10 @@ pub(super) fn sign_transport_envelope_auth(
                     && key.algorithm_id
                         == postfiat_types::validator_profile::EMERGENCY.algorithm_id()
             })?;
+            // Nothing but the signing call follows the check.
+            let public_key_hex = key.public_key_hex.clone();
             super::validator_loop::send_path::signature_may_start()?;
-            (key.public_key_hex.clone(), key.sign(context, &message)?)
+            (public_key_hex, key.sign(context, &message)?)
         };
         return Ok(TransportEnvelopeAuth {
             schema: TRANSPORT_AUTH_SCHEMA.into(),

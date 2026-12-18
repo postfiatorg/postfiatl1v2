@@ -1712,11 +1712,35 @@ impl PeerWorkers {
                         // Taken now: the pause after an earlier failure
                         // counts against this copy's deadline.
                         let taken = Instant::now();
-                        while Instant::now() < retry_at && !stopping.load(Ordering::Acquire) {
-                            thread::park_timeout(retry_at.saturating_duration_since(Instant::now()));
+                        // A copy on the session path has a deadline of its
+                        // own: it does not wait for the pause past it, and
+                        // one whose deadline has come is given up here,
+                        // before it is serialised. Every other message
+                        // waits out the pause, as before.
+                        let copy_deadline = (settings.tx_share_session
+                            && matches!(job, PeerJob::Share(..)))
+                        .then(|| taken + Duration::from_millis(timeout_ms));
+                        let wait_until = copy_deadline.map_or(retry_at, |deadline| retry_at.min(deadline));
+                        while Instant::now() < wait_until && !stopping.load(Ordering::Acquire) {
+                            thread::park_timeout(
+                                wait_until.saturating_duration_since(Instant::now()),
+                            );
                         }
                         if stopping.load(Ordering::Acquire) {
                             break;
+                        }
+                        if copy_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            write_loop_event(
+                                &events,
+                                &local,
+                                "peer_send_failed",
+                                serde_json::json!({
+                                    "to": target,
+                                    "message": "tx_share",
+                                    "error": "the copy's deadline passed before it was sent",
+                                }),
+                            );
+                            continue;
                         }
                         let queued = match &job {
                             PeerJob::Share(_, queued) => *queued,

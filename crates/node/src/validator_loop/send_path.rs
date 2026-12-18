@@ -270,6 +270,22 @@ thread_local! {
     static SIGNATURE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+/// Sets this thread's signature deadline for one signing call and puts the
+/// earlier value back when dropped, also when the call panics.
+struct SignatureDeadlineScope(Option<Instant>);
+
+impl SignatureDeadlineScope {
+    fn enter(deadline: Option<Instant>) -> Self {
+        Self(SIGNATURE_DEADLINE.with(|current| current.replace(deadline)))
+    }
+}
+
+impl Drop for SignatureDeadlineScope {
+    fn drop(&mut self) {
+        SIGNATURE_DEADLINE.with(|current| current.set(self.0));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test hook: a pause on this thread after the key lookup, before the
@@ -278,10 +294,15 @@ thread_local! {
         const { Cell::new(Duration::ZERO) };
 }
 
-/// Called by `sign_transport_envelope_auth` after the key lookup, on the
-/// line before each call that makes the signature. An error when this
-/// thread signs a copy whose deadline has passed; otherwise, and for every
-/// message without a deadline, nothing.
+/// Called by `sign_transport_envelope_auth` after the key lookup, as the
+/// last operation before each signing call. An error when this thread signs
+/// a copy and this check observes that the copy's deadline has passed;
+/// otherwise, and for every message without a deadline, nothing.
+///
+/// The check and the signing call are two operations. What is guaranteed is
+/// that signing is refused when this last check sees an expired deadline.
+/// When the signing work itself begins after a check that passed is not
+/// controlled here: a signer process decides that for itself.
 pub(crate) fn signature_may_start() -> Result<(), String> {
     #[cfg(test)]
     thread::sleep(TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.get()));
@@ -737,12 +758,12 @@ impl SendOptions {
     /// for its turn first, at most until the copy's deadline; the wait is
     /// reported apart from `sign_ms`.
     ///
-    /// No signature starts after the copy's deadline. The deadline is
-    /// checked when the turn is granted, again before the signing call is
-    /// entered, and once more inside it, after the key lookup, on the line
-    /// before the signature is made (`signature_may_start`). A signature
-    /// that has started cannot be interrupted and finishes; how long after
-    /// the deadline that is has no bound here.
+    /// The copy's deadline is checked when the turn is granted, again
+    /// before the signing code is entered, and once more inside it, after
+    /// the key lookup, as the last operation before the signing call
+    /// (`signature_may_start`). Signing is refused when that last check
+    /// observes an expired deadline. A signing call that was made is not
+    /// interrupted; nothing here bounds when it begins its work or ends.
     pub(super) fn sign_copy<T>(
         &mut self,
         _data_dir: &Path,
@@ -774,9 +795,10 @@ impl SendOptions {
                 FALLBACK_PEAK.fetch_max(now, Ordering::SeqCst);
             }
         }
-        SIGNATURE_DEADLINE.with(|deadline| deadline.set(self.deadline));
-        let out = self.timed_sign(run);
-        SIGNATURE_DEADLINE.with(|deadline| deadline.set(None));
+        let out = {
+            let _scope = SignatureDeadlineScope::enter(self.deadline);
+            self.timed_sign(run)
+        };
         #[cfg(test)]
         if _turn.is_some() {
             FALLBACK_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);

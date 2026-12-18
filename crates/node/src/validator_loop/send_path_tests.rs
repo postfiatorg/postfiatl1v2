@@ -1749,6 +1749,35 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     assert!(undated.is_ok());
     assert_eq!(signature_may_start(), Ok(()));
 
+    // A signing call that panics leaves no deadline behind on its thread:
+    // the next signature there, of any message, is not refused for it.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut options = fallback(Instant::now() + Duration::from_millis(1));
+        // Granted and entered in time; the deadline passes inside.
+        options.deadline = Some(Instant::now() + Duration::from_millis(50));
+        options.sign_copy(&dir, || -> Result<(), String> {
+            thread::sleep(Duration::from_millis(100));
+            assert!(signature_may_start().is_err(), "the deadline was not set");
+            panic!("test: the signing call panics")
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(signature_may_start(), Ok(()));
+    assert!(production().is_ok(), "a later signature was refused");
+    // The panic also gave the gate back.
+    assert!(FallbackTurn::take(Some(Instant::now() + Duration::from_secs(5))).is_ok());
+    // A scope inside a scope puts the outer deadline back.
+    {
+        let outer = Instant::now() - Duration::from_secs(1);
+        let _outer = SignatureDeadlineScope::enter(Some(outer));
+        {
+            let _inner = SignatureDeadlineScope::enter(None);
+            assert_eq!(signature_may_start(), Ok(()));
+        }
+        assert!(signature_may_start().is_err());
+    }
+    assert_eq!(signature_may_start(), Ok(()));
+
     // In time, it signs, and the wait at the gate is reported. A signature
     // that has started runs to its end even if the deadline passes in it.
     let mut signing = fallback(Instant::now() + Duration::from_millis(150));
@@ -1757,7 +1786,7 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
         Ok(7)
     });
     assert_eq!(signed, Ok(7));
-    assert_eq!(share_signatures(&dir), 4);
+    assert_eq!(share_signatures(&dir), 5);
     assert!(signing.gate_wait < Duration::from_millis(150));
 }
 
@@ -1790,4 +1819,48 @@ fn the_timing_event_reports_queue_wait_gate_wait_and_total() {
         .sum::<f64>();
     assert!(queue_wait >= 0.0);
     assert!(total >= queue_wait + steps, "{event}");
+}
+
+/// A copy on the session path does not wait for the pause left by earlier
+/// failures past its own deadline, and is given up unsent once that
+/// deadline has come. Signed messages of a validator with nothing set wait
+/// out the pause as before.
+#[test]
+fn a_session_copy_does_not_outwait_its_deadline_behind_the_reconnect_pause() {
+    const DEADLINE_MS: u64 = 300;
+    let mut fixture = Fixture::new("copy-deadline-pause", PUBLIC_CHAIN);
+    let mempool = fixture.one_transaction();
+    // Nothing listens on the peer's port: every copy fails, and the pause
+    // before the next one doubles until it is longer than a copy's deadline.
+    drop(fixture.listener.take());
+    let (path, events) = fixture.events_file("pause");
+    let workers =
+        fixture.workers_with_timeout(network_settings(Some("session"), None), events, DEADLINE_MS);
+    let copies = 8;
+    let started = Instant::now();
+    for _ in 0..copies {
+        workers.share_all(&mempool);
+    }
+    let given_up = "the copy's deadline passed before it was sent";
+    let failed = || events_named(&path, "peer_send_failed");
+    let deadline = Instant::now() + LIMIT;
+    while failed().len() < copies && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = started.elapsed();
+    stop_bounded(workers);
+    let failed = failed();
+    assert_eq!(failed.len(), copies, "{failed:?}");
+    assert!(
+        failed.iter().any(|event| event["error"] == given_up),
+        "no copy was given up at its deadline: {failed:?}"
+    );
+    // Each copy took at most its deadline, however long the pause had grown:
+    // the eighth pause alone would be 12.8 s.
+    assert!(
+        elapsed < Duration::from_millis(copies as u64 * (DEADLINE_MS + 250)),
+        "{copies} copies took {elapsed:?}"
+    );
+    // No link-key signature was made for any of them.
+    assert_eq!(share_signatures(&fixture.data_dir), 0);
 }
