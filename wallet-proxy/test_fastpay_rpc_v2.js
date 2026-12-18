@@ -54,6 +54,8 @@ async function main() {
   const previous = process.env.FASTPAY_TRAFFIC_LOG;
   delete process.env.FASTPAY_TRAFFIC_LOG;
   console.log = line => logged.push(JSON.parse(line));
+  const unknownOrderCodes = [];
+  const wrongOwner = { ...cert, owner_signature_hex: votes[0].signature_hex };
   let miss = true;
   const server = tls.createServer({ ...credentials, requestCert: true, rejectUnauthorized: true }, socket => {
     assert(socket.authorized);
@@ -64,12 +66,21 @@ async function main() {
       if (buf.length < 5 || buf.length < 5 + buf.readUInt32BE(1)) return;
       const body = fields(buf.subarray(5));
       const code = Number(body.uint(2));
-      codes.push(code);
-      assert(buf.equals(encodeFrame(body.uint(1), code, 'v0', code === 1 ? signed : cert)));
       const upload = buf.length;
+      let result;
+      if (body.text(3) === 'v5') {
+        // v5 never received a signing request. Reject the wrong signature on the full retry.
+        unknownOrderCodes.push(code);
+        const invalid = code === 3 && buf.equals(encodeFrame(body.uint(1), code, 'v5', wrongOwner));
+        if (!invalid) assert(buf.equals(encodeFrame(body.uint(1), code, 'v5', cert)));
+        result = code === 2 ? field(2, 3) : invalid ? field(2, 1) : field(5, responseBody(acks[5]));
+      } else {
+        codes.push(code);
+        assert(buf.equals(encodeFrame(body.uint(1), code, 'v0', code === 1 ? signed : cert)));
+        const vote = Buffer.concat([field(1, 'v0'), field(2, raw(votes[0].signature_hex))]);
+        result = code === 1 ? field(4, vote) : code === 2 && miss ? field(2, 3) : field(5, responseBody(acks[0]));
+      }
       buf = Buffer.alloc(0);
-      const vote = Buffer.concat([field(1, 'v0'), field(2, raw(votes[0].signature_hex))]);
-      const result = code === 1 ? field(4, vote) : code === 2 && miss ? field(2, 3) : field(5, responseBody(acks[0]));
       const response = Buffer.concat([field(1, body.uint(1)), result]);
       const header = Buffer.from([2, 0, 0, 0, 0]);
       header.writeUInt32BE(response.length, 1);
@@ -93,16 +104,19 @@ async function main() {
     listener.listen(0, '127.0.0.1');
     await once(listener, 'listening');
   }
-  const fleet = [{ validatorId: 'v0' }, { validatorId: 'v1' }];
-  const env = { FASTPAY_RPC_V2_FLEET: 'v0=127.0.0.1:' + server.address().port };
+  const fleet = [{ validatorId: 'v0' }, { validatorId: 'v1' }, { validatorId: 'v5' }];
+  const endpoint = '127.0.0.1:' + server.address().port;
+  const env = { FASTPAY_RPC_V2_FLEET: `v0=${endpoint},v5=${endpoint}` };
   assert.equal(createClient(fleet, {}), null);
   assert.throws(() => createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'unpaired' }));
   const client = createClient(fleet, { ...env, FASTPAY_RPC_V2_CERT_FILE: 'cert',
     FASTPAY_RPC_V2_KEY_FILE: 'key', FASTPAY_RPC_V2_CA_FILE: 'ca' }, name => credentials[name]);
   const router = create({ net, fastpayV2: client, FINALITY_METHODS: new Set(), TCP_TIMEOUT_MS: 3000 });
-  const send = (validator_id, apply = false) => router.rpcTcpRequest('127.0.0.1', legacy.address().port, {
-    id: 'test', method: apply ? 'owned_apply_v3' : 'owned_sign_v3',
-    params: { validator_id, ...(apply ? { cert_json: JSON.stringify(cert) } : { order_json: JSON.stringify(signed) }) },
+  const send = (validator_id, certificate) => router.rpcTcpRequest('127.0.0.1', legacy.address().port, {
+    id: 'test', method: certificate ? 'owned_apply_v3' : 'owned_sign_v3',
+    params: { validator_id, ...(certificate
+      ? { cert_json: JSON.stringify(certificate) }
+      : { order_json: JSON.stringify(signed) }) },
   });
   try {
     const untrusted = createClient(fleet, { ...env, FASTPAY_RPC_V2_CA_FILE: 'ca' }, () => pem);
@@ -115,14 +129,24 @@ async function main() {
     process.env.FASTPAY_TRAFFIC_LOG = '1';
     assert.deepEqual((await send('v0')).result, votes[0]);
     assert.deepEqual((await send('v1')).result, votes[1]);
-    assert.deepEqual((await send('v0', true)).result, acks[0]);
+    assert.deepEqual((await send('v0', cert)).result, acks[0]);
     miss = false;
-    assert.deepEqual((await send('v0', true)).result, acks[0]);
+    assert.deepEqual((await send('v0', cert)).result, acks[0]);
     assert.deepEqual(codes, [1, 2, 3, 2]);
     assert.deepEqual(logged.map(r => [r.upload_bytes, r.download_bytes]), expected);
     assert.deepEqual(logged.map(r => r.code), [1, undefined, 2, 3, 2]);
     assert(logged.every(r => r.lock_id === signed.order.recovery.lock_id && r.exchanges === 1));
-    originalLog('PASS order_not_cached, mixed_v1_v2, mutual_tls_only, traffic', sign.length, fast.length);
+
+    assert(!cert.votes.some(vote => vote.validator_id === 'v5'));
+    const refused = await send('v5', wrongOwner);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.result, null);
+    assert.equal(refused.error.message, 'FastPay v2 status 1');
+    assert.deepEqual(unknownOrderCodes, [2, 3]);
+    assert.deepEqual((await send('v5', cert)).result, acks[5]);
+    assert.deepEqual((await send('v5', cert)).result, acks[5]);
+    assert.deepEqual(unknownOrderCodes, [2, 3, 2, 3, 2, 3]);
+    originalLog('PASS order_not_cached, votes_only_unknown_order, mixed_v1_v2, mutual_tls_only, traffic', sign.length, fast.length);
   } finally {
     console.log = originalLog;
     if (previous === undefined) delete process.env.FASTPAY_TRAFFIC_LOG;
