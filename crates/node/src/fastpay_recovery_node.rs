@@ -1740,8 +1740,11 @@ pub(super) fn carried_over_fastpay_effects(
         return Ok(Vec::new());
     }
     let _db_lease = store.transactional_store_lease()?;
-    let tip = store.read_chain_tip()?;
     let journal = read_fastpay_speculative_journal(store.data_dir())?;
+    if journal.effects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tip = store.read_chain_tip()?;
     let mut effects = Vec::new();
     for record in journal.effects {
         let retained_height = record
@@ -1749,19 +1752,23 @@ pub(super) fn carried_over_fastpay_effects(
             .as_ref()
             .map_or(record.fence.decided_at_height, |base| base.height);
         let fence = record.fence;
+        // The height tests first: on most proposals every record is at the tip.
         let window_open = fence
             .certificate
             .as_ref()
             .is_some_and(|certificate| tip.height <= certificate.recovery().expires_at_height);
+        if retained_height >= tip.height
+            || !window_open
+            || ledger.fastpay_fence(&fence.lock_id).is_some()
+        {
+            continue;
+        }
         let inputs_unspent = fence.inputs.iter().all(|input| {
             ledger
                 .owned_object(&input.id)
                 .is_some_and(|object| object.version == input.version)
         });
-        if retained_height < tip.height
-            && ledger.fastpay_fence(&fence.lock_id).is_none()
-            && window_open
-            && inputs_unspent
+        if inputs_unspent
             && store
                 .transactional_store()?
                 .anchored_fastpay_effect(&fence.lock_id)?
