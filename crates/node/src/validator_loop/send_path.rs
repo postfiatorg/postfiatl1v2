@@ -575,7 +575,10 @@ impl Drop for FallbackTurn {
     fn drop(&mut self) {
         let (busy, freed) = &FALLBACK_SIGNATURES;
         *busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
-        freed.notify_one();
+        // Every waiter is woken: one that finds its deadline passed leaves
+        // without the turn, and the others must not sleep on beside a free
+        // gate.
+        freed.notify_all();
     }
 }
 
@@ -716,9 +719,11 @@ impl SendOptions {
     ) -> Result<T, String> {
         let _turn = if self.path == SharePath::SignedFallback {
             let waited = Instant::now();
-            let turn = FallbackTurn::take(self.deadline)?;
+            let turn = FallbackTurn::take(self.deadline);
+            // Recorded before a refusal is passed on: a copy that spent its
+            // whole budget waiting reports that wait.
             self.gate_wait = waited.elapsed();
-            Some(turn)
+            Some(turn?)
         } else {
             None
         };

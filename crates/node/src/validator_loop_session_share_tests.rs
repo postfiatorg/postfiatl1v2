@@ -511,36 +511,69 @@ mod session {
         net.start(1, Some(settings_with(false)));
         let (sender, receiver) = (net.data_dirs[0].clone(), net.data_dirs[1].clone());
         let good = net.payment();
-        // The payer's next payment, with a signature its owner did not make.
-        let mut forged = net.payment();
-        let flipped = if forged.1.signature_hex.starts_with('0') {
+        // The payer's next payment, as its owner signed it and with a
+        // signature its owner did not make. The identifier of the forged
+        // one is computed from the changed payment.
+        let genuine = net.payment();
+        let mut forged = genuine.1.clone();
+        let flipped = if forged.signature_hex.starts_with('0') {
             "1"
         } else {
             "0"
         };
-        forged.1.signature_hex.replace_range(0..1, flipped);
+        forged.signature_hex.replace_range(0..1, flipped);
+        let forged = (postfiat_execution::transfer_tx_id(&forged), forged);
         let (workers, events) = net.workers(0, &[1], settings_with(true));
 
         workers.share_all(&entries_of(std::slice::from_ref(&good)));
-        workers.share_all(&entries_of(std::slice::from_ref(&forged)));
         assert!(
             wait_until(WAIT, || pending_ids(&receiver).contains(&good.0)),
             "the receiver admitted the payment"
         );
-        // The forged payment arrived on the same authenticated session, with
-        // the sequence number the receiver expects next, and the receiver's
-        // admission refused it.
-        assert!(wait_until(WAIT, || {
-            events_of(&receiver, "forward_received").len() == 2
-        }));
-        thread::sleep(Duration::from_secs(2));
-        assert_eq!(pending_ids(&receiver), std::slice::from_ref(&good.0));
-        assert_eq!(events_of(&receiver, "forward_admitted").len(), 1);
+        // What the receiver's admission says about the forged payment, by
+        // the same call the admission thread makes: it is refused, and the
+        // reason is the owner's signature. The good payment before it is
+        // waiting, so its sequence number is the one expected next.
+        let refusal = submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+            data_dir: receiver.clone(),
+            signed_transfer_json: serde_json::to_string(&forged.1).expect("json"),
+        })
+        .expect_err("a payment with a changed owner signature was admitted")
+        .to_string();
+        println!("admission of the forged payment: {refusal}");
+        assert!(
+            refusal.contains("mempool admission rejected `bad_signature`"),
+            "refused for another reason: {refusal}"
+        );
+        // The same forged payment on the authenticated session, and after
+        // it the genuine one. One thread admits copies in the order they
+        // arrived, so once the genuine payment is waiting the forged one
+        // has been through admission before it.
+        workers.share_all(&entries_of(std::slice::from_ref(&forged)));
+        workers.share_all(&entries_of(std::slice::from_ref(&genuine)));
+        assert!(
+            wait_until(WAIT, || pending_ids(&receiver).contains(&genuine.0)),
+            "the receiver admitted the genuine payment after the forged one"
+        );
+        assert_eq!(events_of(&receiver, "forward_received").len(), 3);
+        let mut pending = pending_ids(&receiver);
+        pending.sort();
+        let mut expected = vec![good.0.clone(), genuine.0.clone()];
+        expected.sort();
+        assert_eq!(pending, expected);
+        // What waits under the genuine identifier carries the owner's
+        // signature, not the changed one.
+        let waiting = NodeStore::new(&receiver).read_mempool().expect("mempool");
+        assert!(waiting
+            .pending
+            .iter()
+            .all(|entry| entry.transfer.signature_hex != forged.1.signature_hex));
+        assert_eq!(events_of(&receiver, "forward_admitted").len(), 2);
 
         // No link-key signature, and the timers say so.
         assert_eq!(send_path::share_signatures(&sender), 0);
         let sent = sends(&events);
-        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent.len(), 3, "{sent:?}");
         for (to, path, ok, sign_and_lookup_ms) in &sent {
             assert_eq!(
                 (to.as_str(), path.as_str(), *ok),
@@ -548,24 +581,31 @@ mod session {
             );
             assert_eq!(*sign_and_lookup_ms, 0.0);
         }
-        // One session carried both copies: a hello and two requests.
+        // One session carried the three copies: a hello and three requests.
         assert_eq!(
             crate::transport_runtime::tx_share_sessions_for_test(&sender),
-            [("validator-1".to_string(), 3)]
+            [("validator-1".to_string(), 4)]
         );
 
-        // The same copy again is harmless: it is taken and counted as known.
+        // The same copy again is harmless: it is taken, on the same session,
+        // and once the admission thread has been through it nothing new
+        // waits and nothing new was admitted.
         workers.share_all(&entries_of(std::slice::from_ref(&good)));
         assert!(wait_until(WAIT, || {
-            events_of(&receiver, "forward_received").len() == 3
+            events_of(&receiver, "forward_received").len() == 4
         }));
         assert!(wait_until(WAIT, || {
             crate::transport_runtime::tx_share_sessions_for_test(&sender)
-                == [("validator-1".to_string(), 4)]
+                == [("validator-1".to_string(), 5)]
         }));
-        thread::sleep(Duration::from_millis(500));
-        assert_eq!(pending_ids(&receiver), std::slice::from_ref(&good.0));
-        assert_eq!(events_of(&receiver, "forward_admitted").len(), 1);
+        let inbox = lookup_inbox(&receiver).expect("the receiver's loop runs");
+        assert!(wait_until(WAIT, || {
+            inbox.shared_entries.lock().expect("inbox").is_empty()
+        }));
+        let mut pending = pending_ids(&receiver);
+        pending.sort();
+        assert_eq!(pending, expected);
+        assert_eq!(events_of(&receiver, "forward_admitted").len(), 2);
         assert_eq!(send_path::share_signatures(&sender), 0);
         assert!(worker_events(&events, "peer_send_failed").is_empty());
         stop_workers(workers);

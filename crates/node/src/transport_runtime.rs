@@ -3664,18 +3664,21 @@ pub(super) fn tx_share_on_session(
         SessionExchangeError::Failed(format!("target `{target}` is not in topology"))
     })?;
     let address = socket_address(&peer.host, peer.p2p_port);
-    // One try gets what is left of the copy's own deadline, and never more
-    // than the deadline of a single exchange.
-    let left = job_deadline
-        .saturating_duration_since(Instant::now())
+    // One try ends at the copy's own deadline, and never later than the
+    // deadline of a single exchange. The clock is read once: the absolute
+    // deadline goes down unchanged, so no step adds time back.
+    let now = Instant::now();
+    let exchange_deadline =
+        job_deadline.min(now + Duration::from_millis(TX_SHARE_SESSION_DEADLINE_MS));
+    let timeout = exchange_deadline
+        .saturating_duration_since(now)
         .as_millis()
         .min(u128::from(TX_SHARE_SESSION_DEADLINE_MS)) as u64;
-    if left == 0 {
+    if timeout == 0 {
         return Err(SessionExchangeError::Failed(
             "the copy's deadline passed before the session exchange".to_string(),
         ));
     }
-    let timeout = left;
     profile_session_exchange_classified(
         SessionPurpose::Share,
         data_dir,
@@ -3683,7 +3686,7 @@ pub(super) fn tx_share_on_session(
         (local, target, &address),
         envelope_json,
         (timeout, timeout),
-        Some(Instant::now() + Duration::from_millis(timeout)),
+        Some(exchange_deadline),
         transport_frame_limit(data_dir),
         Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
     )

@@ -1589,8 +1589,71 @@ fn fixture_empty_mempool() -> postfiat_types::MempoolState {
     postfiat_types::MempoolState::empty()
 }
 
+/// The fallback gate is one for the process: tests that take turns at it
+/// run one at a time.
+static GATE_TESTS: Mutex<()> = Mutex::new(());
+
+/// Several copies wait at the gate. Some reach their deadline about when the
+/// gate is freed and leave without the turn. Every copy that still has time
+/// gets its turn at once; none sleeps on beside a free gate.
+#[test]
+fn a_freed_gate_reaches_every_waiter_that_still_has_time() {
+    let _alone = GATE_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let turn = FallbackTurn::take(None).expect("a free gate");
+    let start = Instant::now();
+    let release_at = Duration::from_millis(400);
+    let long = Duration::from_secs(60);
+    // Deadlines just before, at and just after the release, and long ones.
+    let deadlines = [380, 390, 395, 400, 400, 405, 410, 420]
+        .map(Duration::from_millis)
+        .into_iter()
+        .chain([long; 6])
+        .collect::<Vec<_>>();
+    let waiters = deadlines
+        .iter()
+        .map(|deadline| {
+            let deadline = start + *deadline;
+            thread::spawn(move || {
+                let got = FallbackTurn::take(Some(deadline)).map(|turn| {
+                    // Hold the turn as long as a short signature.
+                    thread::sleep(Duration::from_millis(20));
+                    drop(turn);
+                });
+                (got.is_ok(), start.elapsed(), Instant::now() >= deadline)
+            })
+        })
+        .collect::<Vec<_>>();
+    thread::sleep(release_at.saturating_sub(start.elapsed()));
+    drop(turn);
+    let results = waiters
+        .into_iter()
+        .map(|waiter| waiter.join().expect("waiter"))
+        .collect::<Vec<_>>();
+    for ((got, finished, _), deadline) in results.iter().zip(&deadlines) {
+        if *deadline == long {
+            assert!(*got, "a waiter with time left did not get the turn");
+            // Six turns of 20 ms after the release, with a wide margin: far
+            // less than the 60 s such a waiter would sleep if it were not
+            // woken.
+            assert!(
+                *finished < release_at + Duration::from_secs(5),
+                "a waiter with time left slept {finished:?} beside a free gate"
+            );
+        } else if !*got {
+            assert!(*finished < Duration::from_secs(5), "{finished:?}");
+        }
+    }
+    // The gate is free at the end.
+    assert!(FallbackTurn::take(Some(Instant::now() + Duration::from_secs(5))).is_ok());
+}
+
 #[test]
 fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
+    let _alone = GATE_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // No deadline: every step gets the timeout it got before.
     let mut options = SendOptions::default();
     assert_eq!(options.step_timeout_ms(5_000), Ok(5_000));
@@ -1619,11 +1682,21 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     //    deadline.
     let turn = FallbackTurn::take(None).expect("a free gate");
     let started = Instant::now();
+    let mut waited_out = fallback(Instant::now() + Duration::from_millis(200));
     assert_eq!(
-        fallback(Instant::now() + Duration::from_millis(200)).sign_copy(&dir, never),
+        waited_out.sign_copy(&dir, never),
         Err("the copy's deadline passed while it waited to be signed".to_string())
     );
     assert!(started.elapsed() >= Duration::from_millis(200));
+    // The wait is reported although the copy was never signed.
+    assert!(
+        waited_out.gate_wait >= Duration::from_millis(200),
+        "{:?}",
+        waited_out.gate_wait
+    );
+    assert!(waited_out
+        .event_fields(PEER, false)
+        .is_none_or(|event| event["gate_wait_ms"].as_f64() >= Some(200.0)));
     drop(turn);
 
     // 2. At the moment the turn would be granted: the gate is free and the

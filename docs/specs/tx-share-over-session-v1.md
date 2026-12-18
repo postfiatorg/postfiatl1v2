@@ -165,8 +165,12 @@ Section 8 lists this.
 
 - It was sealed by the holder of the session keys. Only two parties hold
   them: the receiver itself, and the party that proved, at set-up, that it
-  holds the registered vote key of the named validator.
-- That validator is still in the validator set with that key now.
+  holds the registered key of the named validator: with hello `v2`, the
+  only kind that carries a copy, its vote key.
+- Both lookups made when this request was handled found that identity, the
+  same scheme and key, in the receiver's roster for the next block. This
+  says what the receiver's store showed at those two moments. It is not a
+  statement about any later moment.
 - The copy was not changed on the way, and it is the next message of this
   session, in order.
 
@@ -329,8 +333,11 @@ that case is not promised; section 9 gives the order that avoids it.
   accept setting. With v1 each set-up costs two SLH-DSA signatures.
 - *A session that drops.* The copy is sent again on a fresh session and is
   admitted once. No signature.
-- *A peer that is down or slow.* Three tries inside the deadline, no
-  signature, then the copy is dropped.
+- *A peer that is down or slow, while its state is Session.* Three tries
+  inside the deadline, no signature, then the copy is dropped. A peer whose
+  state is already Signed is different: the copy is signed first and
+  connected after, as today, so a signature is made even if the peer has
+  since become unreachable. That lasts until the ten minutes end.
 - *A peer without the accept setting, or on an older program.* One signed
   copy for that peer, then signed copies for ten minutes, then the session is
   tried again.
@@ -371,9 +378,11 @@ test `payments_reach_a_block_with_old_and_new_validators_in_one_network`.
 - The processor.
 
 So this note does not claim that copies cannot delay an approval round. It
-claims two narrower things. On the sender, copies no longer take about 14
-processor-seconds of signing per payment from the machine that runs the
-round. On the receiver, one SLH-DSA signature verification is removed per
+claims two narrower things. On the sender, a copy delivered on a session
+takes no link-key signature. If all 24 copies of a payment on 25 validators
+go on sessions, that is about 14 processor-seconds of signing no longer
+taken from the machine that runs the round; each copy that goes the signed
+fallback way still costs its signature. On the receiver, one SLH-DSA signature verification is removed per
 copy. The receiver's total cost per copy is not established: a session copy
 adds a second registration lookup and the opening of a sealed frame, and
 neither was measured against the verification it replaces. What bounds the
