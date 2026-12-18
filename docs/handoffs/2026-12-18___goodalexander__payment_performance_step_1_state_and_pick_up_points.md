@@ -40,7 +40,7 @@ With every setting unset the bytes on the wire and the event lines are the same 
 
 ### What is not merged
 
-Branch [`perf/rig`](https://github.com/postfiatorg/postfiatl1v2/tree/perf/rig) holds the rig under `benchmarks/rig/`. `rig local up --validators 25` makes a root-profile network of any size on one machine with the r12 genesis settings; the repository had no tool for that above six validators. `rig cloud ...` rents tagged Vultr machines, with a watchdog and a spending cap. The cloud half has never been run against the provider. The branch has three known faults, listed on the [tracker](../status/payment-performance-tracker.md#known-faults-in-the-rig-branch). Its README says what is and is not proven.
+Branch [`perf/rig`](https://github.com/postfiatorg/postfiatl1v2/tree/perf/rig) holds the rig under `benchmarks/rig/`. `rig local up --validators 25` makes a root-profile network of any size on one machine with the r12 genesis settings; the repository had no tool for that above six validators. `rig cloud ...` rents tagged Vultr machines, with a watchdog and a spending cap. The cloud half has never been run against the provider. The branch has three known faults, listed on the [tracker](../status/payment-performance-tracker.md#known-limits-of-the-rig-branch). Its README says what is and is not proven.
 
 ### What has been measured
 
