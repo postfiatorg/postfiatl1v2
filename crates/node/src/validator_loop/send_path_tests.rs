@@ -1669,9 +1669,10 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
         Err("the copy's deadline passed".to_string())
     );
 
-    // No signature starts after the deadline. Three places hold that.
+    // Signing is refused when a deadline check sees the deadline passed.
+    // Four checks, in the order a copy meets them.
     let dir = PathBuf::from("/nonexistent/fallback-gate-deadline");
-    let never = || -> Result<(), String> { panic!("a signature started after the deadline") };
+    let never = || -> Result<(), String> { panic!("the signing call was made") };
     let fallback = |deadline: Instant| {
         let mut options = SendOptions::default().on_path(SharePath::SignedFallback);
         options.deadline = Some(deadline);
@@ -1740,13 +1741,17 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     );
     // In time, the same call signs; and a message with no deadline is never
     // stopped there, however long its lookup took.
+    // The signature refused at the last check was not counted as made.
+    assert_eq!(share_signatures(&dir), 0);
     assert!(fallback(Instant::now() + Duration::from_secs(60))
         .sign_copy(&dir, production)
         .is_ok_and(|hex| hex > 0));
+    assert_eq!(share_signatures(&dir), 1);
     TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::from_millis(50)));
     let undated = SendOptions::default().sign_copy(&dir, production);
     TEST_PAUSE_AFTER_KEY_LOOKUP.with(|pause| pause.set(Duration::ZERO));
     assert!(undated.is_ok());
+    assert_eq!(share_signatures(&dir), 2);
     assert_eq!(signature_may_start(), Ok(()));
 
     // A signing call that panics leaves no deadline behind on its thread:
@@ -1764,6 +1769,25 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     assert!(panicked.is_err());
     assert_eq!(signature_may_start(), Ok(()));
     assert!(production().is_ok(), "a later signature was refused");
+    // Refused at the last check and then panicked: nothing was counted, as
+    // made or as in progress. Nor is a signature outside a copy counted.
+    assert_eq!(share_signatures(&dir), 2);
+    assert_eq!(FALLBACK_IN_PROGRESS.load(Ordering::SeqCst), 0);
+    // A signing call that passes the last check and then panics is counted
+    // as made, and is no longer in progress afterwards.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fallback(Instant::now() + Duration::from_secs(60)).sign_copy(
+            &dir,
+            || -> Result<(), String> {
+                signature_may_start()?;
+                assert_eq!(FALLBACK_IN_PROGRESS.load(Ordering::SeqCst), 1);
+                panic!("test: the signing call panics after its last check")
+            },
+        )
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(share_signatures(&dir), 3);
+    assert_eq!(FALLBACK_IN_PROGRESS.load(Ordering::SeqCst), 0);
     // The panic also gave the gate back.
     assert!(FallbackTurn::take(Some(Instant::now() + Duration::from_secs(5))).is_ok());
     // A scope inside a scope puts the outer deadline back.
@@ -1778,15 +1802,18 @@ fn a_copy_with_a_deadline_gives_each_step_what_is_left_of_it() {
     }
     assert_eq!(signature_may_start(), Ok(()));
 
-    // In time, it signs, and the wait at the gate is reported. A signature
-    // that has started runs to its end even if the deadline passes in it.
+    // In time at every check, it signs, and the wait at the gate is
+    // reported. The signing call is not interrupted when the deadline
+    // passes during it.
     let mut signing = fallback(Instant::now() + Duration::from_millis(150));
     let signed = signing.sign_copy(&dir, || {
+        signature_may_start()?;
         thread::sleep(Duration::from_millis(300));
         Ok(7)
     });
     assert_eq!(signed, Ok(7));
-    assert_eq!(share_signatures(&dir), 5);
+    assert_eq!(share_signatures(&dir), 4);
+    assert_eq!(FALLBACK_IN_PROGRESS.load(Ordering::SeqCst), 0);
     assert!(signing.gate_wait < Duration::from_millis(150));
 }
 

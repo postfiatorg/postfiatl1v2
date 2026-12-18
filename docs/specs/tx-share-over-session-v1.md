@@ -138,7 +138,7 @@ marked **new**. Line numbers are those of this branch.
 | 8 | `transport_runtime.rs:2402` `transport_request_store_and_status`, checks at `:2470` and `:2550` | **The registration check on every request.** Calls `Session::check_peer` twice: before the request is handled, and again after any interrupted block commit has been recovered. |
 | 9 | `transport_session.rs:278` `Session::check_peer` → `:45` `Version::identity` → `profile_session_key` (step 4) | Looks the peer up again at the current next block. If it is no longer a member, or its scheme or key differs from the pinned one, the request is refused (`peer link changed since session establishment`) and the session closes. |
 | 10 | `transport_runtime.rs:3151` → `validator_loop.rs:990` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
-| 11 | `validator_loop.rs:1033` → `send_path.rs:327` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:366`). |
+| 11 | `validator_loop.rs:1033` → `send_path.rs:380` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:419`). |
 | 12 | `validator_loop.rs:1105` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
 | 13 | `validator_loop.rs:1628` `run_shared_entry_admission` → `:1410` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
 | 14 | `mempool_proposals.rs:142` `submit_signed_transfer_json_to_mempool` → `:281` `admit_signed_transfer_to_mempool` | The admission checks of section 4, with the owner's signature. Unchanged. |
@@ -262,7 +262,11 @@ peer, that pause comes out of this copy's time, the copy does not wait for
 it past its deadline, and a copy whose deadline has come is given up before
 it is serialised. Every session exchange, every pause between tries, the wait at the
 fallback gate, the signature, the dial and the read of the signed fallback
-get what is left of it. One session exchange never gets more than 5 s. When
+get what is left of it. One session exchange has a budget of at most 5 s.
+The budget, like the deadline, bounds the socket steps: dial, write and
+read. It is not a promise of when the exchange returns. Taking the session
+pool's lock and the computation of the handshake are not interrupted, so an
+exchange can return after its budget and after the copy's deadline. When
 the deadline has passed the copy is dropped, as a failed copy is dropped
 today; the loop's existing repeats still apply (to the proposer at half the
 view timeout, to everyone when the view times out, to the new proposer when
@@ -416,10 +420,12 @@ this path. Each is compared with today.
   be put in the Signed state. The honest sender then signs one copy at a
   time for that peer. Today it signs for every peer, every time.
 - **Hold a sender's thread.** A peer can accept a copy and never answer. The
-  sender gives up each try after 5 s, and makes no further try, pause or
-  signature once the copy's deadline has been seen to pass. Only copies to
-  that peer wait. A copy that waited in that peer's queue past its own
-  deadline is given up when its turn comes, without being sent.
+  socket steps of each try have a budget of 5 s, and the sender makes no
+  further try, pause or signature once the copy's deadline has been seen to
+  pass. Only copies to that peer wait. Time a copy spends in that peer's
+  queue is not part of its deadline: the deadline starts when the sending
+  thread takes the copy (section 5), so a copy does not expire in the
+  queue.
 - **Hold one more open connection.** Yes, one.
 
 An attacker on the network who is not a validator can delay or cut

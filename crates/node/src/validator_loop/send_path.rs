@@ -310,7 +310,60 @@ pub(crate) fn signature_may_start() -> Result<(), String> {
         Some(deadline) if Instant::now() >= deadline => {
             Err("the copy's deadline passed after the key lookup, before its signature".to_string())
         }
-        _ => Ok(()),
+        _ => {
+            #[cfg(test)]
+            CountedSignature::passed_the_last_check();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The copy this thread is signing, for the test counters: its sending
+    /// data directory, whether it is a fallback copy, and whether its
+    /// signature has passed the last check.
+    static COUNTED_SIGNATURE: std::cell::RefCell<Option<(PathBuf, bool, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test counters of one signing call of a copy. A signature is counted, and
+/// a fallback signature is counted as in progress, at the last deadline
+/// check, when that check lets the signing call go ahead; a refused one is
+/// not counted. In progress ends when this is dropped, also on a panic.
+#[cfg(test)]
+struct CountedSignature;
+
+#[cfg(test)]
+impl CountedSignature {
+    fn enter(data_dir: &Path, fallback: bool) -> Self {
+        COUNTED_SIGNATURE
+            .with(|copy| *copy.borrow_mut() = Some((data_dir.to_path_buf(), fallback, false)));
+        Self
+    }
+
+    fn passed_the_last_check() {
+        COUNTED_SIGNATURE.with(|copy| {
+            if let Some((data_dir, fallback, passed)) = copy.borrow_mut().as_mut() {
+                if !*passed {
+                    *passed = true;
+                    count_share_signature(data_dir);
+                    if *fallback {
+                        let now = FALLBACK_IN_PROGRESS.fetch_add(1, Ordering::SeqCst) + 1;
+                        FALLBACK_PEAK.fetch_max(now, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for CountedSignature {
+    fn drop(&mut self) {
+        if let Some((_, true, true)) = COUNTED_SIGNATURE.with(|copy| copy.borrow_mut().take()) {
+            FALLBACK_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -632,8 +685,9 @@ impl Drop for FallbackTurn {
     }
 }
 
-/// Test counters, by sending data directory: link-key signatures made for
-/// transaction copies, and the most fallback signatures in progress at once.
+/// Test counters, by sending data directory: signing calls for transaction
+/// copies that the last deadline check let through, and the most fallback
+/// signatures in progress at once.
 #[cfg(test)]
 pub(super) static SHARE_SIGNATURES: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 #[cfg(test)]
@@ -787,23 +841,12 @@ impl SendOptions {
         {
             return Err("the copy's deadline passed before its signature".to_string());
         }
+        // Test counters: the signature is counted where the last check
+        // lets it through (`signature_may_start`), not here.
         #[cfg(test)]
-        {
-            count_share_signature(_data_dir);
-            if _turn.is_some() {
-                let now = FALLBACK_IN_PROGRESS.fetch_add(1, Ordering::SeqCst) + 1;
-                FALLBACK_PEAK.fetch_max(now, Ordering::SeqCst);
-            }
-        }
-        let out = {
-            let _scope = SignatureDeadlineScope::enter(self.deadline);
-            self.timed_sign(run)
-        };
-        #[cfg(test)]
-        if _turn.is_some() {
-            FALLBACK_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
-        }
-        out
+        let _counted = CountedSignature::enter(_data_dir, _turn.is_some());
+        let _scope = SignatureDeadlineScope::enter(self.deadline);
+        self.timed_sign(run)
     }
 
     pub(super) fn note_message_id(&mut self, message_id: &str) {

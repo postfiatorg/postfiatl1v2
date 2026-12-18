@@ -3611,8 +3611,12 @@ fn late_vote_relay_on_session(
     Err("validator sessions need the new-devnet-accounts build".to_string())
 }
 
-/// The whole exchange of one payment copy on a session, dial and set-up
-/// included, ends by this deadline, as the attendance relay's.
+/// The budget of one exchange of a payment copy on a session, dial and
+/// set-up included, as the attendance relay's. It bounds the socket steps:
+/// each dial, write and read gets what is left of it. It is not a promise
+/// that the exchange has returned by then: taking the session pool's lock
+/// and the computation of the handshake are not interrupted, so an exchange
+/// can return after its budget.
 #[cfg(feature = "new-devnet-accounts")]
 const TX_SHARE_SESSION_DEADLINE_MS: u64 = 5_000;
 
@@ -3664,9 +3668,11 @@ pub(super) fn tx_share_on_session(
         SessionExchangeError::Failed(format!("target `{target}` is not in topology"))
     })?;
     let address = socket_address(&peer.host, peer.p2p_port);
-    // One try ends at the copy's own deadline, and never later than the
-    // deadline of a single exchange. The clock is read once: the absolute
-    // deadline goes down unchanged, so no step adds time back.
+    // The budget of one try: up to the copy's own deadline, and never more
+    // than the budget of a single exchange. The clock is read once: the
+    // absolute deadline goes down unchanged, so no step adds time back. The
+    // socket steps observe it; the pool lock and the handshake computation
+    // do not, so the try can return after it.
     let now = Instant::now();
     let exchange_deadline =
         job_deadline.min(now + Duration::from_millis(TX_SHARE_SESSION_DEADLINE_MS));
