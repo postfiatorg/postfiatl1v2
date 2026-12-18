@@ -3168,7 +3168,12 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     let quote_ledger = mempool
         .checkpoint(&ledger, &execution, stage)
         .or_else(|stale| {
-            if stale.code != "bad_sequence" {
+            // A committed root control is refused as `bad_key_epoch`, or as
+            // `fee_too_low` once a prepaid key edit has spent its free edit.
+            if !matches!(
+                stale.code.as_str(),
+                "bad_sequence" | "bad_key_epoch" | "fee_too_low"
+            ) {
                 return Err(stale);
             }
             // A block can be visible before its payments leave the mempool.
@@ -3188,6 +3193,21 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             pending
                 .pending_payment_v2
                 .retain(|e| keep(&e.payment.unsigned.from, e.payment.unsigned.sequence));
+            pending.pending_asset_transactions.retain(|e| {
+                let tx = &e.transaction.unsigned;
+                if !tx.uses_root_authority() {
+                    return true;
+                }
+                let used = ledger
+                    .account(&tx.source)
+                    .and_then(|a| a.root_authority.as_ref())
+                    .is_some_and(|auth| tx.sequence <= auth.root_sequence());
+                // The sender's count leaves key edits out (admission_snapshot.rs).
+                if used && tx.source == options.from && !tx.operation.is_key_edit() {
+                    mempool_pending_for_sender -= 1;
+                }
+                !used
+            });
             if pending.len() == mempool.len() {
                 return Err(stale);
             }
