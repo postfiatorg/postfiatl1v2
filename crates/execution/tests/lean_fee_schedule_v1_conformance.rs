@@ -173,6 +173,42 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
         rows.push_str(&format!("{label}\t{fee}\t{units}\n"));
     }
     assert_eq!(labels.len(), 23);
+    // The spec states how many vectors this test compares. Every count it
+    // states must match the vector list above, so a new vector cannot leave
+    // the spec stale.
+    let spec_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/fee-schedule-v1.md");
+    let spec = fs::read_to_string(&spec_path).unwrap();
+    let mut stated = Vec::new();
+    for (line, text) in spec.lines().enumerate() {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for (i, word) in words.iter().enumerate() {
+            let Ok(count) = word.parse::<usize>() else {
+                continue;
+            };
+            let next = &words[i + 1..];
+            if next.iter().take(3).any(|w| w.starts_with("vectors"))
+                || next.starts_with(&["Rust", "fee", "and", "unit", "pairs"])
+            {
+                stated.push((line + 1, count));
+            }
+        }
+    }
+    assert!(
+        !stated.is_empty(),
+        "no vector count found in {}",
+        spec_path.display()
+    );
+    let stale: Vec<_> = stated
+        .iter()
+        .filter(|&&(_, count)| count != labels.len())
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "docs/specs/fee-schedule-v1.md states a vector count other than {} at (line, count): {:?}",
+        labels.len(),
+        stale
+    );
     fs::write(&trace, &rows).unwrap();
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean/fee-schedule-v1");
     let executable = "fee_schedule_v1_check";
