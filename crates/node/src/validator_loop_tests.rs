@@ -6006,3 +6006,6 @@ fn mempool_wake_observes_atomic_replacement_before_poll() {
     assert!(start.elapsed() < Duration::from_secs(1));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[path = "validator_loop_receipt_path_tests.rs"]
+mod receipt_path;
