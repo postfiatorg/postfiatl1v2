@@ -41,7 +41,10 @@ BACKOFF_SECONDS = (30, 60, 120, 300, 600, 900)
 UNIT_PREFIX = "perf-rig-watchdog-"
 KEY_FILES = ("id_ed25519", "id_ed25519.pub", "tunnel_ed25519", "tunnel_ed25519.pub", "known_hosts")
 # For the dry run's estimate only. Nothing is rented or capped on these figures.
-PLAN_DOCUMENT_PRICES = {"vc2-4c-8gb": 55_000, "vc2-2c-4gb": 27_000}
+PLAN_DOCUMENT_PRICES = {"vc2-4c-8gb": 55_000, "vc2-2c-4gb": 27_000, "vhp-12c-24gb-amd": 197_000}
+# What the provider says when the account already holds as many machines as it may.
+# A smaller layout would be refused for the same reason, so no fallback is tried.
+INSTANCE_LIMIT_TEXT = "maximum number of active instances"
 
 
 def say(message):
@@ -167,39 +170,56 @@ def unit_name(run_id):
     return UNIT_PREFIX + run_id
 
 
-def describe(machines, price, spent, cap, source, reserve):
+def describe(machines, placement, spent, cap, source, reserve):
     by_region = {}
     for machine in machines:
         by_region.setdefault(machine["region"], []).append(machine["name"])
-    count = len(machines)
-    lines = [f"{count} machines, plan {machines[0]['plan']}, tags perf-rig and perf-rig-run-<id>:"]
+    plans = {}
+    for machine in machines:
+        plans[machine["plan"]] = plans.get(machine["plan"], 0) + 1
+    hourly = sum(machine["price"] for machine in machines)
+    lines = [f"{len(machines)} machines ({', '.join(f'{n} x {plan}' for plan, n in plans.items())}), "
+             "tags perf-rig and perf-rig-run-<id>:"]
     for region, names in by_region.items():
         lines.append(f"  {money.REGIONS[region]:<11} ({region}): {', '.join(names)}")
-    lines.append(f"about {money.dollars(money.cost(count, price, money.EXPECTED_RUN_HOURS * 3600))} dollars for "
+    for host in sorted({entry["host"] for entry in placement or []}):
+        here = [entry for entry in placement if entry["host"] == host]
+        lines.append(f"  {host}: " + ", ".join(
+            f"{entry['name']} on cores {entry['cores'][0]}-{entry['cores'][-1]}" for entry in here))
+    lines.append(f"about {money.dollars(hourly * money.EXPECTED_RUN_HOURS)} dollars for "
                  f"{money.EXPECTED_RUN_HOURS} hours; {money.dollars(reserve)} reserved for the worst case "
                  f"({money.RESERVED_HOURS} billed hours for every machine, and for a fallback attempt "
                  "if one is possible)")
-    lines.append(f"price {price / 10_000:.2f} cents an hour ({source}); committed so far "
+    lines.append(f"{money.dollars(hourly)} dollars an hour in all ({source}); committed so far "
                  f"{money.dollars(spent)} dollars; a run starts only while committed plus reserved stays "
                  f"within {money.dollars(cap)} dollars (hard cap {money.dollars(money.HARD_CAP)})")
     return "\n".join(lines)
+
+
+def layouts_for(args):
+    """(machines, placement or None, fallback machines or None) for the layout asked for."""
+    if getattr(args, "packed", False):
+        machines, placement = money.packed_layout(args.validators, args.plan)
+        return machines, placement, None  # a smaller fallback would not be the layout asked for
+    return (money.machine_layout(args.validators, args.plan), None,
+            money.fallback_layout(args.validators, args.plan))
 
 
 def plan(args, home=None):
     """A dry run. It needs no key and makes no request."""
     home = home or Home()
     cap = money.effective_cap(args.cap)
-    machines = money.machine_layout(args.validators, args.plan)
+    machines, placement, fallback = layouts_for(args)
     with home.lock():
         book = money.Ledger(home.path)
         spent = book.committed() if book.path.exists() else 0
-    price = PLAN_DOCUMENT_PRICES.get(args.plan)
-    if price is None:
-        raise RigError(f"no estimate for plan {args.plan}; cloud up reads the provider's price")
-    rates = dict.fromkeys(money.REGIONS, price)
-    reserve = money.reservation(priced(machines, rates)) + money.reservation(
-        priced(money.fallback_layout(args.validators, args.plan), rates) or [])
-    print(describe(machines, price, spent, cap, "estimate from the plan document, not the provider", reserve))
+    for machine in [*machines, *(fallback or [])]:
+        if machine["plan"] not in PLAN_DOCUMENT_PRICES:
+            raise RigError(f"no estimate for plan {machine['plan']}; cloud up reads the provider's price")
+        machine["price"] = PLAN_DOCUMENT_PRICES[machine["plan"]]
+    reserve = money.reservation(machines) + money.reservation(fallback or [])
+    print(describe(machines, placement, spent, cap, "estimate from the plan document, not the provider",
+                   reserve))
     if spent + reserve > cap:
         raise RigError("at that estimate the run would pass the cap; cloud up would refuse it")
     if not book.path.exists():
@@ -638,6 +658,9 @@ def rent(args, home, client, book, run, layouts, os_id, limit, sleep=time.sleep)
         return create_machines(home, client, book, run, full, os_id)
     except vultr.Refused as error:
         say(f"the provider refused a machine at {args.validators} validators: {error}")
+        if INSTANCE_LIMIT_TEXT in str(error).lower():
+            raise RigError("the account has reached its machine limit, which a smaller layout cannot "
+                           "get round; no fallback is tried") from None
     made = {entry["id"] for entry in run.get("creates") or [] if isinstance(entry.get("id"), str)}
     if not clear_and_verify(client, sleep=sleep) or still_present(client, made):
         raise RigError("the provider refused the layout and the clean-up is not confirmed for every machine")
@@ -677,8 +700,9 @@ def reconcile(home, book):
 
 
 def priced(machines, rates):
+    """Give each machine its own plan's rate in its own region."""
     for machine in machines or []:
-        machine["price"] = rates[machine["region"]]
+        machine["price"] = rates[machine["plan"]][machine["region"]]
     return machines
 
 
@@ -735,13 +759,19 @@ def _up(args, home, client, systemd, sleep, prepare, key):
     if systemd.pending() or [r for r in home.run_ids() if not home.read_run(r).get("clean")]:
         raise RigError("an earlier run is not verified clean or its watchdog is pending; "
                        "run cloud sweep first")
-    full = money.machine_layout(args.validators, args.plan)
-    fallback = money.fallback_layout(args.validators, args.plan)
-    rates, basis = client.plan_rates(args.plan, sorted(money.REGIONS))  # from the provider only
+    full, placement, fallback = layouts_for(args)
+    # The account's own ceiling: counted from the full listing before anything is created.
+    held = len(client.inventory())
+    if held + len(full) > args.max_account_machines:
+        raise RigError(f"the account holds {held} machines and this run needs {len(full)}; that passes "
+                       f"the account's ceiling of {args.max_account_machines}. Nothing was created")
+    rates, basis = {}, ""
+    for plan_id in sorted({machine["plan"] for machine in [*full, *(fallback or [])]}):
+        rates[plan_id], basis = client.plan_rates(plan_id, sorted(money.REGIONS))  # from the provider only
     layouts = (priced(full, rates), priced(fallback, rates))
     os_id = client.os_id(SYSTEM_IMAGE)
     reserve = money.reservation(full) + money.reservation(fallback or [])
-    print(describe(full, max(rates.values()), book.committed(), limit, f"from the provider; {basis}", reserve))
+    print(describe(full, placement, book.committed(), limit, f"from the provider; {basis}", reserve))
     salt = secrets.token_hex(16)
     account = {"identity": client.account_identity(), "salt": salt, "key_hash": client.key_hash(salt)}
 
@@ -751,6 +781,8 @@ def _up(args, home, client, systemd, sleep, prepare, key):
            "plan": args.plan, "requested_validators": args.validators, "operator_ip": operator,
            "rates_microusd_per_hour": rates, "price_basis": basis, "account": account,
            "creates": [], "clean": False}
+    if placement:
+        run.update(layout="packed", placement=placement, layout_note=money.PACKED_NOTE)
     folder = home.run_dir(run["run_id"])
     folder.mkdir(parents=True, mode=0o700)
     home.write_run(run)
@@ -765,7 +797,7 @@ def _up(args, home, client, systemd, sleep, prepare, key):
         run["ssh_key"] = client.create_ssh_key(f"perf-rig-run-{run['run_id']}", public_key)
         home.write_run(run)
         run["machines"] = rent(args, home, client, book, run, layouts, os_id, limit, sleep)
-        run["validators"] = sum(1 for machine in run["machines"] if machine["role"] == "validator")
+        run["validators"] = len(money.validator_nodes(run))
         home.write_run(run)
         say(f"{len(run['machines'])} machines requested; waiting for addresses")
         wait_for_addresses(client, run, sleep)

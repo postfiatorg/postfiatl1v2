@@ -23,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import ledger as money
 from . import machine as machine_facts
 from . import network, series, timeline, vultr, wallets
 from .network import REPO, RigError, Layout, safe_env
@@ -129,9 +130,23 @@ def failure_text(stderr, stdout="", lines=8):
                       for line in kept[-lines:])
 
 
-def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs"):
+def slice_name(validator):
+    """The control group that holds one validator's three services. No dash: in a slice
+    name a dash would nest it under another slice."""
+    return "perfrig" + validator.replace("-", "") + ".slice"
+
+
+def slice_file(node):
+    """A slice that holds a packed validator to its own cores and its memory limit."""
+    cores = node["cores"]
+    return (f"[Unit]\nDescription=perf-rig {node['name']}\n\n[Slice]\n"
+            f"AllowedCPUs={cores[0]}-{cores[-1]}\nMemoryMax={node['memory_max']}\n")
+
+
+def unit(name, command, env=None, cwd=None, log_dir=f"{REMOTE}/net/logs", slice_unit=None):
     """Shell text that starts one service as a transient unit named perf-rig-…"""
     parts = ["systemd-run", "--quiet", "--collect", f"--unit=perf-rig-{name}",
+             *([f"--slice={slice_unit}"] if slice_unit else []),
              "--property=LimitNOFILE=65536",
              f"--property=StandardOutput=append:{log_dir}/{name}.stdout.log",
              f"--property=StandardError=append:{log_dir}/{name}.stderr.log"]
@@ -175,19 +190,34 @@ def wait_unit(name, path=None, seconds=600, log_dir=f"{REMOTE}/net/logs"):
 
 def overlay_plan(machines):
     """A private overlay address for each machine of the run, by its place in the run."""
-    if len(machines) > 250:
+    if len(machines) > 100:
         raise RigError("too many machines for the overlay network")
     return {machine["name"]: f"{OVERLAY_NET}.{index + 1}" for index, machine in enumerate(machines)}
 
 
+def validator_overlay_plan(placement):
+    """In the packed layout each validator has an overlay address of its own on its host."""
+    if len(placement) > 100:
+        raise RigError("too many validators for the overlay network")
+    return {entry["name"]: f"{OVERLAY_NET}.{index + 101}" for index, entry in enumerate(placement)}
+
+
+def overlay_addresses(machine, run):
+    """Every overlay address that lives on one machine: its own, then its validators'."""
+    own = [entry["overlay"] for entry in run.get("placement") or [] if entry["host"] == machine["name"]]
+    return [machine["overlay"], *own]
+
+
 def overlay_config(machine, run, public_keys):
     """WireGuard settings for one machine, without its private key: every other machine
-    of the run as a peer, reached at its public address, routed by its overlay address."""
-    lines = ["[Interface]", f"Address = {ip_literal(machine['overlay'])}/24", f"ListenPort = {WG_PORT}"]
+    of the run as a peer, reached at its public address, routed by its overlay addresses."""
+    lines = ["[Interface]"]
+    lines += [f"Address = {ip_literal(address)}/24" for address in overlay_addresses(machine, run)]
+    lines.append(f"ListenPort = {WG_PORT}")
     for peer in run["machines"]:
         if peer["name"] != machine["name"]:
-            lines += ["", "[Peer]", f"PublicKey = {public_keys[peer['name']]}",
-                      f"AllowedIPs = {ip_literal(peer['overlay'])}/32",
+            routed = ", ".join(f"{ip_literal(address)}/32" for address in overlay_addresses(peer, run))
+            lines += ["", "[Peer]", f"PublicKey = {public_keys[peer['name']]}", f"AllowedIPs = {routed}",
                       f"Endpoint = {ip_literal(peer['address'])}:{WG_PORT}", "PersistentKeepalive = 25"]
     return "\n".join(lines) + "\n"
 
@@ -201,6 +231,9 @@ def ensure_overlay(home, run, ssh):
     plan = overlay_plan(machines)
     for m in machines:
         m["overlay"] = plan[m["name"]]
+    own = validator_overlay_plan(run.get("placement") or [])
+    for entry in run.get("placement") or []:
+        entry["overlay"] = own[entry["name"]]
     each(machines, lambda m: ssh.run(m["address"], firewall_script(m, run)))
     key = f"/etc/wireguard/{WG_INTERFACE}.key"
     install = ("export DEBIAN_FRONTEND=noninteractive\n"
@@ -228,7 +261,8 @@ def ensure_overlay(home, run, ssh):
     each(machines, bring_up)
 
     def reach_all(m):
-        others = " ".join(q(peer["overlay"]) for peer in machines if peer["name"] != m["name"])
+        others = " ".join(q(address) for peer in machines if peer["name"] != m["name"]
+                          for address in overlay_addresses(peer, run))
         ssh.run(m["address"],
                 f"for peer in {others}; do\n  ok=0\n  for attempt in 1 2 3 4 5; do\n"
                 "    ping -c 1 -W 3 $peer >/dev/null 2>&1 && ok=1 && break\n  done\n"
@@ -236,7 +270,9 @@ def ensure_overlay(home, run, ssh):
     each(machines, reach_all)
     run["overlay"] = {"ready": True, "kind": "WireGuard full mesh", "network": f"{OVERLAY_NET}.0/24",
                       "interface": WG_INTERFACE, "port": WG_PORT,
-                      "addresses": {m["name"]: m["overlay"] for m in machines}}
+                      "addresses": {m["name"]: m["overlay"] for m in machines},
+                      "validator_addresses": {entry["name"]: entry["overlay"]
+                                              for entry in run.get("placement") or []}}
     run["round_trips_ms"] = {"direct": round_trips(ssh, run, "address"),
                              "overlay": round_trips(ssh, run, "overlay")}
     home.write_run(run)
@@ -284,7 +320,7 @@ def firewall_script(machine, run):
     UDP port from the run's machines only. A validator's peer port from the validators'
     overlay addresses; its RPC port from the proxy host's overlay address and its own.
     Nothing else comes in."""
-    validators = by_role(run, "validator")
+    validators = money.validator_nodes(run)
     lines = ["ufw --force reset >/dev/null", "ufw default deny incoming >/dev/null",
              "ufw default allow outgoing >/dev/null"]
 
@@ -295,12 +331,14 @@ def firewall_script(machine, run):
         allow(other["address"], 22)
         if other["name"] != machine["name"]:
             allow(other["address"], WG_PORT, "udp")
-    if machine["role"] == "validator" and "overlay" in machine:
-        index = validators.index(machine)
-        for peer in validators:
-            allow(peer["overlay"], P2P_BASE + 2 * index)
-        allow(by_role(run, "proxy")[0]["overlay"], RPC_BASE + index)
-        allow(machine["overlay"], RPC_BASE + index)
+    if "overlay" in machine:
+        for index, node in enumerate(validators):
+            if node["host"] != machine["name"]:
+                continue
+            for peer in validators:
+                allow(peer["overlay"], P2P_BASE + 2 * index)
+            allow(by_role(run, "proxy")[0]["overlay"], RPC_BASE + index)
+            allow(node["overlay"], RPC_BASE + index)
     lines += ["ufw --force enable >/dev/null", f"mkdir -p -m 700 {REMOTE}/builds {REMOTE}/results"]
     return "\n".join(lines) + "\n"
 
@@ -352,7 +390,7 @@ def round_trips(ssh, run, field="address"):
     """Average ping time between the first validator of every pair of regions, over the
     public addresses (`address`) or over the overlay (`overlay`)."""
     first = {}
-    for m in by_role(run, "validator"):
+    for m in money.validator_nodes(run):
         first.setdefault(m["region"], m)
     table = {}
     for region, source in first.items():
@@ -381,8 +419,9 @@ class Deployment:
         self.digest = machine_facts.sha256(self.tools.node)
         self.remote_node = f"{REMOTE}/builds/{self.digest}/postfiat-node"
         self.layout = Layout(f"{REMOTE}/net", self.remote_node)
-        self.validators = by_role(run, "validator")
+        self.validators = money.validator_nodes(run)
         self.names = [m["name"] for m in self.validators]
+        self.hosts = {m["host"]: m["address"] for m in self.validators}  # machine name -> public address
         self.proxy = by_role(run, "proxy")[0]
         self.clients = {m["name"]: m for m in by_role(run, "client")}
         # Unique within the rental: a second build never meets the first one's chain or folders.
@@ -403,6 +442,7 @@ class Deployment:
             self.stage, self.tools, self.chain_id, [m["overlay"] for m in self.validators],
             P2P_BASE, RPC_BASE)
         say(f"chain {self.chain_id}; build {self.digest[:12]}; installing on {len(self.validators)} validators")
+        each(sorted(self.hosts), self.install_host)
         each(self.validators, self.install_validator)
         proposer = self.chain["fastpay_proposer"]
         others = [m for m in self.validators if m["name"] != proposer]
@@ -419,20 +459,35 @@ class Deployment:
         self.start_proxy()
         self.fund()
 
-    def install_validator(self, m):
-        name, address, layout = m["name"], m["address"], self.layout
+    def slice_of(self, node):
+        return slice_name(node["name"]) if node.get("cores") else None
+
+    def install_host(self, host):
+        """Once per machine: stop what ran before, lay down the build and the chain's public
+        files, and, in the packed layout, the slice that holds each validator to its cores."""
+        address, layout = self.hosts[host], self.layout
         folder = f"{REMOTE}/builds/{self.digest}"
         self.ssh.run(address, STOP_UNITS + f"rm -rf {REMOTE}/net\n"
-                     f"mkdir -p -m 700 {REMOTE}/net/private/keys {q(f'{REMOTE}/net/logs/{name}')} "
-                     f"{q(str(layout.signer_dir(name)))} {q(folder)}\n")
+                     f"mkdir -p -m 700 {REMOTE}/net/private/keys {REMOTE}/net/logs {q(folder)}\n")
         if self.ssh.run(address, f"test -x {q(self.remote_node)}\n", check=False).returncode != 0:
             self.ssh.put(address, self.tools.node, self.remote_node)
             self.ssh.run(address, f"chmod 700 {q(self.remote_node)}\n")
-        private = self.stage / "private" / "keys"
         for local, remote_path in ((self.stage / "genesis.json", layout.genesis),
                                    (self.stage / "topology.json", layout.topology),
-                                   (self.stage / "faucet-public.json", layout.faucet_public),
-                                   (private / f"{name}-active.json", layout.keys(name, "active")),
+                                   (self.stage / "faucet-public.json", layout.faucet_public)):
+            self.ssh.put(address, local, remote_path)
+        packed = [node for node in self.validators if node["host"] == host and node.get("cores")]
+        if packed:
+            script = "".join(f"printf '%s' {q(slice_file(node))} > "
+                             f"{q('/etc/systemd/system/' + slice_name(node['name']))}\n" for node in packed)
+            self.ssh.run(address, script + "systemctl daemon-reload\n")
+
+    def install_validator(self, m):
+        name, address, layout = m["name"], m["address"], self.layout
+        self.ssh.run(address, f"mkdir -p -m 700 {q(f'{REMOTE}/net/logs/{name}')} "
+                     f"{q(str(layout.signer_dir(name)))}\n")
+        private = self.stage / "private" / "keys"
+        for local, remote_path in ((private / f"{name}-active.json", layout.keys(name, "active")),
                                    (private / f"{name}-link.json", layout.keys(name, "link"))):
             self.ssh.put(address, local, remote_path)
         first_use = shlex.join(network.signer_command(layout, name, self.chain, 0, True))
@@ -448,14 +503,16 @@ class Deployment:
                          f"test -e {q(str(guard))} || {{ tail -n 8 "
                          f"{q(f'{REMOTE}/net/logs/{name}-signer-first-use.log')} >&2; exit 1; }}\n", 1)
                      + f"kill $first\nwait $first 2>/dev/null || true\nrm -f {q(str(layout.socket(name)))}\n"
-                     + unit(f"{name}-signer", network.signer_command(layout, name, self.chain, 0)) + "\n"
+                     + unit(f"{name}-signer", network.signer_command(layout, name, self.chain, 0),
+                            slice_unit=self.slice_of(m)) + "\n"
                      + wait_unit(f"{name}-signer", layout.socket(name), 60))
 
     def start_validator(self, m):
         name = m["name"]
         self.ssh.run(m["address"], unit(
             name, network.validator_command(self.layout, name, m["overlay"], self.timers),
-            network.validator_env(self.layout, name, self.extra_validator_env)) + "\n"
+            network.validator_env(self.layout, name, self.extra_validator_env),
+            slice_unit=self.slice_of(m)) + "\n"
             + wait_unit(name, self.layout.ready(name, "transport-validator")))
 
     def start_rpc(self, m):
@@ -463,7 +520,7 @@ class Deployment:
         port = RPC_BASE + self.names.index(name)
         self.ssh.run(m["address"], unit(
             f"{name}-rpc", network.rpc_command(self.layout, name, m["overlay"], port),
-            network.rpc_env(self.extra_validator_env)) + "\n"
+            network.rpc_env(self.extra_validator_env), slice_unit=self.slice_of(m)) + "\n"
             + wait_unit(f"{name}-rpc", self.layout.ready(name, "rpc")))
 
     def start_proxy(self):
@@ -547,14 +604,17 @@ class Deployment:
         data = result / "validator-data-raw"
         shutil.rmtree(data, ignore_errors=True)
 
-        def fetch(m):
-            self.ssh.get(m["address"], f"{REMOTE}/net/logs", raw / m["name"])
+        def fetch_logs(host):
+            self.ssh.get(self.hosts[host], f"{REMOTE}/net/logs", raw / host)
+
+        def fetch_events(m):
             # The validator loop's own event file lives beside its store.
             self.ssh.get(m["address"], f"{REMOTE}/net/data/{m['name']}/validator-loop/events.jsonl",
                          data / m["name"] / "validator-loop" / "events.jsonl")
-        each(self.validators, fetch)
-        for m in self.validators:
-            shutil.copytree(raw / m["name"], flat, dirs_exist_ok=True)
+        each(sorted(self.hosts), fetch_logs)
+        each(self.validators, fetch_events)
+        for host in self.hosts:
+            shutil.copytree(raw / host, flat, dirs_exist_ok=True)
         shutil.rmtree(raw)
         collected = timeline.collect_logs(flat, self.names, result / "validator-logs", data=data)
         shutil.rmtree(flat)
@@ -670,6 +730,15 @@ def run_builds(args, home, run, client):
                          "proxy_env": {**network.PROXY_ENV, **deployment.extra_proxy_env}},
             "client_route": "each client reaches the proxy through an SSH forwarded port",
             "overlay": run.get("overlay"),
+            "layout": run.get("layout", "one machine for each validator"),
+            "layout_note": run.get("layout_note"),
+            "hosts": {m["name"]: {"plan": m["plan"], "region": m["region"],
+                                  "validators": [n["name"] for n in deployment.validators
+                                                 if n["host"] == m["name"]]}
+                      for m in run["machines"] if m["role"] in ("host", "validator")},
+            "validator_limits": {n["name"]: {"host": n["host"], "cores": n["cores"],
+                                             "memory_max": n["memory_max"]}
+                                 for n in deployment.validators},
             "round_trips_ms": run.get("round_trips_ms", {}),
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
                        "nudge_delay_ms": args.nudge_delay_ms},

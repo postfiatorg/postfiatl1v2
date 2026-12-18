@@ -87,6 +87,12 @@ def argument_parser():
     def add_layout_arguments(action):
         action.add_argument("--validators", type=int, default=25)
         action.add_argument("--plan", default=ledger.DEFAULT_PLAN)
+        action.add_argument("--packed", action="store_true",
+                            help="one large machine per region holding that region's validators, each "
+                                 "pinned to two cores; 25 validators then need nine machines")
+        action.add_argument("--max-account-machines", type=positive,
+                            default=ledger.DEFAULT_ACCOUNT_MACHINES,
+                            help="the account's ceiling on machines; cloud up refuses a run that would pass it")
         action.add_argument("--cap", type=float,
                             help="a lower spending cap in dollars; it cannot raise the 150 dollar cap")
 

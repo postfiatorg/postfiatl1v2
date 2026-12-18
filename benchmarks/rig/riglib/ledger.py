@@ -25,6 +25,17 @@ CLEANUP_SECONDS = 30 * 60
 EXPECTED_RUN_HOURS = 2
 FALLBACK_VALIDATORS = 13
 DEFAULT_PLAN = "vc2-4c-8gb"
+# Packed layout: several validators on one large machine in each region, each
+# held to two cores and four gigabytes, to stand for the live validators' machines.
+HOST_PLAN = "vhp-12c-24gb-amd"
+HOST_CORES = 12
+CORES_PER_VALIDATOR = 2
+MEMORY_PER_VALIDATOR = "4G"
+DEFAULT_ACCOUNT_MACHINES = 30
+PACKED_NOTE = ("Packed layout: the validators of one region run on one machine. Each has its own two "
+               "cores and a memory limit, and its own overlay address, store, keys, logs and signer. "
+               "Validators on one machine share one disk, and there is no network distance between "
+               "validators of the same region.")
 REGIONS = {"ewr": "New Jersey", "sea": "Seattle", "lhr": "London", "fra": "Frankfurt",
            "sgp": "Singapore", "nrt": "Tokyo"}
 PROXY_REGION = "fra"
@@ -76,6 +87,47 @@ def cost(machine_count, price, seconds):
 def fallback_layout(count, plan):
     """The layout the rig rents if the provider refuses the full one, or None."""
     return machine_layout(FALLBACK_VALIDATORS, plan) if count > FALLBACK_VALIDATORS else None
+
+
+def packed_layout(count, small_plan=DEFAULT_PLAN):
+    """Machines and placement for the packed layout: one host per region that has a
+    validator, then the proxy host and the two clients on the small plan.
+
+    Returns (machines, placement). A placement entry names a validator, its host,
+    its place on that host and its two cores: the validator in place i has cores
+    2i and 2i+1, so no two validators on a host share a core.
+    """
+    spread = region_spread(count)
+    per_host = HOST_CORES // CORES_PER_VALIDATOR
+    machines, placement, slots = [], [], {}
+    for region in REGIONS:
+        if region in spread:
+            machines.append({"role": "host", "name": f"host-{region}", "region": region, "plan": HOST_PLAN})
+    for index, region in enumerate(spread):
+        slot = slots.get(region, 0)
+        slots[region] = slot + 1
+        if slot >= per_host:
+            raise RigError(f"more than {per_host} validators would share the host in {region}")
+        first = slot * CORES_PER_VALIDATOR
+        placement.append({"name": f"validator-{index}", "host": f"host-{region}", "region": region,
+                          "slot": slot, "cores": list(range(first, first + CORES_PER_VALIDATOR)),
+                          "memory_max": MEMORY_PER_VALIDATOR})
+    machines.append({"role": "proxy", "name": "proxy", "region": PROXY_REGION, "plan": small_plan})
+    machines.append({"role": "client", "name": "client-near", "region": PROXY_REGION, "plan": small_plan})
+    machines.append({"role": "client", "name": "client-far", "region": DISTANT_REGION, "plan": small_plan})
+    return machines, placement
+
+
+def validator_nodes(run):
+    """Every validator of a run with what is needed to reach and place it: its name, the
+    public address of the machine it runs on, its own overlay address, and its place
+    there. In the usual layout a validator is a machine; packed, several share a host."""
+    machines = {machine["name"]: machine for machine in run["machines"]}
+    if run.get("placement"):
+        return [{**entry, "address": machines[entry["host"]].get("address")} for entry in run["placement"]]
+    return [{"name": m["name"], "host": m["name"], "region": m["region"], "slot": 0, "cores": None,
+             "memory_max": None, "address": m.get("address"), "overlay": m.get("overlay")}
+            for m in run["machines"] if m["role"] == "validator"]
 
 
 def reservation(machines):

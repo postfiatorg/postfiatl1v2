@@ -62,6 +62,7 @@ class FakeProvider:
     def __init__(self, instances=(), **options):
         self.instances = {i.get("id", f"no-id-{n}"): i for n, i in enumerate(instances)}
         self.limit = options.get("limit")            # machines the account may hold at once
+        self.limit_text = options.get("limit_text", "the region is out of stock")
         self.stuck = set(options.get("stuck", ()))   # ids that survive deletion
         self.page_size = options.get("page_size", 500)
         self.cyclic = options.get("cyclic", False)
@@ -69,7 +70,7 @@ class FakeProvider:
         self.untagged_create = options.get("untagged_create", False)
         self.broken_listing_after = options.get("broken_listing_after")  # unfiltered listings allowed
         self.before = options.get("before")          # hook(method, path) ahead of every request
-        self.prices = {"vc2-4c-8gb": 0.055, "vc2-2c-4gb": 0.027}
+        self.prices = {"vc2-4c-8gb": 0.055, "vc2-2c-4gb": 0.027, "vhp-12c-24gb-amd": 0.197}
         self.region_prices = options.get("region_prices")  # {region: hourly} where a price differs
         self.locations = options.get("locations", ["ewr", "sea", "lhr", "fra", "sgp", "nrt", "sao"])
         self.account = {"name": "Test Account", "email": "ops@example.org"}
@@ -95,7 +96,7 @@ class FakeProvider:
             return (200, {"instance": found}) if found else (404, {"error": "not found"})
         if method == "POST" and path == "/instances":
             if self.limit is not None and len(self.instances) >= self.limit:
-                return 400, {"error": "instance limit reached\nfor key " + KEY}
+                return 400, {"error": self.limit_text + "\nfor key " + KEY}
             self.created += 1
             made = {"id": f"new-{self.created}", "label": body["label"], "tags": list(body["tags"]),
                     "status": "active", "main_ip": f"198.51.100.{self.created % 250 + 1}",
@@ -188,7 +189,8 @@ class CloudCase(unittest.TestCase):
 
     def args(self, **values):
         return argparse.Namespace(**{"cap": None, "validators": 25, "plan": ledger.DEFAULT_PLAN,
-                                     "operator_ip": "203.0.113.5", "watchdog": False, "run": None, **values})
+                                     "operator_ip": "203.0.113.5", "watchdog": False, "run": None,
+                                     "packed": False, "max_account_machines": 1000, **values})
 
     def client(self, provider):
         return vultr.Vultr(KEY, provider)
@@ -986,7 +988,8 @@ class Binding(CloudCase):
         run = self.rented(provider, validators=6)
         book = ledger.Ledger(self.home.path).load()
         self.assertEqual(run["rates_microusd_per_hour"],
-                         {"ewr": 55_000, "fra": 55_000, "lhr": 55_000, "nrt": 80_000, "sea": 55_000, "sgp": 70_000})
+                         {"vc2-4c-8gb": {"ewr": 55_000, "fra": 55_000, "lhr": 55_000, "nrt": 80_000,
+                                         "sea": 55_000, "sgp": 70_000}})
         by_label = {m["label"].split("6v-")[1]: m["price"] for m in book["machines"]}
         self.assertEqual((by_label["validator-5"], by_label["validator-0"], by_label["client-far"]),
                          (80_000, 55_000, 70_000))
@@ -1090,6 +1093,161 @@ class Binding(CloudCase):
         self.assertIn("BEFORE ANY MACHINE WAS ASKED FOR", self.text.getvalue())
         run_id, = self.home.run_ids()
         self.assertEqual(self.home.read_run(run_id)["cleanup_pending"], ["watchdog timer"])  # kept, to retry
+
+
+class Packed(CloudCase):
+    """Several validators on one large machine in each region."""
+
+    def test_25_validators_fit_on_nine_machines_with_their_own_cores(self):
+        machines, placement = ledger.packed_layout(25)
+        self.assertEqual(len(machines), 9)
+        hosts = [m for m in machines if m["role"] == "host"]
+        self.assertEqual([(m["name"], m["plan"]) for m in hosts],
+                         [(f"host-{r}", "vhp-12c-24gb-amd") for r in ("ewr", "sea", "lhr", "fra", "sgp", "nrt")])
+        self.assertEqual([(m["name"], m["region"], m["plan"]) for m in machines[6:]],
+                         [("proxy", "fra", "vc2-4c-8gb"), ("client-near", "fra", "vc2-4c-8gb"),
+                          ("client-far", "sgp", "vc2-4c-8gb")])
+        per_host = {}
+        for entry in placement:
+            per_host.setdefault(entry["host"], []).append(entry)
+        self.assertEqual([len(per_host[m["name"]]) for m in hosts], [5, 4, 4, 4, 4, 4])
+        self.assertEqual([entry["name"] for entry in per_host["host-ewr"]],
+                         ["validator-0", "validator-6", "validator-12", "validator-18", "validator-24"])
+        self.assertEqual(placement[18], {"name": "validator-18", "host": "host-ewr", "region": "ewr", "slot": 3,
+                                         "cores": [6, 7], "memory_max": "4G"})
+
+    def test_no_two_validators_on_a_host_share_a_core(self):
+        for count in (25, 13, 6):
+            machines, placement = ledger.packed_layout(count)
+            self.assertEqual(len(placement), count)
+            self.assertEqual([entry["name"] for entry in placement], network.validator_ids(count))
+            for host in {entry["host"] for entry in placement}:
+                cores = [core for entry in placement if entry["host"] == host for core in entry["cores"]]
+                self.assertEqual(len(cores), len(set(cores)), (count, host))
+                self.assertLess(max(cores), ledger.HOST_CORES)
+                self.assertTrue(all(len(e["cores"]) == 2 for e in placement if e["host"] == host))
+            self.assertEqual(len(machines), min(count, 6) + 3)
+            spread = ledger.region_spread(count)
+            self.assertEqual([entry["region"] for entry in placement], spread)   # the same regions as unpacked
+
+    def test_cost_uses_each_machines_own_plan(self):
+        self.ledger()
+        provider = FakeProvider()
+        self.assertEqual(self.up(provider, packed=True), 0)
+        self.assertEqual(len(provider.instances), 9)
+        book = ledger.Ledger(self.home.path).load()
+        prices = sorted(m["price"] for m in book["machines"])
+        self.assertEqual(prices, [55_000] * 3 + [197_000] * 6)
+        hourly = 6 * 197_000 + 3 * 55_000
+        self.assertEqual(book["runs"][0]["reserved"], hourly * 6)            # six started hours, no fallback
+        plans = sorted((made["plan"], made["region"]) for made in provider.instances.values())
+        self.assertEqual(plans.count(("vhp-12c-24gb-amd", "sgp")), 1)
+        self.assertEqual(plans.count(("vc2-4c-8gb", "fra")), 2)
+        run = self.home.current()
+        self.assertEqual((run["layout"], run["validators"], len(run["placement"])), ("packed", 25, 25))
+        self.assertIn("share one disk", run["layout_note"])
+        self.assertIn("no network distance", run["layout_note"])
+        self.assertEqual(set(run["rates_microusd_per_hour"]), {"vc2-4c-8gb", "vhp-12c-24gb-amd"})
+
+    def test_the_unpacked_layout_is_unchanged(self):
+        self.ledger()
+        provider = FakeProvider()
+        self.assertEqual(self.up(provider, validators=6), 0)
+        run = self.home.current()
+        self.assertNotIn("placement", run)
+        self.assertEqual(len(run["machines"]), 9)
+        nodes = ledger.validator_nodes(run)
+        self.assertEqual([(n["name"], n["host"], n["cores"]) for n in nodes],
+                         [(f"validator-{i}", f"validator-{i}", None) for i in range(6)])
+
+    def packed_run(self, count=25):
+        machines, placement = ledger.packed_layout(count)
+        for index, machine in enumerate(machines):
+            machine["address"] = f"198.51.100.{index + 10}"
+            machine["overlay"] = remote.overlay_plan(machines)[machine["name"]]
+        own = remote.validator_overlay_plan(placement)
+        for entry in placement:
+            entry["overlay"] = own[entry["name"]]
+        return {"run_id": RUN, "operator_ip": "203.0.113.5", "machines": machines, "placement": placement}
+
+    def test_each_packed_validator_has_its_own_overlay_address_on_its_host(self):
+        run = self.packed_run()
+        nodes = ledger.validator_nodes(run)
+        self.assertEqual(len({n["overlay"] for n in nodes}), 25)
+        self.assertEqual((nodes[0]["overlay"], nodes[24]["overlay"]), ("10.213.77.101", "10.213.77.125"))
+        self.assertEqual(nodes[6]["address"], "198.51.100.10")                # SSH goes to its host
+        keys = {m["name"]: f"key-{m['name']}" for m in run["machines"]}
+        host, other = run["machines"][0], run["machines"][1]
+        config = remote.overlay_config(host, run, keys)
+        for address in ("10.213.77.1", "10.213.77.101", "10.213.77.107", "10.213.77.125"):
+            self.assertIn(f"Address = {address}/24", config)                  # its own and its validators'
+        peer = config[config.index("PublicKey = key-host-sea"):].split("[Peer]")[0]
+        self.assertIn("AllowedIPs = 10.213.77.2/32, 10.213.77.102/32, 10.213.77.108/32", peer)
+        self.assertEqual(remote.overlay_addresses(other, run)[:2], ["10.213.77.2", "10.213.77.102"])
+
+    def test_a_host_opens_each_of_its_validators_ports_to_the_overlay_only(self):
+        run = self.packed_run()
+        rules = [line for line in remote.firewall_script(run["machines"][0], run).splitlines()
+                 if "allow proto tcp" in line and not line.endswith("port 22 >/dev/null")]
+        ports = sorted({int(line.split("port ")[1].split()[0]) for line in rules})
+        mine = [0, 6, 12, 18, 24]
+        self.assertEqual(ports, sorted([remote.P2P_BASE + 2 * i for i in mine] + [remote.RPC_BASE + i for i in mine]))
+        self.assertTrue(all(line.split()[5].startswith("10.213.77.") for line in rules))
+        peer_rules = [line for line in rules if f"port {remote.P2P_BASE + 12} " in line]
+        self.assertEqual(len(peer_rules), 25)
+        proxy_rules = remote.firewall_script(run["machines"][6], run)
+        self.assertNotIn(str(remote.P2P_BASE), proxy_rules)
+
+    def test_a_packed_validators_services_run_in_its_own_slice(self):
+        run = self.packed_run()
+        node = ledger.validator_nodes(run)[18]
+        self.assertEqual(remote.slice_name("validator-18"), "perfrigvalidator18.slice")
+        self.assertNotIn("-", remote.slice_name("validator-18").removesuffix(".slice"))
+        self.assertEqual(remote.slice_file(node).split("[Slice]")[1].strip(), "AllowedCPUs=6-7\nMemoryMax=4G")
+        deployment = remote.Deployment.__new__(remote.Deployment)
+        deployment.layout = network.Layout("/opt/perf-rig/net", "/n")
+        deployment.validators = ledger.validator_nodes(run)
+        deployment.names = [n["name"] for n in deployment.validators]
+        deployment.timers, deployment.extra_validator_env = {}, {}
+        scripts = []
+        deployment.ssh = mock.Mock(run=lambda address, script, **k: scripts.append((address, script)))
+        deployment.start_validator(node)
+        deployment.start_rpc(node)
+        for address, script in scripts:
+            self.assertEqual(address, "198.51.100.10")
+            self.assertIn("--slice=perfrigvalidator18.slice", script)
+            self.assertIn("--bind-host 10.213.77.119", script)
+        self.assertIn(f"--port {remote.RPC_BASE + 18}", scripts[1][1])
+        plain = remote.unit("validator-0", ["/n", "x"])
+        self.assertNotIn("--slice", plain)                                   # unpacked: no limits
+
+    def test_the_account_ceiling_is_checked_before_anything_is_created(self):
+        self.ledger()
+        provider = FakeProvider([theirs(f"other-{n}", []) for n in range(22)])
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider, packed=True, max_account_machines=30)       # 22 held + 9 wanted
+        self.assertIn("holds 22 machines and this run needs 9", str(refusal.exception))
+        self.assertEqual(provider.count("POST", "/instances"), 0)
+        self.assertEqual(provider.count("POST", "/ssh-keys"), 0)
+        self.assertEqual(self.systemd.timers, {})
+        self.assertEqual(ledger.Ledger(self.home.path).load()["runs"], [])
+        provider.instances.pop("id-other-0")                              # 21 held + 9 wanted fits
+        self.assertEqual(self.up(provider, packed=True, max_account_machines=30), 0)
+        self.assertEqual(cli.argument_parser().parse_args(
+            ["cloud", "up", "--operator-ip", "203.0.113.5"]).max_account_machines, 30)
+
+    def test_the_instance_limit_refusal_tries_no_fallback(self):
+        book = self.ledger()
+        provider = FakeProvider(limit=5, limit_text="You have reached the maximum number of active instances "
+                                                    "for this account")
+        with self.assertRaises(RigError) as refusal:
+            self.up(provider)                                             # 25 validators, unpacked
+        self.assertIn("machine limit", str(refusal.exception))
+        self.assertNotIn("FALLING BACK", self.text.getvalue())
+        self.assertEqual(provider.created, 5)                             # nothing of a 13-validator attempt
+        self.assertEqual(provider.instances, {})                          # swept
+        self.assertTrue(book.load()["runs"][0]["settled"])
+        self.assertEqual(len(self.systemd.stopped), 1)
 
 
 class Watchdog(CloudCase):
