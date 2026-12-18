@@ -48,6 +48,12 @@ async function main() {
     '-keyout', '-', '-out', '-'], { stdio: ['ignore', 'pipe', 'ignore'] });
   const credentials = { cert: pem, key: pem, ca: pem };
   const codes = [];
+  const expected = [];
+  const logged = [];
+  const originalLog = console.log;
+  const previous = process.env.FASTPAY_TRAFFIC_LOG;
+  delete process.env.FASTPAY_TRAFFIC_LOG;
+  console.log = line => logged.push(JSON.parse(line));
   let miss = true;
   const server = tls.createServer({ ...credentials, requestCert: true, rejectUnauthorized: true }, socket => {
     assert(socket.authorized);
@@ -60,20 +66,29 @@ async function main() {
       const code = Number(body.uint(2));
       codes.push(code);
       assert(buf.equals(encodeFrame(body.uint(1), code, 'v0', code === 1 ? signed : cert)));
+      const upload = buf.length;
       buf = Buffer.alloc(0);
       const vote = Buffer.concat([field(1, 'v0'), field(2, raw(votes[0].signature_hex))]);
       const result = code === 1 ? field(4, vote) : code === 2 && miss ? field(2, 3) : field(5, responseBody(acks[0]));
       const response = Buffer.concat([field(1, body.uint(1)), result]);
       const header = Buffer.from([2, 0, 0, 0, 0]);
       header.writeUInt32BE(response.length, 1);
+      expected.push([upload, header.length + response.length]);
       socket.write(header.subarray(0, 2));
       setImmediate(() => socket.write(Buffer.concat([header.subarray(2), response])));
     });
   });
-  const legacy = net.createServer(socket => socket.once('data', line => {
-    const request = JSON.parse(line);
-    socket.end(JSON.stringify({ id: request.id, ok: true, result: votes[1] }) + '\n');
-  }));
+  const legacy = net.createServer(socket => {
+    let line = '';
+    socket.on('data', chunk => {
+      line += chunk;
+      if (!line.endsWith('\n')) return;
+      const request = JSON.parse(line);
+      const response = JSON.stringify({ id: request.id, ok: true, result: votes[1] }) + '\n';
+      expected.push([Buffer.byteLength(line), Buffer.byteLength(response)]);
+      socket.end(response);
+    });
+  });
   for (const listener of [server, legacy]) {
     listener.listen(0, '127.0.0.1');
     await once(listener, 'listening');
@@ -94,14 +109,24 @@ async function main() {
     await assert.rejects(untrusted.request({ method: 'owned_sign_v3', params: { validator_id: 'v0',
       order_json: JSON.stringify(signed) } }, 2000));
     untrusted.close();
+    assert.deepEqual((await send('v1')).result, votes[1]);
+    assert.deepEqual(logged, []);
+    expected.length = 0;
+    process.env.FASTPAY_TRAFFIC_LOG = '1';
     assert.deepEqual((await send('v0')).result, votes[0]);
     assert.deepEqual((await send('v1')).result, votes[1]);
     assert.deepEqual((await send('v0', true)).result, acks[0]);
     miss = false;
     assert.deepEqual((await send('v0', true)).result, acks[0]);
     assert.deepEqual(codes, [1, 2, 3, 2]);
-    console.log('PASS order_not_cached, mixed_v1_v2, mutual_tls_only', sign.length, fast.length);
+    assert.deepEqual(logged.map(r => [r.upload_bytes, r.download_bytes]), expected);
+    assert.deepEqual(logged.map(r => r.code), [1, undefined, 2, 3, 2]);
+    assert(logged.every(r => r.lock_id === signed.order.recovery.lock_id && r.exchanges === 1));
+    originalLog('PASS order_not_cached, mixed_v1_v2, mutual_tls_only, traffic', sign.length, fast.length);
   } finally {
+    console.log = originalLog;
+    if (previous === undefined) delete process.env.FASTPAY_TRAFFIC_LOG;
+    else process.env.FASTPAY_TRAFFIC_LOG = previous;
     router.stopUpstreamRpc();
     legacy.close();
     server.close();
