@@ -23,6 +23,7 @@
 | [Payment Times on 17 December](feature-payments-20261217.md) | Live payment times against the targets and FastPay on six and 25 rented validators, 17 December 2026 |
 | [Payment Performance Plan](payment-performance-plan-20261217.md) | Targets, the measuring step and the two tracks of fixes for payments on 25 validators, 17 December 2026 |
 | [Payment Performance Tracker](payment-performance-tracker.md) | Where each piece of the payment performance plan stands, with results so far |
+| [Payment Performance Gate Report](payment-performance-gate-20261218.md) | The cause of slow payments on 25 validators, the measured fix and the floor of the layout, 18 December 2026 |
 | [Dated handoffs](../handoffs/index.md) | Index reviewed 2026-11-30; this directory also retains the [26 November](handoff-2026-11-26.md), [25 November](handoff-2026-11-25.md), [24 November](handoff-2026-11-24.md) and [23 November](handoff-2026-11-23.md) operating records. Use the current pages above for the latest fleet read. |
 
 ## Everything else
