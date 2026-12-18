@@ -252,3 +252,13 @@ pub(crate) use certified::trace_executions;
 pub(crate) fn forget_test_parent(path: &std::path::Path) -> io::Result<()> {
     runtime::forget(path)
 }
+
+#[cfg(test)]
+pub(crate) fn set_owned_object_order_for_test(
+    path: &std::path::Path,
+    ids: &[String],
+) -> io::Result<()> {
+    let store = postfiat_storage::NodeStore::try_new(path)?;
+    let genesis = store.read_genesis()?;
+    runtime::set_owned_object_order_for_test(&store, &genesis, ids)
+}
