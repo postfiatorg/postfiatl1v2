@@ -12,7 +12,7 @@ import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
 import { connect } from './rpc.mjs';
-import { measure } from './measure.mjs';
+import { cycle, measure } from './measure.mjs';
 import { collectVotes, fast, deposit } from './wallet.mjs';
 import { fastSteps, normalSteps, recorder } from './timing.mjs';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
@@ -463,4 +463,12 @@ test('separate nearest-rank clocks and tails exclude refused samples', () => {
   const [short] = summary(rows.slice(0, 50), {});
   assert.equal(short.clocks_ms.CERT.p95, 48);
   assert.equal(short.clocks_ms.CERT.p99, undefined);
+});
+
+test('the fastpay cycle is the whole cycle without its ordinary payments', () => {
+  assert.deepEqual(cycle('all', 2), ['normal-payment', 'normal-payment', 'into-fastpay',
+    'fast-payment', 'fast-payment', 'out-of-fastpay']);
+  assert.deepEqual(cycle('fastpay', 3), ['into-fastpay', 'fast-payment', 'fast-payment', 'fast-payment',
+    'out-of-fastpay']);
+  assert.deepEqual(cycle('fast-payment', 1), ['fast-payment']);
 });

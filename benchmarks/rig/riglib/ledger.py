@@ -58,12 +58,21 @@ def region_spread(count):
     return [regions[index % len(regions)] for index in range(count)]
 
 
-def machine_layout(count, plan):
+def proxy_region(region=None):
+    """The region of the proxy host and the near client: Frankfurt unless asked otherwise."""
+    region = region or PROXY_REGION
+    if region not in REGIONS:
+        raise RigError(f"--proxy-region must be one of {', '.join(REGIONS)}")
+    return region
+
+
+def machine_layout(count, plan, proxy=None):
     """Every machine of one run: the validators, the proxy host and the two clients."""
+    proxy = proxy_region(proxy)
     machines = [{"role": "validator", "name": f"validator-{index}", "region": region, "plan": plan}
                 for index, region in enumerate(region_spread(count))]
-    machines.append({"role": "proxy", "name": "proxy", "region": PROXY_REGION, "plan": plan})
-    machines.append({"role": "client", "name": "client-near", "region": PROXY_REGION, "plan": plan})
+    machines.append({"role": "proxy", "name": "proxy", "region": proxy, "plan": plan})
+    machines.append({"role": "client", "name": "client-near", "region": proxy, "plan": plan})
     machines.append({"role": "client", "name": "client-far", "region": DISTANT_REGION, "plan": plan})
     return machines
 
@@ -87,9 +96,9 @@ def cost(machine_count, price, seconds):
     return machine_count * price * seconds // 3600
 
 
-def fallback_layout(count, plan):
+def fallback_layout(count, plan, proxy=None):
     """The layout the rig rents if the provider refuses the full one, or None."""
-    return machine_layout(FALLBACK_VALIDATORS, plan) if count > FALLBACK_VALIDATORS else None
+    return machine_layout(FALLBACK_VALIDATORS, plan, proxy) if count > FALLBACK_VALIDATORS else None
 
 
 def packed_needs(count):
@@ -99,7 +108,7 @@ def packed_needs(count):
     return most * CORES_PER_VALIDATOR, most * 4096 + 2048
 
 
-def packed_layout(count, small_plan=DEFAULT_PLAN, host_plan=HOST_PLAN, host_cores=HOST_CORES):
+def packed_layout(count, small_plan=DEFAULT_PLAN, host_plan=HOST_PLAN, host_cores=HOST_CORES, proxy=None):
     """Machines and placement for the packed layout: one host per region that has a
     validator, then the proxy host and the two clients on the small plan.
 
@@ -107,6 +116,7 @@ def packed_layout(count, small_plan=DEFAULT_PLAN, host_plan=HOST_PLAN, host_core
     its place on that host and its two cores: the validator in place i has cores
     2i and 2i+1, so no two validators on a host share a core.
     """
+    proxy = proxy_region(proxy)
     spread = region_spread(count)
     per_host = host_cores // CORES_PER_VALIDATOR
     machines, placement, slots = [], [], {}
@@ -122,8 +132,8 @@ def packed_layout(count, small_plan=DEFAULT_PLAN, host_plan=HOST_PLAN, host_core
         placement.append({"name": f"validator-{index}", "host": f"host-{region}", "region": region,
                           "slot": slot, "cores": list(range(first, first + CORES_PER_VALIDATOR)),
                           "memory_max": MEMORY_PER_VALIDATOR})
-    machines.append({"role": "proxy", "name": "proxy", "region": PROXY_REGION, "plan": small_plan})
-    machines.append({"role": "client", "name": "client-near", "region": PROXY_REGION, "plan": small_plan})
+    machines.append({"role": "proxy", "name": "proxy", "region": proxy, "plan": small_plan})
+    machines.append({"role": "client", "name": "client-near", "region": proxy, "plan": small_plan})
     machines.append({"role": "client", "name": "client-far", "region": DISTANT_REGION, "plan": small_plan})
     return machines, placement
 

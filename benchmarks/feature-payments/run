@@ -12,7 +12,7 @@ const usage = `Usage: benchmarks/feature-payments/run (--proxy URL | --cdp-port 
   --root-1 FILE --everyday-1 FILE --root-2 FILE --everyday-2 FILE
   --source live|simulated --release NAME --commit REV --out DIR
   --max-fee-atoms N --max-total-atoms N [--dry-run] [--trace FILE] [--cert]
-  [--step all|normal-payment|into-fastpay|fast-payment|out-of-fastpay]
+  [--step all|fastpay|normal-payment|into-fastpay|fast-payment|out-of-fastpay]
   [--count 1] [--payments-per-cycle 1] [--gap-ms 1000]
   [--amount-atoms 2000] [--wrap-atoms 20000] [--machines "one machine"|separate]
 Use an exclusive test pair. Withdrawal spends wallet 2's complete FastPay PFT inventory.
@@ -39,7 +39,7 @@ function argumentsForRun() {
     release && /^[\w.-]+$/.test(release), 'Invalid measurement metadata');
   const perCycle = number('payments-per-cycle', 1);
   const count = number('count', 1);
-  check((step === 'all' || (Object.hasOwn(labels, step) && perCycle === 1)) &&
+  check((step === 'all' || step === 'fastpay' || (Object.hasOwn(labels, step) && perCycle === 1)) &&
     perCycle <= 16 && Number.isSafeInteger(count * (perCycle * 2 + 2)), 'Invalid series');
   const files = [1, 2].map(n => [v['root-' + n], v['everyday-' + n]]);
   check(files.flat().every(Boolean) && v.out, 'Both wallet pairs and --out are required');

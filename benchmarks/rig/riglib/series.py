@@ -52,12 +52,34 @@ def runner_arguments(proxy_url, pair, meta, out, extra, attempt=1):
             "--trace", str(Path(out) / trace), *extra]
 
 
-def payments_arguments(count, gap_ms, cert=False):
-    """`count` normal payments and `count` FastPay payments, one at a time."""
+SERIES = ("payments-near", "payments-far", "five-at-once", "empty-rounds")
+
+
+def chosen(text):
+    """The series named by `--series`, in the order the rig runs them; all with no list."""
+    if not text:
+        return list(SERIES)
+    names = [name.strip() for name in text.split(",") if name.strip()]
+    unknown = [name for name in names if name not in SERIES]
+    if unknown or not names:
+        raise RigError(f"--series takes a comma-separated list of: {', '.join(SERIES)}")
+    return [name for name in SERIES if name in names]
+
+
+def payments_expected(count, fastpay_only=False):
+    """How many of each step a payments series must confirm."""
+    cycle_count = cycles(count)[1]
+    wanted = {"fast-payment": count, "into-fastpay": cycle_count, "out-of-fastpay": cycle_count}
+    return wanted if fastpay_only else {"normal-payment": count, **wanted}
+
+
+def payments_arguments(count, gap_ms, cert=False, fastpay_only=False):
+    """`count` normal payments and `count` FastPay payments, one at a time; with
+    `fastpay_only`, the deposits, FastPay payments and withdrawals alone."""
     per_cycle, cycle_count = cycles(count)
     wrap = per_cycle * (AMOUNT_ATOMS + MAX_FEE_ATOMS) + 10_000
     total = cycle_count * (2 * (wrap + per_cycle * AMOUNT_ATOMS) + (2 * per_cycle + 4) * MAX_FEE_ATOMS)
-    return ["--step", "all", "--payments-per-cycle", str(per_cycle), "--count", str(cycle_count),
+    return ["--step", "fastpay" if fastpay_only else "all", "--payments-per-cycle", str(per_cycle), "--count", str(cycle_count),
             "--wrap-atoms", str(wrap), "--max-total-atoms", str(total), "--gap-ms", str(gap_ms),
             *(["--cert"] if cert else [])]
 
@@ -144,7 +166,7 @@ NUDGE_ATTEMPTS = 2
 
 
 def run_payments(runner, pair, nudge_pairs, meta, out, count, gap_ms, cert=False, poll=1.0,
-                 nudge_delay=0.0):
+                 nudge_delay=0.0, fastpay_only=False):
     """`count` normal and `count` FastPay payments, with a block nudge after each FastPay step.
     Returns (exit code, attempts, nudge tally).
 
@@ -202,7 +224,8 @@ def run_payments(runner, pair, nudge_pairs, meta, out, count, gap_ms, cert=False
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
-        code, attempts = run_resumable(runner, pair, meta, out, payments_arguments(count, gap_ms, cert))
+        code, attempts = run_resumable(runner, pair, meta, out,
+                                       payments_arguments(count, gap_ms, cert, fastpay_only))
     finally:
         done.set()
         watcher.join()  # nothing goes on while a nudge is still in flight
@@ -212,16 +235,22 @@ def run_payments(runner, pair, nudge_pairs, meta, out, count, gap_ms, cert=False
     return code, attempts, tally
 
 
-def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2, nudge_delay_ms=8000):
+def estimate_seconds(count, gap_ms, heartbeat_ms, clients=2, nudge_delay_ms=8000, names=SERIES,
+                     fastpay_only=False):
     """A deliberately generous guess at how long one build's series take on rented
     machines, for the check against the watchdog."""
     per_cycle, cycle_count = cycles(count)
     gap = gap_ms / 1000
     normal, nudge, fast, setup = 20, 30 + nudge_delay_ms / 1000, 5, 600
-    payments = count * (normal + gap) + count * (fast + nudge + gap) + cycle_count * 2 * (normal + nudge)
+    payments = count * (fast + nudge + gap) + cycle_count * 2 * (normal + nudge)
+    if not fastpay_only:
+        payments += count * (normal + gap)
     lanes = max(lane_counts(count)) * (2 * normal + gap) + 120
     empty = count * heartbeat_ms / 1000 + 60
-    return int(setup + clients * (payments + 60) + lanes + empty)
+    clients = sum(1 for name in ("payments-near", "payments-far") if name in names) if names is not SERIES \
+        else clients
+    return int(setup + clients * (payments + 60) + (lanes if "five-at-once" in names else 0)
+               + (empty if "empty-rounds" in names else 0))
 
 
 def run_lanes(runner, pairs, meta, out, count, gap_ms):
@@ -335,7 +364,10 @@ def summary_lines(result):
         for row in read_lines(path):
             wait = row.get("wait_ms") or {}
             lane = f" lane {row['lane']}" if "lane" in row else ""
+            # Each clock the benchmark timed: L1, APPLY and, with --cert, CERT.
+            clocks = "".join(f" {name} p50 {clock.get('p50')} ms" for name, clock in
+                             sorted((row.get("clocks_ms") or {}).items()) if isinstance(clock, dict))
             lines.append(f"{path.parent.name}{lane}: {row['step']} tries {row['tries']} confirmed "
                          f"{row['confirmed']} refused {row['refused']} p50 {wait.get('p50')} ms "
-                         f"p95 {wait.get('p95')} ms max {wait.get('max')} ms")
+                         f"p95 {wait.get('p95')} ms max {wait.get('max')} ms{clocks}")
     return lines

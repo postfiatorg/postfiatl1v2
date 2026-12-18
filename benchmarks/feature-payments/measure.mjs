@@ -220,12 +220,16 @@ async function execute(ctx, step) {
   await perform(ctx, step, await fast(ctx, unwrap, unwrap ? b : a, owned, recipient));
 }
 
+// The steps of one cycle. `fastpay` is the whole cycle without its ordinary payments.
+export function cycle(step, perCycle) {
+  if (step !== 'all' && step !== 'fastpay') return [step];
+  return [...Array(step === 'all' ? perCycle : 0).fill('normal-payment'), 'into-fastpay',
+    ...Array(perCycle).fill('fast-payment'), 'out-of-fastpay'];
+}
+
 export async function measure(options, call, wallets, domain, validators) {
   const { dir, count, perCycle, step, amount, wrap, dryRun, maxFee, maxTotal, meta } = options;
-  const series = step === 'all' ? [
-    ...Array(perCycle).fill('normal-payment'), 'into-fastpay',
-    ...Array(perCycle).fill('fast-payment'), 'out-of-fastpay',
-  ] : [step];
+  const series = cycle(step, perCycle);
   const identity = { domain, addresses: wallets.map(w => w.address), count, series, amount, wrap, maxFee, maxTotal };
   if (options.cert) identity.cert = true;
   const log = dryRun ? null : results(dir, identity, meta);

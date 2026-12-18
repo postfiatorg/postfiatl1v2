@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import cloud, ledger, local, vultr
+from . import cloud, ledger, local, series, vultr
 from .network import HERE, REPO, RigError
 
 RELEASE = REPO / "target" / "release"
@@ -93,6 +93,8 @@ def argument_parser():
         action.add_argument("--host-plan",
                             help="plan of a packed host; default: the cheapest that is big enough and "
                                  "can be ordered in every region today")
+        action.add_argument("--proxy-region", choices=sorted(ledger.REGIONS), default=ledger.PROXY_REGION,
+                            help="region of the proxy host and the near client")
         action.add_argument("--max-account-machines", type=positive,
                             default=ledger.DEFAULT_ACCOUNT_MACHINES,
                             help="the account's ceiling on machines; cloud up refuses a run that would pass it")
@@ -121,6 +123,16 @@ def argument_parser():
         HERE / "genesis-tool" / "target" / "release" / "perf-rig-genesis-tool"))
     add_series_arguments(run)
     add_network_arguments(run)
+    run.add_argument("--series", metavar="LIST",
+                     help="comma-separated series to run: " + ", ".join(series.SERIES) + "; default all")
+    run.add_argument("--fastpay-only", action="store_true",
+                     help="payments series run the deposits, FastPay payments and withdrawals without "
+                          "the normal payments")
+    run.add_argument("--initial-window", type=positive, metavar="SEGMENTS",
+                     help="initial TCP send and receive windows on the proxy host and every validator "
+                          "host; without it the system's 10 segments")
+    run.add_argument("--stock-tcp", action="store_true",
+                     help="leave the machines' own TCP settings instead of the live network's")
     run.add_argument("--no-pin-cores", action="store_true",
                      help="packed layout only: let the validators of a host share all its cores "
                           "instead of two each; the memory limit stays")

@@ -189,6 +189,55 @@ need a smaller `--count`, a shorter `--heartbeat-ms`, or separate rentals.
 All rig state is in `~/.local/state/perf-rig`: the lock, the ledger, and
 one folder per run.
 
+### FastPay runs
+
+**The live network's TCP settings.** A rented machine starts with the
+system defaults; the live validators and proxy do not. At `cloud up`, and
+again at every `cloud run`, the rig writes
+`/etc/sysctl.d/90-perf-rig-tcp.conf` on every machine
+(`net.ipv4.tcp_slow_start_after_idle = 0`, `net.core.default_qdisc = fq`,
+`net.ipv4.tcp_congestion_control = bbr`), loads `tcp_bbr`, applies the file
+and checks the three values. `cloud run --stock-tcp` puts back the values
+the machine came with, for comparison. `meta.json` records `tcp`. The
+queue setting takes effect for interfaces made after it; the rig does not
+change the queue of the machine's network card.
+
+**Initial windows.** `cloud run --initial-window N` sets the initial send
+and receive windows, in segments, on the default route and on the overlay
+routes of the proxy host and of every machine that carries a validator,
+and checks them with `ip route get` on the overlay route between them, the
+route the proxy's requests to the validators take. Without the option the
+routes go back to the system's 10. `meta.json` records `initial_windows`.
+
+**Where the proxy is.** `cloud up --proxy-region REGION` (default `fra`)
+puts the proxy host and the near client in that region.
+
+**Which series.** `cloud run --series payments-near,payments-far` runs only
+the series named (`payments-near`, `payments-far`, `five-at-once`,
+`empty-rounds`). `--fastpay-only` makes a payments series run the deposit,
+the FastPay payments and the withdrawal of each cycle without the normal
+payments (the benchmark's `--step fastpay`). The block nudge stays.
+
+**The durable clock.** `--cert` with `--proxy-env
+FASTPAY_CERTIFY_ENABLED=true` times the moment the proxy has stored the
+certificate; add `--proxy-env FASTPAY_OUTBOX_WAL_ENABLED=true` for the
+proxy's append log. The summary lines print each clock's median: `L1`,
+`APPLY` and `CERT`.
+
+**The probe.** The proxy and the benchmark run with `probe.cjs` loaded. It
+changes nothing that is sent. On the proxy it writes one line for each
+request to a validator: method, validator name, request and reply bytes,
+the time to the reply, and whether the connection was new. On a client it
+writes the bytes of each write to the proxy. It writes no address, key or
+request text. From it the rig writes, per payments series,
+`fastpay-validators.jsonl` (for each FastPay payment, each validator's vote
+and apply time as the proxy saw it), and for the result folder
+`fastpay-regions.json` (medians by region) and `sizes.json` (bytes of one
+`owned_sign_v3` and one `owned_apply_v3` request and reply, and bytes a
+client writes to the proxy for one payment). The proxy's clock and the
+client's are assumed to agree within half a second. The proxy's own logs
+are kept in `proxy-logs/` with addresses and its token taken out.
+
 ### Safety rules, as the code enforces them
 
 **One operator, one command.** Every cloud command takes one exclusive lock
@@ -384,6 +433,8 @@ empty-rounds/             measurements.jsonl  samples.jsonl  timeline.jsonl
 validator-logs/<id>/      transport-validator-events.ndjson  rpc-events.ndjson  loop-events.ndjson
                           validator-loop-events.jsonl (the validator loop's own event file)
 console/                  what each benchmark process printed
+proxy-logs/               the proxy's logs without addresses, and probe.jsonl (cloud runs)
+payments-*/fastpay-validators.jsonl, upload.jsonl; fastpay-regions.json; sizes.json (cloud runs)
 ```
 
 `measurements.jsonl` and `samples.jsonl` are the payment benchmark's own

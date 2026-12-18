@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import ledger as money
 from . import machine as machine_facts
-from . import network, series, timeline, vultr, wallets
+from . import fastpay, network, series, timeline, vultr, wallets
 from .network import REPO, RigError, Layout, safe_env
 
 REMOTE = "/opt/perf-rig"
@@ -47,6 +47,12 @@ NUDGE_PAIRS = 3
 WALLET_PAIRS = 7 + 2 * NUDGE_PAIRS
 PARALLEL = 14
 CLEANUP_MARGIN_SECONDS = 900
+PROBE = f"{REMOTE}/src/benchmarks/rig/probe.cjs"
+# The live validators and proxy run with these; a rented machine starts with the defaults.
+PARITY_TCP = {"net.ipv4.tcp_slow_start_after_idle": "0", "net.core.default_qdisc": "fq",
+              "net.ipv4.tcp_congestion_control": "bbr"}
+TCP_FILE = "/etc/sysctl.d/90-perf-rig-tcp.conf"
+TCP_STOCK = "/etc/perf-rig-stock-tcp"
 q = shlex.quote
 
 
@@ -285,6 +291,79 @@ def ensure_overlay(home, run, ssh):
     say(f"overlay up: {len(machines)} machines on {OVERLAY_NET}.0/24, every pair reachable")
 
 
+def tcp_script(stock=False):
+    """Shell text that gives a machine the live network's TCP settings, or, with `stock`,
+    puts back the values it had when the rig first touched it. Prints the three values."""
+    keys = " ".join(PARITY_TCP)
+    # The first time, remember what the machine came with.
+    script = (f"test -s {TCP_STOCK} || for key in {keys}; do echo \"$key=$(sysctl -n $key)\"; done > {TCP_STOCK}\n")
+    if stock:
+        script += f"rm -f {TCP_FILE}\nwhile read -r line; do sysctl -q -w \"$line\"; done < {TCP_STOCK}\n"
+    else:
+        body = "".join(f"{key} = {value}\n" for key, value in PARITY_TCP.items())
+        script += (f"printf '%s' {q(body)} > {TCP_FILE}\nmodprobe tcp_bbr 2>/dev/null || true\n"
+                   f"sysctl -q -p {TCP_FILE}\n")
+    return script + f"for key in {keys}; do echo \"$key=$(sysctl -n $key)\"; done\n"
+
+
+def read_settings(text):
+    """`key=value` lines as a dict."""
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def ensure_tcp(ssh, run, stock=False):
+    """Set and verify the TCP settings on every machine of the run. Returns what to record."""
+    def apply(m):
+        return read_settings(ssh.run(m["address"], tcp_script(stock), timeout=120).stdout)
+    values = dict(zip((m["name"] for m in run["machines"]), each(run["machines"], apply)))
+    for name, got in values.items():
+        if set(got) != set(PARITY_TCP):
+            raise RigError(f"{name} did not report its TCP settings")
+        if not stock and got != PARITY_TCP:
+            raise RigError(f"{name} did not take the TCP settings: " + ", ".join(
+                f"{key} is {vultr.sanitise(got[key])[:20]}" for key in PARITY_TCP if got[key] != PARITY_TCP[key]))
+    same = len({json.dumps(got, sort_keys=True) for got in values.values()}) == 1
+    return {"mode": "stock: as the machines came" if stock else "parity with the live network",
+            "values": next(iter(values.values())) if same else values}
+
+
+def window_script(segments, peer):
+    """Shell text that sets, or with no number clears, the initial send and receive windows
+    on the default route and on every route of the overlay interface, then prints the two
+    windows of the route to `peer`, an overlay address (0 0 when the route names none)."""
+    extra = f" initcwnd {int(segments)} initrwnd {int(segments)}" if segments else ""
+    strip = "sed -E 's/ (initcwnd|initrwnd) [0-9]+//g; s/ linkdown//g; s/ +$//'"
+    return ("change() { while IFS= read -r route; do if test -n \"$route\"; then "
+            f"ip -4 route change $route{extra}; fi; done; }}\n"
+            f"ip -4 route show default | head -n 1 | {strip} | change\n"
+            # Listed for one interface, a route is printed without its interface.
+            f"ip -4 route show dev {WG_INTERFACE} | {strip} | sed 's/$/ dev {WG_INTERFACE}/' | change\n"
+            f"got=$(ip -4 route get {q(ip_literal(peer))})\n"
+            "cwnd=$(echo \"$got\" | sed -nE 's/.* initcwnd ([0-9]+).*/\\1/p')\n"
+            "rwnd=$(echo \"$got\" | sed -nE 's/.* initrwnd ([0-9]+).*/\\1/p')\n"
+            "echo \"${cwnd:-0} ${rwnd:-0}\"\n")
+
+
+def ensure_windows(ssh, run, segments=None):
+    """Set the initial windows on the proxy host and on every machine that carries a
+    validator, and verify them on the route the proxy-to-validator traffic takes. With no
+    number the routes go back to the system's default of 10 segments."""
+    proxy = by_role(run, "proxy")[0]
+    carriers = {node["host"] for node in money.validator_nodes(run)}
+    machines = [m for m in run["machines"] if m["name"] in carriers]
+    want = f"{segments} {segments}" if segments else "0 0"
+
+    def apply(m):
+        peer = machines[0]["overlay"] if m is proxy else proxy["overlay"]
+        got = ssh.run(m["address"], window_script(segments, peer), timeout=120).stdout.strip().splitlines()
+        if not got or got[-1] != want:
+            raise RigError(f"{m['name']} did not take the initial windows")
+    each([proxy, *machines], apply)
+    return {"segments": segments or 10, "set_by_the_rig": bool(segments),
+            "routes": "the default route and the overlay routes of the proxy host and of every machine "
+                      "that carries a validator; checked with ip route get on the overlay route between them"}
+
+
 def by_role(run, role):
     return [m for m in run["machines"] if m["role"] == role]
 
@@ -309,6 +388,7 @@ def bundle_files():
     bench = REPO / "benchmarks" / "feature-payments"
     files += [bench / "run", bench / "package.json"]
     files += [path for path in sorted(bench.glob("*.mjs")) if not path.name.endswith(".test.mjs")]
+    files.append(REPO / "benchmarks" / "rig" / "probe.cjs")
     return files
 
 
@@ -370,6 +450,8 @@ def prepare_machines(home, run, client):
     each(machines, reach)
 
     ensure_overlay(home, run, ssh)  # closes each machine, then builds the private overlay
+    run["tcp"] = ensure_tcp(ssh, run)  # the live network's TCP settings, from the start
+    home.write_run(run)
     each(machines, lambda m: ssh.run(m["address"], "ufw status | grep -q '^Status: active'\n"))  # fresh connections
     bundle = source_bundle(folder)
     # A new machine may still hold the package lock for its first-boot updates.
@@ -416,6 +498,25 @@ def round_trips(ssh, run, field="address"):
                 row[other] = None
         table[region] = row
     return table
+
+
+def proxy_round_trips(ssh, run):
+    """Average ping time over the overlay from the proxy host to the first validator of
+    every region."""
+    first = {}
+    for m in money.validator_nodes(run):
+        first.setdefault(m["region"], m)
+    proxy = by_role(run, "proxy")[0]
+    script = "".join(f"echo {q(region)} $(ping -c 5 -q {q(ip_literal(target['overlay']))} | tail -1 || true)\n"
+                     for region, target in first.items())
+    row = {}
+    for line in ssh.run(proxy["address"], script).stdout.splitlines():
+        region, _, rest = line.partition(" ")
+        try:
+            row[region] = float(rest.split("=")[1].split("/")[1])
+        except (IndexError, ValueError):
+            row[region] = None
+    return row
 
 
 class Deployment:
@@ -538,7 +639,10 @@ class Deployment:
     def start_proxy(self):
         fleet = {m["name"]: (m["overlay"], RPC_BASE + index) for index, m in enumerate(self.validators)}
         env = {**network.proxy_env(PROXY_PORT, fleet, f"{REMOTE}/proxy/fastpay-outbox.json", self.extra_proxy_env),
-               "WALLET_PROXY_API_TOKEN": self.token, "HOME": f"{REMOTE}/proxy"}
+               "WALLET_PROXY_API_TOKEN": self.token, "HOME": f"{REMOTE}/proxy",
+               # The rig's probe: sizes and times of the proxy's requests to the validators.
+               "NODE_OPTIONS": f"--require={PROBE}", "PERF_RIG_PROBE_ROLE": "proxy",
+               "PERF_RIG_PROBE_OUT": f"{REMOTE}/proxy/logs/probe.jsonl"}
         address = self.proxy["address"]
         self.ssh.run(address, STOP_UNITS + f"rm -rf {REMOTE}/proxy\nmkdir -p -m 700 {REMOTE}/proxy/logs\n"
                      + unit("proxy", ["/usr/bin/node", "server.js"], env,
@@ -633,6 +737,23 @@ class Deployment:
         shutil.rmtree(data)
         return collected
 
+    def collect_proxy(self, result):
+        """The proxy's own logs and the probe's lines, into `proxy-logs`. Addresses and the
+        proxy's token are taken out of the log text before it is kept."""
+        raw, kept = result / "proxy-logs-raw", result / "proxy-logs"
+        for folder in (raw, kept):
+            shutil.rmtree(folder, ignore_errors=True)
+        self.ssh.get(self.proxy["address"], f"{REMOTE}/proxy/logs", raw)
+        kept.mkdir()
+        try:
+            for path in sorted(raw.iterdir()):
+                if path.is_file():
+                    (kept / path.name).write_text(
+                        fastpay.scrub(path.read_text(errors="replace"), [self.token]))
+        finally:
+            shutil.rmtree(raw, ignore_errors=True)
+        return kept
+
     def stop(self):
         """End of this build: close the forward and delete every staged key."""
         for process, _ in self.forwards.values():
@@ -682,6 +803,13 @@ class RemoteRunner:
     def execute(self, arguments, out, fetch=True):
         remote_out = self.path(out)
         command = shlex.join(["node", series.RUNNER, *arguments])
+        if fetch and "--trace" in arguments:
+            # The probe counts what this run writes to the proxy, beside its trace.
+            trace = Path(arguments[arguments.index("--trace") + 1])
+            upload = trace.with_name(trace.name.replace("trace", "upload", 1))
+            command = shlex.join([f"NODE_OPTIONS=--require={PROBE}", "PERF_RIG_PROBE_ROLE=client",
+                                  f"PERF_RIG_PROBE_PORT={TUNNEL_PORT}", f"PERF_RIG_PROBE_OUT={upload}"]) \
+                + " " + command
         # The script travels on standard input, so the token is on no command line.
         result = self.deployment.ssh.run(
             self.client["address"],
@@ -700,7 +828,9 @@ def check_schedule(builds, args, run, now=None):
     """Refuse a schedule that cannot finish before the watchdog deletes the machines."""
     heartbeat_ms = args.heartbeat_ms or network.TIMERS["heartbeat-ms"]
     each_build = series.estimate_seconds(args.count, args.gap_ms, heartbeat_ms,
-                                         nudge_delay_ms=args.nudge_delay_ms)
+                                         nudge_delay_ms=args.nudge_delay_ms,
+                                         names=series.chosen(getattr(args, "series", None)),
+                                         fastpay_only=getattr(args, "fastpay_only", False))
     need = each_build * len(builds)
     left = run["watchdog_deadline_unix"] - (time.time() if now is None else now) - CLEANUP_MARGIN_SECONDS
     say(f"estimate: {len(builds)} builds x {each_build / 60:.0f} minutes = {need / 60:.0f} minutes; "
@@ -719,7 +849,14 @@ def run_builds(args, home, run, client):
         raise RigError("--builds names no folder")
     check_schedule(builds, args, run)
     # A run rented before the overlay existed gets it now; otherwise this does nothing.
-    ensure_overlay(home, run, Ssh(home.run_dir(run["run_id"]), vultr.Guard(client, run)))
+    ssh = Ssh(home.run_dir(run["run_id"]), vultr.Guard(client, run))
+    ensure_overlay(home, run, ssh)
+    names = series.chosen(getattr(args, "series", None))
+    fastpay_only = getattr(args, "fastpay_only", False)
+    tcp = ensure_tcp(ssh, run, getattr(args, "stock_tcp", False))
+    windows = ensure_windows(ssh, run, getattr(args, "initial_window", None))
+    say(f"TCP settings: {tcp['mode']}; initial windows {windows['segments']} segments")
+    proxy_trips = proxy_round_trips(ssh, run)
     root = Path(args.out or home.path / "results" / run["run_id"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     (root / "round-trips.json").write_text(json.dumps(run.get("round_trips_ms", {}), indent=2) + "\n")
@@ -756,9 +893,12 @@ def run_builds(args, home, run, client):
                              and deployment.pin else
                              "OFF for this build: the validators of a host share all its cores"
                              if run.get("placement") else "not applicable: one machine for each validator"),
-            "round_trips_ms": run.get("round_trips_ms", {}),
+            "round_trips_ms": {**run.get("round_trips_ms", {}), "proxy_overlay": proxy_trips},
+            "proxy_region": by_role(run, "proxy")[0]["region"],
+            "tcp": tcp, "initial_windows": windows,
             "series": {"count": args.count, "gap_ms": args.gap_ms, "cert": args.cert,
-                       "nudge_delay_ms": args.nudge_delay_ms},
+                       "nudge_delay_ms": args.nudge_delay_ms, "run": names,
+                       "fastpay_only": fastpay_only},
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "outcome": {},
             "attempts": {},  # runs of the benchmark per series; above 1 it failed and was resumed
             "block_nudge": {"used": True, "attempted": 0, "succeeded": 0, "pairs_given_up": 0,
@@ -775,7 +915,6 @@ def run_builds(args, home, run, client):
                 facts["outcome"][name] = 1
                 facts.setdefault("short", {})[name] = short
                 say(f"SHORT SERIES {name}: {'; '.join(short)}")
-        cycle_count = series.cycles(args.count)[1]
         save()
         try:
             deployment.start()
@@ -788,19 +927,23 @@ def run_builds(args, home, run, client):
             far = RemoteRunner(deployment, deployment.clients["client-far"])
             for name, runner, pair, nudge in (("payments-near", near, 0, 7),
                                               ("payments-far", far, 1, 7 + NUDGE_PAIRS)):
-                say(f"{label}: {name}, {args.count} normal and {args.count} FastPay payments")
+                if name not in names:
+                    continue
+                say(f"{label}: {name}, " + ("" if fastpay_only else f"{args.count} normal and ")
+                    + f"{args.count} FastPay payments")
                 facts["outcome"][name], facts["attempts"][name], nudges = series.run_payments(
                     runner, deployment.remote_pair(pair),
                     [deployment.remote_pair(nudge + spare) for spare in range(NUDGE_PAIRS)], meta,
                     result / name, args.count, args.gap_ms, args.cert, poll=3.0,
-                    nudge_delay=args.nudge_delay_ms / 1000)
+                    nudge_delay=args.nudge_delay_ms / 1000, fastpay_only=fastpay_only)
                 for kind in ("attempted", "succeeded", "pairs_given_up"):
                     facts["block_nudge"][kind] += nudges[kind]
                 facts["block_nudge"].setdefault("without_nudges", {})[name] = nudges["without_nudges"]
-                check_short(name, {"normal-payment": args.count, "fast-payment": args.count,
-                                   "into-fastpay": cycle_count, "out-of-fastpay": cycle_count})
+                check_short(name, series.payments_expected(args.count, fastpay_only))
                 save()
-            if network.no_tx_share(deployment.extra_validator_env):
+            if "five-at-once" not in names:
+                pass
+            elif network.no_tx_share(deployment.extra_validator_env):
                 facts.setdefault("skipped", {})["five-at-once"] = network.LANES_SKIPPED
                 say(f"{label}: five-at-once {network.LANES_SKIPPED}")
             else:
@@ -810,11 +953,16 @@ def run_builds(args, home, run, client):
                     result / "five-at-once", args.count, args.gap_ms)
                 check_short("five-at-once", {"normal-payment": args.count})
             save()
-            say(f"{label}: {args.count} empty rounds, one each {heartbeat_ms} ms")
-            facts["outcome"]["empty-rounds"] = series.run_empty_rounds(
-                deployment.height, lambda: deployment.collect(result), meta, result / "empty-rounds",
-                args.count, heartbeat_ms)
+            if "empty-rounds" in names:
+                say(f"{label}: {args.count} empty rounds, one each {heartbeat_ms} ms")
+                facts["outcome"]["empty-rounds"] = series.run_empty_rounds(
+                    deployment.height, lambda: deployment.collect(result), meta, result / "empty-rounds",
+                    args.count, heartbeat_ms)
             collected = deployment.collect(result)
+            deployment.collect_proxy(result)
+            facts["sizes"] = fastpay.write(
+                result, [name for name in ("payments-near", "payments-far") if name in names],
+                {node["name"]: node["region"] for node in deployment.validators})
             for name in ("payments-near", "payments-far", "five-at-once"):
                 if not (result / name).is_dir():
                     continue

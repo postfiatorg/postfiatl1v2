@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 
-from riglib import (cli, cloud, ledger, local, machine, network, procs, remote, series,  # noqa: E402
+from riglib import (cli, cloud, fastpay, ledger, local, machine, network, procs, remote, series,  # noqa: E402
                     timeline, vultr, wallets)
 from riglib.network import RigError  # noqa: E402
 
@@ -1566,6 +1566,315 @@ class WaitForMachines(unittest.TestCase):
         run = {"run_id": "20261218-010203-ab12", "machines": [{"id": "a", "name": "proxy"}]}
         cloud.wait_for_addresses(self.Client({"a": "active"}), run, lambda seconds: self.fail("slept"))
         self.assertEqual(run["machines"][0]["address"], "198.51.100.7")
+
+
+class ProxyRegion(unittest.TestCase):
+    def test_the_proxy_and_the_near_client_follow_the_region_asked_for(self):
+        for machines in (ledger.machine_layout(6, "p", "ewr"), ledger.packed_layout(25, proxy="ewr")[0]):
+            places = {m["name"]: m["region"] for m in machines if m["role"] in ("proxy", "client")}
+            self.assertEqual(places, {"proxy": "ewr", "client-near": "ewr", "client-far": ledger.DISTANT_REGION})
+        default = {m["name"]: m["region"] for m in ledger.packed_layout(25)[0]}
+        self.assertEqual((default["proxy"], default["client-near"]), ("fra", "fra"))
+
+    def test_an_unknown_region_is_refused_and_the_option_reaches_the_layout(self):
+        with self.assertRaises(RigError):
+            ledger.machine_layout(6, "p", "mars")
+        args = cli.argument_parser().parse_args(
+            ["cloud", "plan", "--validators", "25", "--packed", "--proxy-region", "ewr"])
+        machines, _, _ = cloud.layouts_for(args)
+        self.assertEqual(next(m["region"] for m in machines if m["name"] == "proxy"), "ewr")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.argument_parser().parse_args(["cloud", "plan", "--proxy-region", "mars"])
+
+
+FAKE_TOOLS = r"""
+sysctl() {
+  if [ "$1" = -n ]; then cat "$STATE/$2" 2>/dev/null || echo unset; return; fi
+  if [ "$1" = -q ] && [ "$2" = -w ]; then echo "${3#*=}" > "$STATE/${3%%=*}"; return; fi
+  if [ "$1" = -q ] && [ "$2" = -p ]; then
+    while IFS= read -r line; do echo "${line#* = }" > "$STATE/${line%% = *}"; done < "$3"; return; fi
+  return 1
+}
+modprobe() { echo "$@" >> "$STATE/modprobe"; }
+ip() {
+  shift
+  case "$*" in
+    "route show default") echo "default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.9 metric 100 initcwnd 40 initrwnd 40" ;;
+    "route show dev perfrig") echo "10.213.77.0/24 proto kernel scope link src 10.213.77.7 " ;;
+    "route change "*) echo "$*" >> "$STATE/changes"; echo "$*" | grep -o 'initcwnd [0-9]* initrwnd [0-9]*' > "$STATE/windows" || : > "$STATE/windows" ;;
+    "route get "*) echo "$3 dev perfrig src 10.213.77.7 uid 0 $(cat "$STATE/windows" 2>/dev/null)" ;;
+  esac
+}
+"""
+
+
+class HostSettings(unittest.TestCase):
+    def shell(self, script, state):
+        return subprocess.run(["bash", "-seuo", "pipefail"], input=FAKE_TOOLS + script, text=True,
+                              capture_output=True, env={"PATH": os.environ["PATH"], "STATE": str(state)})
+
+    def test_parity_writes_the_three_settings_and_stock_puts_the_first_values_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            stock = {"net.ipv4.tcp_slow_start_after_idle": "1", "net.core.default_qdisc": "fq_codel",
+                     "net.ipv4.tcp_congestion_control": "cubic"}
+            for key, value in stock.items():
+                (state / key).write_text(value + "\n")
+            with mock.patch.object(remote, "TCP_FILE", str(state / "rig.conf")), \
+                    mock.patch.object(remote, "TCP_STOCK", str(state / "stock")):
+                for _ in range(2):  # a second run must not take parity for the stock values
+                    done = self.shell(remote.tcp_script(), state)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(remote.read_settings(done.stdout), remote.PARITY_TCP)
+                self.assertIn("tcp_bbr", (state / "modprobe").read_text())
+                self.assertIn("net.ipv4.tcp_congestion_control = bbr", (state / "rig.conf").read_text())
+                back = self.shell(remote.tcp_script(stock=True), state)
+                self.assertEqual(back.returncode, 0, back.stderr)
+                self.assertEqual(remote.read_settings(back.stdout), stock)
+                self.assertFalse((state / "rig.conf").exists())
+
+    def test_the_initial_windows_go_on_both_routes_and_come_off_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            done = self.shell(remote.window_script(100, "10.213.77.1"), state)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.strip(), "100 100")
+            self.assertEqual((state / "changes").read_text().splitlines(), [
+                "route change default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.9 metric 100 "
+                "initcwnd 100 initrwnd 100",
+                "route change 10.213.77.0/24 proto kernel scope link src 10.213.77.7 dev perfrig "
+                "initcwnd 100 initrwnd 100"])
+            cleared = self.shell(remote.window_script(None, "10.213.77.1"), state)
+            self.assertEqual(cleared.returncode, 0, cleared.stderr)
+            self.assertEqual(cleared.stdout.strip(), "0 0")
+            self.assertNotIn("initcwnd", (state / "changes").read_text().splitlines()[-1])
+
+    class Ssh:
+        def __init__(self, answer):
+            self.answer, self.scripts = answer, []
+
+        def run(self, address, script, timeout=0, check=True):
+            self.scripts.append((address, script))
+            return subprocess.CompletedProcess([], 0, self.answer(address, script), "")
+
+    RUN = {"machines": [
+        {"role": "validator", "name": "validator-0", "region": "ewr", "address": "198.51.100.1", "overlay": "10.213.77.1"},
+        {"role": "proxy", "name": "proxy", "region": "fra", "address": "198.51.100.2", "overlay": "10.213.77.2"},
+        {"role": "client", "name": "client-near", "region": "fra", "address": "198.51.100.3", "overlay": "10.213.77.3"}]}
+
+    def test_a_machine_that_did_not_take_the_settings_fails_the_run(self):
+        good = "".join(f"{key}={value}\n" for key, value in remote.PARITY_TCP.items())
+        record = remote.ensure_tcp(self.Ssh(lambda address, script: good), self.RUN)
+        self.assertEqual(record["values"], remote.PARITY_TCP)
+        self.assertIn("parity", record["mode"])
+        bad = good.replace("=bbr", "=cubic")
+        with self.assertRaises(RigError) as caught:
+            remote.ensure_tcp(self.Ssh(lambda address, script: bad if address.endswith(".2") else good), self.RUN)
+        self.assertIn("proxy", str(caught.exception))
+        self.assertIn("stock", remote.ensure_tcp(self.Ssh(lambda address, script: bad), self.RUN, stock=True)["mode"])
+
+    def test_windows_are_set_on_the_proxy_and_the_validator_hosts_only_and_verified(self):
+        ssh = self.Ssh(lambda address, script: "100 100\n")
+        record = remote.ensure_windows(ssh, self.RUN, 100)
+        self.assertEqual(sorted(address for address, _ in ssh.scripts), ["198.51.100.1", "198.51.100.2"])
+        self.assertEqual((record["segments"], record["set_by_the_rig"]), (100, True))
+        with self.assertRaises(RigError):
+            remote.ensure_windows(self.Ssh(lambda address, script: "10 10\n"), self.RUN, 100)
+        plain = remote.ensure_windows(self.Ssh(lambda address, script: "0 0\n"), self.RUN)
+        self.assertEqual((plain["segments"], plain["set_by_the_rig"]), (10, False))
+
+
+class SeriesChoice(unittest.TestCase):
+    def test_series_are_chosen_by_name_and_run_in_the_rig_order(self):
+        self.assertEqual(series.chosen(None), list(series.SERIES))
+        self.assertEqual(series.chosen("payments-far, payments-near"), ["payments-near", "payments-far"])
+        for bad in ("payments", ",", "payments-near,lanes"):
+            with self.assertRaises(RigError):
+                series.chosen(bad)
+
+    def test_fastpay_only_runs_the_cycle_without_normal_payments(self):
+        arguments = series.payments_arguments(20, 1000, cert=True, fastpay_only=True)
+        self.assertEqual(arguments[:6], ["--step", "fastpay", "--payments-per-cycle", "10", "--count", "2"])
+        self.assertIn("--cert", arguments)
+        self.assertEqual(series.payments_arguments(20, 1000)[1], "all")
+        self.assertEqual(series.payments_expected(20, True),
+                         {"fast-payment": 20, "into-fastpay": 2, "out-of-fastpay": 2})
+        self.assertEqual(series.payments_expected(20)["normal-payment"], 20)
+
+    def test_a_shorter_schedule_is_estimated_shorter(self):
+        everything = series.estimate_seconds(20, 1000, 60000)
+        payments = series.estimate_seconds(20, 1000, 60000, names=["payments-near", "payments-far"])
+        fast = series.estimate_seconds(20, 1000, 60000, names=["payments-near", "payments-far"], fastpay_only=True)
+        one = series.estimate_seconds(20, 1000, 60000, names=["payments-near"], fastpay_only=True)
+        self.assertTrue(everything > payments > fast > one)
+
+    def test_the_summary_line_names_every_clock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "payments-near"
+            out.mkdir()
+            series.write_lines(out / "measurements.jsonl", [{
+                "step": "fast-payment", "tries": 20, "confirmed": 20, "refused": 0,
+                "wait_ms": {"p50": 900, "p95": 950, "max": 990},
+                "clocks_ms": {"APPLY": {"p50": 900}, "CERT": {"p50": 410}}}])
+            self.assertEqual(series.summary_lines(folder), [
+                "payments-near: fast-payment tries 20 confirmed 20 refused 0 p50 900 ms p95 950 ms max 990 ms"
+                " APPLY p50 900 ms CERT p50 410 ms"])
+
+    def test_the_cloud_run_options_parse(self):
+        args = cli.argument_parser().parse_args([
+            "cloud", "run", "--builds", "b", "--series", "payments-near", "--fastpay-only",
+            "--initial-window", "100", "--stock-tcp"])
+        self.assertEqual((args.series, args.fastpay_only, args.initial_window, args.stock_tcp),
+                         ("payments-near", True, 100, True))
+
+
+class FastpayDetail(unittest.TestCase):
+    SAMPLES = [
+        {"step": "into-fastpay", "accepted": True, "measured_at": "2026-12-18T10:00:00.000Z", "wait_ms": 4000},
+        {"step": "fast-payment", "accepted": True, "id": "aa", "measured_at": "2026-12-18T10:00:10.000Z",
+         "wait_ms": 1000.0, "clocks_ms": {"APPLY": 1000.0}},
+        {"step": "fast-payment", "accepted": True, "id": "bb", "measured_at": "2026-12-18T10:00:20.250Z",
+         "wait_ms": 900.0, "clocks_ms": {"APPLY": 900.0}}]
+
+    def probe(self):
+        first, second = fastpay.epoch_ms("2026-12-18T10:00:10.000Z"), fastpay.epoch_ms("2026-12-18T10:00:20.250Z")
+        lines = []
+        for base, slow in ((first, 300), (second, 320)):
+            for validator, vote, apply in (("validator-0", 30, 60), ("validator-1", slow, 2 * slow)):
+                lines.append({"k": "up", "v": validator, "m": "owned_sign_v3", "t": base + 5, "ms": vote,
+                              "out": 20000, "in": 15000})
+                lines.append({"k": "up", "v": validator, "m": "owned_apply_v3", "t": base + 400, "ms": apply,
+                              "out": 280000, "in": 9000, "new": True})
+        lines.append({"k": "up", "v": "validator-0", "m": "account", "t": first + 6, "ms": 3, "out": 90, "in": 300})
+        lines.append({"k": "up", "v": "validator-0", "m": "owned_sign_v3", "t": first + 5000, "ms": 1, "out": 1, "in": 1})
+        return lines
+
+    def test_each_payment_gets_each_validators_vote_and_apply_time(self):
+        self.assertEqual(fastpay.epoch_ms("1970-01-01T00:00:01.250Z"), 1250)
+        rows = fastpay.per_validator(self.SAMPLES, self.probe())
+        self.assertEqual([row["id"] for row in rows], ["aa", "bb"])
+        self.assertEqual(rows[0]["vote_ms"], {"validator-0": 30, "validator-1": 300})
+        self.assertEqual(rows[1]["apply_ms"], {"validator-0": 60, "validator-1": 640})
+        self.assertEqual(rows[0]["apply_request_bytes"]["p50"], 280000)
+        self.assertEqual(rows[0]["new_connections"], {"owned_sign_v3": 0, "owned_apply_v3": 2})
+        regions = fastpay.by_region(rows, {"validator-0": "fra", "validator-1": "sea"})
+        self.assertEqual(regions["fra"], {"vote_ms": 30, "validators": 1, "apply_ms": 60})
+        self.assertEqual(regions["sea"]["apply_ms"], 600)
+
+    def test_uploads_are_summed_from_the_first_vote_to_the_last_apply_reply(self):
+        trace = [{"method": "account", "start_ms": 1, "end_ms": 5},
+                 {"method": "owned_sign_v3", "start_ms": 100, "end_ms": 400},
+                 {"method": "owned_sign_v3", "start_ms": 101, "end_ms": 300},
+                 {"method": "owned_apply_v3", "clock": "CERT", "start_ms": 410, "end_ms": 500},
+                 {"method": "owned_apply_v3", "start_ms": 510, "end_ms": 900},
+                 {"method": "owned_fence_status", "start_ms": 950, "end_ms": 990},
+                 {"method": "owned_sign_v3", "start_ms": 2000, "end_ms": 2300},
+                 {"method": "owned_apply_v3", "start_ms": 2310, "end_ms": 2800}]
+        writes = [{"k": "w", "t": 1, "n": 7}, {"k": "w", "t": 100.2, "n": 20000}, {"k": "w", "t": 101.1, "n": 20000},
+                  {"k": "w", "t": 410.5, "n": 300000}, {"k": "w", "t": 510.5, "n": 300000},
+                  {"k": "w", "t": 950, "n": 9}, {"k": "w", "t": 2000.5, "n": 20000}, {"k": "w", "t": 2310.1, "n": 280000}]
+        self.assertEqual(fastpay.uploads(trace, writes), [640000, 300000])
+
+    def test_addresses_and_the_token_are_taken_out_of_log_text(self):
+        text = "routed to validator-3 (10.213.77.4:26653) token sekret from 198.51.100.7 v1.2 ok"
+        self.assertEqual(fastpay.scrub(text, ["sekret"]),
+                         "routed to validator-3 (<address>) token <removed> from <address> v1.2 ok")
+
+    def test_the_files_are_written_beside_the_series(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = Path(folder)
+            (result / "proxy-logs").mkdir()
+            (result / "payments-near").mkdir()
+            series.write_lines(result / "proxy-logs" / "probe.jsonl", self.probe())
+            series.write_lines(result / "payments-near" / "samples.jsonl", self.SAMPLES)
+            series.write_lines(result / "payments-near" / "trace.jsonl", [
+                {"method": "owned_sign_v3", "start_ms": 10, "end_ms": 20},
+                {"method": "owned_apply_v3", "start_ms": 30, "end_ms": 90}])
+            series.write_lines(result / "payments-near" / "upload.jsonl", [{"k": "w", "t": 10.5, "n": 500},
+                                                                           {"k": "w", "t": 30.5, "n": 700}])
+            sizes = fastpay.write(result, ["payments-near", "payments-far"],
+                                  {"validator-0": "fra", "validator-1": "sea"})
+            self.assertEqual(sizes["owned_apply_v3"]["request_bytes"]["p50"], 280000)
+            self.assertEqual(sizes["client_upload_bytes_per_fastpay_payment"]["payments-near"]["p50"], 1200)
+            self.assertEqual(json.loads((result / "sizes.json").read_text()), sizes)
+            self.assertEqual(len(series.read_lines(result / "payments-near" / "fastpay-validators.jsonl")), 2)
+            self.assertEqual(json.loads((result / "fastpay-regions.json").read_text())["payments-near"]["sea"]["vote_ms"], 300)
+
+
+NODE = next((path for path in ("/usr/bin/node", "/usr/local/bin/node") if os.access(path, os.X_OK)), None) \
+    or __import__("shutil").which("node")
+
+
+@unittest.skipUnless(NODE, "needs Node")
+class Probe(unittest.TestCase):
+    """The probe loaded into a real Node process that talks to a line server on loopback."""
+
+    def serve(self, reply):
+        import socket
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                data = b""
+                for wanted in (1, 2):
+                    while data.count(b"\n") < wanted:
+                        data += connection.recv(65536)
+                    connection.sendall(reply)
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        return server, thread
+
+    def node(self, port, role, out, script):
+        env = {"PATH": os.environ["PATH"], "PERF_RIG_PROBE_ROLE": role, "PERF_RIG_PROBE_OUT": str(out),
+               "PERF_RIG_PROBE_PORT": str(port), "RPC_FLEET": f"validator-7=127.0.0.1:{port}", "PORT": str(port)}
+        done = subprocess.run([NODE, f"--require={HERE / 'probe.cjs'}", "-e", script], env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    SCRIPT = """
+        const socket = require('node:net').connect(Number(process.env.PORT), '127.0.0.1');
+        let replies = 0;
+        socket.on('connect', () => socket.write(JSON.stringify({id: 'a', method: 'owned_apply_v3',
+          params: {cert_json: 'x'.repeat(5000), secret: 'do-not-log'}}) + '\\n'));
+        socket.on('data', chunk => {
+          replies += chunk.toString().split('\\n').length - 1;
+          if (replies === 1) { socket.write(Buffer.from('{"params":{},"method":"account"')); socket.write('}\\n'); }
+          if (replies === 2) socket.end();
+        });
+    """
+
+    def test_the_proxy_role_records_method_validator_sizes_and_time_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "logs" / "probe.jsonl"
+            server, thread = self.serve(b'{"ok":true,"result":"' + b"y" * 300 + b'"}\n')
+            self.node(server.getsockname()[1], "proxy", out, self.SCRIPT)
+            thread.join(10)
+            server.close()
+            text = out.read_text()
+            rows = [json.loads(line) for line in text.splitlines()]
+            self.assertEqual([(row["v"], row["m"], row["in"]) for row in rows],
+                             [("validator-7", "owned_apply_v3", 324), ("validator-7", "account", 324)])
+            self.assertGreater(rows[0]["out"], 5000)
+            self.assertEqual(rows[1]["out"], len('{"params":{},"method":"account"}\n'))
+            self.assertEqual((rows[0].get("new"), rows[1].get("new")), (True, None))
+            self.assertTrue(all(row["ms"] >= 0 and row["t"] > 1.7e12 for row in rows))
+            self.assertNotIn("do-not-log", text)
+            self.assertNotIn("127.0.0.1", text)
+
+    def test_the_client_role_counts_bytes_written_to_the_proxy_port(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "upload.jsonl"
+            server, thread = self.serve(b"{}\n")
+            self.node(server.getsockname()[1], "client", out, self.SCRIPT)
+            thread.join(10)
+            server.close()
+            rows = [json.loads(line) for line in out.read_text().splitlines()]
+            self.assertEqual({row["k"] for row in rows}, {"w"})
+            self.assertEqual(len(rows), 3)
+            self.assertGreater(sum(row["n"] for row in rows), 5000)
 
 
 class Remote(unittest.TestCase):

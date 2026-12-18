@@ -198,13 +198,14 @@ def describe(machines, placement, spent, cap, source, reserve):
 
 def layouts_for(args, host_plan=None, host_cores=None):
     """(machines, placement or None, fallback machines or None) for the layout asked for."""
+    proxy = getattr(args, "proxy_region", None)
     if getattr(args, "packed", False):
         machines, placement = money.packed_layout(
             args.validators, args.plan, host_plan or getattr(args, "host_plan", None) or money.HOST_PLAN,
-            host_cores or money.HOST_CORES)
+            host_cores or money.HOST_CORES, proxy)
         return machines, placement, None  # a smaller fallback would not be the layout asked for
-    return (money.machine_layout(args.validators, args.plan), None,
-            money.fallback_layout(args.validators, args.plan))
+    return (money.machine_layout(args.validators, args.plan, proxy), None,
+            money.fallback_layout(args.validators, args.plan, proxy))
 
 
 def plan(args, home=None):
@@ -833,7 +834,8 @@ def _up(args, home, client, systemd, sleep, prepare, key):
     started = int(time.time())
     run = {"run_id": time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2),
            "started_unix": started, "watchdog_deadline_unix": started + money.WATCHDOG_SECONDS,
-           "plan": args.plan, "requested_validators": args.validators, "operator_ip": operator,
+           "plan": args.plan, "requested_validators": args.validators,
+           "proxy_region": money.proxy_region(getattr(args, "proxy_region", None)), "operator_ip": operator,
            "rates_microusd_per_hour": rates, "price_basis": basis, "account": account,
            "creates": [], "clean": False}
     if placement:
@@ -929,6 +931,7 @@ class argparse_like:
         self.plan = run["plan"]
         self.packed = run.get("layout") == "packed"
         self.host_plan = run.get("host_plan")
+        self.proxy_region = run.get("proxy_region")
 
 
 def wait_for_addresses(client, run, sleep=time.sleep, seconds=900, clock=time.monotonic):
