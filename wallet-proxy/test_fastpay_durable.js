@@ -57,7 +57,7 @@ async function main() {
     localChecks++;
     return original(...args);
   };
-  const enabled = process.env.FASTPAY_VERIFY_ONCE_ENABLED === 'true';
+  const enabled = require('./boolean-env').parseBooleanEnv('FASTPAY_VERIFY_ONCE_ENABLED', false);
   const proxy = require('./server');
   const send = (value = cert, early = true) => proxy.broadcastFastpayMutation({
     version: 'postfiat-local-rpc-v1', method: 'owned_apply_v3', id: 'send',

@@ -3345,7 +3345,7 @@ wss } = runtime;
         let proof = null;
         if (strict) {
             proof = transferVerifier && !recovering
-                ? await transferVerifier.verify(certificate, committee, record.request.params.cert_json)
+                ? await transferVerifier.verify(record.request.params.cert_json, committee)
                 : await verifyTransfer(certificate, committee);
         }
         if (proof) {

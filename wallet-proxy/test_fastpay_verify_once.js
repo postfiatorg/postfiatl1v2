@@ -17,7 +17,7 @@ async function main() {
     return post.apply(this, args);
   };
   const verifier = createTransferVerifier();
-  const check = (c = cert, r = roster, json = JSON.stringify(c)) => verifier.verify(c, { roster: r }, json);
+  const check = (c = cert, r = roster) => verifier.verify(JSON.stringify(c), { roster: r });
 
   async function refused(name, change, error) {
     const input = structuredClone({ cert, roster });
@@ -48,9 +48,16 @@ async function main() {
     }, /vote/);
     await refused('a changed chain is checked and refused', ({ roster }) => { roster.chain_id += '2'; }, /committee/);
 
+    const mixed = await Promise.allSettled([
+      verifier.verify(' ' + JSON.stringify(cert), { roster }),
+      check({ ...cert, owner_signature_hex: changeByte(cert.owner_signature_hex) }),
+    ]);
+    assert.equal(mixed[0].value?.certificateDigest, certificate_digest, 'concurrent replies stay with their requests');
+    assert.match(mixed[1].reason?.message, /owner/);
+
     const before = checks;
     await check({ ...cert, votes: [...cert.votes].reverse() });
-    await check(cert, roster, JSON.stringify(cert) + ' ');
+    await verifier.verify(JSON.stringify(cert) + ' ', { roster });
     await check(cert, { ...roster, new_orders_through_height: roster.new_orders_through_height + 1 });
     assert.equal(checks, before + 3, 'vote order, raw bytes and committee window each require a new check');
   } finally {
@@ -61,7 +68,7 @@ async function main() {
     const bounded = createTransferVerifier(options);
     try {
       const before = checks;
-      for (const suffix of ['', ' ', '']) await bounded.verify(cert, { roster }, JSON.stringify(cert) + suffix);
+      for (const suffix of ['', ' ', '']) await bounded.verify(JSON.stringify(cert) + suffix, { roster });
       assert.equal(checks, before + 3, 'expired or evicted evidence is checked again');
     } finally {
       bounded.close();
@@ -76,7 +83,7 @@ async function main() {
     const invalid = { ...cert, owner_signature_hex: changeByte(cert.owner_signature_hex) };
     try {
       const [valid, refused] = await Promise.allSettled([cert, invalid].map(c =>
-        fallback.verify(c, { roster }, JSON.stringify(c))));
+        fallback.verify(JSON.stringify(c), { roster })));
       assert.equal(valid.value?.certificateDigest, certificate_digest, failure + ' falls back to local verification');
       assert.match(refused.reason?.message, /owner/, failure + ' never skips an invalid signature');
     } finally {

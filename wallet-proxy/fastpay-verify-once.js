@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { Worker } = require('node:worker_threads');
+const { parseJsonWithBigInts } = require('./json-exact');
 const { transferProof, verifyTransfer } = require('./fastpay-verification');
 
 const MAX_VERIFIED = 256;
@@ -29,7 +30,7 @@ function createTransferVerifier({ maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS
     return current;
   }
 
-  function check(certificate, roster) {
+  function check(certJson, roster) {
     worker ??= start();
     const current = worker;
     const id = ++nextId;
@@ -43,14 +44,14 @@ function createTransferVerifier({ maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS
       });
       current.ref();
       try {
-        current.postMessage({ id, certificate, roster });
+        current.postMessage({ id, certJson, roster });
       } catch {
         stop(current);
       }
     });
   }
 
-  async function verify(certificate, committee, certJson) {
+  async function verify(certJson, committee) {
     const { roster } = committee;
     // The certificate digest sorts votes. Match the original bytes instead,
     // together with the entire roster (including chain, keys and validity window).
@@ -63,19 +64,21 @@ function createTransferVerifier({ maxEntries = MAX_VERIFIED, ttlMs = VERIFIED_MS
     if (!result || result.expires <= performance.now()) {
       verified.delete(key);
       try {
-        result = await check(certificate, roster);
+        result = await check(certJson, roster);
       } catch {
         // Worker construction can fail before the first request is posted.
         result = null;
       }
       if (result?.error) throw Error(result.error);
-      if (!result?.certificateDigest || !result.orderDigest) return verifyTransfer(certificate, committee);
+      if (!result?.certificateDigest || !result.orderDigest || !result.domain || !result.recovery) {
+        return verifyTransfer(parseJsonWithBigInts(certJson), committee);
+      }
       if (verified.size >= maxEntries) verified.delete(verified.keys().next().value);
       verified.set(key, { ...result, expires: performance.now() + ttlMs });
     }
     const dsa = await import('@noble/post-quantum/ml-dsa.js');
     const keys = new Map(roster.validators.map(v => [v.validator_id, v.public_key_hex]));
-    return transferProof(dsa, certificate.order, keys, result);
+    return transferProof(dsa, keys, result);
   }
 
   return { verify, close: () => stop(worker) };
