@@ -545,6 +545,7 @@ fn a_carried_over_fastpay_step_and_a_step_of_the_current_tip_share_one_block() {
         0,
         ACTIVE_INPUT,
         &[ACTIVE_INPUT_ID, SECOND_ACTIVE_INPUT_ID],
+        true,
     );
     let carried = active_fastpay_transfer(&dirs, &owner);
     take_fastpay_step(&dirs[..1], &carried);
