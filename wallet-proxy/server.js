@@ -938,6 +938,10 @@ const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_P
 const fastpayCertificateOutbox = new FastpayCertificateOutbox(FASTPAY_CERTIFICATE_OUTBOX_PATH, {
     wal: parseBooleanEnv('FASTPAY_OUTBOX_WAL_ENABLED', false),
 });
+function closeFastpayCertificateOutbox() {
+    fastpayCertificateOutbox.close();
+}
+process.once('exit', closeFastpayCertificateOutbox);
 const WALLET_SUBSCRIPTION_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_INTERVAL_MS', 1500, 3_600_000);
 const WALLET_SUBSCRIPTION_MIN_INTERVAL_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_MIN_INTERVAL_MS', 750, 3_600_000);
 const WALLET_SUBSCRIPTION_READ_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('WALLET_SUBSCRIPTION_READ_TIMEOUT_MS', 5000, 600_000);
@@ -2516,6 +2520,7 @@ module.exports = {
     chooseOwnedVoteEndpoint,
     clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    closeFastpayCertificateOutbox,
     stopUpstreamRpc,
     clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,

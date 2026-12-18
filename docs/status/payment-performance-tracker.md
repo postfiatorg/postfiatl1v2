@@ -1,18 +1,18 @@
 # Payment performance tracker
 
-This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 09:34 UTC.
+This page tracks the [payment performance plan](payment-performance-plan-20261217.md). It is updated in the same pull request as each result. Last update: 2026-12-18 09:30 UTC. The [gate report](payment-performance-gate-20261218.md) holds the rented results.
 
 ## Targets
 
 On 25 validators across three continents. Medians.
 
-| Payment | Target | Latest measured | Source |
-|---|---|---|---|
-| Normal payment, client wait | 3.0 s | 14.80 s | [17 December run](normal-payment-forwarding-20261217.md), other provider's machines |
-| FastPay from a client about 230 ms away, funds applied | under 1.0 s | not measured | |
-| FastPay with the client beside the proxy | under 1.0 s | 1.20 s | [17 December run](feature-payments-20261217.md) |
+| Payment | Target | main | With [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Source |
+|---|---|---|---|---|
+| Normal payment, client wait | 3.0 s | 15.9 s | 5.5 s | [gate report](payment-performance-gate-20261218.md) |
+| FastPay from a client 246 ms away, funds applied | under 1.0 s | 0 of 10 confirmed | 2.24 s | gate report |
+| FastPay with the client beside the proxy | under 1.0 s | 1.36 s | 1.36 s | gate report |
 
-No rented run has been made under this plan yet, so the "latest measured" column still holds the 17 December figures.
+Rented on 18 December: 25 validators in six regions, four or five to a host, each held to two cores.
 
 ## Where each piece stands
 
@@ -20,17 +20,20 @@ No rented run has been made under this plan yet, so the "latest measured" column
 |---|---|---|---|---|---|
 | 1 | Timers on the path that sends a payment copy to each peer; two test-network switches (copies off, signature skipped) | Step 1a | Merged | [#804](https://github.com/postfiatorg/postfiatl1v2/pull/804) | Claude |
 | 2 | Timers from a block's certificate to the client's receipt; voter-side timings; phase split for empty rounds; link signature bench | Step 1a | Merged | [#806](https://github.com/postfiatorg/postfiatl1v2/pull/806) | Claude |
-| 3 | Benchmark rig: local networks of 6 and 25, rented networks on Vultr | Step 1a | Branch `perf/rig`, 131 tests pass, four review rounds. First rental made on 18 December; see below | not opened | Claude |
+| 3 | Benchmark rig: local networks of 6 and 25, rented networks on Vultr | Step 1a | Branch `perf/rig`, 150 tests pass. Used for every rented run below. Rented validators run on a WireGuard overlay; 25 validators are packed onto six hosts because the provider account allows only nine more machines | not opened | Claude |
 | 4 | Local cause test, 25 validators on one machine | Step 1a | Done: all three settings. Results below | | Claude |
-| 5 | First rented run, six machines | Step 1b | Machines rented and tagged correctly; the series did not start. Being repaired, see below | | Claude |
-| 6 | Baseline, noise, empty rounds, cause test, size, two cores, several at once, FastPay as merged | Step 1b | Not started | | Claude |
-| 7 | Gate report | Step 1 | Not started | | Claude |
+| 5 | First rented run, six machines | Step 1b | Done | | Claude |
+| 6 | Baseline and the fix on 25 rented validators: payments from two clients, five at once, empty rounds | Step 1b | Done, one run of each build. Not done: a noise figure from repeated runs, 13 validators, separate machines | | Claude |
+| 7 | Gate report | Step 1 | Written: [gate report](payment-performance-gate-20261218.md) | | Claude |
 | 8 | Independent repeat of the cause test on other machines | Step 1b | Open for pick-up | | open |
 | 9 | Review and merge of #795 (one writer for the proxy's certificate file) | B1 | Open | [#795](https://github.com/postfiatorg/postfiatl1v2/pull/795) | open |
 | 10 | Measure the proxy append log, verify-once, and binary transport with votes-only apply, one at a time | B1 | Open for pick-up | | open |
-| 11 | A1, A2, A3 (normal payments) | Track A | A1 is being built on a branch with its safety note and failure tests. Nothing merges before the gate | | Claude |
-| 12 | B2, wallet uploads once | Track B | Waits for the gate | | open |
-| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Cause found and shown in a test. Repair open, waits for a word. See below | this pull request | DRavlic |
+| 11 | A1, payment copies over the validator session | Track A | Built, ten review passes, measured. Draft; merges only with Alexander's word | [#810](https://github.com/postfiatorg/postfiatl1v2/pull/810) | Claude |
+| 12 | B2, wallet uploads once | Track B | Not started | | open |
+| 14 | A validator that receives a payment copy sends it on to every peer | Track A | Cause found and fixed on branch `perf/no-reshare`; in review | not opened | Claude |
+| 15 | A2, release the receipt when the block is written | Track A | Not started. The gate shows every receipt takes the 750 ms busy-store sleep | | Claude |
+| 16 | A3, cheaper approval rounds | Track A | Not started | | Claude |
+| 13 | A FastPay step that never reaches a block when a block follows it within seconds on 25 validators | outside the plan | Cause found and shown in a test. Repair open, waits for a word. See below | [#815](https://github.com/postfiatorg/postfiatl1v2/pull/815) | DRavlic |
 
 ## Results so far
 
@@ -91,13 +94,12 @@ The quote now retries a sequence error on a copy of the list, excluding payments
 
 The series did not start: the node refuses to listen on a public address ("bind to loopback behind an authenticated TLS edge or to a private overlay address"), and the rig had given the validators their public addresses. The rig is being changed to put the run's machines on a WireGuard overlay, as the live network is.
 
-## Known faults in the rig branch
+## Known limits of the rig branch
 
-1. Rented validators are given public addresses, which the node refuses. Being repaired with an overlay.
-2. A failed step on a rented machine is reported without its cause.
-
-Repaired on 18 December: funding with copies off, the timer setting not reaching `rpc-serve`, and a series that confirmed fewer payments than asked passing silently.
+1. 25 rented validators are packed onto six hosts, so validators of one region share a host and a disk.
+2. On main with validators held to two cores, the five-at-once and distant-client series do not complete; that is the node under test, and the rig reports the short series.
+3. The cloud path has been through four review rounds and several real rentals, and has not been merged.
 
 ## Spend
 
-Rentals under this plan so far: one, nine machines, under 1 US dollar an hour while up. The rig stops at 150 US dollars in total.
+Rentals under this plan so far: 13.31 US dollars. The rig stops at 150 US dollars in total.

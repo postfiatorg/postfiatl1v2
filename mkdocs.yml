@@ -47,6 +47,7 @@ exclude_docs: |
   !status/feature-payments-20261217.md
   !status/payment-performance-plan-20261217.md
   !status/payment-performance-tracker.md
+  !status/payment-performance-gate-20261218.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -331,6 +332,7 @@ nav:
       - Payment Times on 17 December: status/feature-payments-20261217.md
       - Payment Performance Plan: status/payment-performance-plan-20261217.md
       - Payment Performance Tracker: status/payment-performance-tracker.md
+      - Payment Performance Gate Report: status/payment-performance-gate-20261218.md
 
 plugins:
   - search

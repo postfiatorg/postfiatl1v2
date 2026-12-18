@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -86,6 +87,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
   const proxyPort = await listen(probe);
   await stopServer(probe);
   const walletOrigin = `http://127.0.0.1:${proxyPort}`;
+  const outboxDir = await mkdtemp(join(tmpdir(), 'postfiat-wallet-public-security-'));
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -99,6 +101,7 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
       FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
       NAVSWAP_RUN_STORE_PATH: '',
       NAVSWAP_IDEMPOTENCY_STORE_PATH: '',
+      FASTPAY_CERTIFICATE_OUTBOX_PATH: join(outboxDir, 'fastpay-certificate-outbox.json'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -275,5 +278,6 @@ test('production wallet service enforces CSP, origin, navigation, cache, and dis
     if (browser) await browser.close();
     await stopServer(attacker);
     await terminate(child);
+    await rm(outboxDir, { recursive: true, force: true });
   }
 });
