@@ -1470,7 +1470,8 @@ fn a_session_copy_needs_no_signature_and_must_name_the_session_peer() {
         MISSING_AUTH
     );
     // On the sender's own session it is accepted and queued under the
-    // sender's name, by a receiver whose own settings are all off.
+    // sender's name, by an accept-only receiver: one that takes session
+    // copies and does not send them.
     let (result, reply, inbox) = fixture.receive_from(&wire, off, Some(LOCAL));
     result.expect("session copy accepted");
     let ack: ValidatorLoopAck = serde_json::from_str(&reply).expect("ack");

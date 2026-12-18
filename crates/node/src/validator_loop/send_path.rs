@@ -626,17 +626,18 @@ impl SessionShareState {
     }
 }
 
-/// Fallback signatures of this process pass here one at a time, so no state
-/// of the peers can make a validator sign a copy for every peer at once.
+/// Fallback signing calls of this process pass here one at a time: a turn
+/// is held from before the call until it returns. So whatever state the
+/// peers are in, this process is inside at most one such call.
 static FALLBACK_SIGNATURES: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// One turn at the fallback gate; the turn ends when this is dropped.
 struct FallbackTurn;
 
 impl FallbackTurn {
-    /// Waits for the turn, at most until `deadline`. The deadline is looked
-    /// at once more at the moment the turn would be granted: a copy whose
-    /// deadline has passed never gets one.
+    /// Waits for the turn and asks to wait no longer than `deadline`. The
+    /// deadline is looked at once more at the moment the turn would be
+    /// granted: a copy whose deadline is seen to have passed then gets none.
     fn take(deadline: Option<Instant>) -> Result<Self, String> {
         let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let late = || Err("the copy's deadline passed while it waited to be signed".to_string());
@@ -809,8 +810,8 @@ impl SendOptions {
     }
 
     /// Runs the link-key signature of one copy. A fallback signature waits
-    /// for its turn first, at most until the copy's deadline; the wait is
-    /// reported apart from `sign_ms`.
+    /// for its turn first and stops waiting when it sees the copy's deadline
+    /// has come; the wait is reported apart from `sign_ms`.
     ///
     /// The copy's deadline is checked when the turn is granted, again
     /// before the signing code is entered, and once more inside it, after

@@ -476,6 +476,15 @@ mod session {
             .collect()
     }
 
+    /// The timing events of one sender once it has written at least
+    /// `count` of them. A receiver can admit a copy before the sender has
+    /// read the acknowledgement and written its event, so a test waits for
+    /// the events it is about to read.
+    fn sends_when(path: &Path, count: usize) -> Vec<(String, String, bool, f64)> {
+        wait_until(WAIT, || sends(path).len() >= count);
+        sends(path)
+    }
+
     fn worker_events(path: &Path, name: &str) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -498,8 +507,9 @@ mod session {
 
     const WAIT: Duration = Duration::from_secs(120);
 
-    /// One sender with the setting on and one receiver whose own settings
-    /// are all off: the copy travels on a session, no link-key signature is
+    /// One sender with the setting on and one accept-only receiver, which
+    /// takes session copies and does not send them: the copy travels on a
+    /// session, no link-key signature is
     /// made, no connection is opened for the second copy, and the receiver's
     /// unchanged admission decides what it holds.
     #[test]
@@ -572,7 +582,7 @@ mod session {
 
         // No link-key signature, and the timers say so.
         assert_eq!(send_path::share_signatures(&sender), 0);
-        let sent = sends(&events);
+        let sent = sends_when(&events, 3);
         assert_eq!(sent.len(), 3, "{sent:?}");
         for (to, path, ok, sign_and_lookup_ms) in &sent {
             assert_eq!(
@@ -629,7 +639,7 @@ mod session {
         crate::transport_runtime::fail_next_reply_for_test(&receiver);
         workers.share_all(&entries_of(std::slice::from_ref(&first)));
         assert!(wait_until(WAIT, || pending_ids(&receiver).contains(&first.0)));
-        let sent = sends(&events);
+        let sent = sends_when(&events, 2);
         assert_eq!(
             sent.iter()
                 .map(|send| (send.1.as_str(), send.2))
@@ -662,7 +672,9 @@ mod session {
         // No burst of link-key signatures: there was none at all, the peer
         // was never judged old, and no copy was given up.
         assert_eq!(send_path::share_signatures(&sender), 0);
-        assert!(sends(&events).iter().all(|send| send.1 == "session"));
+        let sent = sends_when(&events, 3);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|send| send.1 == "session"));
         assert!(worker_events(&events, "tx_share_session_unsupported").is_empty());
         assert!(worker_events(&events, "peer_send_failed").is_empty());
         stop_workers(workers);
@@ -691,7 +703,7 @@ mod session {
             wait_until(WAIT, || pending_ids(&receiver).contains(&first.0)),
             "the old peer received the payment"
         );
-        let sent = sends(&events);
+        let sent = sends_when(&events, 3);
         assert_eq!(
             sent.iter()
                 .map(|send| (send.1.as_str(), send.2))
@@ -712,7 +724,7 @@ mod session {
         // no further session try.
         workers.share_all(&entries_of(std::slice::from_ref(&second)));
         assert!(wait_until(WAIT, || pending_ids(&receiver).contains(&second.0)));
-        let sent = sends(&events);
+        let sent = sends_when(&events, 4);
         assert_eq!(sent.len(), 4, "{sent:?}");
         assert_eq!((sent[3].1.as_str(), sent[3].2), ("signed_fallback", true));
         assert_eq!(send_path::share_signatures(&sender), 2);
@@ -730,7 +742,7 @@ mod session {
         workers.share_all(&entries_of(std::slice::from_ref(&third)));
         assert!(wait_until(WAIT, || pending_ids(&receiver).contains(&third.0)));
         assert_eq!(
-            sends(&restarted)
+            sends_when(&restarted, 7)
                 .iter()
                 .skip(4)
                 .map(|send| (send.1.as_str(), send.2))
@@ -752,7 +764,7 @@ mod session {
         let fourth = net.payment();
         workers.share_all(&entries_of(std::slice::from_ref(&fourth)));
         assert!(wait_until(WAIT, || pending_ids(&receiver).contains(&fourth.0)));
-        let last = sends(&restarted).pop().expect("a send");
+        let last = sends_when(&restarted, 8).pop().expect("a send");
         assert_eq!((last.1.as_str(), last.2), ("session", true));
         assert_eq!(send_path::share_signatures(&sender), signed_so_far);
         stop_workers(workers);

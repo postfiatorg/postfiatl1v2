@@ -766,8 +766,11 @@ fn session_copy_answer(
 /// (`POSTFIAT_VALIDATOR_TX_SHARE=session`). The envelope is the one the
 /// signed path sends, without its signature: the session authenticates the
 /// sender (docs/specs/tx-share-over-session-v1.md). No link-key signature is
-/// made and no connection is opened while a session to the peer is open.
-/// The exchange ends by `options.deadline`.
+/// made here. No connection is opened when a usable kept session to the
+/// peer exists; otherwise one is dialled and a session set up.
+/// `options.deadline` is the budget of the socket steps (dial, write,
+/// read). It is not a completion time: waiting for the session pool's lock
+/// and the computation of the handshake can run past it.
 #[cfg(feature = "new-devnet-accounts")]
 fn send_tx_share_on_session(
     data_dir: &Path,
@@ -874,8 +877,9 @@ impl CopyTarget<'_> {
         }
     }
 
-    /// Waits before the next try, never past `deadline`; false when the
-    /// workers are stopping or the deadline has come.
+    /// Waits before the next try and asks to wait no longer than `deadline`
+    /// (the thread may be woken a little late); false when the workers are
+    /// stopping or the deadline has come.
     fn pause(&self, delay: Duration, deadline: Instant) -> bool {
         let until = (Instant::now() + delay).min(deadline);
         while Instant::now() < until && !self.stopping.load(Ordering::Acquire) {
