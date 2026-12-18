@@ -1119,6 +1119,7 @@ Object.assign(walletProxyRuntime, {
     spawn,
     fastpayV2: require('./fastpay-rpc-v2-client').createClient(RPC_FLEET),
     FASTPAY_CERTIFY_ENABLED: parseBooleanEnv('FASTPAY_CERTIFY_ENABLED', false),
+    FASTPAY_VERIFY_ONCE_ENABLED: parseBooleanEnv('FASTPAY_VERIFY_ONCE_ENABLED', false),
     PROPOSER_REFRESH_ENABLED: parseBooleanEnv('PROPOSER_REFRESH_ENABLED', false),
     FASTPAY_ROUTE_WARMUP_ENABLED,
     FASTPAY_ROUTE_REFRESH_MS,

@@ -50,6 +50,14 @@ async function main() {
   Object.assign(process.env, { RPC_FLEET: fleet.join(','), FASTPAY_CERTIFICATE_OUTBOX_PATH: file,
     ENABLE_UPSTREAM_KEEPALIVE: 'false', FASTPAY_CERTIFY_ENABLED: 'true',
     FASTPAY_OUTBOX_WAL_ENABLED: 'true', FASTPAY_CERTIFICATE_RETRY_MS: '250' });
+  const verification = require('./fastpay-verification');
+  const original = verification.verifyTransfer;
+  let localChecks = 0;
+  verification.verifyTransfer = (...args) => {
+    localChecks++;
+    return original(...args);
+  };
+  const enabled = process.env.FASTPAY_VERIFY_ONCE_ENABLED === 'true';
   const proxy = require('./server');
   const send = (value = cert, early = true) => proxy.broadcastFastpayMutation({
     version: 'postfiat-local-rpc-v1', method: 'owned_apply_v3', id: 'send',
@@ -67,6 +75,7 @@ async function main() {
       { ...v, signature_hex: votes[1].signature_hex }) }), /invalid/);
     await assert.rejects(send({ ...cert, owner_signature_hex: votes[0].signature_hex }), /owner/);
     assert(calls.every(n => !n));
+    localChecks = 0;
     const { result } = await send();
     assert.equal(result.durable, true);
     assert.equal(result.certificate_digest, certificate_digest);
@@ -78,11 +87,14 @@ async function main() {
     release();
     await assert.rejects(joined, /4\/5 signed/);
     assert.equal(snapshot().pending()[0].apply_acknowledgements.length, 4);
+    assert.equal(localChecks, enabled ? 0 : 3, 'off by default checks both CERT requests and APPLY locally');
     bad = false;
     proxy.startFastpayCertificateRecovery();
     for (let i = 0; i < 100 && !snapshot().completed().length; i++) await sleep(25);
     assert.equal(snapshot().completed().length, 1);
+    assert.equal(localChecks, enabled ? 1 : 4, 'recovery checks the pending certificate locally');
     const applied = await send(cert, false);
+    assert.equal(localChecks, enabled ? 1 : 5, 'stored replay still checks locally when disabled');
     assert.equal(applied.result.certificate_id, result.certificate_id);
     assert.equal(applied.result.apply_acknowledgements.length, 5);
     assert.deepEqual(calls, [1, 1, 1, 1, 2, 2]);
