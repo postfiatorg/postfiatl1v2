@@ -1552,8 +1552,8 @@ mod session {
     }
 
     /// Old and new validators in one network. Two send copies on sessions,
-    /// one runs the new program with the setting off, one runs as the
-    /// program before this change. A payment given to each kind reaches a
+    /// one is accept-only (it takes session copies and sends signed ones),
+    /// and one has every setting unset, as the program before this change. A payment given to each kind reaches a
     /// block on all four.
     #[test]
     #[ignore = "validator network; run alone"]

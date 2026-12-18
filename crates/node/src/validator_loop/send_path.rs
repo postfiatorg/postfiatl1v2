@@ -19,9 +19,11 @@
 //!
 //! * `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session` makes this validator take a
 //!   transaction copy from a peer on a v2 validator session.
-//! * `POSTFIAT_VALIDATOR_TX_SHARE=session` sends each copy over an open
-//!   validator session, with no link-key signature and no connection per
-//!   copy. A validator that sends this way also accepts this way.
+//! * `POSTFIAT_VALIDATOR_TX_SHARE=session` sends each copy over a validator
+//!   session kept for copies, with no link-key signature, and with no new
+//!   connection while a usable session is kept. A peer that does not take
+//!   such copies gets signed ones (`SessionShareState`). A validator that
+//!   sends this way also accepts this way.
 
 use super::*;
 use std::cell::Cell;
@@ -33,11 +35,15 @@ pub(super) const SEND_TIMINGS_EVENT: &str = "forward_send_timings";
 pub(crate) const TX_SHARE_ENV: &str = "POSTFIAT_VALIDATOR_TX_SHARE";
 pub(crate) const TX_SHARE_ACCEPT_ENV: &str = "POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT";
 
-/// Tries of one copy on a session before it is dropped, as a failed copy is
-/// dropped today; the loop's timeout paths send what still matters again.
+/// The most tries of one copy on a session. Fewer are made when the copy's
+/// deadline is seen to pass, when the peer refuses, or when the peer is
+/// moved to signed copies. A copy that runs out of tries is dropped, as a
+/// failed copy is dropped today; the loop's timeout paths send what still
+/// matters again.
 pub(super) const SESSION_SHARE_ATTEMPTS: u32 = 3;
 
-/// A peer that closes this many session exchanges in a row without an answer
+/// A peer whose session exchanges end `NotTaken` this many times in a row
+/// (closed without an answer, or the hello answered with a plain refusal)
 /// is treated as a program that does not take copies on a session.
 pub(super) const SESSION_SHARE_NOT_TAKEN_LIMIT: u32 = 2;
 
@@ -95,9 +101,10 @@ fn report_test_switch(out: &mut dyn std::io::Write, name: &str, decision: TestSw
     };
 }
 
-/// The three settings, resolved once when the validator loop starts and
-/// never changed afterwards. Nothing on the message path reads the
-/// environment.
+/// The send-path settings, resolved once when the validator loop starts
+/// and never changed afterwards. The sending code does not read them from
+/// the environment again. (Opening a session reads the hello setting from
+/// the environment each time; that setting is not one of these.)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct SendPathSettings {
     pub(super) timers: bool,
@@ -440,7 +447,7 @@ pub(super) enum SharePath {
     /// A new connection and a link-key signature: the default.
     #[default]
     Signed,
-    /// The open validator session, no link-key signature.
+    /// A validator session kept for copies, no link-key signature.
     Session,
     /// The signed path, for a peer judged not to take copies on a session.
     SignedFallback,
@@ -468,7 +475,10 @@ impl SharePath {
 pub(super) enum SessionSendError {
     /// Transient: no connection to the peer.
     Unreachable(String),
-    /// Transient: the peer took the connection and closed it without an answer.
+    /// Transient: the peer took the connection and did not take the copy on
+    /// a session. Two causes: it closed the connection without an answer,
+    /// at set-up or after the copy; or it answered the hello with a plain
+    /// refusal line in place of a session reply.
     NotTaken(String),
     /// Transient: a timeout or a local error before an answer.
     Failed(String),
@@ -486,7 +496,8 @@ pub(super) enum SessionSendError {
 pub(super) enum ShareOutcome {
     /// The peer answered on the session: an ack, a refusal, or anything else.
     Answered,
-    /// The peer took the connection and closed it without an answer.
+    /// The peer took the connection and either closed it without an
+    /// answer, or answered the hello with a plain refusal line.
     NotTaken,
     /// No answer for another reason: no connection, a timeout, a local error.
     NoAnswer,

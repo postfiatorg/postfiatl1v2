@@ -896,8 +896,9 @@ impl CopyTarget<'_> {
     /// and the signed fallback get what is left of it.
     ///
     /// The copy goes on the session, up to `SESSION_SHARE_ATTEMPTS` times
-    /// while the failure is transient. A terminal refusal and a protocol
-    /// error end it at once. While the peer's state is `Session`, a peer
+    /// while the failure is transient and the deadline has not been seen to
+    /// pass. A terminal refusal and a protocol error end it without another
+    /// try. While the peer's state is `Session`, a peer
     /// that is down, slow, or refuses costs no link-key signature. A peer in
     /// the `Signed` state of `SessionShareState` gets the signed copy of
     /// today: it is signed before the peer is dialled, so a signature is
@@ -984,13 +985,20 @@ impl CopyTarget<'_> {
     }
 }
 
-/// Called by the transport service for the two validator-loop schemas. The
-/// envelope must be signed by a validator in the topology and addressed here.
+/// Called by the transport service for the three validator-loop schemas:
+/// transaction copy, timeout message and batch pull. The envelope must be
+/// addressed here and name a peer of the topology as its sender.
+///
+/// Outside a session (`session_peer` is `None`) the envelope must carry that
+/// validator's signature; the one exception is the test-only unsigned copy
+/// switch on a test chain.
 ///
 /// `session_peer` is the authenticated peer of the validator session that
-/// carried the line, if one did. A transaction copy on a session needs no
-/// link-key signature (`send_path::check_session_copy`); everything after
-/// that check, the queue and the admission, is the same either way.
+/// carried the line, if one did. Then only a transaction copy is taken, it
+/// must carry no envelope signature, its sender must be the session peer,
+/// this validator must accept session copies, and it must pass the size
+/// check (`send_path::check_session_copy`, `check_session_copy_size`). The
+/// queue and the admission after these checks are the same either way.
 pub(crate) fn handle_validator_loop_line(
     stream: &mut impl std::io::Write,
     data_dir: &Path,
@@ -2326,7 +2334,10 @@ pub(crate) fn run_validator_loop(
         local_status.block_height.saturating_add(1),
         "validator loop",
     )?;
-    // Resolved once, here: nothing on the message path reads the environment.
+    // The send-path settings are resolved once, here, and the sending code
+    // does not read them from the environment again. One setting is still
+    // read later: opening a session reads the hello setting each time
+    // (`HelloMode::from_env`), as it does for the rounds.
     let send_path_settings = send_path::SendPathSettings::from_env(&topology.chain_id);
     send_path_settings.announce();
     if let Some(setting) = send_path_settings.session_setting() {

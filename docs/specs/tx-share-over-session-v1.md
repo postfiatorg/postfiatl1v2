@@ -137,10 +137,10 @@ marked **new**. Line numbers are those of this branch.
 | 7 | `transport_runtime.rs:2704` | **New.** A payment copy is let through only if the session is `v2` (`Session::is_v2`, `transport_session.rs:269`) and this validator accepts copies (`session_copies_accepted`, `validator_loop.rs:546`). Otherwise the connection closes with no answer, as before this change. |
 | 8 | `transport_runtime.rs:2402` `transport_request_store_and_status`, checks at `:2470` and `:2550` | **The registration check on every request.** Calls `Session::check_peer` twice: before the request is handled, and again after any interrupted block commit has been recovered. |
 | 9 | `transport_session.rs:278` `Session::check_peer` → `:45` `Version::identity` → `profile_session_key` (step 4) | Looks the peer up again at the current next block. If it is no longer a member, or its scheme or key differs from the pinned one, the request is refused (`peer link changed since session establishment`) and the session closes. |
-| 10 | `transport_runtime.rs:3151` → `validator_loop.rs:994` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
-| 11 | `validator_loop.rs:1037` → `send_path.rs:380` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:419`). |
-| 12 | `validator_loop.rs:1109` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
-| 13 | `validator_loop.rs:1632` `run_shared_entry_admission` → `:1414` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
+| 10 | `transport_runtime.rs:3151` → `validator_loop.rs:1002` `handle_validator_loop_line` | Topology, topic, receiver and sender-in-topology checks, and the body against the frame's hash. Unchanged. |
+| 11 | `validator_loop.rs:1045` → `send_path.rs:387` `check_session_copy` | **New.** In place of the signature check: must be a transaction copy, this validator must accept copies, the copy must carry no signature, and its sender must be the session peer of steps 3 and 9. Then `check_session_copy_size` (`send_path.rs:426`). |
+| 12 | `validator_loop.rs:1117` | The copy is put in the sender's queue: at most 16 per sender. Unchanged. |
+| 13 | `validator_loop.rs:1640` `run_shared_entry_admission` → `:1422` `admit_shared_entries` | The admission thread takes copies by turns between senders. Unchanged. |
 | 14 | `mempool_proposals.rs:142` `submit_signed_transfer_json_to_mempool` → `:281` `admit_signed_transfer_to_mempool` | The admission checks of section 4, with the owner's signature. Unchanged. |
 
 Tests of steps 4, 6, 7, 8 and 9, each against a running validator:
@@ -286,7 +286,8 @@ the height changes). With timers on, `forward_send_timings` reports
 | `Refused` | The peer answered on the session with any other refusal. | no | Answered |
 | `Protocol` | The peer answered with something that is neither an ack for this copy nor a refusal. | no, and logged as `tx_share_protocol_error` | Answered |
 
-A copy is tried on a session at most three times.
+A copy is tried on a session at most three times, and fewer when its
+deadline is seen to pass first.
 
 **The fallback state machine.** Each sending thread keeps one state per peer,
 in memory. This is the whole table; `SessionShareState::record` and `route`
@@ -344,8 +345,9 @@ that case is not promised; section 9 gives the order that avoids it.
   accept setting. With v1 each set-up costs two SLH-DSA signatures.
 - *A session that drops.* The copy is sent again on a fresh session and is
   admitted once. No signature.
-- *A peer that is down or slow, while its state is Session.* Three tries
-  inside the deadline, no signature, then the copy is dropped. A peer whose
+- *A peer that is down or slow, while its state is Session.* Up to three
+  tries while the copy's budget lasts, no signature, then the copy is
+  dropped. A peer whose
   state is already Signed is different: the copy is signed first and
   connected after, as today, so a signature is made even if the peer has
   since become unreachable. That lasts until the ten minutes end.
@@ -484,9 +486,10 @@ copy. Nothing reads it.
    others, one at a time.
 **Do not do step 4 before step 3 is complete.** A validator that sends on
 sessions to peers that do not accept, or to peers still on the old program,
-signs a copy for each of them one at a time, each inside its copy's
-deadline. With more than a few such peers the later copies pass their
-deadline at the gate and may be dropped. Delivery of copies during a premature
+makes the signing calls for them one at a time. Each call is refused if its
+copy's deadline is seen to have passed first; a call that was made can end
+after that deadline. With more than a few such peers a later copy can reach
+its deadline while it waits at the gate, and is then dropped. Delivery of copies during a premature
 rollout is not promised. The payment itself stays in the mempool of the
 validator that admitted it; the loop's existing repeats, and a block that
 carries it, are what then bring it to the others.

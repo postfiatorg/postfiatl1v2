@@ -3620,11 +3620,12 @@ fn late_vote_relay_on_session(
 #[cfg(feature = "new-devnet-accounts")]
 const TX_SHARE_SESSION_DEADLINE_MS: u64 = 5_000;
 
-/// `POSTFIAT_VALIDATOR_TX_SHARE=session` needs registered profile links on
-/// this chain and a v2 hello: without the first no session can open, and a
-/// v1 hello signs with the SLH-DSA link key, so the first payment after a
-/// start would make one slow signature per peer at once. The validator loop
-/// does not start with either missing.
+/// The send setting and the accept setting for payment copies on sessions
+/// (`setting` names the one that is on) need registered profile links on
+/// this chain and a v2 hello. Without the first no session can open. A v1
+/// hello signs with the SLH-DSA link key, so a sender would make one slow
+/// signature per session it opens. The validator loop calls this at start
+/// and does not start when it fails.
 pub(super) fn check_tx_share_session_fits_chain(
     setting: &str,
     data_dir: &Path,
@@ -5942,8 +5943,9 @@ type ValidatorSessionPool = std::collections::HashMap<
 enum SessionPurpose {
     Round,
     Relay,
-    /// Payment copies (`POSTFIAT_VALIDATOR_TX_SHARE=session`): a copy never
-    /// takes the round's session out of the pool while a vote request needs it.
+    /// Payment copies (`POSTFIAT_VALIDATOR_TX_SHARE=session`): a copy asks
+    /// only for the session kept under this purpose, so it does not take
+    /// the round's session out of the pool.
     Share,
 }
 
