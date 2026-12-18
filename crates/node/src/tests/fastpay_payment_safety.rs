@@ -3004,13 +3004,19 @@ pub(super) fn active_fastpay_fixture_with_value(
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
-    active_fastpay_fixture_with_rotation(root, extra_accounts, input_value, true)
+    active_fastpay_fixture_with_inputs(root, extra_accounts, input_value, &[ACTIVE_INPUT_ID], true)
 }
 
-fn active_fastpay_fixture_with_rotation(
+const ACTIVE_INPUT_ID: &str = "active-fastpay-input";
+const SECOND_ACTIVE_INPUT_ID: &str = "active-fastpay-input-2";
+
+/// The active fixture with one owned input of `input_value` per id. With
+/// `rotate_member_five`, validator-5 gets a new key and cannot sign.
+fn active_fastpay_fixture_with_inputs(
     root: PathBuf,
     extra_accounts: usize,
     input_value: u64,
+    input_ids: &[&str],
     rotate_member_five: bool,
 ) -> (
     PathBuf,
@@ -3085,20 +3091,23 @@ fn active_fastpay_fixture_with_rotation(
         write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
     }
     let owner = ml_dsa_65_keygen_from_seed(&[80; 32]);
+    let funded = input_value * input_ids.len() as u64;
     ledger
         .accounts
         .iter_mut()
-        .find(|a| a.balance >= input_value)
+        .find(|a| a.balance >= funded)
         .unwrap()
-        .balance -= input_value;
-    ledger.owned_objects.push(postfiat_types::OwnedObject {
-        owner_address: None,
-        id: "active-fastpay-input".into(),
-        version: 1,
-        owner_pubkey_hex: bytes_to_hex(&owner.public_key),
-        value: input_value,
-        asset: "PFT".into(),
-    });
+        .balance -= funded;
+    for id in input_ids {
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
+            id: (*id).into(),
+            version: 1,
+            owner_pubkey_hex: bytes_to_hex(&owner.public_key),
+            value: input_value,
+            asset: "PFT".into(),
+        });
+    }
     store.write_ledger(&ledger).unwrap();
     let fixture_dir = data_dir.join("fastpay-fixture-generation");
     let target = store.open_transactional_store_at(&fixture_dir).unwrap();
@@ -3198,7 +3207,7 @@ fn active_fastpay_order(dirs: &[PathBuf], value: u64) -> postfiat_types::OwnedTr
             recovery_closes_at_height: 20,
         },
         inputs: vec![postfiat_types::OwnedObjectRef {
-            id: "active-fastpay-input".into(),
+            id: ACTIVE_INPUT_ID.into(),
             version: 1,
         }],
         outputs: vec![postfiat_types::OwnedOutputSpec {
@@ -3213,10 +3222,9 @@ fn active_fastpay_order(dirs: &[PathBuf], value: u64) -> postfiat_types::OwnedTr
 }
 
 fn active_fastpay_signed_order(
-    dirs: &[PathBuf],
     owner: &postfiat_crypto_provider::MlDsa65KeyPair,
+    mut order: postfiat_types::OwnedTransferOrderV3,
 ) -> postfiat_types::SignedOwnedTransferOrderV3 {
-    let mut order = active_fastpay_order(dirs, ACTIVE_INPUT);
     order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
     postfiat_types::SignedOwnedTransferOrderV3 {
         owner_pubkey_hex: bytes_to_hex(&owner.public_key),
@@ -3236,7 +3244,15 @@ pub(super) fn active_fastpay_transfer(
     dirs: &[PathBuf],
     owner: &postfiat_crypto_provider::MlDsa65KeyPair,
 ) -> postfiat_types::OwnedTransferCertificateV3 {
-    let signed = active_fastpay_signed_order(dirs, owner);
+    active_fastpay_transfer_of_order(dirs, owner, active_fastpay_order(dirs, ACTIVE_INPUT))
+}
+
+fn active_fastpay_transfer_of_order(
+    dirs: &[PathBuf],
+    owner: &postfiat_crypto_provider::MlDsa65KeyPair,
+    order: postfiat_types::OwnedTransferOrderV3,
+) -> postfiat_types::OwnedTransferCertificateV3 {
+    let signed = active_fastpay_signed_order(owner, order);
     let json = serde_json::to_string(&signed).unwrap();
     let votes = dirs
         .iter()
@@ -4249,10 +4265,11 @@ fn fastpay_v3_votes_only_apply_requires_verified_full_order_on_validator_that_ne
     };
 
     // Keep all six eligible, but never send the signing request to the last validator.
-    let (root, dirs, owner) = active_fastpay_fixture_with_rotation(
+    let (root, dirs, owner) = active_fastpay_fixture_with_inputs(
         unique_test_dir("postfiat-fastpay-votes-only"),
         0,
         ACTIVE_INPUT,
+        &[ACTIVE_INPUT_ID],
         false,
     );
     let (target, signers) = dirs.split_last().unwrap();
@@ -4278,7 +4295,7 @@ fn fastpay_v3_votes_only_apply_requires_verified_full_order_on_validator_that_ne
         )
     };
     let before = snapshot();
-    let signed = active_fastpay_signed_order(signers, &owner);
+    let signed = active_fastpay_signed_order(&owner, active_fastpay_order(signers, ACTIVE_INPUT));
     let votes = signers
         .iter()
         .enumerate()

@@ -169,8 +169,104 @@ pub(super) fn check_batch(
     batch.checks_with_effects(genesis, anchored_work(effects)?)
 }
 
-/// Bound supplied work before replaying owner or committee signatures.
+/// The FastPay effects of the next block: selected when proposing, checked
+/// when supplied by a proposal or a block certificate.
 pub(super) fn block_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    supplied: Option<&[FastPayVersionFenceV1]>,
+    certified: bool,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    if supplied.is_none() && !certified {
+        let carried = crate::carried_over_fastpay_effects(store, ledger)?;
+        if !carried.is_empty() {
+            return offer_carried_over_effects(store, genesis, ledger, shielded, batch, carried);
+        }
+    }
+    bounded_block_effects(store, genesis, ledger, shielded, batch, supplied, certified)
+}
+
+/// A proposer adds carried-over effects to its local selection only while the
+/// list passes the check every peer runs on the proposal. Peers never demand
+/// these effects, so a step that fails is left out and the others are still
+/// offered. An offer also never takes the ledger's last
+/// room for a new FastPay lock: an owned deposit in the batch needs that room,
+/// and the proposer would decline its own block without it.
+fn offer_carried_over_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    carried: Vec<FastPayVersionFenceV1>,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    let mut local_ledger = ledger.clone();
+    let local = bounded_block_effects(
+        store,
+        genesis,
+        &mut local_ledger,
+        shielded,
+        batch,
+        None,
+        false,
+    )?;
+    let local_lock_room =
+        postfiat_execution::ensure_fastpay_new_lock_capacity(&local_ledger).is_ok();
+    let offer = |effects: &[FastPayVersionFenceV1], candidate: &mut crate::LedgerState| {
+        bounded_block_effects(
+            store,
+            genesis,
+            candidate,
+            shielded,
+            batch,
+            Some(effects),
+            false,
+        )
+        .ok()
+        .filter(|_| {
+            !local_lock_room
+                || postfiat_execution::ensure_fastpay_new_lock_capacity(candidate).is_ok()
+        })
+    };
+    let max = postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK;
+    // The parent is copied only when a step-by-step retry can follow.
+    let parent = (carried.len() > 1).then(|| ledger.clone());
+    let whole = with_offered(&local, carried.iter().take(max.saturating_sub(local.len())));
+    if let Some(effects) = offer(&whole, ledger) {
+        return Ok(effects);
+    }
+    let (mut kept, mut kept_ledger) = (local, local_ledger);
+    if let Some(parent) = parent {
+        for step in carried.iter().take(max) {
+            if kept.len() >= max {
+                break;
+            }
+            let mut candidate = parent.clone();
+            if let Some(effects) = offer(&with_offered(&kept, [step]), &mut candidate) {
+                (kept, kept_ledger) = (effects, candidate);
+            }
+        }
+    }
+    *ledger = kept_ledger;
+    Ok(kept)
+}
+
+/// `effects` plus the offered steps, in the lock order a block requires.
+fn with_offered<'a>(
+    effects: &[FastPayVersionFenceV1],
+    offered: impl IntoIterator<Item = &'a FastPayVersionFenceV1>,
+) -> Vec<FastPayVersionFenceV1> {
+    let mut list = effects.to_vec();
+    list.extend(offered.into_iter().cloned());
+    list.sort_by(|left, right| left.lock_id.cmp(&right.lock_id));
+    list
+}
+
+/// Bound supplied work before replaying owner or committee signatures.
+fn bounded_block_effects(
     store: &crate::NodeStore,
     genesis: &Genesis,
     ledger: &mut crate::LedgerState,
