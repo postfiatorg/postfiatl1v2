@@ -237,6 +237,104 @@ fn owned_fence_status_never_reports_a_rolled_back_speculative_effect_anchored() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Tracker, "A FastPay step that never reaches a block": every validator
+/// checks the next block before the step reaches it, then every signer takes
+/// the step at the old tip and answers ok, then that block is committed
+/// without it. The step is not a minority effect, so a later block must still
+/// anchor it.
+#[test]
+#[ignore = "known fault: a FastPay step taken by every validator after it checked the next block is never anchored"]
+fn fastpay_step_taken_by_every_signer_after_the_next_block_was_checked_is_anchored_later() {
+    const SIGNERS: usize = 5;
+    const OMITTED_EFFECT: &str = "block proposal omitted a locally durable unanchored FastPay effect";
+    let (root, dirs, owner) = active_fastpay_fixture();
+    let certificate = active_fastpay_transfer(&dirs, &owner);
+    let lock_id = certificate.order.recovery.lock_id.clone();
+    let next_block = |name: &str| {
+        let batch_file = root.join(format!("{name}-batch.json"));
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: dirs[0].clone(),
+            key_file: None,
+            to: "pffastpayanchor00000000000000000000000001".into(),
+            amount: 1,
+            batch_file: batch_file.clone(),
+        })
+        .unwrap();
+        let (cert_file, proposal) = active_fastpay_certify(&dirs[0], &root, batch_file.clone());
+        (batch_file, cert_file, proposal)
+    };
+    let vote_check = |dir: &Path, batch_file: &Path, height: u64| {
+        let store = NodeStore::new(dir);
+        crate::block_vote_target(
+            &store,
+            &store.read_genesis().unwrap(),
+            Some(batch_file),
+            Some(&root.join("proposal.json")),
+            None,
+            Some(height),
+        )
+    };
+
+    let (batch_file, cert_file, proposal) = next_block("first");
+    assert!(proposal.fastpay_pre_state_effects.is_empty());
+    for dir in &dirs {
+        vote_check(dir, &batch_file, proposal.block_height).expect("vote check before the step");
+    }
+    let json = serde_json::to_string(&certificate).unwrap();
+    for (index, dir) in dirs.iter().take(SIGNERS).enumerate() {
+        owned_apply_v3(
+            NodeOptions {
+                data_dir: dir.clone(),
+            },
+            &json,
+            &format!("validator-{index}"),
+        )
+        .expect("every signer takes the step and answers ok");
+    }
+    // The same check made now refuses the block: it holds only before the step.
+    for dir in dirs.iter().take(SIGNERS) {
+        let refused = vote_check(dir, &batch_file, proposal.block_height)
+            .err()
+            .expect("the check refuses the block once the step is taken");
+        assert!(refused.to_string().contains(OMITTED_EFFECT), "{refused}");
+    }
+    for dir in &dirs {
+        apply_batch(ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(cert_file.clone()),
+        })
+        .unwrap();
+    }
+
+    let mut carried = 0;
+    for name in ["second", "third"] {
+        let (batch_file, cert_file, proposal) = next_block(name);
+        carried += proposal.fastpay_pre_state_effects.len();
+        for dir in &dirs {
+            apply_batch(ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: batch_file.clone(),
+                certificate_file: Some(cert_file.clone()),
+            })
+            .unwrap();
+        }
+    }
+    clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
+    let statuses = dirs
+        .iter()
+        .take(SIGNERS)
+        .enumerate()
+        .map(|(index, dir)| fence_status_at(dir, index, &lock_id).anchored_at_or_before_height)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (carried, statuses),
+        (1, vec![Some(3); SIGNERS]),
+        "a later block must carry the step every signer took"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
     let (root, dirs, _owner) = active_fastpay_fixture();
