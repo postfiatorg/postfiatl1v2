@@ -39,6 +39,14 @@ Where timings are available, samples include `substeps_ms` and summaries include
 
 For [six validators](results/2026-12-17/spread-normal/) and [25 validators](results/2026-12-17/spread-25-normal/), match each sample to its timeline by transaction `id`. The `phase` identifies the switch settings in the [forwarding report](../../docs/status/normal-payment-forwarding-20261217.md). Both sets have 50 payments each with the switches `off` and `both-on`. Only the six-validator test includes refresh alone and forced forwarding. Its last six measurement rows time parts of the same 44 forwarded payments.
 
+## Link signature test on 18 December 2026
+
+The [25-machine results](results/2026-12-18/spread-25-link-signature/) follow the [report](../../docs/status/link-signature-cause-test-20261218.md) in run order. `measurements.jsonl` gives client waits for the two signed baselines (`B1`, `B2`) and the series with the link signature off (`U`). For empty rounds (`E`) it gives the proposer's time through return. The network label is `spread-25-20261218`.
+
+- Join `samples.jsonl`, `timeline.jsonl` and `sends.jsonl` by `id`, the payment number across all three series (1–150). Payment 147 confirmed without a client time and has no timeline. Add `clock_offset_ms` to the client start time in milliseconds to compare it with proposer timestamps.
+- Each row in `sends.jsonl` groups the admitting validator's first attempt per peer, its repeat attempts and other validators' sends under `first`, `repeat` and `other`. Each attempt is `[ok, key_lookup_ms, sign_ms, connect_ms, write_ms, answer_ms]`. Pool attempts before taking the median.
+- `empty-rounds.jsonl` has the 20 scheduled empty rounds. Both this file and the payment timelines give `round_ms` through return and `phase_split` through logging. Use the former for the gap calculation.
+
 ## Durable FastPay clock
 
 Add `--cert` for transfers on a proxy with `FASTPAY_CERTIFY_ENABLED=true`.
