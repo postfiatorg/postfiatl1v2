@@ -79,6 +79,12 @@ Cause, 18 December. A validator checks the next block against its pending FastPa
 
 State: repair open, waits for a word. A proposer now offers such a step in a later block while its order window is open and its inputs are unchanged; no validator refuses a block for leaving it out, and what a certified block may contain does not change.
 
+### Fee quote between block application and pending list cleanup
+
+A single-node test reproduced `expected sequence 2, got 1` after payment 1 was in the ledger but still on the pending list. It blocked quotes for both the sender and another account. The error alone cannot establish what happened in the original five-payment run.
+
+The quote now retries a sequence error on a copy of the list, excluding payments whose sender sequence the ledger has already used. With payment 2 still pending, the full quote for payment 3 matches the one after cleanup. The same check passes for a memo payment. A real gap still fails. Submission and block processing are unchanged.
+
 ### First rental, 18 December
 
 `rig cloud up --validators 6` rented nine machines (six validators, a proxy and two clients) in New Jersey, Seattle, London, Frankfurt, Singapore and Tokyo, tagged them, closed them to outsiders and armed the watchdog. The machines that were already on the account were not touched. Round trips between regions ran from 12 ms (London to Frankfurt) to 244 ms (New Jersey to Singapore).
